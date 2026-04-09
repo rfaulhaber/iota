@@ -1,0 +1,17 @@
+[package]
+name = "iota-core"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+camino.workspace = true
+parking_lot.workspace = true
+ropey.workspace = true
+slotmap.workspace = true
+thiserror.workspace = true

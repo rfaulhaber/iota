@@ -1,22 +1,43 @@
 [package]
-name = "rust-template"
+name = "iota"
 version = "0.1.0"
 edition = "2024"
-
-[[bin]]
-name = "main"
-path = "main.rs"
 
 [lib]
 path = "lib.rs"
 
+[[bin]]
+name = "iota"
+path = "main.rs"
+
+[workspace]
+members = [
+    "crates/*",
+    "."
+]
+resolver = "3"
+
 [dependencies]
+camino.workspace = true
+env_logger.workspace = true 
+fs-err.workspace = true
+log.workspace = true 
+
+[workspace.dependencies]
 camino = "1.2"
 env_logger = "0.11"
 fs-err = "3.3"
 log = "0.4"
+parking_lot = "0.12"
+ropey = "1.6"
+slotmap = "1.1"
+thiserror = "2"
 
-[lints.clippy]
+
+[lints]
+workspace = true
+
+[workspace.lints.clippy]
 await_holding_invalid_type = "deny"
 await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"

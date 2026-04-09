@@ -1,0 +1,13 @@
+[package]
+name = "iota-server"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "lib.rs"
+
+[[bin]]
+name = "server"
+path = "main.rs"
+
+[dependencies]
