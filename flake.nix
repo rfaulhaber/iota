@@ -15,7 +15,7 @@
     flake-parts,
     ...
   }: let
-    projectName = "CHANGEME";
+    projectName = "iota";
   in
     flake-parts.lib.mkFlake {inherit inputs;} {
       imports = [];
@@ -47,7 +47,7 @@
         packages = {
           ${projectName} = pkgs.rustPlatform.buildRustPackage {
             pname = projectName;
-            version = "0.1.0";
+            version = let file = builtins.readFile ./Cargo.toml |> builtins.fromTOML; in file.package.version;
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
           };
@@ -55,6 +55,7 @@
         };
 
         devShells.default = pkgs.mkShell {
+          nativeBuildInputs = with pkgs; [pkg-config];
           packages = with pkgs; [
             rust-bin.stable.latest.default
             clippy

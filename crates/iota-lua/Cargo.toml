@@ -7,3 +7,5 @@ edition = "2024"
 path = "lib.rs"
 
 [dependencies]
+mlua = { version = "0.11", features = ["lua54", "async", "send", "serialize", "vendored"] }
+iota-core = { path = "../iota-core" }
