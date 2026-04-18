@@ -7,5 +7,6 @@ edition = "2024"
 path = "lib.rs"
 
 [dependencies]
-mlua = { version = "0.11", features = ["lua54", "async", "send", "serialize", "vendored"] }
+camino.workspace = true
 iota-core = { path = "../iota-core" }
+mlua = { version = "0.11", features = ["lua54", "async", "send", "serialize", "vendored"] }

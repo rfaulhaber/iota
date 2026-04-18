@@ -25,7 +25,7 @@ impl EditorState {
         self.buffers.remove(id)
     }
 
-    pub fn buffer(&mut self, id: BufferId) -> Option<&Buffer> {
+    pub fn buffer(&self, id: BufferId) -> Option<&Buffer> {
         self.buffers.get(id)
     }
 
