@@ -79,65 +79,76 @@ mod tests {
     #[test]
     fn create_empty_buffer() -> mlua::Result<()> {
         let rt = runtime();
-        rt.exec(r#"
+        rt.exec(
+            r#"
             local buf = iota.create_buffer()
             assert(buf:is_empty(), "new buffer should be empty")
             assert(buf:len_chars() == 0)
-        "#)
+        "#,
+        )
     }
 
     #[test]
     fn create_buffer_from_text() -> mlua::Result<()> {
         let rt = runtime();
-        rt.exec(r#"
+        rt.exec(
+            r#"
             local buf = iota.create_buffer("hello world")
             assert(buf:text() == "hello world")
             assert(buf:len_chars() == 11)
             assert(buf:len_lines() == 1)
-        "#)
+        "#,
+        )
     }
 
     #[test]
     fn buffer_insert_and_delete() -> mlua::Result<()> {
         let rt = runtime();
-        rt.exec(r#"
+        rt.exec(
+            r#"
             local buf = iota.create_buffer("hello")
             buf:insert(5, " world")
             assert(buf:text() == "hello world")
 
             buf:delete(5, 11)
             assert(buf:text() == "hello")
-        "#)
+        "#,
+        )
     }
 
     #[test]
     fn buffer_slice_and_char_at() -> mlua::Result<()> {
         let rt = runtime();
-        rt.exec(r#"
+        rt.exec(
+            r#"
             local buf = iota.create_buffer("hello world")
             assert(buf:slice(0, 5) == "hello")
             assert(buf:slice(6, 11) == "world")
             assert(buf:char_at(0) == "h")
             assert(buf:char_at(4) == "o")
-        "#)
+        "#,
+        )
     }
 
     #[test]
     fn buffer_line_access() -> mlua::Result<()> {
         let rt = runtime();
-        rt.exec(r#"
+        rt.exec(
+            r#"
             local buf = iota.create_buffer("hello\nworld\n")
             assert(buf:len_lines() == 3)
             assert(buf:line(0) == "hello\n")
             assert(buf:line(1) == "world\n")
             assert(buf:line_content_len(0) == 5)
-        "#)
+        "#,
+        )
     }
 
     #[test]
     fn buffer_position_conversion() -> mlua::Result<()> {
         let rt = runtime();
-        rt.exec(r#"
+        rt.exec(
+            r#"
             local buf = iota.create_buffer("hello\nworld")
             assert(buf:char_to_line(0) == 0)
             assert(buf:char_to_line(6) == 1)
@@ -148,13 +159,15 @@ mod tests {
 
             assert(buf:line_col_to_char(1, 0) == 6)
             assert(buf:line_to_char(1) == 6)
-        "#)
+        "#,
+        )
     }
 
     #[test]
     fn buffer_metadata() -> mlua::Result<()> {
         let rt = runtime();
-        rt.exec(r#"
+        rt.exec(
+            r#"
             local buf = iota.create_buffer("hello")
             assert(buf:file_path() == nil)
 
@@ -163,41 +176,48 @@ mod tests {
 
             buf:set_file_path(nil)
             assert(buf:file_path() == nil)
-        "#)
+        "#,
+        )
     }
 
     #[test]
     fn buffer_modified_tracking() -> mlua::Result<()> {
         let rt = runtime();
-        rt.exec(r#"
+        rt.exec(
+            r#"
             local buf = iota.create_buffer("hello")
             assert(not buf:is_modified())
             buf:insert(5, "!")
             assert(buf:is_modified())
-        "#)
+        "#,
+        )
     }
 
     #[test]
     fn multiple_buffers_are_independent() -> mlua::Result<()> {
         let rt = runtime();
-        rt.exec(r#"
+        rt.exec(
+            r#"
             local a = iota.create_buffer("aaa")
             local b = iota.create_buffer("bbb")
             a:insert(3, "!")
             assert(a:text() == "aaa!")
             assert(b:text() == "bbb")
-        "#)
+        "#,
+        )
     }
 
     #[test]
     fn error_on_out_of_bounds() -> mlua::Result<()> {
         let rt = runtime();
-        rt.exec(r#"
+        rt.exec(
+            r#"
             local buf = iota.create_buffer("hi")
             local ok, err = pcall(function() buf:insert(100, "x") end)
             assert(not ok, "expected error for out-of-bounds insert")
             local msg = tostring(err)
             assert(string.find(msg, "out of bounds"), "error should mention out of bounds: " .. msg)
-        "#)
+        "#,
+        )
     }
 }

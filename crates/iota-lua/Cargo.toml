@@ -7,6 +7,11 @@ edition = "2024"
 path = "lib.rs"
 
 [dependencies]
-camino.workspace = true
 iota-core = { path = "../iota-core" }
+camino.workspace = true
 mlua = { version = "0.11", features = ["lua54", "async", "send", "serialize", "vendored"] }
+parking_lot.workspace = true
+slotmap.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
