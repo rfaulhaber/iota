@@ -1,4 +1,5 @@
-use iota_core::{buffer::Buffer, editor::EditorState};
+use camino::Utf8PathBuf;
+use iota_core::{buffer::Buffer, editor::EditorState, io};
 use mlua::{FromLuaMulti, Lua};
 
 use crate::buffer::BufferHandle;
@@ -57,6 +58,21 @@ impl LuaRuntime {
                     None => state.create_buffer(Buffer::new()),
                 };
 
+                Ok(BufferHandle::new(id))
+            })?,
+        )?;
+
+        iota.set(
+            "load_buffer",
+            lua.create_async_function(|lua, path: String| async move {
+                let path = Utf8PathBuf::from(path);
+                let buffer = io::load_buffer(&path)
+                    .await
+                    .map_err(mlua::Error::external)?;
+                let mut state = lua
+                    .app_data_mut::<EditorState>()
+                    .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+                let id = state.create_buffer(buffer);
                 Ok(BufferHandle::new(id))
             })?,
         )?;
@@ -219,5 +235,143 @@ mod tests {
             assert(string.find(msg, "out of bounds"), "error should mention out of bounds: " .. msg)
         "#,
         )
+    }
+
+    fn tempdir() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    fn path_in(dir: &tempfile::TempDir, name: &str) -> Utf8PathBuf {
+        Utf8PathBuf::from_path_buf(dir.path().join(name)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn lua_load_buffer_reads_file() -> mlua::Result<()> {
+        let dir = tempdir();
+        let path = path_in(&dir, "hello.txt");
+        fs_err::tokio::write(&path, b"hello from disk")
+            .await
+            .map_err(mlua::Error::external)?;
+
+        let rt = runtime();
+        rt.lua().globals().set("test_path", path.as_str())?;
+
+        rt.lua()
+            .load(
+                r#"
+                local buf = iota.load_buffer(test_path)
+                assert(buf:text() == "hello from disk")
+                assert(not buf:is_modified())
+                assert(not buf:is_lossy_load())
+                assert(buf:file_path() == test_path)
+            "#,
+            )
+            .exec_async()
+            .await
+    }
+
+    #[tokio::test]
+    async fn lua_save_writes_file() -> mlua::Result<()> {
+        let dir = tempdir();
+        let path = path_in(&dir, "out.txt");
+
+        let rt = runtime();
+        rt.lua().globals().set("test_path", path.as_str())?;
+
+        rt.lua()
+            .load(
+                r#"
+                local buf = iota.create_buffer("first line\n")
+                buf:set_file_path(test_path)
+                buf:save()
+                assert(not buf:is_modified())
+            "#,
+            )
+            .exec_async()
+            .await?;
+
+        let on_disk = fs_err::tokio::read(&path)
+            .await
+            .map_err(mlua::Error::external)?;
+        assert_eq!(on_disk, b"first line\n");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lua_save_without_path_errors() -> mlua::Result<()> {
+        let rt = runtime();
+        rt.lua()
+            .load(
+                r#"
+                local buf = iota.create_buffer("data")
+                local ok, err = pcall(function() buf:save() end)
+                assert(not ok, "expected save without path to error")
+                assert(string.find(tostring(err), "no associated file path"),
+                    "error should mention missing path: " .. tostring(err))
+            "#,
+            )
+            .exec_async()
+            .await
+    }
+
+    #[tokio::test]
+    async fn lua_load_then_save_round_trip() -> mlua::Result<()> {
+        let dir = tempdir();
+        let path = path_in(&dir, "round.txt");
+        fs_err::tokio::write(&path, b"original")
+            .await
+            .map_err(mlua::Error::external)?;
+
+        let rt = runtime();
+        rt.lua().globals().set("test_path", path.as_str())?;
+
+        rt.lua()
+            .load(
+                r#"
+                local buf = iota.load_buffer(test_path)
+                buf:insert(buf:len_chars(), " + edit")
+                assert(buf:is_modified())
+                buf:save()
+                assert(not buf:is_modified())
+            "#,
+            )
+            .exec_async()
+            .await?;
+
+        let on_disk = fs_err::tokio::read(&path)
+            .await
+            .map_err(mlua::Error::external)?;
+        assert_eq!(on_disk, b"original + edit");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lua_save_refuses_lossy_load_until_acknowledged() -> mlua::Result<()> {
+        let dir = tempdir();
+        let path = path_in(&dir, "lossy.txt");
+        fs_err::tokio::write(&path, b"abc\xFFdef")
+            .await
+            .map_err(mlua::Error::external)?;
+
+        let rt = runtime();
+        rt.lua().globals().set("test_path", path.as_str())?;
+
+        rt.lua()
+            .load(
+                r#"
+                local buf = iota.load_buffer(test_path)
+                assert(buf:is_lossy_load())
+                local ok, err = pcall(function() buf:save() end)
+                assert(not ok, "expected save to refuse lossy load")
+                assert(string.find(tostring(err), "lossy decoding"),
+                    "error should mention lossy decoding: " .. tostring(err))
+
+                buf:acknowledge_lossy_load()
+                assert(not buf:is_lossy_load())
+                buf:save()
+            "#,
+            )
+            .exec_async()
+            .await
     }
 }

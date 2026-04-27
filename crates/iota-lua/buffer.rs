@@ -1,4 +1,4 @@
-use iota_core::{buffer::BufferId, editor::EditorState};
+use iota_core::{buffer::BufferId, editor::EditorState, encoding, error::Error as CoreError, io};
 use mlua::UserData;
 
 use super::error::LuaResultExt;
@@ -11,6 +11,10 @@ pub struct BufferHandle {
 impl BufferHandle {
     pub(crate) fn new(id: BufferId) -> Self {
         Self { id }
+    }
+
+    pub(crate) fn id(&self) -> BufferId {
+        self.id
     }
 
     /// Borrow the buffer immutably and pass it to `f`.
@@ -122,6 +126,52 @@ impl UserData for BufferHandle {
 
         methods.add_method("is_modified", |lua, this, ()| {
             this.with_buffer(lua, |buf| Ok(buf.is_modified()))
+        });
+
+        methods.add_method("acknowledge_lossy_load", |lua, this, ()| {
+            this.with_buffer_mut(lua, |buf| {
+                buf.acknowledge_lossy_load();
+                Ok(())
+            })
+        });
+
+        methods.add_method("is_lossy_load", |lua, this, ()| {
+            this.with_buffer(lua, |buf| Ok(buf.is_lossy_load()))
+        });
+
+        methods.add_async_method("save", |lua, this, ()| {
+            let id = this.id();
+            async move {
+                let (path, bytes) = {
+                    let state = lua
+                        .app_data_ref::<EditorState>()
+                        .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+                    let buf = state
+                        .buffer(id)
+                        .ok_or_else(|| mlua::Error::external("buffer closed"))?;
+                    if buf.is_lossy_load() {
+                        return Err(mlua::Error::external(CoreError::LossyLoadNotAcknowledged));
+                    }
+                    let path = buf
+                        .file_path()
+                        .ok_or_else(|| mlua::Error::external(CoreError::NoFilePath))?
+                        .to_owned();
+                    let bytes = encoding::encode(&buf.text(), buf.encoding());
+                    (path, bytes)
+                };
+
+                io::write_atomic(&path, bytes)
+                    .await
+                    .map_err(mlua::Error::external)?;
+
+                let mut state = lua
+                    .app_data_mut::<EditorState>()
+                    .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+                if let Some(buf) = state.buffer_mut(id) {
+                    buf.set_modified(false);
+                }
+                Ok(())
+            }
         });
     }
 }

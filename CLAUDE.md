@@ -2,9 +2,11 @@
 
 ## What Is Iota?
 
-Iota is a modern, extensible text editor written in Rust with Lua scripting. It draws inspiration from Emacs's philosophy of deep customizability while deliberately avoiding Emacs's architectural mistakes. Iota is not a fork or reimplementation of any existing editor — it is a new editor built from first principles.
+Iota is a modern, extensible text editor written in Rust with Lua scripting. It is inspired by Emacs's philosophy of deep customizability while deliberately avoiding Emacs's architectural mistakes. Iota is not a fork, reimplementation, or successor of any existing editor — it is a new editor with its own identity that happens to share a customization philosophy with Emacs.
 
 The name "iota" reflects the project's ambition: something small that makes a meaningful difference.
+
+**A note on positioning.** Iota should not be pitched as an "Emacs successor." That framing sets an expectation the editor cannot meet for years — people hear "successor" and ask about org-mode, tramp, dired, gnus, magit, and decades of accumulated elisp. Iota is its own thing. Internal documentation can reference Emacs inspiration; public framing should describe iota on its own terms.
 
 ## Project Goals
 
@@ -12,7 +14,7 @@ The name "iota" reflects the project's ambition: something small that makes a me
 
 2. **Async-first, never blocking.** User input is never blocked by background operations. The architecture distinguishes between an "interactive domain" (keystroke processing, cursor movement — microsecond responses, runs synchronously) and a "background domain" (syntax highlighting, LSP, formatting — tolerates millisecond delays, runs asynchronously). Lua uses coroutines for async operations, not callbacks or promises.
 
-3. **Client/server from day one.** The editor core (server) knows nothing about rendering or input. Clients send raw input events; the server interprets them through the Lua keybinding layer and responds with state changes. This separation is structural, not optional — even the terminal UI is a client communicating over the protocol. Initially the client and server may share a process, but the protocol boundary exists from the first line of code.
+3. **Client/server from day one.** The editor core (server) knows nothing about rendering or input. Clients send raw input events; the server interprets them through the Lua keybinding layer and responds with state changes. This separation is structural, not optional — even the terminal UI is a client communicating over the protocol. Initially the client and server may share a process, but the protocol boundary exists from the first line of code. See "Protocol Discipline" below for the rules that keep this true.
 
 4. **Structurally aware.** Tree-sitter is a first-class citizen, not a bolted-on feature. The syntax tree is the primary model for understanding code structure, enabling structural navigation, smart selection, and syntax-aware editing operations.
 
@@ -102,8 +104,23 @@ iota/
 │   └── emacs/                  # Emacs keybinding package
 │       └── init.lua
 ├── docs/
+│   ├── multiple-cursor-semantics.md   # Behavior of cursors × operators × LSP × undo
+│   ├── lua-stdlib-design.md           # Lua API surface design notes
+│   └── protocol.md                    # Protocol definition and versioning
 └── tests/
 ```
+
+## Protocol Discipline
+
+The client/server split is structural, not aspirational. Maintaining it cheaply depends on rules that must hold from the first commit, even while client and server live in the same process.
+
+**Rule 1: No `iota-core` type appears in any client-facing API.** Clients see only types defined in `iota-protocol`. If the TUI needs buffer content to render, it receives protocol messages carrying serializable representations — never `&Buffer`, never `BufferId` as a `SlotMap` key, never `ropey::RopeSlice`. The transport may be a Rust channel during in-process development, but the types on the wire are protocol types.
+
+**Rule 2: The TUI links against `iota-protocol` and the transport abstraction, never against `iota-core`.** This is enforced at the crate dependency level in `Cargo.toml`. If the TUI needs something from the core, the protocol gains a message for it.
+
+**Rule 3: In-process mode is a transport, not a shortcut.** The server still owns all state. The client still sends events and receives notifications. The only difference from out-of-process mode is that messages travel through an in-memory channel instead of a socket.
+
+If these rules are maintained during Phases 1–3, extracting the server to its own process in Phase 4 is swapping the transport. If they are violated, Phase 4 is a partial rewrite. This is the single most expensive architectural mistake to make in this project.
 
 ## Rust/Lua Boundary
 
@@ -167,6 +184,32 @@ local matches = buffer:find(query)
 ```
 
 **Rust-backed cursors:** For iterating over large datasets without crossing the boundary per element.
+
+### Boundary Cost Is Real
+
+Every keystroke in an unextended iota still pays a boundary cost: input event → Rust → Lua dispatch → Lua keymap resolution → Lua command → Rust primitive. That is fine for a single cursor at 60fps. It may not be fine for 50 multi-cursors editing a large file, or for keyrepeat rates that exceed Lua dispatch throughput.
+
+The plan is to let this be a Phase 5 profiling question, not an up-front optimization. But the contingency plans are named here so they exist before the problem does:
+
+- **Compiled keychord tries.** The resolution of a keychord sequence to a command can be cached in Rust after the first traversal.
+- **Inline hot commands.** Movement and insertion are small, frequent, and structurally uniform. If dispatch dominates profile traces, a short allowlist of commands can execute directly in Rust with Lua-facing hooks preserved.
+- **Dual dispatch path.** A fast path for the common case (single cursor, unextended command, no `when` predicates) and a general path for the rest.
+
+The two-domain model already accepts that microsecond latency matters interactively. If profiling shows the Lua dispatch path cannot hit that budget, the solution is architectural, not best-effort optimization.
+
+## Interactive ↔ Background Handoff
+
+The two-domain model is clean on paper and slippery in practice. Any data accessed from the synchronous interactive path cannot be behind an async lock, and any data produced by async background tasks has to reach the interactive path without blocking it.
+
+The approved patterns for crossing the boundary:
+
+**Snapshot hand-off.** The background task builds its result in isolated memory, then hands ownership across via a non-blocking channel (`crossbeam` or `tokio::sync::mpsc`). The interactive path drains the channel on each tick and applies updates. Diagnostics, completion candidates, and tree-sitter highlight updates all follow this pattern.
+
+**Versioned state.** The interactive path reads a `parking_lot::RwLock<Arc<State>>`. Background tasks clone the `Arc`, compute against the snapshot, and `store` a new `Arc` on completion. Readers never block writers; stale reads are tolerated because the interactive path reads once per tick.
+
+**Cancellation tokens, not interrupts.** Background tasks hold a cancellation token. User actions that invalidate in-flight work (typing during completion, moving during LSP hover) flip the token; the background task checks it at yield points and exits cleanly. No thread joins, no blocking.
+
+**Forbidden:** holding any lock across an `.await` boundary (enforced by the `await_holding_lock` lint), using async mutexes, blocking on a channel from the interactive path, or sharing mutable state between domains by reference.
 
 ## Key Design Decisions
 
@@ -272,6 +315,13 @@ These primitives support vim emulation, Emacs-style editing, kakoune-style selec
 
 The command model assumes "a list of cursors, usually with one element." Operators and motions operate over all active cursors. This is a Phase 1 design decision to avoid painful retrofitting.
 
+**This decision has tendrils that must be designed, not discovered.** See `docs/multiple-cursor-semantics.md` for the authoritative behavior specification, which must exist before Phase 2 begins. That document resolves:
+
+- **Undo with multiple cursors.** Undo restores cursor state, which for N cursors is a set of (position, anchor, direction, selection type) tuples. The undo tree node carries this state.
+- **Edit ordering.** When N cursors perform edits, the edits must be applied in an order (typically reverse positional) that keeps subsequent positions valid. The core applies this normalization; Lua commands operate against a logical "before" state.
+- **LSP interactions.** LSP has no concept of multiple cursors. Each LSP operation has a documented multi-cursor policy: `goto_definition` acts on the primary cursor only; `rename` operates over all cursors with disambiguation; `hover` follows the primary cursor; `format` ignores cursors and acts on the buffer. Policies live in the LSP mode, not scattered across commands.
+- **Operator-motion-count combinatorics.** `3d2w` with 5 cursors runs the operator once per cursor, each with the same count. `.` with N cursors replays the last operation per cursor. Dangerous combinations (e.g., `.` across a file with 1000 active cursors) prompt before executing if the resulting edit set exceeds a configurable threshold.
+
 ### 8. Client/Server Protocol
 
 Clients send raw input events:
@@ -295,6 +345,8 @@ Global defaults → Workspace/project settings → Mode settings → Buffer-loca
 
 The workspace level exists in the hierarchy from the start, even before full workspace management is implemented. In the initial release, there is one implicit workspace.
 
+**Plurality is a test requirement, not an aspiration.** The settings API must support multiple workspaces in Phase 1 even though only one is addressable from the UI until Phase 11. A `#[ignore]`d test that creates two workspaces, sets conflicting settings in each, and verifies resolution lives in the test suite from Phase 1 onward. When it is un-ignored in Phase 11, it must pass without API changes. If it would require API changes, the API was wrong and it's cheaper to fix it now.
+
 ### 10. Buffer Abstraction Layer
 
 Buffers use `ropey` internally but are wrapped in an abstraction layer. This allows the backing implementation to change in the future (e.g., to a CRDT-backed structure for collaborative editing) without rewriting the Lua-facing API.
@@ -307,7 +359,13 @@ Iota works in UTF-8 internally (ropey is UTF-8 native). On file open:
 - Preserve original encoding as buffer metadata
 - Transcode back to original encoding on save
 
-Files with invalid byte sequences open with replacement characters and a warning. A future hex/binary mode is aspirational.
+**Files with invalid byte sequences do not silently round-trip lossy transformations.** On load, invalid bytes are replaced with U+FFFD and the buffer is marked with a `lossy_load` flag and a warning is displayed. Saving a `lossy_load` buffer is refused until the user either:
+
+1. Acknowledges the transformation via an explicit command (`buffer.acknowledge_lossy_load()`), after which the save writes the UTF-8 content transcoded back to the original encoding, or
+2. Chooses an explicit encoding override (save as UTF-8, save as another encoding), or
+3. Discards the buffer.
+
+A future hex/binary mode for files that cannot be represented as text at all is aspirational. The policy above applies to files that are *mostly* text with some invalid bytes — the common case that bites when unhandled.
 
 ### 12. Error Handling Strategy
 
@@ -341,6 +399,7 @@ Pure Lua. The user's `init.lua` is the entry point for all configuration. No TOM
 | File watching   | notify                          |
 | Stable IDs      | slotmap                         |
 | Sync primitives | parking_lot (replaces std Mutex/RwLock) |
+| Channels        | crossbeam (for sync paths), tokio::sync (for async) |
 | Paths           | camino (UTF-8 path types)       |
 | File operations | fs_err (error messages with paths) |
 
@@ -354,7 +413,19 @@ Pure Lua. The user's `init.lua` is the entry point for all configuration. No TOM
 
 **Property-based tests:** For buffer operations (insert/delete at random positions and sizes should never corrupt state) and undo (any sequence of edits followed by the same number of undos should restore original state).
 
+**Boundary discipline tests:** A CI check that fails if `iota-tui`'s `Cargo.toml` declares a dependency on `iota-core`, or if any protocol message type contains a type from `iota-core`. The client/server split is enforced by the build, not by convention.
+
 **Distribution tests:** When vim/emacs keybinding packages exist, integration tests exercise features through both binding sets to verify parity.
+
+**Forward-compatibility tests:** Tests for features scheduled for later phases live in the suite as `#[ignore]`d tests from the phase where the underlying API exists. Example: a two-workspace settings test from Phase 1 that gets un-ignored in Phase 11. If it stops compiling against the current API, the API changed incompatibly with future plans.
+
+## Reference Extension: Speculative Design Artifact
+
+Before the Lua-facing API is implemented, a speculative extension is written in Lua against the API that is *intended* to exist. This document lives at `docs/reference-extension.md` and serves as the concrete worked example that every API decision is tested against.
+
+The reference extension is a surround-style text object plugin (approximately the scope of vim-surround): adding, changing, and deleting surrounding pairs (quotes, brackets, tags) with motion and text-object integration, dot-repeat support, and a registration mechanism for users to add their own pair types.
+
+If the reference extension cannot be written cleanly against the API design, the API is wrong. Every API change during Phases 1–3 is tested against the reference extension before being merged. The extension does not need to *run* — it needs to *compile under review* as a thought experiment that forces the API surface to justify itself.
 
 ## Code Style
 
@@ -373,6 +444,7 @@ await_holding_invalid_type = "deny"
 await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"
 disallowed_types = "deny"
+disallowed_methods = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
@@ -389,6 +461,8 @@ Each crate inherits these via `[lints] workspace = true`.
 
 - **No `std::sync::Mutex` or `std::sync::RwLock`** — use `parking_lot::Mutex` / `parking_lot::RwLock` for better performance and features.
 - **No `tokio::sync::Mutex` or `tokio::sync::RwLock`** — async locks are forbidden. Use channels and message passing instead.
+- **No `std::sync::mpsc`** — use `crossbeam` channels (sync contexts) or `tokio::sync::mpsc` (async contexts).
+- **No `std::rc::Rc` or `std::cell::RefCell` in core/server crates** — these types are !Send and prevent moving data across thread boundaries, which is a footgun given the two-domain model. `Arc` and `parking_lot::Mutex`/`RwLock` cover the equivalent use cases. `iota-tui` and other single-threaded client crates may use `Rc`/`RefCell` where appropriate.
 - **No `std::path::Path` or `std::path::PathBuf`** — use `camino::Utf8Path` / `camino::Utf8PathBuf` for UTF-8 paths.
 - **No `std::fs` methods** (`read_to_string`, `write`, `read`, `read_dir`, `create_dir`, `create_dir_all`, `remove_file`, `remove_dir`, `remove_dir_all`, `copy`, `rename`, `metadata`, `symlink_metadata`, `canonicalize`, `hard_link`, `soft_link`, `File::open`, `File::create`, `OpenOptions`) — use `fs_err` equivalents so error messages contain file paths.
 - **No `std::thread::sleep`** — use `tokio::time::sleep` to avoid blocking the runtime.
@@ -405,6 +479,15 @@ Each crate inherits these via `[lints] workspace = true`.
 - Consistent patterns for defining commands, modes, keybindings
 - Document all public API functions
 
+## Open Design Questions (Resolve Before Phase 1)
+
+These questions must be resolved before writing production Rust code. They are tracked here rather than in the project plan because they shape the API surface rather than the implementation schedule.
+
+- **Lua standard library design.** What modules exist? What are the naming conventions? How do errors propagate across the Rust/Lua boundary? See `docs/lua-stdlib-design.md`. This determines the API surface every third-party extension will be written against. Getting it wrong means a painful breaking change or a painful legacy burden.
+- **LuaJIT vs Lua 5.4.** `mlua` supports both. LuaJIT is faster but stuck on 5.1 semantics; 5.4 has integers, better scoping, and active maintenance. Decide before Phase 1.
+- **Protocol: notification-only or hybrid.** Some operations may need request/response semantics (e.g., "give me completions at this position"). Decide whether the protocol is purely notification-based with a request-id correlation pattern, or allows explicit request/response.
+- **Undo boundary policy.** What constitutes an undo boundary — per-keystroke, per-command, per-pause-in-typing? Configurable via Lua, but the default must be chosen.
+
 ## Architecture Decision Log
 
 | Decision | Choice | Rationale |
@@ -420,6 +503,8 @@ Each crate inherits these via `[lints] workspace = true`.
 | IPC serialization | MessagePack | Compact, fast, cross-language. Follows Neovim precedent. |
 | Configuration format | Pure Lua | One language for everything. No TOML/YAML layer. |
 | Default keybindings | Minimal base set | Ships usable out of box. Vim/Emacs are opt-in packages, not imposed defaults. |
-| Multiple cursors | Designed from Phase 1 | Command model assumes cursor list. Retrofitting is prohibitively expensive. |
-| Encoding | UTF-8 internal, transcode on I/O | Matches ropey. Original encoding preserved as metadata. |
+| Multiple cursors | Designed from Phase 1, semantics spec'd in docs/ | Command model assumes cursor list. Retrofitting is prohibitively expensive. Semantics are non-obvious and must be documented before implementation. |
+| Encoding | UTF-8 internal, transcode on I/O, lossy-load flag | Matches ropey. Original encoding preserved as metadata. Lossy loads cannot save silently. |
 | Error handling | Catch at dispatch boundary | No Lua error crashes the editor. Hooks error-isolated. Debug flag for tracebacks. |
+| Protocol discipline | Crate-level enforcement | TUI cannot depend on core. Protocol types on the wire even in-process. Phase 4 becomes a transport swap instead of a rewrite. |
+| Boundary cost mitigation | Profile in Phase 5, contingencies named up front | Lua dispatch has a per-keystroke cost. Compiled tries, inlined hot commands, and dual dispatch paths are pre-authorized responses if profiling demands them. |

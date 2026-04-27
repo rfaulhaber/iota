@@ -2,6 +2,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use ropey::Rope;
 use slotmap::new_key_type;
 
+use crate::encoding::Encoding;
 use crate::error::{Error, Result};
 
 new_key_type! {
@@ -14,6 +15,11 @@ pub struct Buffer {
     rope: Rope,
     file_path: Option<Utf8PathBuf>,
     modified: bool,
+    encoding: Encoding,
+    /// Set when the buffer was loaded from a file containing invalid byte
+    /// sequences for its encoding. Save is refused while this flag is true
+    /// so we don't silently round-trip lossy transformations.
+    lossy_load: bool,
 }
 
 impl Default for Buffer {
@@ -22,6 +28,8 @@ impl Default for Buffer {
             rope: Rope::new(),
             file_path: None,
             modified: false,
+            encoding: Encoding::default(),
+            lossy_load: false,
         }
     }
 }
@@ -32,6 +40,8 @@ impl From<&str> for Buffer {
             rope: Rope::from_str(text),
             file_path: None,
             modified: false,
+            encoding: Encoding::default(),
+            lossy_load: false,
         }
     }
 }
@@ -242,6 +252,48 @@ impl Buffer {
 
     pub fn set_modified(&mut self, modified: bool) {
         self.modified = modified;
+    }
+
+    pub fn encoding(&self) -> Encoding {
+        self.encoding
+    }
+
+    /// Override the buffer's encoding (e.g. user picks "save as UTF-8").
+    pub fn set_encoding(&mut self, encoding: Encoding) {
+        self.encoding = encoding;
+    }
+
+    /// Whether the buffer was loaded with lossy decoding.
+    ///
+    /// Save will refuse while this is true. Call
+    /// [`acknowledge_lossy_load`](Self::acknowledge_lossy_load) once the
+    /// user has accepted that saving will not preserve the original bytes.
+    pub fn is_lossy_load(&self) -> bool {
+        self.lossy_load
+    }
+
+    /// Clear the `lossy_load` flag, allowing save to proceed.
+    pub fn acknowledge_lossy_load(&mut self) {
+        self.lossy_load = false;
+    }
+
+    /// Construct a freshly loaded buffer.
+    ///
+    /// Used by `io::load_buffer`; not intended for general callers. Sets
+    /// `modified = false` because newly loaded content matches disk.
+    pub fn from_loaded(
+        text: &str,
+        file_path: Option<Utf8PathBuf>,
+        encoding: Encoding,
+        lossy_load: bool,
+    ) -> Self {
+        Self {
+            rope: Rope::from_str(text),
+            file_path,
+            modified: false,
+            encoding,
+            lossy_load,
+        }
     }
 }
 
@@ -575,6 +627,43 @@ mod tests {
         assert!(buf.is_modified());
         buf.set_modified(false);
         assert!(!buf.is_modified());
+    }
+
+    #[test]
+    fn default_encoding_is_utf8() {
+        let buf = Buffer::new();
+        assert_eq!(buf.encoding(), Encoding::Utf8);
+        assert!(!buf.is_lossy_load());
+    }
+
+    #[test]
+    fn set_encoding_changes_value() {
+        let mut buf = Buffer::new();
+        buf.set_encoding(Encoding::Utf8Bom);
+        assert_eq!(buf.encoding(), Encoding::Utf8Bom);
+    }
+
+    #[test]
+    fn from_loaded_sets_metadata_and_clean_modified() {
+        let buf = Buffer::from_loaded(
+            "hello",
+            Some(Utf8PathBuf::from("/tmp/x.txt")),
+            Encoding::Utf8Bom,
+            true,
+        );
+        assert_eq!(buf.text(), "hello");
+        assert_eq!(buf.encoding(), Encoding::Utf8Bom);
+        assert_eq!(buf.file_path(), Some(Utf8Path::new("/tmp/x.txt")));
+        assert!(buf.is_lossy_load());
+        assert!(!buf.is_modified());
+    }
+
+    #[test]
+    fn acknowledge_lossy_load_clears_flag() {
+        let mut buf = Buffer::from_loaded("x", None, Encoding::Utf8, true);
+        assert!(buf.is_lossy_load());
+        buf.acknowledge_lossy_load();
+        assert!(!buf.is_lossy_load());
     }
 
     #[test]

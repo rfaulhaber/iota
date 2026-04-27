@@ -26,6 +26,15 @@ pub enum Error {
     #[error("cannot remove the last cursor")]
     LastCursor,
 
+    #[error("buffer has no associated file path; cannot save")]
+    NoFilePath,
+
+    #[error(
+        "buffer was loaded with lossy decoding; \
+         call acknowledge_lossy_load() before saving"
+    )]
+    LossyLoadNotAcknowledged,
+
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
