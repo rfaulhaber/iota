@@ -1,5 +1,5 @@
 {
-  description = "Rust flake template using rust-overlay and flake-parts.";
+  description = "iota: a new text editor";
 
   inputs = {
     flake-parts.url = "github:hercules-ci/flake-parts";
@@ -15,14 +15,14 @@
     flake-parts,
     ...
   }: let
-    projectName = "iota";
+    cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+    projectName = cargoToml.package.name;
   in
     flake-parts.lib.mkFlake {inherit inputs;} {
       imports = [];
       flake.overlays.rustOverlay = inputs.rust-overlay.overlays.default;
       systems = [
         "x86_64-linux"
-        "x86_64-darwin"
         "aarch64-darwin"
         "aarch64-linux"
       ];
@@ -47,7 +47,7 @@
         packages = {
           ${projectName} = pkgs.rustPlatform.buildRustPackage {
             pname = projectName;
-            version = let file = builtins.readFile ./Cargo.toml |> builtins.fromTOML; in file.package.version;
+            version = cargoToml.package.version;
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
           };
@@ -55,12 +55,11 @@
         };
 
         devShells.default = pkgs.mkShell {
-          nativeBuildInputs = with pkgs; [pkg-config];
           packages = with pkgs; [
-            rust-bin.stable.latest.default
-            clippy
+            (rust-bin.fromRustupToolchainFile ./rust-toolchain.toml)
             rust-analyzer
             cargo-nextest
+            cargo-release
           ];
         };
       };
