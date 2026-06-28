@@ -5,6 +5,7 @@ pub mod editor;
 pub mod encoding;
 pub mod error;
 pub mod io;
+pub mod mark;
 pub mod region;
 pub mod textstore;
 pub mod undo;

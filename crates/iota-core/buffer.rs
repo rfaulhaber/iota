@@ -4,6 +4,7 @@ use slotmap::new_key_type;
 use crate::edit::{AppliedEdits, Edit, EditOp};
 use crate::encoding::Encoding;
 use crate::error::{Error, Result};
+use crate::mark::{Bias, MarkId, MarkStore};
 use crate::textstore::{RopeyStore, TextStore};
 
 new_key_type! {
@@ -24,6 +25,9 @@ pub struct Buffer {
     store: Box<dyn TextStore>,
     /// Monotonically increasing version, bumped once per applied batch (§2.3).
     version: u64,
+    /// Marks remapped on every applied batch; the foundation for cursors,
+    /// saved positions, and scroll anchors (§4.3).
+    marks: MarkStore,
     file_path: Option<Utf8PathBuf>,
     modified: bool,
     encoding: Encoding,
@@ -38,6 +42,7 @@ impl Default for Buffer {
         Self {
             store: Box::new(RopeyStore::new()),
             version: 0,
+            marks: MarkStore::new(),
             file_path: None,
             modified: false,
             encoding: Encoding::default(),
@@ -51,6 +56,7 @@ impl From<&str> for Buffer {
         Self {
             store: Box::new(RopeyStore::from_text(text)),
             version: 0,
+            marks: MarkStore::new(),
             file_path: None,
             modified: false,
             encoding: Encoding::default(),
@@ -131,6 +137,7 @@ impl Buffer {
         }
 
         if !changes.is_empty() {
+            self.marks.remap(&changes);
             self.version += 1;
             self.modified = true;
         }
@@ -353,6 +360,59 @@ impl Buffer {
         self.version
     }
 
+    // ── Marks ────────────────────────────────────────────────────────
+
+    /// Create a mark at byte offset `offset` with the given gravity.
+    ///
+    /// The mark's offset is then maintained automatically across every applied
+    /// edit batch (§4.3). The offset must be in bounds and on a character
+    /// boundary.
+    pub fn create_mark(&mut self, offset: usize, bias: Bias) -> Result<MarkId> {
+        self.validate_offset(offset)?;
+        Ok(self.marks.insert(offset, bias))
+    }
+
+    /// Resolve a mark to its current byte offset, or `None` if it was removed.
+    pub fn mark_offset(&self, id: MarkId) -> Option<usize> {
+        self.marks.offset(id)
+    }
+
+    /// The gravity of a mark, or `None` if it was removed.
+    pub fn mark_bias(&self, id: MarkId) -> Option<Bias> {
+        self.marks.bias(id)
+    }
+
+    /// Move a mark to a new offset (validated as for [`create_mark`](Buffer::create_mark)).
+    ///
+    /// Returns `Ok(false)` if the mark was already removed.
+    pub fn set_mark(&mut self, id: MarkId, offset: usize) -> Result<bool> {
+        self.validate_offset(offset)?;
+        Ok(self.marks.set_offset(id, offset))
+    }
+
+    /// Remove a mark, returning its last offset.
+    pub fn remove_mark(&mut self, id: MarkId) -> Option<usize> {
+        self.marks.remove(id)
+    }
+
+    /// Number of live marks in this buffer.
+    pub fn mark_count(&self) -> usize {
+        self.marks.len()
+    }
+
+    /// Validate that `offset` is a usable mark/position: in bounds and on a
+    /// character boundary.
+    fn validate_offset(&self, offset: usize) -> Result<()> {
+        let len = self.store.len_bytes();
+        if offset > len {
+            return Err(Error::OffsetOutOfBounds { offset, len });
+        }
+        if !self.store.is_char_boundary(offset) {
+            return Err(Error::NotCharBoundary { offset });
+        }
+        Ok(())
+    }
+
     pub fn file_path(&self) -> Option<&Utf8Path> {
         self.file_path.as_deref()
     }
@@ -405,6 +465,7 @@ impl Buffer {
         Self {
             store: Box::new(RopeyStore::from_text(text)),
             version: 0,
+            marks: MarkStore::new(),
             file_path,
             modified: false,
             encoding,
@@ -893,5 +954,131 @@ mod tests {
     fn line_to_byte_out_of_bounds() {
         let buf = Buffer::from("hello");
         assert!(buf.line_to_byte(1).is_err());
+    }
+
+    // ── Marks ────────────────────────────────────────────────────────
+
+    #[test]
+    fn create_mark_validates() {
+        let mut buf = Buffer::from("café"); // len_bytes 5
+        assert!(matches!(
+            buf.create_mark(9, Bias::Before).unwrap_err(),
+            Error::OffsetOutOfBounds { offset: 9, len: 5 }
+        ));
+        // byte 4 is mid-'é'
+        assert!(matches!(
+            buf.create_mark(4, Bias::Before).unwrap_err(),
+            Error::NotCharBoundary { offset: 4 }
+        ));
+        assert_eq!(buf.mark_count(), 0);
+    }
+
+    #[test]
+    fn mark_remaps_through_insert() {
+        let mut buf = Buffer::from("hello world");
+        let m = buf.create_mark(6, Bias::Before).unwrap(); // start of "world"
+        buf.insert(0, ">>").unwrap();
+        assert_eq!(buf.mark_offset(m), Some(8));
+        assert_eq!(buf.text(), ">>hello world");
+    }
+
+    #[test]
+    fn mark_remaps_through_delete() {
+        let mut buf = Buffer::from("hello world");
+        let m = buf.create_mark(6, Bias::Before).unwrap();
+        buf.delete(0, 6).unwrap(); // remove "hello "
+        assert_eq!(buf.mark_offset(m), Some(0));
+        assert_eq!(buf.text(), "world");
+    }
+
+    #[test]
+    fn mark_bias_at_insertion_point() {
+        let mut buf = Buffer::from("ab");
+        let before = buf.create_mark(1, Bias::Before).unwrap();
+        let after = buf.create_mark(1, Bias::After).unwrap();
+        buf.insert(1, "XY").unwrap();
+        assert_eq!(buf.mark_offset(before), Some(1)); // stays left
+        assert_eq!(buf.mark_offset(after), Some(3)); // rides right
+    }
+
+    #[test]
+    fn mark_clamps_into_deletion() {
+        let mut buf = Buffer::from("hello world");
+        let m = buf.create_mark(8, Bias::Before).unwrap(); // inside "world"
+        buf.delete(6, 11).unwrap(); // remove "world"
+        assert_eq!(buf.mark_offset(m), Some(6));
+    }
+
+    #[test]
+    fn removed_mark_resolves_to_none() {
+        let mut buf = Buffer::from("hello");
+        let m = buf.create_mark(2, Bias::Before).unwrap();
+        assert_eq!(buf.remove_mark(m), Some(2));
+        assert_eq!(buf.mark_offset(m), None);
+        assert_eq!(buf.mark_count(), 0);
+    }
+
+    /// Invariant #5: after an arbitrary sequence of edits, every mark resolves
+    /// to a valid in-bounds offset on a character boundary.
+    #[test]
+    fn marks_never_dangle_under_random_edits() {
+        // Deterministic LCG keeps this reproducible across CI runs.
+        fn next(seed: &mut u64) -> usize {
+            *seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (*seed >> 33) as usize
+        }
+        // Snap a byte index down to the nearest character boundary.
+        fn snap(text: &str, b: usize) -> usize {
+            let mut b = b.min(text.len());
+            while !text.is_char_boundary(b) {
+                b -= 1;
+            }
+            b
+        }
+
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut buf = Buffer::from("the quick brown fox\njumps over\nthe café\n");
+
+        let mut ids = Vec::new();
+        {
+            let text = buf.text();
+            for k in 0..16usize {
+                let off = snap(&text, next(&mut seed) % (text.len() + 1));
+                let bias = if k.is_multiple_of(2) {
+                    Bias::Before
+                } else {
+                    Bias::After
+                };
+                ids.push(buf.create_mark(off, bias).unwrap());
+            }
+        }
+
+        for _ in 0..500 {
+            let text = buf.text();
+            let len = text.len();
+            if len > 0 && next(&mut seed).is_multiple_of(2) {
+                let a = snap(&text, next(&mut seed) % (len + 1));
+                let b = snap(&text, next(&mut seed) % (len + 1));
+                let (start, end) = if a <= b { (a, b) } else { (b, a) };
+                buf.delete(start, end).unwrap();
+            } else {
+                let at = snap(&text, next(&mut seed) % (len + 1));
+                // Mix in a multibyte char to exercise boundary handling.
+                buf.insert(at, "xé").unwrap();
+            }
+
+            let text = buf.text();
+            let len = text.len();
+            for &id in &ids {
+                let off = buf.mark_offset(id).unwrap();
+                assert!(off <= len, "mark {off} past end {len}");
+                assert!(
+                    text.is_char_boundary(off),
+                    "mark {off} not on a char boundary"
+                );
+            }
+        }
     }
 }

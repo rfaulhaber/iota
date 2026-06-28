@@ -72,17 +72,26 @@ later feed marks + undo + tree-sitter + protocol.
 - [ ] Not yet wired to undo recording or mark remapping — that is D4/D6, which
       consume `AppliedEdits`.
 
-### D4 — Marks (OPEN: align code to design)
+### D4 — Marks (LARGELY RESOLVED 2026-06-28; cursor rebuild moved to D5)
 
-`DESIGN.md` §4.3 / §3.1: cursors are `(anchor: Mark, head: Mark)`; marks are
-Rust-side positions remapped on every applied batch, and underpin cursors,
-saved positions, demoted-coroutine captures, and scroll anchors. **No mark
-system exists.** `Cursor` is a bare `usize` position + optional `usize` anchor.
+`DESIGN.md` §4.3 / §3.1: marks are Rust-side positions remapped on every
+applied batch, underpinning cursors, saved positions, demoted-coroutine
+captures, and scroll anchors.
 
-- [ ] Per-buffer ordered mark store with before/after bias; O(marks affected)
-      remap per batch (driven by D3's `AppliedEdits`).
-- [ ] Rebuild `Cursor` on marks.
-- [ ] Property test: marks never dangle after arbitrary edits (invariant #5).
+- [x] Per-buffer mark store (`crates/iota-core/mark.rs`) with before/after
+      bias; remapped from D3's `AppliedEdits.changes` inside `Buffer::apply`.
+      `Buffer` exposes `create_mark`/`mark_offset`/`set_mark`/`remove_mark`.
+- [x] Property test: marks never dangle after arbitrary edits (invariant #5) —
+      a deterministic LCG fuzz over insert/delete with multibyte text asserts
+      every mark stays in bounds and on a character boundary.
+- [ ] Rebuild `Cursor` on marks — moved to D5. A cursor's anchor/head are marks
+      *in the buffer its view points at*, so this belongs with the introduction
+      of views (a cursor can't resolve without a buffer's mark store, and the
+      cursor set's home is a `View`).
+- [ ] Perf: remap is O(marks × changes); an offset-ordered index would make it
+      O(marks affected). Deferred (DESIGN §4.3) — correctness first.
+- [ ] Consider migrating the invariant test to `proptest` for shrinking (the
+      deterministic LCG covers the invariant today without a new dependency).
 
 ### D5 — View / Workspace / Client entities (OPEN: align code to design)
 
@@ -93,6 +102,9 @@ cursor/view ownership model has nowhere to live.
 
 - [ ] Add `View` (viewport into one `BufferId` + cursor list + scroll +
       view-local highlights). Cursors move from "floating" into views.
+- [ ] Rebuild `Cursor` on marks (carried over from D4): anchor/head become
+      `MarkId`s in the view's buffer, so cursors remap for free across edits
+      from other views (§3.1).
 - [ ] Add `Workspace` (settings scope + buffer membership) — plural API from
       Phase 1 even with one implicit instance.
 - [ ] Add `ClientConn` when the protocol lands (Phase 1 skeleton / Phase 4).
