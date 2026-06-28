@@ -1,4 +1,4 @@
-/// A normalized range of char offsets in a buffer.
+/// A normalized range of byte offsets in a buffer.
 ///
 /// `start` is always `<= end`. To represent directionality (e.g. which end the
 /// cursor sits on), use [`Cursor`](crate::cursor::Cursor) with a selection anchor.
@@ -9,7 +9,7 @@ pub struct Region {
 }
 
 impl Region {
-    /// Create a region from two char offsets. If `a > b`, they are swapped
+    /// Create a region from two byte offsets. If `a > b`, they are swapped
     /// so that `start <= end`.
     pub fn new(a: usize, b: usize) -> Self {
         if a <= b {
@@ -43,7 +43,7 @@ impl Region {
         self.start == self.end
     }
 
-    /// Whether the given char offset falls within `start..end` (exclusive end).
+    /// Whether the given byte offset falls within `start..end` (exclusive end).
     pub fn contains(&self, offset: usize) -> bool {
         offset >= self.start && offset < self.end
     }

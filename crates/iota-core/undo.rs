@@ -1,42 +1,9 @@
-/// A single atomic buffer operation that can be recorded and reversed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Edit {
-    /// Text was inserted at the given char offset.
-    Insert { pos: usize, text: String },
-    /// Text was deleted starting at the given char offset.
-    /// The stored text is what was removed (needed to reverse the deletion).
-    Delete { pos: usize, text: String },
-}
+//! Tree-structured undo over [`Edit`] changes (byte offsets).
+//!
+//! The recorded-change type lives in [`crate::edit`]; this module is the
+//! history structure that stores, inverts, and navigates batches of them.
 
-impl Edit {
-    /// Return the operation that reverses this edit.
-    pub fn inverse(&self) -> Edit {
-        match self {
-            Edit::Insert { pos, text } => Edit::Delete {
-                pos: *pos,
-                text: text.clone(),
-            },
-            Edit::Delete { pos, text } => Edit::Insert {
-                pos: *pos,
-                text: text.clone(),
-            },
-        }
-    }
-
-    /// The char offset where this edit takes effect.
-    pub fn pos(&self) -> usize {
-        match self {
-            Edit::Insert { pos, .. } | Edit::Delete { pos, .. } => *pos,
-        }
-    }
-
-    /// The text involved in this edit.
-    pub fn text(&self) -> &str {
-        match self {
-            Edit::Insert { text, .. } | Edit::Delete { text, .. } => text,
-        }
-    }
-}
+pub use crate::edit::Edit;
 
 // ── Tree internals ──────────────────────────────────────────────────
 
@@ -305,26 +272,15 @@ mod tests {
 
     /// Apply a sequence of edits to a `String`, simulating buffer operations.
     ///
-    /// Uses char offsets (matching the `Edit` semantics) rather than byte
-    /// offsets.
+    /// Positions are byte offsets, matching the `Edit` semantics.
     fn apply_edits(buf: &mut String, edits: &[Edit]) {
         for edit in edits {
             match edit {
                 Edit::Insert { pos, text } => {
-                    let byte_pos = buf
-                        .char_indices()
-                        .nth(*pos)
-                        .map(|(i, _)| i)
-                        .unwrap_or(buf.len());
-                    buf.insert_str(byte_pos, text);
+                    buf.insert_str(*pos, text);
                 }
                 Edit::Delete { pos, text } => {
-                    let byte_start = buf
-                        .char_indices()
-                        .nth(*pos)
-                        .map(|(i, _)| i)
-                        .unwrap_or(buf.len());
-                    buf.replace_range(byte_start..byte_start + text.len(), "");
+                    buf.replace_range(*pos..*pos + text.len(), "");
                 }
             }
         }

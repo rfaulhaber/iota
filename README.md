@@ -40,4 +40,3 @@ cargo test --workspace
 
 A Nix flake provides a dev shell (`nix develop`) and a package build
 (`nix build`).
-</content>

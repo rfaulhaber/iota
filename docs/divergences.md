@@ -29,54 +29,48 @@ architecture, not a vertical slice.
 
 ## Decisions
 
-### D1 — Internal offsets: **byte offsets** (DECIDED 2026-06-28: align code to design)
+### D1 — Internal offsets: **byte offsets** (LARGELY RESOLVED 2026-06-28; property tests pending)
 
-`DESIGN.md` §2.2: "Positions are byte offsets internally." The code uses
-**char offsets** throughout: `Buffer` (insert/delete/slice/char_at and all
-line/col conversion), `Cursor`/`Selection` positions, `Region`, and
-`undo::Edit { pos, text }`.
+`DESIGN.md` §2.2: "Positions are byte offsets internally." The code formerly
+used **char offsets** throughout. Refactored to byte offsets (commit landing
+D1–D3 together). Byte offsets are the universal currency later subsystems
+assume (tree-sitter spans, LSP after one UTF-16 conversion confined to
+`iota-lsp`, the protocol `ViewDelta` column model).
 
-**Decision:** refactor the core to byte offsets to match the design. Byte
-offsets are the universal currency the later subsystems already assume
-(tree-sitter spans, LSP after one UTF-16 conversion confined to `iota-lsp`,
-the protocol `ViewDelta` column model). Char offsets are simpler against
-`ropey` but force char↔byte conversions at every backend edge later.
+- [x] `Buffer`: byte-offset public API; `ropey` char conversion confined to
+      `RopeyStore`. Off-boundary offsets raise `Error::NotCharBoundary`.
+- [x] `Cursor`/`Selection`/`Region`: byte offsets (positions were already
+      `usize`; semantics + docs updated, validated through `Buffer`).
+- [x] `Edit`/`EditOp`: byte offsets (moved to `crate::edit`).
+- [x] Lua `BufferHandle`: `len_bytes`, `byte_to_line`, `byte_to_line_col`,
+      `line_col_to_byte`, `line_to_byte`, `char_at(byte)`; tests updated.
+- [x] Line/col semantics: columns are **byte** columns internally.
+- [ ] Property test: byte/char round-trips and boundary rejection (still
+      example-based; folds into the D4 mark property tests).
 
-**Remediation (a focused, mostly-mechanical refactor):**
-- [ ] `Buffer`: switch the public API to byte offsets; use `ropey`'s
-      `byte_to_char`/`char_to_byte` only at the rope boundary. Keep validation
-      on UTF-8 char boundaries (inserting/deleting mid-codepoint must error).
-- [ ] `Cursor`/`Selection`/`Region`: byte offsets.
-- [ ] `undo::Edit`: byte offsets.
-- [ ] Update the Lua `BufferHandle` methods and their docs/tests (the Lua API
-      is byte-offset too; document `[bytes]` in the eventual stdlib doc).
-- [ ] Re-state line/col semantics: columns are byte columns internally; Lua
-      may expose char or grapheme columns, but that conversion is explicit.
-- [ ] Property test: byte/char round-trips and boundary-rejection.
+### D2 — `TextStore` abstraction (RESOLVED 2026-06-28)
 
-### D2 — `TextStore` abstraction (OPEN: align code to design)
+`DESIGN.md` §2.2 / decision #10: `Buffer` text sits behind a `TextStore` trait
+so a CRDT backend can replace `ropey` without touching the Lua API.
 
-`DESIGN.md` §2.2 / decision #10: `Buffer` text must sit behind a `TextStore`
-trait so a CRDT backend can replace `ropey` without touching the Lua API.
-Current `Buffer` is hardwired to `ropey::Rope`.
+- [x] `trait TextStore` (`crates/iota-core/textstore.rs`) with `RopeyStore` as
+      the only impl; `Buffer` holds `Box<dyn TextStore>`. Normalization,
+      versioning, and overlap resolution live in `Buffer`, not the store, so
+      they are written once rather than per backend.
 
-- [ ] Introduce `trait TextStore` with `RopeyStore` as the only impl; move the
-      rope behind it. Best folded into the D1 refactor (both rewrite `Buffer`'s
-      internals). `apply(&[Edit]) -> AppliedEdits` is the key method (see D3).
+### D3 — Batch apply, `AppliedEdits`, version counter (RESOLVED 2026-06-28)
 
-### D3 — Batch apply, `AppliedEdits`, version counter (OPEN: align code to design)
+`DESIGN.md` §2.2–2.3 and invariant #3: a single code path where every applied
+**batch** increments the version once and reports canonical-order changes that
+later feed marks + undo + tree-sitter + protocol.
 
-`DESIGN.md` §2.2–2.3 and invariant #3 require a single code path where every
-applied **batch** of edits: increments the buffer version once, returns
-canonical-order deltas, and feeds mark remapping + undo + (later) tree-sitter +
-protocol from one source of truth. Current `Buffer` only has single
-`insert`/`delete`, no version counter, no batch normalization, no
-`AppliedEdits`.
-
-- [ ] Add a monotonic `u64` version to `Buffer`, bumped once per applied batch.
-- [ ] `apply(&[Edit])` with reverse-positional normalization (§3.4); single
-      edits are a batch of one.
-- [ ] Return `AppliedEdits` (canonical deltas + new version).
+- [x] Monotonic `u64` version on `Buffer`, bumped once per non-empty batch.
+- [x] `Buffer::apply(&[EditOp]) -> Result<AppliedEdits>` with whole-batch
+      validation, reverse-positional normalization, and overlap-drop (§3.4).
+- [x] `AppliedEdits { version, changes, dropped }`; `insert`/`delete` are thin
+      wrappers over `apply`.
+- [ ] Not yet wired to undo recording or mark remapping — that is D4/D6, which
+      consume `AppliedEdits`.
 
 ### D4 — Marks (OPEN: align code to design)
 
@@ -176,4 +170,3 @@ converts everything to `mlua::Error::external` (always raises; stringly typed).
 - [ ] `docs/lua-stdlib-design.md`
 - [ ] Name go/no-go decision (before the repo is public)
 - [x] Delete `iota.txt` / `iota-features.txt` (already absent from the repo)
-</content>

@@ -4,13 +4,16 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("char offset {offset} is out of bounds (buffer length: {len} chars)")]
+    #[error("byte offset {offset} is out of bounds (buffer length: {len} bytes)")]
     OffsetOutOfBounds { offset: usize, len: usize },
+
+    #[error("byte offset {offset} is not on a UTF-8 character boundary")]
+    NotCharBoundary { offset: usize },
 
     #[error("line index {index} is out of bounds (buffer has {count} lines)")]
     LineIndexOutOfBounds { index: usize, count: usize },
 
-    #[error("column {col} is out of bounds on line {line} (line has {line_len} chars)")]
+    #[error("column {col} is out of bounds on line {line} (line has {line_len} bytes)")]
     ColumnOutOfBounds {
         line: usize,
         col: usize,

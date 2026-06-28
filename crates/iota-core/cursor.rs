@@ -35,11 +35,11 @@ impl Selection {
 
 /// A single cursor in a buffer.
 ///
-/// Stores a char-offset position, an optional selection, and an optional
+/// Stores a byte-offset position, an optional selection, and an optional
 /// preferred column for vertical movement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cursor {
-    /// The caret position as a char offset.
+    /// The caret position as a byte offset.
     position: usize,
     /// Active selection, if any.
     selection: Option<Selection>,
@@ -135,7 +135,7 @@ pub struct CursorSet {
 }
 
 impl CursorSet {
-    /// Create a cursor set with a single cursor at the given char offset.
+    /// Create a cursor set with a single cursor at the given byte offset.
     pub fn new(position: usize) -> Self {
         Self {
             cursors: vec![Cursor::new(position)],

@@ -99,7 +99,7 @@ mod tests {
             r#"
             local buf = iota.create_buffer()
             assert(buf:is_empty(), "new buffer should be empty")
-            assert(buf:len_chars() == 0)
+            assert(buf:len_bytes() == 0)
         "#,
         )
     }
@@ -111,7 +111,7 @@ mod tests {
             r#"
             local buf = iota.create_buffer("hello world")
             assert(buf:text() == "hello world")
-            assert(buf:len_chars() == 11)
+            assert(buf:len_bytes() == 11)
             assert(buf:len_lines() == 1)
         "#,
         )
@@ -166,15 +166,15 @@ mod tests {
         rt.exec(
             r#"
             local buf = iota.create_buffer("hello\nworld")
-            assert(buf:char_to_line(0) == 0)
-            assert(buf:char_to_line(6) == 1)
+            assert(buf:byte_to_line(0) == 0)
+            assert(buf:byte_to_line(6) == 1)
 
-            local line, col = buf:char_to_line_col(8)
+            local line, col = buf:byte_to_line_col(8)
             assert(line == 1, "expected line 1, got " .. line)
             assert(col == 2, "expected col 2, got " .. col)
 
-            assert(buf:line_col_to_char(1, 0) == 6)
-            assert(buf:line_to_char(1) == 6)
+            assert(buf:line_col_to_byte(1, 0) == 6)
+            assert(buf:line_to_byte(1) == 6)
         "#,
         )
     }
@@ -329,7 +329,7 @@ mod tests {
             .load(
                 r#"
                 local buf = iota.load_buffer(test_path)
-                buf:insert(buf:len_chars(), " + edit")
+                buf:insert(buf:len_bytes(), " + edit")
                 assert(buf:is_modified())
                 buf:save()
                 assert(not buf:is_modified())

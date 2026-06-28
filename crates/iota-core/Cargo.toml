@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 camino.workspace = true
 fs-err.workspace = true
+log.workspace = true
 parking_lot.workspace = true
 ropey.workspace = true
 slotmap.workspace = true

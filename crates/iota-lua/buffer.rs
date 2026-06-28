@@ -74,10 +74,6 @@ impl UserData for BufferHandle {
             this.with_buffer(lua, |buf| buf.line(idx).to_lua())
         });
 
-        methods.add_method("len_chars", |lua, this, ()| {
-            this.with_buffer(lua, |buf| Ok(buf.len_chars()))
-        });
-
         methods.add_method("len_bytes", |lua, this, ()| {
             this.with_buffer(lua, |buf| Ok(buf.len_bytes()))
         });
@@ -91,26 +87,26 @@ impl UserData for BufferHandle {
         });
 
         methods.add_method("line_content_len", |lua, this, idx: usize| {
-            this.with_buffer(lua, |buf| buf.line_content_len(idx).to_lua())
+            this.with_buffer(lua, |buf| buf.line_content_len_bytes(idx).to_lua())
         });
 
-        methods.add_method("char_to_line", |lua, this, offset: usize| {
-            this.with_buffer(lua, |buf| buf.char_to_line(offset).to_lua())
+        methods.add_method("byte_to_line", |lua, this, offset: usize| {
+            this.with_buffer(lua, |buf| buf.byte_to_line(offset).to_lua())
         });
 
-        methods.add_method("char_to_line_col", |lua, this, offset: usize| {
-            this.with_buffer(lua, |buf| buf.char_to_line_col(offset).to_lua())
+        methods.add_method("byte_to_line_col", |lua, this, offset: usize| {
+            this.with_buffer(lua, |buf| buf.byte_to_line_col(offset).to_lua())
         });
 
         methods.add_method(
-            "line_col_to_char",
+            "line_col_to_byte",
             |lua, this, (line, col): (usize, usize)| {
-                this.with_buffer(lua, |buf| buf.line_col_to_char(line, col).to_lua())
+                this.with_buffer(lua, |buf| buf.line_col_to_byte(line, col).to_lua())
             },
         );
 
-        methods.add_method("line_to_char", |lua, this, idx: usize| {
-            this.with_buffer(lua, |buf| buf.line_to_char(idx).to_lua())
+        methods.add_method("line_to_byte", |lua, this, idx: usize| {
+            this.with_buffer(lua, |buf| buf.line_to_byte(idx).to_lua())
         });
 
         methods.add_method("file_path", |lua, this, ()| {

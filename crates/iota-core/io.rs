@@ -164,7 +164,7 @@ mod tests {
         let dir = tempdir();
         let path = path_in(&dir, "out.txt");
         let mut buf = Buffer::from_loaded("initial", Some(path.clone()), Encoding::Utf8, false);
-        buf.insert(buf.len_chars(), " more").unwrap();
+        buf.insert(buf.len_bytes(), " more").unwrap();
         assert!(buf.is_modified());
 
         save_buffer(&mut buf).await.unwrap();

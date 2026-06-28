@@ -1,18 +1,29 @@
 use camino::{Utf8Path, Utf8PathBuf};
-use ropey::Rope;
 use slotmap::new_key_type;
 
+use crate::edit::{AppliedEdits, Edit, EditOp};
 use crate::encoding::Encoding;
 use crate::error::{Error, Result};
+use crate::textstore::{RopeyStore, TextStore};
 
 new_key_type! {
     /// Stable identifier for a buffer within the editor.
     pub struct BufferId;
 }
 
-#[derive(Debug, Clone)]
+/// A text buffer: UTF-8 text behind a [`TextStore`], plus undo-relevant
+/// metadata and a version counter.
+///
+/// All public positions are **byte offsets** on UTF-8 character boundaries
+/// (DESIGN §2.2). Mutations go through [`apply`](Buffer::apply), which is the
+/// single code path that normalizes a batch, bumps the version once, and
+/// reports the applied changes — the source of truth that later feeds undo,
+/// mark remapping, tree-sitter, and protocol deltas.
+#[derive(Debug)]
 pub struct Buffer {
-    rope: Rope,
+    store: Box<dyn TextStore>,
+    /// Monotonically increasing version, bumped once per applied batch (§2.3).
+    version: u64,
     file_path: Option<Utf8PathBuf>,
     modified: bool,
     encoding: Encoding,
@@ -25,7 +36,8 @@ pub struct Buffer {
 impl Default for Buffer {
     fn default() -> Self {
         Self {
-            rope: Rope::new(),
+            store: Box::new(RopeyStore::new()),
+            version: 0,
             file_path: None,
             modified: false,
             encoding: Encoding::default(),
@@ -37,7 +49,8 @@ impl Default for Buffer {
 impl From<&str> for Buffer {
     fn from(text: &str) -> Self {
         Self {
-            rope: Rope::from_str(text),
+            store: Box::new(RopeyStore::from_text(text)),
+            version: 0,
             file_path: None,
             modified: false,
             encoding: Encoding::default(),
@@ -53,38 +66,136 @@ impl Buffer {
 
     // ── Editing ──────────────────────────────────────────────────────
 
-    /// Insert `text` at the given char offset.
+    /// Apply a batch of edit intentions atomically.
     ///
-    /// Valid offsets are `0..=len_chars()` (inserting at `len_chars()` appends).
-    pub fn insert(&mut self, char_offset: usize, text: &str) -> Result<()> {
-        let len = self.rope.len_chars();
-        if char_offset > len {
-            return Err(Error::OffsetOutOfBounds {
-                offset: char_offset,
-                len,
-            });
+    /// The whole batch is validated first; if any edit is out of bounds, has
+    /// an inverted range, or lands off a character boundary, nothing is applied
+    /// and the error is returned. Valid edits are then normalized into
+    /// reverse-positional order (highest offset first, so lower offsets stay
+    /// valid as edits apply) and applied. When two edits in the same batch
+    /// overlap, the lower one is dropped (the conservative rule of §3.4) and
+    /// reported in [`AppliedEdits::dropped`]. Empty edits (zero-width deletes,
+    /// empty inserts) are skipped.
+    ///
+    /// The version is incremented once iff at least one edit was applied.
+    pub fn apply(&mut self, ops: &[EditOp]) -> Result<AppliedEdits> {
+        for op in ops {
+            self.validate_op(op)?;
         }
-        self.rope.insert(char_offset, text);
-        self.modified = true;
+
+        // Highest start first; a stable sort preserves input order for ties
+        // (e.g. two cursors inserting at the same offset).
+        let mut order: Vec<usize> = (0..ops.len()).collect();
+        order.sort_by(|&a, &b| ops[b].start().cmp(&ops[a].start()));
+
+        let mut changes = Vec::new();
+        let mut dropped = Vec::new();
+        let mut min_applied_start = usize::MAX;
+
+        for &i in &order {
+            let op = &ops[i];
+            if op.is_noop() {
+                continue;
+            }
+            let (start, end) = op.span();
+            if end > min_applied_start {
+                dropped.push(op.clone());
+                continue;
+            }
+            match op {
+                EditOp::Insert { at, text } => {
+                    self.store.insert(*at, text);
+                    changes.push(Edit::Insert {
+                        pos: *at,
+                        text: text.clone(),
+                    });
+                }
+                EditOp::Delete { range } => {
+                    let removed = self.store.slice(range.clone());
+                    self.store.remove(range.clone());
+                    changes.push(Edit::Delete {
+                        pos: range.start,
+                        text: removed,
+                    });
+                }
+            }
+            min_applied_start = min_applied_start.min(start);
+        }
+
+        if !dropped.is_empty() {
+            log::warn!(
+                "buffer apply: dropped {} overlapping edit(s) from a batch of {}",
+                dropped.len(),
+                ops.len()
+            );
+        }
+
+        if !changes.is_empty() {
+            self.version += 1;
+            self.modified = true;
+        }
+
+        Ok(AppliedEdits {
+            version: self.version,
+            changes,
+            dropped,
+        })
+    }
+
+    /// Insert `text` at byte offset `at` (valid offsets are `0..=len_bytes()`).
+    ///
+    /// Convenience wrapper over [`apply`](Buffer::apply) for the single-edit
+    /// case.
+    pub fn insert(&mut self, at: usize, text: &str) -> Result<()> {
+        self.apply(&[EditOp::Insert {
+            at,
+            text: text.to_owned(),
+        }])?;
         Ok(())
     }
 
-    /// Delete the char range `start..end`.
+    /// Delete the byte range `start..end` (an empty range is a no-op).
     ///
-    /// Deleting an empty range (`start == end`) is a no-op.
+    /// Convenience wrapper over [`apply`](Buffer::apply) for the single-edit
+    /// case.
     pub fn delete(&mut self, start: usize, end: usize) -> Result<()> {
-        if start > end {
-            return Err(Error::InvalidRange { start, end });
+        self.apply(&[EditOp::Delete { range: start..end }])?;
+        Ok(())
+    }
+
+    /// Validate one edit against the current text without mutating anything.
+    fn validate_op(&self, op: &EditOp) -> Result<()> {
+        let len = self.store.len_bytes();
+        match op {
+            EditOp::Insert { at, .. } => {
+                if *at > len {
+                    return Err(Error::OffsetOutOfBounds { offset: *at, len });
+                }
+                if !self.store.is_char_boundary(*at) {
+                    return Err(Error::NotCharBoundary { offset: *at });
+                }
+            }
+            EditOp::Delete { range } => {
+                if range.start > range.end {
+                    return Err(Error::InvalidRange {
+                        start: range.start,
+                        end: range.end,
+                    });
+                }
+                if range.end > len {
+                    return Err(Error::OffsetOutOfBounds {
+                        offset: range.end,
+                        len,
+                    });
+                }
+                if !self.store.is_char_boundary(range.start) {
+                    return Err(Error::NotCharBoundary { offset: range.start });
+                }
+                if !self.store.is_char_boundary(range.end) {
+                    return Err(Error::NotCharBoundary { offset: range.end });
+                }
+            }
         }
-        let len = self.rope.len_chars();
-        if end > len {
-            return Err(Error::OffsetOutOfBounds { offset: end, len });
-        }
-        if start == end {
-            return Ok(());
-        }
-        self.rope.remove(start..end);
-        self.modified = true;
         Ok(())
     }
 
@@ -92,128 +203,123 @@ impl Buffer {
 
     /// Return the entire buffer contents as a `String`.
     pub fn text(&self) -> String {
-        self.rope.to_string()
+        self.store.slice(0..self.store.len_bytes())
     }
 
-    /// Return the char range `start..end` as a `String`.
+    /// Return the byte range `start..end` as a `String`.
     pub fn slice(&self, start: usize, end: usize) -> Result<String> {
         if start > end {
             return Err(Error::InvalidRange { start, end });
         }
-        let len = self.rope.len_chars();
+        let len = self.store.len_bytes();
         if end > len {
             return Err(Error::OffsetOutOfBounds { offset: end, len });
         }
-        Ok(self.rope.slice(start..end).to_string())
+        if !self.store.is_char_boundary(start) {
+            return Err(Error::NotCharBoundary { offset: start });
+        }
+        if !self.store.is_char_boundary(end) {
+            return Err(Error::NotCharBoundary { offset: end });
+        }
+        Ok(self.store.slice(start..end))
     }
 
-    /// Return the character at the given char offset.
-    pub fn char_at(&self, char_offset: usize) -> Result<char> {
-        let len = self.rope.len_chars();
-        if char_offset >= len {
-            return Err(Error::OffsetOutOfBounds {
-                offset: char_offset,
-                len,
-            });
+    /// Return the character whose first byte is at `byte`.
+    pub fn char_at(&self, byte: usize) -> Result<char> {
+        let len = self.store.len_bytes();
+        if byte >= len {
+            return Err(Error::OffsetOutOfBounds { offset: byte, len });
         }
-        Ok(self.rope.char(char_offset))
+        if !self.store.is_char_boundary(byte) {
+            return Err(Error::NotCharBoundary { offset: byte });
+        }
+        Ok(self.store.char_at(byte))
     }
 
     /// Return the contents of the given line (including its line ending, if any).
     ///
     /// Lines are 0-indexed.
     pub fn line(&self, line_idx: usize) -> Result<String> {
-        let count = self.rope.len_lines();
+        let count = self.store.len_lines();
         if line_idx >= count {
             return Err(Error::LineIndexOutOfBounds {
                 index: line_idx,
                 count,
             });
         }
-        Ok(self.rope.line(line_idx).to_string())
+        Ok(self.store.line_text(line_idx))
     }
 
     // ── Measurements ─────────────────────────────────────────────────
 
-    pub fn len_chars(&self) -> usize {
-        self.rope.len_chars()
-    }
-
     pub fn len_bytes(&self) -> usize {
-        self.rope.len_bytes()
+        self.store.len_bytes()
     }
 
     pub fn len_lines(&self) -> usize {
-        self.rope.len_lines()
+        self.store.len_lines()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rope.len_chars() == 0
+        self.store.len_bytes() == 0
     }
 
-    /// Number of chars in the line's content, excluding its line ending.
+    /// Byte length of the line's content, excluding its line ending.
     ///
-    /// This is the maximum valid column value for `line_col_to_char`.
-    pub fn line_content_len(&self, line_idx: usize) -> Result<usize> {
-        let count = self.rope.len_lines();
+    /// This is the maximum valid column value for `line_col_to_byte`.
+    pub fn line_content_len_bytes(&self, line_idx: usize) -> Result<usize> {
+        let count = self.store.len_lines();
         if line_idx >= count {
             return Err(Error::LineIndexOutOfBounds {
                 index: line_idx,
                 count,
             });
         }
-        let line = self.rope.line(line_idx);
-        Ok(strip_line_ending_len(line))
+        Ok(self.store.line_content_len_bytes(line_idx))
     }
 
     // ── Position Conversion ──────────────────────────────────────────
 
-    /// Return the 0-indexed line number for the given char offset.
+    /// Return the 0-indexed line number for the given byte offset.
     ///
-    /// Accepts `0..=len_chars()` (the end-of-buffer position returns the last line).
-    pub fn char_to_line(&self, char_offset: usize) -> Result<usize> {
-        let len = self.rope.len_chars();
-        if char_offset > len {
-            return Err(Error::OffsetOutOfBounds {
-                offset: char_offset,
-                len,
-            });
+    /// Accepts `0..=len_bytes()` (the end-of-buffer position returns the last
+    /// line).
+    pub fn byte_to_line(&self, byte: usize) -> Result<usize> {
+        let len = self.store.len_bytes();
+        if byte > len {
+            return Err(Error::OffsetOutOfBounds { offset: byte, len });
         }
-        Ok(self.rope.char_to_line(char_offset))
+        Ok(self.store.byte_to_line(byte))
     }
 
-    /// Convert a char offset to a (line, col) pair, both 0-indexed.
+    /// Convert a byte offset to a (line, col) pair, both 0-indexed.
     ///
-    /// The column is measured in chars from the start of the line.
-    pub fn char_to_line_col(&self, char_offset: usize) -> Result<(usize, usize)> {
-        let len = self.rope.len_chars();
-        if char_offset > len {
-            return Err(Error::OffsetOutOfBounds {
-                offset: char_offset,
-                len,
-            });
+    /// The column is measured in bytes from the start of the line.
+    pub fn byte_to_line_col(&self, byte: usize) -> Result<(usize, usize)> {
+        let len = self.store.len_bytes();
+        if byte > len {
+            return Err(Error::OffsetOutOfBounds { offset: byte, len });
         }
-        let line = self.rope.char_to_line(char_offset);
-        let line_start = self.rope.line_to_char(line);
-        let col = char_offset - line_start;
-        Ok((line, col))
+        let line = self.store.byte_to_line(byte);
+        let line_start = self.store.line_to_byte(line);
+        Ok((line, byte - line_start))
     }
 
-    /// Convert a (line, col) pair to a char offset, both 0-indexed.
+    /// Convert a (line, col) pair to a byte offset, both 0-indexed.
     ///
-    /// The column is clamped to the line's content length (excluding line ending).
-    /// Columns beyond the content are rejected with `ColumnOutOfBounds`.
-    pub fn line_col_to_char(&self, line: usize, col: usize) -> Result<usize> {
-        let line_count = self.rope.len_lines();
+    /// The column is a byte column. Columns beyond the line's content length
+    /// are rejected with `ColumnOutOfBounds`; a column that lands mid-codepoint
+    /// is rejected with `NotCharBoundary`.
+    pub fn line_col_to_byte(&self, line: usize, col: usize) -> Result<usize> {
+        let line_count = self.store.len_lines();
         if line >= line_count {
             return Err(Error::LineIndexOutOfBounds {
                 index: line,
                 count: line_count,
             });
         }
-        let line_start = self.rope.line_to_char(line);
-        let line_slice = self.rope.line(line);
-        let content_len = strip_line_ending_len(line_slice);
+        let line_start = self.store.line_to_byte(line);
+        let content_len = self.store.line_content_len_bytes(line);
         if col > content_len {
             return Err(Error::ColumnOutOfBounds {
                 line,
@@ -221,22 +327,31 @@ impl Buffer {
                 line_len: content_len,
             });
         }
-        Ok(line_start + col)
+        let byte = line_start + col;
+        if !self.store.is_char_boundary(byte) {
+            return Err(Error::NotCharBoundary { offset: byte });
+        }
+        Ok(byte)
     }
 
-    /// Return the char offset of the start of the given line.
-    pub fn line_to_char(&self, line_idx: usize) -> Result<usize> {
-        let count = self.rope.len_lines();
+    /// Return the byte offset of the start of the given line.
+    pub fn line_to_byte(&self, line_idx: usize) -> Result<usize> {
+        let count = self.store.len_lines();
         if line_idx >= count {
             return Err(Error::LineIndexOutOfBounds {
                 index: line_idx,
                 count,
             });
         }
-        Ok(self.rope.line_to_char(line_idx))
+        Ok(self.store.line_to_byte(line_idx))
     }
 
     // ── Metadata ─────────────────────────────────────────────────────
+
+    /// The current buffer version (incremented once per applied edit batch).
+    pub fn version(&self) -> u64 {
+        self.version
+    }
 
     pub fn file_path(&self) -> Option<&Utf8Path> {
         self.file_path.as_deref()
@@ -288,25 +403,14 @@ impl Buffer {
         lossy_load: bool,
     ) -> Self {
         Self {
-            rope: Rope::from_str(text),
+            store: Box::new(RopeyStore::from_text(text)),
+            version: 0,
             file_path,
             modified: false,
             encoding,
             lossy_load,
         }
     }
-}
-
-/// Return the number of content chars in a line slice (excluding trailing line endings).
-fn strip_line_ending_len(line: ropey::RopeSlice<'_>) -> usize {
-    let mut len = line.len_chars();
-    if len > 0 && line.char(len - 1) == '\n' {
-        len -= 1;
-    }
-    if len > 0 && line.char(len - 1) == '\r' {
-        len -= 1;
-    }
-    len
 }
 
 #[cfg(test)]
@@ -320,16 +424,17 @@ mod tests {
     fn new_buffer_is_empty() {
         let buf = Buffer::new();
         assert!(buf.is_empty());
-        assert_eq!(buf.len_chars(), 0);
+        assert_eq!(buf.len_bytes(), 0);
         assert_eq!(buf.len_lines(), 1);
         assert!(!buf.is_modified());
+        assert_eq!(buf.version(), 0);
     }
 
     #[test]
     fn from_str_preserves_content() {
         let buf = Buffer::from("hello\nworld");
         assert_eq!(buf.text(), "hello\nworld");
-        assert_eq!(buf.len_chars(), 11);
+        assert_eq!(buf.len_bytes(), 11);
         assert_eq!(buf.len_lines(), 2);
         assert!(!buf.is_modified());
     }
@@ -375,6 +480,15 @@ mod tests {
         assert_eq!(buf.text(), "hello");
     }
 
+    #[test]
+    fn insert_off_char_boundary_errors() {
+        // "café" bytes: c0 a1 f2 é(3..5). Offset 4 is mid-'é'.
+        let mut buf = Buffer::from("café");
+        let err = buf.insert(4, "x").unwrap_err();
+        assert!(matches!(err, Error::NotCharBoundary { offset: 4 }));
+        assert_eq!(buf.text(), "café");
+    }
+
     // ── Delete ───────────────────────────────────────────────────────
 
     #[test]
@@ -391,6 +505,7 @@ mod tests {
         buf.delete(2, 2).ok();
         assert_eq!(buf.text(), "hello");
         assert!(!buf.is_modified());
+        assert_eq!(buf.version(), 0);
     }
 
     #[test]
@@ -410,6 +525,100 @@ mod tests {
         ));
     }
 
+    // ── Batch apply / versioning ─────────────────────────────────────
+
+    #[test]
+    fn version_increments_once_per_applied_batch() {
+        let mut buf = Buffer::from("hello");
+        assert_eq!(buf.version(), 0);
+        buf.insert(0, "X").ok();
+        assert_eq!(buf.version(), 1);
+        buf.insert(0, "Y").ok();
+        assert_eq!(buf.version(), 2);
+    }
+
+    #[test]
+    fn empty_batch_does_not_bump_version() {
+        let mut buf = Buffer::from("hello");
+        let applied = buf.apply(&[]).unwrap();
+        assert_eq!(applied.version, 0);
+        assert_eq!(buf.version(), 0);
+        assert!(!buf.is_modified());
+    }
+
+    #[test]
+    fn apply_multiple_edits_reverse_positional() {
+        let mut buf = Buffer::from("hello");
+        let applied = buf
+            .apply(&[
+                EditOp::Insert {
+                    at: 0,
+                    text: "A".into(),
+                },
+                EditOp::Insert {
+                    at: 5,
+                    text: "Z".into(),
+                },
+            ])
+            .unwrap();
+        assert_eq!(buf.text(), "AhelloZ");
+        assert_eq!(applied.version, 1);
+        // Applied highest-offset-first, so the offset-0 insert was not shifted.
+        assert_eq!(
+            applied.changes,
+            vec![
+                Edit::Insert {
+                    pos: 5,
+                    text: "Z".into()
+                },
+                Edit::Insert {
+                    pos: 0,
+                    text: "A".into()
+                },
+            ]
+        );
+        assert!(applied.dropped.is_empty());
+    }
+
+    #[test]
+    fn apply_drops_overlapping_edit() {
+        let mut buf = Buffer::from("hello world");
+        let applied = buf
+            .apply(&[
+                EditOp::Delete { range: 0..5 },
+                EditOp::Delete { range: 3..8 },
+            ])
+            .unwrap();
+        // 3..8 applied first ("lo wo" removed); 0..5 overlaps it and is dropped.
+        assert_eq!(buf.text(), "helrld");
+        assert_eq!(
+            applied.changes,
+            vec![Edit::Delete {
+                pos: 3,
+                text: "lo wo".into()
+            }]
+        );
+        assert_eq!(applied.dropped, vec![EditOp::Delete { range: 0..5 }]);
+    }
+
+    #[test]
+    fn apply_validates_whole_batch_before_mutating() {
+        let mut buf = Buffer::from("hello");
+        // Second edit is out of bounds; nothing should be applied.
+        let err = buf
+            .apply(&[
+                EditOp::Insert {
+                    at: 0,
+                    text: "X".into(),
+                },
+                EditOp::Delete { range: 0..99 },
+            ])
+            .unwrap_err();
+        assert!(matches!(err, Error::OffsetOutOfBounds { .. }));
+        assert_eq!(buf.text(), "hello");
+        assert_eq!(buf.version(), 0);
+    }
+
     // ── Text Retrieval ───────────────────────────────────────────────
 
     #[test]
@@ -427,10 +636,21 @@ mod tests {
 
     #[test]
     fn char_at_returns_correct_char() {
+        // "héllo" bytes: h0 é(1..3) l3 l4 o5
         let buf = Buffer::from("héllo");
         assert_eq!(buf.char_at(0).ok(), Some('h'));
         assert_eq!(buf.char_at(1).ok(), Some('é'));
-        assert_eq!(buf.char_at(2).ok(), Some('l'));
+        assert_eq!(buf.char_at(3).ok(), Some('l'));
+    }
+
+    #[test]
+    fn char_at_off_boundary_errors() {
+        let buf = Buffer::from("héllo");
+        // Byte 2 is the second byte of 'é'.
+        assert!(matches!(
+            buf.char_at(2).unwrap_err(),
+            Error::NotCharBoundary { offset: 2 }
+        ));
     }
 
     #[test]
@@ -459,80 +679,72 @@ mod tests {
     #[test]
     fn line_content_len_strips_lf() {
         let buf = Buffer::from("hello\nworld\n");
-        assert_eq!(buf.line_content_len(0).ok(), Some(5)); // "hello" without \n
-        assert_eq!(buf.line_content_len(1).ok(), Some(5)); // "world" without \n
-        assert_eq!(buf.line_content_len(2).ok(), Some(0)); // empty trailing line
+        assert_eq!(buf.line_content_len_bytes(0).ok(), Some(5));
+        assert_eq!(buf.line_content_len_bytes(1).ok(), Some(5));
+        assert_eq!(buf.line_content_len_bytes(2).ok(), Some(0));
     }
 
     #[test]
     fn line_content_len_strips_crlf() {
         let buf = Buffer::from("hello\r\nworld\r\n");
-        assert_eq!(buf.line_content_len(0).ok(), Some(5));
-        assert_eq!(buf.line_content_len(1).ok(), Some(5));
+        assert_eq!(buf.line_content_len_bytes(0).ok(), Some(5));
+        assert_eq!(buf.line_content_len_bytes(1).ok(), Some(5));
     }
 
     #[test]
     fn line_content_len_no_ending() {
         let buf = Buffer::from("hello");
-        assert_eq!(buf.line_content_len(0).ok(), Some(5));
+        assert_eq!(buf.line_content_len_bytes(0).ok(), Some(5));
     }
 
     // ── Position Conversion ──────────────────────────────────────────
 
     #[test]
-    fn char_to_line_basic() {
+    fn byte_to_line_basic() {
         let buf = Buffer::from("hello\nworld\nfoo");
-        assert_eq!(buf.char_to_line(0).ok(), Some(0)); // 'h'
-        assert_eq!(buf.char_to_line(5).ok(), Some(0)); // '\n'
-        assert_eq!(buf.char_to_line(6).ok(), Some(1)); // 'w'
-        assert_eq!(buf.char_to_line(12).ok(), Some(2)); // 'f'
+        assert_eq!(buf.byte_to_line(0).ok(), Some(0)); // 'h'
+        assert_eq!(buf.byte_to_line(5).ok(), Some(0)); // '\n'
+        assert_eq!(buf.byte_to_line(6).ok(), Some(1)); // 'w'
+        assert_eq!(buf.byte_to_line(12).ok(), Some(2)); // 'f'
     }
 
     #[test]
-    fn char_to_line_at_end_of_buffer() {
+    fn byte_to_line_at_end_of_buffer() {
         let buf = Buffer::from("hello\n");
-        // char offset 6 == len_chars(), should be the trailing empty line
-        assert_eq!(buf.char_to_line(6).ok(), Some(1));
+        // byte offset 6 == len_bytes(), should be the trailing empty line
+        assert_eq!(buf.byte_to_line(6).ok(), Some(1));
     }
 
     #[test]
-    fn char_to_line_col_basic() {
+    fn byte_to_line_col_basic() {
         let buf = Buffer::from("hello\nworld");
-        assert_eq!(buf.char_to_line_col(0).ok(), Some((0, 0)));
-        assert_eq!(buf.char_to_line_col(4).ok(), Some((0, 4)));
-        assert_eq!(buf.char_to_line_col(6).ok(), Some((1, 0)));
-        assert_eq!(buf.char_to_line_col(10).ok(), Some((1, 4)));
+        assert_eq!(buf.byte_to_line_col(0).ok(), Some((0, 0)));
+        assert_eq!(buf.byte_to_line_col(4).ok(), Some((0, 4)));
+        assert_eq!(buf.byte_to_line_col(6).ok(), Some((1, 0)));
+        assert_eq!(buf.byte_to_line_col(10).ok(), Some((1, 4)));
     }
 
     #[test]
-    fn char_to_line_col_at_end_of_buffer() {
+    fn byte_to_line_col_at_end_of_buffer() {
         let buf = Buffer::from("hello\nworld");
-        // len_chars() = 11, should be (1, 5) — end of "world"
-        assert_eq!(buf.char_to_line_col(11).ok(), Some((1, 5)));
+        // len_bytes() = 11, should be (1, 5) — end of "world"
+        assert_eq!(buf.byte_to_line_col(11).ok(), Some((1, 5)));
     }
 
     #[test]
-    fn line_col_to_char_basic() {
+    fn line_col_to_byte_basic() {
         let buf = Buffer::from("hello\nworld");
-        assert_eq!(buf.line_col_to_char(0, 0).ok(), Some(0));
-        assert_eq!(buf.line_col_to_char(0, 5).ok(), Some(5)); // end of "hello"
-        assert_eq!(buf.line_col_to_char(1, 0).ok(), Some(6));
-        assert_eq!(buf.line_col_to_char(1, 5).ok(), Some(11)); // end of "world"
+        assert_eq!(buf.line_col_to_byte(0, 0).ok(), Some(0));
+        assert_eq!(buf.line_col_to_byte(0, 5).ok(), Some(5)); // end of "hello"
+        assert_eq!(buf.line_col_to_byte(1, 0).ok(), Some(6));
+        assert_eq!(buf.line_col_to_byte(1, 5).ok(), Some(11)); // end of "world"
     }
 
     #[test]
-    fn line_col_to_char_end_of_line_with_newline() {
-        let buf = Buffer::from("hello\nworld");
-        // col 5 on line 0 = end of content (the \n is at char offset 5, but
-        // content_len is 5, so col=5 maps to the position just past 'o')
-        assert_eq!(buf.line_col_to_char(0, 5).ok(), Some(5));
-    }
-
-    #[test]
-    fn line_col_to_char_column_out_of_bounds() {
+    fn line_col_to_byte_column_out_of_bounds() {
         let buf = Buffer::from("hello\nworld");
         // line 0 has content_len=5, col=6 is out of bounds
-        let err = buf.line_col_to_char(0, 6).unwrap_err();
+        let err = buf.line_col_to_byte(0, 6).unwrap_err();
         assert!(matches!(
             err,
             Error::ColumnOutOfBounds {
@@ -544,17 +756,17 @@ mod tests {
     }
 
     #[test]
-    fn line_col_to_char_line_out_of_bounds() {
+    fn line_col_to_byte_line_out_of_bounds() {
         let buf = Buffer::from("hello");
-        assert!(buf.line_col_to_char(1, 0).is_err());
+        assert!(buf.line_col_to_byte(1, 0).is_err());
     }
 
     #[test]
     fn line_col_round_trip() {
         let buf = Buffer::from("hello\nworld\nfoo bar\n");
-        for offset in 0..buf.len_chars() {
-            let (line, col) = buf.char_to_line_col(offset).ok().unwrap();
-            let round_tripped = buf.line_col_to_char(line, col).ok().unwrap();
+        for offset in 0..buf.len_bytes() {
+            let (line, col) = buf.byte_to_line_col(offset).ok().unwrap();
+            let round_tripped = buf.line_col_to_byte(line, col).ok().unwrap();
             assert_eq!(
                 offset, round_tripped,
                 "round trip failed at offset {offset}"
@@ -565,8 +777,8 @@ mod tests {
     #[test]
     fn line_col_round_trip_at_end() {
         let buf = Buffer::from("hello");
-        let (line, col) = buf.char_to_line_col(5).ok().unwrap(); // end of buffer
-        assert_eq!(buf.line_col_to_char(line, col).ok(), Some(5));
+        let (line, col) = buf.byte_to_line_col(5).ok().unwrap(); // end of buffer
+        assert_eq!(buf.line_col_to_byte(line, col).ok(), Some(5));
     }
 
     // ── Position Conversion: edge cases ──────────────────────────────
@@ -574,35 +786,37 @@ mod tests {
     #[test]
     fn empty_buffer_position_conversion() {
         let buf = Buffer::new();
-        assert_eq!(buf.char_to_line(0).ok(), Some(0));
-        assert_eq!(buf.char_to_line_col(0).ok(), Some((0, 0)));
-        assert_eq!(buf.line_col_to_char(0, 0).ok(), Some(0));
+        assert_eq!(buf.byte_to_line(0).ok(), Some(0));
+        assert_eq!(buf.byte_to_line_col(0).ok(), Some((0, 0)));
+        assert_eq!(buf.line_col_to_byte(0, 0).ok(), Some(0));
     }
 
     #[test]
     fn trailing_newline_creates_empty_line() {
         let buf = Buffer::from("hello\n");
         assert_eq!(buf.len_lines(), 2);
-        assert_eq!(buf.line_content_len(0).ok(), Some(5));
-        assert_eq!(buf.line_content_len(1).ok(), Some(0));
-        // cursor at start of empty trailing line
-        assert_eq!(buf.line_col_to_char(1, 0).ok(), Some(6));
+        assert_eq!(buf.line_content_len_bytes(0).ok(), Some(5));
+        assert_eq!(buf.line_content_len_bytes(1).ok(), Some(0));
+        assert_eq!(buf.line_col_to_byte(1, 0).ok(), Some(6));
     }
 
     #[test]
-    fn multibyte_chars_counted_correctly() {
-        // "café" = 4 chars (é is one Unicode scalar value)
+    fn multibyte_chars_counted_in_bytes() {
+        // "café" = 5 bytes (é is two bytes)
         let buf = Buffer::from("café");
-        assert_eq!(buf.len_chars(), 4);
+        assert_eq!(buf.len_bytes(), 5);
         assert_eq!(buf.char_at(3).ok(), Some('é'));
-        assert_eq!(buf.line_content_len(0).ok(), Some(4));
+        assert_eq!(buf.line_content_len_bytes(0).ok(), Some(5));
     }
 
     #[test]
-    fn unicode_characters_counted_correctly() {
+    fn unicode_characters_counted_in_bytes() {
+        // Four CJK characters, three bytes each.
         let buf = Buffer::from("我喜欢猫");
-        assert_eq!(buf.len_chars(), 4);
-        assert_eq!(buf.line_content_len(0).ok(), Some(4));
+        assert_eq!(buf.len_bytes(), 12);
+        assert_eq!(buf.line_content_len_bytes(0).ok(), Some(12));
+        assert_eq!(buf.char_at(0).ok(), Some('我'));
+        assert_eq!(buf.char_at(3).ok(), Some('喜'));
     }
 
     // ── Metadata ─────────────────────────────────────────────────────
@@ -668,16 +882,16 @@ mod tests {
     }
 
     #[test]
-    fn line_to_char_basic() {
+    fn line_to_byte_basic() {
         let buf = Buffer::from("hello\nworld\nfoo");
-        assert_eq!(buf.line_to_char(0).ok(), Some(0));
-        assert_eq!(buf.line_to_char(1).ok(), Some(6));
-        assert_eq!(buf.line_to_char(2).ok(), Some(12));
+        assert_eq!(buf.line_to_byte(0).ok(), Some(0));
+        assert_eq!(buf.line_to_byte(1).ok(), Some(6));
+        assert_eq!(buf.line_to_byte(2).ok(), Some(12));
     }
 
     #[test]
-    fn line_to_char_out_of_bounds() {
+    fn line_to_byte_out_of_bounds() {
         let buf = Buffer::from("hello");
-        assert!(buf.line_to_char(1).is_err());
+        assert!(buf.line_to_byte(1).is_err());
     }
 }

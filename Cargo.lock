@@ -320,6 +320,7 @@ version = "0.1.0"
 dependencies = [
  "camino",
  "fs-err",
+ "log",
  "parking_lot",
  "ropey",
  "slotmap",
