@@ -1,0 +1,338 @@
+#+TITLE: Iota Editor — Project Plan (v2, canonical)
+#+AUTHOR: Ryan
+#+DATE: 2026-06-09
+#+STARTUP: overview
+#+TODO: TODO IN-PROGRESS BLOCKED | DONE CANCELLED
+
+* Document Status
+
+CANONICAL (2026-06). Supersedes the 2026-03 plan, =iota.txt=, and
+=iota-features.txt=. Companion to =CLAUDE.md= (scope/policy) and =DESIGN.md=
+(technical detail).
+
+Changes from v1:
+- Added *Phase 0* (timeboxed pre-code work) and resolved the former "Open
+  Questions" (Lua 5.4, hybrid protocol, undo boundary default — see the
+  decision log in =CLAUDE.md=).
+- *Walking skeleton*: Phase 1 now ends with a visibly usable editor via a
+  crude debug client over the in-process protocol transport, not only a
+  headless test suite.
+- *Protocol freeze moved* from after Phase 4 to after Phase 5, once the
+  first real client exists.
+- Honest planning horizon: estimates through Phase 5 are planning-grade;
+  everything after is sequencing, not scheduling. Multiply any cumulative
+  number by 1.5–2 before communicating it externally.
+
+* Current State (2026-06-28 Audit)
+
+A reconciliation audit compared the code against =DESIGN.md=. Summary: the
+=iota-core= data layer and a basic =iota-lua= binding are built and well
+tested (175 tests, clippy-clean), but the Phase 1 *walking skeleton* does not
+exist, and several Phase 1 foundations diverge from =DESIGN.md=. Detailed
+divergences and their remediation live in =docs/divergences.md=; the most
+important is *D1: the code uses char offsets where =DESIGN.md= §2.2 mandates
+byte offsets* (DECIDED 2026-06-28: refactor the core to byte offsets).
+
+** Phase 1 status by bucket
+- DONE: encoding (UTF-8/BOM + =lossy_load=), async atomic file I/O,
+  =CursorSet= (multi-cursor primitive), undo *tree* primitive, =mlua= 5.4
+  wired with a buffer userdata + a tokio job scheduler.
+- PARTIAL / DIVERGENT: =Buffer= is not behind =TextStore= (D2); no batch
+  apply / =AppliedEdits= / version counter (D3); undo stores no cursor/view
+  state, has no boundary policy, and is not wired to the buffer (D6);
+  scheduler is a generic job spawner, not the yield-demotion command model
+  (D7); Lua error convention not followed (D8); offsets are char-based (D1).
+- MISSING: marks (D4) — foundational; =View= / =Workspace= / =Client=
+  entities (D5); protocol skeleton; debug client; =iota-client= /
+  =iota-debug-client= crates; property tests; the =#[ignore]=d two-workspace
+  test; the golden-message corpus.
+
+** Walking-skeleton milestone: NOT MET
+"Type into iota and save through the protocol via the debug client" is not
+achievable yet — there is no protocol, client, view, or dispatch loop. Saving
+a buffer *from a Lua test* works; saving *from a typed keystroke* does not.
+
+** Recommended sequence out of the current state
+1. D1 byte-offset refactor (cheapest now; gates marks/protocol columns).
+2. D2+D3 together (=TextStore= + batch apply + version) — both rewrite
+   =Buffer= internals; one source of truth for edits.
+3. D4 marks on top of D3's =AppliedEdits=; rebuild cursors on marks.
+4. D5 =View=/=Workspace= entities so cursors have a home.
+5. Protocol skeleton + debug client + dispatch loop → the actual skeleton.
+6. D6/D7/D8 fold in as the dispatcher and undo wiring come online.
+
+* Phase 0: Pre-Code Design Closure
+:PROPERTIES:
+:EFFORT: 4 weeks (HARD timebox)
+:END:
+
+** Goal
+Close the remaining design documents at ~70% quality and stop. Phase 1 code
+corrects them. If the timebox expires, ship what exists and begin Phase 1
+anyway — design accretion is currently the project's largest risk.
+
+** TODO Deliverables
+- [ ] =docs/multiple-cursor-semantics.md= — cursors × operators × counts ×
+  undo × LSP × *views × clients* (the last axis is new; see =DESIGN.md= §3)
+- [ ] =docs/reference-extension.md= — surround-style extension written
+  against the intended Lua API; must "compile under review"
+- [ ] =docs/lua-stdlib-design.md= — expand =DESIGN.md= §9 into the full
+  module/naming/error-convention spec
+- [ ] *Name decision*: keep "iota" (accepting the gchp/iota collision and
+  searchability cost) or rename. Must be final before the repo is public.
+- [ ] Delete =iota.txt= and =iota-features.txt= from the project folder
+
+* Core Phases
+
+** Phase 1: Foundation + Walking Skeleton
+:PROPERTIES:
+:EFFORT: 2-3 months
+:CUMULATIVE: ~4 months
+:END:
+
+*** Goal
+The primitive data structures, the Lua runtime, the protocol skeleton, and a
+crude end-to-end editing loop. By the end of this phase you can *type into
+iota and save a file* — through the protocol — even though the client is
+deliberately ugly.
+
+*** TODO Rust Implementation
+- [ ] Cargo workspace: =iota-core=, =iota-lua=, =iota-protocol=,
+  =iota-server=, =iota-client=, =iota-debug-client= (plus placeholder
+  =iota-tui=); workspace lints + =clippy.toml= per =CLAUDE.md=; CI boundary
+  check (no client crate depends on =iota-core=)
+- [ ] Buffer behind =TextStore= abstraction (=DESIGN.md= §2.2)
+  - [ ] Batch edit application with reverse-positional normalization
+  - [ ] Buffer version counter (§2.3)
+  - [ ] Encoding detection / UTF-8 transcode / =lossy_load= policy
+- [ ] Mark system (position remapping, §4.3) — cursors are built on marks
+- [ ] Cursor/view model: views own cursor lists; multi-cursor from day one
+- [ ] Undo tree with acting-view cursor state; default boundary policy
+  (per-command + insert coalescing)
+- [ ] =mlua= (Lua 5.4) integration; coroutine scheduler with yield demotion
+  (=DESIGN.md= §4.2); =E_STALE= staleness enforcement; =buffer:transact=
+- [ ] Tokio runtime; interactive/background domain split
+- [ ] Async file I/O primitives (atomic save, encoding-aware load)
+- [ ] Protocol skeleton: =Hello=, =KeyEvent=, =TextInput=, =ViewDelta=,
+  =ViewSnapshot=, =MessageAreaUpdate= over the in-process transport
+- [ ] Debug client: raw-mode single window, renders =ViewDelta=s, sends
+  input. Throwaway by design; protocol-disciplined by rule.
+
+*** TODO Lua Implementation
+- [ ] =iota.buffer=, =iota.cursor=, =iota.region=, =iota.mark= APIs
+- [ ] Multiple-cursor operations (apply per cursor; normalized in Rust)
+- [ ] Error-handling foundation: pcall at dispatch boundary, debug flag,
+  message-area reporting
+
+*** TODO Tests
+- [ ] Property tests: buffer ops, undo round-trip incl. cursor state, mark
+  validity (invariants 3–6 in =DESIGN.md= §15)
+- [ ] =#[ignore]=d two-workspace settings test (un-ignored Phase 11)
+- [ ] Golden-message corpus seeded (one-line =ViewDelta= invariant)
+
+*** Milestone
+Open a file with the debug client, type, see it render through protocol
+messages, undo, save. All primitives also exercisable from headless Lua
+tests.
+
+** Phase 2: Modal Primitives and Keymap
+:PROPERTIES:
+:EFFORT: 2-3 months
+:CUMULATIVE: ~7 months
+:END:
+
+*** Goal
+State machine, operator/motion/text-object framework, keybinding system —
+per =DESIGN.md= §8. States are view-scoped.
+
+*** TODO Rust
+- [ ] Key parsing (modifiers, special keys, chord sequences)
+- [ ] Raw input event types finalized in =iota-protocol=
+
+*** TODO Lua
+- [ ] State machine (view-scoped states, transitions, state-local keymaps,
+  entry/exit hooks)
+- [ ] Keymap system: trie resolution, ambiguity timeout, count accumulation,
+  =when= predicates, fallthrough, modifier support
+- [ ] Operator framework (region in, effects out; operator-pending dispatch;
+  char/line/block-wise)
+- [ ] Motion framework (region out; counts; operator composition)
+- [ ] Text objects (inner/around; registration)
+- [ ] Registers (server-global; clipboard via client mediation)
+- [ ] Command registry + minimal command prompt
+- [ ] =.=-repeat as semantic record (=DESIGN.md= §8.2)
+
+*** Milestone
+=d3w= (vim-style) and =C-k= (emacs-style) both definable purely in Lua,
+with counts, against the same primitives — *demonstrated live in the debug
+client*, not only in tests.
+
+*** Risk Checkpoint
+Are the primitives flexible enough for both styles? Is the Rust/Lua boundary
+within budget (=DESIGN.md= §5) under keyrepeat in the debug client? Last
+cheap point for fundamental changes to the editing model.
+
+** Phase 3: Settings, Modes, and Hooks
+:PROPERTIES:
+:EFFORT: 1-2 months
+:CUMULATIVE: ~9 months
+:END:
+
+*** TODO Lua
+- [ ] Settings: define/resolve per =DESIGN.md= §10 (global → workspace →
+  mode → buffer-local); introspection
+- [ ] Mode system: categories, priority, composition, activation predicates,
+  file-type detection (extension/shebang/modeline)
+- [ ] Hook system: typed hooks, ordered handlers with dependencies, error
+  isolation, introspection
+- [ ] Config loading: =init.lua= entry point, =require= paths
+
+*** Milestone
+A =markdown= mode activates for =.md= files with buffer-local settings,
+keybindings, and enter/exit hooks.
+
+** Phase 4: Protocol Hardening and Client/Server Split
+:PROPERTIES:
+:EFFORT: 2-3 months
+:CUMULATIVE: ~12 months
+:END:
+
+*** Goal
+Promote the in-process transport to real IPC, complete the message catalog,
+and build session management. The protocol exists since Phase 1; this phase
+makes it production-shaped. It does NOT freeze here.
+
+*** TODO Rust
+- [ ] Full message catalog (=DESIGN.md= §6.2), MessagePack-RPC requests +
+  notifications, framing
+- [ ] =iota-server= binary: connection lifecycle (accept, authenticate,
+  detach, reconnect), multi-client sessions
+- [ ] Shared-view attachment (mirroring) and per-client views (=DESIGN.md=
+  §3.2)
+- [ ] IPC via =interprocess=; in-process transport retained for tests
+- [ ] Protocol test suite: sync, reconnection, version negotiation
+
+*** Milestone
+=iota --daemon= + =iota --connect= from two terminals (debug client): both
+see shared state; independent views by default; mirrored views on request.
+
+*** Risk Checkpoint
+Multi-client semantics sanity: do independent views and mirroring behave per
+the semantics doc? Latency accounting over real sockets vs in-process
+(=DESIGN.md= §6.5). Protocol remains CHANGEABLE until end of Phase 5.
+
+** Phase 5: Terminal Client
+:PROPERTIES:
+:EFFORT: 2-3 months
+:CUMULATIVE: ~15 months
+:END:
+
+*** TODO Rust (=iota-tui=)
+- [ ] ratatui + crossterm rendering from =ViewDelta=/=ViewSnapshot=
+- [ ] Input capture incl. bracketed paste → protocol events
+- [ ] Viewport management, cursor styles, status line, message area
+- [ ] Splits/windows rendering from =LayoutUpdate=
+
+*** TODO Lua
+- [ ] Window management (splits, navigation, resize, layout save/restore)
+- [ ] Status line content
+- [ ] Base keybinding set (movement, insert, save, quit, buffer switch,
+  command prompt, window ops)
+
+*** Milestone
+Daily-drivable-for-the-brave terminal editor. Retire the debug client (keep
+it only if it still pays rent as a protocol test harness).
+
+*** Risk Checkpoint — PROTOCOL FREEZE
+The TUI has now stressed the protocol with real rendering. Fix everything
+the TUI taught you, run the golden corpus, then declare protocol 1.0-beta:
+additive changes bump minor; breaking changes need major. Also: dogfood
+daily from here. If basic editing feels sluggish, this is the moment for the
+pre-authorized dispatch contingencies — before more features stack on top.
+
+** Phase 6: Tree-sitter Integration
+:PROPERTIES:
+:EFFORT: 2-3 months
+:CUMULATIVE: ~18 months
+:END:
+
+Per =DESIGN.md= §12: incremental parsing off the =AppliedEdits= stream;
+query execution in Rust; highlighting as background-domain span tables;
+structural navigation and ts text objects; indentation; language modes for
+Rust, Python, Lua, JavaScript, Markdown.
+
+** Phase 7: Search and Replace
+:PROPERTIES:
+:EFFORT: 1-2 months
+:CUMULATIVE: ~20 months
+:END:
+
+Per =DESIGN.md= §14: incremental search, regex/case/word toggles, single /
+all / interactive replace, viewport match highlighting, history, query
+builder for extensions, streaming project-wide search.
+
+*** Release: ALPHA
+Usable editor with syntax highlighting, structural navigation, and search.
+No LSP/completion. Brave early adopters welcome.
+
+* Post-Core Phases
+(Sequencing below is intent, not schedule. Re-plan at alpha.)
+
+** Phase 8: Completion Framework (1-2 months)
+Source interface; buffer-word / path / command sources; popup; fuzzy
+filtering; keybindings.
+
+** Phase 9: LSP Integration (2-3 months)
+Per =DESIGN.md= §13. Diagnostics, goto/references, hover, signature help,
+rename, code actions, formatting, workspace symbols, completion source.
+*Risk checkpoint:* does the async architecture deliver imperceptible-latency
+LSP? If not, revisit the two-domain model before beta.
+
+** Phase 10: Vim and Emacs Keybinding Packages (2-3 months)
+Both packages built purely on core primitives (scope as v1 plan: vim
+states/operators/motions/text-objects/registers/=:= commands; emacs
+movement/kill-ring/mark/=C-x= prefix). Parity integration tests.
+*Release: BETA.*
+
+** Phase 11: Workspaces and Sessions (1-2 months)
+Workspace management UI over the already-plural settings API; switching;
+session persistence (incl. detached-view cursor snapshots); project
+detection. Un-ignore the Phase 1 two-workspace test — it must pass without
+API changes.
+
+** Phase 12: Documentation and Polish (2-3 months)
+Guides (getting started, configuration, mode authoring, both keybinding
+references, Lua API reference, contributor architecture overview); built-in
+searchable help, keybinding introspection, command discovery; profiling,
+memory/startup audits, dogfooding fixes. *Release: 1.0.*
+
+* Timeline Summary
+
+| Phase | Duration | Cumulative | Confidence |
+|-------+----------+------------+------------|
+| 0. Design closure | 4 wk (timeboxed) | 1 mo | High (it's a timebox) |
+| 1. Foundation + skeleton | 2-3 mo | ~4 mo | Planning-grade |
+| 2. Modal primitives | 2-3 mo | ~7 mo | Planning-grade |
+| 3. Settings/modes/hooks | 1-2 mo | ~9 mo | Planning-grade |
+| 4. Protocol/split | 2-3 mo | ~12 mo | Planning-grade |
+| 5. Terminal client | 2-3 mo | ~15 mo | Planning-grade |
+| 6. Tree-sitter | 2-3 mo | ~18 mo | Sequencing only |
+| 7. Search | 1-2 mo | ~20 mo | Sequencing only |
+| ALPHA | | ~20 mo nominal | Externally: say "when it's ready" |
+| 8-12 → BETA → 1.0 | | ~33 mo nominal | Re-plan at alpha |
+
+Solo-project reality: nominal numbers assume sustained focus with no
+surprises. For any external commitment, multiply by 1.5–2 or, better, commit
+to milestones rather than dates.
+
+* Aspirational Features (Unscheduled)
+Unchanged from v1: transient framework → magit-like git integration; GUI
+client; package management; collaborative editing (CRDT-backed =TextStore=);
+AI/LLM integration. Listed for vision; not scheduled; several are good
+community contributions once the Lua API is stable.
+
+* Parallel Work Opportunities
+- Phases 6 and 7 are independent once 5 lands.
+- Vim and emacs packages (Phase 10) are independent of each other.
+- Documentation accrues continuously; Phase 12 is the editing pass.
+- Aspirational design work may start once the core stabilizes (post-alpha).

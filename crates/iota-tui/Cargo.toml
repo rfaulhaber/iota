@@ -10,4 +10,7 @@ path = "main.rs"
 [lib]
 path = "lib.rs"
 
+[lints]
+workspace = true
+
 [dependencies]

@@ -268,6 +268,7 @@ impl From<Cursor> for CursorSet {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

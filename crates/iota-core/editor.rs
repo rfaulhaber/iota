@@ -6,6 +6,12 @@ pub struct EditorState {
     buffers: SlotMap<BufferId, Buffer>,
 }
 
+impl Default for EditorState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl EditorState {
     pub fn new() -> Self {
         Self {

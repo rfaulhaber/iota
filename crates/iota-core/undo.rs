@@ -299,6 +299,7 @@ impl UndoTree {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -664,7 +665,7 @@ mod tests {
             pos: 0,
             text: "hello".into(),
         };
-        apply_edits(&mut text, &[edit.clone()]);
+        apply_edits(&mut text, std::slice::from_ref(&edit));
         tree.record(edit);
         tree.commit();
         assert_eq!(text, "hello");
@@ -688,7 +689,7 @@ mod tests {
             pos: 0,
             text: "hello".into(),
         };
-        apply_edits(&mut text, &[edit.clone()]);
+        apply_edits(&mut text, std::slice::from_ref(&edit));
         tree.record(edit);
         tree.commit();
 
@@ -697,7 +698,7 @@ mod tests {
             pos: 5,
             text: " world".into(),
         };
-        apply_edits(&mut text, &[edit.clone()]);
+        apply_edits(&mut text, std::slice::from_ref(&edit));
         tree.record(edit);
         tree.commit();
         assert_eq!(text, "hello world");
@@ -831,7 +832,7 @@ mod tests {
             pos: 0,
             text: "A".into(),
         };
-        apply_edits(&mut text, &[edit.clone()]);
+        apply_edits(&mut text, std::slice::from_ref(&edit));
         tree.record(edit);
         tree.commit();
 
@@ -840,7 +841,7 @@ mod tests {
             pos: 1,
             text: "B".into(),
         };
-        apply_edits(&mut text, &[edit.clone()]);
+        apply_edits(&mut text, std::slice::from_ref(&edit));
         tree.record(edit);
         tree.commit();
         assert_eq!(text, "AB");
@@ -854,7 +855,7 @@ mod tests {
             pos: 1,
             text: "C".into(),
         };
-        apply_edits(&mut text, &[edit.clone()]);
+        apply_edits(&mut text, std::slice::from_ref(&edit));
         tree.record(edit);
         tree.commit();
         assert_eq!(text, "AC");
@@ -1235,7 +1236,7 @@ mod tests {
             pos: 0,
             text: "aaa".into(),
         };
-        apply_edits(&mut text, &[edit.clone()]);
+        apply_edits(&mut text, std::slice::from_ref(&edit));
         tree.record(edit);
         tree.commit();
         assert_eq!(text, "aaa");
@@ -1245,7 +1246,7 @@ mod tests {
             pos: 3,
             text: "bbb".into(),
         };
-        apply_edits(&mut text, &[edit.clone()]);
+        apply_edits(&mut text, std::slice::from_ref(&edit));
         tree.record(edit);
         tree.commit();
         assert_eq!(text, "aaabbb");
@@ -1255,7 +1256,7 @@ mod tests {
             pos: 6,
             text: "ccc".into(),
         };
-        apply_edits(&mut text, &[edit.clone()]);
+        apply_edits(&mut text, std::slice::from_ref(&edit));
         tree.record(edit);
         tree.commit();
         assert_eq!(text, "aaabbbccc");
@@ -1293,7 +1294,7 @@ mod tests {
             pos: 0,
             text: "A".into(),
         };
-        apply_edits(&mut text, &[edit.clone()]);
+        apply_edits(&mut text, std::slice::from_ref(&edit));
         tree.record(edit);
         tree.commit();
 
@@ -1302,7 +1303,7 @@ mod tests {
             pos: 1,
             text: "B".into(),
         };
-        apply_edits(&mut text, &[edit.clone()]);
+        apply_edits(&mut text, std::slice::from_ref(&edit));
         tree.record(edit);
         tree.commit();
         assert_eq!(text, "AB");
@@ -1316,7 +1317,7 @@ mod tests {
             pos: 1,
             text: "C".into(),
         };
-        apply_edits(&mut text, &[edit.clone()]);
+        apply_edits(&mut text, std::slice::from_ref(&edit));
         tree.record(edit);
         tree.commit();
         assert_eq!(text, "AC");

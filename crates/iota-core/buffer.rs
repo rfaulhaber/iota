@@ -310,6 +310,7 @@ fn strip_line_ending_len(line: ropey::RopeSlice<'_>) -> usize {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

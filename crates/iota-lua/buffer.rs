@@ -51,11 +51,11 @@ impl BufferHandle {
 impl UserData for BufferHandle {
     fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("insert", |lua, this, (offset, text): (usize, String)| {
-            this.with_buffer_mut(lua, |buf| Ok(buf.insert(offset, &text).to_lua()?))
+            this.with_buffer_mut(lua, |buf| buf.insert(offset, &text).to_lua())
         });
 
         methods.add_method("delete", |lua, this, (start, end): (usize, usize)| {
-            this.with_buffer_mut(lua, |buf| Ok(buf.delete(start, end).to_lua()?))
+            this.with_buffer_mut(lua, |buf| buf.delete(start, end).to_lua())
         });
 
         methods.add_method("text", |lua, this, ()| {
@@ -63,7 +63,7 @@ impl UserData for BufferHandle {
         });
 
         methods.add_method("slice", |lua, this, (start, end): (usize, usize)| {
-            this.with_buffer(lua, |buf| Ok(buf.slice(start, end).to_lua()?))
+            this.with_buffer(lua, |buf| buf.slice(start, end).to_lua())
         });
 
         methods.add_method("char_at", |lua, this, offset: usize| {
@@ -71,7 +71,7 @@ impl UserData for BufferHandle {
         });
 
         methods.add_method("line", |lua, this, idx: usize| {
-            this.with_buffer(lua, |buf| Ok(buf.line(idx).to_lua()?))
+            this.with_buffer(lua, |buf| buf.line(idx).to_lua())
         });
 
         methods.add_method("len_chars", |lua, this, ()| {
@@ -91,26 +91,26 @@ impl UserData for BufferHandle {
         });
 
         methods.add_method("line_content_len", |lua, this, idx: usize| {
-            this.with_buffer(lua, |buf| Ok(buf.line_content_len(idx).to_lua()?))
+            this.with_buffer(lua, |buf| buf.line_content_len(idx).to_lua())
         });
 
         methods.add_method("char_to_line", |lua, this, offset: usize| {
-            this.with_buffer(lua, |buf| Ok(buf.char_to_line(offset).to_lua()?))
+            this.with_buffer(lua, |buf| buf.char_to_line(offset).to_lua())
         });
 
         methods.add_method("char_to_line_col", |lua, this, offset: usize| {
-            this.with_buffer(lua, |buf| Ok(buf.char_to_line_col(offset).to_lua()?))
+            this.with_buffer(lua, |buf| buf.char_to_line_col(offset).to_lua())
         });
 
         methods.add_method(
             "line_col_to_char",
             |lua, this, (line, col): (usize, usize)| {
-                this.with_buffer(lua, |buf| Ok(buf.line_col_to_char(line, col).to_lua()?))
+                this.with_buffer(lua, |buf| buf.line_col_to_char(line, col).to_lua())
             },
         );
 
         methods.add_method("line_to_char", |lua, this, idx: usize| {
-            this.with_buffer(lua, |buf| Ok(buf.line_to_char(idx).to_lua()?))
+            this.with_buffer(lua, |buf| buf.line_to_char(idx).to_lua())
         });
 
         methods.add_method("file_path", |lua, this, ()| {

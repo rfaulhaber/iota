@@ -25,6 +25,24 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Protocol boundary check
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Rule 2 / invariant #1: no client crate may depend on iota-core.
+          # They link iota-protocol and iota-client only. Keeps Phase 4 a
+          # transport swap rather than a partial rewrite.
+          status=0
+          for crate in iota-client iota-debug-client iota-tui; do
+            manifest="crates/$crate/Cargo.toml"
+            [ -f "$manifest" ] || continue
+            if grep -qE '^[[:space:]]*iota-core\b' "$manifest"; then
+              echo "::error file=$manifest::client crate '$crate' must not depend on iota-core"
+              status=1
+            fi
+          done
+          exit $status
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
