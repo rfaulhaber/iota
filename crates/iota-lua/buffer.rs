@@ -1,4 +1,4 @@
-use iota_core::{buffer::BufferId, editor::EditorState, encoding, error::Error as CoreError, io};
+use iota_core::{buffer::BufferId, editor::Editor, encoding, error::Error as CoreError, io};
 use mlua::UserData;
 
 use super::error::LuaResultExt;
@@ -24,7 +24,7 @@ impl BufferHandle {
         f: impl FnOnce(&iota_core::buffer::Buffer) -> mlua::Result<T>,
     ) -> mlua::Result<T> {
         let state = lua
-            .app_data_ref::<EditorState>()
+            .app_data_ref::<Editor>()
             .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
         let buf = state
             .buffer(self.id)
@@ -39,7 +39,7 @@ impl BufferHandle {
         f: impl FnOnce(&mut iota_core::buffer::Buffer) -> mlua::Result<T>,
     ) -> mlua::Result<T> {
         let mut state = lua
-            .app_data_mut::<EditorState>()
+            .app_data_mut::<Editor>()
             .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
         let buf = state
             .buffer_mut(self.id)
@@ -140,7 +140,7 @@ impl UserData for BufferHandle {
             async move {
                 let (path, bytes) = {
                     let state = lua
-                        .app_data_ref::<EditorState>()
+                        .app_data_ref::<Editor>()
                         .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
                     let buf = state
                         .buffer(id)
@@ -161,7 +161,7 @@ impl UserData for BufferHandle {
                     .map_err(mlua::Error::external)?;
 
                 let mut state = lua
-                    .app_data_mut::<EditorState>()
+                    .app_data_mut::<Editor>()
                     .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
                 if let Some(buf) = state.buffer_mut(id) {
                     buf.set_modified(false);

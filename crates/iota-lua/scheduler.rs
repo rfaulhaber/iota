@@ -11,7 +11,7 @@
 //! 1. Background tasks must never block the interactive thread.
 //! 2. No locks held across `.await` (compiler-enforced via
 //!    `clippy::await_holding_lock`).
-//! 3. State updates back to `EditorState` use a snapshot-then-apply pattern.
+//! 3. State updates back to `Editor` use a snapshot-then-apply pattern.
 //!    Until a tick loop exists, awaited Rust functions return their result
 //!    directly to the calling Lua coroutine.
 

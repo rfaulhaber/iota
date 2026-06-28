@@ -29,6 +29,12 @@ pub enum Error {
     #[error("cannot remove the last cursor")]
     LastCursor,
 
+    #[error("no buffer with the given id (it may have been closed)")]
+    BufferNotFound,
+
+    #[error("no view with the given id (it may have been closed)")]
+    ViewNotFound,
+
     #[error("buffer has no associated file path; cannot save")]
     NoFilePath,
 

@@ -84,31 +84,37 @@ captures, and scroll anchors.
 - [x] Property test: marks never dangle after arbitrary edits (invariant #5) —
       a deterministic LCG fuzz over insert/delete with multibyte text asserts
       every mark stays in bounds and on a character boundary.
-- [ ] Rebuild `Cursor` on marks — moved to D5. A cursor's anchor/head are marks
-      *in the buffer its view points at*, so this belongs with the introduction
-      of views (a cursor can't resolve without a buffer's mark store, and the
-      cursor set's home is a `View`).
+- [x] Rebuild `Cursor` on marks — done in D5 (cursors are mark pairs).
 - [ ] Perf: remap is O(marks × changes); an offset-ordered index would make it
       O(marks affected). Deferred (DESIGN §4.3) — correctness first.
 - [ ] Consider migrating the invariant test to `proptest` for shrinking (the
       deterministic LCG covers the invariant today without a new dependency).
 
-### D5 — View / Workspace / Client entities (OPEN: align code to design)
+### D5 — View / Workspace / Client entities (LARGELY RESOLVED 2026-06-28; clients deferred to Phase 4)
 
 `DESIGN.md` §2.1: `Editor` owns `workspaces`, `buffers`, `views`, `clients`,
 and a `buffer_views` reverse index. **Cursors live in views** (decision #4).
-Current `EditorState` owns only `buffers`; there is no `View`, so the
-cursor/view ownership model has nowhere to live.
 
-- [ ] Add `View` (viewport into one `BufferId` + cursor list + scroll +
-      view-local highlights). Cursors move from "floating" into views.
-- [ ] Rebuild `Cursor` on marks (carried over from D4): anchor/head become
-      `MarkId`s in the view's buffer, so cursors remap for free across edits
-      from other views (§3.1).
-- [ ] Add `Workspace` (settings scope + buffer membership) — plural API from
-      Phase 1 even with one implicit instance.
-- [ ] Add `ClientConn` when the protocol lands (Phase 1 skeleton / Phase 4).
-- [ ] Rename `EditorState` → `Editor` per the design, or document the alias.
+- [x] `View` (`crates/iota-core/view.rs`): viewport into one `BufferId` + an
+      ordered cursor set with a primary + a scroll position. Cursor add/remove/
+      collapse/normalize manage the backing marks; `release` frees them.
+- [x] `Cursor` rebuilt on marks (`crates/iota-core/cursor.rs`): `(anchor: Mark,
+      head: Mark, kind)` resolving against the buffer. Cursors remap for free
+      across edits from any view — covered by `edit_remaps_cursors_in_all_views`.
+- [x] `Workspace` (`crates/iota-core/workspace.rs`): root + buffer membership;
+      plural API with one implicit default. `#[ignore]`d two-workspace test
+      present (un-ignore when settings resolution lands, Phase 3/11).
+- [x] `EditorState` → `Editor` (`crates/iota-core/editor.rs`): owns buffers,
+      views, workspaces, and the `buffer_views` reverse index; created buffers
+      join the default workspace; `iota-lua` updated to the new name.
+- [ ] `view-local highlights` / soft-wrap state on `View` — deferred to their
+      feature phases (search highlights Phase 7, soft-wrap with the TUI).
+- [ ] Shared-view attachment (mirroring, §3.2) and view GC after a grace period
+      with cursor snapshotting (§3.2 / Phase 11) — deferred.
+- [ ] `ClientConn` / `clients` — deferred to Phase 4, when the protocol exists
+      and there is something concrete for a client to be.
+- [ ] Scroll anchor is a plain byte offset; revisit as a mark-backed anchor
+      when the TUI needs stable scroll across edits.
 
 ### D6 — Undo carries cursor/view state + boundary policy + buffer wiring (OPEN)
 

@@ -1,0 +1,328 @@
+//! Views: a viewport into one buffer with its own cursor set.
+//!
+//! A [`View`] holds a `BufferId`, a non-empty ordered list of [`Cursor`]s with
+//! a designated primary, and a scroll position (DESIGN §2.1, §3.1). Cursors
+//! belong to views, never to buffers; two views of the same buffer have
+//! independent cursors and scroll. Because cursors are marks in the buffer,
+//! every view's cursors remap automatically when the buffer is edited — no
+//! matter which view drove the edit (§3.2).
+//!
+//! A view references its buffer by id only. Operations that create, move, or
+//! remove cursors therefore take the owning [`Buffer`] so they can manage the
+//! backing marks.
+
+use slotmap::new_key_type;
+
+use crate::buffer::{Buffer, BufferId};
+use crate::cursor::{Cursor, CursorKind, ResolvedCursor};
+use crate::error::{Error, Result};
+
+new_key_type! {
+    /// Stable identifier for a view within the editor.
+    pub struct ViewId;
+}
+
+/// A viewport into a buffer with an independent cursor set.
+#[derive(Debug)]
+pub struct View {
+    buffer: BufferId,
+    cursors: Vec<Cursor>,
+    primary: usize,
+    /// Byte offset of the start of the topmost visible line. A simple scroll
+    /// model for now; it can become a mark-backed anchor later.
+    scroll_top: usize,
+}
+
+impl View {
+    /// Create a view on `buffer_id`, with a single collapsed cursor at offset 0.
+    ///
+    /// `buffer` must be the buffer identified by `buffer_id` (it owns the
+    /// cursor's marks).
+    pub fn new(buffer_id: BufferId, buffer: &mut Buffer) -> Result<Self> {
+        let cursor = Cursor::new(buffer, 0, CursorKind::CharWise)?;
+        Ok(Self {
+            buffer: buffer_id,
+            cursors: vec![cursor],
+            primary: 0,
+            scroll_top: 0,
+        })
+    }
+
+    pub fn buffer_id(&self) -> BufferId {
+        self.buffer
+    }
+
+    // ── Cursors ──────────────────────────────────────────────────────
+
+    pub fn primary(&self) -> &Cursor {
+        &self.cursors[self.primary]
+    }
+
+    pub fn primary_mut(&mut self) -> &mut Cursor {
+        &mut self.cursors[self.primary]
+    }
+
+    pub fn primary_index(&self) -> usize {
+        self.primary
+    }
+
+    pub fn set_primary(&mut self, index: usize) -> Result<()> {
+        if index >= self.cursors.len() {
+            return Err(Error::CursorIndexOutOfBounds {
+                index,
+                count: self.cursors.len(),
+            });
+        }
+        self.primary = index;
+        Ok(())
+    }
+
+    pub fn cursors(&self) -> &[Cursor] {
+        &self.cursors
+    }
+
+    pub fn get(&self, index: usize) -> Option<&Cursor> {
+        self.cursors.get(index)
+    }
+
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut Cursor> {
+        self.cursors.get_mut(index)
+    }
+
+    /// A view always has at least one cursor, so `is_empty` is intentionally
+    /// omitted — it would always return `false`.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn cursor_count(&self) -> usize {
+        self.cursors.len()
+    }
+
+    /// Resolve every cursor to concrete offsets in display order.
+    pub fn resolved_cursors(&self, buffer: &Buffer) -> Vec<ResolvedCursor> {
+        self.cursors
+            .iter()
+            .filter_map(|c| c.resolve(buffer))
+            .collect()
+    }
+
+    /// Add a collapsed cursor at `offset`, allocating its marks in `buffer`.
+    pub fn add_cursor(&mut self, buffer: &mut Buffer, offset: usize) -> Result<()> {
+        let cursor = Cursor::new(buffer, offset, CursorKind::CharWise)?;
+        self.cursors.push(cursor);
+        Ok(())
+    }
+
+    /// Remove the cursor at `index`, freeing its marks.
+    ///
+    /// Fails if this is the last cursor or the index is out of bounds. Adjusts
+    /// the primary index to remain valid.
+    pub fn remove_cursor(&mut self, buffer: &mut Buffer, index: usize) -> Result<()> {
+        if self.cursors.len() <= 1 {
+            return Err(Error::LastCursor);
+        }
+        if index >= self.cursors.len() {
+            return Err(Error::CursorIndexOutOfBounds {
+                index,
+                count: self.cursors.len(),
+            });
+        }
+        let removed = self.cursors.remove(index);
+        free_marks(buffer, &removed);
+        if self.primary > index {
+            self.primary -= 1;
+        } else if self.primary >= self.cursors.len() {
+            self.primary = self.cursors.len() - 1;
+        }
+        Ok(())
+    }
+
+    /// Reduce to a single cursor, freeing the others' marks and keeping the
+    /// primary.
+    pub fn collapse_to_primary(&mut self, buffer: &mut Buffer) {
+        let primary = self.cursors[self.primary];
+        for (i, cursor) in self.cursors.iter().enumerate() {
+            if i != self.primary {
+                free_marks(buffer, cursor);
+            }
+        }
+        self.cursors.clear();
+        self.cursors.push(primary);
+        self.primary = 0;
+    }
+
+    /// Sort cursors by caret offset and merge cursors that coincide (same
+    /// anchor and head), freeing the merged-away cursors' marks.
+    ///
+    /// Preserves the primary cursor's identity: afterwards the primary points
+    /// to the cursor at (or nearest after) the previous primary's caret.
+    pub fn normalize(&mut self, buffer: &mut Buffer) {
+        let primary_head = self.primary().head_offset(buffer).unwrap_or(0);
+
+        self.cursors
+            .sort_by_key(|c| c.head_offset(buffer).unwrap_or(0));
+
+        let mut i = 1;
+        while i < self.cursors.len() {
+            let same = self.cursors[i].head_offset(buffer)
+                == self.cursors[i - 1].head_offset(buffer)
+                && self.cursors[i].anchor_offset(buffer)
+                    == self.cursors[i - 1].anchor_offset(buffer);
+            if same {
+                let removed = self.cursors.remove(i);
+                free_marks(buffer, &removed);
+            } else {
+                i += 1;
+            }
+        }
+
+        self.primary = self
+            .cursors
+            .iter()
+            .position(|c| c.head_offset(buffer).unwrap_or(0) >= primary_head)
+            .unwrap_or(self.cursors.len() - 1);
+    }
+
+    /// Free the marks of every cursor — call before dropping the view so its
+    /// marks don't linger in the buffer.
+    pub fn release(&mut self, buffer: &mut Buffer) {
+        for cursor in &self.cursors {
+            free_marks(buffer, cursor);
+        }
+        self.cursors.clear();
+    }
+
+    // ── Scroll ───────────────────────────────────────────────────────
+
+    pub fn scroll_top(&self) -> usize {
+        self.scroll_top
+    }
+
+    pub fn set_scroll_top(&mut self, offset: usize) {
+        self.scroll_top = offset;
+    }
+}
+
+fn free_marks(buffer: &mut Buffer, cursor: &Cursor) {
+    for mark in cursor.marks() {
+        buffer.remove_mark(mark);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::editor::Editor;
+
+    fn view_on(text: &str) -> (Editor, BufferId, ViewId) {
+        let mut ed = Editor::new();
+        let b = ed.create_buffer_from_text(text);
+        let v = ed.open_view(b).unwrap();
+        (ed, b, v)
+    }
+
+    #[test]
+    fn new_view_has_one_cursor_at_origin() {
+        let (ed, b, v) = view_on("hello");
+        let view = ed.view(v).unwrap();
+        let buffer = ed.buffer(b).unwrap();
+        assert_eq!(view.cursor_count(), 1);
+        assert_eq!(view.primary().head_offset(buffer), Some(0));
+    }
+
+    #[test]
+    fn add_and_remove_cursors_manage_marks() {
+        let (mut ed, b, v) = view_on("hello world");
+        {
+            let (view, buffer) = ed.view_and_buffer_mut(v).unwrap();
+            view.add_cursor(buffer, 6).unwrap();
+            assert_eq!(view.cursor_count(), 2);
+            // 2 cursors × 2 marks
+            assert_eq!(buffer.mark_count(), 4);
+            view.remove_cursor(buffer, 1).unwrap();
+            assert_eq!(view.cursor_count(), 1);
+            assert_eq!(buffer.mark_count(), 2);
+        }
+        let _ = b;
+    }
+
+    #[test]
+    fn cannot_remove_last_cursor() {
+        let (mut ed, _b, v) = view_on("hello");
+        let (view, buffer) = ed.view_and_buffer_mut(v).unwrap();
+        assert!(matches!(
+            view.remove_cursor(buffer, 0).unwrap_err(),
+            Error::LastCursor
+        ));
+    }
+
+    #[test]
+    fn collapse_to_primary_frees_other_marks() {
+        let (mut ed, _b, v) = view_on("hello world");
+        let (view, buffer) = ed.view_and_buffer_mut(v).unwrap();
+        view.add_cursor(buffer, 3).unwrap();
+        view.add_cursor(buffer, 6).unwrap();
+        assert_eq!(buffer.mark_count(), 6);
+        view.collapse_to_primary(buffer);
+        assert_eq!(view.cursor_count(), 1);
+        assert_eq!(buffer.mark_count(), 2);
+    }
+
+    #[test]
+    fn normalize_sorts_and_dedups() {
+        let (mut ed, _b, v) = view_on("hello world foo");
+        let (view, buffer) = ed.view_and_buffer_mut(v).unwrap();
+        // primary is at 0; add out of order and a duplicate of one of them
+        view.add_cursor(buffer, 12).unwrap();
+        view.add_cursor(buffer, 6).unwrap();
+        view.add_cursor(buffer, 6).unwrap(); // duplicate caret
+        assert_eq!(view.cursor_count(), 4);
+        view.normalize(buffer);
+        let offsets: Vec<usize> = view
+            .resolved_cursors(buffer)
+            .iter()
+            .map(|c| c.head)
+            .collect();
+        assert_eq!(offsets, vec![0, 6, 12]);
+        // the duplicate's marks were freed: 3 cursors × 2 marks
+        assert_eq!(buffer.mark_count(), 6);
+    }
+
+    #[test]
+    fn two_views_have_independent_cursors() {
+        let mut ed = Editor::new();
+        let b = ed.create_buffer_from_text("hello world");
+        let v1 = ed.open_view(b).unwrap();
+        let v2 = ed.open_view(b).unwrap();
+
+        // Move v2's caret to 6, leave v1's at 0.
+        {
+            let (view2, buffer) = ed.view_and_buffer_mut(v2).unwrap();
+            view2.primary().move_to(buffer, 6).unwrap();
+        }
+        let buffer = ed.buffer(b).unwrap();
+        assert_eq!(ed.view(v1).unwrap().primary().head_offset(buffer), Some(0));
+        assert_eq!(ed.view(v2).unwrap().primary().head_offset(buffer), Some(6));
+    }
+
+    #[test]
+    fn edit_remaps_cursors_in_all_views() {
+        let mut ed = Editor::new();
+        let b = ed.create_buffer_from_text("hello world");
+        let v1 = ed.open_view(b).unwrap();
+        let v2 = ed.open_view(b).unwrap();
+        {
+            let (view2, buffer) = ed.view_and_buffer_mut(v2).unwrap();
+            view2.primary().move_to(buffer, 6).unwrap();
+        }
+
+        // Edit the buffer directly (as if driven by v1). Both views' cursors
+        // are marks in this buffer, so both remap.
+        ed.buffer_mut(b).unwrap().insert(0, ">>").unwrap();
+
+        let buffer = ed.buffer(b).unwrap();
+        // v1 cursor was at 0 with right gravity → rides the insertion to 2.
+        assert_eq!(ed.view(v1).unwrap().primary().head_offset(buffer), Some(2));
+        // v2 cursor was at 6 → shifts to 8.
+        assert_eq!(ed.view(v2).unwrap().primary().head_offset(buffer), Some(8));
+    }
+}

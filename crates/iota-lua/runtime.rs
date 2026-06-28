@@ -1,12 +1,12 @@
 use camino::Utf8PathBuf;
-use iota_core::{buffer::Buffer, editor::EditorState, io};
+use iota_core::{buffer::Buffer, editor::Editor, io};
 use mlua::{FromLuaMulti, Lua};
 
 use crate::buffer::BufferHandle;
 
 /// Wraps a [`Lua`] VM with the editor's shared state and registered API.
 ///
-/// The runtime owns the Lua VM, stores the [`EditorState`] in `app_data`,
+/// The runtime owns the Lua VM, stores the [`Editor`] in `app_data`,
 /// and exposes the `iota` global table for Lua scripts.
 pub struct LuaRuntime {
     lua: Lua,
@@ -15,10 +15,10 @@ pub struct LuaRuntime {
 impl LuaRuntime {
     /// Create a new Lua runtime, registering the editor API.
     ///
-    /// The provided [`EditorState`] is stored inside the Lua VM's `app_data`
+    /// The provided [`Editor`] is stored inside the Lua VM's `app_data`
     /// and is accessible to all userdata methods via `lua.app_data_ref()`
     /// / `lua.app_data_mut()`.
-    pub fn new(state: EditorState) -> mlua::Result<Self> {
+    pub fn new(state: Editor) -> mlua::Result<Self> {
         let lua = Lua::new();
         lua.set_app_data(state);
 
@@ -50,7 +50,7 @@ impl LuaRuntime {
             "create_buffer",
             lua.create_function(|lua, text: Option<String>| {
                 let mut state = lua
-                    .app_data_mut::<EditorState>()
+                    .app_data_mut::<Editor>()
                     .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
 
                 let id = match text {
@@ -70,7 +70,7 @@ impl LuaRuntime {
                     .await
                     .map_err(mlua::Error::external)?;
                 let mut state = lua
-                    .app_data_mut::<EditorState>()
+                    .app_data_mut::<Editor>()
                     .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
                 let id = state.create_buffer(buffer);
                 Ok(BufferHandle::new(id))
@@ -89,7 +89,7 @@ mod tests {
     use super::*;
 
     fn runtime() -> LuaRuntime {
-        LuaRuntime::new(EditorState::new()).unwrap()
+        LuaRuntime::new(Editor::new()).unwrap()
     }
 
     #[test]

@@ -33,33 +33,33 @@ divergences and their remediation live in =docs/divergences.md=; the most
 important is *D1: the code uses char offsets where =DESIGN.md= §2.2 mandates
 byte offsets* (DECIDED 2026-06-28: refactor the core to byte offsets).
 
-** Phase 1 status by bucket
-- DONE: encoding (UTF-8/BOM + =lossy_load=), async atomic file I/O,
-  =CursorSet= (multi-cursor primitive), undo *tree* primitive, =mlua= 5.4
-  wired with a buffer userdata + a tokio job scheduler.
-- PARTIAL / DIVERGENT: =Buffer= is not behind =TextStore= (D2); no batch
-  apply / =AppliedEdits= / version counter (D3); undo stores no cursor/view
-  state, has no boundary policy, and is not wired to the buffer (D6);
-  scheduler is a generic job spawner, not the yield-demotion command model
-  (D7); Lua error convention not followed (D8); offsets are char-based (D1).
-- MISSING: marks (D4) — foundational; =View= / =Workspace= / =Client=
-  entities (D5); protocol skeleton; debug client; =iota-client= /
-  =iota-debug-client= crates; property tests; the =#[ignore]=d two-workspace
-  test; the golden-message corpus.
+** Phase 1 status by bucket (updated 2026-06-28: D1–D5 landed)
+- DONE: encoding (UTF-8/BOM + =lossy_load=), async atomic file I/O, undo
+  *tree* primitive, =mlua= 5.4 wired with a buffer userdata + a tokio job
+  scheduler. *Plus, since the audit:* byte-offset =Buffer= behind a =TextStore=
+  trait (D1/D2); batch =apply= → =AppliedEdits= + version counter (D3);
+  per-buffer mark store remapped on every batch (D4); mark-based =Cursor=,
+  =View=, =Workspace=, and the =Editor= entity graph with a =buffer_views=
+  index (D5). Marks/cursors carry an invariant-#5 property test; the
+  =#[ignore]=d two-workspace test exists.
+- PARTIAL / DIVERGENT: undo stores no cursor/view state, no boundary policy,
+  and is not wired to =apply= (D6); scheduler is a generic job spawner, not the
+  yield-demotion command model (D7); Lua error convention not followed (D8).
+- MISSING: protocol skeleton; debug client; =iota-client= /
+  =iota-debug-client= crates; =ClientConn= (deferred to Phase 4); the
+  golden-message corpus.
 
-** Walking-skeleton milestone: NOT MET
-"Type into iota and save through the protocol via the debug client" is not
-achievable yet — there is no protocol, client, view, or dispatch loop. Saving
-a buffer *from a Lua test* works; saving *from a typed keystroke* does not.
+** Walking-skeleton milestone: NOT MET (data model now ready for it)
+"Type into iota and save through the protocol via the debug client" still needs
+the protocol + client + dispatch loop. But the data-model spine it sits on
+(=DESIGN.md= §2–3: buffers, views, cursors-as-marks, workspaces) now exists.
 
 ** Recommended sequence out of the current state
-1. D1 byte-offset refactor (cheapest now; gates marks/protocol columns).
-2. D2+D3 together (=TextStore= + batch apply + version) — both rewrite
-   =Buffer= internals; one source of truth for edits.
-3. D4 marks on top of D3's =AppliedEdits=; rebuild cursors on marks.
-4. D5 =View=/=Workspace= entities so cursors have a home.
-5. Protocol skeleton + debug client + dispatch loop → the actual skeleton.
-6. D6/D7/D8 fold in as the dispatcher and undo wiring come online.
+1. [DONE] D1 byte offsets; D2 =TextStore=; D3 batch =apply= + version.
+2. [DONE] D4 marks; D5 =View=/=Workspace=/=Editor= with cursors-on-marks.
+3. D6: wire undo recording into =apply= and store acting-view cursor state.
+4. Protocol skeleton + debug client + dispatch loop → the actual skeleton
+   (this is where D7 yield-demotion and D8 error convention naturally land).
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

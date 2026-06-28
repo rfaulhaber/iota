@@ -9,3 +9,5 @@ pub mod mark;
 pub mod region;
 pub mod textstore;
 pub mod undo;
+pub mod view;
+pub mod workspace;
