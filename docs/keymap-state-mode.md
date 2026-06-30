@@ -345,7 +345,8 @@ implementation needed:
 - **Key token notation** (§3) is proposed, not ratified — confirm the angle-
   bracket named-key form and modifier order before packages depend on it; it is
   a compatibility surface.
-- **Default timeout** value and whether it is per-state or global (§7).
+- **Default timeout** value (per-state, overridable; `timeout = false` disables —
+  see §13).
 - **`which-key`-style discovery** (showing pending-prefix candidates) — out of
   scope; the `desc` field reserves space for it.
 - **`E_STALE`** for raw offsets (D7 tail) intersects operator regions captured
@@ -353,3 +354,68 @@ implementation needed:
   written in the recommended idiom.
 - Detailed multiple-cursor semantics → `docs/multiple-cursor-semantics.md`.
 - Lua module/naming/error specifics → `docs/lua-stdlib-design.md`.
+
+## 13. Paradigm neutrality (standing constraint)
+
+**The goal, stated plainly:** give people enough first-class tools to build the
+keymapping they want — vim, emacs, helix, kakoune, or something new — and don't
+show a strong preference, in either the engine *or* the defaults. Two
+obligations:
+
+1. **Sufficiency.** The primitives must be expressive enough to model each
+   paradigm without patching Rust.
+2. **Neutrality.** No paradigm is baked into the engine, and the shipped
+   *defaults* don't impose one (CLAUDE.md goal 5: minimal sensible defaults;
+   vim/emacs are opt-in packages).
+
+The neutrality test, applied to every change: *could a third party build
+emacs/kakoune/helix bindings without patching Rust — and without fighting the
+defaults?*
+
+### 13.1 Engine ↔ package boundary
+
+| Layer | Lives in | Contents |
+|-------|----------|----------|
+| **Engine (neutral mechanism)** | Rust (`InputRouter`, `Dispatcher`, core cursors) | per-view states + fallback; trie keymaps; candidate-map priority + `when`/fallthrough; pending sequence; the ambiguity timeout *mechanism*; count *accumulation* mechanism; dispatch as coroutines; cursors as `(anchor,head)` mark pairs |
+| **Standard library (tools)** | Lua (`runtime/core`) | the `iota.state`/`keymap`/`command`/`operator`/`motion`/`textobject` registries and the `walk`; pure data + functions, all overridable |
+| **Paradigm packages (policy)** | Lua (`runtime/vim`, `runtime/emacs`, …) | the actual model — vim's operator-pending + verb→object, emacs's modeless chords + `C-u`, kakoune/helix's selection-first verbs |
+| **Baseline default** | Lua (`runtime/base`) | *minimal & neutral*: an `insert`/modeless state, basic motion, save/quit. Not a paradigm. |
+
+### 13.2 Concept → primitive (sufficiency audit)
+
+| Concept | vim | emacs | kakoune / helix | Primitive | Status |
+|---|---|---|---|---|---|
+| modal / modeless | many states | one state | few states | per-view state + fallback | ✅ |
+| key sequences / prefixes | leader | `C-x C-s` | space-menu | trie keymaps | ✅ |
+| verb/object **order** | verb→object | — | **object→verb** | order is package policy; engine is agnostic (operator-pending is a vim-package state) | ✅ |
+| selections | visual | mark/region | **first-class multi** | cursors = `(anchor,head)` marks; N per view | ⚠️ **Lua selection API not yet exposed** (only collapse) |
+| numeric argument | digits | `C-u` | digits | per-state digit count (`count="prefix"`, opt-in); `C-u` is a package command over per-view state | ✅ overridable |
+| prefix timeout | flush on expiry | **never** | — | per-state `timeout = <ms> | false` | ✅ (fixed) |
+| registers | `"x` | kill-ring / `C-x r` | `"x` | register selection = Lua-driven pending slot (C-2) | ⚠️ must stay Lua-driven |
+| cancel / quit | `<esc>` | `C-g` | `<esc>` | needs an engine "reset pending" the cancel key binds | ⚠️ tracked |
+| repeat | `.` | — | — | semantic record (C-2), a package concern | ⏳ |
+| commands | `:` | `M-x` | `:` | `iota.command` registry + dispatch | ✅ |
+
+### 13.3 Known neutrality deviations (to correct)
+
+- **The default install currently imposes a vim-ish normal mode.**
+  `keymap::install` loads `OPERATOR_CONFIG` (operator-pending, `d`/`c`, `dd`)
+  into the *baseline*. That shows a strong preference. **Fix:** `runtime/core`
+  (the neutral framework = the tools) stays default; the operator-pending
+  *model* moves to a `runtime/vim` package loaded opt-in; `runtime/base` shrinks
+  to a minimal neutral default. Interim until a package/config loader exists,
+  `OPERATOR_CONFIG` is explicitly "the vim package sitting in the default slot,"
+  not engine.
+- **Expose a Lua selection API** (`view:select(i, anchor, head)` / per-cursor
+  extend) so selection-first editors (kakoune/helix) can build verbs over
+  selections. Core already has `Cursor::extend_to`; this is unexposed surface,
+  not a redesign.
+- **Register selection and `C-g`-style pending reset** must be Lua-drivable, not
+  Rust-hardcoded, when built (C-2).
+
+### 13.4 As-built (timeout neutrality, 2026-06-30)
+
+A state opts out of the ambiguity timeout with `timeout = false` (emacs-style
+prefixes that wait forever) or sets `timeout = <ms>`; the default is the
+router's. `InputRouter::feed_key` reads it via `state_timeout`. This removed the
+one neutrality deviation that actually *blocked* a paradigm (emacs `C-x …`).

@@ -209,6 +209,14 @@ the existing `Scheduler`.
       count composes (`3d2w`). Deferred to **Slice C-2**: registers + yank and
       `.`-repeat, plus multi-cursor *creation* commands. See
       `docs/keymap-state-mode.md` §9, §11 and `docs/multiple-cursor-semantics.md`.
+      **Paradigm neutrality** is now a standing constraint
+      (`docs/keymap-state-mode.md` §13): the engine + defaults must let users
+      build vim/emacs/kakoune/helix keymaps without patching Rust and without a
+      strong default preference. Fixed: per-state `timeout = false` (emacs
+      prefixes never expire). Tracked deviations: the default install still
+      imposes a vim-ish normal mode (move it to an opt-in `vim` package; shrink
+      `base` to neutral), no Lua selection API yet (blocks selection-first
+      kakoune/helix), and register/`C-g` must stay Lua-driven (C-2).
 - [ ] The D6 undo-boundary `undo.boundary()` primitive now has its prerequisite
       (a dispatcher); implement the per-command + coalescing + idle policy.
 

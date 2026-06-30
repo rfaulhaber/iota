@@ -134,12 +134,13 @@ impl InputRouter {
         let outcome = walk(lua, &ctx, &tokens)?;
 
         if outcome.more {
-            // Incomplete prefix: keep waiting, but arm the timeout so a complete
-            // binding at this node (or the fallback) fires if no key follows.
-            self.pending
-                .entry(view)
-                .or_default()
-                .deadline = Some(Instant::now() + self.timeout);
+            // Incomplete prefix: keep waiting. Arm the timeout so a complete
+            // binding at this node (or the fallback) fires if no key follows —
+            // unless the active state opts out (`timeout = false`), the
+            // emacs-style "prefix keys wait forever" behaviour (§13).
+            let deadline = state_timeout(lua, &state, self.timeout)?
+                .map(|window| Instant::now() + window);
+            self.pending.entry(view).or_default().deadline = deadline;
             Ok(())
         } else if let Some(run) = outcome.run {
             dispatcher.dispatch_function(lua, run, Value::Table(ctx))?;
@@ -370,6 +371,24 @@ fn count_rule_is_prefix(lua: &Lua, state: &str) -> mlua::Result<bool> {
     match states.get::<Value>(state)? {
         Value::Table(def) => Ok(def.get::<Option<String>>("count")?.as_deref() == Some("prefix")),
         _ => Ok(false),
+    }
+}
+
+/// The ambiguity-timeout window for a state: `Some(window)` to arm, or `None`
+/// if the state set `timeout = false` (emacs-style prefixes that never expire,
+/// §13). A `timeout = <ms>` field overrides the router default.
+fn state_timeout(lua: &Lua, state: &str, default: Duration) -> mlua::Result<Option<Duration>> {
+    let iota: Table = lua.globals().get("iota")?;
+    let states: Table = iota.get::<Table>("state")?.get("__defs")?;
+    let Value::Table(def) = states.get::<Value>(state)? else {
+        return Ok(Some(default));
+    };
+    match def.get::<Value>("timeout")? {
+        Value::Boolean(false) => Ok(None),
+        Value::Integer(ms) if ms >= 0 => Ok(Some(Duration::from_millis(ms as u64))),
+        Value::Number(ms) if ms >= 0.0 => Ok(Some(Duration::from_millis(ms as u64))),
+        // nil, `true`, or anything else → the router default.
+        _ => Ok(Some(default)),
     }
 }
 
@@ -966,6 +985,28 @@ mod tests {
         assert!(fired);
         assert!(!r.has_pending(v));
         assert!(rt.eval::<Option<String>>("FIRED").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn state_can_disable_the_timeout() {
+        let (rt, mut d, mut r, v) = setup();
+        // An emacs-style state: prefix keys wait forever (§13 neutrality).
+        runtime_define(
+            &rt,
+            r#"iota.state.define("emacsish", {
+                 timeout = false,
+                 fallback = function(_ctx) end,
+                 keymaps = { ["C-x"] = { ["C-s"] = { run = function() SAVED = true end } } },
+               })"#,
+        );
+        set_state(&rt, v, "emacsish");
+        r.feed_key(rt.lua(), &mut d, v, "C-x", None).unwrap();
+        assert!(r.has_pending(v));
+        assert!(r.next_deadline().is_none(), "disabled timeout should not arm");
+        // The sequence still completes on the next key.
+        r.feed_key(rt.lua(), &mut d, v, "C-s", None).unwrap();
+        assert!(rt.eval::<bool>("SAVED").unwrap());
+        assert!(!r.has_pending(v));
     }
 
     #[tokio::test]
