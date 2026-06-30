@@ -6,8 +6,8 @@
 > [`Dispatcher`](../crates/iota-lua/command.rs) (D7), the `Editor`/`View`
 > entity graph (D5), and the protocol `KeyEvent` (walking skeleton). Where this
 > doc and `DESIGN.md` disagree on detail, `DESIGN.md` wins on scope; this doc
-> wins on implementation specifics until folded back. Companion to the
-> still-unwritten `docs/multiple-cursor-semantics.md` and
+> wins on implementation specifics until folded back. Companion to
+> `docs/multiple-cursor-semantics.md` (drafted) and the still-unwritten
 > `docs/lua-stdlib-design.md`, which it references but does not supersede.
 
 ## 1. Purpose
@@ -246,7 +246,7 @@ consume:
 Multiple cursors fall out of the model: resolution is **per view** (one state,
 one pending sequence, one count), and the resolved motion/operator is evaluated
 **per cursor**. Detailed cursor × operator × undo × view semantics belong to
-`docs/multiple-cursor-semantics.md` (still to be written); this doc assumes the
+`docs/multiple-cursor-semantics.md` (drafted); this doc assumes the
 "a list of cursors, usually one" model and the §3.4 normalization already in
 `Buffer::apply`.
 

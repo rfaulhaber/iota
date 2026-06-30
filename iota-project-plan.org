@@ -104,8 +104,10 @@ corrects them. If the timebox expires, ship what exists and begin Phase 1
 anyway — design accretion is currently the project's largest risk.
 
 ** TODO Deliverables
-- [ ] =docs/multiple-cursor-semantics.md= — cursors × operators × counts ×
-  undo × LSP × *views × clients* (the last axis is new; see =DESIGN.md= §3)
+- [X] =docs/multiple-cursor-semantics.md= — cursors × operators × counts ×
+  registers × undo × LSP × *views × clients* + degenerate cases. Drafted
+  2026-06-30, grounded in the cursor/mark/undo code; prerequisite for keymap
+  Slice C. Decisions MC-1..MC-6 logged; ~70% per the Phase 0 timebox.
 - [ ] =docs/reference-extension.md= — surround-style extension written
   against the intended Lua API; must "compile under review"
 - [ ] =docs/lua-stdlib-design.md= — expand =DESIGN.md= §9 into the full

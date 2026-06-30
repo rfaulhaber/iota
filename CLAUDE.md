@@ -15,7 +15,7 @@
 | `CLAUDE.md` (this file)             | Scope, goals, policies, decision log. The orientation document for any agent or contributor.                    |
 | `DESIGN.md`                         | Detailed technical design: data model, execution pipeline, protocol, two-domain semantics, Lua API conventions. |
 | `iota-project-plan.org`             | Phased implementation path, milestones, risk checkpoints.                                                       |
-| `docs/multiple-cursor-semantics.md` | (To be written, Phase 0) Cursors × operators × undo × LSP × **views × clients**.                                |
+| `docs/multiple-cursor-semantics.md` | Cursors × operators × counts × registers × undo × LSP × **views × clients** + degenerate cases. Drafted 2026-06-30; prerequisite for keymap Slice C. |
 | `docs/reference-extension.md`       | (To be written, Phase 0) Speculative surround-style extension validating the Lua API.                           |
 | `docs/lua-stdlib-design.md`         | (To be written, Phase 0) Lua module layout, naming, error conventions. Skeleton in `DESIGN.md` §9.              |
 | `docs/keymap-state-mode.md`         | Design for the §8 keymap/state/mode resolution layer: data model, pipeline, dispatch integration, phased plan.  |
