@@ -10,3 +10,6 @@ path = "lib.rs"
 workspace = true
 
 [dependencies]
+serde.workspace = true
+rmp-serde.workspace = true
+thiserror.workspace = true

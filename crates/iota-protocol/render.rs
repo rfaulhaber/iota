@@ -1,0 +1,115 @@
+//! Server → client render messages (DESIGN §6.3).
+//!
+//! Rendering is **line-based and palette-driven**. A [`ViewDelta`] carries only
+//! the lines that changed, styled by index into a server-pushed
+//! [`StyleTableUpdate`] rather than inline colors — this keeps a one-character
+//! keystroke's delta to a damaged line or two, a few hundred bytes (a tested
+//! invariant of the golden-message corpus). Coordinates are logical lines and
+//! grapheme-cluster columns; nothing assumes a terminal cell grid, so a GUI
+//! client maps spans to pixels itself.
+
+use serde::{Deserialize, Serialize};
+
+use crate::ids::ViewId;
+
+/// Palette index into the server-pushed style table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StyleId(pub u32);
+
+/// An RGB color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+/// A resolved visual style — one entry of the client's palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Style {
+    pub fg: Option<Rgb>,
+    pub bg: Option<Rgb>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+}
+
+/// Replaces or extends the client's style palette (DESIGN §6.3).
+///
+/// Sent before the deltas that reference new [`StyleId`]s; entries already in
+/// the client's palette and not listed here are unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StyleTableUpdate {
+    pub entries: Vec<(StyleId, Style)>,
+}
+
+/// A run of text sharing one style.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StyledSpan {
+    pub text: String,
+    pub style: StyleId,
+}
+
+/// The full styled content of one logical line, replacing whatever the client
+/// had for that line index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineUpdate {
+    /// 0-based logical line index in the buffer.
+    pub line: u64,
+    pub spans: Vec<StyledSpan>,
+}
+
+/// One caret in a view, in logical (line, grapheme-column) coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorMarker {
+    pub line: u64,
+    pub column: u64,
+    /// Whether this is the view's primary caret.
+    pub primary: bool,
+}
+
+/// Incremental update to a view's rendered content (DESIGN §6.3).
+///
+/// Scoped to the client's declared viewport. Cursors ride in the same message
+/// as the content they refer to, so content and caret never tear.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewDelta {
+    pub view: ViewId,
+    /// The buffer version this delta produces.
+    pub version: u64,
+    /// Viewport shift in lines when the view scrolled (positive = toward the
+    /// end of the buffer), or `None` when content changed in place.
+    pub scroll: Option<i64>,
+    /// Damaged lines, by logical index — only the lines that changed.
+    pub lines: Vec<LineUpdate>,
+    /// The view's full cursor set after this delta is applied.
+    pub cursors: Vec<CursorMarker>,
+}
+
+/// A full-viewport snapshot for attach, resize, or recovery after a client
+/// reports a damage gap (DESIGN §6.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewSnapshot {
+    pub view: ViewId,
+    pub version: u64,
+    /// Logical index of the topmost visible line.
+    pub top_line: u64,
+    pub lines: Vec<LineUpdate>,
+    pub cursors: Vec<CursorMarker>,
+}
+
+/// The shape a client should render the caret as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CursorShape {
+    Block,
+    Bar,
+    Underline,
+}
+
+/// Caret appearance for a view (DESIGN §6.2 `CursorStyle`). Sent separately from
+/// content; positions travel in [`ViewDelta`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorStyle {
+    pub shape: CursorShape,
+    pub blink: bool,
+}

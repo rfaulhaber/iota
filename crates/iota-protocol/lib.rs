@@ -1,14 +1,38 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! `iota-protocol`: the wire contract between iota clients and the server.
+//!
+//! This crate is the **only** type surface a client sees. Per the Protocol
+//! Discipline rules (CLAUDE.md):
+//!
+//! - It must not depend on `iota-core`, and no message may carry an `iota-core`
+//!   type. Identifiers here are connection-scoped epoch handles (see [`ids`]),
+//!   not slotmap keys; paths cross as `String`. The server keeps the
+//!   translation table. This is what makes the Phase 4 out-of-process split a
+//!   transport swap rather than a rewrite.
+//! - The transport may be an in-process channel or a Unix socket / named pipe;
+//!   these types are identical on both (DESIGN §6.1).
+//!
+//! The shape is a MessagePack-RPC-style hybrid (decision #15, DESIGN §6): both
+//! directions exchange correlated **requests** (carrying a [`RequestId`]) and
+//! fire-and-forget **notifications**. See [`message::FromClient`] and
+//! [`message::FromServer`] for the envelopes. Until the end of Phase 5 the wire
+//! format is unstable and breaking changes are expected (DESIGN §6.4).
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub mod codec;
+pub mod ids;
+pub mod input;
+pub mod message;
+pub mod render;
+pub mod version;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use codec::{CodecError, decode, encode};
+pub use ids::{BufferId, RequestId, ViewId, WindowId};
+pub use input::{KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseKind};
+pub use message::{
+    ClientNotification, ClientRequest, ClientResponse, FromClient, FromServer, HelloResult, Layout,
+    ProtocolError, ServerNotification, ServerRequest, ServerResponse, Window,
+};
+pub use render::{
+    CursorMarker, CursorShape, CursorStyle, LineUpdate, Rgb, Style, StyleId, StyleTableUpdate,
+    StyledSpan, ViewDelta, ViewSnapshot,
+};
+pub use version::{PROTOCOL_VERSION, ProtocolVersion};
