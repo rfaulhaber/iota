@@ -58,6 +58,22 @@ impl UserData for BufferHandle {
             this.with_buffer_mut(lua, |buf| buf.delete(start, end).to_lua())
         });
 
+        // The yield-forbidden apply segment (DESIGN §4.2). Running `body` in a
+        // child coroutine means a stray `coroutine.yield` (e.g. an
+        // `iota.async.*` call) surfaces here as a status of `Resumable`, which
+        // we reject — rather than suspending the enclosing command mid-apply.
+        // `body` edits through the buffer handle it closes over.
+        methods.add_method("transact", |lua, _this, body: mlua::Function| {
+            let thread = lua.create_thread(body)?;
+            let _: mlua::MultiValue = thread.resume(())?;
+            match thread.status() {
+                mlua::ThreadStatus::Resumable => Err(mlua::Error::external(
+                    "yield is not allowed inside buffer:transact (the apply segment must not block)",
+                )),
+                _ => Ok(()),
+            }
+        });
+
         methods.add_method("text", |lua, this, ()| {
             this.with_buffer(lua, |buf| Ok(buf.text()))
         });

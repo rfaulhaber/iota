@@ -158,23 +158,41 @@ dispatcher exists.
       depends on the command dispatcher (D7). Until then, one transaction =
       one undo step.
 
-### D7 — Yield-demotion command model (OPEN: align code to design)
+### D7 — Yield-demotion command model (LARGELY RESOLVED 2026-06-30; E_STALE + keymap layer deferred)
 
 `DESIGN.md` §4.2: every command runs in a fresh Lua coroutine; completing
 without yielding = interactive; yielding = demoted to background, resumed on
 the main thread between keystrokes; stale raw offsets raise `E_STALE`;
-`buffer:transact(fn)` forbids yields in the apply segment. The current
-`Scheduler` is a reasonable generic tokio job-spawner (cancellation tokens,
-RAII cleanup, error sink) but is **not** this model, and async Lua currently
-runs via `mlua`'s async on tokio workers — in tension with §9's "one Lua
-state, owned by the main thread; background tasks never touch it."
+`buffer:transact(fn)` forbids yields in the apply segment. The
+`Dispatcher` (`crates/iota-lua/command.rs`) now implements this model on top of
+the existing `Scheduler`.
 
-- [ ] Build the command dispatcher: fresh coroutine per command, demote on
-      first yield, resume on the main thread.
-- [ ] `E_STALE` enforcement on raw offsets vs buffer version (needs D3).
-- [ ] `buffer:transact` (yield-forbidden apply segment).
-- [ ] Reconcile Lua-state threading with §9 (Lua on main thread; Rust async
-      results cross back via the scheduler, not by running Lua off-thread).
+- [x] Command dispatcher: `iota.command.define(name, fn)` registers; `dispatch`
+      runs the command in a fresh coroutine resumed synchronously, returning
+      `Completed` (no yield) or `Demoted(id)` (yielded). `pump`/`pump_blocking`
+      resume parked commands on the main thread when their effect completes;
+      `cancel`/`cancel_all` drop coroutines and signal their jobs (C-g).
+- [x] Lua-state threading reconciled with §9 via **yield-as-effect**: async
+      primitives are pure-Lua shims (`iota.async.sleep`/`echo`) that
+      `coroutine.yield` an effect table. The dispatcher spawns only the Rust
+      future on the `Scheduler`; the result returns over a `crossbeam` channel
+      and the *main thread* resumes the coroutine. Lua never runs off-thread;
+      only inert data crosses. (The previous `mlua`-async-on-tokio path in
+      `runtime.rs::load_buffer` remains for now and should migrate to an effect.)
+- [x] `buffer:transact(fn)` (yield-forbidden apply segment): runs `fn` in a
+      child coroutine and rejects a yield as an error. Tested with the
+      *gather async, apply sync* idiom (`iota.async.echo` then `transact`).
+- [ ] `E_STALE` enforcement on raw offsets vs buffer version: deferred. The
+      *safe* path is delivered — marks remap across edits, and `transact`
+      guarantees the apply segment can't be interleaved — which is the
+      recommended idiom anyway. `E_STALE` is the guardrail for the unsafe
+      raw-offset path and needs a version-tagged position userdata threaded
+      through the whole Lua buffer API.
+- [ ] §8 keymap / state / mode resolution (trie, `when`, fallthrough, counts)
+      and wiring the dispatcher into `iota-server` to replace the hardcoded
+      `dispatch.rs` — a separate subsystem the dispatcher is the substrate for.
+- [ ] The D6 undo-boundary `undo.boundary()` primitive now has its prerequisite
+      (a dispatcher); implement the per-command + coalescing + idle policy.
 
 ### D8 — Lua error convention (OPEN: align code to design)
 
