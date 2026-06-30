@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use slotmap::SlotMap;
 
 use crate::buffer::{Buffer, BufferId};
+use crate::edit::EditOp;
 use crate::error::{Error, Result};
 use crate::view::{View, ViewId};
 use crate::workspace::{Workspace, WorkspaceId};
@@ -146,6 +147,77 @@ impl Editor {
         Some((view, buffer))
     }
 
+    // ── Editing & Undo (DESIGN §7) ───────────────────────────────────
+
+    /// Run a command against a view and its buffer as one undo step.
+    ///
+    /// Snapshots the acting view's cursors, runs `f` (which performs the text
+    /// edits via [`Buffer::apply`] and any cursor moves), then commits a single
+    /// undo node spanning the whole command and stamps it with the before/after
+    /// cursor state. This transaction *is* the undo boundary for now; the
+    /// Lua-driven coalescing policy (decision #16) layers on top later.
+    pub fn transact<F>(&mut self, view_id: ViewId, f: F) -> Result<()>
+    where
+        F: FnOnce(&mut View, &mut Buffer) -> Result<()>,
+    {
+        let (view, buffer) = self.view_and_buffer_mut(view_id).ok_or(Error::ViewNotFound)?;
+        let before = view.snapshot(buffer);
+        f(view, buffer)?;
+        let after = view.snapshot(buffer);
+        if buffer.commit_undo() {
+            buffer.stamp_undo_cursors(view_id, before, after);
+        }
+        Ok(())
+    }
+
+    /// Apply a batch of text edits through `view_id` as one undo step.
+    ///
+    /// Convenience over [`transact`](Editor::transact) for the common case of a
+    /// pure text edit with no explicit cursor repositioning; the view's cursors
+    /// follow the edit automatically through mark remapping.
+    pub fn edit(&mut self, view_id: ViewId, ops: &[EditOp]) -> Result<()> {
+        self.transact(view_id, |_view, buffer| {
+            buffer.apply(ops)?;
+            Ok(())
+        })
+    }
+
+    /// Undo the last edit group on `view_id`'s buffer, restoring the acting
+    /// view's cursors. Returns `false` if there was nothing to undo.
+    ///
+    /// The cursor state is restored on the *acting* view recorded with the edit
+    /// (DESIGN §7), which may differ from `view_id`; other views observing the
+    /// buffer follow the text change through their marks.
+    pub fn undo(&mut self, view_id: ViewId) -> Result<bool> {
+        let buffer_id = self.views.get(view_id).ok_or(Error::ViewNotFound)?.buffer_id();
+        let buffer = self.buffers.get_mut(buffer_id).ok_or(Error::BufferNotFound)?;
+        let Some(step) = buffer.undo() else {
+            return Ok(false);
+        };
+        if let Some(cursors) = step.cursors
+            && let Some((view, buffer)) = self.view_and_buffer_mut(cursors.view)
+        {
+            view.restore(buffer, &cursors.before)?;
+        }
+        Ok(true)
+    }
+
+    /// Redo the next edit group on `view_id`'s buffer, restoring the acting
+    /// view's post-edit cursors. Returns `false` if there was nothing to redo.
+    pub fn redo(&mut self, view_id: ViewId) -> Result<bool> {
+        let buffer_id = self.views.get(view_id).ok_or(Error::ViewNotFound)?.buffer_id();
+        let buffer = self.buffers.get_mut(buffer_id).ok_or(Error::BufferNotFound)?;
+        let Some(step) = buffer.redo() else {
+            return Ok(false);
+        };
+        if let Some(cursors) = step.cursors
+            && let Some((view, buffer)) = self.view_and_buffer_mut(cursors.view)
+        {
+            view.restore(buffer, &cursors.after)?;
+        }
+        Ok(true)
+    }
+
     // ── Workspaces ───────────────────────────────────────────────────
 
     pub fn default_workspace(&self) -> WorkspaceId {
@@ -226,6 +298,124 @@ mod tests {
         assert!(ed.view(v1).is_none());
         assert!(ed.view(v2).is_none());
         assert_eq!(ed.views_of(b).count(), 0);
+    }
+
+    // ── Editing & undo ───────────────────────────────────────────────
+
+    #[test]
+    fn edit_through_view_is_undoable() {
+        let mut ed = Editor::new();
+        let b = ed.create_buffer_from_text("hello");
+        let v = ed.open_view(b).unwrap();
+
+        ed.edit(v, &[EditOp::Insert { at: 5, text: " world".into() }])
+            .unwrap();
+        assert_eq!(ed.buffer(b).unwrap().text(), "hello world");
+
+        assert!(ed.undo(v).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "hello");
+        assert!(ed.redo(v).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "hello world");
+    }
+
+    /// Invariant #4: N edits followed by N undos restores the text *and* the
+    /// acting view's cursor state — including caret moves that mark remapping
+    /// alone could not reconstruct.
+    #[test]
+    fn undo_restores_text_and_acting_cursors() {
+        let mut ed = Editor::new();
+        let b = ed.create_buffer_from_text("hello world");
+        let v = ed.open_view(b).unwrap();
+
+        let orig_text = ed.buffer(b).unwrap().text();
+        let orig_cursors = {
+            let (view, buffer) = ed.view_and_buffer_mut(v).unwrap();
+            view.snapshot(buffer)
+        };
+
+        // Each command edits text *and* jumps the caret somewhere the edit does
+        // not imply, so correct restoration depends on the stored snapshot.
+        ed.transact(v, |view, buffer| {
+            buffer.apply(&[EditOp::Insert { at: 11, text: "!".into() }])?;
+            view.primary().move_to(buffer, 0)?; // jump home
+            Ok(())
+        })
+        .unwrap();
+
+        ed.transact(v, |view, buffer| {
+            buffer.apply(&[EditOp::Delete { range: 0..6 }])?; // drop "hello "
+            let end = buffer.len_bytes();
+            view.primary().move_to(buffer, end)?; // jump to end
+            Ok(())
+        })
+        .unwrap();
+
+        assert_ne!(ed.buffer(b).unwrap().text(), orig_text);
+
+        assert!(ed.undo(v).unwrap());
+        assert!(ed.undo(v).unwrap());
+        assert!(!ed.undo(v).unwrap()); // history exhausted
+
+        assert_eq!(ed.buffer(b).unwrap().text(), orig_text);
+        let restored = {
+            let (view, buffer) = ed.view_and_buffer_mut(v).unwrap();
+            view.snapshot(buffer)
+        };
+        assert_eq!(restored, orig_cursors);
+    }
+
+    #[test]
+    fn redo_restores_post_edit_cursors() {
+        let mut ed = Editor::new();
+        let b = ed.create_buffer_from_text("abc");
+        let v = ed.open_view(b).unwrap();
+
+        ed.transact(v, |view, buffer| {
+            buffer.apply(&[EditOp::Insert { at: 3, text: "XYZ".into() }])?;
+            view.primary().move_to(buffer, 0)?; // post-edit caret at home
+            Ok(())
+        })
+        .unwrap();
+        let after = {
+            let (view, buffer) = ed.view_and_buffer_mut(v).unwrap();
+            view.snapshot(buffer)
+        };
+
+        ed.undo(v).unwrap();
+        ed.redo(v).unwrap();
+
+        assert_eq!(ed.buffer(b).unwrap().text(), "abcXYZ");
+        let restored = {
+            let (view, buffer) = ed.view_and_buffer_mut(v).unwrap();
+            view.snapshot(buffer)
+        };
+        assert_eq!(restored, after);
+    }
+
+    #[test]
+    fn undo_restores_the_acting_view_not_the_invoking_one() {
+        // v1 drives an edit; undoing via v2 still restores v1's caret (§7),
+        // while v2's own caret only follows the text through its marks.
+        let mut ed = Editor::new();
+        let b = ed.create_buffer_from_text("hello world");
+        let v1 = ed.open_view(b).unwrap();
+        let v2 = ed.open_view(b).unwrap();
+
+        ed.transact(v1, |view, buffer| {
+            buffer.apply(&[EditOp::Insert { at: 0, text: "XX".into() }])?;
+            let end = buffer.len_bytes();
+            view.primary().move_to(buffer, end)?; // v1 caret jumps to end
+            Ok(())
+        })
+        .unwrap();
+
+        // Undo is invoked through v2, but the node recorded v1 as the actor.
+        assert!(ed.undo(v2).unwrap());
+
+        let buffer = ed.buffer(b).unwrap();
+        // v1 restored to its pre-edit caret (origin).
+        assert_eq!(ed.view(v1).unwrap().primary().head_offset(buffer), Some(0));
+        assert_eq!(buffer.text(), "hello world");
     }
 
     // Forward-compatibility (decision #9): the workspace API is plural from

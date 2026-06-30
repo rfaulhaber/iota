@@ -2,8 +2,41 @@
 //!
 //! The recorded-change type lives in [`crate::edit`]; this module is the
 //! history structure that stores, inverts, and navigates batches of them.
+//!
+//! Beyond text, each committed node optionally carries [`UndoCursors`]: the
+//! acting view and a before/after snapshot of its cursor set (DESIGN §7). The
+//! tree only stores this metadata — applying inverse edits and restoring the
+//! snapshot onto a view is the [`Editor`](crate::editor::Editor)'s job, since
+//! cursors live in views, not buffers.
 
 pub use crate::edit::Edit;
+
+use crate::cursor::CursorSnapshot;
+use crate::view::ViewId;
+
+/// Cursor/view state attached to a committed undo node (DESIGN §7).
+///
+/// Records which view drove the edit and that view's cursor set immediately
+/// before and after the group. Undo restores `before`; redo restores `after`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoCursors {
+    /// The view that drove the edit group.
+    pub view: ViewId,
+    /// The acting view's cursors before the group was applied.
+    pub before: CursorSnapshot,
+    /// The acting view's cursors after the group was applied.
+    pub after: CursorSnapshot,
+}
+
+/// The outcome of an undo or redo step: the inverse/forward edits applied to
+/// the buffer plus the cursor state to restore (if the node carried any).
+#[derive(Debug, Clone)]
+pub struct UndoStep {
+    /// Changes applied to the buffer to perform the step, in application order.
+    pub edits: Vec<Edit>,
+    /// Cursor/view state recorded on the navigated node, if any.
+    pub cursors: Option<UndoCursors>,
+}
 
 // ── Tree internals ──────────────────────────────────────────────────
 
@@ -26,6 +59,10 @@ struct UndoNode {
     /// Reserved for future time-based traversal (vim `g-`/`g+`).
     #[allow(dead_code)]
     seq: u64,
+    /// Acting view + cursor snapshots, stamped after commit (DESIGN §7).
+    /// `None` for the root and for edits not driven through a view (e.g. direct
+    /// buffer edits in tests).
+    cursors: Option<UndoCursors>,
 }
 
 // ── UndoTree ────────────────────────────────────────────────────────
@@ -76,6 +113,7 @@ impl UndoTree {
             children: Vec::new(),
             preferred_child: None,
             seq: 0,
+            cursors: None,
         };
         Self {
             nodes: vec![root],
@@ -117,6 +155,7 @@ impl UndoTree {
             children: Vec::new(),
             preferred_child: None,
             seq,
+            cursors: None,
         });
 
         self.nodes[self.current].children.push(new_id);
@@ -128,6 +167,29 @@ impl UndoTree {
     /// Whether there are uncommitted pending edits.
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    // ── Cursor / view metadata (DESIGN §7) ───────────────────────────
+
+    /// Attach cursor/view state to the current node (the one most recently
+    /// committed). No-op at the root, which carries no edits to restore around.
+    pub fn set_current_cursors(&mut self, cursors: UndoCursors) {
+        if self.current != 0 {
+            self.nodes[self.current].cursors = Some(cursors);
+        }
+    }
+
+    /// Cursor/view state of the current node — what an [`undo`](UndoTree::undo)
+    /// of this node should restore (its `before` snapshot).
+    pub fn current_cursors(&self) -> Option<&UndoCursors> {
+        self.nodes[self.current].cursors.as_ref()
+    }
+
+    /// Cursor/view state of the node a plain [`redo`](UndoTree::redo) would move
+    /// to — what that redo should restore (its `after` snapshot).
+    pub fn redo_target_cursors(&self) -> Option<&UndoCursors> {
+        self.redo_target()
+            .and_then(|id| self.nodes[id].cursors.as_ref())
     }
 
     /// Discard all pending edits without committing them.
@@ -177,18 +239,21 @@ impl UndoTree {
     pub fn redo(&mut self) -> Option<Vec<Edit>> {
         self.commit();
 
-        let child_id = {
-            let current = &self.nodes[self.current];
-            current
-                .preferred_child
-                .filter(|id| current.children.contains(id))
-                .or_else(|| current.children.last().copied())?
-        };
-
+        let child_id = self.redo_target()?;
         let edits = self.nodes[child_id].edits.clone();
         self.current = child_id;
 
         Some(edits)
+    }
+
+    /// The node a plain [`redo`](UndoTree::redo) would move to: the preferred
+    /// child if still valid, else the most recently created child.
+    fn redo_target(&self) -> Option<usize> {
+        let current = &self.nodes[self.current];
+        current
+            .preferred_child
+            .filter(|id| current.children.contains(id))
+            .or_else(|| current.children.last().copied())
     }
 
     /// Redo along a specific branch by its index in the children list.

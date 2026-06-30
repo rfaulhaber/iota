@@ -1,11 +1,14 @@
 use camino::{Utf8Path, Utf8PathBuf};
 use slotmap::new_key_type;
 
+use crate::cursor::CursorSnapshot;
 use crate::edit::{AppliedEdits, Edit, EditOp};
 use crate::encoding::Encoding;
 use crate::error::{Error, Result};
 use crate::mark::{Bias, MarkId, MarkStore};
 use crate::textstore::{RopeyStore, TextStore};
+use crate::undo::{UndoCursors, UndoStep, UndoTree};
+use crate::view::ViewId;
 
 new_key_type! {
     /// Stable identifier for a buffer within the editor.
@@ -28,6 +31,11 @@ pub struct Buffer {
     /// Marks remapped on every applied batch; the foundation for cursors,
     /// saved positions, and scroll anchors (§4.3).
     marks: MarkStore,
+    /// Tree-structured edit history (§7). [`apply`](Buffer::apply) records into
+    /// its pending group; callers form undo steps via
+    /// [`commit_undo`](Buffer::commit_undo) (the [`Editor`](crate::editor::Editor)
+    /// does this per command).
+    undo: UndoTree,
     file_path: Option<Utf8PathBuf>,
     modified: bool,
     encoding: Encoding,
@@ -43,6 +51,7 @@ impl Default for Buffer {
             store: Box::new(RopeyStore::new()),
             version: 0,
             marks: MarkStore::new(),
+            undo: UndoTree::new(),
             file_path: None,
             modified: false,
             encoding: Encoding::default(),
@@ -57,6 +66,7 @@ impl From<&str> for Buffer {
             store: Box::new(RopeyStore::from_text(text)),
             version: 0,
             marks: MarkStore::new(),
+            undo: UndoTree::new(),
             file_path: None,
             modified: false,
             encoding: Encoding::default(),
@@ -94,6 +104,9 @@ impl Buffer {
         let mut order: Vec<usize> = (0..ops.len()).collect();
         order.sort_by(|&a, &b| ops[b].start().cmp(&ops[a].start()));
 
+        // Decide the recorded changes against the *pristine* store (no mutation
+        // yet). Edits are non-overlapping after the drop rule, so slicing at
+        // original offsets is valid regardless of order.
         let mut changes = Vec::new();
         let mut dropped = Vec::new();
         let mut min_applied_start = usize::MAX;
@@ -109,21 +122,14 @@ impl Buffer {
                 continue;
             }
             match op {
-                EditOp::Insert { at, text } => {
-                    self.store.insert(*at, text);
-                    changes.push(Edit::Insert {
-                        pos: *at,
-                        text: text.clone(),
-                    });
-                }
-                EditOp::Delete { range } => {
-                    let removed = self.store.slice(range.clone());
-                    self.store.remove(range.clone());
-                    changes.push(Edit::Delete {
-                        pos: range.start,
-                        text: removed,
-                    });
-                }
+                EditOp::Insert { at, text } => changes.push(Edit::Insert {
+                    pos: *at,
+                    text: text.clone(),
+                }),
+                EditOp::Delete { range } => changes.push(Edit::Delete {
+                    pos: range.start,
+                    text: self.store.slice(range.clone()),
+                }),
             }
             min_applied_start = min_applied_start.min(start);
         }
@@ -136,10 +142,11 @@ impl Buffer {
             );
         }
 
-        if !changes.is_empty() {
-            self.marks.remap(&changes);
-            self.version += 1;
-            self.modified = true;
+        // `changes` is in reverse-positional order (highest offset first), so
+        // applying it left-to-right keeps lower offsets valid throughout.
+        self.commit_changes_to_store(&changes);
+        for change in &changes {
+            self.undo.record(change.clone());
         }
 
         Ok(AppliedEdits {
@@ -147,6 +154,27 @@ impl Buffer {
             changes,
             dropped,
         })
+    }
+
+    /// Mutate the store by `changes` (in the given order), remap marks, and bump
+    /// the version once — without recording undo.
+    ///
+    /// Shared by [`apply`](Buffer::apply) (after normalization) and by
+    /// [`undo`](Buffer::undo)/[`redo`](Buffer::redo), which replay recorded
+    /// changes that must not themselves be recorded again. `changes` must be in
+    /// application order (highest offset first) so lower offsets stay valid.
+    fn commit_changes_to_store(&mut self, changes: &[Edit]) {
+        for change in changes {
+            match change {
+                Edit::Insert { pos, text } => self.store.insert(*pos, text),
+                Edit::Delete { pos, text } => self.store.remove(*pos..*pos + text.len()),
+            }
+        }
+        if !changes.is_empty() {
+            self.marks.remap(changes);
+            self.version += 1;
+            self.modified = true;
+        }
     }
 
     /// Insert `text` at byte offset `at` (valid offsets are `0..=len_bytes()`).
@@ -360,6 +388,64 @@ impl Buffer {
         self.version
     }
 
+    // ── Undo ─────────────────────────────────────────────────────────
+
+    /// Finalize the edits recorded since the last commit as a single undo step.
+    ///
+    /// Returns `true` if a node was created (i.e. there were pending edits).
+    /// The [`Editor`](crate::editor::Editor) calls this once per command, then
+    /// stamps cursor state with
+    /// [`stamp_undo_cursors`](Buffer::stamp_undo_cursors).
+    pub fn commit_undo(&mut self) -> bool {
+        self.undo.commit()
+    }
+
+    /// Attach the acting view and its before/after cursor snapshots to the most
+    /// recently committed undo node (DESIGN §7).
+    pub fn stamp_undo_cursors(
+        &mut self,
+        view: ViewId,
+        before: CursorSnapshot,
+        after: CursorSnapshot,
+    ) {
+        self.undo.set_current_cursors(UndoCursors {
+            view,
+            before,
+            after,
+        });
+    }
+
+    /// Undo the current edit group: apply its inverse to the text and report the
+    /// changes plus the cursor state to restore, or `None` at the root.
+    ///
+    /// Restoring the acting view's cursors from [`UndoStep::cursors`] is the
+    /// caller's responsibility (cursors live in views).
+    pub fn undo(&mut self) -> Option<UndoStep> {
+        let cursors = self.undo.current_cursors().cloned();
+        let edits = self.undo.undo()?;
+        self.commit_changes_to_store(&edits);
+        Some(UndoStep { edits, cursors })
+    }
+
+    /// Redo the preferred branch: re-apply its changes and report them plus the
+    /// cursor state to restore, or `None` if there is nothing to redo.
+    pub fn redo(&mut self) -> Option<UndoStep> {
+        let cursors = self.undo.redo_target_cursors().cloned();
+        let edits = self.undo.redo()?;
+        self.commit_changes_to_store(&edits);
+        Some(UndoStep { edits, cursors })
+    }
+
+    /// Whether an undo is possible (pending edits or a non-root position).
+    pub fn can_undo(&self) -> bool {
+        self.undo.can_undo()
+    }
+
+    /// Whether a redo is possible (the current node has children).
+    pub fn can_redo(&self) -> bool {
+        self.undo.can_redo()
+    }
+
     // ── Marks ────────────────────────────────────────────────────────
 
     /// Create a mark at byte offset `offset` with the given gravity.
@@ -466,6 +552,7 @@ impl Buffer {
             store: Box::new(RopeyStore::from_text(text)),
             version: 0,
             marks: MarkStore::new(),
+            undo: UndoTree::new(),
             file_path,
             modified: false,
             encoding,
@@ -1016,6 +1103,61 @@ mod tests {
         assert_eq!(buf.remove_mark(m), Some(2));
         assert_eq!(buf.mark_offset(m), None);
         assert_eq!(buf.mark_count(), 0);
+    }
+
+    // ── Undo (text layer) ────────────────────────────────────────────
+
+    #[test]
+    fn apply_records_undo_step() {
+        let mut buf = Buffer::from("hello");
+        assert!(!buf.can_undo());
+        buf.insert(5, " world").unwrap();
+        buf.commit_undo();
+        assert!(buf.can_undo());
+        assert!(!buf.can_redo());
+
+        let step = buf.undo().unwrap();
+        assert_eq!(buf.text(), "hello");
+        assert_eq!(step.edits.len(), 1);
+        assert!(buf.can_redo());
+
+        buf.redo().unwrap();
+        assert_eq!(buf.text(), "hello world");
+    }
+
+    #[test]
+    fn uncommitted_edits_coalesce_into_one_step() {
+        let mut buf = Buffer::from("");
+        buf.insert(0, "a").unwrap();
+        buf.insert(1, "b").unwrap();
+        buf.insert(2, "c").unwrap();
+        // No commit between inserts: one undo reverses the whole group.
+        buf.commit_undo();
+        buf.undo().unwrap();
+        assert_eq!(buf.text(), "");
+    }
+
+    #[test]
+    fn undo_replay_remaps_marks_and_bumps_version() {
+        let mut buf = Buffer::from("hello world");
+        // Right gravity: the mark rides the re-inserted text back to 6 on undo.
+        let m = buf.create_mark(6, Bias::After).unwrap(); // start of "world"
+        buf.delete(0, 6).unwrap(); // remove "hello "
+        buf.commit_undo();
+        assert_eq!(buf.mark_offset(m), Some(0));
+        let v = buf.version();
+
+        buf.undo().unwrap();
+        assert_eq!(buf.text(), "hello world");
+        // Re-inserting "hello " pushes the After-biased mark back to 6.
+        assert_eq!(buf.mark_offset(m), Some(6));
+        assert!(buf.version() > v);
+    }
+
+    #[test]
+    fn undo_at_root_is_none() {
+        let mut buf = Buffer::from("hi");
+        assert!(buf.undo().is_none());
     }
 
     /// Invariant #5: after an arbitrary sequence of edits, every mark resolves

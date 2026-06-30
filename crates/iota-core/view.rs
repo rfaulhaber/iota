@@ -14,7 +14,7 @@
 use slotmap::new_key_type;
 
 use crate::buffer::{Buffer, BufferId};
-use crate::cursor::{Cursor, CursorKind, ResolvedCursor};
+use crate::cursor::{Cursor, CursorKind, CursorSnapshot, ResolvedCursor};
 use crate::error::{Error, Result};
 
 new_key_type! {
@@ -190,6 +190,41 @@ impl View {
         self.cursors.clear();
     }
 
+    // ── Undo snapshot / restore (DESIGN §7) ──────────────────────────
+
+    /// Capture the current cursor set as a [`CursorSnapshot`] for undo history.
+    pub fn snapshot(&self, buffer: &Buffer) -> CursorSnapshot {
+        CursorSnapshot {
+            cursors: self.resolved_cursors(buffer),
+            primary: self.primary,
+        }
+    }
+
+    /// Replace the cursor set with the one captured in `snapshot`, allocating
+    /// fresh marks in `buffer` and freeing the old ones.
+    ///
+    /// Used by undo/redo to restore the acting view's caret(s). A snapshot
+    /// always holds at least one cursor; an empty one is treated as a single
+    /// collapsed cursor at the origin to preserve the view's non-empty invariant.
+    pub fn restore(&mut self, buffer: &mut Buffer, snapshot: &CursorSnapshot) -> Result<()> {
+        for cursor in &self.cursors {
+            free_marks(buffer, cursor);
+        }
+        self.cursors.clear();
+
+        for resolved in &snapshot.cursors {
+            self.cursors.push(Cursor::from_resolved(buffer, resolved)?);
+        }
+
+        if self.cursors.is_empty() {
+            self.cursors.push(Cursor::new(buffer, 0, CursorKind::CharWise)?);
+            self.primary = 0;
+        } else {
+            self.primary = snapshot.primary.min(self.cursors.len() - 1);
+        }
+        Ok(())
+    }
+
     // ── Scroll ───────────────────────────────────────────────────────
 
     pub fn scroll_top(&self) -> usize {
@@ -284,6 +319,34 @@ mod tests {
             .collect();
         assert_eq!(offsets, vec![0, 6, 12]);
         // the duplicate's marks were freed: 3 cursors × 2 marks
+        assert_eq!(buffer.mark_count(), 6);
+    }
+
+    #[test]
+    fn snapshot_restore_round_trips_cursors_and_marks() {
+        let (mut ed, _b, v) = view_on("hello world foo");
+        let (view, buffer) = ed.view_and_buffer_mut(v).unwrap();
+        view.add_cursor(buffer, 6).unwrap();
+        view.add_cursor(buffer, 12).unwrap();
+        view.set_primary(1).unwrap();
+        let snap = view.snapshot(buffer);
+        assert_eq!(buffer.mark_count(), 6);
+
+        // Move everything around, then restore.
+        view.collapse_to_primary(buffer);
+        view.primary().move_to(buffer, 0).unwrap();
+        assert_eq!(buffer.mark_count(), 2);
+
+        view.restore(buffer, &snap).unwrap();
+        assert_eq!(view.cursor_count(), 3);
+        assert_eq!(view.primary_index(), 1);
+        let offsets: Vec<usize> = view
+            .resolved_cursors(buffer)
+            .iter()
+            .map(|c| c.head)
+            .collect();
+        assert_eq!(offsets, vec![0, 6, 12]);
+        // Old marks freed, new ones allocated: still 3 cursors × 2 marks.
         assert_eq!(buffer.mark_count(), 6);
     }
 

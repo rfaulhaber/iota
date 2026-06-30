@@ -116,21 +116,37 @@ and a `buffer_views` reverse index. **Cursors live in views** (decision #4).
 - [ ] Scroll anchor is a plain byte offset; revisit as a mark-backed anchor
       when the TUI needs stable scroll across edits.
 
-### D6 — Undo carries cursor/view state + boundary policy + buffer wiring (OPEN)
+### D6 — Undo carries cursor/view state + buffer wiring (LARGELY RESOLVED 2026-06-30; Lua boundary policy deferred to D7)
 
 `DESIGN.md` §7 / decision #16: undo nodes store the acting `ViewId` and the
 acting view's full cursor state (before/after); the default boundary policy is
 per-command with self-insert coalescing (break on motion, non-insert command,
-or 2s idle). Current `UndoTree` is a solid tree primitive but stores **no
-cursor/view state**, has **no boundary policy** (granularity is "caller calls
-`commit()`"), and is **not wired to `Buffer`** — editing records nothing.
+or 2s idle). The tree primitive now carries cursor/view state and is wired
+through `Buffer` into the batch-apply path; the *transaction* is the undo
+boundary for now, with the Lua coalescing/idle policy layered on in D7 once the
+dispatcher exists.
 
-- [ ] Store acting `ViewId` + cursor-set before/after on each node.
-- [ ] Wire undo recording into the batch-apply path (D3).
-- [ ] Implement the default boundary policy in Lua over an
-      `undo.boundary()` primitive; depends on the command dispatcher existing.
-- [ ] Property test: N edits + N undos restores text *and* acting cursors
-      (invariant #4).
+- [x] Store acting `ViewId` + cursor-set before/after on each node
+      (`undo::UndoCursors`, stamped via `Buffer::stamp_undo_cursors`).
+- [x] Wire undo recording into the batch-apply path (D3): `Buffer::apply`
+      records into the undo tree's pending group through the shared
+      `commit_changes_to_store` (the same path undo/redo replay uses →
+      invariant #3). `Buffer` exposes
+      `commit_undo`/`undo`/`redo`/`can_undo`/`can_redo`.
+- [x] `Editor::transact`/`edit`/`undo`/`redo`: a transaction snapshots the
+      acting view's cursors, commits one node, and stamps before/after; undo
+      restores the *acting* view recorded on the node (not necessarily the
+      invoking view), while other views follow via marks. `View::snapshot`/
+      `restore` and `Cursor::from_resolved` rebuild cursors from a
+      `CursorSnapshot`.
+- [x] Property test: N edits + N undos restores text *and* acting cursors,
+      including caret jumps marks can't reconstruct (invariant #4,
+      `editor::tests::undo_restores_text_and_acting_cursors`); plus redo
+      restores post-edit cursors and the acting-view-vs-invoking-view case.
+- [ ] Implement the default boundary policy (per-command + self-insert
+      coalescing + 2s idle) in Lua over an `undo.boundary()` primitive;
+      depends on the command dispatcher (D7). Until then, one transaction =
+      one undo step.
 
 ### D7 — Yield-demotion command model (OPEN: align code to design)
 

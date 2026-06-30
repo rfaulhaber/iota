@@ -65,6 +65,20 @@ impl ResolvedCursor {
     }
 }
 
+/// A snapshot of a view's cursor set at a point in time.
+///
+/// Undo/redo capture this for the acting view before and after an edit group
+/// (DESIGN §7) and replay it onto the view when navigating history. Restoring a
+/// snapshot is what reconstructs a caret that moved for command reasons mark
+/// remapping alone cannot reproduce (e.g. "delete word, then jump home").
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CursorSnapshot {
+    /// Resolved cursors in display order.
+    pub cursors: Vec<ResolvedCursor>,
+    /// Index of the primary cursor within `cursors`.
+    pub primary: usize,
+}
+
 impl Cursor {
     /// Create a collapsed cursor at `offset`, allocating its marks in `buffer`.
     ///
@@ -78,6 +92,22 @@ impl Cursor {
             anchor,
             head,
             kind,
+            preferred_col: None,
+        })
+    }
+
+    /// Rebuild a cursor from a resolved snapshot, allocating fresh marks at the
+    /// snapshot's anchor and head offsets.
+    ///
+    /// Used to restore an acting view's cursors during undo/redo; the offsets
+    /// must be valid in the buffer's current (already restored) text.
+    pub fn from_resolved(buffer: &mut Buffer, resolved: &ResolvedCursor) -> Result<Self> {
+        let anchor = buffer.create_mark(resolved.anchor, Bias::After)?;
+        let head = buffer.create_mark(resolved.head, Bias::After)?;
+        Ok(Self {
+            anchor,
+            head,
+            kind: resolved.kind,
             preferred_col: None,
         })
     }

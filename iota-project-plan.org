@@ -33,17 +33,20 @@ divergences and their remediation live in =docs/divergences.md=; the most
 important is *D1: the code uses char offsets where =DESIGN.md= §2.2 mandates
 byte offsets* (DECIDED 2026-06-28: refactor the core to byte offsets).
 
-** Phase 1 status by bucket (updated 2026-06-28: D1–D5 landed)
+** Phase 1 status by bucket (updated 2026-06-30: D1–D6 landed)
 - DONE: encoding (UTF-8/BOM + =lossy_load=), async atomic file I/O, undo
   *tree* primitive, =mlua= 5.4 wired with a buffer userdata + a tokio job
   scheduler. *Plus, since the audit:* byte-offset =Buffer= behind a =TextStore=
   trait (D1/D2); batch =apply= → =AppliedEdits= + version counter (D3);
   per-buffer mark store remapped on every batch (D4); mark-based =Cursor=,
   =View=, =Workspace=, and the =Editor= entity graph with a =buffer_views=
-  index (D5). Marks/cursors carry an invariant-#5 property test; the
+  index (D5); undo wired through =apply= carrying acting-view cursor state,
+  with =Editor::transact=/=undo=/=redo= as the boundary (D6). Marks/cursors
+  carry invariant-#5 and undo carries invariant-#4 property tests; the
   =#[ignore]=d two-workspace test exists.
-- PARTIAL / DIVERGENT: undo stores no cursor/view state, no boundary policy,
-  and is not wired to =apply= (D6); scheduler is a generic job spawner, not the
+- PARTIAL / DIVERGENT: the per-command + self-insert-coalescing + idle undo
+  *boundary policy* still needs the Lua dispatcher (D6 tail / D7 — one
+  transaction = one step for now); scheduler is a generic job spawner, not the
   yield-demotion command model (D7); Lua error convention not followed (D8).
 - MISSING: protocol skeleton; debug client; =iota-client= /
   =iota-debug-client= crates; =ClientConn= (deferred to Phase 4); the
@@ -57,9 +60,13 @@ the protocol + client + dispatch loop. But the data-model spine it sits on
 ** Recommended sequence out of the current state
 1. [DONE] D1 byte offsets; D2 =TextStore=; D3 batch =apply= + version.
 2. [DONE] D4 marks; D5 =View=/=Workspace=/=Editor= with cursors-on-marks.
-3. D6: wire undo recording into =apply= and store acting-view cursor state.
-4. Protocol skeleton + debug client + dispatch loop → the actual skeleton
-   (this is where D7 yield-demotion and D8 error convention naturally land).
+3. [DONE] D6: undo recording wired into =apply=; acting-view cursor state on
+   nodes; =Editor::transact=/=undo=/=redo=. (Boundary *policy* still pending —
+   it rides on the dispatcher, so it lands with D7.)
+4. NEXT: protocol skeleton + debug client + dispatch loop → the actual
+   walking skeleton (where D7 yield-demotion and D8 error convention naturally
+   land, and where the D6 undo-boundary policy gets its =undo.boundary()=
+   primitive).
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
