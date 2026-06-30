@@ -62,6 +62,27 @@ pub fn run<R: BufRead, W: Write>(
                     break;
                 }
             }
+            Action::Keys(keys) => {
+                // Each key produces its own re-render; tick after every one so
+                // the cache tracks each step (e.g. the prefix then the
+                // completion of `dd`), then reprint and skip the shared tick.
+                let mut failed = false;
+                for key in keys {
+                    if client.send_key(key).is_err() || client.tick().is_err() {
+                        failed = true;
+                        break;
+                    }
+                }
+                if failed {
+                    break;
+                }
+                if !client.is_running() {
+                    writeln!(output, "server shut down")?;
+                    break;
+                }
+                render(client, &mut output)?;
+                continue;
+            }
             Action::Save(path) => {
                 let args: Vec<String> = path.into_iter().collect();
                 if client.execute_command("save", args).is_err() {
@@ -87,6 +108,7 @@ pub fn run<R: BufRead, W: Write>(
 }
 
 /// What an input line means.
+#[derive(Debug)]
 enum Action {
     Quit,
     Help,
@@ -94,6 +116,9 @@ enum Action {
     Refresh,
     Insert(String),
     Key(KeyEvent),
+    /// `:key <chars>` — send each character as a separate key event (so normal
+    /// mode and multi-key sequences like `dd` / `3l` are reachable).
+    Keys(Vec<KeyEvent>),
     /// `:w [path]` — save, optionally setting the path first.
     Save(Option<String>),
     Unknown(String),
@@ -122,6 +147,16 @@ fn interpret(line: &str) -> Action {
         "bs" | "backspace" => key(KeyCode::Backspace),
         "del" | "delete" => key(KeyCode::Delete),
         "enter" | "nl" => key(KeyCode::Enter),
+        "esc" => key(KeyCode::Escape),
+        "key" => match parts.next() {
+            Some(chars) => Action::Keys(
+                chars
+                    .chars()
+                    .map(|c| KeyEvent::new(KeyCode::Char(c), Modifiers::NONE))
+                    .collect(),
+            ),
+            None => Action::Unknown("key (needs an argument)".to_owned()),
+        },
         other => Action::Unknown(other.to_owned()),
     }
 }
@@ -182,10 +217,13 @@ fn write_help<W: Write>(output: &mut W) -> io::Result<()> {
         "  :left :right :up :down :home :end   move the caret"
     )?;
     writeln!(output, "  :bs :del :enter move/edit by key")?;
+    writeln!(output, "  :esc            send Escape (e.g. to enter normal mode)")?;
+    writeln!(output, "  :key <chars>    send each char as a key (e.g. :key dd, :key 3l)")?;
     Ok(())
 }
 
 #[cfg(test)]
+#[allow(clippy::panic)]
 mod tests {
     use super::*;
 
@@ -208,5 +246,23 @@ mod tests {
             })
         ));
         assert!(matches!(interpret(":bogus"), Action::Unknown(c) if c == "bogus"));
+        assert!(matches!(
+            interpret(":esc"),
+            Action::Key(KeyEvent {
+                code: KeyCode::Escape,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn key_command_sends_each_char() {
+        match interpret(":key dd") {
+            Action::Keys(keys) => {
+                assert_eq!(keys.len(), 2);
+                assert!(keys.iter().all(|k| k.code == KeyCode::Char('d')));
+            }
+            other => panic!("expected Keys, got {other:?}"),
+        }
     }
 }

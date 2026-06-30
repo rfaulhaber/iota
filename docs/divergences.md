@@ -188,16 +188,21 @@ the existing `Scheduler`.
       recommended idiom anyway. `E_STALE` is the guardrail for the unsafe
       raw-offset path and needs a version-tagged position userdata threaded
       through the whole Lua buffer API.
-- [x] §8 keymap / state / mode resolution — **Slice A landed** (2026-06-30):
-      the keymap-design ownership inversion. `iota-server` now holds a
-      `LuaRuntime` (owning the `Editor` in `app_data`) + `Dispatcher`; input
-      flows `KeyEvent → key_token (server) → iota.keymap.feed_key → resolve
-      (Lua) → dispatch_function (D7 coroutine)`. Baseline `insert`/`normal`
-      states, a `ViewHandle` editing surface, default bindings, and a
-      `iota.status`/`iota.message` UI-effect channel are in Lua/`iota-lua`; the
-      hardcoded `dispatch.rs` is **deleted**. Single-token only. Slices B (trie,
-      counts, `when`/fallthrough, ambiguity timeout) and C (operators/motions/
-      text objects) remain — see `docs/keymap-state-mode.md` §11.
+- [x] §8 keymap / state / mode resolution — **Slices A + B landed** (2026-06-30).
+      Slice A (ownership inversion): `iota-server` holds a `LuaRuntime` (owning
+      the `Editor` in `app_data`) + `Dispatcher`; input flows
+      `KeyEvent → key_token (server) → InputRouter → walk (Lua) →
+      dispatch_function (D7 coroutine)`. `ViewHandle` editing surface, baseline
+      states, default bindings, and an `iota.status`/`iota.message` UI-effect
+      channel live in `iota-lua`; the hardcoded `dispatch.rs` is **deleted**.
+      Slice B (resolution machine): the `InputRouter` (`iota-lua/keymap.rs`)
+      owns per-view pending tokens, count prefixes, and the ambiguity timeout;
+      `iota.keymap.walk` does the multi-token trie walk with `when`/fallthrough.
+      Timeout is a `recv_deadline` deadline + re-walk, **not** the §7
+      scheduler/generation timer (the sync loop can't be woken by a background
+      timer; re-walking removes the staleness problem). Registers and
+      operators/motions/text objects remain for **Slice C** — see
+      `docs/keymap-state-mode.md` §9, §11.
 - [ ] The D6 undo-boundary `undo.boundary()` primitive now has its prerequisite
       (a dispatcher); implement the per-command + coalescing + idle policy.
 

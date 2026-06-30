@@ -19,17 +19,19 @@ mod render;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use iota_core::editor::Editor;
 use iota_core::view::ViewId as CoreViewId;
 use iota_lua::command::Dispatcher;
+use iota_lua::keymap::InputRouter;
 use iota_lua::runtime::LuaRuntime;
 use iota_lua::scheduler::Scheduler;
-use iota_lua::ui::{UiEffect, UiEffects};
-use iota_lua::{keymap, ui};
+use iota_lua::ui::{self, UiEffect, UiEffects};
+use iota_lua::keymap;
 use iota_protocol::{
-    ClientNotification, ClientRequest, Disconnected, FromClient, FromServer, HelloResult, KeyCode,
-    KeyEvent, Modifiers, PROTOCOL_VERSION, ProtocolError, RequestId, ServerNotification,
+    ClientNotification, ClientRequest, Disconnected, FromClient, FromServer, HelloResult, Incoming,
+    KeyCode, KeyEvent, Modifiers, PROTOCOL_VERSION, ProtocolError, RequestId, ServerNotification,
     ServerResponse, ServerTransport, ViewId as WireViewId,
 };
 
@@ -49,6 +51,10 @@ pub enum ServerError {
 pub struct Server {
     runtime: LuaRuntime,
     dispatcher: Dispatcher,
+    /// The cross-keystroke input state machine (pending tokens, counts, the
+    /// ambiguity timeout). Owns no state core cares about — it sits beside the
+    /// dispatcher (keymap design §6).
+    input: InputRouter,
     /// The background-domain runtime. Held for its lifetime so the
     /// [`Scheduler`]'s handle stays valid; demoted commands run their effects on
     /// it. Unused directly — hence the leading underscore.
@@ -75,6 +81,7 @@ impl Server {
         Ok(Self {
             runtime,
             dispatcher,
+            input: InputRouter::new(),
             _background: background,
         })
     }
@@ -87,11 +94,30 @@ impl Server {
 
     /// Drive one connection until the client leaves, asks to quit, or the
     /// transport disconnects.
+    ///
+    /// When a key leaves the keymap in an ambiguous-prefix state, the loop waits
+    /// only until that prefix's timeout deadline (via `recv_deadline`) rather
+    /// than blocking for the next client message — so `d`-then-pause resolves on
+    /// its own (keymap design §7).
     pub fn run(mut self, transport: ServerTransport) -> Result<(), Disconnected> {
         let mut conn = Connection::new();
         loop {
-            let message = match transport.recv() {
-                Ok(message) => message,
+            let incoming = match self.input.next_deadline() {
+                Some(deadline) => transport.recv_deadline(deadline),
+                None => transport.recv().map(Incoming::Message),
+            };
+            let message = match incoming {
+                Ok(Incoming::Message(message)) => message,
+                Ok(Incoming::Timeout) => {
+                    if let Err(err) =
+                        self.input
+                            .fire_due(self.runtime.lua(), &mut self.dispatcher, Instant::now())
+                    {
+                        log::warn!("keymap timeout failed: {err}");
+                    }
+                    self.after_input(&conn, &transport)?;
+                    continue;
+                }
                 Err(Disconnected) => return Ok(()),
             };
             match message {
@@ -102,21 +128,13 @@ impl Server {
                     let flow = handle_notification(
                         &self.runtime,
                         &mut self.dispatcher,
+                        &mut self.input,
                         &mut conn,
                         &transport,
                         notification,
                     )?;
                     match flow {
-                        Flow::Continue => {
-                            // Resume any command whose background effect finished
-                            // since the last input (no-op while every binding is
-                            // interactive, but correct once they yield).
-                            if let Err(err) = self.dispatcher.pump(self.runtime.lua()) {
-                                log::warn!("command pump failed: {err}");
-                            }
-                            emit_ui_effects(&self.runtime, &transport)?;
-                            render_focused(&self.runtime, &conn, &transport)?;
-                        }
+                        Flow::Continue => self.after_input(&conn, &transport)?,
                         Flow::Quit => {
                             transport
                                 .send(FromServer::Notification(ServerNotification::Shutdown))?;
@@ -129,6 +147,20 @@ impl Server {
                 FromClient::Response { .. } => {}
             }
         }
+    }
+
+    /// After any input (a key, a timeout, a command): resume demoted commands,
+    /// flush queued UI effects, and re-render the focused view.
+    fn after_input(
+        &mut self,
+        conn: &Connection,
+        transport: &ServerTransport,
+    ) -> Result<(), Disconnected> {
+        if let Err(err) = self.dispatcher.pump(self.runtime.lua()) {
+            log::warn!("command pump failed: {err}");
+        }
+        emit_ui_effects(&self.runtime, transport)?;
+        render_focused(&self.runtime, conn, transport)
     }
 }
 
@@ -241,6 +273,7 @@ fn reject(message: &str, id: RequestId) -> FromServer {
 fn handle_notification(
     runtime: &LuaRuntime,
     dispatcher: &mut Dispatcher,
+    input: &mut InputRouter,
     conn: &mut Connection,
     transport: &ServerTransport,
     notification: ClientNotification,
@@ -255,14 +288,14 @@ fn handle_notification(
             if let Some(token) = key_token(&key) {
                 let text = printable_text(&key);
                 if let Err(err) =
-                    keymap::feed_key(runtime.lua(), dispatcher, core_view, &token, text.as_deref())
+                    input.feed_key(runtime.lua(), dispatcher, core_view, &token, text.as_deref())
                 {
                     log::warn!("key dispatch failed: {err}");
                 }
             }
         }
         ClientNotification::TextInput { text } => {
-            if let Err(err) = keymap::feed_text(runtime.lua(), dispatcher, core_view, &text) {
+            if let Err(err) = input.feed_text(runtime.lua(), dispatcher, core_view, &text) {
                 log::warn!("text input failed: {err}");
             }
         }
@@ -273,7 +306,7 @@ fn handle_notification(
             }
         }
         ClientNotification::ExecuteCommand { command, args } => {
-            return execute_command(runtime, dispatcher, core_view, transport, &command, &args);
+            return execute_command(runtime, dispatcher, input, core_view, transport, &command, &args);
         }
         ClientNotification::Goodbye => return Ok(Flow::Quit),
         ClientNotification::Mouse(_) | ClientNotification::DetachView { .. } => {}
@@ -286,6 +319,7 @@ fn handle_notification(
 fn execute_command(
     runtime: &LuaRuntime,
     dispatcher: &mut Dispatcher,
+    input: &mut InputRouter,
     core_view: CoreViewId,
     transport: &ServerTransport,
     command: &str,
@@ -294,7 +328,7 @@ fn execute_command(
     match command {
         "quit" | "q" => Ok(Flow::Quit),
         other => {
-            match keymap::feed_command(runtime.lua(), dispatcher, core_view, other, args) {
+            match input.feed_command(runtime.lua(), dispatcher, core_view, other, args) {
                 Ok(true) => {}
                 Ok(false) => {
                     transport.send(FromServer::Notification(ServerNotification::MessageArea {

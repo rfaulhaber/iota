@@ -268,7 +268,7 @@ subsystem (`DESIGN.md` §10) and is referenced, not specified, here.
 | Slice | Scope | Tests |
 |-------|-------|-------|
 | **A — Lua-driven server** ✅ *(done 2026-06-30)* | The §2 inversion: `Editor` into the Lua runtime; `iota-server` depends on `iota-lua`; `feed_key`/`feed_text`/`feed_command` entry; baseline `insert`/`normal` states with self-insert fallback + base bindings (`C-s` save, arrows, backspace, enter, tab) defined in Lua; **`dispatch.rs` deleted**. Single-token bindings only (no trie depth yet). | ✅ Skeleton integration tests pass (type → render → save), now Lua-driven; a Lua config rebinds a key end-to-end (`iota-server` `lua_config_can_rebind_a_key`); keymap unit tests in `iota-lua/keymap.rs`. |
-| **B — Trie + states + counts + timeout** | Multi-token tries (`§5`); per-view pending state; priority resolution with `when`/fallthrough (`§6`); count accumulation; the ambiguity timeout (`§7`); `normal`/`insert` states with transitions. | `dd` vs `d<motion>`; timeout flush; fallthrough between candidate maps; `3w` count; per-view independent states. |
+| **B — Trie + states + counts + timeout** ✅ *(done 2026-06-30)* | Multi-token tries (`§5`); per-view pending state; priority resolution with `when`/fallthrough (`§6`); count accumulation; the ambiguity timeout (`§7`); `normal`/`insert` states with transitions. Registers deferred to C (they ride the operator grammar). | ✅ `dd` vs `d` (`iota-lua/keymap.rs`: `dd_deletes_a_line_but_d_alone_waits`); `timeout_flushes_pending_prefix` + `timeout_dispatches_shorter_binding`; `false_when_falls_through_to_base_map`; `count_prefix_repeats_a_motion` + `multi_digit_count`; `two_views_have_independent_pending`. Live: `2dd`, `3l`, normal-mode editing via the debug client `:esc`/`:key`. |
 | **C — Operators / motions / text objects** | `(cursor,count)->region` motions; operator-pending; count composition; `.`-repeat as semantic record (`§9`); applied per cursor. | `d2w`, `ciw`, `.` repeat across cursors; multi-cursor operator via §3.4. |
 
 Recommended order is A → B → C: A is the keystone and independently valuable
@@ -293,6 +293,28 @@ implementation needed:
 - **`save` stays synchronous** on `ViewHandle:save` (crude `fs_err::write`),
   matching the old skeleton; the async atomic path returns when the server loop
   goes async (Phase 4/5).
+
+**As-built notes (Slice B).** One substantive deviation from §7:
+
+- **The ambiguity timeout is a `recv_deadline`, not a scheduler job +
+  generation counter.** §7 proposed a fire-and-forget timer whose stale
+  firings are discarded by a per-view generation. The synchronous server loop
+  blocks on the transport, so instead the `InputRouter` records a deadline
+  `Instant` on the armed pending sequence, the loop blocks with
+  `ServerTransport::recv_deadline(min_deadline)` (new `Incoming::Timeout`
+  result), and on expiry it **re-walks** the pending tokens from authoritative
+  state. Re-walking eliminates the staleness problem the generation counter
+  existed to solve — there are no stray signals — so that mechanism is dropped.
+  When the server loop becomes async (Phase 4/5) this is a `tokio::select!` over
+  the transport and a `sleep`; the deadline model carries over unchanged.
+- **The walk returns facts, not a decision.** `iota.keymap.walk(ctx, tokens)`
+  returns `{ run, more, fallback }`; the Rust router owns the dispatch / wait /
+  flush policy (the "Rust owns the cross-keystroke machine" half of §6). `step`
+  in §6 is this `walk`.
+- **Baseline `normal` bindings** (`h/j/k/l`, `0`/`$`, `x`, `i`, `dd`) and the
+  `dd`-as-`delete_line` builtin are interim — the vim package replaces them with
+  real operators in Slice C. `<esc>` enters normal from any state; `i` returns
+  to insert.
 
 ## 12. Open decisions / deferred
 

@@ -110,6 +110,20 @@ impl UserData for ViewHandle {
             })
         });
 
+        // Delete the caret's whole line, including its terminating newline (or,
+        // on the last line, the preceding one) so the line count drops. A
+        // builtin stand-in for the `dd` operator until operators land (Slice C).
+        methods.add_method("delete_line", |lua, this, ()| {
+            Self::with_editor_mut(lua, |editor| {
+                let Some(range) = line_range(editor, this.id) else {
+                    return Ok(());
+                };
+                editor
+                    .edit(this.id, &[EditOp::Delete { range }])
+                    .map_err(mlua::Error::external)
+            })
+        });
+
         methods.add_method("move", |lua, this, direction: String| {
             let motion = Motion::parse(&direction)
                 .ok_or_else(|| mlua::Error::external(format!("unknown motion: {direction}")))?;
@@ -215,6 +229,26 @@ fn target_offset(editor: &Editor, view: ViewId, motion: Motion) -> Option<usize>
         }
         Motion::Up => vertical(buffer, caret, false),
         Motion::Down => vertical(buffer, caret, true),
+    }
+}
+
+/// The byte range of the caret's whole line including one newline: the trailing
+/// newline normally, or the preceding one on the last line, so deleting it
+/// reduces the line count.
+fn line_range(editor: &Editor, view: ViewId) -> Option<std::ops::Range<usize>> {
+    let caret = caret(editor, view)?;
+    let v = editor.view(view)?;
+    let buffer = editor.buffer(v.buffer_id())?;
+    let line = buffer.byte_to_line(caret).ok()?;
+    let start = buffer.line_to_byte(line).ok()?;
+    if line + 1 < buffer.len_lines() {
+        let end = buffer.line_to_byte(line + 1).ok()?;
+        Some(start..end)
+    } else if start > 0 {
+        // Last line: swallow the newline that precedes it.
+        Some(start - 1..buffer.len_bytes())
+    } else {
+        Some(start..buffer.len_bytes())
     }
 }
 

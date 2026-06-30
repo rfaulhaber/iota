@@ -36,5 +36,5 @@ pub use render::{
     CursorMarker, CursorShape, CursorStyle, LineUpdate, Rgb, Style, StyleId, StyleTableUpdate,
     StyledSpan, ViewDelta, ViewSnapshot,
 };
-pub use transport::{ClientTransport, Disconnected, ServerTransport, in_process};
+pub use transport::{ClientTransport, Disconnected, Incoming, ServerTransport, in_process};
 pub use version::{PROTOCOL_VERSION, ProtocolVersion};

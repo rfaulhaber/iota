@@ -7,7 +7,9 @@
 //! over a byte stream. The socket transport (Phase 4) implements the same two
 //! methods with [`encode`](crate::encode)/[`decode`](crate::decode) on each end.
 
-use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
+use std::time::Instant;
+
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, unbounded};
 
 use crate::message::{FromClient, FromServer};
 
@@ -15,6 +17,16 @@ use crate::message::{FromClient, FromServer};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("transport disconnected")]
 pub struct Disconnected;
+
+/// The result of a deadline-bounded receive: either a client message arrived,
+/// or the deadline passed first. The latter lets a synchronous server loop wake
+/// to service its own timers (e.g. the keymap ambiguity timeout) instead of
+/// blocking until the next client input.
+#[derive(Debug)]
+pub enum Incoming {
+    Message(FromClient),
+    Timeout,
+}
 
 /// The client end of a connection: sends [`FromClient`], receives [`FromServer`].
 #[derive(Debug)]
@@ -76,6 +88,17 @@ impl ServerTransport {
     /// Block until a message arrives from the client.
     pub fn recv(&self) -> Result<FromClient, Disconnected> {
         self.rx.recv().map_err(|_| Disconnected)
+    }
+
+    /// Block for a message until `deadline`, returning [`Incoming::Timeout`] if
+    /// none arrives in time. Used by the server loop to honour the keymap
+    /// ambiguity timeout without a background timer.
+    pub fn recv_deadline(&self, deadline: Instant) -> Result<Incoming, Disconnected> {
+        match self.rx.recv_deadline(deadline) {
+            Ok(message) => Ok(Incoming::Message(message)),
+            Err(RecvTimeoutError::Timeout) => Ok(Incoming::Timeout),
+            Err(RecvTimeoutError::Disconnected) => Err(Disconnected),
+        }
     }
 
     /// Take the next message if one is already waiting, without blocking.

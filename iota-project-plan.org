@@ -84,10 +84,14 @@ remaining toward a *real* skeleton: damaged-line deltas.
    server): =Editor= into the =LuaRuntime=; =iota-server= depends on
    =iota-lua=; =iota.keymap= resolution + =ViewHandle= + baseline states +
    UI-effect channel; =dispatch.rs= deleted. See =docs/keymap-state-mode.md=.
-8. NEXT: keymap Slice B (multi-token tries, counts, =when=/fallthrough,
-   ambiguity timeout, =normal= transitions) then Slice C (operators/motions/
-   text objects); =E_STALE= positions; the D6 =undo.boundary()= policy. Then
-   minimal damaged-line =ViewDelta= emission and the golden-message corpus.
+8. [DONE 2026-06-30] keymap **Slice B**: =InputRouter= owns per-view pending
+   tokens + counts + ambiguity timeout; =iota.keymap.walk= multi-token trie
+   with =when=/fallthrough; =normal=/=insert= transitions; timeout via
+   =recv_deadline= + re-walk (not the §7 scheduler/generation timer).
+9. NEXT: keymap Slice C (operators/motions/text objects, registers, =.=-repeat)
+   — needs =docs/multiple-cursor-semantics.md=; =E_STALE= positions; the D6
+   =undo.boundary()= policy. Then minimal damaged-line =ViewDelta= emission and
+   the golden-message corpus.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

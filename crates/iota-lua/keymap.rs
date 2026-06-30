@@ -1,32 +1,44 @@
-//! The keymap / state layer: turn a normalized key (or committed text, or a
-//! named command) into a dispatched command, through Lua.
+//! The keymap / state layer: turn keys (or committed text, or a named command)
+//! into dispatched commands, through Lua.
 //!
-//! This is **Slice A** of the keymap design: the ownership inversion plus
-//! single-token resolution. The server normalizes a `KeyEvent` to a canonical
-//! token string (keymap design §3) — that stays on the server, the protocol
-//! boundary — and calls [`feed_key`] here with the token. Resolution itself is
-//! Lua (`iota.keymap.resolve`): it walks the active state's keymap then the base
-//! map, falling back to the state's fallback (self-insert in `insert`). The
-//! resolved function runs through the D7 [`Dispatcher`], inheriting yield
-//! demotion.
+//! **Slice B** of the keymap design: multi-token tries, per-view pending state,
+//! priority resolution with `when`/fallthrough, count prefixes, and the
+//! ambiguity timeout. The split is the design's §6 hybrid:
 //!
-//! What is deliberately *not* here yet (Slice B/C): multi-token tries, counts,
-//! the ambiguity timeout, `when`/fallthrough between candidate maps beyond the
-//! single predicate check, and operators/motions as Lua. The cross-keystroke
-//! state machine those need (keymap design §6) will live beside the
-//! [`Dispatcher`]; today there is no pending state because every binding is one
-//! token.
+//! - **Rust owns the cross-keystroke machine** ([`InputRouter`]): the per-view
+//!   pending token sequence, the accumulated count, and the timeout deadline.
+//!   These outlive a single key, so they live here beside the [`Dispatcher`].
+//! - **Lua owns the trie walk** (`iota.keymap.walk`): given the candidate maps
+//!   (the active state's keymap, then the base map) and the pending tokens, it
+//!   reports *facts* — is there a complete binding here (`run`), is there a
+//!   longer one (`more`), and what is the state's fallback. The router turns
+//!   those facts into policy: dispatch now, wait for more keys, or flush.
+//!
+//! The ambiguity timeout (§7) is a deadline, not a background timer: an armed
+//! pending sequence records `Instant + timeout`, the server blocks with
+//! `recv_deadline`, and on expiry the router re-walks the sequence and dispatches
+//! the shorter complete binding (or flushes to the fallback). Re-walking from the
+//! authoritative pending state removes the staleness problem a fire-and-forget
+//! timer would have — there are no stray signals to invalidate.
+//!
+//! Still deferred to Slice C: operators/motions/text objects and registers.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use iota_core::editor::Editor;
 use iota_core::view::ViewId;
 use mlua::{Function, Lua, Table, Value};
 
 use crate::buffer::BufferHandle;
-use crate::command::{Dispatch, Dispatcher};
+use crate::command::Dispatcher;
 use crate::view::ViewHandle;
 
+/// Default ambiguity-timeout window (§7). Configurable per [`InputRouter`].
+const DEFAULT_TIMEOUT_MS: u64 = 500;
+
 /// Install the `iota.state` / `iota.keymap` surface and the baseline states and
-/// bindings. Requires the `iota` global, `iota.command` (from
+/// bindings. Requires `iota`, `iota.command` (from
 /// [`Dispatcher::install`](crate::command::Dispatcher::install)), and
 /// `iota.status` (from [`ui::install`](crate::ui::install)) to already exist.
 pub fn install(lua: &Lua) -> mlua::Result<()> {
@@ -35,66 +47,275 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
-/// Resolve and dispatch `token` (a canonical key token, §3) in `view`'s context.
-///
-/// `text` is the printable string a self-inserting fallback should commit (the
-/// character for an unmodified `Char` key), or `None` for non-printable keys.
-pub fn feed_key(
-    lua: &Lua,
-    dispatcher: &mut Dispatcher,
-    view: ViewId,
-    token: &str,
-    text: Option<&str>,
-) -> mlua::Result<Dispatch> {
-    let ctx = build_context(lua, view, Some(token), text, &[])?;
-    let resolve = keymap_fn(lua, "resolve")?;
-    let resolved: Value = resolve.call(ctx.clone())?;
-    match resolved {
-        Value::Function(function) => dispatcher.dispatch_function(lua, function, Value::Table(ctx)),
-        // Nil (or anything non-function): nothing bound and no fallback fired.
-        _ => Ok(Dispatch::Completed),
+/// Per-view pending input: the token sequence built so far, its parallel
+/// printable texts (for flushing to a self-insert fallback), an accumulated
+/// count prefix, and the ambiguity-timeout deadline once armed.
+#[derive(Debug, Default)]
+struct Pending {
+    tokens: Vec<String>,
+    texts: Vec<Option<String>>,
+    count: Option<u32>,
+    /// Set when the sequence is an incomplete prefix awaiting disambiguation.
+    deadline: Option<Instant>,
+}
+
+impl Pending {
+    fn is_idle(&self) -> bool {
+        self.tokens.is_empty() && self.count.is_none()
     }
 }
 
-/// Commit `text` (paste / IME / a typed run) to `view`, bypassing key
-/// resolution and self-inserting as one batch (§3).
-pub fn feed_text(
-    lua: &Lua,
-    dispatcher: &mut Dispatcher,
-    view: ViewId,
-    text: &str,
-) -> mlua::Result<Dispatch> {
-    let ctx = build_context(lua, view, None, Some(text), &[])?;
-    let commit = keymap_fn(lua, "commit_text")?;
-    dispatcher.dispatch_function(lua, commit, Value::Table(ctx))
+/// The cross-keystroke input state machine: owns each view's pending sequence
+/// and drives resolution through the Lua trie walk and the [`Dispatcher`].
+pub struct InputRouter {
+    pending: HashMap<ViewId, Pending>,
+    timeout: Duration,
 }
 
-/// Dispatch a named command in `view`'s context, passing `args` as `ctx.args`.
-///
-/// Returns `Ok(false)` if no command by that name is registered, so the caller
-/// can report "unknown command" without it being a hard error.
-pub fn feed_command(
-    lua: &Lua,
-    dispatcher: &mut Dispatcher,
-    view: ViewId,
-    name: &str,
-    args: &[String],
-) -> mlua::Result<bool> {
-    let Some(function) = command_def(lua, name)? else {
-        return Ok(false);
-    };
-    let ctx = build_context(lua, view, None, None, args)?;
-    dispatcher.dispatch_function(lua, function, Value::Table(ctx))?;
-    Ok(true)
+impl Default for InputRouter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
-/// Build the dispatch context table passed to commands and `when` predicates
-/// (keymap design §8): `{ view, buffer, state, key?, text?, args? }`.
+impl InputRouter {
+    pub fn new() -> Self {
+        Self::with_timeout_ms(DEFAULT_TIMEOUT_MS)
+    }
+
+    /// Build a router with a custom ambiguity-timeout window (tests use a short
+    /// one).
+    pub fn with_timeout_ms(ms: u64) -> Self {
+        Self {
+            pending: HashMap::new(),
+            timeout: Duration::from_millis(ms),
+        }
+    }
+
+    /// Resolve and dispatch `token` (a canonical key token, §3) in `view`'s
+    /// context, accumulating into the pending sequence as needed.
+    ///
+    /// `text` is the printable string a self-inserting fallback should commit
+    /// (the character for an unmodified `Char` key), or `None`.
+    pub fn feed_key(
+        &mut self,
+        lua: &Lua,
+        dispatcher: &mut Dispatcher,
+        view: ViewId,
+        token: &str,
+        text: Option<&str>,
+    ) -> mlua::Result<()> {
+        let state = view_state(lua, view)?;
+
+        // Count prefix: a digit at the start of a sequence accumulates rather
+        // than resolving. `0` is a count digit only after a non-zero digit;
+        // otherwise it is an ordinary key (e.g. line-start). §6.
+        if count_rule_is_prefix(lua, &state)? {
+            let pending = self.pending.entry(view).or_default();
+            if pending.tokens.is_empty()
+                && let Some(digit) = count_digit(token)
+                && (digit != 0 || pending.count.is_some())
+            {
+                let acc = pending.count.unwrap_or(0);
+                pending.count = Some(acc.saturating_mul(10).saturating_add(digit));
+                return Ok(());
+            }
+        }
+
+        let (tokens, count) = {
+            let pending = self.pending.entry(view).or_default();
+            pending.tokens.push(token.to_owned());
+            pending.texts.push(text.map(str::to_owned));
+            (pending.tokens.clone(), pending.count)
+        };
+
+        let ctx = build_context(lua, view, Some(token), text, count, &[])?;
+        let outcome = walk(lua, &ctx, &tokens)?;
+
+        if outcome.more {
+            // Incomplete prefix: keep waiting, but arm the timeout so a complete
+            // binding at this node (or the fallback) fires if no key follows.
+            self.pending
+                .entry(view)
+                .or_default()
+                .deadline = Some(Instant::now() + self.timeout);
+            Ok(())
+        } else if let Some(run) = outcome.run {
+            dispatcher.dispatch_function(lua, run, Value::Table(ctx))?;
+            self.pending.remove(&view);
+            Ok(())
+        } else {
+            self.flush_to_fallback(lua, dispatcher, view, outcome.fallback.as_ref())?;
+            self.pending.remove(&view);
+            Ok(())
+        }
+    }
+
+    /// Commit `text` (paste / IME / a typed run) to `view`, bypassing key
+    /// resolution and self-inserting as one batch (§3). Abandons any pending
+    /// prefix first.
+    pub fn feed_text(
+        &mut self,
+        lua: &Lua,
+        dispatcher: &mut Dispatcher,
+        view: ViewId,
+        text: &str,
+    ) -> mlua::Result<()> {
+        self.pending.remove(&view);
+        let ctx = build_context(lua, view, None, Some(text), None, &[])?;
+        let commit = keymap_fn(lua, "commit_text")?;
+        dispatcher.dispatch_function(lua, commit, Value::Table(ctx))?;
+        Ok(())
+    }
+
+    /// Dispatch a named command in `view`'s context, passing `args` as
+    /// `ctx.args`. Returns `Ok(false)` if no command by that name is registered.
+    pub fn feed_command(
+        &mut self,
+        lua: &Lua,
+        dispatcher: &mut Dispatcher,
+        view: ViewId,
+        name: &str,
+        args: &[String],
+    ) -> mlua::Result<bool> {
+        let Some(function) = command_def(lua, name)? else {
+            return Ok(false);
+        };
+        let ctx = build_context(lua, view, None, None, None, args)?;
+        dispatcher.dispatch_function(lua, function, Value::Table(ctx))?;
+        Ok(true)
+    }
+
+    /// The earliest armed timeout deadline across all views, if any. The server
+    /// passes this to `recv_deadline` so the loop wakes to service it.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.pending.values().filter_map(|p| p.deadline).min()
+    }
+
+    /// Resolve every pending sequence whose timeout has passed as of `now`.
+    /// Returns `true` if anything fired (so the caller can re-render).
+    pub fn fire_due(
+        &mut self,
+        lua: &Lua,
+        dispatcher: &mut Dispatcher,
+        now: Instant,
+    ) -> mlua::Result<bool> {
+        let due: Vec<ViewId> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| p.deadline.is_some_and(|d| d <= now))
+            .map(|(&view, _)| view)
+            .collect();
+        let fired = !due.is_empty();
+        for view in due {
+            self.resolve_on_timeout(lua, dispatcher, view)?;
+        }
+        Ok(fired)
+    }
+
+    /// On timeout, re-walk the pending sequence as final: dispatch the complete
+    /// binding at the current node if any, else flush to the fallback. The
+    /// `more` fact is irrelevant now — no further key is coming.
+    fn resolve_on_timeout(
+        &mut self,
+        lua: &Lua,
+        dispatcher: &mut Dispatcher,
+        view: ViewId,
+    ) -> mlua::Result<()> {
+        let Some(pending) = self.pending.get(&view) else {
+            return Ok(());
+        };
+        let tokens = pending.tokens.clone();
+        let count = pending.count;
+        let last_token = tokens.last().cloned();
+        let last_text = pending.texts.last().cloned().flatten();
+
+        let ctx = build_context(lua, view, last_token.as_deref(), last_text.as_deref(), count, &[])?;
+        let outcome = walk(lua, &ctx, &tokens)?;
+        if let Some(run) = outcome.run {
+            dispatcher.dispatch_function(lua, run, Value::Table(ctx))?;
+        } else {
+            self.flush_to_fallback(lua, dispatcher, view, outcome.fallback.as_ref())?;
+        }
+        self.pending.remove(&view);
+        Ok(())
+    }
+
+    /// Replay each buffered token through the state fallback (self-insert in the
+    /// `insert` state; a no-op in `normal`). For a single key this is the
+    /// ordinary self-insert path.
+    fn flush_to_fallback(
+        &mut self,
+        lua: &Lua,
+        dispatcher: &mut Dispatcher,
+        view: ViewId,
+        fallback: Option<&Function>,
+    ) -> mlua::Result<()> {
+        let Some(fallback) = fallback else {
+            return Ok(());
+        };
+        let buffered: Vec<(String, Option<String>)> = match self.pending.get(&view) {
+            Some(pending) => pending
+                .tokens
+                .iter()
+                .cloned()
+                .zip(pending.texts.iter().cloned())
+                .collect(),
+            None => return Ok(()),
+        };
+        for (token, text) in buffered {
+            let ctx = build_context(lua, view, Some(&token), text.as_deref(), None, &[])?;
+            dispatcher.dispatch_function(lua, fallback.clone(), Value::Table(ctx))?;
+        }
+        Ok(())
+    }
+
+    // ── Test / introspection accessors ────────────────────────────────
+
+    /// Whether `view` has a non-empty pending sequence or count.
+    pub fn has_pending(&self, view: ViewId) -> bool {
+        self.pending.get(&view).is_some_and(|p| !p.is_idle())
+    }
+}
+
+/// The outcome of a Lua trie walk: the resolved complete binding at the current
+/// sequence (after `when`/fallthrough), whether a longer binding exists, and the
+/// active state's fallback.
+struct Walk {
+    run: Option<Function>,
+    more: bool,
+    fallback: Option<Function>,
+}
+
+fn walk(lua: &Lua, ctx: &Table, tokens: &[String]) -> mlua::Result<Walk> {
+    let walk_fn = keymap_fn(lua, "walk")?;
+    let token_table = lua.create_table()?;
+    for (i, token) in tokens.iter().enumerate() {
+        token_table.set(i + 1, token.as_str())?;
+    }
+    let result: Table = walk_fn.call((ctx.clone(), token_table))?;
+    Ok(Walk {
+        run: as_function(result.get("run")?),
+        more: result.get::<Option<bool>>("more")?.unwrap_or(false),
+        fallback: as_function(result.get("fallback")?),
+    })
+}
+
+fn as_function(value: Value) -> Option<Function> {
+    match value {
+        Value::Function(function) => Some(function),
+        _ => None,
+    }
+}
+
+/// Build the dispatch context table (keymap design §8):
+/// `{ view, buffer, state, key?, text?, count?, args? }`.
 fn build_context(
     lua: &Lua,
     view_id: ViewId,
     key: Option<&str>,
     text: Option<&str>,
+    count: Option<u32>,
     args: &[String],
 ) -> mlua::Result<Table> {
     let (state, buffer_id) = {
@@ -117,6 +338,9 @@ fn build_context(
     if let Some(text) = text {
         ctx.set("text", text)?;
     }
+    if let Some(count) = count {
+        ctx.set("count", count)?;
+    }
     if !args.is_empty() {
         let table = lua.create_table()?;
         for (i, arg) in args.iter().enumerate() {
@@ -127,27 +351,53 @@ fn build_context(
     Ok(ctx)
 }
 
-/// Fetch a function from the `iota.keymap` table.
+/// The active state name on a view.
+fn view_state(lua: &Lua, view: ViewId) -> mlua::Result<String> {
+    let editor = lua
+        .app_data_ref::<Editor>()
+        .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+    let view = editor
+        .view(view)
+        .ok_or_else(|| mlua::Error::external("view closed"))?;
+    Ok(view.state().to_owned())
+}
+
+/// Whether a state opts into count prefixes (`count = "prefix"`).
+fn count_rule_is_prefix(lua: &Lua, state: &str) -> mlua::Result<bool> {
+    let iota: Table = lua.globals().get("iota")?;
+    let states: Table = iota.get::<Table>("state")?.get("__defs")?;
+    match states.get::<Value>(state)? {
+        Value::Table(def) => Ok(def.get::<Option<String>>("count")?.as_deref() == Some("prefix")),
+        _ => Ok(false),
+    }
+}
+
+/// A token that is exactly one ASCII digit, as its value.
+fn count_digit(token: &str) -> Option<u32> {
+    let mut chars = token.chars();
+    let c = chars.next()?;
+    if chars.next().is_none() && c.is_ascii_digit() {
+        c.to_digit(10)
+    } else {
+        None
+    }
+}
+
 fn keymap_fn(lua: &Lua, name: &str) -> mlua::Result<Function> {
     let iota: Table = lua.globals().get("iota")?;
     let keymap: Table = iota.get("keymap")?;
     keymap.get(name)
 }
 
-/// Look up a registered command function by name, if any.
 fn command_def(lua: &Lua, name: &str) -> mlua::Result<Option<Function>> {
     let iota: Table = lua.globals().get("iota")?;
     let command: Table = iota.get("command")?;
     let defs: Table = command.get("__defs")?;
-    match defs.get(name)? {
-        Value::Function(function) => Ok(Some(function)),
-        _ => Ok(None),
-    }
+    Ok(as_function(defs.get(name)?))
 }
 
-/// The registry functions: `iota.state.define`, `iota.keymap.resolve`,
-/// `iota.keymap.commit_text`. Pure Lua so packages can override resolution
-/// (keymap design §6).
+/// The registry functions and the trie walk. Pure Lua so packages can override
+/// resolution (keymap design §6).
 const KEYMAP_SETUP: &str = r#"
 iota.state = iota.state or {}
 iota.state.__defs = iota.state.__defs or {}
@@ -160,37 +410,45 @@ end
 iota.keymap = iota.keymap or {}
 iota.keymap.base = iota.keymap.base or {}
 
--- Single-token resolution (Slice A). Returns the function to dispatch for this
--- key, or nil for "do nothing". Candidate maps are walked in priority order —
--- the active state's keymap, then the base map — and a missing binding falls
--- through to the active state's fallback. Multi-token tries, counts, and the
--- ambiguity timeout are Slice B.
-function iota.keymap.resolve(ctx)
+-- Walk the candidate maps (the active state's keymap, then the base map) for the
+-- full token sequence and report facts for the Rust router to act on:
+--   run      = the complete binding at this node, resolved through `when`
+--              fallthrough (highest-priority map whose predicate passes), or nil
+--   more     = whether some candidate has a longer binding (a continuation)
+--   fallback = the active state's fallback function, or nil
+-- A node may carry both `run` and child tokens (an ambiguous prefix like `d`
+-- vs `dd`): then `run` and `more` are both set and the router arms the timeout.
+function iota.keymap.walk(ctx, tokens)
   local state = iota.state.__defs[ctx.state]
   local candidates = {}
   if state and state.keymaps then candidates[#candidates + 1] = state.keymaps end
   candidates[#candidates + 1] = iota.keymap.base
+
+  local run, more = nil, false
   for _, map in ipairs(candidates) do
-    local binding = map[ctx.key]
-    if binding ~= nil then
-      local run, guard = binding, nil
-      if type(binding) == "table" then
-        run, guard = binding.run, binding.when
+    local node = map
+    for _, tok in ipairs(tokens) do
+      if type(node) ~= "table" then node = nil break end
+      node = node[tok]
+      if node == nil then break end
+    end
+    if type(node) == "function" then
+      -- bare-function leaf binding: complete, no continuation
+      if run == nil then run = node end
+    elseif type(node) == "table" then
+      for k in pairs(node) do
+        if k ~= "run" and k ~= "when" and k ~= "desc" then more = true break end
       end
-      if type(run) == "string" then
-        run = iota.command.__defs[run]
-      end
-      -- A `when` predicate selects; it does not swallow. A false predicate
-      -- falls through to the next candidate (relevant once states layer maps).
-      if type(run) == "function" and (guard == nil or guard(ctx)) then
-        return run
+      if run == nil and node.run ~= nil then
+        local r, guard = node.run, node.when
+        if type(r) == "string" then r = iota.command.__defs[r] end
+        -- A `when` predicate selects; a false one falls through to the next
+        -- candidate map rather than swallowing the key.
+        if type(r) == "function" and (guard == nil or guard(ctx)) then run = r end
       end
     end
   end
-  if state and type(state.fallback) == "function" then
-    return state.fallback
-  end
-  return nil
+  return { run = run, more = more, fallback = state and state.fallback or nil }
 end
 
 -- Committed text bypasses key resolution and self-inserts as one batch (§3).
@@ -201,9 +459,8 @@ function iota.keymap.commit_text(ctx)
 end
 "#;
 
-/// The baseline states, the `save` command, and the default key bindings. This
-/// is the embedded stand-in for `runtime/base/*.lua`; it moves to disk once
-/// config-file loading exists.
+/// The baseline states, commands, and default key bindings. Embedded stand-in
+/// for `runtime/base/*.lua` until config-file loading exists.
 const BASE_CONFIG: &str = r#"
 iota.state.define("insert", {
   cursor = "bar",
@@ -216,8 +473,24 @@ iota.state.define("insert", {
 
 iota.state.define("normal", {
   cursor = "block",
-  -- A real bell / which-key prompt lands with Slice B.
+  count = "prefix",
+  -- Unbound keys in normal do nothing (a real bell / which-key lands later).
   fallback = function(_ctx) end,
+  keymaps = {
+    ["i"] = { run = function(ctx) ctx.view:set_state("insert") end },
+    ["h"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("left") end end },
+    ["l"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("right") end end },
+    ["j"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("down") end end },
+    ["k"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("up") end end },
+    ["0"] = { run = function(ctx) ctx.view:move("line_start") end },
+    ["$"] = { run = function(ctx) ctx.view:move("line_end") end },
+    ["x"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:delete_forward() end end },
+    -- An ambiguous prefix: `d` waits (timeout flushes to a no-op), `dd` deletes
+    -- `count` lines. The vim package will replace this with a real operator.
+    ["d"] = {
+      ["d"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:delete_line() end end },
+    },
+  },
 })
 
 iota.command.define("save", function(ctx)
@@ -225,6 +498,7 @@ iota.command.define("save", function(ctx)
   iota.status(ctx.view:save(path))
 end)
 
+iota.keymap.base["<esc>"]   = { run = function(ctx) ctx.view:set_state("normal") end }
 iota.keymap.base["<cr>"]    = { run = function(ctx) ctx.view:insert("\n") end }
 iota.keymap.base["<tab>"]   = { run = function(ctx) ctx.view:insert("\t") end }
 iota.keymap.base["<bs>"]    = { run = function(ctx) ctx.view:delete_backward() end }
@@ -242,6 +516,7 @@ iota.keymap.base["C-s"]     = { run = "save" }
 #[allow(clippy::unwrap_used)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use iota_core::editor::Editor;
     use tokio::runtime::Handle;
@@ -251,8 +526,7 @@ mod tests {
     use crate::scheduler::Scheduler;
     use crate::ui;
 
-    /// Build a runtime with the full editor API installed and one view open.
-    fn setup() -> (LuaRuntime, Dispatcher, ViewId) {
+    fn setup() -> (LuaRuntime, Dispatcher, InputRouter, ViewId) {
         let mut editor = Editor::new();
         let buffer = editor.create_buffer_from_text("");
         let view = editor.open_view(buffer).unwrap();
@@ -264,7 +538,7 @@ mod tests {
         dispatcher.install(runtime.lua()).unwrap();
         install(runtime.lua()).unwrap();
 
-        (runtime, dispatcher, view)
+        (runtime, dispatcher, InputRouter::new(), view)
     }
 
     fn view_text(runtime: &LuaRuntime, view: ViewId) -> String {
@@ -273,70 +547,205 @@ mod tests {
         editor.buffer(buffer_id).unwrap().text()
     }
 
+    fn set_state(runtime: &LuaRuntime, view: ViewId, state: &str) {
+        let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+        editor.view_mut(view).unwrap().set_state(state);
+    }
+
+    fn key(
+        router: &mut InputRouter,
+        runtime: &LuaRuntime,
+        dispatcher: &mut Dispatcher,
+        view: ViewId,
+        token: &str,
+    ) {
+        let text = if token.len() == 1 && !token.starts_with('<') {
+            Some(token)
+        } else {
+            None
+        };
+        router
+            .feed_key(runtime.lua(), dispatcher, view, token, text)
+            .unwrap();
+    }
+
     #[tokio::test]
-    async fn printable_key_self_inserts_via_insert_fallback() {
-        let (runtime, mut dispatcher, view) = setup();
-        feed_key(runtime.lua(), &mut dispatcher, view, "a", Some("a")).unwrap();
-        feed_key(runtime.lua(), &mut dispatcher, view, "b", Some("b")).unwrap();
-        assert_eq!(view_text(&runtime, view), "ab");
+    async fn printable_key_self_inserts() {
+        let (rt, mut d, mut r, v) = setup();
+        key(&mut r, &rt, &mut d, v, "a");
+        key(&mut r, &rt, &mut d, v, "b");
+        assert_eq!(view_text(&rt, v), "ab");
+        assert!(!r.has_pending(v));
     }
 
     #[tokio::test]
     async fn committed_text_self_inserts_as_a_batch() {
-        let (runtime, mut dispatcher, view) = setup();
-        feed_text(runtime.lua(), &mut dispatcher, view, "hello world").unwrap();
-        assert_eq!(view_text(&runtime, view), "hello world");
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "hello world").unwrap();
+        assert_eq!(view_text(&rt, v), "hello world");
     }
 
     #[tokio::test]
-    async fn enter_binding_inserts_a_newline() {
-        let (runtime, mut dispatcher, view) = setup();
-        feed_text(runtime.lua(), &mut dispatcher, view, "ab").unwrap();
-        feed_key(runtime.lua(), &mut dispatcher, view, "<cr>", None).unwrap();
-        feed_text(runtime.lua(), &mut dispatcher, view, "cd").unwrap();
-        assert_eq!(view_text(&runtime, view), "ab\ncd");
+    async fn dd_deletes_a_line_but_d_alone_waits() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "one\ntwo\nthree").unwrap();
+        set_state(&rt, v, "normal");
+        // Move to the top so `dd` removes "one".
+        key(&mut r, &rt, &mut d, v, "k");
+        key(&mut r, &rt, &mut d, v, "k");
+
+        // First `d`: ambiguous prefix — nothing happens yet, pending + armed.
+        key(&mut r, &rt, &mut d, v, "d");
+        assert!(r.has_pending(v));
+        assert!(r.next_deadline().is_some());
+        assert_eq!(view_text(&rt, v), "one\ntwo\nthree");
+
+        // Second `d`: completes `dd`.
+        key(&mut r, &rt, &mut d, v, "d");
+        assert!(!r.has_pending(v));
+        assert_eq!(view_text(&rt, v), "two\nthree");
     }
 
     #[tokio::test]
-    async fn backspace_binding_deletes_a_character() {
-        let (runtime, mut dispatcher, view) = setup();
-        feed_text(runtime.lua(), &mut dispatcher, view, "abc").unwrap();
-        feed_key(runtime.lua(), &mut dispatcher, view, "<bs>", None).unwrap();
-        assert_eq!(view_text(&runtime, view), "ab");
+    async fn count_prefix_repeats_a_motion() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abcdef").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0"); // line start (0 is not a count here)
+        // 3l → right three times.
+        key(&mut r, &rt, &mut d, v, "3");
+        assert!(r.has_pending(v)); // count accumulating
+        key(&mut r, &rt, &mut d, v, "l");
+        assert!(!r.has_pending(v));
+
+        // Verify the caret landed at column 3 by inserting a marker there.
+        set_state(&rt, v, "insert");
+        key(&mut r, &rt, &mut d, v, "|");
+        assert_eq!(view_text(&rt, v), "abc|def");
     }
 
     #[tokio::test]
-    async fn normal_state_swallows_printable_keys() {
-        let (runtime, mut dispatcher, view) = setup();
-        runtime
-            .exec(r#"iota.command.define("to_normal", function(ctx) ctx.view:set_state("normal") end)"#)
+    async fn multi_digit_count() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"iota.state.__defs.normal.keymaps["w"] =
+                 { run = function(ctx) SEEN_COUNT = ctx.count end }"#,
+        );
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "1");
+        key(&mut r, &rt, &mut d, v, "2");
+        key(&mut r, &rt, &mut d, v, "w");
+        assert_eq!(rt.eval::<u32>("SEEN_COUNT").unwrap(), 12);
+    }
+
+    #[tokio::test]
+    async fn timeout_flushes_pending_prefix() {
+        let (rt, mut d, mut r, v) = setup();
+        // A state where `g` is *only* a prefix of `gg`; `g` alone has no run.
+        runtime_define(
+            &rt,
+            r#"iota.state.define("nav", {
+                 fallback = function(_ctx) end,
+                 keymaps = { ["g"] = { ["g"] = { run = function() FIRED = "gg" end } } },
+               })"#,
+        );
+        set_state(&rt, v, "nav");
+        key(&mut r, &rt, &mut d, v, "g");
+        assert!(r.has_pending(v));
+        let deadline = r.next_deadline().unwrap();
+
+        // Fire the timeout: `g` alone resolves to nothing (flush to no-op).
+        let fired = r
+            .fire_due(rt.lua(), &mut d, deadline + Duration::from_millis(1))
             .unwrap();
-        // Enter normal state, then a printable key does nothing (no-op fallback).
-        feed_command(runtime.lua(), &mut dispatcher, view, "to_normal", &[]).unwrap();
-        feed_key(runtime.lua(), &mut dispatcher, view, "a", Some("a")).unwrap();
-        assert_eq!(view_text(&runtime, view), "");
+        assert!(fired);
+        assert!(!r.has_pending(v));
+        assert!(rt.eval::<Option<String>>("FIRED").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn timeout_dispatches_shorter_binding() {
+        let (rt, mut d, mut r, v) = setup();
+        // `d` is both complete (delete-forward) and a prefix of `dd`.
+        runtime_define(
+            &rt,
+            r#"iota.state.define("op", {
+                 fallback = function(_ctx) end,
+                 keymaps = {
+                   ["d"] = {
+                     run = function() FIRED = "d" end,
+                     ["d"] = { run = function() FIRED = "dd" end },
+                   },
+                 },
+               })"#,
+        );
+        set_state(&rt, v, "op");
+        key(&mut r, &rt, &mut d, v, "d");
+        let deadline = r.next_deadline().unwrap();
+        r.fire_due(rt.lua(), &mut d, deadline + Duration::from_millis(1))
+            .unwrap();
+        assert_eq!(rt.eval::<String>("FIRED").unwrap(), "d");
+        assert!(!r.has_pending(v));
+    }
+
+    #[tokio::test]
+    async fn false_when_falls_through_to_base_map() {
+        let (rt, mut d, mut r, v) = setup();
+        // State binds `q` with a predicate that fails; base binds `q` plainly.
+        runtime_define(
+            &rt,
+            r#"
+            iota.state.define("guarded", {
+              fallback = function(_ctx) end,
+              keymaps = { ["q"] = { run = function() FIRED = "state" end, when = function() return false end } },
+            })
+            iota.keymap.base["q"] = { run = function() FIRED = "base" end }
+            "#,
+        );
+        set_state(&rt, v, "guarded");
+        key(&mut r, &rt, &mut d, v, "q");
+        assert_eq!(rt.eval::<String>("FIRED").unwrap(), "base");
+    }
+
+    #[tokio::test]
+    async fn two_views_have_independent_pending() {
+        let (rt, mut d, mut r, v1) = setup();
+        let v2 = {
+            let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+            let buffer = editor.view(v1).unwrap().buffer_id();
+            editor.open_view(buffer).unwrap()
+        };
+        set_state(&rt, v1, "normal");
+        set_state(&rt, v2, "normal");
+
+        // v1 starts a `d` prefix; v2 is untouched.
+        key(&mut r, &rt, &mut d, v1, "d");
+        assert!(r.has_pending(v1));
+        assert!(!r.has_pending(v2));
     }
 
     #[tokio::test]
     async fn lua_can_rebind_a_key() {
-        let (runtime, mut dispatcher, view) = setup();
-        // Rebind "a" to a command that inserts "!" instead of self-inserting.
-        runtime
-            .exec(
-                r#"
-                iota.command.define("bang", function(ctx) ctx.view:insert("!") end)
-                iota.keymap.base["a"] = { run = "bang" }
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"
+            iota.command.define("bang", function(ctx) ctx.view:insert("!") end)
+            iota.keymap.base["a"] = { run = "bang" }
             "#,
-            )
-            .unwrap();
-        feed_key(runtime.lua(), &mut dispatcher, view, "a", Some("a")).unwrap();
-        assert_eq!(view_text(&runtime, view), "!");
+        );
+        key(&mut r, &rt, &mut d, v, "a");
+        assert_eq!(view_text(&rt, v), "!");
     }
 
     #[tokio::test]
     async fn unknown_command_reports_not_found() {
-        let (runtime, mut dispatcher, view) = setup();
-        let found = feed_command(runtime.lua(), &mut dispatcher, view, "nope", &[]).unwrap();
-        assert!(!found);
+        let (rt, mut d, mut r, v) = setup();
+        assert!(!r.feed_command(rt.lua(), &mut d, v, "nope", &[]).unwrap());
+    }
+
+    fn runtime_define(runtime: &LuaRuntime, code: &str) {
+        runtime.exec(code).unwrap();
     }
 }
