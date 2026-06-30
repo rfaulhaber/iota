@@ -5,13 +5,13 @@
 use std::thread;
 
 use iota_client::Client;
-use iota_core::editor::Editor;
 use iota_protocol::in_process;
+use iota_server::Server;
 
 #[test]
 fn type_and_render_through_the_protocol() {
     let (client_transport, server_transport) = in_process();
-    let server = thread::spawn(move || iota_server::serve(Editor::new(), server_transport));
+    let server = thread::spawn(move || Server::new().unwrap().run(server_transport));
 
     let mut client = Client::connect(client_transport, "test").unwrap();
     client.send_text("hello world").unwrap();
@@ -32,7 +32,7 @@ fn save_writes_the_buffer_to_disk() {
     let path_str = path.to_str().unwrap().to_owned();
 
     let (client_transport, server_transport) = in_process();
-    let server = thread::spawn(move || iota_server::serve(Editor::new(), server_transport));
+    let server = thread::spawn(move || Server::new().unwrap().run(server_transport));
 
     let mut client = Client::connect(client_transport, "test").unwrap();
     client.send_text("persisted").unwrap();
@@ -55,7 +55,7 @@ fn save_writes_the_buffer_to_disk() {
 #[test]
 fn newline_then_edit_spans_two_lines() {
     let (client_transport, server_transport) = in_process();
-    let server = thread::spawn(move || iota_server::serve(Editor::new(), server_transport));
+    let server = thread::spawn(move || Server::new().unwrap().run(server_transport));
 
     let mut client = Client::connect(client_transport, "test").unwrap();
     client.send_text("first\nsecond").unwrap();

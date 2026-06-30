@@ -1,6 +1,9 @@
 pub mod buffer;
 pub mod command;
 pub mod error;
+pub mod keymap;
 pub mod runtime;
 pub mod scheduler;
 pub mod task;
+pub mod ui;
+pub mod view;

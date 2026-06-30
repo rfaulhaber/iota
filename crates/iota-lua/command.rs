@@ -122,12 +122,25 @@ impl Dispatcher {
     }
 
     /// Dispatch the registered command `name`: run it in a fresh coroutine,
-    /// resumed once synchronously.
+    /// resumed once synchronously with no argument.
     pub fn dispatch(&mut self, lua: &Lua, name: &str) -> mlua::Result<Dispatch> {
         let function = command_function(lua, name)?;
+        self.dispatch_function(lua, function, Value::Nil)
+    }
+
+    /// Dispatch an anonymous command `function`, passing `arg` as its single
+    /// argument (the dispatch context, for keymap-resolved bindings — keymap
+    /// design §8). Runs in a fresh coroutine resumed once synchronously; yield
+    /// demotion applies exactly as for a named command.
+    pub fn dispatch_function(
+        &mut self,
+        lua: &Lua,
+        function: Function,
+        arg: Value,
+    ) -> mlua::Result<Dispatch> {
         let thread = lua.create_thread(function)?;
         let id = self.alloc_id();
-        self.drive(lua, id, thread, Value::Nil)
+        self.drive(lua, id, thread, arg)
     }
 
     /// Resume every command whose effect has completed since the last call,

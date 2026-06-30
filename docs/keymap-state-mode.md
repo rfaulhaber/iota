@@ -267,13 +267,32 @@ subsystem (`DESIGN.md` §10) and is referenced, not specified, here.
 
 | Slice | Scope | Tests |
 |-------|-------|-------|
-| **A — Lua-driven server** | The §2 inversion: `Editor` into the Lua runtime; `iota-server` depends on `iota-lua`; `feed_key`/`feed_text` entry; baseline `insert` state with self-insert fallback + a few base bindings (`C-s` save, arrows, backspace) defined in Lua; **delete `dispatch.rs`**. Single-token bindings only (no trie depth yet). | Skeleton integration test still passes (type → render → save), now Lua-driven; a Lua-defined command rebinds a key. |
+| **A — Lua-driven server** ✅ *(done 2026-06-30)* | The §2 inversion: `Editor` into the Lua runtime; `iota-server` depends on `iota-lua`; `feed_key`/`feed_text`/`feed_command` entry; baseline `insert`/`normal` states with self-insert fallback + base bindings (`C-s` save, arrows, backspace, enter, tab) defined in Lua; **`dispatch.rs` deleted**. Single-token bindings only (no trie depth yet). | ✅ Skeleton integration tests pass (type → render → save), now Lua-driven; a Lua config rebinds a key end-to-end (`iota-server` `lua_config_can_rebind_a_key`); keymap unit tests in `iota-lua/keymap.rs`. |
 | **B — Trie + states + counts + timeout** | Multi-token tries (`§5`); per-view pending state; priority resolution with `when`/fallthrough (`§6`); count accumulation; the ambiguity timeout (`§7`); `normal`/`insert` states with transitions. | `dd` vs `d<motion>`; timeout flush; fallthrough between candidate maps; `3w` count; per-view independent states. |
 | **C — Operators / motions / text objects** | `(cursor,count)->region` motions; operator-pending; count composition; `.`-repeat as semantic record (`§9`); applied per cursor. | `d2w`, `ciw`, `.` repeat across cursors; multi-cursor operator via §3.4. |
 
 Recommended order is A → B → C: A is the keystone and independently valuable
 (skeleton becomes genuinely Lua-driven), and it de-risks B/C by proving the
 integration before the resolution machinery is built on top.
+
+**As-built notes (Slice A).** Two things the design did not call out but the
+implementation needed:
+
+- **UI-effect channel.** Pure-Lua commands cannot reach the protocol, yet they
+  must report a status line or message (e.g. `save`'s result). `iota.status` /
+  `iota.message` queue a `UiEffect` in a small `UiEffects` app-data struct
+  (`iota-lua/ui.rs`); the server drains it after each input and emits the
+  matching `ServerNotification`. This is the minimal seam the general
+  "commands emit effects" system (§8) will subsume — keep effects flowing
+  through it rather than special-casing in the server.
+- **`key_token` lives in `iota-server`**, not `iota-lua`, so `iota-lua` never
+  sees a protocol `KeyEvent` (the design anticipated a "pure Rust function";
+  this fixes its home at the protocol boundary). The baseline states + bindings
+  are an **embedded Lua const** (`keymap.rs::BASE_CONFIG`), a stand-in for
+  `runtime/base/*.lua` until config-file loading exists.
+- **`save` stays synchronous** on `ViewHandle:save` (crude `fs_err::write`),
+  matching the old skeleton; the async atomic path returns when the server loop
+  goes async (Phase 4/5).
 
 ## 12. Open decisions / deferred
 

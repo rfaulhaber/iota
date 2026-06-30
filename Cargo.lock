@@ -381,11 +381,13 @@ dependencies = [
 name = "iota-server"
 version = "0.1.0"
 dependencies = [
- "camino",
- "fs-err",
  "iota-core",
+ "iota-lua",
  "iota-protocol",
  "log",
+ "mlua",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

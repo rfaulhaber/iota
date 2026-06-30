@@ -31,7 +31,16 @@ pub struct View {
     /// Byte offset of the start of the topmost visible line. A simple scroll
     /// model for now; it can become a mark-backed anchor later.
     scroll_top: usize,
+    /// The editing state this view is in (`"insert"`, `"normal"`, …). Core
+    /// stores it as an opaque per-view label and never interprets it; its
+    /// meaning — keymaps, fallback, cursor shape — lives in Lua (keymap design
+    /// §4). It is here, not in a Lua side table, because it is read on every
+    /// keystroke and by the render path, and is genuinely view-scoped.
+    state: String,
 }
+
+/// The state a freshly opened view starts in: a modeless self-insert baseline.
+const DEFAULT_STATE: &str = "insert";
 
 impl View {
     /// Create a view on `buffer_id`, with a single collapsed cursor at offset 0.
@@ -45,11 +54,25 @@ impl View {
             cursors: vec![cursor],
             primary: 0,
             scroll_top: 0,
+            state: DEFAULT_STATE.to_owned(),
         })
     }
 
     pub fn buffer_id(&self) -> BufferId {
         self.buffer
+    }
+
+    // ── State (keymap design §4) ─────────────────────────────────────
+
+    /// The view's current editing state label.
+    pub fn state(&self) -> &str {
+        &self.state
+    }
+
+    /// Switch the view to `state`. The label is opaque to core; resolution and
+    /// rendering give it meaning.
+    pub fn set_state(&mut self, state: impl Into<String>) {
+        self.state = state.into();
     }
 
     // ── Cursors ──────────────────────────────────────────────────────
@@ -262,6 +285,14 @@ mod tests {
         let buffer = ed.buffer(b).unwrap();
         assert_eq!(view.cursor_count(), 1);
         assert_eq!(view.primary().head_offset(buffer), Some(0));
+    }
+
+    #[test]
+    fn new_view_starts_in_insert_state() {
+        let (mut ed, _b, v) = view_on("hello");
+        assert_eq!(ed.view(v).unwrap().state(), "insert");
+        ed.view_mut(v).unwrap().set_state("normal");
+        assert_eq!(ed.view(v).unwrap().state(), "normal");
     }
 
     #[test]

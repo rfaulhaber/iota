@@ -10,18 +10,21 @@
 use std::io;
 use std::thread;
 
-use iota_core::editor::Editor;
 use iota_protocol::in_process;
+use iota_server::Server;
 
 fn main() {
     env_logger::init();
 
     let (client_transport, server_transport) = in_process();
 
-    let server = thread::spawn(move || {
-        if let Err(err) = iota_server::serve(Editor::new(), server_transport) {
-            log::error!("server stopped: {err}");
+    let server = thread::spawn(move || match Server::new() {
+        Ok(server) => {
+            if let Err(err) = server.run(server_transport) {
+                log::error!("server stopped: {err}");
+            }
         }
+        Err(err) => log::error!("server failed to start: {err}"),
     });
 
     let mut client = match iota_client::Client::connect(client_transport, "debug-client") {

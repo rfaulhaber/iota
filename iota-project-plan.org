@@ -44,27 +44,28 @@ byte offsets* (DECIDED 2026-06-28: refactor the core to byte offsets).
   with =Editor::transact=/=undo=/=redo= as the boundary (D6). Marks/cursors
   carry invariant-#5 and undo carries invariant-#4 property tests; the
   =#[ignore]=d two-workspace test exists.
-- PARTIAL / DIVERGENT: the yield-demotion command =Dispatcher= now exists
-  (D7 — fresh coroutine per command, demote on first yield, effect-based async
-  resumed on the main thread, =buffer:transact=); still pending are =E_STALE=
-  raw-offset guarding, the §8 keymap/state/mode layer + wiring the dispatcher
-  into =iota-server= (replacing the hardcoded =dispatch.rs=) and the
-  =undo.boundary()= policy (D6 tail). The Lua error convention (D8) is done.
+- PARTIAL / DIVERGENT: the yield-demotion command =Dispatcher= exists (D7) and
+  is now *wired into =iota-server=* — input flows through the Lua keymap layer
+  (keymap-design Slice A, 2026-06-30): =KeyEvent → key_token → iota.keymap →
+  D7 dispatch=, baseline =insert=/=normal= states + a =ViewHandle= editing
+  surface in =iota-lua=, and the hardcoded =dispatch.rs= is *deleted*. Still
+  pending: =E_STALE= raw-offset guarding, keymap Slices B (trie/counts/timeout)
+  and C (operators), and the =undo.boundary()= policy (D6 tail). The Lua error
+  convention (D8) is done.
 - MISSING: minimal damaged-line =ViewDelta= emission (server sends full
   snapshots for now); =ClientConn= / socket transport (deferred to Phase 4);
-  the golden-message corpus; the Lua dispatcher (input is a hardcoded Rust
-  placeholder, D7).
+  the golden-message corpus.
 
 ** Walking-skeleton milestone: MET (2026-06-30)
 "Type into iota, watch it render through the protocol via the debug client, move
 the caret, and save" now works end-to-end via =cargo run=. The seam:
 =iota-protocol= (catalog + =ViewDelta= + in-process transport), =iota-client=
 (=Client= + per-view state cache), =iota-server= (=serve= loop, wire↔core id
-translation, placeholder dispatch through =Editor::edit=, snapshot render),
+translation, *Lua-driven* input via =iota.keymap=, snapshot render),
 =iota-debug-client= (crude line REPL), wired in-process by the root =iota=
-binary. Headless coverage in =tests/skeleton.rs=. Remaining toward a *real*
-skeleton: the Lua dispatcher (D7), Lua error convention (D8), and damaged-line
-deltas.
+binary. Headless coverage in =tests/skeleton.rs=. The Lua dispatcher (D7), Lua
+error convention (D8), and the Lua-driven server (keymap Slice A) are all in;
+remaining toward a *real* skeleton: damaged-line deltas.
 
 ** Recommended sequence out of the current state
 1. [DONE] D1 byte offsets; D2 =TextStore=; D3 batch =apply= + version.
@@ -79,10 +80,14 @@ deltas.
    the main thread, and =buffer:transact=.
 6. [DONE 2026-06-30] Lua error convention (D8): =nil, {code,message}= for
    environmental failures, raise for programmer errors.
-7. NEXT: the §8 keymap/state/mode layer + context plumbing, then wire the
-   dispatcher into =iota-server= to replace the hardcoded =dispatch.rs=;
-   =E_STALE= positions; the D6 =undo.boundary()= policy. Then minimal
-   damaged-line =ViewDelta= emission and the golden-message corpus.
+7. [DONE 2026-06-30] §8 keymap/state/mode layer **Slice A** (Lua-driven
+   server): =Editor= into the =LuaRuntime=; =iota-server= depends on
+   =iota-lua=; =iota.keymap= resolution + =ViewHandle= + baseline states +
+   UI-effect channel; =dispatch.rs= deleted. See =docs/keymap-state-mode.md=.
+8. NEXT: keymap Slice B (multi-token tries, counts, =when=/fallthrough,
+   ambiguity timeout, =normal= transitions) then Slice C (operators/motions/
+   text objects); =E_STALE= positions; the D6 =undo.boundary()= policy. Then
+   minimal damaged-line =ViewDelta= emission and the golden-message corpus.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

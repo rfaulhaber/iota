@@ -188,9 +188,16 @@ the existing `Scheduler`.
       recommended idiom anyway. `E_STALE` is the guardrail for the unsafe
       raw-offset path and needs a version-tagged position userdata threaded
       through the whole Lua buffer API.
-- [ ] §8 keymap / state / mode resolution (trie, `when`, fallthrough, counts)
-      and wiring the dispatcher into `iota-server` to replace the hardcoded
-      `dispatch.rs` — a separate subsystem the dispatcher is the substrate for.
+- [x] §8 keymap / state / mode resolution — **Slice A landed** (2026-06-30):
+      the keymap-design ownership inversion. `iota-server` now holds a
+      `LuaRuntime` (owning the `Editor` in `app_data`) + `Dispatcher`; input
+      flows `KeyEvent → key_token (server) → iota.keymap.feed_key → resolve
+      (Lua) → dispatch_function (D7 coroutine)`. Baseline `insert`/`normal`
+      states, a `ViewHandle` editing surface, default bindings, and a
+      `iota.status`/`iota.message` UI-effect channel are in Lua/`iota-lua`; the
+      hardcoded `dispatch.rs` is **deleted**. Single-token only. Slices B (trie,
+      counts, `when`/fallthrough, ambiguity timeout) and C (operators/motions/
+      text objects) remain — see `docs/keymap-state-mode.md` §11.
 - [ ] The D6 undo-boundary `undo.boundary()` primitive now has its prerequisite
       (a dispatcher); implement the per-command + coalescing + idle policy.
 

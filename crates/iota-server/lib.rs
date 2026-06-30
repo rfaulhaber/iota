@@ -1,53 +1,133 @@
 //! `iota-server`: the editor server — the single owner of all state.
 //!
-//! [`serve`] drives one connection's [`ServerTransport`]: it owns an
-//! [`Editor`](iota_core::editor::Editor), interprets client input, and pushes
-//! render messages back. It is the *only* place that maps connection-scoped wire
-//! ids ([`iota_protocol::ViewId`]) to `iota-core` slotmap keys — clients never
-//! see a core type (Protocol Discipline Rule 1).
+//! The [`Server`] owns a [`LuaRuntime`] (which holds the
+//! [`Editor`](iota_core::editor::Editor) in its `app_data`) and the command
+//! [`Dispatcher`]. Input flows *through Lua*: the server normalizes a protocol
+//! `KeyEvent` to a canonical token (the one place that touches wire types and
+//! the keymap notation), then hands it to the [`keymap`] layer, which resolves a
+//! binding and dispatches it as a coroutine. This is the keymap-design §2
+//! ownership inversion — the editor's behaviour is Lua, the server is the
+//! transport-and-state shell around it.
 //!
-//! The current loop is synchronous and single-connection: a deliberate walking
-//! skeleton, not the final two-domain async server. Input interpretation lives
-//! in [`dispatch`] as an explicit placeholder for the Lua dispatcher (D7).
+//! The loop is still synchronous and single-connection: a walking skeleton, not
+//! the final two-domain async server. But it is now genuinely Lua-driven —
+//! `dispatch.rs` is gone. The server is the *only* place that maps
+//! connection-scoped wire ids ([`iota_protocol::ViewId`]) to `iota-core` slotmap
+//! keys; clients never see a core type (Protocol Discipline Rule 1).
 
-mod dispatch;
 mod render;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use iota_core::editor::Editor;
 use iota_core::view::ViewId as CoreViewId;
+use iota_lua::command::Dispatcher;
+use iota_lua::runtime::LuaRuntime;
+use iota_lua::scheduler::Scheduler;
+use iota_lua::ui::{UiEffect, UiEffects};
+use iota_lua::{keymap, ui};
 use iota_protocol::{
-    ClientNotification, ClientRequest, Disconnected, FromClient, FromServer, HelloResult,
-    PROTOCOL_VERSION, ProtocolError, RequestId, ServerNotification, ServerResponse, ServerTransport,
-    ViewId as WireViewId,
+    ClientNotification, ClientRequest, Disconnected, FromClient, FromServer, HelloResult, KeyCode,
+    KeyEvent, Modifiers, PROTOCOL_VERSION, ProtocolError, RequestId, ServerNotification,
+    ServerResponse, ServerTransport, ViewId as WireViewId,
 };
 
-/// Run the server loop for one connection until the client leaves, asks to
-/// quit, or the transport disconnects.
-pub fn serve(mut editor: Editor, transport: ServerTransport) -> Result<(), Disconnected> {
-    let mut conn = Connection::new();
-    loop {
-        let message = match transport.recv() {
-            Ok(message) => message,
-            Err(Disconnected) => return Ok(()),
-        };
-        match message {
-            FromClient::Request { id, request } => {
-                handle_request(&mut editor, &mut conn, &transport, id, request)?;
-            }
-            FromClient::Notification(notification) => {
-                match handle_notification(&mut editor, &mut conn, &transport, notification)? {
-                    Flow::Continue => render_focused(&editor, &conn, &transport)?,
-                    Flow::Quit => {
-                        transport.send(FromServer::Notification(ServerNotification::Shutdown))?;
-                        return Ok(());
+/// A failure setting up the server before its loop runs.
+#[derive(Debug, thiserror::Error)]
+pub enum ServerError {
+    /// The Lua runtime, command surface, or base config failed to initialize.
+    #[error("lua runtime initialization failed: {0}")]
+    Lua(#[from] mlua::Error),
+    /// The background-domain tokio runtime could not be built.
+    #[error("async runtime initialization failed: {0}")]
+    Runtime(#[from] std::io::Error),
+}
+
+/// The editor server: owns the Lua runtime, the dispatcher, and the background
+/// runtime that backs demoted commands.
+pub struct Server {
+    runtime: LuaRuntime,
+    dispatcher: Dispatcher,
+    /// The background-domain runtime. Held for its lifetime so the
+    /// [`Scheduler`]'s handle stays valid; demoted commands run their effects on
+    /// it. Unused directly — hence the leading underscore.
+    _background: tokio::runtime::Runtime,
+}
+
+impl Server {
+    /// Build a server with the full editor API installed: buffers, the command
+    /// dispatcher, the UI-effect channel, and the keymap/state layer with the
+    /// baseline `insert`/`normal` states and default bindings.
+    pub fn new() -> Result<Self, ServerError> {
+        let background = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+
+        let runtime = LuaRuntime::new(Editor::new())?;
+        ui::install(runtime.lua())?;
+
+        let scheduler = Arc::new(Scheduler::new(background.handle().clone()));
+        let dispatcher = Dispatcher::new(scheduler);
+        dispatcher.install(runtime.lua())?;
+        keymap::install(runtime.lua())?;
+
+        Ok(Self {
+            runtime,
+            dispatcher,
+            _background: background,
+        })
+    }
+
+    /// Run a Lua configuration chunk against this server (e.g. user `init.lua`,
+    /// or a test rebinding a key). Errors surface as [`ServerError::Lua`].
+    pub fn load_config(&self, code: &str) -> Result<(), ServerError> {
+        self.runtime.exec(code).map_err(ServerError::from)
+    }
+
+    /// Drive one connection until the client leaves, asks to quit, or the
+    /// transport disconnects.
+    pub fn run(mut self, transport: ServerTransport) -> Result<(), Disconnected> {
+        let mut conn = Connection::new();
+        loop {
+            let message = match transport.recv() {
+                Ok(message) => message,
+                Err(Disconnected) => return Ok(()),
+            };
+            match message {
+                FromClient::Request { id, request } => {
+                    handle_request(&self.runtime, &mut conn, &transport, id, request)?;
+                }
+                FromClient::Notification(notification) => {
+                    let flow = handle_notification(
+                        &self.runtime,
+                        &mut self.dispatcher,
+                        &mut conn,
+                        &transport,
+                        notification,
+                    )?;
+                    match flow {
+                        Flow::Continue => {
+                            // Resume any command whose background effect finished
+                            // since the last input (no-op while every binding is
+                            // interactive, but correct once they yield).
+                            if let Err(err) = self.dispatcher.pump(self.runtime.lua()) {
+                                log::warn!("command pump failed: {err}");
+                            }
+                            emit_ui_effects(&self.runtime, &transport)?;
+                            render_focused(&self.runtime, &conn, &transport)?;
+                        }
+                        Flow::Quit => {
+                            transport
+                                .send(FromServer::Notification(ServerNotification::Shutdown))?;
+                            return Ok(());
+                        }
                     }
                 }
+                // The client only answers our requests; the skeleton issues none,
+                // so a stray response is ignored.
+                FromClient::Response { .. } => {}
             }
-            // The client only answers our requests; the skeleton issues none, so
-            // a stray response is ignored.
-            FromClient::Response { .. } => {}
         }
     }
 }
@@ -90,7 +170,7 @@ enum Flow {
 }
 
 fn handle_request(
-    editor: &mut Editor,
+    runtime: &LuaRuntime,
     conn: &mut Connection,
     transport: &ServerTransport,
     id: RequestId,
@@ -112,15 +192,21 @@ fn handle_request(
             }
             log::info!("client {client_name:?} connected (protocol {version:?})");
 
-            let buffer = editor.create_buffer_from_text("");
-            let core_view = match editor.open_view(buffer) {
+            let opened = match runtime.lua().app_data_mut::<Editor>() {
+                Some(mut editor) => {
+                    let buffer = editor.create_buffer_from_text("");
+                    editor.open_view(buffer)
+                }
+                None => {
+                    log::error!("editor not initialized");
+                    return transport.send(reject("editor not initialized", id));
+                }
+            };
+            let core_view = match opened {
                 Ok(view) => view,
                 Err(err) => {
                     log::error!("failed to open initial view: {err}");
-                    return transport.send(FromServer::Response {
-                        id,
-                        result: Err(ProtocolError::BadRequest("failed to open view".to_owned())),
-                    });
+                    return transport.send(reject("failed to open view", id));
                 }
             };
             let wire_view = conn.register_view(core_view);
@@ -136,19 +222,25 @@ fn handle_request(
             transport.send(FromServer::Notification(ServerNotification::StyleTable(
                 render::default_style_table(),
             )))?;
-            render_focused(editor, conn, transport)
+            render_focused(runtime, conn, transport)
         }
-        ClientRequest::AttachView { .. } => transport.send(FromServer::Response {
+        ClientRequest::AttachView { .. } => transport.send(reject(
+            "view attach is not supported by the skeleton server",
             id,
-            result: Err(ProtocolError::BadRequest(
-                "view attach is not supported by the skeleton server".to_owned(),
-            )),
-        }),
+        )),
+    }
+}
+
+fn reject(message: &str, id: RequestId) -> FromServer {
+    FromServer::Response {
+        id,
+        result: Err(ProtocolError::BadRequest(message.to_owned())),
     }
 }
 
 fn handle_notification(
-    editor: &mut Editor,
+    runtime: &LuaRuntime,
+    dispatcher: &mut Dispatcher,
     conn: &mut Connection,
     transport: &ServerTransport,
     notification: ClientNotification,
@@ -159,16 +251,29 @@ fn handle_notification(
     };
 
     match notification {
-        ClientNotification::Key(key) => dispatch::key(editor, core_view, key),
-        ClientNotification::TextInput { text } => dispatch::insert_text(editor, core_view, &text),
+        ClientNotification::Key(key) => {
+            if let Some(token) = key_token(&key) {
+                let text = printable_text(&key);
+                if let Err(err) =
+                    keymap::feed_key(runtime.lua(), dispatcher, core_view, &token, text.as_deref())
+                {
+                    log::warn!("key dispatch failed: {err}");
+                }
+            }
+        }
+        ClientNotification::TextInput { text } => {
+            if let Err(err) = keymap::feed_text(runtime.lua(), dispatcher, core_view, &text) {
+                log::warn!("text input failed: {err}");
+            }
+        }
         ClientNotification::Resize { height, .. } => conn.height = u64::from(height).max(1),
         ClientNotification::ViewportMoved { view, top_line } => {
             if let Some(&core) = conn.views.get(&view) {
-                set_scroll(editor, core, top_line);
+                set_scroll(runtime, core, top_line);
             }
         }
         ClientNotification::ExecuteCommand { command, args } => {
-            return execute_command(editor, core_view, transport, &command, &args);
+            return execute_command(runtime, dispatcher, core_view, transport, &command, &args);
         }
         ClientNotification::Goodbye => return Ok(Flow::Quit),
         ClientNotification::Mouse(_) | ClientNotification::DetachView { .. } => {}
@@ -176,8 +281,11 @@ fn handle_notification(
     Ok(Flow::Continue)
 }
 
+/// Run a named command. `quit` is server flow control (it stops the loop) and
+/// stays in Rust; everything else dispatches through the Lua command registry.
 fn execute_command(
-    editor: &mut Editor,
+    runtime: &LuaRuntime,
+    dispatcher: &mut Dispatcher,
     core_view: CoreViewId,
     transport: &ServerTransport,
     command: &str,
@@ -185,23 +293,41 @@ fn execute_command(
 ) -> Result<Flow, Disconnected> {
     match command {
         "quit" | "q" => Ok(Flow::Quit),
-        "save" | "w" => {
-            let status = dispatch::save(editor, core_view, args);
-            transport.send(FromServer::Notification(ServerNotification::StatusUpdate {
-                text: status,
-            }))?;
-            Ok(Flow::Continue)
-        }
         other => {
-            transport.send(FromServer::Notification(ServerNotification::MessageArea {
-                text: format!("unknown command: {other}"),
-            }))?;
+            match keymap::feed_command(runtime.lua(), dispatcher, core_view, other, args) {
+                Ok(true) => {}
+                Ok(false) => {
+                    transport.send(FromServer::Notification(ServerNotification::MessageArea {
+                        text: format!("unknown command: {other}"),
+                    }))?;
+                }
+                Err(err) => log::warn!("command {other:?} failed: {err}"),
+            }
             Ok(Flow::Continue)
         }
     }
 }
 
-fn set_scroll(editor: &mut Editor, core: CoreViewId, top_line: u64) {
+/// Translate any UI effects Lua commands queued into protocol notifications.
+fn emit_ui_effects(runtime: &LuaRuntime, transport: &ServerTransport) -> Result<(), Disconnected> {
+    let effects = match runtime.lua().app_data_ref::<UiEffects>() {
+        Some(queue) => queue.drain(),
+        None => return Ok(()),
+    };
+    for effect in effects {
+        let notification = match effect {
+            UiEffect::Status(text) => ServerNotification::StatusUpdate { text },
+            UiEffect::Message(text) => ServerNotification::MessageArea { text },
+        };
+        transport.send(FromServer::Notification(notification))?;
+    }
+    Ok(())
+}
+
+fn set_scroll(runtime: &LuaRuntime, core: CoreViewId, top_line: u64) {
+    let Some(mut editor) = runtime.lua().app_data_mut::<Editor>() else {
+        return;
+    };
     let Some(buffer_id) = editor.view(core).map(|view| view.buffer_id()) else {
         return;
     };
@@ -217,18 +343,100 @@ fn set_scroll(editor: &mut Editor, core: CoreViewId, top_line: u64) {
 }
 
 fn render_focused(
-    editor: &Editor,
+    runtime: &LuaRuntime,
     conn: &Connection,
     transport: &ServerTransport,
 ) -> Result<(), Disconnected> {
-    if let Some((wire_view, core_view)) = conn.focused_core()
-        && let Some(snapshot) = render::snapshot(editor, core_view, wire_view, conn.height)
-    {
+    let Some((wire_view, core_view)) = conn.focused_core() else {
+        return Ok(());
+    };
+    let snapshot = match runtime.lua().app_data_ref::<Editor>() {
+        Some(editor) => render::snapshot(&editor, core_view, wire_view, conn.height),
+        None => return Ok(()),
+    };
+    if let Some(snapshot) = snapshot {
         transport.send(FromServer::Notification(ServerNotification::ViewSnapshot(
             snapshot,
         )))?;
     }
     Ok(())
+}
+
+// ── Key normalization (keymap design §3) ─────────────────────────────
+//
+// The server owns the protocol→token mapping: it is the single source of truth
+// for the canonical notation, kept here (next to the wire types) so `iota-lua`
+// never sees a `KeyEvent`.
+
+/// Normalize a [`KeyEvent`] to its canonical token (`"a"`, `"C-x"`, `"<cr>"`,
+/// `"M-<tab>"`). Returns `None` only for codes with no token form.
+fn key_token(key: &KeyEvent) -> Option<String> {
+    let modifiers = &key.modifiers;
+    match key.code {
+        // Shift is folded into the produced character, so it never prefixes a
+        // printable.
+        KeyCode::Char(c) => Some(format!("{}{c}", char_mods(modifiers))),
+        KeyCode::Function(n) => Some(format!("{}<f{n}>", named_mods(modifiers))),
+        code => named_base(code).map(|base| format!("{}{base}", named_mods(modifiers))),
+    }
+}
+
+/// Modifier prefix for a printable key (`C-`/`M-`/`s-`, never `S-`).
+fn char_mods(modifiers: &Modifiers) -> String {
+    let mut prefix = String::new();
+    if modifiers.ctrl {
+        prefix.push_str("C-");
+    }
+    if modifiers.alt {
+        prefix.push_str("M-");
+    }
+    if modifiers.meta {
+        prefix.push_str("s-");
+    }
+    prefix
+}
+
+/// Modifier prefix for a named key — `S-` is meaningful here (e.g. `S-<tab>`).
+fn named_mods(modifiers: &Modifiers) -> String {
+    let mut prefix = char_mods(modifiers);
+    if modifiers.shift {
+        prefix.push_str("S-");
+    }
+    prefix
+}
+
+/// The angle-bracketed base token for a named key, or `None` for codes handled
+/// elsewhere (`Char`, `Function`).
+fn named_base(code: KeyCode) -> Option<&'static str> {
+    Some(match code {
+        KeyCode::Enter => "<cr>",
+        KeyCode::Tab => "<tab>",
+        KeyCode::Backspace => "<bs>",
+        KeyCode::Delete => "<del>",
+        KeyCode::Insert => "<insert>",
+        KeyCode::Escape => "<esc>",
+        KeyCode::Up => "<up>",
+        KeyCode::Down => "<down>",
+        KeyCode::Left => "<left>",
+        KeyCode::Right => "<right>",
+        KeyCode::Home => "<home>",
+        KeyCode::End => "<end>",
+        KeyCode::PageUp => "<pageup>",
+        KeyCode::PageDown => "<pagedown>",
+        KeyCode::Char(_) | KeyCode::Function(_) => return None,
+    })
+}
+
+/// The text an unmodified printable key should self-insert, or `None`.
+fn printable_text(key: &KeyEvent) -> Option<String> {
+    match key.code {
+        KeyCode::Char(c)
+            if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta =>
+        {
+            Some(c.to_string())
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -242,7 +450,7 @@ mod tests {
     #[test]
     fn hello_opens_a_view_and_snapshots() {
         let (client, server) = in_process();
-        let handle = std::thread::spawn(move || serve(Editor::new(), server));
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
 
         client
             .send(FromClient::Request {
@@ -284,25 +492,14 @@ mod tests {
         handle.join().unwrap().unwrap();
     }
 
-    /// Typing text produces a snapshot whose first line reflects the edit.
+    /// Typing text produces a snapshot whose first line reflects the edit —
+    /// proving the path now runs through Lua self-insert.
     #[test]
     fn text_input_is_reflected_in_snapshot() {
         let (client, server) = in_process();
-        let handle = std::thread::spawn(move || serve(Editor::new(), server));
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
 
-        client
-            .send(FromClient::Request {
-                id: RequestId(0),
-                request: ClientRequest::Hello {
-                    client_name: "test".to_owned(),
-                    version: PROTOCOL_VERSION,
-                },
-            })
-            .unwrap();
-        // Drain Hello response + style table + initial snapshot.
-        for _ in 0..3 {
-            client.recv().unwrap();
-        }
+        hello(&client);
 
         client
             .send(FromClient::Notification(ClientNotification::TextInput {
@@ -322,10 +519,95 @@ mod tests {
             other => panic!("expected snapshot, got {other:?}"),
         }
 
-        // Clean shutdown so the server thread exits.
         client
             .send(FromClient::Notification(ClientNotification::Goodbye))
             .unwrap();
         handle.join().unwrap().unwrap();
+    }
+
+    /// A Lua config that rebinds a key takes effect end-to-end: pressing `a`
+    /// runs the rebound command instead of self-inserting `a`.
+    #[test]
+    fn lua_config_can_rebind_a_key() {
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(
+                r#"
+                    iota.command.define("bang", function(ctx) ctx.view:insert("!") end)
+                    iota.keymap.base["a"] = { run = "bang" }
+                "#,
+            )
+            .unwrap();
+            srv.run(server)
+        });
+
+        hello(&client);
+
+        client
+            .send(FromClient::Notification(ClientNotification::Key(
+                KeyEvent::new(KeyCode::Char('a'), Modifiers::NONE),
+            )))
+            .unwrap();
+
+        match client.recv().unwrap() {
+            FromServer::Notification(ServerNotification::ViewSnapshot(snap)) => {
+                let text: String = snap.lines[0].spans.iter().map(|s| s.text.as_str()).collect();
+                assert_eq!(text, "!", "rebound key should insert '!' not 'a'");
+            }
+            other => panic!("expected snapshot, got {other:?}"),
+        }
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    /// Handshake + drain the Hello response, style table, and initial snapshot.
+    fn hello(client: &iota_protocol::ClientTransport) {
+        client
+            .send(FromClient::Request {
+                id: RequestId(0),
+                request: ClientRequest::Hello {
+                    client_name: "test".to_owned(),
+                    version: PROTOCOL_VERSION,
+                },
+            })
+            .unwrap();
+        for _ in 0..3 {
+            client.recv().unwrap();
+        }
+    }
+
+    #[test]
+    fn key_tokens_normalize_canonically() {
+        let tok = |code, modifiers| key_token(&KeyEvent::new(code, modifiers));
+        assert_eq!(tok(KeyCode::Char('a'), Modifiers::NONE).as_deref(), Some("a"));
+        assert_eq!(tok(KeyCode::Char('A'), Modifiers::NONE).as_deref(), Some("A"));
+        assert_eq!(
+            tok(
+                KeyCode::Char('x'),
+                Modifiers {
+                    ctrl: true,
+                    ..Modifiers::NONE
+                }
+            )
+            .as_deref(),
+            Some("C-x")
+        );
+        assert_eq!(tok(KeyCode::Enter, Modifiers::NONE).as_deref(), Some("<cr>"));
+        assert_eq!(
+            tok(
+                KeyCode::Tab,
+                Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Modifiers::NONE
+                }
+            )
+            .as_deref(),
+            Some("C-S-<tab>")
+        );
     }
 }
