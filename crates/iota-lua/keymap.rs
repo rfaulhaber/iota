@@ -48,6 +48,7 @@ const DEFAULT_TIMEOUT_MS: u64 = 500;
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.load(CORE_KEYMAP).exec()?;
     lua.load(CORE_OPERATOR).exec()?;
+    lua.load(CORE_CURSORS).exec()?;
     lua.load(BASE).exec()?;
     Ok(())
 }
@@ -432,6 +433,7 @@ fn command_def(lua: &Lua, name: &str) -> mlua::Result<Option<Function>> {
 // `base` the minimal modeless default, `vim` an opt-in paradigm package.
 const CORE_KEYMAP: &str = include_str!("../../runtime/core/keymap.lua");
 const CORE_OPERATOR: &str = include_str!("../../runtime/core/operator.lua");
+const CORE_CURSORS: &str = include_str!("../../runtime/core/cursors.lua");
 const BASE: &str = include_str!("../../runtime/base/init.lua");
 const VIM: &str = include_str!("../../runtime/vim/init.lua");
 
@@ -877,6 +879,212 @@ mod tests {
     async fn unknown_command_reports_not_found() {
         let (rt, mut d, mut r, v) = setup();
         assert!(!r.feed_command(rt.lua(), &mut d, v, "nope", &[]).unwrap());
+    }
+
+    // ── Slice C-3a: selections + multi-cursor creation ─────────────────
+
+    #[tokio::test]
+    async fn visual_delete_removes_the_selection() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abcdef").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "v"); // select "a" (head grows +1)
+        key(&mut r, &rt, &mut d, v, "l"); // extend over "b"
+        key(&mut r, &rt, &mut d, v, "l"); // extend over "c"
+        key(&mut r, &rt, &mut d, v, "d"); // delete [0,3) = "abc"
+        assert_eq!(view_text(&rt, v), "def");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+    }
+
+    #[tokio::test]
+    async fn visual_yank_then_paste_before() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "v"); // select "a"
+        key(&mut r, &rt, &mut d, v, "l"); // extend over "b" → "ab"
+        key(&mut r, &rt, &mut d, v, "y"); // yank "ab", collapse to start
+        key(&mut r, &rt, &mut d, v, "P"); // paste-before at caret 0
+        assert_eq!(view_text(&rt, v), "ababc");
+    }
+
+    #[tokio::test]
+    async fn selection_first_delete_via_public_api() {
+        // Object→verb (kakoune/helix) is buildable with only core primitives:
+        // set a selection, then a verb consumes it — no vim, no Rust patch.
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "foobar").unwrap();
+        runtime_define(
+            &rt,
+            r#"
+            iota.operator.define("sel_del", { after = "normal", apply = function(region)
+              if region.from >= region.to then return {} end
+              return { { op = "delete", start = region.from, ["end"] = region.to } }
+            end })
+            iota.command.define("sel_first", function(ctx)
+              ctx.view:set_selections({ { anchor = 0, head = 3 } })  -- "foo"
+              iota.op.apply_selection(ctx, "sel_del")
+            end)
+            "#,
+        );
+        assert!(r.feed_command(rt.lua(), &mut d, v, "sel_first", &[]).unwrap());
+        assert_eq!(view_text(&rt, v), "bar");
+    }
+
+    #[tokio::test]
+    async fn set_selections_round_trips_through_cursors() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "hello world").unwrap();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("probe", function(ctx)
+                 ctx.view:set_selections({ { anchor = 1, head = 4 }, { anchor = 6, head = 6 } }, 2)
+                 local cs = ctx.view:cursors()
+                 PROBE_N = #cs
+                 PROBE_A1, PROBE_H1 = cs[1].anchor, cs[1].head
+                 PROBE_PRIMARY = cs[2].primary
+               end)"#,
+        );
+        assert!(r.feed_command(rt.lua(), &mut d, v, "probe", &[]).unwrap());
+        assert_eq!(rt.eval::<usize>("PROBE_N").unwrap(), 2);
+        assert_eq!(rt.eval::<usize>("PROBE_A1").unwrap(), 1);
+        assert_eq!(rt.eval::<usize>("PROBE_H1").unwrap(), 4);
+        assert!(rt.eval::<bool>("PROBE_PRIMARY").unwrap());
+    }
+
+    #[tokio::test]
+    async fn add_cursor_below_then_self_insert_hits_every_cursor() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "ab\ncd").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "k"); // up to line 0
+        key(&mut r, &rt, &mut d, v, "0"); // col 0
+        runtime_define(
+            &rt,
+            r#"iota.command.define("add_below", function(ctx) iota.cursors.add_below(ctx) end)"#,
+        );
+        assert!(r.feed_command(rt.lua(), &mut d, v, "add_below", &[]).unwrap());
+        set_state(&rt, v, "insert");
+        key(&mut r, &rt, &mut d, v, "X"); // self-insert at both carets
+        assert_eq!(view_text(&rt, v), "Xab\nXcd");
+    }
+
+    #[tokio::test]
+    async fn select_all_matches_then_delete_clears_every_occurrence() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "x.x.x").unwrap();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("zap", function(ctx)
+                 iota.cursors.select_all_matches(ctx, "x")
+                 iota.op.apply_selection(ctx, "delete")
+               end)"#,
+        );
+        assert!(r.feed_command(rt.lua(), &mut d, v, "zap", &[]).unwrap());
+        assert_eq!(view_text(&rt, v), "..");
+    }
+
+    #[tokio::test]
+    async fn visual_extend_with_inclusive_motion_covers_the_word() {
+        // `e` is inclusive; visual extend must grow the head past its last char
+        // so the selection covers it (regression: parens dropped `inclusive`).
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "foo bar").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "v"); // select "f"
+        key(&mut r, &rt, &mut d, v, "e"); // extend to end of "foo" (inclusive)
+        key(&mut r, &rt, &mut d, v, "d"); // delete "foo"
+        assert_eq!(view_text(&rt, v), " bar");
+    }
+
+    #[tokio::test]
+    async fn set_selections_rejects_a_bad_offset_without_corrupting_the_view() {
+        // An out-of-bounds offset from Lua must raise and leave the view intact
+        // (atomic restore) — not empty it and panic the next op.
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "hi").unwrap();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("bad_sel", function(ctx)
+                 BAD_RAISED = not pcall(function()
+                   ctx.view:set_selections({ { anchor = 0, head = 9999 } })
+                 end)
+                 AFTER_COUNT = ctx.view:cursor_count()
+               end)"#,
+        );
+        assert!(r.feed_command(rt.lua(), &mut d, v, "bad_sel", &[]).unwrap());
+        assert!(rt.eval::<bool>("BAD_RAISED").unwrap());
+        assert_eq!(rt.eval::<usize>("AFTER_COUNT").unwrap(), 1);
+        // The view still works (would panic if the cursor set were emptied).
+        key(&mut r, &rt, &mut d, v, "Z");
+        assert_eq!(view_text(&rt, v), "hiZ");
+    }
+
+    #[tokio::test]
+    async fn apply_selection_without_after_leaves_the_state_unchanged() {
+        // Neutrality: the core verb path must not impose a resting state. An
+        // operator with no `after` leaves the view's state as-is.
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "foobar").unwrap();
+        set_state(&rt, v, "custom");
+        runtime_define(
+            &rt,
+            r#"
+            iota.operator.define("mark_del", { apply = function(region)
+              if region.from >= region.to then return {} end
+              return { { op = "delete", start = region.from, ["end"] = region.to } }
+            end })
+            iota.command.define("del_keep", function(ctx)
+              ctx.view:set_selections({ { anchor = 0, head = 3 } })
+              iota.op.apply_selection(ctx, "mark_del")
+            end)
+            "#,
+        );
+        assert!(r.feed_command(rt.lua(), &mut d, v, "del_keep", &[]).unwrap());
+        assert_eq!(view_text(&rt, v), "bar");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "custom");
+    }
+
+    #[tokio::test]
+    async fn add_below_over_a_multibyte_line_snaps_to_a_boundary() {
+        // The target column may land mid-codepoint; add_vertical must snap to a
+        // boundary rather than raise NotCharBoundary.
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "xa\né").unwrap();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("mb_add", function(ctx)
+                 ctx.view:set_selections({ { anchor = 1, head = 1 } }) -- line 0, col 1
+                 iota.cursors.add_below(ctx)
+                 MB_N = ctx.view:cursor_count()
+               end)"#,
+        );
+        assert!(r.feed_command(rt.lua(), &mut d, v, "mb_add", &[]).unwrap());
+        assert_eq!(rt.eval::<usize>("MB_N").unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn multi_cursor_delete_is_one_undo_node() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abcd").unwrap();
+        set_state(&rt, v, "normal");
+        // Two cursors at columns 0 and 2.
+        {
+            let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+            let (view, buffer) = editor.view_and_buffer_mut(v).unwrap();
+            view.primary().move_to(buffer, 0).unwrap();
+            view.add_cursor(buffer, 2).unwrap();
+        }
+        key(&mut r, &rt, &mut d, v, "x"); // delete forward at both → "bd"
+        assert_eq!(view_text(&rt, v), "bd");
+        {
+            let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+            assert!(editor.undo(v).unwrap());
+        }
+        assert_eq!(view_text(&rt, v), "abcd");
     }
 
     fn runtime_define(runtime: &LuaRuntime, code: &str) {

@@ -1,0 +1,60 @@
+-- iota standard library (core): the multiple-cursor toolkit.
+--
+-- Neutral tools (keymap-state-mode.md §13), not a paradigm: packages bind these
+-- to keys. They build only on the engine's selection API
+-- (view:cursors / :set_selections / :extend / :add_cursor / :collapse_cursors),
+-- so a vim, kakoune, or helix package reaches multi-cursor the same way without
+-- patching Rust. No bindings live here.
+
+iota.cursors = iota.cursors or {}
+
+-- Add a collapsed cursor `delta` lines from each current cursor, at the same
+-- byte column (clamped to the target line's content). v1 keeps a byte column
+-- (ASCII-exact), matching the core vertical-motion simplification, but snaps the
+-- result down to a char boundary so a multibyte target line never yields a
+-- mid-codepoint offset (which add_cursor would reject).
+local function add_vertical(ctx, delta)
+  local buf = ctx.buffer
+  for _, cur in ipairs(ctx.view:cursors()) do
+    local line = buf:byte_to_line(cur.head)
+    local col = cur.head - buf:line_to_byte(line)
+    local target = line + delta
+    if target >= 0 and target < buf:len_lines() then
+      local start = buf:line_to_byte(target)
+      local content = buf:line_content_len(target)
+      local limit = start + (col < content and col or content)
+      -- Walk boundaries forward to the last one at or before the byte column.
+      local pos = start
+      while pos < limit do
+        local nb = buf:next_boundary(pos)
+        if not nb or nb > limit then break end
+        pos = nb
+      end
+      ctx.view:add_cursor(pos)
+    end
+  end
+end
+
+-- Add a cursor on the line below / above each cursor (Sublime / VS Code idiom).
+function iota.cursors.add_below(ctx) add_vertical(ctx, 1) end
+function iota.cursors.add_above(ctx) add_vertical(ctx, -1) end
+
+-- Replace the cursor set with a selection over every plain-text occurrence of
+-- `needle` (kakoune / helix selection-first creation). Needs no Rust search:
+-- buffer:text() is a byte string and string.find(..., true) returns byte
+-- positions, so anchor = match start, head = byte after the match (exclusive).
+function iota.cursors.select_all_matches(ctx, needle)
+  if not needle or #needle == 0 then return end
+  local text = ctx.buffer:text()
+  local sels, init = {}, 1
+  while true do
+    local s, e = string.find(text, needle, init, true)
+    if not s then break end
+    sels[#sels + 1] = { anchor = s - 1, head = e }
+    init = e + 1
+  end
+  if #sels > 0 then ctx.view:set_selections(sels) end
+end
+
+-- Reduce to the primary cursor (kakoune "keep primary selection").
+function iota.cursors.keep_primary(ctx) ctx.view:collapse_cursors() end

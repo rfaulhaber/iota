@@ -13,6 +13,7 @@
 
 use camino::Utf8PathBuf;
 use iota_core::buffer::Buffer;
+use iota_core::cursor::{CursorKind, CursorSnapshot, ResolvedCursor};
 use iota_core::edit::EditOp;
 use iota_core::editor::Editor;
 use iota_core::encoding;
@@ -69,44 +70,74 @@ impl UserData for ViewHandle {
             })
         });
 
-        // Insert `text` at the primary caret as one undo step. Multi-cursor
-        // self-insert is Slice C; for now the baseline drives the primary caret.
+        // Insert `text` at *every* caret as one batch / undo node. Right-gravity
+        // marks ride each caret to the end of its own inserted text
+        // (multiple-cursor-semantics.md §5.2); a single cursor is the len==1 case.
         methods.add_method("insert", |lua, this, text: String| {
             if text.is_empty() {
                 return Ok(());
             }
             Self::with_editor_mut(lua, |editor| {
-                let at = caret(editor, this.id).ok_or_else(view_closed)?;
                 editor
-                    .edit(this.id, &[EditOp::Insert { at, text }])
+                    .transact(this.id, |view, buffer| {
+                        let ops: Vec<EditOp> = view
+                            .cursors()
+                            .iter()
+                            .filter_map(|c| c.head_offset(buffer))
+                            .map(|at| EditOp::Insert {
+                                at,
+                                text: text.clone(),
+                            })
+                            .collect();
+                        buffer.apply(&ops)?;
+                        view.normalize(buffer);
+                        Ok(())
+                    })
                     .map_err(mlua::Error::external)
             })
         });
 
+        // Delete one character before every caret as one batch. Each caret
+        // collapses to its deletion start (§5.2); coincident carets merge.
         methods.add_method("delete_backward", |lua, this, ()| {
             Self::with_editor_mut(lua, |editor| {
-                let Some(caret) = caret(editor, this.id) else {
-                    return Ok(());
-                };
-                let Some(prev) = prev_boundary(editor, this.id, caret) else {
-                    return Ok(());
-                };
                 editor
-                    .edit(this.id, &[EditOp::Delete { range: prev..caret }])
+                    .transact(this.id, |view, buffer| {
+                        let ops: Vec<EditOp> = view
+                            .cursors()
+                            .iter()
+                            .filter_map(|c| c.head_offset(buffer))
+                            .filter_map(|head| {
+                                prev_boundary_in(buffer, head)
+                                    .map(|prev| EditOp::Delete { range: prev..head })
+                            })
+                            .collect();
+                        buffer.apply(&ops)?;
+                        view.normalize(buffer);
+                        Ok(())
+                    })
                     .map_err(mlua::Error::external)
             })
         });
 
+        // Delete one character at every caret as one batch.
         methods.add_method("delete_forward", |lua, this, ()| {
             Self::with_editor_mut(lua, |editor| {
-                let Some(caret) = caret(editor, this.id) else {
-                    return Ok(());
-                };
-                let Some(next) = next_boundary(editor, this.id, caret) else {
-                    return Ok(());
-                };
                 editor
-                    .edit(this.id, &[EditOp::Delete { range: caret..next }])
+                    .transact(this.id, |view, buffer| {
+                        let ops: Vec<EditOp> = view
+                            .cursors()
+                            .iter()
+                            .filter_map(|c| c.head_offset(buffer))
+                            .filter_map(|head| {
+                                next_boundary_in(buffer, head)
+                                    .map(|next| EditOp::Delete { range: head..next })
+                            })
+                            .collect();
+                        buffer.apply(&ops)?;
+                        view.normalize(buffer);
+                        Ok(())
+                    })
                     .map_err(mlua::Error::external)
             })
         });
@@ -138,19 +169,24 @@ impl UserData for ViewHandle {
             })
         });
 
-        // The cursor set in display order, each as `{ anchor, head }` byte
-        // offsets — the logical "before" snapshot motions/operators read (§3).
+        // The cursor set in display order, each as `{ anchor, head, kind,
+        // primary }` — the logical "before" snapshot motions/operators read (§3).
+        // `anchor`/`head` are byte offsets (equal = collapsed caret); `kind` is
+        // `"char"|"line"|"block"`; `primary` marks the one primary cursor.
         methods.add_method("cursors", |lua, this, ()| {
             let editor = lua
                 .app_data_ref::<Editor>()
                 .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
             let view = editor.view(this.id).ok_or_else(view_closed)?;
             let buffer = editor.buffer(view.buffer_id()).ok_or_else(view_closed)?;
+            let primary = view.primary_index();
             let cursors = lua.create_table()?;
             for (i, resolved) in view.resolved_cursors(buffer).iter().enumerate() {
                 let entry = lua.create_table()?;
                 entry.set("anchor", resolved.anchor)?;
                 entry.set("head", resolved.head)?;
+                entry.set("kind", kind_str(resolved.kind))?;
+                entry.set("primary", i == primary)?;
                 cursors.set(i + 1, entry)?;
             }
             Ok(cursors)
@@ -174,6 +210,83 @@ impl UserData for ViewHandle {
                     .ok_or_else(view_closed)?;
                 view.collapse_to_primary(buffer);
                 Ok(())
+            })
+        });
+
+        // ── Selection API (keymap-state-mode.md §13.2/§13.3) ─────────
+        // The neutral surface a selection-first package (kakoune/helix) or a
+        // visual mode builds verbs over. A command reads `cursors()`, computes a
+        // new selection set, and writes it back here. None of these change text,
+        // so none create an undo node (§ transact gates on a version bump); the
+        // next edit snapshots the resulting set as its "before".
+
+        // Replace the whole cursor set with `selections` (each `{ anchor, head,
+        // kind? }`), then normalize (sort by head, merge identical). `primary`
+        // (1-based) selects the primary, default 1. Reuses the undo-restore path,
+        // so every selection gets fresh marks and the old ones are freed.
+        methods.add_method(
+            "set_selections",
+            |lua, this, (selections, primary): (Table, Option<usize>)| {
+                let cursors = parse_selections(&selections)?;
+                if cursors.is_empty() {
+                    return Err(mlua::Error::external(
+                        "set_selections requires at least one selection",
+                    ));
+                }
+                let primary = primary.unwrap_or(1).saturating_sub(1).min(cursors.len() - 1);
+                let snapshot = CursorSnapshot { cursors, primary };
+                Self::with_editor_mut(lua, |editor| {
+                    let (view, buffer) =
+                        editor.view_and_buffer_mut(this.id).ok_or_else(view_closed)?;
+                    view.restore(buffer, &snapshot)
+                        .map_err(mlua::Error::external)?;
+                    view.normalize(buffer);
+                    Ok(())
+                })
+            },
+        );
+
+        // Move each cursor `i`'s head to `heads[i]`, leaving its anchor in place
+        // (grows/shrinks the selection) — the visual-mode / selection-extend
+        // path. `heads` is positional, one offset per cursor in display order.
+        methods.add_method("extend", |lua, this, heads: Table| {
+            let targets = parse_offsets(&heads)?;
+            Self::with_editor_mut(lua, |editor| {
+                let (view, buffer) =
+                    editor.view_and_buffer_mut(this.id).ok_or_else(view_closed)?;
+                for (i, &target) in targets.iter().enumerate() {
+                    if let Some(cursor) = view.get(i) {
+                        cursor.extend_to(buffer, target).map_err(mlua::Error::external)?;
+                    }
+                }
+                view.normalize(buffer);
+                Ok(())
+            })
+        });
+
+        // Collapse every cursor's selection (anchor follows head), keeping all
+        // cursors — visual-mode `<esc>`. Contrast `collapse_cursors`, which drops
+        // to a single cursor.
+        methods.add_method("collapse_selections", |lua, this, ()| {
+            Self::with_editor_mut(lua, |editor| {
+                let (view, buffer) =
+                    editor.view_and_buffer_mut(this.id).ok_or_else(view_closed)?;
+                for i in 0..view.cursor_count() {
+                    if let Some(cursor) = view.get(i) {
+                        cursor.collapse(buffer).map_err(mlua::Error::external)?;
+                    }
+                }
+                view.normalize(buffer);
+                Ok(())
+            })
+        });
+
+        // Designate cursor `index` (1-based, display order) the primary.
+        methods.add_method("set_primary", |lua, this, index: usize| {
+            Self::with_editor_mut(lua, |editor| {
+                let view = editor.view_mut(this.id).ok_or_else(view_closed)?;
+                view.set_primary(index.saturating_sub(1))
+                    .map_err(mlua::Error::external)
             })
         });
 
@@ -269,6 +382,39 @@ fn parse_offsets(offsets: &Table) -> mlua::Result<Vec<usize>> {
     Ok(parsed)
 }
 
+/// Parse a Lua array of selection tables (`{ anchor, head, kind? }`) into
+/// [`ResolvedCursor`]s for [`set_selections`].
+fn parse_selections(selections: &Table) -> mlua::Result<Vec<ResolvedCursor>> {
+    let mut parsed = Vec::new();
+    for entry in selections.clone().sequence_values::<Table>() {
+        let entry = entry?;
+        parsed.push(ResolvedCursor {
+            anchor: entry.get("anchor")?,
+            head: entry.get("head")?,
+            kind: parse_kind(entry.get::<Option<String>>("kind")?.as_deref()),
+        });
+    }
+    Ok(parsed)
+}
+
+/// The Lua string name for a cursor kind.
+fn kind_str(kind: CursorKind) -> &'static str {
+    match kind {
+        CursorKind::CharWise => "char",
+        CursorKind::LineWise => "line",
+        CursorKind::BlockWise => "block",
+    }
+}
+
+/// Parse a Lua cursor-kind name; anything unrecognized (incl. `nil`) is char-wise.
+fn parse_kind(name: Option<&str>) -> CursorKind {
+    match name {
+        Some("line") => CursorKind::LineWise,
+        Some("block") => CursorKind::BlockWise,
+        _ => CursorKind::CharWise,
+    }
+}
+
 // ── Motions ──────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy)]
@@ -330,8 +476,8 @@ fn target_offset(editor: &Editor, view: ViewId, motion: Motion) -> Option<usize>
     let v = editor.view(view)?;
     let buffer = editor.buffer(v.buffer_id())?;
     match motion {
-        Motion::Left => prev_boundary(editor, view, caret),
-        Motion::Right => next_boundary(editor, view, caret),
+        Motion::Left => prev_boundary_in(buffer, caret),
+        Motion::Right => next_boundary_in(buffer, caret),
         Motion::LineStart => {
             let line = buffer.byte_to_line(caret).ok()?;
             buffer.line_to_byte(line).ok()
@@ -398,16 +544,15 @@ fn vertical(buffer: &Buffer, caret: usize, down: bool) -> Option<usize> {
     }
 }
 
-/// The previous character boundary before `offset`, or `None` at the start.
+/// The previous character boundary before `offset` in `buffer`, or `None` at
+/// the start.
 ///
 /// At a line start this steps back one byte, assuming a single-byte `\n`; a
 /// `\r\n` file would leave a stray `\r`. Good enough for the baseline keymap.
-fn prev_boundary(editor: &Editor, view: ViewId, offset: usize) -> Option<usize> {
+fn prev_boundary_in(buffer: &Buffer, offset: usize) -> Option<usize> {
     if offset == 0 {
         return None;
     }
-    let v = editor.view(view)?;
-    let buffer = editor.buffer(v.buffer_id())?;
     let line = buffer.byte_to_line(offset).ok()?;
     let line_start = buffer.line_to_byte(line).ok()?;
     if offset == line_start {
@@ -418,10 +563,8 @@ fn prev_boundary(editor: &Editor, view: ViewId, offset: usize) -> Option<usize> 
     Some(offset - last.len_utf8())
 }
 
-/// The next character boundary after `offset`, or `None` at the end.
-fn next_boundary(editor: &Editor, view: ViewId, offset: usize) -> Option<usize> {
-    let v = editor.view(view)?;
-    let buffer = editor.buffer(v.buffer_id())?;
+/// The next character boundary after `offset` in `buffer`, or `None` at the end.
+fn next_boundary_in(buffer: &Buffer, offset: usize) -> Option<usize> {
     if offset >= buffer.len_bytes() {
         return None;
     }

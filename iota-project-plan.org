@@ -97,10 +97,16 @@ remaining toward a *real* skeleton: damaged-line deltas.
 10. [DONE 2026-06-30] keymap **Slice C-2** — registers (server-global, multi-slot
     + linewise) + yank (=y=) + cut-on-delete (=d=/=c= fill the register) + paste
     (=p=/=P=). Multi-slot per-cursor (MC-5).
-11. NEXT: keymap **Slice C-3** — =.=-repeat (semantic record incl. insert text),
-    the Lua **selection API** (set =anchor != head= per cursor) + multi-cursor
-    *creation* commands (add-cursor / cursor-per-match) — the selection-first
-    enabler for kakoune/helix and visual mode. Then =E_STALE= positions; the D6
+11. [DONE 2026-06-30] keymap **Slice C-3a** — the Lua **selection API**
+    (=view:set_selections=/=:extend=/=:collapse_selections=/=:set_primary=;
+    =cursors()= exposes =anchor/head/kind/primary=); multi-cursor self-insert +
+    delete; neutral cursor-creation tools (=runtime/core/cursors.lua=:
+    =add_below=/=add_above=/=select_all_matches=/=keep_primary=); vim **visual**
+    mode. Selections are half-open; vim owns inclusivity. Proven object→verb with
+    no vim (=selection_first_delete_via_public_api=).
+12. NEXT: keymap **Slice C-3b** — =.=-repeat (semantic record: operator/motion/
+    textobject + counts + register + captured insert text; replayed per current
+    cursor). Pure-Lua in the vim package. Then =E_STALE= positions; the D6
     =undo.boundary()= policy; minimal damaged-line =ViewDelta= + golden corpus.
 
 * Phase 0: Pre-Code Design Closure

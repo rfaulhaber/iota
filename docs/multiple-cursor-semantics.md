@@ -74,10 +74,11 @@ So `3dw` with 5 cursors is **one** resolution (operator `d`, motion `w`, count
 
 The dispatch context (`{ view, buffer, count, register, state, key }`) is
 view-scoped. A command that wants multi-cursor behaviour iterates the view's
-cursors itself, via the Lua cursor API (Slice C); a command that ignores them
-operates on the primary. The baseline self-insert and the Slice-B builtins
-currently drive **the primary only** — full per-cursor evaluation arrives with
-the Slice C cursor API and is the reason this doc must exist first.
+cursors itself, via the Lua cursor API; a command that ignores them operates on
+the primary. As of **Slice C-3a**, `view:insert`/`delete_backward`/
+`delete_forward` evaluate **per cursor** (gather one edit per caret, apply as one
+batch — §4.1, §5.2), so self-insert and basic deletes fan out to every caret;
+operators already did (Slice C). A single cursor is just the `len==1` case.
 
 ## 4. Operators × cursors
 
@@ -288,9 +289,12 @@ and even then behind the §10 threshold.
 - **MC-2 coalesce-vs-drop** for overlapping operator regions (kakoune union).
 - **MC-5 register slot model** — exact join/fallback rules; named vs numbered.
 - **MC-6 threshold** value and whether it counts edits, cursors, or bytes.
-- **Cursor creation/structural motions** (`add cursor below`, `cursor per
-  match`, `cursor per line in selection`) — the *commands* that produce
-  multi-cursor; spec'd with the Slice C cursor API, not here.
+- **Cursor creation/structural motions** — partly landed in **Slice C-3a**
+  (`runtime/core/cursors.lua`: `add_below`/`add_above`, `select_all_matches`,
+  `keep_primary`) over the selection API (`view:set_selections`/`:extend`/
+  `:collapse_selections`). Still open: `cursor per line in selection`, and a Rust
+  regex-search primitive (`select_all_matches` is a pure-Lua plain-text scan for
+  now).
 - **BlockWise** (rectangular) editing semantics — `kind = BlockWise` exists in
   the model but its insert/delete behaviour is unspecified; deferred.
 - **`.` repeat across a changed cursor count** — replays the semantic tuple

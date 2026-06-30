@@ -271,7 +271,8 @@ subsystem (`DESIGN.md` §10) and is referenced, not specified, here.
 | **B — Trie + states + counts + timeout** ✅ *(done 2026-06-30)* | Multi-token tries (`§5`); per-view pending state; priority resolution with `when`/fallthrough (`§6`); count accumulation; the ambiguity timeout (`§7`); `normal`/`insert` states with transitions. Registers deferred to C (they ride the operator grammar). | ✅ `dd` vs `d` (`iota-lua/keymap.rs`: `dd_deletes_a_line_but_d_alone_waits`); `timeout_flushes_pending_prefix` + `timeout_dispatches_shorter_binding`; `false_when_falls_through_to_base_map`; `count_prefix_repeats_a_motion` + `multi_digit_count`; `two_views_have_independent_pending`. Live: `2dd`, `3l`, normal-mode editing via the debug client `:esc`/`:key`. |
 | **C — Operators / motions / text objects** | `(cursor,count)->region` motions; operator-pending state; count composition; applied per cursor as one batch/undo node. | ✅ `dw`/`d$`/`dd`, `diw`/`daw`, `cw`→insert, `3dw` count composition, one-undo-node, multi-cursor `dl` batch (`iota-lua/keymap.rs`). Live: `dw`/`3dw`/`diw`/`cw`/`d$`. |
 | **C-2 — Registers / yank / paste** ✅ *(done 2026-06-30)* | Server-global register store (multi-slot + linewise, MC-5); `y` operator; `d`/`c` also cut into the register; `p`/`P` paste. | ✅ `yw`+`p`, `dw`+`P`, `yy`+`p`, `dd`+`P` (`iota-lua/keymap.rs`); register round-trip (`register.rs`). Live: `yy`/`p`, `dw`/`P`. |
-| **C-3 — Repeat + selections** | `.`-repeat (semantic record incl. insert text); the Lua **selection API** (`anchor ≠ head` per cursor) + multi-cursor *creation* commands — the selection-first enabler for kakoune/helix and visual mode. | — |
+| **C-3a — Selections + multi-cursor creation** ✅ *(done 2026-06-30)* | The Lua **selection API** (`view:set_selections`/`:extend`/`:collapse_selections`/`:set_primary`; `cursors()` now exposes `anchor`/`head`/`kind`/`primary`); multi-cursor self-insert/delete; neutral cursor-creation tools (`runtime/core/cursors.lua`: `add_below`/`add_above`, `select_all_matches`, `keep_primary`); vim **visual** mode. | ✅ `visual_delete_removes_the_selection`, `visual_yank_then_paste_before`, `selection_first_delete_via_public_api`, `set_selections_round_trips_through_cursors`, `add_cursor_below_then_self_insert_hits_every_cursor`, `select_all_matches_then_delete_clears_every_occurrence`, `multi_cursor_delete_is_one_undo_node`. Live: `0vlld`→`def`, `0vlyP`→`ababc`. |
+| **C-3b — `.`-repeat** | semantic record (operator/motion/textobject + counts + register + captured insert text), replayed per *current* cursor. A package concern (§13.2). | — |
 
 Recommended order is A → B → C: A is the keystone and independently valuable
 (skeleton becomes genuinely Lua-driven), and it de-risks B/C by proving the
@@ -352,6 +353,53 @@ implementation needed:
   commands — the selection-first enabler for kakoune/helix and visual mode.
   `view:add_cursor` exists; no baseline binding produces multiple cursors yet.
 
+**As-built notes (Slice C-3a).** The selection API + multi-cursor creation:
+
+- **Selections are half-open `[min(anchor,head), max)`.** The head is a boundary
+  offset, like every other position in iota (motions return boundaries, marks are
+  boundaries). `iota.op.apply_selection` consumes that range directly — no
+  inclusive `+1`. Vim's *inclusive-of-the-head* feel is the **vim package's**
+  policy: its `v` binding grows each head one boundary so a bare `vd` deletes the
+  char under the cursor. Keeping inclusivity in the package (not the core verb)
+  is what lets a half-open kakoune/helix package and an inclusive vim package
+  share one `apply_selection`.
+- **The selection API reuses the undo machinery.** `view:set_selections(list,
+  primary?)` is a thin shim over `View::restore` (built for undo): it frees the
+  old marks, allocates fresh ones from the resolved `{anchor, head, kind}` list,
+  then `normalize`s. `:extend(heads)` moves heads only (anchors stay);
+  `:collapse_selections` moves each anchor to its head (keeping *all* cursors,
+  unlike `collapse_cursors`). None of these change text, so none create an undo
+  node (`transact` gates on a buffer version bump) — pure cursor moves are not
+  undoable, matching vim/kakoune.
+- **`view:insert`/`delete_backward`/`delete_forward` are now multi-cursor.** They
+  gather one edit per caret against the before-snapshot and apply the whole batch
+  in one `transact` (one undo node); right-gravity marks ride each caret to the
+  end of its own insert (or collapse to the deletion start), per
+  multiple-cursor-semantics.md §5.2. A single cursor is the `len==1` case — this
+  is the per-cursor self-insert the multi-cursor doc §3 deferred from Slice B.
+- **Cursor-creation tools are neutral core** (`runtime/core/cursors.lua`):
+  `add_below`/`add_above` (geometry, no search), `select_all_matches` (a pure-Lua
+  plain-text scan — `buffer:text()` is bytes and `string.find(…, true)` returns
+  byte offsets, so no Rust search primitive is needed), `keep_primary`. They bind
+  to nothing; a package wires them to keys.
+- **Visual mode lives in the vim package** (`v` → `visual`; motions extend; `d`/
+  `c`/`y` run `apply_selection`; `<esc>`/`v` collapse). It is vim's own
+  object→verb corner and the shipped end-to-end exercise of the selection API.
+  The same API expresses object→verb with zero vim
+  (`selection_first_delete_via_public_api`).
+- **Hardening from the adversarial review** (4 confirmed defects, all fixed):
+  - `View::restore`/`Cursor::from_resolved` are now **atomic** — caller-supplied
+    selection offsets that are out of bounds or mid-codepoint raise *without*
+    freeing the old marks or emptying the cursor set (the old free-then-build
+    order would leave the view empty → panic on the next `primary()`).
+  - `iota.op.extend` honors a motion's `inclusive` flag (a stray `()` had
+    truncated the multi-return), so `ve`/`vye`/`vce` cover the whole word.
+  - `iota.op.run` switches state **only when `op.after` is set** — the neutral
+    core no longer hardcodes vim's `"normal"`, which had wedged a modeless
+    package whose object→verb operator omits `after`.
+  - `iota.cursors.add_below/above` snap the byte column down to a char boundary,
+    so a multibyte target line no longer raises `NotCharBoundary`.
+
 ## 12. Open decisions / deferred
 
 - **Key token notation** (§3) is proposed, not ratified — confirm the angle-
@@ -400,12 +448,12 @@ defaults?*
 | modal / modeless | many states | one state | few states | per-view state + fallback | ✅ |
 | key sequences / prefixes | leader | `C-x C-s` | space-menu | trie keymaps | ✅ |
 | verb/object **order** | verb→object | — | **object→verb** | order is package policy; engine is agnostic (operator-pending is a vim-package state) | ✅ |
-| selections | visual | mark/region | **first-class multi** | cursors = `(anchor,head)` marks; N per view | ⚠️ **Lua selection API not yet exposed** (only collapse) |
+| selections | visual | mark/region | **first-class multi** | cursors = `(anchor,head)` marks, N per view; `set_selections`/`extend`/`collapse_selections` + `apply_selection`; half-open, package owns inclusivity | ✅ (C-3a) |
 | numeric argument | digits | `C-u` | digits | per-state digit count (`count="prefix"`, opt-in); `C-u` is a package command over per-view state | ✅ overridable |
 | prefix timeout | flush on expiry | **never** | — | per-state `timeout = <ms> | false` | ✅ (fixed) |
 | registers | `"x` | kill-ring / `C-x r` | `"x` | register selection = Lua-driven pending slot (C-2) | ⚠️ must stay Lua-driven |
 | cancel / quit | `<esc>` | `C-g` | `<esc>` | needs an engine "reset pending" the cancel key binds | ⚠️ tracked |
-| repeat | `.` | — | — | semantic record (C-2), a package concern | ⏳ |
+| repeat | `.` | — | — | semantic record, replayed per cursor; a package concern | ⏳ (C-3b) |
 | commands | `:` | `M-x` | `:` | `iota.command` registry + dispatch | ✅ |
 
 ### 13.3 Known neutrality deviations (to correct)
@@ -418,10 +466,11 @@ defaults?*
   to a minimal neutral default. Interim until a package/config loader exists,
   `OPERATOR_CONFIG` is explicitly "the vim package sitting in the default slot,"
   not engine.
-- **Expose a Lua selection API** (`view:select(i, anchor, head)` / per-cursor
-  extend) so selection-first editors (kakoune/helix) can build verbs over
-  selections. Core already has `Cursor::extend_to`; this is unexposed surface,
-  not a redesign.
+- ~~**Expose a Lua selection API**~~ **(resolved, C-3a.)** `view:set_selections`
+  / `:extend` / `:collapse_selections` / `:set_primary` plus `cursors()` exposing
+  `anchor`/`head`/`kind`/`primary`, and `iota.op.apply_selection` for
+  object→verb. Proven by `selection_first_delete_via_public_api` (kakoune-style,
+  no vim) and vim visual mode.
 - **Register selection and `C-g`-style pending reset** must be Lua-drivable, not
   Rust-hardcoded, when built (C-2).
 
@@ -445,14 +494,14 @@ The files realize the §13.1 boundary physically:
 
 ```
 runtime/
-  core/   command.lua  keymap.lua  operator.lua   -- neutral toolbox (always)
-  base/   init.lua                                 -- minimal modeless default (always)
-  vim/    init.lua                                 -- verb→object package (opt-in)
+  core/   command.lua  keymap.lua  operator.lua  cursors.lua  -- neutral toolbox (always)
+  base/   init.lua                                            -- minimal modeless default (always)
+  vim/    init.lua                                            -- verb→object package (opt-in)
 ```
 
 - `iota-lua`: `Dispatcher::install` loads `core/command.lua`; `keymap::install`
-  loads `core/keymap.lua` + `core/operator.lua` + `base/init.lua` (all neutral);
-  `keymap::install_vim` loads `vim/init.lua`.
+  loads `core/keymap.lua` + `core/operator.lua` + `core/cursors.lua` +
+  `base/init.lua` (all neutral); `keymap::install_vim` loads `vim/init.lua`.
 - The **library default is now provably neutral** — `baseline_default_is_neutral`
   asserts the default defines `insert` but neither `normal` nor any operator.
 - The **demo binary** (`Server::enable_vim_bindings`, called from `main.rs`)

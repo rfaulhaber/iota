@@ -226,25 +226,38 @@ impl View {
     /// Replace the cursor set with the one captured in `snapshot`, allocating
     /// fresh marks in `buffer` and freeing the old ones.
     ///
-    /// Used by undo/redo to restore the acting view's caret(s). A snapshot
-    /// always holds at least one cursor; an empty one is treated as a single
-    /// collapsed cursor at the origin to preserve the view's non-empty invariant.
+    /// Used by undo/redo and the Lua selection API. **Atomic:** the new cursors
+    /// are built first; if any offset is invalid (out of bounds or mid-codepoint
+    /// — the selection API takes caller-supplied offsets) the marks allocated so
+    /// far are freed and the view is left untouched, so a bad snapshot never
+    /// corrupts the cursor set or leaks marks. A snapshot always holds at least
+    /// one cursor; an empty one becomes a single collapsed cursor at the origin
+    /// to preserve the non-empty invariant.
     pub fn restore(&mut self, buffer: &mut Buffer, snapshot: &CursorSnapshot) -> Result<()> {
+        let mut rebuilt = Vec::with_capacity(snapshot.cursors.len());
+        for resolved in &snapshot.cursors {
+            match Cursor::from_resolved(buffer, resolved) {
+                Ok(cursor) => rebuilt.push(cursor),
+                Err(err) => {
+                    for cursor in &rebuilt {
+                        free_marks(buffer, cursor);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
         for cursor in &self.cursors {
             free_marks(buffer, cursor);
         }
-        self.cursors.clear();
 
-        for resolved in &snapshot.cursors {
-            self.cursors.push(Cursor::from_resolved(buffer, resolved)?);
-        }
-
-        if self.cursors.is_empty() {
-            self.cursors.push(Cursor::new(buffer, 0, CursorKind::CharWise)?);
+        if rebuilt.is_empty() {
+            rebuilt.push(Cursor::new(buffer, 0, CursorKind::CharWise)?);
             self.primary = 0;
         } else {
-            self.primary = snapshot.primary.min(self.cursors.len() - 1);
+            self.primary = snapshot.primary.min(rebuilt.len() - 1);
         }
+        self.cursors = rebuilt;
         Ok(())
     }
 
@@ -379,6 +392,33 @@ mod tests {
         assert_eq!(offsets, vec![0, 6, 12]);
         // Old marks freed, new ones allocated: still 3 cursors × 2 marks.
         assert_eq!(buffer.mark_count(), 6);
+    }
+
+    #[test]
+    fn restore_with_invalid_offset_leaves_view_unchanged() {
+        // The Lua selection API feeds caller offsets through restore; a bad one
+        // must not free the existing marks or empty the cursor set (which would
+        // panic the next primary() access).
+        let (mut ed, _b, v) = view_on("hello");
+        let (view, buffer) = ed.view_and_buffer_mut(v).unwrap();
+        let before = view.snapshot(buffer);
+        assert_eq!(buffer.mark_count(), 2);
+
+        let bad = CursorSnapshot {
+            cursors: vec![ResolvedCursor {
+                anchor: 0,
+                head: 9999, // out of bounds
+                kind: CursorKind::CharWise,
+            }],
+            primary: 0,
+        };
+        assert!(view.restore(buffer, &bad).is_err());
+
+        // View intact: original cursor, no leaked marks, primary still valid.
+        assert_eq!(view.cursor_count(), 1);
+        assert_eq!(buffer.mark_count(), 2);
+        assert_eq!(view.snapshot(buffer), before);
+        let _ = view.primary().head_offset(buffer); // would panic if empty
     }
 
     #[test]

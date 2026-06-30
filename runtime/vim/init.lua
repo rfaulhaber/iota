@@ -184,6 +184,40 @@ iota.state.define("normal", {
     ["w"] = { run = function(ctx) iota.op.move(ctx, "w") end },
     ["b"] = { run = function(ctx) iota.op.move(ctx, "b") end },
     ["e"] = { run = function(ctx) iota.op.move(ctx, "e") end },
+    ["v"] = { run = function(ctx)
+      -- Vim's visual is inclusive of the char under the cursor: grow each head
+      -- one boundary forward so a bare `vd` deletes that char. Selections stay
+      -- half-open in the engine; this +1 is the vim package's inclusivity policy.
+      local targets = {}
+      for i, cur in ipairs(ctx.view:cursors()) do
+        targets[i] = ctx.buffer:next_boundary(cur.head) or cur.head
+      end
+      ctx.view:extend(targets)
+      ctx.view:set_state("visual")
+    end },
+  },
+})
+
+-- Visual (char-wise selection) mode: motions *extend* the selection; an operator
+-- applies to the selection (object→verb). This is vim's own selection-first
+-- corner, and it exercises the engine's selection API end to end.
+iota.state.define("visual", {
+  cursor = "block",
+  count = "prefix",
+  fallback = function(_ctx) end,
+  keymaps = {
+    ["<esc>"] = { run = function(ctx) ctx.view:collapse_selections(); ctx.view:set_state("normal") end },
+    ["v"]     = { run = function(ctx) ctx.view:collapse_selections(); ctx.view:set_state("normal") end },
+    ["h"] = { run = function(ctx) iota.op.extend(ctx, "h") end },
+    ["l"] = { run = function(ctx) iota.op.extend(ctx, "l") end },
+    ["0"] = { run = function(ctx) iota.op.extend(ctx, "0") end },
+    ["$"] = { run = function(ctx) iota.op.extend(ctx, "$") end },
+    ["w"] = { run = function(ctx) iota.op.extend(ctx, "w") end },
+    ["b"] = { run = function(ctx) iota.op.extend(ctx, "b") end },
+    ["e"] = { run = function(ctx) iota.op.extend(ctx, "e") end },
+    ["d"] = { run = function(ctx) iota.op.apply_selection(ctx, "delete") end },
+    ["c"] = { run = function(ctx) iota.op.apply_selection(ctx, "change") end },
+    ["y"] = { run = function(ctx) iota.op.apply_selection(ctx, "yank") end },
   },
 })
 

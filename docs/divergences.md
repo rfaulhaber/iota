@@ -209,9 +209,16 @@ the existing `Scheduler`.
       count composes (`3d2w`).
       Slice C-2: server-global register store (`iota-lua/register.rs`, multi-slot
       + linewise, MC-5); `y` operator; `d`/`c` cut into the register via a
-      `collect` hook; `p`/`P` paste. Deferred to **Slice C-3**: `.`-repeat, the
-      Lua selection API + multi-cursor *creation* commands. See
-      `docs/keymap-state-mode.md` §9, §11 and `docs/multiple-cursor-semantics.md`.
+      `collect` hook; `p`/`P` paste.
+      Slice C-3a: the Lua **selection API** (`view:set_selections`/`:extend`/
+      `:collapse_selections`/`:set_primary`; `cursors()` exposes
+      `anchor`/`head`/`kind`/`primary`); multi-cursor self-insert + delete (one
+      batch/undo node); neutral cursor-creation tools (`runtime/core/cursors.lua`);
+      vim **visual** mode. Selections are half-open (head is a boundary); a
+      package owns inclusivity (vim's `v` grows the head). Object→verb is proven
+      with no vim (`selection_first_delete_via_public_api`). Deferred to
+      **Slice C-3b**: `.`-repeat. See `docs/keymap-state-mode.md` §11, §13 and
+      `docs/multiple-cursor-semantics.md`.
       **Paradigm neutrality** is now a standing constraint
       (`docs/keymap-state-mode.md` §13): the engine + defaults must let users
       build vim/emacs/kakoune/helix keymaps without patching Rust and without a
@@ -220,9 +227,10 @@ the existing `Scheduler`.
       Lua is now real `.lua` files under `runtime/` (embedded via `include_str!`)
       split `core` (neutral toolbox) / `base` (minimal modeless default) / `vim`
       (opt-in package); `keymap::install` is provably neutral
-      (`baseline_default_is_neutral`), the demo binary opts into vim. Remaining
-      tracked deviations: no Lua selection API yet (blocks selection-first
-      kakoune/helix), and register/`C-g` must stay Lua-driven (C-2).
+      (`baseline_default_is_neutral`), the demo binary opts into vim. The Lua
+      **selection API** deviation is now **resolved** (C-3a): selection-first
+      (kakoune/helix) verbs are buildable with no Rust patch. Remaining tracked
+      deviation: register/`C-g` must stay Lua-driven.
 - [ ] The D6 undo-boundary `undo.boundary()` primitive now has its prerequisite
       (a dispatcher); implement the per-command + coalescing + idle policy.
 

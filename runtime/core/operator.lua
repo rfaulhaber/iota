@@ -23,25 +23,51 @@ function iota.operator.define(name, def) iota.operator.__defs[name] = def end
 iota.op = iota.op or {}
 iota.op.__pending = iota.op.__pending or {}   -- view id -> { operator, after, count }
 
--- Gather `region_fn` per cursor, run the pending operator, apply as one batch
--- (one undo node). Contract: __pending[view] holds { operator, after, count,
--- collect? }. If present, `collect(ctx, regions)` runs once on the *pre-edit*
--- regions (so yank/cut can grab text before a delete applies).
+-- The shared per-cursor gather-then-apply core. `op` is an operator def
+-- ({ apply, collect?, after? }); `region_fn(buf, cur)` yields the region for one
+-- cursor. Gathers every cursor's region against the *pre-edit* snapshot, runs
+-- `op.apply` per cursor, applies the whole batch in one undo node, and (if set)
+-- runs `op.collect(ctx, regions)` once on the pre-edit regions (so yank/cut can
+-- grab text before a delete applies). Used by operator-pending completion and by
+-- selection (visual) verbs alike — verb→object and object→verb share it.
+--
+-- `after` is the resting state to switch to (a package concern); it is honored
+-- only when set, so the neutral core imposes no paradigm's resting state — a
+-- modeless package omits it and the state is left unchanged.
+function iota.op.run(ctx, op, region_fn)
+  local regions, edits, carets = {}, {}, {}
+  for i, cur in ipairs(ctx.view:cursors()) do
+    local region = region_fn(ctx.buffer, cur)
+    regions[i] = region
+    carets[i] = region.from
+    for _, e in ipairs(op.apply(region, ctx)) do edits[#edits + 1] = e end
+  end
+  if op.collect then op.collect(ctx, regions) end
+  ctx.view:apply_operator(edits, carets)
+  if op.after then ctx.view:set_state(op.after) end
+end
+
+-- Complete the pending operator (set by `enter`) with `region_fn(buf, cur,
+-- count)`. Composes operator count × motion count, then defers to `run`.
 function iota.op.complete(ctx, region_fn)
   local pending = iota.op.__pending[ctx.view:id()]
   if not pending then return end
   local count = (pending.count or 1) * (ctx.count or 1)
-  local regions, edits, carets = {}, {}, {}
-  for i, cur in ipairs(ctx.view:cursors()) do
-    local region = region_fn(ctx.buffer, cur, count)
-    regions[i] = region
-    carets[i] = region.from
-    for _, e in ipairs(pending.operator(region, ctx)) do edits[#edits + 1] = e end
-  end
-  if pending.collect then pending.collect(ctx, regions) end
-  ctx.view:apply_operator(edits, carets)
+  local op = { apply = pending.operator, collect = pending.collect, after = pending.after }
   iota.op.__pending[ctx.view:id()] = nil
-  ctx.view:set_state(pending.after or "normal")
+  iota.op.run(ctx, op, function(buf, cur) return region_fn(buf, cur, count) end)
+end
+
+-- Apply operator `op_name` to each cursor's *selection* (object→verb, as in vim
+-- visual or kakoune). Selections are half-open `[min(anchor,head), max)`: the
+-- head is a boundary, as everywhere else. A package that wants vim's
+-- inclusive-of-the-head feel grows the head a char when it enters its selection
+-- state (see the vim `v` binding), so the inclusivity policy stays in the package.
+function iota.op.apply_selection(ctx, op_name)
+  local op = iota.operator.__defs[op_name]
+  iota.op.run(ctx, op, function(_buf, cur)
+    return { from = math.min(cur.anchor, cur.head), to = math.max(cur.anchor, cur.head) }
+  end)
 end
 
 function iota.op.complete_motion(ctx, motion_name)
@@ -98,4 +124,18 @@ function iota.op.move(ctx, motion_name)
     targets[i] = (iota.motion.__defs[motion_name](ctx.buffer, cur.head, ctx.count or 1))
   end
   ctx.view:apply_operator({}, targets)
+end
+
+-- Selection-extending movement: move every cursor's head to the motion target,
+-- leaving anchors in place (visual mode / selection grow). An *inclusive* motion
+-- (e.g. vim `e`) lands on its last char; since selections are half-open, grow the
+-- head one boundary past it so that char is covered — mirroring complete_motion.
+function iota.op.extend(ctx, motion_name)
+  local targets = {}
+  for i, cur in ipairs(ctx.view:cursors()) do
+    local to, inclusive = iota.motion.__defs[motion_name](ctx.buffer, cur.head, ctx.count or 1)
+    if inclusive and to < ctx.buffer:len_bytes() then to = ctx.buffer:next_boundary(to) or to end
+    targets[i] = to
+  end
+  ctx.view:extend(targets)
 end

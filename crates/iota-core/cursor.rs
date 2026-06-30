@@ -103,7 +103,16 @@ impl Cursor {
     /// must be valid in the buffer's current (already restored) text.
     pub fn from_resolved(buffer: &mut Buffer, resolved: &ResolvedCursor) -> Result<Self> {
         let anchor = buffer.create_mark(resolved.anchor, Bias::After)?;
-        let head = buffer.create_mark(resolved.head, Bias::After)?;
+        // Anchor and head can differ (the selection API takes both from the
+        // caller), so the head can fail while the anchor succeeded — free the
+        // anchor rather than leak it.
+        let head = match buffer.create_mark(resolved.head, Bias::After) {
+            Ok(head) => head,
+            Err(err) => {
+                buffer.remove_mark(anchor);
+                return Err(err);
+            }
+        };
         Ok(Self {
             anchor,
             head,
