@@ -1,0 +1,290 @@
+# Keymap / State / Mode Layer — Design
+
+> **Status: design draft (opened 2026-06-30).** Elaborates `DESIGN.md` §8
+> (States, Keymaps, Modes) into a concrete data model, resolution algorithm,
+> and integration plan, grounded in the code that now exists: the command
+> [`Dispatcher`](../crates/iota-lua/command.rs) (D7), the `Editor`/`View`
+> entity graph (D5), and the protocol `KeyEvent` (walking skeleton). Where this
+> doc and `DESIGN.md` disagree on detail, `DESIGN.md` wins on scope; this doc
+> wins on implementation specifics until folded back. Companion to the
+> still-unwritten `docs/multiple-cursor-semantics.md` and
+> `docs/lua-stdlib-design.md`, which it references but does not supersede.
+
+## 1. Purpose
+
+Turn raw `KeyEvent`s into command invocations through a Lua-defined,
+context-sensitive binding layer — the piece that makes iota "Lua all the way
+down" for input. Today `iota-server` interprets keys with a hardcoded Rust
+`dispatch.rs` placeholder and does not even depend on `iota-lua`. This layer
+replaces that with: per-view states, priority-ordered keymaps from active
+modes, a trie walk with counts and an ambiguity timeout, `when`-predicate
+fallthrough, and dispatch of the matched command through the D7 coroutine
+dispatcher.
+
+Non-goals for this doc: the vim/emacs *packages* (pure consumers, later phases)
+and tree-sitter/LSP-driven bindings (their phases).
+
+## 2. The ownership inversion (prerequisite)
+
+Today `serve(editor, transport)` **owns** the `Editor` and mutates it directly.
+For input to flow through Lua, the `Editor` must live where Lua can reach it:
+
+- The **`LuaRuntime` owns the `Editor`** in `lua.app_data` (already true inside
+  `iota-lua`; the server does not yet use it).
+- `iota-server` gains a dependency on `iota-lua` and holds a `LuaRuntime` +
+  `Dispatcher` instead of a bare `Editor`.
+- Input handling becomes: server receives `KeyEvent` → builds a dispatch
+  context → calls a Lua-facing `feed_key` entry → resolution → dispatch.
+- The render path borrows `&Editor` out of `app_data`
+  (`lua.app_data_ref::<Editor>()`) to build the `ViewSnapshot`.
+
+This is the inversion the whole project is built around (Goal 1, Protocol
+Discipline). It is **Slice A** below and is the keystone: nothing else in this
+doc can be wired end-to-end until the `Editor` lives behind the Lua runtime.
+
+`iota-server` is not a gated client crate, so depending on `iota-lua` (and
+transitively `iota-core`) is allowed; the boundary rules constrain *client*
+crates, not the server.
+
+## 3. Key representation
+
+The protocol delivers `KeyEvent { code: KeyCode, modifiers }` (raw, per Rule:
+semantics live on the server). Resolution needs a **canonical token string** per
+event so trie keys are comparable and Lua bindings are writable as strings.
+
+**Decision — canonical key tokens.** Normalize each `KeyEvent` to one string:
+
+- Printable character: the character itself — `"a"`, `"A"`, `"."`, `" "`.
+  Shift is *folded into the character* (`Shift`+`a` is already `"A"`), so a
+  shift modifier never appears alone on a printable.
+- Named (non-printable) keys: angle-bracketed lowercase — `"<cr>"` (Enter),
+  `"<tab>"`, `"<esc>"`, `"<bs>"`, `"<del>"`, `"<left>"`, `"<right>"`, `"<up>"`,
+  `"<down>"`, `"<home>"`, `"<end>"`, `"<pageup>"`, `"<pagedown>"`, `"<f1>"`…
+- Modifier prefixes, applied in canonical order `C- M- s-`:
+  - `C-` Control, `M-` Alt/Meta, `s-` Super/Command.
+  - `Shift` only appears as `S-` on *named* keys (`"S-<tab>"`), never on a
+    printable.
+- Examples: `Ctrl`+`x` → `"C-x"`; `Alt`+`Enter` → `"M-<cr>"`;
+  `Ctrl`+`Shift`+`<tab>` → `"C-S-<tab>"`.
+
+Angle brackets disambiguate named keys from a literal `<` (which is just `"<"`).
+Normalization is a pure Rust function `key_token(&KeyEvent) -> String`; it is the
+single source of truth, also used when a Lua binding string is parsed so the two
+agree. Lua bindings are written in the same notation:
+`{ ["C-x"] = ..., ["<cr>"] = ..., ["d"] = ... }`.
+
+`TextInput` (paste / IME) bypasses key resolution entirely: it is committed text,
+routed straight to the active state's self-insert path as one batch (DESIGN §5
+bracketed-paste rule).
+
+## 4. State model
+
+Per `DESIGN.md` §8.1 states are **view-scoped**: one view may be in `insert`
+while another is in `normal`.
+
+**Decision — the current state *name* lives on the Rust `View`; state
+*definitions* live in Lua.** `View` gains an opaque `state: String` (default
+`"insert"` for a modeless baseline, configurable) that core does not interpret —
+it is just a per-view label. Rationale:
+
+- It is read on every keystroke and by the render path (cursor shape is
+  state-dependent), so a Rust field beats a Lua `ViewId→state` table lookup.
+- It is genuinely view-scoped structural data, like the cursor set.
+- Keeping the *meaning* (keymaps, fallback, cursor shape) in Lua preserves
+  "behavior is Lua."
+
+Lua surface: `view:state()` / `view:set_state(name)`; a state is defined with
+`iota.state.define(name, { keymaps = {...}, fallback = fn, cursor = "bar"|"block"|"underline", count = "none"|"prefix" })`.
+A state transition is an ordinary command effect (`view:set_state("normal")`).
+
+The **baseline** ships two states so the editor is usable: `insert` (fallback =
+self-insert; cursor = bar) and `normal` (fallback = bell/no-op; cursor = block).
+Modeless use just stays in `insert`.
+
+## 5. Keymaps as tries
+
+A keymap is a trie keyed by canonical tokens. **Decision — represent it as
+nested Lua tables**, a node per table:
+
+```lua
+-- node[token] -> child node (a prefix continues)
+-- node.run    -> a binding completed at this node (may coexist with children)
+local map = {
+  ["d"] = { run = delete_op, ["d"] = { run = delete_line } },  -- d, then dd
+  ["g"] = { ["g"] = { run = goto_top } },                      -- gg (g alone: prefix only)
+  ["C-x"] = { ["C-s"] = { run = save } },                      -- C-x C-s
+}
+```
+
+A node with both `run` and children is an **ambiguous prefix** (`d` is a
+complete operator *and* a prefix of `dd`) — resolved by the timeout (§7). A
+binding is `{ run = fn_or_name, when = predicate?, desc = string? }`.
+
+Keymaps come from three sources, collected per keystroke in **priority order**
+(`DESIGN.md` §8.1):
+
+1. the active state's keymap (`state-local`);
+2. each active mode's keymap, by **category priority** UI > completion > service
+   > language, then registration order;
+3. the base map.
+
+These are *candidate* maps walked in order, not merged — fallthrough (§6) moves
+between them.
+
+## 6. Resolution pipeline
+
+For a key in context `(client, view, buffer)`:
+
+1. Compute the token (`§3`). Append to the view's **pending token sequence**.
+2. Determine the active state; collect candidate keymaps in priority order
+   (`§5`).
+3. **Count digits**: if the state's `count` rule is `prefix` and the pending
+   sequence is empty and the token is a digit (`1`–`9`, then `0`), accumulate
+   into `ctx.count` and return (await next key). (`0` is a count digit only
+   after a non-zero digit; otherwise it is an ordinary key, e.g. line-start.)
+4. For each candidate map in priority order, walk it with the full pending
+   sequence:
+   - **Full match** (`node.run` reached, no further pending tokens): evaluate
+     `when(ctx)` if present. On `true` → **dispatch** (§8), clear pending /
+     count / register. On `false` → **fall through** to the next candidate map
+     (predicates *select*, they do not swallow).
+   - **Prefix match** (the sequence is a proper prefix of some binding): if the
+     node also has `run`, arm the **ambiguity timeout** (§7); otherwise just
+     mark pending and return (await next key).
+   - **No match** in this map: try the next candidate.
+5. **No match anywhere**: the **state fallback** fires (insert → self-insert the
+   originating character(s); normal → bell + clear pending). Pending/count/
+   register reset.
+
+Registers (`"a` style) accumulate like counts when the state's grammar calls for
+them, into `ctx.register`.
+
+**Decision — where the pipeline runs (the hard one).** A *hybrid*:
+
+- The **cross-keystroke state machine is Rust** (in `iota-lua`, beside the
+  `Dispatcher`): the per-view pending token vector, `ctx.count`, `ctx.register`,
+  and the timeout generation counter (§7). These outlive a single key and
+  interact with the scheduler, which is awkward to hold in Lua across the
+  suspend/resume boundary.
+- The **trie walk step is a pure Lua function**:
+  `iota.keymap.step(candidate_maps, tokens) -> "match"(binding) | "prefix"(has_run) | "none"`.
+  Keymaps are Lua data and the walk is Lua code — preserving the "Lua trie walk"
+  intent (`DESIGN.md` §5) and letting packages override resolution — while Rust
+  owns only the inert pending state.
+- `when` predicates are Lua functions invoked from this step.
+
+This split keeps one coherent home (Rust) for everything that spans keystrokes
+and for the dispatcher, while behavior and data stay in Lua. It is compatible
+with the later boundary-cost contingency of compiling hot tries into Rust
+(`CLAUDE.md`): the `step` function is the seam to optimize.
+
+## 7. Ambiguity timeout
+
+A pending sequence that is *both* a complete binding and a prefix (`d` vs `dd`)
+must wait, briefly, for disambiguation (`DESIGN.md` §8.1: "pending keys flush
+as-typed on expiry").
+
+**Decision — reuse the D7 effect/scheduler machinery.** Arming the timeout:
+
+- bump the view's **pending generation** counter to `g`;
+- spawn a scheduler job: sleep `timeout_ms` (configurable, default ~500ms), then
+  send a `KeymapTimeout { view, generation: g }` resumption.
+
+On the main thread, when the timeout resumption is pumped:
+
+- if the view's generation is still `g` (no key arrived since), resolve the
+  pending sequence as the **shorter complete binding** at the current node (or,
+  if none, flush pending to the state fallback);
+- if the generation advanced, the timeout is stale — drop it.
+
+Any key arriving before expiry bumps the generation, invalidating the pending
+timeout for free (the "simply don't act on it" pattern, mirroring coroutine
+cancellation in §4.2). No timer is cancelled explicitly; staleness is by
+generation check. This keeps the interactive path non-blocking: arming returns
+immediately, and the resolution happens later between keystrokes.
+
+## 8. Dispatch integration
+
+A resolved binding's command runs through the **D7 `Dispatcher`**, inheriting
+yield demotion for free: an interactive binding (no yield) completes in the
+tick; one that yields (LSP, async) demotes and resumes later.
+
+**Decision — the dispatcher accepts a function, not only a name.** Bindings are
+usually anonymous Lua functions, so alongside `dispatch(name)` add
+`dispatch_function(lua, func, ctx)`. Both create a fresh coroutine; the only
+difference is the lookup. The resolver, having a binding's `run` (function or
+name), calls the appropriate one with the **dispatch context** as the
+coroutine's argument.
+
+**Dispatch context** — a Lua table passed to commands *and* `when` predicates:
+
+```
+{ client, view, buffer, count, register, state, key }
+```
+
+`count`/`register` are the accumulated values (or `nil`); `view`/`buffer` are
+handles; predicates must be pure (no edits, no yields). After the command
+completes (or demotes), pending/count/register reset for the view.
+
+## 9. Operators, motions, text objects (§8.2)
+
+Layered on the pipeline, these are core primitives the vim/emacs packages
+consume:
+
+- **Motion**: `function(cursor, count) -> region`. Pure; no edits.
+- **Operator**: `function(region, ctx) -> effects`. Entering one arms the
+  **operator-pending** state (a real state per §4), which accepts a motion or
+  text object, builds a region **per cursor**, and invokes the operator per
+  cursor (normalized per `DESIGN.md` §3.4 — reverse-positional, overlap-dropped,
+  already handled by `Buffer::apply`).
+- **Text object**: provides `inner` / `around` region constructors.
+- **Count composition**: operator count × motion count (`3d2w` = 6 words),
+  carried in `ctx.count` across the operator-pending transition.
+- **`.` repeat**: records the *semantic* tuple `(operator, motion/textobject,
+  counts, register)` — not keystrokes — and replays per cursor.
+
+Multiple cursors fall out of the model: resolution is **per view** (one state,
+one pending sequence, one count), and the resolved motion/operator is evaluated
+**per cursor**. Detailed cursor × operator × undo × view semantics belong to
+`docs/multiple-cursor-semantics.md` (still to be written); this doc assumes the
+"a list of cursors, usually one" model and the §3.4 normalization already in
+`Buffer::apply`.
+
+## 10. Modes (§8.3)
+
+`iota.mode.define(name, { category, activate, settings, keybindings, hooks })`.
+Multiple modes per buffer; no main mode. A mode contributes a keymap to the
+candidate list at its category's priority. Activation (`extensions`, `shebang`)
+is evaluated on buffer open via the `buffer-open` hook. Conflicts resolve by
+category priority, then registration order, then `when`/fallthrough — i.e. they
+are just more candidate maps in the §6 pipeline. Mode enter/exit hooks are typed
+and error-isolated (consistent with the hook system, a separate piece).
+
+Settings resolution (global → workspace → mode → buffer-local) is its own
+subsystem (`DESIGN.md` §10) and is referenced, not specified, here.
+
+## 11. Phased implementation plan
+
+| Slice | Scope | Tests |
+|-------|-------|-------|
+| **A — Lua-driven server** | The §2 inversion: `Editor` into the Lua runtime; `iota-server` depends on `iota-lua`; `feed_key`/`feed_text` entry; baseline `insert` state with self-insert fallback + a few base bindings (`C-s` save, arrows, backspace) defined in Lua; **delete `dispatch.rs`**. Single-token bindings only (no trie depth yet). | Skeleton integration test still passes (type → render → save), now Lua-driven; a Lua-defined command rebinds a key. |
+| **B — Trie + states + counts + timeout** | Multi-token tries (`§5`); per-view pending state; priority resolution with `when`/fallthrough (`§6`); count accumulation; the ambiguity timeout (`§7`); `normal`/`insert` states with transitions. | `dd` vs `d<motion>`; timeout flush; fallthrough between candidate maps; `3w` count; per-view independent states. |
+| **C — Operators / motions / text objects** | `(cursor,count)->region` motions; operator-pending; count composition; `.`-repeat as semantic record (`§9`); applied per cursor. | `d2w`, `ciw`, `.` repeat across cursors; multi-cursor operator via §3.4. |
+
+Recommended order is A → B → C: A is the keystone and independently valuable
+(skeleton becomes genuinely Lua-driven), and it de-risks B/C by proving the
+integration before the resolution machinery is built on top.
+
+## 12. Open decisions / deferred
+
+- **Key token notation** (§3) is proposed, not ratified — confirm the angle-
+  bracket named-key form and modifier order before packages depend on it; it is
+  a compatibility surface.
+- **Default timeout** value and whether it is per-state or global (§7).
+- **`which-key`-style discovery** (showing pending-prefix candidates) — out of
+  scope; the `desc` field reserves space for it.
+- **`E_STALE`** for raw offsets (D7 tail) intersects operator regions captured
+  across a demoted command; the safe path (marks + `transact`) covers operators
+  written in the recommended idiom.
+- Detailed multiple-cursor semantics → `docs/multiple-cursor-semantics.md`.
+- Lua module/naming/error specifics → `docs/lua-stdlib-design.md`.

@@ -18,6 +18,8 @@
 | `docs/multiple-cursor-semantics.md` | (To be written, Phase 0) Cursors × operators × undo × LSP × **views × clients**.                                |
 | `docs/reference-extension.md`       | (To be written, Phase 0) Speculative surround-style extension validating the Lua API.                           |
 | `docs/lua-stdlib-design.md`         | (To be written, Phase 0) Lua module layout, naming, error conventions. Skeleton in `DESIGN.md` §9.              |
+| `docs/keymap-state-mode.md`         | Design for the §8 keymap/state/mode resolution layer: data model, pipeline, dispatch integration, phased plan.  |
+| `docs/divergences.md`               | Living tracker of code↔DESIGN divergences (D1–D8) and their resolutions.                                        |
 
 ## What Is Iota?
 
