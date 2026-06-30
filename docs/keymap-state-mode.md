@@ -250,6 +250,45 @@ one pending sequence, one count), and the resolved motion/operator is evaluated
 "a list of cursors, usually one" model and the §3.4 normalization already in
 `Buffer::apply`.
 
+### 9.1 `.`-repeat (Slice C-3b design)
+
+`.`-repeat is **package policy, not engine** (§13.2: vim has it, emacs/kakoune
+do not) and needs **zero new Rust**: operators, motions, and `view:insert` are
+all Lua functions over a `ctx`, so "repeat" is re-invoking them with a fresh
+`ctx`. It lives entirely in `runtime/vim`.
+
+**The record is a closure, not keystrokes.** When a *change* executes, vim stores
+a per-view `replay(ctx)` closure that captures the resolved operation
+(operator + region-builder + effective count, or the paste/`x` effect). `.`
+re-runs `replay` against the current cursor set — so it fans out to multiple
+cursors for free, and a `replaying` guard stops the replayed verbs from
+re-recording (`..` repeats the same change). **Yank is not a change** and is not
+recorded (vim semantics); the vim package decides which operators record.
+
+**Insert capture accumulates the typed text, not a buffer slice.** A change that
+enters insert (`i`, `c{motion}`, `cc`) is recorded in two phases: at the point
+insert is entered, vim captures the *prefix* (the closure that re-enters the
+change, e.g. the `cw` delete); during the session it **accumulates** every
+inserted string, and on `<esc>` it finalizes `replay = prefix(ctx);
+view:insert(text); set_state("normal")`. The text is gathered as it is inserted
+(printables via the wrapped insert fallback, `<cr>`/`<tab>` and paste via the
+insert-state keymaps / wrapped `commit_text`, `<bs>` pops one char), so it is
+**position-independent**: caret motion or a sibling cursor's edit during the
+session can never capture pre-existing buffer bytes. Caret motion / `<del>`
+mid-session marks the record *dirty* → the insert text is dropped (the change
+prefix still replays); that is the documented boundary. *(An earlier slice-based
+capture — `buffer:slice(start, caret)` — was replaced after review found it
+captured stale text under in-session motion and multi-cursor edits.)*
+
+**Reusable seam.** The region math `complete_motion`/`_textobject`/`_linewise`
+used inline is factored into neutral `iota.op.region_motion`/`region_textobject`/
+`region_linewise` builders so the replay closure rebuilds the region at the
+*current* cursor without duplicating that logic.
+
+**Deferred:** repeating *visual* operations; named-register replay; coalescing the
+change-then-insert pair into one undo node (the D6 `undo.boundary()` policy —
+today a `c{motion}` change is two nodes, interactively and on replay alike).
+
 ## 10. Modes (§8.3)
 
 `iota.mode.define(name, { category, activate, settings, keybindings, hooks })`.
@@ -272,7 +311,7 @@ subsystem (`DESIGN.md` §10) and is referenced, not specified, here.
 | **C — Operators / motions / text objects** | `(cursor,count)->region` motions; operator-pending state; count composition; applied per cursor as one batch/undo node. | ✅ `dw`/`d$`/`dd`, `diw`/`daw`, `cw`→insert, `3dw` count composition, one-undo-node, multi-cursor `dl` batch (`iota-lua/keymap.rs`). Live: `dw`/`3dw`/`diw`/`cw`/`d$`. |
 | **C-2 — Registers / yank / paste** ✅ *(done 2026-06-30)* | Server-global register store (multi-slot + linewise, MC-5); `y` operator; `d`/`c` also cut into the register; `p`/`P` paste. | ✅ `yw`+`p`, `dw`+`P`, `yy`+`p`, `dd`+`P` (`iota-lua/keymap.rs`); register round-trip (`register.rs`). Live: `yy`/`p`, `dw`/`P`. |
 | **C-3a — Selections + multi-cursor creation** ✅ *(done 2026-06-30)* | The Lua **selection API** (`view:set_selections`/`:extend`/`:collapse_selections`/`:set_primary`; `cursors()` now exposes `anchor`/`head`/`kind`/`primary`); multi-cursor self-insert/delete; neutral cursor-creation tools (`runtime/core/cursors.lua`: `add_below`/`add_above`, `select_all_matches`, `keep_primary`); vim **visual** mode. | ✅ `visual_delete_removes_the_selection`, `visual_yank_then_paste_before`, `selection_first_delete_via_public_api`, `set_selections_round_trips_through_cursors`, `add_cursor_below_then_self_insert_hits_every_cursor`, `select_all_matches_then_delete_clears_every_occurrence`, `multi_cursor_delete_is_one_undo_node`. Live: `0vlld`→`def`, `0vlyP`→`ababc`. |
-| **C-3b — `.`-repeat** | semantic record (operator/motion/textobject + counts + register + captured insert text), replayed per *current* cursor. A package concern (§13.2). | — |
+| **C-3b — `.`-repeat** ✅ *(done 2026-06-30)* | Semantic record (a `replay(ctx)` closure capturing operator + region-builder + count, plus captured insert text), replayed per *current* cursor; pure-Lua in the vim package. Yank excluded. | ✅ `dot_repeats_a_word_delete`, `dot_repeats_again`, `dot_repeats_x`, `dot_repeats_an_insert_session`, `dot_repeats_a_change_with_its_inserted_text`, `yank_does_not_become_the_dot_record`, `dot_repeat_fans_out_to_every_cursor`. Live: `0dw.`→`baz`, `0cwZ<esc>.`→`ZZ`, `0iX<esc>.`→`XXab`. |
 
 Recommended order is A → B → C: A is the keystone and independently valuable
 (skeleton becomes genuinely Lua-driven), and it de-risks B/C by proving the
@@ -400,6 +439,38 @@ implementation needed:
   - `iota.cursors.add_below/above` snap the byte column down to a char boundary,
     so a multibyte target line no longer raises `NotCharBoundary`.
 
+**As-built notes (Slice C-3b).** `.`-repeat, exactly as §9.1 designed:
+
+- **Pure-Lua, package-private, zero new Rust.** All recording lives in
+  `runtime/vim` as chunk-level upvalues (`last`/`pending`/`replaying`, keyed by
+  `view:id()`) that persist across keystrokes because the chunk loads once and
+  the bindings close over them. The neutral core gained only the
+  behavior-preserving `iota.op.region_motion`/`region_textobject`/`region_linewise`
+  split (the reusable seam replay rebuilds regions through).
+- **Operator-pending records by wrapping completion.** `rec_motion`/
+  `rec_textobject`/`rec_linewise` read `iota.op.__pending` (op name + count)
+  *before* calling the real `complete_*` (which clears it), then build a
+  self-contained `replay` closure. A delete finalizes immediately; a change
+  (`op.after == "insert"`) defers, capturing the inserted text on `<esc>`.
+- **Insert capture accumulates the typed text** (not a buffer slice). vim layers
+  recording keymaps onto the neutral `insert` state (base leaves it empty, so they
+  win) for `<cr>`/`<tab>`/`<bs>`/`<del>`/arrows, and wraps the self-insert
+  fallback + `commit_text`; each delegates to the base behaviour, then records.
+  `<esc>` in operator-pending/visual is bound by those states, so the base
+  `<esc>` only finalizes a genuine insert session (a no-op when none is open,
+  e.g. a cancelled `c`). Position-independent by construction.
+- **Replay fans out to the current cursors** because the closures call the
+  multi-cursor `iota.op.run` / `view:insert`. A change-with-insert replays as two
+  undo nodes (delete then insert) — the same shape as the interactive edit;
+  collapsing them awaits the D6 `undo.boundary()` policy.
+- **Hardening from the adversarial review** (2 confirmed defects, both fixed): the
+  original `buffer:slice(start, caret)` capture re-inserted pre-existing text when
+  the caret moved mid-insert (arrow keys resolve via the base map inside the
+  empty insert state) and grabbed stale bytes when a sibling cursor edited before
+  the primary. Switching to text accumulation fixes both: the record holds exactly
+  what was typed, regardless of cursor positions, and in-session motion marks the
+  record dirty rather than capturing garbage.
+
 ## 12. Open decisions / deferred
 
 - **Key token notation** (§3) is proposed, not ratified — confirm the angle-
@@ -453,7 +524,7 @@ defaults?*
 | prefix timeout | flush on expiry | **never** | — | per-state `timeout = <ms> | false` | ✅ (fixed) |
 | registers | `"x` | kill-ring / `C-x r` | `"x` | register selection = Lua-driven pending slot (C-2) | ⚠️ must stay Lua-driven |
 | cancel / quit | `<esc>` | `C-g` | `<esc>` | needs an engine "reset pending" the cancel key binds | ⚠️ tracked |
-| repeat | `.` | — | — | semantic record, replayed per cursor; a package concern | ⏳ (C-3b) |
+| repeat | `.` | — | — | `replay(ctx)` closure, replayed per current cursor; entirely in the vim package | ✅ (C-3b) |
 | commands | `:` | `M-x` | `:` | `iota.command` registry + dispatch | ✅ |
 
 ### 13.3 Known neutrality deviations (to correct)

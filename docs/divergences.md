@@ -216,9 +216,12 @@ the existing `Scheduler`.
       batch/undo node); neutral cursor-creation tools (`runtime/core/cursors.lua`);
       vim **visual** mode. Selections are half-open (head is a boundary); a
       package owns inclusivity (vim's `v` grows the head). Object→verb is proven
-      with no vim (`selection_first_delete_via_public_api`). Deferred to
-      **Slice C-3b**: `.`-repeat. See `docs/keymap-state-mode.md` §11, §13 and
-      `docs/multiple-cursor-semantics.md`.
+      with no vim (`selection_first_delete_via_public_api`).
+      Slice C-3b: `.`-repeat — a per-view `replay(ctx)` closure (operator +
+      region-builder + count, plus insert text accumulated as it is typed and
+      finalized on `<esc>`), replayed per current cursor; yank excluded; pure-Lua in
+      the vim package (zero new Rust; core gained only the neutral `region_*`
+      builders). See `docs/keymap-state-mode.md` §9.1, §11, §13.
       **Paradigm neutrality** is now a standing constraint
       (`docs/keymap-state-mode.md` §13): the engine + defaults must let users
       build vim/emacs/kakoune/helix keymaps without patching Rust and without a

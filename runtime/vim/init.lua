@@ -161,6 +161,168 @@ function iota.op.paste(ctx, after)
   ctx.view:apply_operator(edits, carets)
 end
 
+-- ── `.`-repeat (keymap-state-mode.md §9.1) ─────────────────────────────────
+-- Pure-Lua, package-private. The per-view records are upvalues that persist
+-- across keystrokes (this chunk loads once; the bindings below close over them).
+-- A change stores a replay(ctx) closure rebuilt at the current cursor set; `.`
+-- re-runs it. Yank is not a change. Insert sessions **accumulate** the text as it
+-- is inserted (not a buffer slice), so caret motion or a sibling cursor's edit
+-- during the session can never capture pre-existing buffer bytes.
+
+local last = {}        -- view id -> { replay = fn }
+local insert_rec = {}  -- view id -> { prefix = fn|nil, text = "", dirty = bool }
+local replaying = {}   -- view id -> bool
+
+local CHANGE_OP = { delete = true, change = true }  -- yank is not a change
+
+local function set_last(ctx, replay)
+  local vid = ctx.view:id()
+  if not replaying[vid] then last[vid] = { replay = replay }; insert_rec[vid] = nil end
+end
+
+-- Open an insert-session record: `prefix` is the change that led into insert
+-- (nil for a plain `i`); the text is accumulated by the insert hooks below.
+local function begin_insert(ctx, prefix)
+  local vid = ctx.view:id()
+  if not replaying[vid] then insert_rec[vid] = { prefix = prefix, text = "", dirty = false } end
+end
+
+-- Insert-session hooks (driven by the augmented insert state below).
+local function rec_type(ctx, s)
+  local r = insert_rec[ctx.view:id()]
+  if r and not replaying[ctx.view:id()] and s and #s > 0 then r.text = r.text .. s end
+end
+
+local function drop_last_char(s)  -- drop one trailing UTF-8 scalar
+  local i = #s
+  while i > 1 do
+    local b = s:byte(i)
+    if b >= 0x80 and b < 0xC0 then i = i - 1 else break end
+  end
+  return s:sub(1, i - 1)
+end
+
+local function rec_backspace(ctx)
+  local r = insert_rec[ctx.view:id()]
+  if not r or replaying[ctx.view:id()] then return end
+  if #r.text > 0 then r.text = drop_last_char(r.text) else r.dirty = true end
+end
+
+-- Caret motion / forward-delete mid-insert can't be replayed as a typed run;
+-- mark the session non-repeatable rather than capture stale text.
+local function rec_dirty(ctx)
+  local r = insert_rec[ctx.view:id()]
+  if r then r.dirty = true end
+end
+
+-- Close an insert-session record on <esc>. Drop the text if the session went
+-- dirty; record nothing for an empty plain insert (keep any prior record).
+local function finish_insert(ctx)
+  local vid = ctx.view:id()
+  local r = insert_rec[vid]
+  if not r or replaying[vid] then return end
+  insert_rec[vid] = nil
+  local text = (not r.dirty) and r.text or ""
+  local prefix = r.prefix
+  if not prefix and #text == 0 then return end
+  last[vid] = { replay = function(c)
+    if prefix then prefix(c) end
+    if #text > 0 then c.view:insert(text) end
+    c.view:set_state("normal")
+  end }
+end
+
+local function play(ctx)
+  local rec = last[ctx.view:id()]
+  if not rec then return end
+  replaying[ctx.view:id()] = true
+  local ok, err = pcall(rec.replay, ctx)
+  replaying[ctx.view:id()] = false
+  if not ok then error(err) end
+end
+
+-- Record a change for `.` after its edit ran: a delete-class op finalizes now; a
+-- change (after = insert) defers, finalizing the inserted text on <esc>. Yank
+-- and other non-change ops record nothing.
+local function record_change(ctx, op_name, region_fn)
+  if not (op_name and CHANGE_OP[op_name]) then return end
+  local op = iota.operator.__defs[op_name]
+  local replay = function(c) iota.op.run(c, op, region_fn) end
+  if op.after == "insert" then begin_insert(ctx, replay) else set_last(ctx, replay) end
+end
+
+-- Operator-pending completions that also record. Each reads the pending operator
+-- BEFORE completing (completion clears it) and captures a self-contained region
+-- builder so replay reconstructs the region at the current cursor.
+local function rec_motion(ctx, motion)
+  local p = iota.op.__pending[ctx.view:id()]
+  local op_name = p and p.name
+  local count = ((p and p.count) or 1) * (ctx.count or 1)
+  iota.op.complete_motion(ctx, motion)
+  record_change(ctx, op_name, function(buf, cur) return iota.op.region_motion(buf, cur, motion, count) end)
+end
+
+local function rec_textobject(ctx, name)
+  local p = iota.op.__pending[ctx.view:id()]
+  local op_name = p and p.name
+  iota.op.complete_textobject(ctx, name)
+  record_change(ctx, op_name, function(buf, cur) return iota.op.region_textobject(buf, cur, name) end)
+end
+
+local function rec_linewise(ctx)
+  local p = iota.op.__pending[ctx.view:id()]
+  local op_name = p and p.name
+  local count = ((p and p.count) or 1) * (ctx.count or 1)
+  iota.op.complete_linewise(ctx)
+  record_change(ctx, op_name, function(buf, cur) return iota.op.region_linewise(buf, cur, count) end)
+end
+
+-- Single-shot changes (record their own effect).
+local function rec_x(ctx)
+  local count = ctx.count or 1
+  for _ = 1, count do ctx.view:delete_forward() end
+  set_last(ctx, function(c) for _ = 1, count do c.view:delete_forward() end end)
+end
+
+local function rec_paste(ctx, after)
+  iota.op.paste(ctx, after)
+  set_last(ctx, function(c) iota.op.paste(c, after) end)
+end
+
+-- `i`: enter insert and open an insert-session record (no change prefix).
+local function rec_insert(ctx)
+  ctx.view:set_state("insert")
+  begin_insert(ctx, nil)
+end
+
+-- Augment the neutral `insert` state (from runtime/base) so an open `.`-repeat
+-- session observes every text change. vim layers recording keymaps onto the
+-- insert state (which base leaves empty, so these win over the base map) and
+-- wraps the self-insert fallback + commit_text. Each delegates to the base
+-- behaviour, then records — base stays neutral on disk; this is vim policy when
+-- loaded. With no session open, the hooks are no-ops.
+do
+  local insert_def = iota.state.__defs.insert
+  insert_def.keymaps = insert_def.keymaps or {}
+  local function wrap(key, after)
+    local base = iota.keymap.base[key]
+    insert_def.keymaps[key] = { run = function(ctx) base.run(ctx); after(ctx) end }
+  end
+  wrap("<cr>", function(ctx) rec_type(ctx, "\n") end)
+  wrap("<tab>", function(ctx) rec_type(ctx, "\t") end)
+  wrap("<bs>", rec_backspace)
+  wrap("<del>", rec_dirty)
+  for _, k in ipairs({ "<left>", "<right>", "<up>", "<down>", "<home>", "<end>" }) do
+    wrap(k, rec_dirty)
+  end
+
+  local base_fallback = insert_def.fallback
+  insert_def.fallback = function(ctx) base_fallback(ctx); rec_type(ctx, ctx.text) end
+
+  local base_commit = iota.keymap.commit_text
+  iota.keymap.commit_text = function(ctx) base_commit(ctx); rec_type(ctx, ctx.text) end
+end
+
 -- ── States ──────────────────────────────────────────────────────────────────
 
 iota.state.define("normal", {
@@ -168,19 +330,20 @@ iota.state.define("normal", {
   count = "prefix",
   fallback = function(_ctx) end,
   keymaps = {
-    ["i"] = { run = function(ctx) ctx.view:set_state("insert") end },
+    ["i"] = { run = function(ctx) rec_insert(ctx) end },
     ["h"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("left") end end },
     ["l"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("right") end end },
     ["j"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("down") end end },
     ["k"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("up") end end },
     ["0"] = { run = function(ctx) ctx.view:move("line_start") end },
     ["$"] = { run = function(ctx) ctx.view:move("line_end") end },
-    ["x"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:delete_forward() end end },
+    ["x"] = { run = function(ctx) rec_x(ctx) end },
     ["d"] = { run = function(ctx) iota.op.enter(ctx, "delete") end },
     ["c"] = { run = function(ctx) iota.op.enter(ctx, "change") end },
     ["y"] = { run = function(ctx) iota.op.enter(ctx, "yank") end },
-    ["p"] = { run = function(ctx) iota.op.paste(ctx, true) end },
-    ["P"] = { run = function(ctx) iota.op.paste(ctx, false) end },
+    ["p"] = { run = function(ctx) rec_paste(ctx, true) end },
+    ["P"] = { run = function(ctx) rec_paste(ctx, false) end },
+    ["."] = { run = function(ctx) play(ctx) end },
     ["w"] = { run = function(ctx) iota.op.move(ctx, "w") end },
     ["b"] = { run = function(ctx) iota.op.move(ctx, "b") end },
     ["e"] = { run = function(ctx) iota.op.move(ctx, "e") end },
@@ -227,20 +390,22 @@ iota.state.define("operator-pending", {
   fallback = function(_ctx) end,
   keymaps = {
     ["<esc>"] = { run = function(ctx) iota.op.cancel(ctx) end },
-    ["h"] = { run = function(ctx) iota.op.complete_motion(ctx, "h") end },
-    ["l"] = { run = function(ctx) iota.op.complete_motion(ctx, "l") end },
-    ["0"] = { run = function(ctx) iota.op.complete_motion(ctx, "0") end },
-    ["$"] = { run = function(ctx) iota.op.complete_motion(ctx, "$") end },
-    ["w"] = { run = function(ctx) iota.op.complete_motion(ctx, "w") end },
-    ["b"] = { run = function(ctx) iota.op.complete_motion(ctx, "b") end },
-    ["e"] = { run = function(ctx) iota.op.complete_motion(ctx, "e") end },
-    ["d"] = { run = function(ctx) iota.op.complete_linewise(ctx) end },
-    ["c"] = { run = function(ctx) iota.op.complete_linewise(ctx) end },
-    ["y"] = { run = function(ctx) iota.op.complete_linewise(ctx) end },
-    ["i"] = { ["w"] = { run = function(ctx) iota.op.complete_textobject(ctx, "iw") end } },
-    ["a"] = { ["w"] = { run = function(ctx) iota.op.complete_textobject(ctx, "aw") end } },
+    ["h"] = { run = function(ctx) rec_motion(ctx, "h") end },
+    ["l"] = { run = function(ctx) rec_motion(ctx, "l") end },
+    ["0"] = { run = function(ctx) rec_motion(ctx, "0") end },
+    ["$"] = { run = function(ctx) rec_motion(ctx, "$") end },
+    ["w"] = { run = function(ctx) rec_motion(ctx, "w") end },
+    ["b"] = { run = function(ctx) rec_motion(ctx, "b") end },
+    ["e"] = { run = function(ctx) rec_motion(ctx, "e") end },
+    ["d"] = { run = function(ctx) rec_linewise(ctx) end },
+    ["c"] = { run = function(ctx) rec_linewise(ctx) end },
+    ["y"] = { run = function(ctx) rec_linewise(ctx) end },
+    ["i"] = { ["w"] = { run = function(ctx) rec_textobject(ctx, "iw") end } },
+    ["a"] = { ["w"] = { run = function(ctx) rec_textobject(ctx, "aw") end } },
   },
 })
 
--- Enter normal from anywhere; `i` (above) returns to insert.
-iota.keymap.base["<esc>"] = { run = function(ctx) ctx.view:set_state("normal") end }
+-- Enter normal from anywhere; `i` returns to insert. Leaving insert finalizes an
+-- in-progress `.`-repeat insert record (`<esc>` is unbound in the insert state,
+-- so this base binding handles it).
+iota.keymap.base["<esc>"] = { run = function(ctx) finish_insert(ctx); ctx.view:set_state("normal") end }

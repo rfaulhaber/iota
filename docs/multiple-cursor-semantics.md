@@ -297,10 +297,12 @@ and even then behind the §10 threshold.
   now).
 - **BlockWise** (rectangular) editing semantics — `kind = BlockWise` exists in
   the model but its insert/delete behaviour is unspecified; deferred.
-- **`.` repeat across a changed cursor count** — replays the semantic tuple
-  `(operator, motion/textobject, counts, register)` per *current* cursor
-  (DESIGN §8.2); interaction with a count that changed cursor count is
-  unspecified.
+- **`.` repeat** — landed in **Slice C-3b** (vim package): a `replay(ctx)`
+  closure replayed per *current* cursor (so `.` fans out to every caret). Insert
+  text is **accumulated as typed** during the session (position-independent, so a
+  sibling cursor's edit never corrupts it) and replayed at all cursors. Open:
+  repeating *visual* operations, and a count that changes the cursor count
+  mid-replay.
 
 ## 12. Test checklist (maps to invariants)
 

@@ -1087,6 +1087,160 @@ mod tests {
         assert_eq!(view_text(&rt, v), "abcd");
     }
 
+    // ── Slice C-3b: `.`-repeat ─────────────────────────────────────────
+
+    #[tokio::test]
+    async fn dot_repeats_a_word_delete() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "alpha beta gamma").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "w"); // delete "alpha " → "beta gamma"
+        assert_eq!(view_text(&rt, v), "beta gamma");
+        key(&mut r, &rt, &mut d, v, "."); // repeat → delete "beta "
+        assert_eq!(view_text(&rt, v), "gamma");
+    }
+
+    #[tokio::test]
+    async fn dot_repeats_again() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "a b c d").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "w"); // "b c d"
+        key(&mut r, &rt, &mut d, v, "."); // "c d"
+        key(&mut r, &rt, &mut d, v, "."); // "d"
+        assert_eq!(view_text(&rt, v), "d");
+    }
+
+    #[tokio::test]
+    async fn dot_repeats_x() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abcdef").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "x"); // "bcdef"
+        key(&mut r, &rt, &mut d, v, "."); // "cdef"
+        assert_eq!(view_text(&rt, v), "cdef");
+    }
+
+    #[tokio::test]
+    async fn dot_repeats_an_insert_session() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "ab").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "i"); // insert at 0
+        key(&mut r, &rt, &mut d, v, "X"); // "Xab", caret 1
+        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap(); // record "X"
+        key(&mut r, &rt, &mut d, v, "."); // insert "X" at caret → "XXab"
+        assert_eq!(view_text(&rt, v), "XXab");
+    }
+
+    #[tokio::test]
+    async fn dot_repeats_a_change_with_its_inserted_text() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "foo bar").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "c");
+        key(&mut r, &rt, &mut d, v, "w"); // change "foo " → insert
+        key(&mut r, &rt, &mut d, v, "X"); // "Xbar"
+        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        assert_eq!(view_text(&rt, v), "Xbar");
+        // caret now on "b"; `.` changes "bar" → "X".
+        key(&mut r, &rt, &mut d, v, "."); // "XX"
+        assert_eq!(view_text(&rt, v), "XX");
+    }
+
+    #[tokio::test]
+    async fn yank_does_not_become_the_dot_record() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "aa bb cc dd").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "w"); // delete "aa " → "bb cc dd"
+        key(&mut r, &rt, &mut d, v, "y");
+        key(&mut r, &rt, &mut d, v, "w"); // yank (not a change)
+        key(&mut r, &rt, &mut d, v, "."); // still repeats the delete → "cc dd"
+        assert_eq!(view_text(&rt, v), "cc dd");
+    }
+
+    #[tokio::test]
+    async fn dot_repeat_fans_out_to_every_cursor() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abcd").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "x"); // record `x`; "bcd"
+        // Add a second cursor; the recorded change replays at *current* cursors.
+        {
+            let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+            let (view, buffer) = editor.view_and_buffer_mut(v).unwrap();
+            view.add_cursor(buffer, 2).unwrap();
+        }
+        key(&mut r, &rt, &mut d, v, "."); // delete-forward at offsets 0 and 2 → "c"
+        assert_eq!(view_text(&rt, v), "c");
+    }
+
+    #[tokio::test]
+    async fn dot_repeat_ignores_caret_motion_during_insert() {
+        // `i <right> <esc>` typed nothing; `.` must not re-insert pre-existing
+        // buffer text (the slice-capture defect the review caught).
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "hello").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "i"); // open insert session
+        r.feed_key(rt.lua(), &mut d, v, "<right>", None).unwrap(); // motion → dirty
+        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        key(&mut r, &rt, &mut d, v, "."); // nothing to repeat
+        assert_eq!(view_text(&rt, v), "hello");
+    }
+
+    #[tokio::test]
+    async fn dot_repeat_captures_backspace_corrected_insert() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "Z").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "i");
+        key(&mut r, &rt, &mut d, v, "a");
+        key(&mut r, &rt, &mut d, v, "b");
+        key(&mut r, &rt, &mut d, v, "c");
+        r.feed_key(rt.lua(), &mut d, v, "<bs>", None).unwrap(); // drop 'c'
+        key(&mut r, &rt, &mut d, v, "d"); // typed run is "abd"
+        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        assert_eq!(view_text(&rt, v), "abdZ");
+        key(&mut r, &rt, &mut d, v, "."); // re-insert "abd"
+        assert_eq!(view_text(&rt, v), "abdabdZ");
+    }
+
+    #[tokio::test]
+    async fn dot_repeat_insert_text_is_position_independent() {
+        // A sibling cursor before the primary shifts the primary's content; the
+        // record must capture the *typed* text, not a buffer slice (review #2).
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "ab").unwrap();
+        set_state(&rt, v, "normal");
+        runtime_define(
+            &rt,
+            r#"iota.command.define("twocur", function(ctx)
+                 ctx.view:set_selections({ { anchor = 0, head = 0 }, { anchor = 1, head = 1 } }, 2)
+               end)"#,
+        );
+        assert!(r.feed_command(rt.lua(), &mut d, v, "twocur", &[]).unwrap());
+        key(&mut r, &rt, &mut d, v, "i");
+        key(&mut r, &rt, &mut d, v, "X"); // insert at both carets
+        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        key(&mut r, &rt, &mut d, v, "."); // re-insert the typed text
+        let text = view_text(&rt, v);
+        assert_eq!(text.replace('X', ""), "ab", "stale capture: {text}");
+    }
+
     fn runtime_define(runtime: &LuaRuntime, code: &str) {
         runtime.exec(code).unwrap();
     }

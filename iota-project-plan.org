@@ -104,10 +104,15 @@ remaining toward a *real* skeleton: damaged-line deltas.
     =add_below=/=add_above=/=select_all_matches=/=keep_primary=); vim **visual**
     mode. Selections are half-open; vim owns inclusivity. Proven object→verb with
     no vim (=selection_first_delete_via_public_api=).
-12. NEXT: keymap **Slice C-3b** — =.=-repeat (semantic record: operator/motion/
-    textobject + counts + register + captured insert text; replayed per current
-    cursor). Pure-Lua in the vim package. Then =E_STALE= positions; the D6
-    =undo.boundary()= policy; minimal damaged-line =ViewDelta= + golden corpus.
+12. [DONE 2026-06-30] keymap **Slice C-3b** — =.=-repeat: a =replay(ctx)= closure
+    capturing operator + region-builder + count, plus insert text captured on
+    =<esc>= as accumulated typed text; replayed per current cursor; yank excluded.
+    Pure-Lua in the vim package (zero new Rust); core gained only the neutral
+    =region_motion=/=region_textobject=/=region_linewise= seam.
+13. NEXT: =E_STALE= positions (D7 tail); the D6 =undo.boundary()= policy
+    (per-command + insert coalescing + idle); minimal damaged-line =ViewDelta=
+    emission + golden-message corpus. Later: named-register selection (="a=),
+    visual-op =.=-repeat, BlockWise editing.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

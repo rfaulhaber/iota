@@ -70,33 +70,48 @@ function iota.op.apply_selection(ctx, op_name)
   end)
 end
 
+-- Region builders (pure): map one cursor to the region a motion / text object /
+-- linewise count covers. Exposed so callers (operator completion, `.`-repeat
+-- replay) reconstruct the region at the current cursor without duplicating this.
+function iota.op.region_motion(buf, cur, motion_name, count)
+  local to, inclusive = iota.motion.__defs[motion_name](buf, cur.head, count)
+  local lo, hi = math.min(cur.head, to), math.max(cur.head, to)
+  if inclusive and hi < buf:len_bytes() then hi = buf:next_boundary(hi) or hi end
+  return { from = lo, to = hi }
+end
+
+function iota.op.region_textobject(buf, cur, name)
+  return iota.textobject.__defs[name](buf, cur.head)
+end
+
+-- The doubled operator key (`dd`, `cc`, `yy`): linewise over `count` lines. The
+-- `linewise` flag rides the region so `collect`/paste can treat it as lines.
+function iota.op.region_linewise(buf, cur, count)
+  local line = buf:byte_to_line(cur.head)
+  local from = buf:line_to_byte(line)
+  local last = line + count
+  if last < buf:len_lines() then
+    return { from = from, to = buf:line_to_byte(last), linewise = true }
+  end
+  if from > 0 then from = from - 1 end
+  return { from = from, to = buf:len_bytes(), linewise = true }
+end
+
 function iota.op.complete_motion(ctx, motion_name)
   iota.op.complete(ctx, function(buf, cur, count)
-    local to, inclusive = iota.motion.__defs[motion_name](buf, cur.head, count)
-    local lo, hi = math.min(cur.head, to), math.max(cur.head, to)
-    if inclusive and hi < buf:len_bytes() then hi = buf:next_boundary(hi) or hi end
-    return { from = lo, to = hi }
+    return iota.op.region_motion(buf, cur, motion_name, count)
   end)
 end
 
 function iota.op.complete_textobject(ctx, name)
   iota.op.complete(ctx, function(buf, cur, _count)
-    return iota.textobject.__defs[name](buf, cur.head)
+    return iota.op.region_textobject(buf, cur, name)
   end)
 end
 
--- The doubled operator key (`dd`, `cc`, `yy`): linewise over `count` lines. The
--- `linewise` flag rides the region so `collect`/paste can treat it as lines.
 function iota.op.complete_linewise(ctx)
   iota.op.complete(ctx, function(buf, cur, count)
-    local line = buf:byte_to_line(cur.head)
-    local from = buf:line_to_byte(line)
-    local last = line + count
-    if last < buf:len_lines() then
-      return { from = from, to = buf:line_to_byte(last), linewise = true }
-    end
-    if from > 0 then from = from - 1 end
-    return { from = from, to = buf:len_bytes(), linewise = true }
+    return iota.op.region_linewise(buf, cur, count)
   end)
 end
 
