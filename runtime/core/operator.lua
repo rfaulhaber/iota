@@ -24,17 +24,21 @@ iota.op = iota.op or {}
 iota.op.__pending = iota.op.__pending or {}   -- view id -> { operator, after, count }
 
 -- Gather `region_fn` per cursor, run the pending operator, apply as one batch
--- (one undo node). Contract: __pending[view] holds { operator, after, count }.
+-- (one undo node). Contract: __pending[view] holds { operator, after, count,
+-- collect? }. If present, `collect(ctx, regions)` runs once on the *pre-edit*
+-- regions (so yank/cut can grab text before a delete applies).
 function iota.op.complete(ctx, region_fn)
   local pending = iota.op.__pending[ctx.view:id()]
   if not pending then return end
   local count = (pending.count or 1) * (ctx.count or 1)
-  local edits, carets = {}, {}
+  local regions, edits, carets = {}, {}, {}
   for i, cur in ipairs(ctx.view:cursors()) do
     local region = region_fn(ctx.buffer, cur, count)
+    regions[i] = region
     carets[i] = region.from
     for _, e in ipairs(pending.operator(region, ctx)) do edits[#edits + 1] = e end
   end
+  if pending.collect then pending.collect(ctx, regions) end
   ctx.view:apply_operator(edits, carets)
   iota.op.__pending[ctx.view:id()] = nil
   ctx.view:set_state(pending.after or "normal")
@@ -55,23 +59,30 @@ function iota.op.complete_textobject(ctx, name)
   end)
 end
 
--- The doubled operator key (`dd`, `cc`): linewise over `count` lines.
+-- The doubled operator key (`dd`, `cc`, `yy`): linewise over `count` lines. The
+-- `linewise` flag rides the region so `collect`/paste can treat it as lines.
 function iota.op.complete_linewise(ctx)
   iota.op.complete(ctx, function(buf, cur, count)
     local line = buf:byte_to_line(cur.head)
     local from = buf:line_to_byte(line)
     local last = line + count
     if last < buf:len_lines() then
-      return { from = from, to = buf:line_to_byte(last) }
+      return { from = from, to = buf:line_to_byte(last), linewise = true }
     end
     if from > 0 then from = from - 1 end
-    return { from = from, to = buf:len_bytes() }
+    return { from = from, to = buf:len_bytes(), linewise = true }
   end)
 end
 
 function iota.op.enter(ctx, op_name)
   local op = iota.operator.__defs[op_name]
-  iota.op.__pending[ctx.view:id()] = { operator = op.apply, after = op.after, count = ctx.count }
+  iota.op.__pending[ctx.view:id()] = {
+    operator = op.apply,
+    collect = op.collect,
+    after = op.after,
+    count = ctx.count,
+    name = op_name,
+  }
   ctx.view:set_state("operator-pending")
 end
 

@@ -199,7 +199,9 @@ extends the existing single-cursor invariant #4.
 Registers are **server-global** (DESIGN §3.3) — shared across views and clients.
 Multi-cursor yank/paste needs a per-cursor shape on top of that.
 
-**Decision — multi-slot registers (MC-5)** *(speculative; kakoune-informed)*:
+**Decision — multi-slot registers (MC-5)** *(implemented for the unnamed
+register, Slice C-2: `iota-lua/register.rs` + `runtime/vim`; named-register
+selection still pending)*:
 
 - **Yank with N cursors** stores N slots (a `Vec<String>`, in cursor display
   order) under the register, plus the joined text as a fallback.

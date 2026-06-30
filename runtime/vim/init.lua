@@ -97,16 +97,69 @@ iota.textobject.define("aw", function(buf, head)
   return { from = from, to = inner.to }
 end)
 
--- ── Operators: { apply = function(region, ctx) -> edits, after = state } ─────
+-- ── Registers: yank / cut grab, paste (multiple-cursor-semantics.md MC-5) ────
 
-iota.operator.define("delete", { after = "normal", apply = function(region)
+-- Gather each cursor's region text into the unnamed register `"`, normalizing a
+-- line-wise grab to bare line content so paste can re-add newlines.
+local function collect_register(ctx, regions)
+  local linewise = regions[1] and regions[1].linewise or false
+  local slots = {}
+  for i, r in ipairs(regions) do
+    local s = ctx.buffer:slice(r.from, r.to)
+    if linewise then s = (s:gsub("^\n", "")):gsub("\n$", "") end
+    slots[i] = s
+  end
+  iota.register.set('"', slots, linewise)
+end
+
+local function delete_edits(region)
   if region.from >= region.to then return {} end
   return { { op = "delete", start = region.from, ["end"] = region.to } }
-end })
-iota.operator.define("change", { after = "insert", apply = function(region)
-  if region.from >= region.to then return {} end
-  return { { op = "delete", start = region.from, ["end"] = region.to } }
-end })
+end
+
+-- ── Operators ───────────────────────────────────────────────────────────────
+-- delete/change also fill the register (vim's "delete is cut").
+
+iota.operator.define("delete", { after = "normal", collect = collect_register, apply = delete_edits })
+iota.operator.define("change", { after = "insert", collect = collect_register, apply = delete_edits })
+iota.operator.define("yank",   { after = "normal", collect = collect_register, apply = function() return {} end })
+
+-- Paste the unnamed register at each cursor. Slot i → cursor i when counts match
+-- (MC-5), else the slots are joined. Line-wise pastes open lines below (`p`) or
+-- above (`P`); char-wise inserts after (`p`) or at (`P`) the caret.
+function iota.op.paste(ctx, after)
+  local slots, linewise = iota.register.get('"')
+  if not slots or #slots == 0 then return end
+  local cursors = ctx.view:cursors()
+  local edits, carets = {}, {}
+  for i, cur in ipairs(cursors) do
+    local text = slots[i]
+    if text == nil or #slots ~= #cursors then
+      text = table.concat(slots, linewise and "\n" or "")
+    end
+    if linewise then
+      local line = ctx.buffer:byte_to_line(cur.head)
+      if not after then
+        local at = ctx.buffer:line_to_byte(line)
+        edits[#edits + 1] = { op = "insert", at = at, text = text .. "\n" }
+        carets[i] = at
+      elseif line + 1 < ctx.buffer:len_lines() then
+        local at = ctx.buffer:line_to_byte(line + 1)
+        edits[#edits + 1] = { op = "insert", at = at, text = text .. "\n" }
+        carets[i] = at
+      else
+        local at = ctx.buffer:len_bytes()
+        edits[#edits + 1] = { op = "insert", at = at, text = "\n" .. text }
+        carets[i] = at + 1
+      end
+    else
+      local at = after and (ctx.buffer:next_boundary(cur.head) or cur.head) or cur.head
+      edits[#edits + 1] = { op = "insert", at = at, text = text }
+      carets[i] = at
+    end
+  end
+  ctx.view:apply_operator(edits, carets)
+end
 
 -- ── States ──────────────────────────────────────────────────────────────────
 
@@ -125,6 +178,9 @@ iota.state.define("normal", {
     ["x"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:delete_forward() end end },
     ["d"] = { run = function(ctx) iota.op.enter(ctx, "delete") end },
     ["c"] = { run = function(ctx) iota.op.enter(ctx, "change") end },
+    ["y"] = { run = function(ctx) iota.op.enter(ctx, "yank") end },
+    ["p"] = { run = function(ctx) iota.op.paste(ctx, true) end },
+    ["P"] = { run = function(ctx) iota.op.paste(ctx, false) end },
     ["w"] = { run = function(ctx) iota.op.move(ctx, "w") end },
     ["b"] = { run = function(ctx) iota.op.move(ctx, "b") end },
     ["e"] = { run = function(ctx) iota.op.move(ctx, "e") end },
@@ -146,6 +202,7 @@ iota.state.define("operator-pending", {
     ["e"] = { run = function(ctx) iota.op.complete_motion(ctx, "e") end },
     ["d"] = { run = function(ctx) iota.op.complete_linewise(ctx) end },
     ["c"] = { run = function(ctx) iota.op.complete_linewise(ctx) end },
+    ["y"] = { run = function(ctx) iota.op.complete_linewise(ctx) end },
     ["i"] = { ["w"] = { run = function(ctx) iota.op.complete_textobject(ctx, "iw") end } },
     ["a"] = { ["w"] = { run = function(ctx) iota.op.complete_textobject(ctx, "aw") end } },
   },

@@ -269,7 +269,9 @@ subsystem (`DESIGN.md` §10) and is referenced, not specified, here.
 |-------|-------|-------|
 | **A — Lua-driven server** ✅ *(done 2026-06-30)* | The §2 inversion: `Editor` into the Lua runtime; `iota-server` depends on `iota-lua`; `feed_key`/`feed_text`/`feed_command` entry; baseline `insert`/`normal` states with self-insert fallback + base bindings (`C-s` save, arrows, backspace, enter, tab) defined in Lua; **`dispatch.rs` deleted**. Single-token bindings only (no trie depth yet). | ✅ Skeleton integration tests pass (type → render → save), now Lua-driven; a Lua config rebinds a key end-to-end (`iota-server` `lua_config_can_rebind_a_key`); keymap unit tests in `iota-lua/keymap.rs`. |
 | **B — Trie + states + counts + timeout** ✅ *(done 2026-06-30)* | Multi-token tries (`§5`); per-view pending state; priority resolution with `when`/fallthrough (`§6`); count accumulation; the ambiguity timeout (`§7`); `normal`/`insert` states with transitions. Registers deferred to C (they ride the operator grammar). | ✅ `dd` vs `d` (`iota-lua/keymap.rs`: `dd_deletes_a_line_but_d_alone_waits`); `timeout_flushes_pending_prefix` + `timeout_dispatches_shorter_binding`; `false_when_falls_through_to_base_map`; `count_prefix_repeats_a_motion` + `multi_digit_count`; `two_views_have_independent_pending`. Live: `2dd`, `3l`, normal-mode editing via the debug client `:esc`/`:key`. |
-| **C — Operators / motions / text objects** | `(cursor,count)->region` motions; operator-pending state; count composition; applied per cursor as one batch/undo node. Registers + yank and `.`-repeat split to **C-2**. | ✅ `dw`/`d$`/`dd`, `diw`/`daw`, `cw`→insert, `3dw` count composition, one-undo-node, multi-cursor `dl` batch (`iota-lua/keymap.rs`). Live: `dw`/`3dw`/`diw`/`cw`/`d$` via the debug client. |
+| **C — Operators / motions / text objects** | `(cursor,count)->region` motions; operator-pending state; count composition; applied per cursor as one batch/undo node. | ✅ `dw`/`d$`/`dd`, `diw`/`daw`, `cw`→insert, `3dw` count composition, one-undo-node, multi-cursor `dl` batch (`iota-lua/keymap.rs`). Live: `dw`/`3dw`/`diw`/`cw`/`d$`. |
+| **C-2 — Registers / yank / paste** ✅ *(done 2026-06-30)* | Server-global register store (multi-slot + linewise, MC-5); `y` operator; `d`/`c` also cut into the register; `p`/`P` paste. | ✅ `yw`+`p`, `dw`+`P`, `yy`+`p`, `dd`+`P` (`iota-lua/keymap.rs`); register round-trip (`register.rs`). Live: `yy`/`p`, `dw`/`P`. |
+| **C-3 — Repeat + selections** | `.`-repeat (semantic record incl. insert text); the Lua **selection API** (`anchor ≠ head` per cursor) + multi-cursor *creation* commands — the selection-first enabler for kakoune/helix and visual mode. | — |
 
 Recommended order is A → B → C: A is the keystone and independently valuable
 (skeleton becomes genuinely Lua-driven), and it de-risks B/C by proving the
@@ -335,10 +337,20 @@ implementation needed:
   trailing space (no `cw`→`ce` special-case) — both v1 simplifications the vim
   package refines. Char-boundary stepping is `buffer:next_boundary` /
   `prev_boundary` so motions never split a UTF-8 scalar.
-- **Deferred to Slice C-2:** the register subsystem + yank (`y`) and `.`-repeat
-  (the semantic-record replay). Multi-cursor *creation* commands (add-cursor,
-  cursor-per-match) are also still pending — `view:add_cursor` exists, but no
-  baseline binding produces multiple cursors yet (multiple-cursor doc §11).
+**As-built notes (Slice C-2).** Registers + yank/paste:
+
+- **The register store is a neutral core tool** (`iota-lua/register.rs`):
+  server-global, in `lua.app_data` (one VM per server), reached via
+  `iota.register.set/get`. A register holds per-cursor **slots** (MC-5) plus a
+  `linewise` flag. Only the unnamed register `"` is wired for now; named-register
+  selection (`"a`) is a later Lua-driven addition.
+- **`collect(ctx, regions)` hook** on the operator framework runs once on the
+  *pre-edit* regions, so `y` grabs text and `d`/`c` cut (vim's "delete is cut").
+  Multi-cursor yank stores N slots; paste maps slot-i→cursor-i, else joins.
+- **Deferred to Slice C-3:** `.`-repeat (needs insert-text capture), the Lua
+  **selection API** (`anchor ≠ head` per cursor) and multi-cursor *creation*
+  commands — the selection-first enabler for kakoune/helix and visual mode.
+  `view:add_cursor` exists; no baseline binding produces multiple cursors yet.
 
 ## 12. Open decisions / deferred
 

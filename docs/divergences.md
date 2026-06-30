@@ -206,8 +206,11 @@ the existing `Scheduler`.
       per-cursor batch in one `Editor::transact` (one undo node), realizing
       `docs/multiple-cursor-semantics.md` §4.1. `operator-pending` is a real
       per-view state; `d`/`c` + `w/b/e/h/l/0/$` + `iw/aw` + `dd`/`cc` linewise;
-      count composes (`3d2w`). Deferred to **Slice C-2**: registers + yank and
-      `.`-repeat, plus multi-cursor *creation* commands. See
+      count composes (`3d2w`).
+      Slice C-2: server-global register store (`iota-lua/register.rs`, multi-slot
+      + linewise, MC-5); `y` operator; `d`/`c` cut into the register via a
+      `collect` hook; `p`/`P` paste. Deferred to **Slice C-3**: `.`-repeat, the
+      Lua selection API + multi-cursor *creation* commands. See
       `docs/keymap-state-mode.md` §9, §11 and `docs/multiple-cursor-semantics.md`.
       **Paradigm neutrality** is now a standing constraint
       (`docs/keymap-state-mode.md` §13): the engine + defaults must let users

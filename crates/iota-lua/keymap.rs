@@ -456,6 +456,7 @@ mod tests {
 
         let runtime = LuaRuntime::new(editor).unwrap();
         ui::install(runtime.lua()).unwrap();
+        crate::register::install(runtime.lua()).unwrap();
         let scheduler = Arc::new(Scheduler::new(Handle::current()));
         let dispatcher = Dispatcher::new(scheduler);
         dispatcher.install(runtime.lua()).unwrap();
@@ -615,6 +616,58 @@ mod tests {
         assert_eq!(view_state(rt.lua(), v).unwrap(), "insert");
         key(&mut r, &rt, &mut d, v, "X"); // typed in insert
         assert_eq!(view_text(&rt, v), "Xbar");
+    }
+
+    #[tokio::test]
+    async fn yank_word_then_paste() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "alpha beta").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "y"); // yank
+        key(&mut r, &rt, &mut d, v, "w"); // ... a word → register has "alpha "
+        // Caret back at start; paste-after inserts after the first char.
+        key(&mut r, &rt, &mut d, v, "p");
+        assert_eq!(view_text(&rt, v), "aalpha lpha beta");
+    }
+
+    #[tokio::test]
+    async fn delete_is_a_cut_then_paste_restores() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "alpha beta").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "w"); // cut "alpha " → "beta"
+        assert_eq!(view_text(&rt, v), "beta");
+        key(&mut r, &rt, &mut d, v, "P"); // paste-before at caret
+        assert_eq!(view_text(&rt, v), "alpha beta");
+    }
+
+    #[tokio::test]
+    async fn linewise_yank_and_paste_opens_a_line_below() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "one\ntwo").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "k"); // to line 0 ("one")
+        key(&mut r, &rt, &mut d, v, "y");
+        key(&mut r, &rt, &mut d, v, "y"); // yy → register linewise "one"
+        key(&mut r, &rt, &mut d, v, "p"); // open "one" below line 0
+        assert_eq!(view_text(&rt, v), "one\none\ntwo");
+    }
+
+    #[tokio::test]
+    async fn dd_then_paste_round_trips_a_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "one\ntwo\nthree").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "k");
+        key(&mut r, &rt, &mut d, v, "k"); // line 0
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "d"); // cut "one" → "two\nthree"
+        assert_eq!(view_text(&rt, v), "two\nthree");
+        key(&mut r, &rt, &mut d, v, "P"); // paste the cut line above
+        assert_eq!(view_text(&rt, v), "one\ntwo\nthree");
     }
 
     #[tokio::test]

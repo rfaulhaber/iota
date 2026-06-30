@@ -28,7 +28,7 @@ use iota_lua::keymap::InputRouter;
 use iota_lua::runtime::LuaRuntime;
 use iota_lua::scheduler::Scheduler;
 use iota_lua::ui::{self, UiEffect, UiEffects};
-use iota_lua::keymap;
+use iota_lua::{keymap, register};
 use iota_protocol::{
     ClientNotification, ClientRequest, Disconnected, FromClient, FromServer, HelloResult, Incoming,
     KeyCode, KeyEvent, Modifiers, PROTOCOL_VERSION, ProtocolError, RequestId, ServerNotification,
@@ -72,6 +72,7 @@ impl Server {
 
         let runtime = LuaRuntime::new(Editor::new())?;
         ui::install(runtime.lua())?;
+        register::install(runtime.lua())?;
 
         let scheduler = Arc::new(Scheduler::new(background.handle().clone()));
         let dispatcher = Dispatcher::new(scheduler);
