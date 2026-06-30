@@ -1,0 +1,32 @@
+-- iota baseline: the minimal, neutral default keybindings (CLAUDE.md goal 5).
+--
+-- Enough to edit, navigate, and save — and nothing that picks a paradigm. It is
+-- modeless: a single `insert` state whose fallback self-inserts, basic motion
+-- keys, and save. No `normal` state, no `<esc>` mode switch — those belong to a
+-- package (runtime/vim, runtime/emacs, …) loaded on top (keymap-state-mode.md §13).
+
+iota.state.define("insert", {
+  cursor = "bar",
+  fallback = function(ctx)
+    if ctx.text and #ctx.text > 0 then
+      ctx.view:insert(ctx.text)
+    end
+  end,
+})
+
+iota.command.define("save", function(ctx)
+  local path = ctx.args and ctx.args[1]
+  iota.status(ctx.view:save(path))
+end)
+
+iota.keymap.base["<cr>"]    = { run = function(ctx) ctx.view:insert("\n") end }
+iota.keymap.base["<tab>"]   = { run = function(ctx) ctx.view:insert("\t") end }
+iota.keymap.base["<bs>"]    = { run = function(ctx) ctx.view:delete_backward() end }
+iota.keymap.base["<del>"]   = { run = function(ctx) ctx.view:delete_forward() end }
+iota.keymap.base["<left>"]  = { run = function(ctx) ctx.view:move("left") end }
+iota.keymap.base["<right>"] = { run = function(ctx) ctx.view:move("right") end }
+iota.keymap.base["<up>"]    = { run = function(ctx) ctx.view:move("up") end }
+iota.keymap.base["<down>"]  = { run = function(ctx) ctx.view:move("down") end }
+iota.keymap.base["<home>"]  = { run = function(ctx) ctx.view:move("line_start") end }
+iota.keymap.base["<end>"]   = { run = function(ctx) ctx.view:move("line_end") end }
+iota.keymap.base["C-s"]     = { run = "save" }

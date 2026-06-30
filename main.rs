@@ -20,6 +20,12 @@ fn main() {
 
     let server = thread::spawn(move || match Server::new() {
         Ok(server) => {
+            // The demo binary opts into the vim package so normal-mode editing
+            // (operators, `dd`, word motions) is reachable; the library default
+            // is paradigm-neutral. Eventually the user's init.lua chooses.
+            if let Err(err) = server.enable_vim_bindings() {
+                log::error!("failed to load vim bindings: {err}");
+            }
             if let Err(err) = server.run(server_transport) {
                 log::error!("server stopped: {err}");
             }

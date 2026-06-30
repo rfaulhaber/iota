@@ -37,15 +37,26 @@ use crate::view::ViewHandle;
 /// Default ambiguity-timeout window (§7). Configurable per [`InputRouter`].
 const DEFAULT_TIMEOUT_MS: u64 = 500;
 
-/// Install the `iota.state` / `iota.keymap` surface and the baseline states and
-/// bindings. Requires `iota`, `iota.command` (from
+/// Install the neutral keymap surface: the `iota.state`/`iota.keymap` registries
+/// and trie walk, the operator/motion/text-object framework, and the minimal
+/// modeless baseline (CLAUDE.md goal 5). **No paradigm is imposed** — `normal`
+/// mode, operators, etc. come from an opt-in package (see [`install_vim`]).
+///
+/// Requires `iota`, `iota.command` (from
 /// [`Dispatcher::install`](crate::command::Dispatcher::install)), and
 /// `iota.status` (from [`ui::install`](crate::ui::install)) to already exist.
 pub fn install(lua: &Lua) -> mlua::Result<()> {
-    lua.load(KEYMAP_SETUP).exec()?;
-    lua.load(BASE_CONFIG).exec()?;
-    lua.load(OPERATOR_CONFIG).exec()?;
+    lua.load(CORE_KEYMAP).exec()?;
+    lua.load(CORE_OPERATOR).exec()?;
+    lua.load(BASE).exec()?;
     Ok(())
+}
+
+/// Load the opt-in vim package: the `normal`/`operator-pending` states, WORD
+/// motions, text objects, `d`/`c` operators, and bindings — all over the neutral
+/// core. A sibling emacs/kakoune package would be loaded the same way instead.
+pub fn install_vim(lua: &Lua) -> mlua::Result<()> {
+    lua.load(VIM).exec()
 }
 
 /// Per-view pending input: the token sequence built so far, its parallel
@@ -416,329 +427,13 @@ fn command_def(lua: &Lua, name: &str) -> mlua::Result<Option<Function>> {
     Ok(as_function(defs.get(name)?))
 }
 
-/// The registry functions and the trie walk. Pure Lua so packages can override
-/// resolution (keymap design §6).
-const KEYMAP_SETUP: &str = r#"
-iota.state = iota.state or {}
-iota.state.__defs = iota.state.__defs or {}
-function iota.state.define(name, def)
-  assert(type(name) == "string", "state name must be a string")
-  assert(type(def) == "table", "state definition must be a table")
-  iota.state.__defs[name] = def
-end
-
-iota.keymap = iota.keymap or {}
-iota.keymap.base = iota.keymap.base or {}
-
--- Walk the candidate maps (the active state's keymap, then the base map) for the
--- full token sequence and report facts for the Rust router to act on:
---   run      = the complete binding at this node, resolved through `when`
---              fallthrough (highest-priority map whose predicate passes), or nil
---   more     = whether some candidate has a longer binding (a continuation)
---   fallback = the active state's fallback function, or nil
--- A node may carry both `run` and child tokens (an ambiguous prefix like `d`
--- vs `dd`): then `run` and `more` are both set and the router arms the timeout.
-function iota.keymap.walk(ctx, tokens)
-  local state = iota.state.__defs[ctx.state]
-  local candidates = {}
-  if state and state.keymaps then candidates[#candidates + 1] = state.keymaps end
-  candidates[#candidates + 1] = iota.keymap.base
-
-  local run, more = nil, false
-  for _, map in ipairs(candidates) do
-    local node = map
-    for _, tok in ipairs(tokens) do
-      if type(node) ~= "table" then node = nil break end
-      node = node[tok]
-      if node == nil then break end
-    end
-    if type(node) == "function" then
-      -- bare-function leaf binding: complete, no continuation
-      if run == nil then run = node end
-    elseif type(node) == "table" then
-      for k in pairs(node) do
-        if k ~= "run" and k ~= "when" and k ~= "desc" then more = true break end
-      end
-      if run == nil and node.run ~= nil then
-        local r, guard = node.run, node.when
-        if type(r) == "string" then r = iota.command.__defs[r] end
-        -- A `when` predicate selects; a false one falls through to the next
-        -- candidate map rather than swallowing the key.
-        if type(r) == "function" and (guard == nil or guard(ctx)) then run = r end
-      end
-    end
-  end
-  return { run = run, more = more, fallback = state and state.fallback or nil }
-end
-
--- Committed text bypasses key resolution and self-inserts as one batch (§3).
-function iota.keymap.commit_text(ctx)
-  if ctx.text and #ctx.text > 0 then
-    ctx.view:insert(ctx.text)
-  end
-end
-"#;
-
-/// The baseline states, commands, and default key bindings. Embedded stand-in
-/// for `runtime/base/*.lua` until config-file loading exists.
-const BASE_CONFIG: &str = r#"
-iota.state.define("insert", {
-  cursor = "bar",
-  fallback = function(ctx)
-    if ctx.text and #ctx.text > 0 then
-      ctx.view:insert(ctx.text)
-    end
-  end,
-})
-
-iota.state.define("normal", {
-  cursor = "block",
-  count = "prefix",
-  -- Unbound keys in normal do nothing (a real bell / which-key lands later).
-  fallback = function(_ctx) end,
-  keymaps = {
-    ["i"] = { run = function(ctx) ctx.view:set_state("insert") end },
-    ["h"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("left") end end },
-    ["l"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("right") end end },
-    ["j"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("down") end end },
-    ["k"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("up") end end },
-    ["0"] = { run = function(ctx) ctx.view:move("line_start") end },
-    ["$"] = { run = function(ctx) ctx.view:move("line_end") end },
-    ["x"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:delete_forward() end end },
-    -- `d`/`c` (operators), `w`/`b`/`e` (word motions), and the
-    -- `operator-pending` state are added by OPERATOR_CONFIG below.
-  },
-})
-
-iota.command.define("save", function(ctx)
-  local path = ctx.args and ctx.args[1]
-  iota.status(ctx.view:save(path))
-end)
-
-iota.keymap.base["<esc>"]   = { run = function(ctx) ctx.view:set_state("normal") end }
-iota.keymap.base["<cr>"]    = { run = function(ctx) ctx.view:insert("\n") end }
-iota.keymap.base["<tab>"]   = { run = function(ctx) ctx.view:insert("\t") end }
-iota.keymap.base["<bs>"]    = { run = function(ctx) ctx.view:delete_backward() end }
-iota.keymap.base["<del>"]   = { run = function(ctx) ctx.view:delete_forward() end }
-iota.keymap.base["<left>"]  = { run = function(ctx) ctx.view:move("left") end }
-iota.keymap.base["<right>"] = { run = function(ctx) ctx.view:move("right") end }
-iota.keymap.base["<up>"]    = { run = function(ctx) ctx.view:move("up") end }
-iota.keymap.base["<down>"]  = { run = function(ctx) ctx.view:move("down") end }
-iota.keymap.base["<home>"]  = { run = function(ctx) ctx.view:move("line_start") end }
-iota.keymap.base["<end>"]   = { run = function(ctx) ctx.view:move("line_end") end }
-iota.keymap.base["C-s"]     = { run = "save" }
-"#;
-
-/// The operator / motion / text-object framework (keymap design §9,
-/// `docs/multiple-cursor-semantics.md` §4). Operators are pure Lua functions
-/// returning edit *data*; the framework gathers per cursor and applies once via
-/// `view:apply_operator` (one undo node). WORD motions are whitespace-delimited
-/// for v1. Yank/registers and `.`-repeat are Slice C-2.
-const OPERATOR_CONFIG: &str = r#"
-iota.motion = iota.motion or {}
-iota.motion.__defs = iota.motion.__defs or {}
-function iota.motion.define(name, fn) iota.motion.__defs[name] = fn end
-
-iota.textobject = iota.textobject or {}
-iota.textobject.__defs = iota.textobject.__defs or {}
-function iota.textobject.define(name, fn) iota.textobject.__defs[name] = fn end
-
-iota.operator = iota.operator or {}
-iota.operator.__defs = iota.operator.__defs or {}
--- An operator is { apply = function(region, ctx) -> edits, after = state }.
-function iota.operator.define(name, def) iota.operator.__defs[name] = def end
-
-iota.op = iota.op or {}
-iota.op.__pending = iota.op.__pending or {}   -- view id -> { operator, after, count }
-
-local function is_space(buf, pos)
-  if pos < 0 or pos >= buf:len_bytes() then return false end
-  local c = buf:char_at(pos)
-  return c == " " or c == "\t" or c == "\n" or c == "\r"
-end
-
--- WORD motions (whitespace-delimited; real word classes are a later refinement).
-iota.motion.define("l", function(buf, head, count)
-  local pos = head
-  for _ = 1, count do pos = buf:next_boundary(pos) or pos end
-  return pos, false
-end)
-iota.motion.define("h", function(buf, head, count)
-  local pos = head
-  for _ = 1, count do pos = buf:prev_boundary(pos) or pos end
-  return pos, false
-end)
-iota.motion.define("0", function(buf, head, _count)
-  return buf:line_to_byte(buf:byte_to_line(head)), false
-end)
-iota.motion.define("$", function(buf, head, _count)
-  local line = buf:byte_to_line(head)
-  return buf:line_to_byte(line) + buf:line_content_len(line), false
-end)
-iota.motion.define("w", function(buf, head, count)
-  local pos, len = head, buf:len_bytes()
-  for _ = 1, count do
-    while pos < len and not is_space(buf, pos) do pos = buf:next_boundary(pos) or len end
-    while pos < len and is_space(buf, pos) do pos = buf:next_boundary(pos) or len end
-  end
-  return pos, false
-end)
-iota.motion.define("e", function(buf, head, count)
-  local pos, len = head, buf:len_bytes()
-  for _ = 1, count do
-    pos = buf:next_boundary(pos) or len
-    while pos < len and is_space(buf, pos) do pos = buf:next_boundary(pos) or len end
-    while pos < len do
-      local nb = buf:next_boundary(pos) or len
-      if nb >= len or is_space(buf, nb) then break end
-      pos = nb
-    end
-  end
-  return pos, true
-end)
-iota.motion.define("b", function(buf, head, count)
-  local pos = head
-  for _ = 1, count do
-    pos = buf:prev_boundary(pos) or 0
-    while pos > 0 and is_space(buf, pos) do pos = buf:prev_boundary(pos) or 0 end
-    while pos > 0 do
-      local pb = buf:prev_boundary(pos) or 0
-      if is_space(buf, pb) then break end
-      pos = pb
-    end
-  end
-  return pos, false
-end)
-
-iota.textobject.define("iw", function(buf, head)
-  local len, on_space = buf:len_bytes(), is_space(buf, head)
-  local from, to = head, head
-  while from > 0 do
-    local pb = buf:prev_boundary(from) or 0
-    if is_space(buf, pb) ~= on_space then break end
-    from = pb
-  end
-  while to < len and is_space(buf, to) == on_space do to = buf:next_boundary(to) or len end
-  return { from = from, to = to }
-end)
-iota.textobject.define("aw", function(buf, head)
-  local inner = iota.textobject.__defs.iw(buf, head)
-  local len, to = buf:len_bytes(), nil
-  to = inner.to
-  local added = false
-  while to < len and is_space(buf, to) do to = buf:next_boundary(to) or len; added = true end
-  if added then return { from = inner.from, to = to } end
-  local from = inner.from
-  while from > 0 do
-    local pb = buf:prev_boundary(from) or 0
-    if not is_space(buf, pb) then break end
-    from = pb
-  end
-  return { from = from, to = inner.to }
-end)
-
-iota.operator.define("delete", { after = "normal", apply = function(region)
-  if region.from >= region.to then return {} end
-  return { { op = "delete", start = region.from, ["end"] = region.to } }
-end })
-iota.operator.define("change", { after = "insert", apply = function(region)
-  if region.from >= region.to then return {} end
-  return { { op = "delete", start = region.from, ["end"] = region.to } }
-end })
-
--- Gather `region_fn` per cursor, run the pending operator, apply as one batch.
-function iota.op.complete(ctx, region_fn)
-  local pending = iota.op.__pending[ctx.view:id()]
-  if not pending then return end
-  local count = (pending.count or 1) * (ctx.count or 1)
-  local edits, carets = {}, {}
-  for i, cur in ipairs(ctx.view:cursors()) do
-    local region = region_fn(ctx.buffer, cur, count)
-    carets[i] = region.from
-    for _, e in ipairs(pending.operator(region, ctx)) do edits[#edits + 1] = e end
-  end
-  ctx.view:apply_operator(edits, carets)
-  iota.op.__pending[ctx.view:id()] = nil
-  ctx.view:set_state(pending.after or "normal")
-end
-
-function iota.op.complete_motion(ctx, motion_name)
-  iota.op.complete(ctx, function(buf, cur, count)
-    local to, inclusive = iota.motion.__defs[motion_name](buf, cur.head, count)
-    local lo, hi = math.min(cur.head, to), math.max(cur.head, to)
-    if inclusive and hi < buf:len_bytes() then hi = buf:next_boundary(hi) or hi end
-    return { from = lo, to = hi }
-  end)
-end
-
-function iota.op.complete_textobject(ctx, name)
-  iota.op.complete(ctx, function(buf, cur, _count)
-    return iota.textobject.__defs[name](buf, cur.head)
-  end)
-end
-
--- The doubled operator key (`dd`, `cc`): linewise over `count` lines.
-function iota.op.complete_linewise(ctx)
-  iota.op.complete(ctx, function(buf, cur, count)
-    local line = buf:byte_to_line(cur.head)
-    local from = buf:line_to_byte(line)
-    local last = line + count
-    if last < buf:len_lines() then
-      return { from = from, to = buf:line_to_byte(last) }
-    end
-    if from > 0 then from = from - 1 end
-    return { from = from, to = buf:len_bytes() }
-  end)
-end
-
-function iota.op.enter(ctx, op_name)
-  local op = iota.operator.__defs[op_name]
-  iota.op.__pending[ctx.view:id()] = { operator = op.apply, after = op.after, count = ctx.count }
-  ctx.view:set_state("operator-pending")
-end
-
-function iota.op.cancel(ctx)
-  iota.op.__pending[ctx.view:id()] = nil
-  ctx.view:set_state("normal")
-end
-
--- Plain (non-operator) movement: collapse every cursor to the motion target.
-function iota.op.move(ctx, motion_name)
-  local targets = {}
-  for i, cur in ipairs(ctx.view:cursors()) do
-    targets[i] = (iota.motion.__defs[motion_name](ctx.buffer, cur.head, ctx.count or 1))
-  end
-  ctx.view:apply_operator({}, targets)
-end
-
-iota.state.define("operator-pending", {
-  cursor = "underline",
-  count = "prefix",
-  fallback = function(_ctx) end,
-  keymaps = {
-    ["<esc>"] = { run = function(ctx) iota.op.cancel(ctx) end },
-    ["h"] = { run = function(ctx) iota.op.complete_motion(ctx, "h") end },
-    ["l"] = { run = function(ctx) iota.op.complete_motion(ctx, "l") end },
-    ["0"] = { run = function(ctx) iota.op.complete_motion(ctx, "0") end },
-    ["$"] = { run = function(ctx) iota.op.complete_motion(ctx, "$") end },
-    ["w"] = { run = function(ctx) iota.op.complete_motion(ctx, "w") end },
-    ["b"] = { run = function(ctx) iota.op.complete_motion(ctx, "b") end },
-    ["e"] = { run = function(ctx) iota.op.complete_motion(ctx, "e") end },
-    ["d"] = { run = function(ctx) iota.op.complete_linewise(ctx) end },
-    ["c"] = { run = function(ctx) iota.op.complete_linewise(ctx) end },
-    ["i"] = { ["w"] = { run = function(ctx) iota.op.complete_textobject(ctx, "iw") end } },
-    ["a"] = { ["w"] = { run = function(ctx) iota.op.complete_textobject(ctx, "aw") end } },
-  },
-})
-
--- Wire operators and word motions into the baseline normal state.
-local n = iota.state.__defs.normal.keymaps
-n["d"] = { run = function(ctx) iota.op.enter(ctx, "delete") end }
-n["c"] = { run = function(ctx) iota.op.enter(ctx, "change") end }
-n["w"] = { run = function(ctx) iota.op.move(ctx, "w") end }
-n["b"] = { run = function(ctx) iota.op.move(ctx, "b") end }
-n["e"] = { run = function(ctx) iota.op.move(ctx, "e") end }
-"#;
+// The standard Lua, authored as real `.lua` files under `runtime/` and embedded
+// at compile time (keymap-state-mode.md §13): `core` is the neutral toolbox,
+// `base` the minimal modeless default, `vim` an opt-in paradigm package.
+const CORE_KEYMAP: &str = include_str!("../../runtime/core/keymap.lua");
+const CORE_OPERATOR: &str = include_str!("../../runtime/core/operator.lua");
+const BASE: &str = include_str!("../../runtime/base/init.lua");
+const VIM: &str = include_str!("../../runtime/vim/init.lua");
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -765,6 +460,9 @@ mod tests {
         let dispatcher = Dispatcher::new(scheduler);
         dispatcher.install(runtime.lua()).unwrap();
         install(runtime.lua()).unwrap();
+        // Most tests exercise the vim package (normal mode, operators), so load
+        // it; `baseline_default_is_neutral` builds its own neutral runtime.
+        install_vim(runtime.lua()).unwrap();
 
         (runtime, dispatcher, InputRouter::new(), view)
     }
@@ -795,6 +493,36 @@ mod tests {
         router
             .feed_key(runtime.lua(), dispatcher, view, token, text)
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn baseline_default_is_neutral() {
+        // The library default (install, no package) imposes no paradigm: a
+        // modeless `insert` state exists, but `normal`/operators do not (§13).
+        let runtime = LuaRuntime::new(Editor::new()).unwrap();
+        ui::install(runtime.lua()).unwrap();
+        let dispatcher = Dispatcher::new(Arc::new(Scheduler::new(Handle::current())));
+        dispatcher.install(runtime.lua()).unwrap();
+        install(runtime.lua()).unwrap();
+
+        assert!(
+            runtime
+                .eval::<bool>(r#"return iota.state.__defs.insert ~= nil"#)
+                .unwrap(),
+            "baseline should define the modeless insert state"
+        );
+        assert!(
+            runtime
+                .eval::<bool>(r#"return iota.state.__defs.normal == nil"#)
+                .unwrap(),
+            "baseline must NOT define a normal mode (that is the vim package)"
+        );
+        assert!(
+            runtime
+                .eval::<bool>(r#"return iota.operator.__defs.delete == nil"#)
+                .unwrap(),
+            "baseline must NOT define operators (that is the vim package)"
+        );
     }
 
     #[tokio::test]

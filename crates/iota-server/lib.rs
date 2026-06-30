@@ -92,6 +92,13 @@ impl Server {
         self.runtime.exec(code).map_err(ServerError::from)
     }
 
+    /// Load the opt-in vim keybinding package over the neutral baseline. The
+    /// library default is paradigm-neutral (keymap design §13); a client/binary
+    /// (or eventually the user's `init.lua`) chooses which package to load.
+    pub fn enable_vim_bindings(&self) -> Result<(), ServerError> {
+        keymap::install_vim(self.runtime.lua()).map_err(ServerError::from)
+    }
+
     /// Drive one connection until the client leaves, asks to quit, or the
     /// transport disconnects.
     ///

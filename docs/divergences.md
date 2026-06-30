@@ -213,9 +213,12 @@ the existing `Scheduler`.
       (`docs/keymap-state-mode.md` §13): the engine + defaults must let users
       build vim/emacs/kakoune/helix keymaps without patching Rust and without a
       strong default preference. Fixed: per-state `timeout = false` (emacs
-      prefixes never expire). Tracked deviations: the default install still
-      imposes a vim-ish normal mode (move it to an opt-in `vim` package; shrink
-      `base` to neutral), no Lua selection API yet (blocks selection-first
+      prefixes never expire); and the **vim-in-default** deviation — the standard
+      Lua is now real `.lua` files under `runtime/` (embedded via `include_str!`)
+      split `core` (neutral toolbox) / `base` (minimal modeless default) / `vim`
+      (opt-in package); `keymap::install` is provably neutral
+      (`baseline_default_is_neutral`), the demo binary opts into vim. Remaining
+      tracked deviations: no Lua selection API yet (blocks selection-first
       kakoune/helix), and register/`C-g` must stay Lua-driven (C-2).
 - [ ] The D6 undo-boundary `undo.boundary()` primitive now has its prerequisite
       (a dispatcher); implement the per-command + coalescing + idle policy.

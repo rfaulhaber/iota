@@ -1,0 +1,64 @@
+-- iota standard library (core): the state + keymap registries and the trie walk.
+--
+-- This is the neutral resolution mechanism (keymap-state-mode.md §6, §13). It
+-- defines *how* keys resolve against tries; it imposes no paradigm. Packages
+-- (vim, emacs, …) supply states, keymaps, and fallbacks over it.
+
+iota.state = iota.state or {}
+iota.state.__defs = iota.state.__defs or {}
+function iota.state.define(name, def)
+  assert(type(name) == "string", "state name must be a string")
+  assert(type(def) == "table", "state definition must be a table")
+  iota.state.__defs[name] = def
+end
+
+iota.keymap = iota.keymap or {}
+iota.keymap.base = iota.keymap.base or {}
+
+-- Walk the candidate maps (the active state's keymap, then the base map) for the
+-- full token sequence and report facts for the Rust router to act on:
+--   run      = the complete binding at this node, resolved through `when`
+--              fallthrough (highest-priority map whose predicate passes), or nil
+--   more     = whether some candidate has a longer binding (a continuation)
+--   fallback = the active state's fallback function, or nil
+-- A node may carry both `run` and child tokens (an ambiguous prefix like `d`
+-- vs `dd`): then `run` and `more` are both set and the router arms the timeout.
+function iota.keymap.walk(ctx, tokens)
+  local state = iota.state.__defs[ctx.state]
+  local candidates = {}
+  if state and state.keymaps then candidates[#candidates + 1] = state.keymaps end
+  candidates[#candidates + 1] = iota.keymap.base
+
+  local run, more = nil, false
+  for _, map in ipairs(candidates) do
+    local node = map
+    for _, tok in ipairs(tokens) do
+      if type(node) ~= "table" then node = nil break end
+      node = node[tok]
+      if node == nil then break end
+    end
+    if type(node) == "function" then
+      -- bare-function leaf binding: complete, no continuation
+      if run == nil then run = node end
+    elseif type(node) == "table" then
+      for k in pairs(node) do
+        if k ~= "run" and k ~= "when" and k ~= "desc" then more = true break end
+      end
+      if run == nil and node.run ~= nil then
+        local r, guard = node.run, node.when
+        if type(r) == "string" then r = iota.command.__defs[r] end
+        -- A `when` predicate selects; a false one falls through to the next
+        -- candidate map rather than swallowing the key.
+        if type(r) == "function" and (guard == nil or guard(ctx)) then run = r end
+      end
+    end
+  end
+  return { run = run, more = more, fallback = state and state.fallback or nil }
+end
+
+-- Committed text bypasses key resolution and self-inserts as one batch (§3).
+function iota.keymap.commit_text(ctx)
+  if ctx.text and #ctx.text > 0 then
+    ctx.view:insert(ctx.text)
+  end
+end

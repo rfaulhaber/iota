@@ -45,24 +45,10 @@ pub enum Dispatch {
 }
 
 /// The Lua setup installed into the `iota` global: the command registry and the
-/// async shims that turn a yield into an effect descriptor.
-const SETUP_LUA: &str = r#"
-iota.command = iota.command or {}
-iota.command.__defs = iota.command.__defs or {}
-function iota.command.define(name, fn)
-  assert(type(name) == "string", "command name must be a string")
-  assert(type(fn) == "function", "command body must be a function")
-  iota.command.__defs[name] = fn
-end
-
-iota.async = iota.async or {}
-function iota.async.sleep(ms)
-  return coroutine.yield({ __effect = "sleep", ms = ms })
-end
-function iota.async.echo(text)
-  return coroutine.yield({ __effect = "echo", text = text })
-end
-"#;
+/// async shims that turn a yield into an effect descriptor. Authored as a real
+/// `.lua` file and embedded at compile time so the binary stays self-contained
+/// (keymap-state-mode.md §13.x packaging).
+const SETUP_LUA: &str = include_str!("../../runtime/core/command.lua");
 
 /// A value handed back to a parked coroutine when its effect completes.
 enum ResumeValue {

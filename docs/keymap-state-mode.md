@@ -419,3 +419,31 @@ A state opts out of the ambiguity timeout with `timeout = false` (emacs-style
 prefixes that wait forever) or sets `timeout = <ms>`; the default is the
 router's. `InputRouter::feed_key` reads it via `state_timeout`. This removed the
 one neutrality deviation that actually *blocked* a paradigm (emacs `C-x …`).
+
+### 13.5 Standard-library packaging (as-built, 2026-06-30)
+
+The standard Lua is **authored as real `.lua` files under `runtime/` and
+embedded at compile time** (`include_str!`). This gives Lua tooling
+(highlighting, lint, the stdlib reads like the extensions it teaches) while
+keeping a single self-contained binary and zero-fs tests. Disk/`runtimepath`
+loading — for *user-installed* packages and `init.lua` — is a later, separate
+concern (package management is post-1.0).
+
+The files realize the §13.1 boundary physically:
+
+```
+runtime/
+  core/   command.lua  keymap.lua  operator.lua   -- neutral toolbox (always)
+  base/   init.lua                                 -- minimal modeless default (always)
+  vim/    init.lua                                 -- verb→object package (opt-in)
+```
+
+- `iota-lua`: `Dispatcher::install` loads `core/command.lua`; `keymap::install`
+  loads `core/keymap.lua` + `core/operator.lua` + `base/init.lua` (all neutral);
+  `keymap::install_vim` loads `vim/init.lua`.
+- The **library default is now provably neutral** — `baseline_default_is_neutral`
+  asserts the default defines `insert` but neither `normal` nor any operator.
+- The **demo binary** (`Server::enable_vim_bindings`, called from `main.rs`)
+  opts into vim so normal-mode editing is reachable; that is a product choice of
+  the binary, not the library. An emacs/kakoune package is a sibling
+  `runtime/<name>/` loaded the same way.
