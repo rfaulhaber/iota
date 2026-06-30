@@ -48,6 +48,33 @@ impl BufferHandle {
     }
 }
 
+/// The next character boundary after `offset`, or `None` at end of buffer.
+fn next_char_boundary(buffer: &iota_core::buffer::Buffer, offset: usize) -> Option<usize> {
+    if offset >= buffer.len_bytes() {
+        return None;
+    }
+    match buffer.char_at(offset) {
+        Ok(c) => Some(offset + c.len_utf8()),
+        // A newline (or any char `char_at` can't classify): step one byte.
+        Err(_) => Some(offset + 1),
+    }
+}
+
+/// The previous character boundary before `offset`, or `None` at offset 0.
+fn prev_char_boundary(buffer: &iota_core::buffer::Buffer, offset: usize) -> Option<usize> {
+    if offset == 0 {
+        return None;
+    }
+    let line = buffer.byte_to_line(offset).ok()?;
+    let line_start = buffer.line_to_byte(line).ok()?;
+    if offset == line_start {
+        return Some(offset - 1);
+    }
+    let prefix = buffer.slice(line_start, offset).ok()?;
+    let last = prefix.chars().next_back()?;
+    Some(offset - last.len_utf8())
+}
+
 impl UserData for BufferHandle {
     fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("insert", |lua, this, (offset, text): (usize, String)| {
@@ -84,6 +111,16 @@ impl UserData for BufferHandle {
 
         methods.add_method("char_at", |lua, this, offset: usize| {
             this.with_buffer(lua, |buf| Ok(buf.char_at(offset).to_lua()?.to_string()))
+        });
+
+        // Character-boundary stepping, for Lua motions that must walk the text
+        // without splitting a UTF-8 scalar. `nil` at the buffer's ends.
+        methods.add_method("next_boundary", |lua, this, offset: usize| {
+            this.with_buffer(lua, |buf| Ok(next_char_boundary(buf, offset)))
+        });
+
+        methods.add_method("prev_boundary", |lua, this, offset: usize| {
+            this.with_buffer(lua, |buf| Ok(prev_char_boundary(buf, offset)))
         });
 
         methods.add_method("line", |lua, this, idx: usize| {

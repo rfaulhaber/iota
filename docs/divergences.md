@@ -200,9 +200,15 @@ the existing `Scheduler`.
       `iota.keymap.walk` does the multi-token trie walk with `when`/fallthrough.
       Timeout is a `recv_deadline` deadline + re-walk, **not** the §7
       scheduler/generation timer (the sync loop can't be woken by a background
-      timer; re-walking removes the staleness problem). Registers and
-      operators/motions/text objects remain for **Slice C** — see
-      `docs/keymap-state-mode.md` §9, §11.
+      timer; re-walking removes the staleness problem).
+      Slice C core: operators/motions/text objects. Operators are pure Lua
+      returning edit data; `view:apply_operator(edits, carets)` applies the
+      per-cursor batch in one `Editor::transact` (one undo node), realizing
+      `docs/multiple-cursor-semantics.md` §4.1. `operator-pending` is a real
+      per-view state; `d`/`c` + `w/b/e/h/l/0/$` + `iw/aw` + `dd`/`cc` linewise;
+      count composes (`3d2w`). Deferred to **Slice C-2**: registers + yank and
+      `.`-repeat, plus multi-cursor *creation* commands. See
+      `docs/keymap-state-mode.md` §9, §11 and `docs/multiple-cursor-semantics.md`.
 - [ ] The D6 undo-boundary `undo.boundary()` primitive now has its prerequisite
       (a dispatcher); implement the per-command + coalescing + idle policy.
 

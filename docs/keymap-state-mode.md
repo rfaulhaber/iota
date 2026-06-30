@@ -269,7 +269,7 @@ subsystem (`DESIGN.md` §10) and is referenced, not specified, here.
 |-------|-------|-------|
 | **A — Lua-driven server** ✅ *(done 2026-06-30)* | The §2 inversion: `Editor` into the Lua runtime; `iota-server` depends on `iota-lua`; `feed_key`/`feed_text`/`feed_command` entry; baseline `insert`/`normal` states with self-insert fallback + base bindings (`C-s` save, arrows, backspace, enter, tab) defined in Lua; **`dispatch.rs` deleted**. Single-token bindings only (no trie depth yet). | ✅ Skeleton integration tests pass (type → render → save), now Lua-driven; a Lua config rebinds a key end-to-end (`iota-server` `lua_config_can_rebind_a_key`); keymap unit tests in `iota-lua/keymap.rs`. |
 | **B — Trie + states + counts + timeout** ✅ *(done 2026-06-30)* | Multi-token tries (`§5`); per-view pending state; priority resolution with `when`/fallthrough (`§6`); count accumulation; the ambiguity timeout (`§7`); `normal`/`insert` states with transitions. Registers deferred to C (they ride the operator grammar). | ✅ `dd` vs `d` (`iota-lua/keymap.rs`: `dd_deletes_a_line_but_d_alone_waits`); `timeout_flushes_pending_prefix` + `timeout_dispatches_shorter_binding`; `false_when_falls_through_to_base_map`; `count_prefix_repeats_a_motion` + `multi_digit_count`; `two_views_have_independent_pending`. Live: `2dd`, `3l`, normal-mode editing via the debug client `:esc`/`:key`. |
-| **C — Operators / motions / text objects** | `(cursor,count)->region` motions; operator-pending; count composition; `.`-repeat as semantic record (`§9`); applied per cursor. | `d2w`, `ciw`, `.` repeat across cursors; multi-cursor operator via §3.4. |
+| **C — Operators / motions / text objects** | `(cursor,count)->region` motions; operator-pending state; count composition; applied per cursor as one batch/undo node. Registers + yank and `.`-repeat split to **C-2**. | ✅ `dw`/`d$`/`dd`, `diw`/`daw`, `cw`→insert, `3dw` count composition, one-undo-node, multi-cursor `dl` batch (`iota-lua/keymap.rs`). Live: `dw`/`3dw`/`diw`/`cw`/`d$` via the debug client. |
 
 Recommended order is A → B → C: A is the keystone and independently valuable
 (skeleton becomes genuinely Lua-driven), and it de-risks B/C by proving the
@@ -311,10 +311,34 @@ implementation needed:
   returns `{ run, more, fallback }`; the Rust router owns the dispatch / wait /
   flush policy (the "Rust owns the cross-keystroke machine" half of §6). `step`
   in §6 is this `walk`.
-- **Baseline `normal` bindings** (`h/j/k/l`, `0`/`$`, `x`, `i`, `dd`) and the
-  `dd`-as-`delete_line` builtin are interim — the vim package replaces them with
-  real operators in Slice C. `<esc>` enters normal from any state; `i` returns
-  to insert.
+- **Baseline `normal` bindings** (`h/j/k/l`, `0`/`$`, `x`, `i`) are interim; the
+  vim package owns the real set later. `<esc>` enters normal from any state; `i`
+  returns to insert.
+
+**As-built notes (Slice C core).** Operators/motions/text objects, per
+`docs/multiple-cursor-semantics.md`:
+
+- **Operators are pure Lua returning edit *data*; application is one Rust
+  primitive.** `view:apply_operator(edits, carets)` collapses each cursor to its
+  caret (before-coords) then applies the whole batch in one `Editor::transact`
+  — one undo node, no Lua running inside the editor borrow (the borrow
+  constraint forbids it). This realizes multi-cursor §4.1 "gather per cursor,
+  apply once." `apply_operator` with empty edits is the plain-move path (no undo
+  node).
+- **Operator-pending is a real per-view state** (`operator-pending`, cursor =
+  underline, count = prefix). `d`/`c` enter it; the pending operator is held in
+  a Lua `iota.op.__pending` slot keyed by `view:id()` (a new opaque stable
+  per-view id). The doubled key (`dd`/`cc`) is linewise; `<esc>` cancels.
+- **Count composes** operator-count × motion-count (`3d2w` = 6) by multiplying
+  `pending.count` by `ctx.count` at completion.
+- **WORD motions are whitespace-delimited** (`w/b/e`), and `cw` deletes the
+  trailing space (no `cw`→`ce` special-case) — both v1 simplifications the vim
+  package refines. Char-boundary stepping is `buffer:next_boundary` /
+  `prev_boundary` so motions never split a UTF-8 scalar.
+- **Deferred to Slice C-2:** the register subsystem + yank (`y`) and `.`-repeat
+  (the semantic-record replay). Multi-cursor *creation* commands (add-cursor,
+  cursor-per-match) are also still pending — `view:add_cursor` exists, but no
+  baseline binding produces multiple cursors yet (multiple-cursor doc §11).
 
 ## 12. Open decisions / deferred
 

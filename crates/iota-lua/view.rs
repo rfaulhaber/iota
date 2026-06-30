@@ -17,7 +17,8 @@ use iota_core::edit::EditOp;
 use iota_core::editor::Editor;
 use iota_core::encoding;
 use iota_core::view::ViewId;
-use mlua::UserData;
+use mlua::{Table, UserData};
+use slotmap::Key;
 
 /// A handle to one view, scoped to the editor in `lua.app_data`.
 #[derive(Debug, Clone, Copy)]
@@ -124,6 +125,88 @@ impl UserData for ViewHandle {
             })
         });
 
+        // ── Multi-cursor surface (Slice C) ───────────────────────────
+
+        // A stable per-view identity for Lua to key transient state on (e.g.
+        // the operator-pending slot). Opaque; only equality/identity matters.
+        methods.add_method("id", |_lua, this, ()| Ok(this.id.data().as_ffi()));
+
+        methods.add_method("cursor_count", |lua, this, ()| {
+            Self::with_editor(lua, |editor| {
+                let view = editor.view(this.id).ok_or_else(view_closed)?;
+                Ok(view.cursor_count())
+            })
+        });
+
+        // The cursor set in display order, each as `{ anchor, head }` byte
+        // offsets — the logical "before" snapshot motions/operators read (§3).
+        methods.add_method("cursors", |lua, this, ()| {
+            let editor = lua
+                .app_data_ref::<Editor>()
+                .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+            let view = editor.view(this.id).ok_or_else(view_closed)?;
+            let buffer = editor.buffer(view.buffer_id()).ok_or_else(view_closed)?;
+            let cursors = lua.create_table()?;
+            for (i, resolved) in view.resolved_cursors(buffer).iter().enumerate() {
+                let entry = lua.create_table()?;
+                entry.set("anchor", resolved.anchor)?;
+                entry.set("head", resolved.head)?;
+                cursors.set(i + 1, entry)?;
+            }
+            Ok(cursors)
+        });
+
+        methods.add_method("add_cursor", |lua, this, offset: usize| {
+            Self::with_editor_mut(lua, |editor| {
+                let (view, buffer) = editor
+                    .view_and_buffer_mut(this.id)
+                    .ok_or_else(view_closed)?;
+                view.add_cursor(buffer, offset).map_err(mlua::Error::external)?;
+                view.normalize(buffer);
+                Ok(())
+            })
+        });
+
+        methods.add_method("collapse_cursors", |lua, this, ()| {
+            Self::with_editor_mut(lua, |editor| {
+                let (view, buffer) = editor
+                    .view_and_buffer_mut(this.id)
+                    .ok_or_else(view_closed)?;
+                view.collapse_to_primary(buffer);
+                Ok(())
+            })
+        });
+
+        // The operator primitive (multiple-cursor-semantics.md §4.1, §5.2):
+        // collapse each cursor `i` to `carets[i]` (before-coords), then apply
+        // `edits` as one batch — all inside one `transact`, so it is a single
+        // undo node and the carets ride the marks to their post-edit positions.
+        // Empty `edits` is a pure multi-cursor move (no undo node). `carets`
+        // must have one entry per cursor, in display order.
+        methods.add_method(
+            "apply_operator",
+            |lua, this, (edits, carets): (Table, Table)| {
+                let ops = parse_edit_ops(&edits)?;
+                let targets = parse_offsets(&carets)?;
+                Self::with_editor_mut(lua, |editor| {
+                    editor
+                        .transact(this.id, |view, buffer| {
+                            for (i, &target) in targets.iter().enumerate() {
+                                if let Some(cursor) = view.get(i) {
+                                    cursor.move_to(buffer, target)?;
+                                }
+                            }
+                            if !ops.is_empty() {
+                                buffer.apply(&ops)?;
+                            }
+                            view.normalize(buffer);
+                            Ok(())
+                        })
+                        .map_err(mlua::Error::external)
+                })
+            },
+        );
+
         methods.add_method("move", |lua, this, direction: String| {
             let motion = Motion::parse(&direction)
                 .ok_or_else(|| mlua::Error::external(format!("unknown motion: {direction}")))?;
@@ -152,6 +235,38 @@ impl UserData for ViewHandle {
 
 fn view_closed() -> mlua::Error {
     mlua::Error::external("view closed")
+}
+
+/// Parse a Lua array of edit tables (`{ op="insert", at, text }` /
+/// `{ op="delete", start, end }`) into [`EditOp`]s for [`apply_operator`].
+fn parse_edit_ops(edits: &Table) -> mlua::Result<Vec<EditOp>> {
+    let mut ops = Vec::new();
+    for entry in edits.clone().sequence_values::<Table>() {
+        let entry = entry?;
+        let op: String = entry.get("op")?;
+        match op.as_str() {
+            "insert" => ops.push(EditOp::Insert {
+                at: entry.get("at")?,
+                text: entry.get("text")?,
+            }),
+            "delete" => ops.push(EditOp::Delete {
+                range: entry.get::<usize>("start")?..entry.get::<usize>("end")?,
+            }),
+            other => {
+                return Err(mlua::Error::external(format!("unknown edit op: {other}")));
+            }
+        }
+    }
+    Ok(ops)
+}
+
+/// Parse a Lua array of byte offsets.
+fn parse_offsets(offsets: &Table) -> mlua::Result<Vec<usize>> {
+    let mut parsed = Vec::new();
+    for offset in offsets.clone().sequence_values::<usize>() {
+        parsed.push(offset?);
+    }
+    Ok(parsed)
 }
 
 // ── Motions ──────────────────────────────────────────────────────────

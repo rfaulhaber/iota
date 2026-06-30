@@ -44,6 +44,7 @@ const DEFAULT_TIMEOUT_MS: u64 = 500;
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.load(KEYMAP_SETUP).exec()?;
     lua.load(BASE_CONFIG).exec()?;
+    lua.load(OPERATOR_CONFIG).exec()?;
     Ok(())
 }
 
@@ -485,11 +486,8 @@ iota.state.define("normal", {
     ["0"] = { run = function(ctx) ctx.view:move("line_start") end },
     ["$"] = { run = function(ctx) ctx.view:move("line_end") end },
     ["x"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:delete_forward() end end },
-    -- An ambiguous prefix: `d` waits (timeout flushes to a no-op), `dd` deletes
-    -- `count` lines. The vim package will replace this with a real operator.
-    ["d"] = {
-      ["d"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:delete_line() end end },
-    },
+    -- `d`/`c` (operators), `w`/`b`/`e` (word motions), and the
+    -- `operator-pending` state are added by OPERATOR_CONFIG below.
   },
 })
 
@@ -510,6 +508,217 @@ iota.keymap.base["<down>"]  = { run = function(ctx) ctx.view:move("down") end }
 iota.keymap.base["<home>"]  = { run = function(ctx) ctx.view:move("line_start") end }
 iota.keymap.base["<end>"]   = { run = function(ctx) ctx.view:move("line_end") end }
 iota.keymap.base["C-s"]     = { run = "save" }
+"#;
+
+/// The operator / motion / text-object framework (keymap design §9,
+/// `docs/multiple-cursor-semantics.md` §4). Operators are pure Lua functions
+/// returning edit *data*; the framework gathers per cursor and applies once via
+/// `view:apply_operator` (one undo node). WORD motions are whitespace-delimited
+/// for v1. Yank/registers and `.`-repeat are Slice C-2.
+const OPERATOR_CONFIG: &str = r#"
+iota.motion = iota.motion or {}
+iota.motion.__defs = iota.motion.__defs or {}
+function iota.motion.define(name, fn) iota.motion.__defs[name] = fn end
+
+iota.textobject = iota.textobject or {}
+iota.textobject.__defs = iota.textobject.__defs or {}
+function iota.textobject.define(name, fn) iota.textobject.__defs[name] = fn end
+
+iota.operator = iota.operator or {}
+iota.operator.__defs = iota.operator.__defs or {}
+-- An operator is { apply = function(region, ctx) -> edits, after = state }.
+function iota.operator.define(name, def) iota.operator.__defs[name] = def end
+
+iota.op = iota.op or {}
+iota.op.__pending = iota.op.__pending or {}   -- view id -> { operator, after, count }
+
+local function is_space(buf, pos)
+  if pos < 0 or pos >= buf:len_bytes() then return false end
+  local c = buf:char_at(pos)
+  return c == " " or c == "\t" or c == "\n" or c == "\r"
+end
+
+-- WORD motions (whitespace-delimited; real word classes are a later refinement).
+iota.motion.define("l", function(buf, head, count)
+  local pos = head
+  for _ = 1, count do pos = buf:next_boundary(pos) or pos end
+  return pos, false
+end)
+iota.motion.define("h", function(buf, head, count)
+  local pos = head
+  for _ = 1, count do pos = buf:prev_boundary(pos) or pos end
+  return pos, false
+end)
+iota.motion.define("0", function(buf, head, _count)
+  return buf:line_to_byte(buf:byte_to_line(head)), false
+end)
+iota.motion.define("$", function(buf, head, _count)
+  local line = buf:byte_to_line(head)
+  return buf:line_to_byte(line) + buf:line_content_len(line), false
+end)
+iota.motion.define("w", function(buf, head, count)
+  local pos, len = head, buf:len_bytes()
+  for _ = 1, count do
+    while pos < len and not is_space(buf, pos) do pos = buf:next_boundary(pos) or len end
+    while pos < len and is_space(buf, pos) do pos = buf:next_boundary(pos) or len end
+  end
+  return pos, false
+end)
+iota.motion.define("e", function(buf, head, count)
+  local pos, len = head, buf:len_bytes()
+  for _ = 1, count do
+    pos = buf:next_boundary(pos) or len
+    while pos < len and is_space(buf, pos) do pos = buf:next_boundary(pos) or len end
+    while pos < len do
+      local nb = buf:next_boundary(pos) or len
+      if nb >= len or is_space(buf, nb) then break end
+      pos = nb
+    end
+  end
+  return pos, true
+end)
+iota.motion.define("b", function(buf, head, count)
+  local pos = head
+  for _ = 1, count do
+    pos = buf:prev_boundary(pos) or 0
+    while pos > 0 and is_space(buf, pos) do pos = buf:prev_boundary(pos) or 0 end
+    while pos > 0 do
+      local pb = buf:prev_boundary(pos) or 0
+      if is_space(buf, pb) then break end
+      pos = pb
+    end
+  end
+  return pos, false
+end)
+
+iota.textobject.define("iw", function(buf, head)
+  local len, on_space = buf:len_bytes(), is_space(buf, head)
+  local from, to = head, head
+  while from > 0 do
+    local pb = buf:prev_boundary(from) or 0
+    if is_space(buf, pb) ~= on_space then break end
+    from = pb
+  end
+  while to < len and is_space(buf, to) == on_space do to = buf:next_boundary(to) or len end
+  return { from = from, to = to }
+end)
+iota.textobject.define("aw", function(buf, head)
+  local inner = iota.textobject.__defs.iw(buf, head)
+  local len, to = buf:len_bytes(), nil
+  to = inner.to
+  local added = false
+  while to < len and is_space(buf, to) do to = buf:next_boundary(to) or len; added = true end
+  if added then return { from = inner.from, to = to } end
+  local from = inner.from
+  while from > 0 do
+    local pb = buf:prev_boundary(from) or 0
+    if not is_space(buf, pb) then break end
+    from = pb
+  end
+  return { from = from, to = inner.to }
+end)
+
+iota.operator.define("delete", { after = "normal", apply = function(region)
+  if region.from >= region.to then return {} end
+  return { { op = "delete", start = region.from, ["end"] = region.to } }
+end })
+iota.operator.define("change", { after = "insert", apply = function(region)
+  if region.from >= region.to then return {} end
+  return { { op = "delete", start = region.from, ["end"] = region.to } }
+end })
+
+-- Gather `region_fn` per cursor, run the pending operator, apply as one batch.
+function iota.op.complete(ctx, region_fn)
+  local pending = iota.op.__pending[ctx.view:id()]
+  if not pending then return end
+  local count = (pending.count or 1) * (ctx.count or 1)
+  local edits, carets = {}, {}
+  for i, cur in ipairs(ctx.view:cursors()) do
+    local region = region_fn(ctx.buffer, cur, count)
+    carets[i] = region.from
+    for _, e in ipairs(pending.operator(region, ctx)) do edits[#edits + 1] = e end
+  end
+  ctx.view:apply_operator(edits, carets)
+  iota.op.__pending[ctx.view:id()] = nil
+  ctx.view:set_state(pending.after or "normal")
+end
+
+function iota.op.complete_motion(ctx, motion_name)
+  iota.op.complete(ctx, function(buf, cur, count)
+    local to, inclusive = iota.motion.__defs[motion_name](buf, cur.head, count)
+    local lo, hi = math.min(cur.head, to), math.max(cur.head, to)
+    if inclusive and hi < buf:len_bytes() then hi = buf:next_boundary(hi) or hi end
+    return { from = lo, to = hi }
+  end)
+end
+
+function iota.op.complete_textobject(ctx, name)
+  iota.op.complete(ctx, function(buf, cur, _count)
+    return iota.textobject.__defs[name](buf, cur.head)
+  end)
+end
+
+-- The doubled operator key (`dd`, `cc`): linewise over `count` lines.
+function iota.op.complete_linewise(ctx)
+  iota.op.complete(ctx, function(buf, cur, count)
+    local line = buf:byte_to_line(cur.head)
+    local from = buf:line_to_byte(line)
+    local last = line + count
+    if last < buf:len_lines() then
+      return { from = from, to = buf:line_to_byte(last) }
+    end
+    if from > 0 then from = from - 1 end
+    return { from = from, to = buf:len_bytes() }
+  end)
+end
+
+function iota.op.enter(ctx, op_name)
+  local op = iota.operator.__defs[op_name]
+  iota.op.__pending[ctx.view:id()] = { operator = op.apply, after = op.after, count = ctx.count }
+  ctx.view:set_state("operator-pending")
+end
+
+function iota.op.cancel(ctx)
+  iota.op.__pending[ctx.view:id()] = nil
+  ctx.view:set_state("normal")
+end
+
+-- Plain (non-operator) movement: collapse every cursor to the motion target.
+function iota.op.move(ctx, motion_name)
+  local targets = {}
+  for i, cur in ipairs(ctx.view:cursors()) do
+    targets[i] = (iota.motion.__defs[motion_name](ctx.buffer, cur.head, ctx.count or 1))
+  end
+  ctx.view:apply_operator({}, targets)
+end
+
+iota.state.define("operator-pending", {
+  cursor = "underline",
+  count = "prefix",
+  fallback = function(_ctx) end,
+  keymaps = {
+    ["<esc>"] = { run = function(ctx) iota.op.cancel(ctx) end },
+    ["h"] = { run = function(ctx) iota.op.complete_motion(ctx, "h") end },
+    ["l"] = { run = function(ctx) iota.op.complete_motion(ctx, "l") end },
+    ["0"] = { run = function(ctx) iota.op.complete_motion(ctx, "0") end },
+    ["$"] = { run = function(ctx) iota.op.complete_motion(ctx, "$") end },
+    ["w"] = { run = function(ctx) iota.op.complete_motion(ctx, "w") end },
+    ["b"] = { run = function(ctx) iota.op.complete_motion(ctx, "b") end },
+    ["e"] = { run = function(ctx) iota.op.complete_motion(ctx, "e") end },
+    ["d"] = { run = function(ctx) iota.op.complete_linewise(ctx) end },
+    ["c"] = { run = function(ctx) iota.op.complete_linewise(ctx) end },
+    ["i"] = { ["w"] = { run = function(ctx) iota.op.complete_textobject(ctx, "iw") end } },
+    ["a"] = { ["w"] = { run = function(ctx) iota.op.complete_textobject(ctx, "aw") end } },
+  },
+})
+
+-- Wire operators and word motions into the baseline normal state.
+local n = iota.state.__defs.normal.keymaps
+n["d"] = { run = function(ctx) iota.op.enter(ctx, "delete") end }
+n["c"] = { run = function(ctx) iota.op.enter(ctx, "change") end }
+n["w"] = { run = function(ctx) iota.op.move(ctx, "w") end }
+n["b"] = { run = function(ctx) iota.op.move(ctx, "b") end }
+n["e"] = { run = function(ctx) iota.op.move(ctx, "e") end }
 "#;
 
 #[cfg(test)]
@@ -586,7 +795,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dd_deletes_a_line_but_d_alone_waits() {
+    async fn d_enters_operator_pending_then_dd_deletes_a_line() {
         let (rt, mut d, mut r, v) = setup();
         r.feed_text(rt.lua(), &mut d, v, "one\ntwo\nthree").unwrap();
         set_state(&rt, v, "normal");
@@ -594,16 +803,111 @@ mod tests {
         key(&mut r, &rt, &mut d, v, "k");
         key(&mut r, &rt, &mut d, v, "k");
 
-        // First `d`: ambiguous prefix — nothing happens yet, pending + armed.
+        // `d` enters operator-pending (a state change, not an InputRouter prefix).
         key(&mut r, &rt, &mut d, v, "d");
-        assert!(r.has_pending(v));
-        assert!(r.next_deadline().is_some());
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "operator-pending");
         assert_eq!(view_text(&rt, v), "one\ntwo\nthree");
 
-        // Second `d`: completes `dd`.
+        // The doubled `d` is linewise delete.
         key(&mut r, &rt, &mut d, v, "d");
-        assert!(!r.has_pending(v));
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
         assert_eq!(view_text(&rt, v), "two\nthree");
+    }
+
+    #[tokio::test]
+    async fn dw_deletes_a_word_and_d_dollar_to_end_of_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "alpha beta gamma").unwrap();
+        set_state(&rt, v, "normal");
+        // Caret is at end after typing; go to line start.
+        key(&mut r, &rt, &mut d, v, "0");
+        // dw removes "alpha " (word + trailing space, WORD motion).
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "w");
+        assert_eq!(view_text(&rt, v), "beta gamma");
+        // d$ removes to end of line from the start.
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "$");
+        assert_eq!(view_text(&rt, v), "");
+    }
+
+    #[tokio::test]
+    async fn count_composes_across_operator_and_motion() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "a b c d e f g").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        // 3dw → delete 3 WORDs ("a b c " → leaves "d e f g").
+        key(&mut r, &rt, &mut d, v, "3");
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "w");
+        assert_eq!(view_text(&rt, v), "d e f g");
+    }
+
+    #[tokio::test]
+    async fn diw_deletes_inner_word() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "foo bar baz").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "w"); // caret at "bar"
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "i");
+        key(&mut r, &rt, &mut d, v, "w");
+        assert_eq!(view_text(&rt, v), "foo  baz"); // inner word gone, spaces kept
+    }
+
+    #[tokio::test]
+    async fn change_deletes_then_enters_insert() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "foo bar").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "c");
+        key(&mut r, &rt, &mut d, v, "w"); // change first WORD
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "insert");
+        key(&mut r, &rt, &mut d, v, "X"); // typed in insert
+        assert_eq!(view_text(&rt, v), "Xbar");
+    }
+
+    #[tokio::test]
+    async fn operator_is_one_undo_node() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "alpha beta gamma").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "w");
+        assert_eq!(view_text(&rt, v), "beta gamma");
+        // One undo restores the whole word-delete.
+        {
+            let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+            assert!(editor.undo(v).unwrap());
+        }
+        assert_eq!(view_text(&rt, v), "alpha beta gamma");
+    }
+
+    #[tokio::test]
+    async fn operator_applies_to_every_cursor_in_one_batch() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "foo bar").unwrap();
+        set_state(&rt, v, "normal");
+        // Two cursors: one at the start of each word.
+        {
+            let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+            let (view, buffer) = editor.view_and_buffer_mut(v).unwrap();
+            view.primary().move_to(buffer, 0).unwrap();
+            view.add_cursor(buffer, 4).unwrap();
+        }
+        // `dl` deletes one char at each cursor, as a single batch / undo node.
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "l");
+        assert_eq!(view_text(&rt, v), "oo ar");
+        {
+            let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+            assert!(editor.undo(v).unwrap());
+        }
+        assert_eq!(view_text(&rt, v), "foo bar");
     }
 
     #[tokio::test]
@@ -716,11 +1020,19 @@ mod tests {
             let buffer = editor.view(v1).unwrap().buffer_id();
             editor.open_view(buffer).unwrap()
         };
-        set_state(&rt, v1, "normal");
-        set_state(&rt, v2, "normal");
+        // A state with a genuine multi-token trie prefix (`g` → `gg`).
+        runtime_define(
+            &rt,
+            r#"iota.state.define("nav", {
+                 fallback = function(_ctx) end,
+                 keymaps = { ["g"] = { ["g"] = { run = function() end } } },
+               })"#,
+        );
+        set_state(&rt, v1, "nav");
+        set_state(&rt, v2, "nav");
 
-        // v1 starts a `d` prefix; v2 is untouched.
-        key(&mut r, &rt, &mut d, v1, "d");
+        // v1 starts a `g` prefix (InputRouter pending); v2 is untouched.
+        key(&mut r, &rt, &mut d, v1, "g");
         assert!(r.has_pending(v1));
         assert!(!r.has_pending(v2));
     }

@@ -88,10 +88,16 @@ remaining toward a *real* skeleton: damaged-line deltas.
    tokens + counts + ambiguity timeout; =iota.keymap.walk= multi-token trie
    with =when=/fallthrough; =normal=/=insert= transitions; timeout via
    =recv_deadline= + re-walk (not the §7 scheduler/generation timer).
-9. NEXT: keymap Slice C (operators/motions/text objects, registers, =.=-repeat)
-   — needs =docs/multiple-cursor-semantics.md=; =E_STALE= positions; the D6
-   =undo.boundary()= policy. Then minimal damaged-line =ViewDelta= emission and
-   the golden-message corpus.
+9. [DONE 2026-06-30] keymap **Slice C core**: operators/motions/text objects.
+   Pure-Lua operators returning edit data; =view:apply_operator= applies the
+   per-cursor batch as one undo node (multiple-cursor-semantics.md §4.1);
+   =operator-pending= state; =d=/=c=, =w/b/e/h/l/0/$=, =iw/aw=, =dd=/=cc=, count
+   composition (=3d2w=). Multi-cursor batch tested. Wrote
+   =docs/multiple-cursor-semantics.md= first.
+10. NEXT: keymap **Slice C-2** — registers + yank (=y=) and =.=-repeat (semantic
+    record), plus multi-cursor *creation* commands (add-cursor / cursor-per-
+    match). Then =E_STALE= positions; the D6 =undo.boundary()= policy; minimal
+    damaged-line =ViewDelta= emission and the golden-message corpus.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
