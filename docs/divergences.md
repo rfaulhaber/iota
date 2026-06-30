@@ -23,9 +23,19 @@ cheapest to resolve now, before more code stacks on top.
 - 175 passing tests, clippy-clean under workspace lints, builds on edition 2024
   with `mlua` `lua54`.
 
+> **Update 2026-06-30:** the walking skeleton now exists (see below). The
+> snapshot above describes the 2026-06-28 audit state and is kept for context.
+
 The Phase 1 **walking skeleton** (protocol → debug client → dispatch loop →
-view) does **not** exist. The work done is the bottom layer of the
-architecture, not a vertical slice.
+view) did **not** exist at audit time. It does now: `iota-protocol` carries the
+message catalog + `ViewDelta` + an in-process transport; `iota-client` is a
+`Client` with a per-view state cache; `iota-server` runs a synchronous
+`serve(editor, transport)` loop translating wire ids ↔ core ids and applying
+input through `Editor::edit` (D6); `iota-debug-client` is a crude line REPL; and
+the root `iota` binary wires both ends in-process. `cargo run` lets you type
+into a buffer, watch it render through the protocol, move the caret, and save —
+decision #17's milestone. Input interpretation is a hardcoded Rust placeholder
+for the Lua dispatcher (D7).
 
 ## Decisions
 
@@ -188,7 +198,16 @@ converts everything to `mlua::Error::external` (always raises; stringly typed).
       not depend on `iota-core`.
 - [x] Removed obsolete `todo.org` (the superseded v1 plan) and the root-crate
       `add()`/hello-world template cruft; rewrote the template README.
-- [ ] `iota-client` and `iota-debug-client` crates do not exist yet (Phase 1).
+- [x] `iota-client` and `iota-debug-client` crates now exist (2026-06-30), plus
+      the `iota-protocol` transport seam and the `iota-server` serve loop; the
+      root `iota` binary hosts the in-process skeleton. Boundary check passes
+      (clients depend only on protocol/client, verified literally and via
+      `cargo tree`).
+- [ ] Server emits full `ViewSnapshot`s per input; minimal damaged-line
+      `ViewDelta`s (DESIGN §6.3) and the small-delta golden invariant are a
+      Phase 5 optimization. The client cache already applies both.
+- [ ] Skeleton sync point is "block until the next `ViewSnapshot`"; replace with
+      versioned-state sync when the server goes async (D7/Phase 4).
 - [ ] Property-based tests (buffer/undo/marks), the `#[ignore]`d two-workspace
       settings test, and the golden-message corpus are all absent (Phase 1).
 - [ ] Consider making the workspace **virtual** (no root package). Deferred:

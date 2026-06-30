@@ -308,10 +308,23 @@ dependencies = [
 name = "iota"
 version = "0.1.0"
 dependencies = [
- "camino",
  "env_logger",
  "fs-err",
+ "iota-client",
+ "iota-core",
+ "iota-debug-client",
+ "iota-protocol",
+ "iota-server",
  "log",
+ "tempfile",
+]
+
+[[package]]
+name = "iota-client"
+version = "0.1.0"
+dependencies = [
+ "iota-protocol",
+ "thiserror",
 ]
 
 [[package]]
@@ -327,6 +340,14 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "iota-debug-client"
+version = "0.1.0"
+dependencies = [
+ "iota-client",
+ "iota-protocol",
 ]
 
 [[package]]
@@ -350,6 +371,7 @@ dependencies = [
 name = "iota-protocol"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-channel",
  "rmp-serde",
  "serde",
  "thiserror",
@@ -358,6 +380,13 @@ dependencies = [
 [[package]]
 name = "iota-server"
 version = "0.1.0"
+dependencies = [
+ "camino",
+ "fs-err",
+ "iota-core",
+ "iota-protocol",
+ "log",
+]
 
 [[package]]
 name = "iota-tui"

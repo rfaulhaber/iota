@@ -1,0 +1,212 @@
+//! `iota-debug-client`: a deliberately crude, line-oriented client.
+//!
+//! Its purpose (Protocol Discipline Rule 4) is to force the protocol to exist
+//! and make the editor *visibly usable* from Phase 1 — not to be pretty. It is
+//! throwaway code, exempt from rendering polish, but it still goes through the
+//! real [`Client`] and protocol: it depends only on `iota-protocol` and
+//! `iota-client`, never on the server or core.
+//!
+//! Each input line is either editor text (inserted at the caret) or a `:`
+//! command. After anything that reaches the server it blocks for the re-render
+//! and reprints the view.
+
+use std::io::{self, BufRead, Write};
+
+use iota_client::Client;
+use iota_protocol::{KeyCode, KeyEvent, Modifiers};
+
+/// Run the REPL until the user quits, the input ends, or the server shuts down.
+pub fn run<R: BufRead, W: Write>(
+    client: &mut Client,
+    mut input: R,
+    mut output: W,
+) -> io::Result<()> {
+    render(client, &mut output)?;
+
+    let mut line = String::new();
+    loop {
+        write!(output, "\niota> ")?;
+        output.flush()?;
+
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            let _ = client.goodbye();
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\n', '\r']);
+
+        match interpret(trimmed) {
+            Action::Quit => {
+                let _ = client.goodbye();
+                break;
+            }
+            Action::Help => {
+                write_help(&mut output)?;
+                continue;
+            }
+            Action::Refresh => {
+                render(client, &mut output)?;
+                continue;
+            }
+            Action::Unknown(command) => {
+                writeln!(output, "unknown command: :{command} (try :h)")?;
+                continue;
+            }
+            Action::Insert(text) => {
+                if client.send_text(text).is_err() {
+                    break;
+                }
+            }
+            Action::Key(key) => {
+                if client.send_key(key).is_err() {
+                    break;
+                }
+            }
+            Action::Save(path) => {
+                let args: Vec<String> = path.into_iter().collect();
+                if client.execute_command("save", args).is_err() {
+                    break;
+                }
+            }
+        }
+
+        // Everything above this point that reached the server is answered with
+        // at least a re-render; block for it so the screen reflects the result.
+        if client.tick().is_err() {
+            break;
+        }
+        if !client.is_running() {
+            writeln!(output, "server shut down")?;
+            break;
+        }
+        render(client, &mut output)?;
+    }
+
+    writeln!(output, "bye")?;
+    Ok(())
+}
+
+/// What an input line means.
+enum Action {
+    Quit,
+    Help,
+    /// Reprint the cached view without contacting the server.
+    Refresh,
+    Insert(String),
+    Key(KeyEvent),
+    /// `:w [path]` — save, optionally setting the path first.
+    Save(Option<String>),
+    Unknown(String),
+}
+
+fn interpret(line: &str) -> Action {
+    if line.is_empty() {
+        return Action::Refresh;
+    }
+    let Some(rest) = line.strip_prefix(':') else {
+        return Action::Insert(line.to_owned());
+    };
+
+    let mut parts = rest.split_whitespace();
+    let command = parts.next().unwrap_or("");
+    match command {
+        "q" | "quit" => Action::Quit,
+        "h" | "help" => Action::Help,
+        "w" | "write" | "save" => Action::Save(parts.next().map(str::to_owned)),
+        "left" => key(KeyCode::Left),
+        "right" => key(KeyCode::Right),
+        "up" => key(KeyCode::Up),
+        "down" => key(KeyCode::Down),
+        "home" => key(KeyCode::Home),
+        "end" => key(KeyCode::End),
+        "bs" | "backspace" => key(KeyCode::Backspace),
+        "del" | "delete" => key(KeyCode::Delete),
+        "enter" | "nl" => key(KeyCode::Enter),
+        other => Action::Unknown(other.to_owned()),
+    }
+}
+
+fn key(code: KeyCode) -> Action {
+    Action::Key(KeyEvent::new(code, Modifiers::NONE))
+}
+
+fn render<W: Write>(client: &Client, output: &mut W) -> io::Result<()> {
+    let version = client.protocol_version();
+    writeln!(
+        output,
+        "── {} · protocol {}.{} ──",
+        client.server_name(),
+        version.major,
+        version.minor
+    )?;
+
+    if let Some((_, view)) = client.primary_view() {
+        let cursor = view.primary_cursor();
+        if view.lines.is_empty() {
+            writeln!(output, "(empty buffer)")?;
+        }
+        for (&line, spans) in &view.lines {
+            let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+            let marker = if cursor.is_some_and(|c| c.line == line) {
+                '>'
+            } else {
+                ' '
+            };
+            writeln!(output, "{marker}{line:>3} │ {text}")?;
+        }
+        if let Some(c) = cursor {
+            writeln!(output, "    caret: line {}, col {}", c.line, c.column)?;
+        }
+    } else {
+        writeln!(output, "(no view)")?;
+    }
+
+    if !client.status().is_empty() {
+        writeln!(output, "status: {}", client.status())?;
+    }
+    if !client.message().is_empty() {
+        writeln!(output, "message: {}", client.message())?;
+    }
+    Ok(())
+}
+
+fn write_help<W: Write>(output: &mut W) -> io::Result<()> {
+    writeln!(output, "commands:")?;
+    writeln!(output, "  <text>          insert text at the caret")?;
+    writeln!(output, "  (empty line)    reprint the view")?;
+    writeln!(output, "  :w [path]       save (optionally set the path)")?;
+    writeln!(output, "  :q              quit")?;
+    writeln!(output, "  :h              this help")?;
+    writeln!(
+        output,
+        "  :left :right :up :down :home :end   move the caret"
+    )?;
+    writeln!(output, "  :bs :del :enter move/edit by key")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_line_inserts() {
+        assert!(matches!(interpret("hello"), Action::Insert(t) if t == "hello"));
+    }
+
+    #[test]
+    fn colon_commands_parse() {
+        assert!(matches!(interpret(":q"), Action::Quit));
+        assert!(matches!(interpret(""), Action::Refresh));
+        assert!(matches!(interpret(":w out.txt"), Action::Save(Some(p)) if p == "out.txt"));
+        assert!(matches!(interpret(":w"), Action::Save(None)));
+        assert!(matches!(
+            interpret(":left"),
+            Action::Key(KeyEvent {
+                code: KeyCode::Left,
+                ..
+            })
+        ));
+        assert!(matches!(interpret(":bogus"), Action::Unknown(c) if c == "bogus"));
+    }
+}

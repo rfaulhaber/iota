@@ -48,14 +48,21 @@ byte offsets* (DECIDED 2026-06-28: refactor the core to byte offsets).
   *boundary policy* still needs the Lua dispatcher (D6 tail / D7 — one
   transaction = one step for now); scheduler is a generic job spawner, not the
   yield-demotion command model (D7); Lua error convention not followed (D8).
-- MISSING: protocol skeleton; debug client; =iota-client= /
-  =iota-debug-client= crates; =ClientConn= (deferred to Phase 4); the
-  golden-message corpus.
+- MISSING: minimal damaged-line =ViewDelta= emission (server sends full
+  snapshots for now); =ClientConn= / socket transport (deferred to Phase 4);
+  the golden-message corpus; the Lua dispatcher (input is a hardcoded Rust
+  placeholder, D7).
 
-** Walking-skeleton milestone: NOT MET (data model now ready for it)
-"Type into iota and save through the protocol via the debug client" still needs
-the protocol + client + dispatch loop. But the data-model spine it sits on
-(=DESIGN.md= §2–3: buffers, views, cursors-as-marks, workspaces) now exists.
+** Walking-skeleton milestone: MET (2026-06-30)
+"Type into iota, watch it render through the protocol via the debug client, move
+the caret, and save" now works end-to-end via =cargo run=. The seam:
+=iota-protocol= (catalog + =ViewDelta= + in-process transport), =iota-client=
+(=Client= + per-view state cache), =iota-server= (=serve= loop, wire↔core id
+translation, placeholder dispatch through =Editor::edit=, snapshot render),
+=iota-debug-client= (crude line REPL), wired in-process by the root =iota=
+binary. Headless coverage in =tests/skeleton.rs=. Remaining toward a *real*
+skeleton: the Lua dispatcher (D7), Lua error convention (D8), and damaged-line
+deltas.
 
 ** Recommended sequence out of the current state
 1. [DONE] D1 byte offsets; D2 =TextStore=; D3 batch =apply= + version.
@@ -63,10 +70,12 @@ the protocol + client + dispatch loop. But the data-model spine it sits on
 3. [DONE] D6: undo recording wired into =apply=; acting-view cursor state on
    nodes; =Editor::transact=/=undo=/=redo=. (Boundary *policy* still pending —
    it rides on the dispatcher, so it lands with D7.)
-4. NEXT: protocol skeleton + debug client + dispatch loop → the actual
-   walking skeleton (where D7 yield-demotion and D8 error convention naturally
-   land, and where the D6 undo-boundary policy gets its =undo.boundary()=
-   primitive).
+4. [DONE 2026-06-30] Protocol seam + transport + =iota-client= +
+   =iota-debug-client= + root binary → the walking skeleton runs.
+5. NEXT: the Lua dispatcher (D7) — fresh coroutine per command, yield demotion
+   — replacing the hardcoded Rust input placeholder; the Lua error convention
+   (D8); and the D6 undo-boundary =undo.boundary()= primitive. Then minimal
+   damaged-line =ViewDelta= emission and the golden-message corpus.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

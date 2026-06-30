@@ -1,0 +1,378 @@
+//! `iota-client`: the shared client-side transport wrapper and state cache.
+//!
+//! A [`Client`] owns one connection's [`ClientTransport`], performs the `Hello`
+//! handshake, and maintains a read model of what the server has rendered — a
+//! per-view [`ViewState`] updated from `ViewSnapshot`/`ViewDelta` notifications.
+//! Concrete clients (the debug client, the TUI) drive input and render the
+//! cache; they never interpret editor semantics, which live on the server.
+//!
+//! Per Protocol Discipline (Rule 2), this crate depends only on `iota-protocol`.
+
+use std::collections::BTreeMap;
+
+use iota_protocol::{
+    ClientNotification, ClientRequest, ClientResponse, ClientTransport, CursorMarker, Disconnected,
+    FromClient, FromServer, KeyEvent, PROTOCOL_VERSION, ProtocolError, ProtocolVersion, RequestId,
+    ServerNotification, ServerRequest, ServerResponse, StyledSpan, ViewDelta, ViewId, ViewSnapshot,
+};
+
+/// Something went wrong talking to the server.
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("transport disconnected")]
+    Disconnected,
+    #[error("server rejected the handshake: {0}")]
+    Rejected(ProtocolError),
+    #[error("protocol violation: {0}")]
+    Protocol(&'static str),
+}
+
+impl From<Disconnected> for ClientError {
+    fn from(_: Disconnected) -> Self {
+        ClientError::Disconnected
+    }
+}
+
+/// The client's read model of one view, rebuilt from server render messages.
+#[derive(Debug, Clone, Default)]
+pub struct ViewState {
+    /// The buffer version this state reflects.
+    pub version: u64,
+    /// Logical index of the topmost visible line.
+    pub top_line: u64,
+    /// Visible lines by logical index (a sparse map; deltas patch individual
+    /// entries, snapshots replace the set).
+    pub lines: BTreeMap<u64, Vec<StyledSpan>>,
+    /// The view's cursor set as of the last render.
+    pub cursors: Vec<CursorMarker>,
+}
+
+impl ViewState {
+    fn apply_snapshot(&mut self, snapshot: ViewSnapshot) {
+        self.version = snapshot.version;
+        self.top_line = snapshot.top_line;
+        self.lines = snapshot
+            .lines
+            .into_iter()
+            .map(|line| (line.line, line.spans))
+            .collect();
+        self.cursors = snapshot.cursors;
+    }
+
+    fn apply_delta(&mut self, delta: ViewDelta) {
+        self.version = delta.version;
+        if let Some(scroll) = delta.scroll {
+            self.top_line = self.top_line.saturating_add_signed(scroll);
+        }
+        for line in delta.lines {
+            self.lines.insert(line.line, line.spans);
+        }
+        self.cursors = delta.cursors;
+    }
+
+    /// The plain text of a line (its span texts concatenated), or empty.
+    pub fn line_text(&self, line: u64) -> String {
+        self.lines
+            .get(&line)
+            .map(|spans| spans.iter().map(|span| span.text.as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The primary cursor, if the view has one.
+    pub fn primary_cursor(&self) -> Option<CursorMarker> {
+        self.cursors
+            .iter()
+            .find(|cursor| cursor.primary)
+            .or_else(|| self.cursors.first())
+            .copied()
+    }
+}
+
+/// A connection to an iota server, with a cached view of rendered state.
+#[derive(Debug)]
+pub struct Client {
+    transport: ClientTransport,
+    next_request_id: u64,
+    server_name: String,
+    negotiated: ProtocolVersion,
+    views: BTreeMap<ViewId, ViewState>,
+    view_order: Vec<ViewId>,
+    status: String,
+    message: String,
+    running: bool,
+}
+
+impl Client {
+    /// Connect over `transport`, performing the `Hello` handshake.
+    ///
+    /// Blocks until the server's `HelloResult` arrives, applying any render
+    /// notifications received in the meantime, then drains whatever initial
+    /// state is already waiting so the first render shows content.
+    pub fn connect(transport: ClientTransport, client_name: &str) -> Result<Self, ClientError> {
+        let mut client = Client {
+            transport,
+            next_request_id: 0,
+            server_name: String::new(),
+            negotiated: PROTOCOL_VERSION,
+            views: BTreeMap::new(),
+            view_order: Vec::new(),
+            status: String::new(),
+            message: String::new(),
+            running: true,
+        };
+
+        let id = client.alloc_request_id();
+        client.transport.send(FromClient::Request {
+            id,
+            request: ClientRequest::Hello {
+                client_name: client_name.to_owned(),
+                version: PROTOCOL_VERSION,
+            },
+        })?;
+
+        loop {
+            match client.transport.recv()? {
+                FromServer::Response { id: rid, result } if rid == id => match result {
+                    Ok(ServerResponse::Hello(hello)) => {
+                        client.server_name = hello.server_name;
+                        client.negotiated = hello.version;
+                        break;
+                    }
+                    Ok(_) => return Err(ClientError::Protocol("expected Hello response")),
+                    Err(err) => return Err(ClientError::Rejected(err)),
+                },
+                other => client.process(other)?,
+            }
+        }
+
+        // Consume through the server's initial snapshot so the channel is empty
+        // and the first render shows content.
+        client.pump_until_snapshot()?;
+        Ok(client)
+    }
+
+    fn alloc_request_id(&mut self) -> RequestId {
+        let id = RequestId(self.next_request_id);
+        self.next_request_id += 1;
+        id
+    }
+
+    // ── Outbound input ───────────────────────────────────────────────
+
+    /// Send a key event for the server to interpret.
+    pub fn send_key(&self, key: KeyEvent) -> Result<(), ClientError> {
+        self.notify(ClientNotification::Key(key))
+    }
+
+    /// Send committed text (paste / IME / a typed line).
+    pub fn send_text(&self, text: impl Into<String>) -> Result<(), ClientError> {
+        self.notify(ClientNotification::TextInput { text: text.into() })
+    }
+
+    /// Invoke a named command server-side.
+    pub fn execute_command(
+        &self,
+        command: impl Into<String>,
+        args: Vec<String>,
+    ) -> Result<(), ClientError> {
+        self.notify(ClientNotification::ExecuteCommand {
+            command: command.into(),
+            args,
+        })
+    }
+
+    /// Tell the server this client is leaving.
+    pub fn goodbye(&self) -> Result<(), ClientError> {
+        self.notify(ClientNotification::Goodbye)
+    }
+
+    fn notify(&self, notification: ClientNotification) -> Result<(), ClientError> {
+        self.transport
+            .send(FromClient::Notification(notification))?;
+        Ok(())
+    }
+
+    // ── Inbound pump ─────────────────────────────────────────────────
+
+    /// Block until the server's terminal render for the last input arrives,
+    /// processing any messages (status, style table, deltas) ahead of it.
+    ///
+    /// The skeleton server ends every handled input with exactly one
+    /// `ViewSnapshot` (or a `Shutdown`), so blocking for that signal is a
+    /// deterministic sync point across the thread boundary — unlike counting
+    /// messages, which races the server's enqueue.
+    pub fn tick(&mut self) -> Result<(), ClientError> {
+        self.pump_until_snapshot()
+    }
+
+    fn pump_until_snapshot(&mut self) -> Result<(), ClientError> {
+        loop {
+            let message = self.transport.recv()?;
+            let terminal = matches!(
+                &message,
+                FromServer::Notification(
+                    ServerNotification::ViewSnapshot(_) | ServerNotification::Shutdown
+                )
+            );
+            self.process(message)?;
+            if terminal {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Apply every server message currently waiting, without blocking.
+    pub fn drain(&mut self) -> Result<(), ClientError> {
+        while let Some(message) = self.transport.try_recv()? {
+            self.process(message)?;
+        }
+        Ok(())
+    }
+
+    fn process(&mut self, message: FromServer) -> Result<(), ClientError> {
+        match message {
+            FromServer::Notification(notification) => self.apply(notification),
+            FromServer::Request { id, request } => self.answer(id, request)?,
+            // The skeleton issues only Hello as a request; a stray late response
+            // is ignored rather than treated as fatal.
+            FromServer::Response { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, notification: ServerNotification) {
+        match notification {
+            ServerNotification::ViewSnapshot(snapshot) => {
+                let view = snapshot.view;
+                self.view_state_mut(view).apply_snapshot(snapshot);
+            }
+            ServerNotification::ViewDelta(delta) => {
+                let view = delta.view;
+                self.view_state_mut(view).apply_delta(delta);
+            }
+            ServerNotification::StatusUpdate { text } => self.status = text,
+            ServerNotification::MessageArea { text } => self.message = text,
+            ServerNotification::Shutdown => self.running = false,
+            // Styling, modes, cursor shape, and layout are not yet rendered by
+            // the crude client; they are accepted and ignored.
+            ServerNotification::StyleTable(_)
+            | ServerNotification::ModeChanged { .. }
+            | ServerNotification::CursorStyle { .. }
+            | ServerNotification::LayoutUpdate(_) => {}
+        }
+    }
+
+    /// Auto-answer a server request. The crude client owns no clipboard or modal
+    /// UI, so it declines cleanly rather than leaving the server waiting.
+    fn answer(&self, id: RequestId, request: ServerRequest) -> Result<(), ClientError> {
+        let response = match request {
+            ServerRequest::ClipboardRead { .. } => ClientResponse::Clipboard { text: None },
+            ServerRequest::Prompt { .. } => ClientResponse::Prompt { answer: None },
+            ServerRequest::ClipboardWrite { .. } => ClientResponse::Ack,
+        };
+        self.transport
+            .send(FromClient::Response { id, response })?;
+        Ok(())
+    }
+
+    fn view_state_mut(&mut self, view: ViewId) -> &mut ViewState {
+        if !self.views.contains_key(&view) {
+            self.view_order.push(view);
+        }
+        self.views.entry(view).or_default()
+    }
+
+    // ── Read model ───────────────────────────────────────────────────
+
+    pub fn server_name(&self) -> &str {
+        &self.server_name
+    }
+
+    pub fn protocol_version(&self) -> ProtocolVersion {
+        self.negotiated
+    }
+
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Whether the server is still up (cleared by a `Shutdown` notification).
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    pub fn view(&self, view: ViewId) -> Option<&ViewState> {
+        self.views.get(&view)
+    }
+
+    /// The first view the server announced — the focus target for a single-view
+    /// crude client.
+    pub fn primary_view(&self) -> Option<(ViewId, &ViewState)> {
+        let id = *self.view_order.first()?;
+        self.views.get(&id).map(|state| (id, state))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use iota_protocol::{LineUpdate, StyleId, in_process};
+
+    #[test]
+    fn delta_patches_cached_lines() {
+        let mut state = ViewState::default();
+        state.apply_snapshot(ViewSnapshot {
+            view: ViewId(1),
+            version: 1,
+            top_line: 0,
+            lines: vec![LineUpdate {
+                line: 0,
+                spans: vec![StyledSpan {
+                    text: "hello".to_owned(),
+                    style: StyleId(0),
+                }],
+            }],
+            cursors: vec![CursorMarker {
+                line: 0,
+                column: 5,
+                primary: true,
+            }],
+        });
+        assert_eq!(state.line_text(0), "hello");
+
+        state.apply_delta(ViewDelta {
+            view: ViewId(1),
+            version: 2,
+            scroll: None,
+            lines: vec![LineUpdate {
+                line: 0,
+                spans: vec![StyledSpan {
+                    text: "hello world".to_owned(),
+                    style: StyleId(0),
+                }],
+            }],
+            cursors: vec![CursorMarker {
+                line: 0,
+                column: 11,
+                primary: true,
+            }],
+        });
+        assert_eq!(state.version, 2);
+        assert_eq!(state.line_text(0), "hello world");
+        assert_eq!(state.primary_cursor().unwrap().column, 11);
+    }
+
+    #[test]
+    fn handshake_failure_surfaces_disconnect() {
+        let (client_t, server_t) = in_process();
+        // Drop the server end: the Hello send or recv fails as Disconnected.
+        drop(server_t);
+        let err = Client::connect(client_t, "test").unwrap_err();
+        assert!(matches!(err, ClientError::Disconnected));
+    }
+}

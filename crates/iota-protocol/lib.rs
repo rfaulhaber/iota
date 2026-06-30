@@ -22,6 +22,7 @@ pub mod ids;
 pub mod input;
 pub mod message;
 pub mod render;
+pub mod transport;
 pub mod version;
 
 pub use codec::{CodecError, decode, encode};
@@ -35,4 +36,5 @@ pub use render::{
     CursorMarker, CursorShape, CursorStyle, LineUpdate, Rgb, Style, StyleId, StyleTableUpdate,
     StyledSpan, ViewDelta, ViewSnapshot,
 };
+pub use transport::{ClientTransport, Disconnected, ServerTransport, in_process};
 pub use version::{PROTOCOL_VERSION, ProtocolVersion};

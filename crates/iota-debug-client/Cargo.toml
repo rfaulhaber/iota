@@ -1,0 +1,14 @@
+[package]
+name = "iota-debug-client"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+iota-protocol = { path = "../iota-protocol" }
+iota-client = { path = "../iota-client" }

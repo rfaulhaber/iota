@@ -14,3 +14,8 @@ path = "main.rs"
 workspace = true
 
 [dependencies]
+iota-core = { path = "../iota-core" }
+iota-protocol = { path = "../iota-protocol" }
+camino.workspace = true
+fs-err.workspace = true
+log.workspace = true

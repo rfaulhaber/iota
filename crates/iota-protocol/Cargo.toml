@@ -12,4 +12,5 @@ workspace = true
 [dependencies]
 serde.workspace = true
 rmp-serde.workspace = true
+crossbeam-channel.workspace = true
 thiserror.workspace = true

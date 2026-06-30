@@ -15,10 +15,17 @@ members = [
 resolver = "3"
 
 [dependencies]
-camino.workspace = true
-env_logger.workspace = true 
+iota-core = { path = "crates/iota-core" }
+iota-protocol = { path = "crates/iota-protocol" }
+iota-server = { path = "crates/iota-server" }
+iota-client = { path = "crates/iota-client" }
+iota-debug-client = { path = "crates/iota-debug-client" }
+env_logger.workspace = true
+log.workspace = true
+
+[dev-dependencies]
 fs-err.workspace = true
-log.workspace = true 
+tempfile.workspace = true
 
 [workspace.dependencies]
 camino = "1.2"
