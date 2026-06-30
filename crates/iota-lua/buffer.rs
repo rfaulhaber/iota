@@ -1,7 +1,7 @@
 use iota_core::{buffer::BufferId, editor::Editor, encoding, error::Error as CoreError, io};
 use mlua::UserData;
 
-use super::error::LuaResultExt;
+use super::error::{LuaOutcomeExt, LuaResultExt};
 
 #[derive(Debug)]
 pub struct BufferHandle {
@@ -151,10 +151,15 @@ impl UserData for BufferHandle {
             this.with_buffer(lua, |buf| Ok(buf.is_lossy_load()))
         });
 
+        // Environmental failures (lossy guard, missing path, I/O) return
+        // `nil, { code, message }` per DESIGN §9; a closed handle or
+        // uninitialized editor is a programmer error and raises.
         methods.add_async_method("save", |lua, this, ()| {
             let id = this.id();
             async move {
-                let (path, bytes) = {
+                // Phase 1: read path + encoded bytes, releasing the borrow
+                // before the await.
+                let prepared: Result<(camino::Utf8PathBuf, Vec<u8>), CoreError> = {
                     let state = lua
                         .app_data_ref::<Editor>()
                         .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
@@ -162,27 +167,33 @@ impl UserData for BufferHandle {
                         .buffer(id)
                         .ok_or_else(|| mlua::Error::external("buffer closed"))?;
                     if buf.is_lossy_load() {
-                        return Err(mlua::Error::external(CoreError::LossyLoadNotAcknowledged));
+                        Err(CoreError::LossyLoadNotAcknowledged)
+                    } else {
+                        match buf.file_path() {
+                            Some(path) => {
+                                Ok((path.to_owned(), encoding::encode(&buf.text(), buf.encoding())))
+                            }
+                            None => Err(CoreError::NoFilePath),
+                        }
                     }
-                    let path = buf
-                        .file_path()
-                        .ok_or_else(|| mlua::Error::external(CoreError::NoFilePath))?
-                        .to_owned();
-                    let bytes = encoding::encode(&buf.text(), buf.encoding());
-                    (path, bytes)
+                };
+                let (path, bytes) = match prepared {
+                    Ok(value) => value,
+                    Err(err) => return Err::<bool, _>(err).into_outcome(&lua),
                 };
 
-                io::write_atomic(&path, bytes)
-                    .await
-                    .map_err(mlua::Error::external)?;
+                // Phase 2: write atomically (background domain).
+                if let Err(err) = io::write_atomic(&path, bytes).await {
+                    return Err::<bool, _>(err).into_outcome(&lua);
+                }
 
-                let mut state = lua
-                    .app_data_mut::<Editor>()
-                    .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
-                if let Some(buf) = state.buffer_mut(id) {
+                // Phase 3: clear the modified flag.
+                if let Some(mut state) = lua.app_data_mut::<Editor>()
+                    && let Some(buf) = state.buffer_mut(id)
+                {
                     buf.set_modified(false);
                 }
-                Ok(())
+                Ok::<bool, CoreError>(true).into_outcome(&lua)
             }
         });
     }

@@ -1,8 +1,9 @@
 use camino::Utf8PathBuf;
-use iota_core::{buffer::Buffer, editor::Editor, io};
+use iota_core::{buffer::Buffer, editor::Editor, error::Error as CoreError, io};
 use mlua::{FromLuaMulti, Lua};
 
 use crate::buffer::BufferHandle;
+use crate::error::LuaOutcomeExt;
 
 /// Wraps a [`Lua`] VM with the editor's shared state and registered API.
 ///
@@ -63,17 +64,23 @@ impl LuaRuntime {
         )?;
 
         iota.set(
+            // A missing/unreadable file is environmental: returns `nil, err`
+            // (e.g. `err.code == "ENOENT"`) per DESIGN §9.
             "load_buffer",
             lua.create_async_function(|lua, path: String| async move {
                 let path = Utf8PathBuf::from(path);
-                let buffer = io::load_buffer(&path)
-                    .await
-                    .map_err(mlua::Error::external)?;
-                let mut state = lua
-                    .app_data_mut::<Editor>()
-                    .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
-                let id = state.create_buffer(buffer);
-                Ok(BufferHandle::new(id))
+                match io::load_buffer(&path).await {
+                    Ok(buffer) => {
+                        let id = {
+                            let mut state = lua
+                                .app_data_mut::<Editor>()
+                                .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+                            state.create_buffer(buffer)
+                        };
+                        Ok::<_, CoreError>(BufferHandle::new(id)).into_outcome(&lua)
+                    }
+                    Err(err) => Err::<BufferHandle, _>(err).into_outcome(&lua),
+                }
             })?,
         )?;
 
@@ -298,16 +305,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lua_save_without_path_errors() -> mlua::Result<()> {
+    async fn lua_save_without_path_returns_err_table() -> mlua::Result<()> {
+        // Environmental failure: returns `nil, { code, message }` (§9), not a raise.
         let rt = runtime();
         rt.lua()
             .load(
                 r#"
                 local buf = iota.create_buffer("data")
-                local ok, err = pcall(function() buf:save() end)
-                assert(not ok, "expected save without path to error")
-                assert(string.find(tostring(err), "no associated file path"),
-                    "error should mention missing path: " .. tostring(err))
+                local ok, err = buf:save()
+                assert(ok == nil, "expected save without path to fail")
+                assert(type(err) == "table", "err should be a table")
+                assert(err.code == "NO_FILE_PATH",
+                    "expected NO_FILE_PATH, got " .. tostring(err.code))
+                assert(string.find(err.message, "file path"),
+                    "message should mention the path: " .. tostring(err.message))
             "#,
             )
             .exec_async()
@@ -361,14 +372,31 @@ mod tests {
                 r#"
                 local buf = iota.load_buffer(test_path)
                 assert(buf:is_lossy_load())
-                local ok, err = pcall(function() buf:save() end)
-                assert(not ok, "expected save to refuse lossy load")
-                assert(string.find(tostring(err), "lossy decoding"),
-                    "error should mention lossy decoding: " .. tostring(err))
+                local ok, err = buf:save()
+                assert(ok == nil, "expected save to refuse lossy load")
+                assert(err.code == "LOSSY_LOAD",
+                    "expected LOSSY_LOAD, got " .. tostring(err.code))
 
                 buf:acknowledge_lossy_load()
                 assert(not buf:is_lossy_load())
-                buf:save()
+                assert(buf:save() == true, "save should succeed after acknowledging")
+            "#,
+            )
+            .exec_async()
+            .await
+    }
+
+    #[tokio::test]
+    async fn lua_load_missing_file_returns_err_table() -> mlua::Result<()> {
+        let rt = runtime();
+        rt.lua()
+            .load(
+                r#"
+                local buf, err = iota.load_buffer("/no/such/iota/file.txt")
+                assert(buf == nil, "expected load of missing file to fail")
+                assert(type(err) == "table", "err should be a table")
+                assert(err.code == "ENOENT",
+                    "expected ENOENT, got " .. tostring(err.code))
             "#,
             )
             .exec_async()

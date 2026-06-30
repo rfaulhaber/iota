@@ -48,8 +48,8 @@ byte offsets* (DECIDED 2026-06-28: refactor the core to byte offsets).
   (D7 — fresh coroutine per command, demote on first yield, effect-based async
   resumed on the main thread, =buffer:transact=); still pending are =E_STALE=
   raw-offset guarding, the §8 keymap/state/mode layer + wiring the dispatcher
-  into =iota-server= (replacing the hardcoded =dispatch.rs=), the
-  =undo.boundary()= policy (D6 tail), and the Lua error convention (D8).
+  into =iota-server= (replacing the hardcoded =dispatch.rs=) and the
+  =undo.boundary()= policy (D6 tail). The Lua error convention (D8) is done.
 - MISSING: minimal damaged-line =ViewDelta= emission (server sends full
   snapshots for now); =ClientConn= / socket transport (deferred to Phase 4);
   the golden-message corpus; the Lua dispatcher (input is a hardcoded Rust
@@ -77,11 +77,12 @@ deltas.
 5. [DONE 2026-06-30] The Lua dispatcher core (D7): =Dispatcher= with fresh
    coroutine per command, demote-on-first-yield, effect-based async resumed on
    the main thread, and =buffer:transact=.
-6. NEXT: the §8 keymap/state/mode layer + context plumbing, then wire the
-   dispatcher into =iota-server= to replace the hardcoded =dispatch.rs=; the
-   Lua error convention (D8); =E_STALE= positions; the D6 =undo.boundary()=
-   policy. Then minimal damaged-line =ViewDelta= emission and the
-   golden-message corpus.
+6. [DONE 2026-06-30] Lua error convention (D8): =nil, {code,message}= for
+   environmental failures, raise for programmer errors.
+7. NEXT: the §8 keymap/state/mode layer + context plumbing, then wire the
+   dispatcher into =iota-server= to replace the hardcoded =dispatch.rs=;
+   =E_STALE= positions; the D6 =undo.boundary()= policy. Then minimal
+   damaged-line =ViewDelta= emission and the golden-message corpus.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

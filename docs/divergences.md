@@ -194,14 +194,23 @@ the existing `Scheduler`.
 - [ ] The D6 undo-boundary `undo.boundary()` primitive now has its prerequisite
       (a dispatcher); implement the per-command + coalescing + idle policy.
 
-### D8 — Lua error convention (OPEN: align code to design)
+### D8 — Lua error convention (RESOLVED 2026-06-30)
 
 `DESIGN.md` §9: programmer errors **raise**; environmental failures return
-`nil, err` where `err` is a table `{ code, message, ... }`. Current binding
-converts everything to `mlua::Error::external` (always raises; stringly typed).
+`nil, err` where `err` is a table `{ code, message, ... }`.
 
-- [ ] Introduce the `{ code, message }` table convention for environmental
-      failures (file missing, etc.); keep raising for programmer errors.
+- [x] `crates/iota-lua/error.rs` now has two paths: `LuaResultExt::to_lua`
+      (raise — used by edits and position conversions, which only fail as
+      programmer bugs) and `LuaOutcomeExt::into_outcome` (the §9 convention).
+- [x] `into_outcome` classifies a `CoreError`: `Io`, `NoFilePath`,
+      `LossyLoadNotAcknowledged` are environmental → `nil, { code, message }`
+      (codes `ENOENT`/`EACCES`/`EEXIST`/`EIO`, `NO_FILE_PATH`, `LOSSY_LOAD`);
+      every offset/boundary/range/index/handle error raises. The match is
+      exhaustive, so a new core variant forces a classification decision.
+- [x] `iota.load_buffer` and `buffer:save` use the convention (save returns
+      `true` on success); `buffer:insert`/`delete`/position ops keep raising.
+      Tests updated to `local ok, err = ...; err.code == ...`, plus a
+      missing-file `ENOENT` case.
 
 ## Smaller items / cleanup
 
