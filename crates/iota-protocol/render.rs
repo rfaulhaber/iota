@@ -80,6 +80,11 @@ pub struct ViewDelta {
     /// Viewport shift in lines when the view scrolled (positive = toward the
     /// end of the buffer), or `None` when content changed in place.
     pub scroll: Option<i64>,
+    /// Total line count after this delta when the buffer may have shrunk: the
+    /// client evicts cached lines at or beyond it. `None` = no eviction
+    /// needed. A sparse line cache cannot otherwise learn that a tail line
+    /// disappeared (DESIGN §6.3).
+    pub truncate: Option<u64>,
     /// Damaged lines, by logical index — only the lines that changed.
     pub lines: Vec<LineUpdate>,
     /// The view's full cursor set after this delta is applied.

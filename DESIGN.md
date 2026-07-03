@@ -272,8 +272,16 @@ Neovim's UI-protocol history:
 
 - Deltas are **per view**, scoped to the client-declared viewport, and
   **line-based**: a `ViewDelta` carries the buffer version it produces, a
-  scroll operation (shift viewport by N lines) when applicable, and a list of
-  `(line_index, styled_spans)` replacements for damaged lines only.
+  scroll operation (shift viewport by N lines) when applicable, a list of
+  `(line_index, styled_spans)` replacements for damaged lines only, and a
+  `truncate` line count when the buffer shrank (the client evicts cached
+  lines at or beyond it — a sparse line cache can't otherwise learn that a
+  tail line disappeared).
+- Damage is tracked in the core, on the buffer's single mutation path, so
+  undo/redo replays damage lines exactly like forward edits. Non-structural
+  edits damage the line they touch; a structural edit (the newline count
+  changes) damages from its line to the end of the buffer, since every
+  following line shifts. Damage accumulates until a render consumes it.
 - Styles are palette indices into a server-pushed style table
   (`StyleTableUpdate`), not inline color values — keeps per-keystroke
   messages small.
@@ -284,7 +292,11 @@ Neovim's UI-protocol history:
   client maps spans to pixels itself. Fractional scroll is representable
   (`scroll_offset: f32` reserved field) but unused by the TUI.
 - Full-view snapshots exist (`ViewSnapshot`) for attach, resize, and recovery
-  after a client reports a damage gap.
+  after a client reports a damage gap. The skeleton server also snapshots on
+  scroll (a `scroll`-carrying delta is a later optimization) and otherwise
+  sends exactly one delta per handled input — possibly line-less, carrying
+  only cursors — so "one render message per input" stays the client's
+  deterministic sync point.
 
 A keystroke that inserts one character should produce a `ViewDelta` of one
 damaged line, a few hundred bytes. This is a tested invariant (golden-message

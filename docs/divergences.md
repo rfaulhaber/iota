@@ -300,13 +300,24 @@ the existing `Scheduler`.
       root `iota` binary hosts the in-process skeleton. Boundary check passes
       (clients depend only on protocol/client, verified literally and via
       `cargo tree`).
-- [ ] Server emits full `ViewSnapshot`s per input; minimal damaged-line
-      `ViewDelta`s (DESIGN §6.3) and the small-delta golden invariant are a
-      Phase 5 optimization. The client cache already applies both.
-- [ ] Skeleton sync point is "block until the next `ViewSnapshot`"; replace with
-      versioned-state sync when the server goes async (D7/Phase 4).
-- [ ] Property-based tests (buffer/undo/marks), the `#[ignore]`d two-workspace
-      settings test, and the golden-message corpus are all absent (Phase 1).
+- [x] Damaged-line `ViewDelta` emission landed 2026-07-03 (Slice D-3). Damage
+      is tracked in `iota-core` on the buffer's single mutation path (so
+      undo/redo damage like forward edits): non-structural edits damage their
+      line, structural (newline-count-changing) edits damage from their line
+      to the end. The server keeps per-view `RenderState` and sends a
+      `ViewSnapshot` on first render/resize/scroll, otherwise a delta of the
+      damage clamped to the viewport — possibly line-less (cursor-only).
+      `ViewDelta` gained a `truncate` line count so the client's sparse cache
+      evicts tail lines when the buffer shrinks. The small-delta invariant
+      (§6.3 — one char → one line, < 512 bytes; actual ~44) is a server test.
+- [ ] Skeleton sync point is "block until the next render message
+      (`ViewSnapshot`/`ViewDelta`)"; replace with versioned-state sync when
+      the server goes async (D7/Phase 4).
+- [ ] Property-based tests (buffer/undo/marks) and the `#[ignore]`d
+      two-workspace settings test are absent (Phase 1). ~~Golden-message
+      corpus~~ — landed 2026-07-03 (`iota-protocol/tests/golden.rs`, hex-pinned
+      encode+decode for seven representative messages; pins update
+      deliberately pre-freeze, become a compatibility contract after Phase 5).
 - [ ] Consider making the workspace **virtual** (no root package). Deferred:
       `flake.nix` derives `pname`/`version` from the root `Cargo.toml`
       `[package]`, so this requires a coordinated flake change.

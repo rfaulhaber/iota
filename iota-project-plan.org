@@ -52,20 +52,21 @@ byte offsets* (DECIDED 2026-06-28: refactor the core to byte offsets).
   Slices B (trie/counts/timeout), C (operators/registers/selections/repeat),
   D-1 (=E_STALE=, 2026-07-02), and D-2 (undo boundary policy, 2026-07-03) are
   done, as is the Lua error convention (D8). D6 and D7 are fully resolved.
-- MISSING: minimal damaged-line =ViewDelta= emission (server sends full
-  snapshots for now); =ClientConn= / socket transport (deferred to Phase 4);
-  the golden-message corpus.
+- MISSING: =ClientConn= / socket transport (deferred to Phase 4). Damaged-line
+  =ViewDelta= emission and the golden-message corpus landed 2026-07-03
+  (Slice D-3).
 
 ** Walking-skeleton milestone: MET (2026-06-30)
 "Type into iota, watch it render through the protocol via the debug client, move
 the caret, and save" now works end-to-end via =cargo run=. The seam:
 =iota-protocol= (catalog + =ViewDelta= + in-process transport), =iota-client=
 (=Client= + per-view state cache), =iota-server= (=serve= loop, wire↔core id
-translation, *Lua-driven* input via =iota.keymap=, snapshot render),
+translation, *Lua-driven* input via =iota.keymap=, damage-driven delta render),
 =iota-debug-client= (crude line REPL), wired in-process by the root =iota=
 binary. Headless coverage in =tests/skeleton.rs=. The Lua dispatcher (D7), Lua
-error convention (D8), and the Lua-driven server (keymap Slice A) are all in;
-remaining toward a *real* skeleton: damaged-line deltas.
+error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
+=ViewDelta= rendering (Slice D-3, 2026-07-03) are all in — the skeleton is
+*real*: a keystroke travels as a one-line delta, not a reprint.
 
 ** Recommended sequence out of the current state
 1. [DONE] D1 byte offsets; D2 =TextStore=; D3 batch =apply= + version.
@@ -125,9 +126,18 @@ remaining toward a *real* skeleton: damaged-line deltas.
     =view:undo_boundary()= forces through holds. Base coalesces self-inserts
     + binds =C-z=/=C-y=; vim groups insert sessions, change+insert, counted
     =x=, =.=-replay, splits on arrow-in-insert, binds =u=/=C-r=.
-15. NEXT: minimal damaged-line =ViewDelta= emission + golden-message corpus.
-    Later: named-register selection (="a=), visual-op =.=-repeat, BlockWise
-    editing.
+15. [DONE 2026-07-03] damaged-line =ViewDelta= emission + golden-message
+    corpus (Slice D-3): damage tracked on the buffer's single mutation path
+    (undo/redo damage like forward edits; structural edits damage
+    from-line-to-end); server keeps per-view =RenderState= — snapshot on
+    first render/resize/scroll, damage-clamped delta otherwise; =ViewDelta=
+    gained =truncate= for tail-line eviction; the client treats any render
+    message as its sync point. =iota-protocol/tests/golden.rs= hex-pins seven
+    messages; the §6.3 one-char-keystroke invariant is a server test (~44
+    bytes on the wire).
+16. NEXT: named-register selection (="a=), visual-op =.=-repeat, BlockWise
+    editing — or step out of the keymap track: Phase 2 tree-sitter, or the
+    socket transport (Phase 4 pull-forward).
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

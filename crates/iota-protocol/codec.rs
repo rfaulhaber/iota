@@ -81,6 +81,7 @@ mod tests {
                 view: ViewId(7),
                 version: 42,
                 scroll: None,
+                truncate: Some(3),
                 lines: vec![LineUpdate {
                     line: 0,
                     spans: vec![StyledSpan {

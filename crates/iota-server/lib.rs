@@ -123,7 +123,7 @@ impl Server {
                     {
                         log::warn!("keymap timeout failed: {err}");
                     }
-                    self.after_input(&conn, &transport)?;
+                    self.after_input(&mut conn, &transport)?;
                     continue;
                 }
                 Err(Disconnected) => return Ok(()),
@@ -142,7 +142,7 @@ impl Server {
                         notification,
                     )?;
                     match flow {
-                        Flow::Continue => self.after_input(&conn, &transport)?,
+                        Flow::Continue => self.after_input(&mut conn, &transport)?,
                         Flow::Quit => {
                             transport
                                 .send(FromServer::Notification(ServerNotification::Shutdown))?;
@@ -161,7 +161,7 @@ impl Server {
     /// flush queued UI effects, and re-render the focused view.
     fn after_input(
         &mut self,
-        conn: &Connection,
+        conn: &mut Connection,
         transport: &ServerTransport,
     ) -> Result<(), Disconnected> {
         if let Err(err) = self.dispatcher.pump(self.runtime.lua()) {
@@ -179,6 +179,9 @@ struct Connection {
     focused: Option<WireViewId>,
     /// Viewport height in lines (updated by `Resize`).
     height: u64,
+    /// What was last rendered per view — the snapshot-vs-delta decision
+    /// compares against it (DESIGN §6.3).
+    last_render: HashMap<WireViewId, render::RenderState>,
 }
 
 impl Connection {
@@ -188,6 +191,7 @@ impl Connection {
             views: HashMap::new(),
             focused: None,
             height: 24,
+            last_render: HashMap::new(),
         }
     }
 
@@ -386,22 +390,30 @@ fn set_scroll(runtime: &LuaRuntime, core: CoreViewId, top_line: u64) {
 
 fn render_focused(
     runtime: &LuaRuntime,
-    conn: &Connection,
+    conn: &mut Connection,
     transport: &ServerTransport,
 ) -> Result<(), Disconnected> {
     let Some((wire_view, core_view)) = conn.focused_core() else {
         return Ok(());
     };
-    let snapshot = match runtime.lua().app_data_ref::<Editor>() {
-        Some(editor) => render::snapshot(&editor, core_view, wire_view, conn.height),
+    let rendered = match runtime.lua().app_data_mut::<Editor>() {
+        Some(mut editor) => render::render(
+            &mut editor,
+            core_view,
+            wire_view,
+            conn.height,
+            conn.last_render.get(&wire_view).copied(),
+        ),
         None => return Ok(()),
     };
-    if let Some(snapshot) = snapshot {
-        transport.send(FromServer::Notification(ServerNotification::ViewSnapshot(
-            snapshot,
-        )))?;
-    }
-    Ok(())
+    let Some((message, state)) = rendered else {
+        return Ok(());
+    };
+    conn.last_render.insert(wire_view, state);
+    transport.send(FromServer::Notification(match message {
+        render::Render::Snapshot(snapshot) => ServerNotification::ViewSnapshot(snapshot),
+        render::Render::Delta(delta) => ServerNotification::ViewDelta(delta),
+    }))
 }
 
 // ── Key normalization (keymap design §3) ─────────────────────────────
@@ -534,10 +546,11 @@ mod tests {
         handle.join().unwrap().unwrap();
     }
 
-    /// Typing text produces a snapshot whose first line reflects the edit —
-    /// proving the path now runs through Lua self-insert.
+    /// Typing text produces a damaged-line delta covering exactly the edited
+    /// line — proving the path runs through Lua self-insert *and* the
+    /// damage-tracking render (DESIGN §6.3).
     #[test]
-    fn text_input_is_reflected_in_snapshot() {
+    fn text_input_produces_a_one_line_delta() {
         let (client, server) = in_process();
         let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
 
@@ -550,15 +563,162 @@ mod tests {
             .unwrap();
 
         match client.recv().unwrap() {
-            FromServer::Notification(ServerNotification::ViewSnapshot(snap)) => {
-                assert_eq!(snap.version, 1);
-                let first = &snap.lines[0];
-                let text: String = first.spans.iter().map(|s| s.text.as_str()).collect();
+            FromServer::Notification(ServerNotification::ViewDelta(delta)) => {
+                assert_eq!(delta.version, 1);
+                assert_eq!(delta.lines.len(), 1);
+                assert_eq!(delta.truncate, None);
+                let text: String =
+                    delta.lines[0].spans.iter().map(|s| s.text.as_str()).collect();
                 assert_eq!(text, "hello");
-                let cursor = snap.cursors.iter().find(|c| c.primary).unwrap();
+                let cursor = delta.cursors.iter().find(|c| c.primary).unwrap();
                 assert_eq!((cursor.line, cursor.column), (0, 5));
             }
-            other => panic!("expected snapshot, got {other:?}"),
+            other => panic!("expected delta, got {other:?}"),
+        }
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    /// DESIGN §6.3 invariant #7: a one-character keystroke produces a
+    /// `ViewDelta` of one damaged line, encoding to a few hundred bytes.
+    #[test]
+    fn one_char_keystroke_delta_is_one_line_and_small() {
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+
+        client
+            .send(FromClient::Notification(ClientNotification::Key(
+                KeyEvent::new(KeyCode::Char('a'), Modifiers::NONE),
+            )))
+            .unwrap();
+
+        match client.recv().unwrap() {
+            FromServer::Notification(notification) => {
+                let encoded =
+                    iota_protocol::encode(&FromServer::Notification(notification.clone()))
+                        .unwrap();
+                assert!(
+                    encoded.len() < 512,
+                    "one-char delta encoded to {} bytes",
+                    encoded.len()
+                );
+                match notification {
+                    ServerNotification::ViewDelta(delta) => {
+                        assert_eq!(delta.lines.len(), 1);
+                    }
+                    other => panic!("expected delta, got {other:?}"),
+                }
+            }
+            other => panic!("expected notification, got {other:?}"),
+        }
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    /// A structural edit (line count changes) reports `truncate` so the
+    /// client can evict stale cached tail lines.
+    #[test]
+    fn structural_edit_delta_reports_truncate() {
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+
+        client
+            .send(FromClient::Notification(ClientNotification::TextInput {
+                text: "one\ntwo".to_owned(),
+            }))
+            .unwrap();
+
+        match client.recv().unwrap() {
+            FromServer::Notification(ServerNotification::ViewDelta(delta)) => {
+                assert_eq!(delta.truncate, Some(2));
+                let texts: Vec<String> = delta
+                    .lines
+                    .iter()
+                    .map(|l| l.spans.iter().map(|s| s.text.as_str()).collect())
+                    .collect();
+                assert_eq!(texts, vec!["one".to_owned(), "two".to_owned()]);
+            }
+            other => panic!("expected delta, got {other:?}"),
+        }
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    /// Resize invalidates the viewport: the next render is a full snapshot.
+    #[test]
+    fn resize_forces_a_snapshot() {
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+
+        client
+            .send(FromClient::Notification(ClientNotification::Resize {
+                width: 80,
+                height: 40,
+            }))
+            .unwrap();
+
+        assert!(matches!(
+            client.recv().unwrap(),
+            FromServer::Notification(ServerNotification::ViewSnapshot(_))
+        ));
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    /// Undoing through the neutral `C-z` binding damages the restored line and
+    /// arrives as a delta — undo/redo shares the mutation path damage rides on.
+    #[test]
+    fn undo_arrives_as_a_damaged_line_delta() {
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+
+        client
+            .send(FromClient::Notification(ClientNotification::TextInput {
+                text: "hello".to_owned(),
+            }))
+            .unwrap();
+        client.recv().unwrap(); // the insert's delta
+
+        client
+            .send(FromClient::Notification(ClientNotification::Key(
+                KeyEvent::new(
+                    KeyCode::Char('z'),
+                    Modifiers {
+                        ctrl: true,
+                        ..Modifiers::NONE
+                    },
+                ),
+            )))
+            .unwrap();
+
+        match client.recv().unwrap() {
+            FromServer::Notification(ServerNotification::ViewDelta(delta)) => {
+                assert_eq!(delta.lines.len(), 1);
+                let text: String =
+                    delta.lines[0].spans.iter().map(|s| s.text.as_str()).collect();
+                assert_eq!(text, "");
+            }
+            other => panic!("expected delta, got {other:?}"),
         }
 
         client
@@ -593,11 +753,12 @@ mod tests {
             .unwrap();
 
         match client.recv().unwrap() {
-            FromServer::Notification(ServerNotification::ViewSnapshot(snap)) => {
-                let text: String = snap.lines[0].spans.iter().map(|s| s.text.as_str()).collect();
+            FromServer::Notification(ServerNotification::ViewDelta(delta)) => {
+                let text: String =
+                    delta.lines[0].spans.iter().map(|s| s.text.as_str()).collect();
                 assert_eq!(text, "!", "rebound key should insert '!' not 'a'");
             }
-            other => panic!("expected snapshot, got {other:?}"),
+            other => panic!("expected delta, got {other:?}"),
         }
 
         client

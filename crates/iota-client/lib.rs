@@ -64,6 +64,10 @@ impl ViewState {
         if let Some(scroll) = delta.scroll {
             self.top_line = self.top_line.saturating_add_signed(scroll);
         }
+        if let Some(truncate) = delta.truncate {
+            // The buffer shrank: drop cached lines past its new end.
+            self.lines.split_off(&truncate);
+        }
         for line in delta.lines {
             self.lines.insert(line.line, line.spans);
         }
@@ -145,9 +149,9 @@ impl Client {
             }
         }
 
-        // Consume through the server's initial snapshot so the channel is empty
-        // and the first render shows content.
-        client.pump_until_snapshot()?;
+        // Consume through the server's initial render so the channel is empty
+        // and the first paint shows content.
+        client.pump_until_render()?;
         Ok(client)
     }
 
@@ -195,23 +199,26 @@ impl Client {
     // ── Inbound pump ─────────────────────────────────────────────────
 
     /// Block until the server's terminal render for the last input arrives,
-    /// processing any messages (status, style table, deltas) ahead of it.
+    /// processing any messages (status, style table) ahead of it.
     ///
-    /// The skeleton server ends every handled input with exactly one
-    /// `ViewSnapshot` (or a `Shutdown`), so blocking for that signal is a
-    /// deterministic sync point across the thread boundary — unlike counting
-    /// messages, which races the server's enqueue.
+    /// The skeleton server ends every handled input with exactly one render
+    /// message — a `ViewSnapshot` or a `ViewDelta` (or a `Shutdown`) — so
+    /// blocking for that signal is a deterministic sync point across the
+    /// thread boundary, unlike counting messages, which races the server's
+    /// enqueue.
     pub fn tick(&mut self) -> Result<(), ClientError> {
-        self.pump_until_snapshot()
+        self.pump_until_render()
     }
 
-    fn pump_until_snapshot(&mut self) -> Result<(), ClientError> {
+    fn pump_until_render(&mut self) -> Result<(), ClientError> {
         loop {
             let message = self.transport.recv()?;
             let terminal = matches!(
                 &message,
                 FromServer::Notification(
-                    ServerNotification::ViewSnapshot(_) | ServerNotification::Shutdown
+                    ServerNotification::ViewSnapshot(_)
+                        | ServerNotification::ViewDelta(_)
+                        | ServerNotification::Shutdown
                 )
             );
             self.process(message)?;
@@ -349,6 +356,7 @@ mod tests {
             view: ViewId(1),
             version: 2,
             scroll: None,
+            truncate: None,
             lines: vec![LineUpdate {
                 line: 0,
                 spans: vec![StyledSpan {
@@ -365,6 +373,39 @@ mod tests {
         assert_eq!(state.version, 2);
         assert_eq!(state.line_text(0), "hello world");
         assert_eq!(state.primary_cursor().unwrap().column, 11);
+    }
+
+    #[test]
+    fn truncate_evicts_cached_tail_lines() {
+        let mut state = ViewState::default();
+        let line = |i: u64, s: &str| LineUpdate {
+            line: i,
+            spans: vec![StyledSpan {
+                text: s.to_owned(),
+                style: StyleId(0),
+            }],
+        };
+        state.apply_snapshot(ViewSnapshot {
+            view: ViewId(1),
+            version: 1,
+            top_line: 0,
+            lines: vec![line(0, "one"), line(1, "two"), line(2, "three")],
+            cursors: vec![],
+        });
+
+        // A structural delete joined lines 0 and 1: the buffer now has two
+        // lines, and the stale cached line 2 must go.
+        state.apply_delta(ViewDelta {
+            view: ViewId(1),
+            version: 2,
+            scroll: None,
+            truncate: Some(2),
+            lines: vec![line(0, "onetwo"), line(1, "three")],
+            cursors: vec![],
+        });
+        assert_eq!(state.line_text(0), "onetwo");
+        assert_eq!(state.line_text(1), "three");
+        assert!(!state.lines.contains_key(&2));
     }
 
     #[test]

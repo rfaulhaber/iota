@@ -4,6 +4,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use slotmap::new_key_type;
 
 use crate::cursor::CursorSnapshot;
+use crate::damage::Damage;
 use crate::edit::{AppliedEdits, Edit, EditOp};
 use crate::encoding::Encoding;
 use crate::error::{Error, Result};
@@ -41,6 +42,10 @@ pub struct Buffer {
     /// When the pending undo group last received an edit; feeds the lazy
     /// coalescing idle check (§7). Meaningless while nothing is pending.
     undo_pending_at: Option<Instant>,
+    /// Damaged lines accumulated since the last [`take_damage`](Buffer::take_damage)
+    /// (DESIGN §6.3); recorded on the single mutation path so undo/redo damage
+    /// like forward edits.
+    damage: Damage,
     file_path: Option<Utf8PathBuf>,
     modified: bool,
     encoding: Encoding,
@@ -58,6 +63,7 @@ impl Default for Buffer {
             marks: MarkStore::new(),
             undo: UndoTree::new(),
             undo_pending_at: None,
+            damage: Damage::default(),
             file_path: None,
             modified: false,
             encoding: Encoding::default(),
@@ -74,6 +80,7 @@ impl From<&str> for Buffer {
             marks: MarkStore::new(),
             undo: UndoTree::new(),
             undo_pending_at: None,
+            damage: Damage::default(),
             file_path: None,
             modified: false,
             encoding: Encoding::default(),
@@ -175,6 +182,15 @@ impl Buffer {
     /// application order (highest offset first) so lower offsets stay valid.
     fn commit_changes_to_store(&mut self, changes: &[Edit]) {
         for change in changes {
+            // Damage before mutating: the change's own text never affects the
+            // newlines *before* its position, so its line index is the same on
+            // either side — but its start offset is only guaranteed valid now.
+            let line = self.store.byte_to_line(change.pos());
+            if change.text().contains('\n') {
+                self.damage.structural(line);
+            } else {
+                self.damage.line(line);
+            }
             match change {
                 Edit::Insert { pos, text } => self.store.insert(*pos, text),
                 Edit::Delete { pos, text } => self.store.remove(*pos..*pos + text.len()),
@@ -398,6 +414,22 @@ impl Buffer {
         self.version
     }
 
+    // ── Damage (DESIGN §6.3) ─────────────────────────────────────────
+
+    /// Damaged lines accumulated since the last [`take_damage`](Buffer::take_damage).
+    pub fn damage(&self) -> &Damage {
+        &self.damage
+    }
+
+    /// Drain the accumulated damage, leaving the buffer clean.
+    ///
+    /// One renderer per buffer for now: taking the damage consumes it for
+    /// everyone. Per-consumer damage cursors are a Phase 4 (multi-client)
+    /// concern.
+    pub fn take_damage(&mut self) -> Damage {
+        std::mem::take(&mut self.damage)
+    }
+
     // ── Undo ─────────────────────────────────────────────────────────
 
     /// Finalize the edits recorded since the last commit as a single undo step,
@@ -594,6 +626,7 @@ impl Buffer {
             marks: MarkStore::new(),
             undo: UndoTree::new(),
             undo_pending_at: None,
+            damage: Damage::default(),
             file_path,
             modified: false,
             encoding,
@@ -712,6 +745,70 @@ mod tests {
             err,
             Error::OffsetOutOfBounds { offset: 10, len: 2 }
         ));
+    }
+
+    // ── Damage (DESIGN §6.3) ─────────────────────────────────────────
+
+    #[test]
+    fn non_structural_edit_damages_only_its_line() {
+        let mut buf = Buffer::from("one\ntwo\nthree");
+        buf.insert(4, "X").unwrap(); // start of "two"
+        let damage = buf.take_damage();
+        assert!(damage.contains(1));
+        assert!(!damage.contains(0));
+        assert!(!damage.contains(2));
+        assert!(buf.damage().is_empty()); // drained
+    }
+
+    #[test]
+    fn structural_edit_damages_from_its_line_to_the_end() {
+        let mut buf = Buffer::from("one\ntwo\nthree");
+        buf.insert(4, "new\n").unwrap(); // adds a line before "two"
+        let damage = buf.take_damage();
+        assert!(!damage.contains(0));
+        assert!(damage.contains(1));
+        assert!(damage.contains(2));
+        assert!(damage.contains(99)); // open tail
+    }
+
+    #[test]
+    fn delete_spanning_a_newline_damages_the_tail() {
+        let mut buf = Buffer::from("one\ntwo\nthree");
+        buf.delete(2, 6).unwrap(); // "e\ntw" — joins lines 0 and 1
+        let damage = buf.take_damage();
+        assert!(damage.contains(0));
+        assert!(damage.contains(5));
+    }
+
+    #[test]
+    fn multi_cursor_batch_damages_each_touched_line() {
+        let mut buf = Buffer::from("one\ntwo\nthree");
+        buf.apply(&[
+            EditOp::Insert { at: 0, text: "X".into() },  // line 0
+            EditOp::Insert { at: 8, text: "Y".into() },  // line 2
+        ])
+        .unwrap();
+        let damage = buf.take_damage();
+        assert!(damage.contains(0));
+        assert!(damage.contains(2));
+        assert!(!damage.contains(1));
+    }
+
+    #[test]
+    fn undo_and_redo_damage_like_forward_edits() {
+        let mut buf = Buffer::from("one\ntwo");
+        buf.insert(4, "X").unwrap();
+        buf.commit_undo();
+        buf.take_damage();
+
+        buf.undo().unwrap();
+        let damage = buf.take_damage();
+        assert!(damage.contains(1));
+        assert!(!damage.contains(0));
+
+        buf.redo().unwrap();
+        let damage = buf.take_damage();
+        assert!(damage.contains(1));
     }
 
     // ── Batch apply / versioning ─────────────────────────────────────
