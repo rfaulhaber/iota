@@ -217,6 +217,88 @@ mod tests {
     }
 
     #[test]
+    fn buffer_version_counts_batches() -> mlua::Result<()> {
+        let rt = runtime();
+        rt.exec(
+            r#"
+            local buf = iota.create_buffer("hello")
+            assert(buf:version() == 0)
+            buf:insert(5, "!")
+            assert(buf:version() == 1)
+            buf:delete(0, 1)
+            assert(buf:version() == 2)
+        "#,
+        )
+    }
+
+    #[test]
+    fn marks_remap_across_edits() -> mlua::Result<()> {
+        let rt = runtime();
+        rt.exec(
+            r#"
+            local buf = iota.create_buffer("hello world")
+            local m = buf:create_mark(6)
+            assert(m:position() == 6)
+
+            -- An insert before the mark pushes it right.
+            buf:insert(0, ">> ")
+            assert(m:position() == 9)
+
+            -- A delete spanning the mark clamps it to the deletion start.
+            buf:delete(3, 12)
+            assert(m:position() == 3)
+            m:free()
+        "#,
+        )
+    }
+
+    #[test]
+    fn mark_bias_controls_insert_at_position() -> mlua::Result<()> {
+        let rt = runtime();
+        rt.exec(
+            r#"
+            local buf = iota.create_buffer("ab")
+            local before = buf:create_mark(1, "before")
+            local after = buf:create_mark(1, "after")
+            buf:insert(1, "xx")
+            assert(before:position() == 1, "before-gravity mark moved")
+            assert(after:position() == 3, "after-gravity mark did not ride")
+            before:free()
+            after:free()
+        "#,
+        )
+    }
+
+    #[test]
+    fn freed_mark_raises_on_read_and_refree_is_noop() -> mlua::Result<()> {
+        let rt = runtime();
+        rt.exec(
+            r#"
+            local buf = iota.create_buffer("hello")
+            local m = buf:create_mark(2)
+            m:free()
+            m:free() -- idempotent
+            local ok, err = pcall(function() return m:position() end)
+            assert(not ok, "reading a freed mark should raise")
+            assert(tostring(err):find("freed"), "unexpected error: " .. tostring(err))
+        "#,
+        )
+    }
+
+    #[test]
+    fn invalid_mark_bias_raises() -> mlua::Result<()> {
+        let rt = runtime();
+        rt.exec(
+            r#"
+            local buf = iota.create_buffer("hello")
+            local ok, err = pcall(function() return buf:create_mark(0, "sideways") end)
+            assert(not ok)
+            assert(tostring(err):find("bias"), "unexpected error: " .. tostring(err))
+        "#,
+        )
+    }
+
+    #[test]
     fn multiple_buffers_are_independent() -> mlua::Result<()> {
         let rt = runtime();
         rt.exec(

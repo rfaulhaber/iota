@@ -5,6 +5,7 @@ pub mod keymap;
 pub mod register;
 pub mod runtime;
 pub mod scheduler;
+pub(crate) mod stale;
 pub mod task;
 pub mod ui;
 pub mod view;

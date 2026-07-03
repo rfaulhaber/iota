@@ -21,6 +21,8 @@ use iota_core::view::ViewId;
 use mlua::{Table, UserData};
 use slotmap::Key;
 
+use crate::stale;
+
 /// A handle to one view, scoped to the editor in `lua.app_data`.
 #[derive(Debug, Clone, Copy)]
 pub struct ViewHandle {
@@ -189,11 +191,15 @@ impl UserData for ViewHandle {
                 entry.set("primary", i == primary)?;
                 cursors.set(i + 1, entry)?;
             }
+            // Live positions re-synchronize a resumed command's staleness
+            // guard (DESIGN §4.2): these offsets are current by construction.
+            stale::bless(lua, view.buffer_id(), buffer.version());
             Ok(cursors)
         });
 
         methods.add_method("add_cursor", |lua, this, offset: usize| {
             Self::with_editor_mut(lua, |editor| {
+                check_stale(lua, editor, this.id)?;
                 let (view, buffer) = editor
                     .view_and_buffer_mut(this.id)
                     .ok_or_else(view_closed)?;
@@ -236,6 +242,7 @@ impl UserData for ViewHandle {
                 let primary = primary.unwrap_or(1).saturating_sub(1).min(cursors.len() - 1);
                 let snapshot = CursorSnapshot { cursors, primary };
                 Self::with_editor_mut(lua, |editor| {
+                    check_stale(lua, editor, this.id)?;
                     let (view, buffer) =
                         editor.view_and_buffer_mut(this.id).ok_or_else(view_closed)?;
                     view.restore(buffer, &snapshot)
@@ -252,6 +259,7 @@ impl UserData for ViewHandle {
         methods.add_method("extend", |lua, this, heads: Table| {
             let targets = parse_offsets(&heads)?;
             Self::with_editor_mut(lua, |editor| {
+                check_stale(lua, editor, this.id)?;
                 let (view, buffer) =
                     editor.view_and_buffer_mut(this.id).ok_or_else(view_closed)?;
                 for (i, &target) in targets.iter().enumerate() {
@@ -302,6 +310,7 @@ impl UserData for ViewHandle {
                 let ops = parse_edit_ops(&edits)?;
                 let targets = parse_offsets(&carets)?;
                 Self::with_editor_mut(lua, |editor| {
+                    check_stale(lua, editor, this.id)?;
                     editor
                         .transact(this.id, |view, buffer| {
                             for (i, &target) in targets.iter().enumerate() {
@@ -315,7 +324,9 @@ impl UserData for ViewHandle {
                             view.normalize(buffer);
                             Ok(())
                         })
-                        .map_err(mlua::Error::external)
+                        .map_err(mlua::Error::external)?;
+                    bless_current(lua, editor, this.id);
+                    Ok(())
                 })
             },
         );
@@ -348,6 +359,25 @@ impl UserData for ViewHandle {
 
 fn view_closed() -> mlua::Error {
     mlua::Error::external("view closed")
+}
+
+/// The staleness check (DESIGN §4.2) for view methods taking raw-offset
+/// arguments, against the view's buffer.
+fn check_stale(lua: &mlua::Lua, editor: &Editor, view_id: ViewId) -> mlua::Result<()> {
+    let view = editor.view(view_id).ok_or_else(view_closed)?;
+    let buffer = editor.buffer(view.buffer_id()).ok_or_else(view_closed)?;
+    stale::check(lua, view.buffer_id(), buffer.version())
+}
+
+/// After a mutation that passed its staleness check, accept the post-edit
+/// version on the guard: the buffer was provably clean, so the advance is the
+/// command's own edit.
+fn bless_current(lua: &mlua::Lua, editor: &Editor, view_id: ViewId) {
+    if let Some(view) = editor.view(view_id)
+        && let Some(buffer) = editor.buffer(view.buffer_id())
+    {
+        stale::bless(lua, view.buffer_id(), buffer.version());
+    }
 }
 
 /// Parse a Lua array of edit tables (`{ op="insert", at, text }` /

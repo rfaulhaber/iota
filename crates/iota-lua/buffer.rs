@@ -1,7 +1,15 @@
-use iota_core::{buffer::BufferId, editor::Editor, encoding, error::Error as CoreError, io};
+use iota_core::{
+    buffer::BufferId,
+    editor::Editor,
+    encoding,
+    error::Error as CoreError,
+    io,
+    mark::{Bias, MarkId},
+};
 use mlua::UserData;
 
 use super::error::{LuaOutcomeExt, LuaResultExt};
+use super::stale;
 
 #[derive(Debug)]
 pub struct BufferHandle {
@@ -48,6 +56,63 @@ impl BufferHandle {
     }
 }
 
+/// A Lua handle to one mark in one buffer (DESIGN §4.3).
+///
+/// Marks are buffer resources freed explicitly via `free()`, the same
+/// convention cursors follow; a handle dropped without `free()` leaks its
+/// mark until the buffer closes.
+#[derive(Debug)]
+pub struct MarkHandle {
+    buffer: BufferId,
+    mark: MarkId,
+}
+
+impl UserData for MarkHandle {
+    fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
+        // Reading a mark is the sanctioned re-entry point for a resumed
+        // command: the remapped offset is only meaningful against the
+        // buffer's current state, so the read re-synchronizes the staleness
+        // guard ("mark-based operations succeed", DESIGN §15 invariant 6).
+        methods.add_method("position", |lua, this, ()| {
+            let state = lua
+                .app_data_ref::<Editor>()
+                .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+            let buf = state
+                .buffer(this.buffer)
+                .ok_or_else(|| mlua::Error::external("buffer closed"))?;
+            let offset = buf
+                .mark_offset(this.mark)
+                .ok_or_else(|| mlua::Error::external("mark was freed"))?;
+            let version = buf.version();
+            drop(state);
+            stale::bless(lua, this.buffer, version);
+            Ok(offset)
+        });
+
+        // Idempotent: freeing an already-freed mark is a no-op, so cleanup
+        // paths need not track liveness.
+        methods.add_method("free", |lua, this, ()| {
+            let mut state = lua
+                .app_data_mut::<Editor>()
+                .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+            if let Some(buf) = state.buffer_mut(this.buffer) {
+                buf.remove_mark(this.mark);
+            }
+            Ok(())
+        });
+    }
+}
+
+fn parse_bias(bias: Option<&str>) -> mlua::Result<Bias> {
+    match bias {
+        None | Some("before") => Ok(Bias::Before),
+        Some("after") => Ok(Bias::After),
+        Some(other) => Err(mlua::Error::external(format!(
+            "invalid mark bias {other:?} (expected \"before\" or \"after\")"
+        ))),
+    }
+}
+
 /// The next character boundary after `offset`, or `None` at end of buffer.
 fn next_char_boundary(buffer: &iota_core::buffer::Buffer, offset: usize) -> Option<usize> {
     if offset >= buffer.len_bytes() {
@@ -77,12 +142,28 @@ fn prev_char_boundary(buffer: &iota_core::buffer::Buffer, offset: usize) -> Opti
 
 impl UserData for BufferHandle {
     fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
+        // Positional methods (offset, range, or line-index arguments) consult
+        // the staleness guard (DESIGN §4.2): inside a resumed segment of a
+        // demoted command, using a position against a buffer whose version
+        // advanced while the command was parked raises `E_STALE`. Mutations
+        // that pass the check re-synchronize the guard afterwards — the
+        // buffer was provably clean, so the new version is the command's own.
         methods.add_method("insert", |lua, this, (offset, text): (usize, String)| {
-            this.with_buffer_mut(lua, |buf| buf.insert(offset, &text).to_lua())
+            this.with_buffer_mut(lua, |buf| {
+                stale::check(lua, this.id, buf.version())?;
+                buf.insert(offset, &text).to_lua()?;
+                stale::bless(lua, this.id, buf.version());
+                Ok(())
+            })
         });
 
         methods.add_method("delete", |lua, this, (start, end): (usize, usize)| {
-            this.with_buffer_mut(lua, |buf| buf.delete(start, end).to_lua())
+            this.with_buffer_mut(lua, |buf| {
+                stale::check(lua, this.id, buf.version())?;
+                buf.delete(start, end).to_lua()?;
+                stale::bless(lua, this.id, buf.version());
+                Ok(())
+            })
         });
 
         // The yield-forbidden apply segment (DESIGN §4.2). Running `body` in a
@@ -106,25 +187,40 @@ impl UserData for BufferHandle {
         });
 
         methods.add_method("slice", |lua, this, (start, end): (usize, usize)| {
-            this.with_buffer(lua, |buf| buf.slice(start, end).to_lua())
+            this.with_buffer(lua, |buf| {
+                stale::check(lua, this.id, buf.version())?;
+                buf.slice(start, end).to_lua()
+            })
         });
 
         methods.add_method("char_at", |lua, this, offset: usize| {
-            this.with_buffer(lua, |buf| Ok(buf.char_at(offset).to_lua()?.to_string()))
+            this.with_buffer(lua, |buf| {
+                stale::check(lua, this.id, buf.version())?;
+                Ok(buf.char_at(offset).to_lua()?.to_string())
+            })
         });
 
         // Character-boundary stepping, for Lua motions that must walk the text
         // without splitting a UTF-8 scalar. `nil` at the buffer's ends.
         methods.add_method("next_boundary", |lua, this, offset: usize| {
-            this.with_buffer(lua, |buf| Ok(next_char_boundary(buf, offset)))
+            this.with_buffer(lua, |buf| {
+                stale::check(lua, this.id, buf.version())?;
+                Ok(next_char_boundary(buf, offset))
+            })
         });
 
         methods.add_method("prev_boundary", |lua, this, offset: usize| {
-            this.with_buffer(lua, |buf| Ok(prev_char_boundary(buf, offset)))
+            this.with_buffer(lua, |buf| {
+                stale::check(lua, this.id, buf.version())?;
+                Ok(prev_char_boundary(buf, offset))
+            })
         });
 
         methods.add_method("line", |lua, this, idx: usize| {
-            this.with_buffer(lua, |buf| buf.line(idx).to_lua())
+            this.with_buffer(lua, |buf| {
+                stale::check(lua, this.id, buf.version())?;
+                buf.line(idx).to_lua()
+            })
         });
 
         methods.add_method("len_bytes", |lua, this, ()| {
@@ -140,27 +236,68 @@ impl UserData for BufferHandle {
         });
 
         methods.add_method("line_content_len", |lua, this, idx: usize| {
-            this.with_buffer(lua, |buf| buf.line_content_len_bytes(idx).to_lua())
+            this.with_buffer(lua, |buf| {
+                stale::check(lua, this.id, buf.version())?;
+                buf.line_content_len_bytes(idx).to_lua()
+            })
         });
 
         methods.add_method("byte_to_line", |lua, this, offset: usize| {
-            this.with_buffer(lua, |buf| buf.byte_to_line(offset).to_lua())
+            this.with_buffer(lua, |buf| {
+                stale::check(lua, this.id, buf.version())?;
+                buf.byte_to_line(offset).to_lua()
+            })
         });
 
         methods.add_method("byte_to_line_col", |lua, this, offset: usize| {
-            this.with_buffer(lua, |buf| buf.byte_to_line_col(offset).to_lua())
+            this.with_buffer(lua, |buf| {
+                stale::check(lua, this.id, buf.version())?;
+                buf.byte_to_line_col(offset).to_lua()
+            })
         });
 
         methods.add_method(
             "line_col_to_byte",
             |lua, this, (line, col): (usize, usize)| {
-                this.with_buffer(lua, |buf| buf.line_col_to_byte(line, col).to_lua())
+                this.with_buffer(lua, |buf| {
+                    stale::check(lua, this.id, buf.version())?;
+                    buf.line_col_to_byte(line, col).to_lua()
+                })
             },
         );
 
         methods.add_method("line_to_byte", |lua, this, idx: usize| {
-            this.with_buffer(lua, |buf| buf.line_to_byte(idx).to_lua())
+            this.with_buffer(lua, |buf| {
+                stale::check(lua, this.id, buf.version())?;
+                buf.line_to_byte(idx).to_lua()
+            })
         });
+
+        // The staleness escape hatches and the mark surface (DESIGN §4.2-4.3).
+        methods.add_method("version", |lua, this, ()| {
+            this.with_buffer(lua, |buf| Ok(buf.version()))
+        });
+
+        methods.add_method("sync", |lua, this, ()| {
+            let version = this.with_buffer(lua, |buf| Ok(buf.version()))?;
+            stale::bless(lua, this.id, version);
+            Ok(())
+        });
+
+        methods.add_method(
+            "create_mark",
+            |lua, this, (offset, bias): (usize, Option<String>)| {
+                let bias = parse_bias(bias.as_deref())?;
+                this.with_buffer_mut(lua, |buf| {
+                    stale::check(lua, this.id, buf.version())?;
+                    let mark = buf.create_mark(offset, bias).to_lua()?;
+                    Ok(MarkHandle {
+                        buffer: this.id,
+                        mark,
+                    })
+                })
+            },
+        );
 
         methods.add_method("file_path", |lua, this, ()| {
             this.with_buffer(lua, |buf| Ok(buf.file_path().map(|p| p.to_string())))

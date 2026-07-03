@@ -165,14 +165,38 @@ Every command invocation runs in a fresh Lua coroutine.
 **Staleness rules for resumed code:**
 
 - Positions captured before a yield must be marks; marks remap and remain
-  valid. Raw byte offsets are tagged with the buffer version at capture; the
-  API raises a Lua error (`E_STALE`) if a raw offset is used against a buffer
-  whose version advanced, unless wrapped in `pos:revalidate()` /
-  `buffer:at_version(v)` escape hatches.
+  valid. Raw byte offsets (and line indices) are plain Lua integers and
+  cannot carry per-position version tags, so staleness is enforced **per
+  resumed command**: when a demoted command parks, the dispatcher records
+  every buffer's version; while the command runs after a resume, any
+  positional API call (an offset, range, or line index argument) against a
+  buffer whose version has advanced past the recorded one raises `E_STALE`.
+  A command that never yields never pays for or trips the guard.
+- A mutation that passed its own positional check refreshes the recorded
+  version (the buffer was provably clean, so the post-edit version is the
+  command's own doing), and acquiring a live position re-synchronizes the
+  command with that buffer: reading a mark (`mark:position()`) or the cursor
+  set (`view:cursors()`) accepts the buffer's current version, as does the
+  explicit escape hatch `buffer:sync()`. Mark-based mutations that take no
+  positional arguments (`view:insert` and friends) succeed regardless of
+  staleness — marks remap, that is the point — but do **not**
+  re-synchronize: they advance the version without validating any captured
+  offset, so raw offsets held across them raise until re-derived.
+  `buffer:version()` exposes the counter for manual checks. The guard is deliberately coarse: it catches the
+  capture-offset → yield → use-offset error class; per-position soundness
+  is what marks are for. (Version-tagged position userdata was considered
+  and rejected — it would put a userdata allocation and boundary crossing
+  on every position in the hottest Lua paths, and break plain-integer
+  arithmetic that motions rely on.)
+- If a command yields again, the recorded versions carry forward: edits the
+  command never acknowledged stay stale across any number of park/resume
+  cycles. Buffers created after the last park are treated as fresh.
 - The recommended idiom is **gather async, apply sync**: all yielding work
   first, then a final non-yielding segment applies edits. The helper
   `buffer:transact(fn)` runs `fn` with yields forbidden (yield inside =
-  error) so the apply segment is provably atomic.
+  error) so the apply segment is provably atomic. The staleness guard
+  remains active inside `transact` — a stale offset in the apply segment
+  raises there too.
 - Cancellation: `C-g` drops pending coroutines (they are simply never
   resumed) and flips their cancellation tokens so Rust-side work exits at its
   next checkpoint.
@@ -184,6 +208,13 @@ batch (bias: before/after, configurable per mark). Marks are the foundation
 for cursors, saved positions, demoted-coroutine captures, and view scroll
 anchors. Mark maintenance is O(marks affected) per batch; marks live in a
 per-buffer ordered structure to keep remapping cheap.
+
+Lua surface: `buffer:create_mark(offset, bias?)` (bias `"before"`/`"after"`,
+default `"before"`) returns a mark handle; `mark:position()` reads the
+remapped offset (and re-synchronizes the staleness guard, §4.2);
+`mark:free()` releases it. Marks are buffer resources freed explicitly, the
+same convention cursors follow — a handle dropped without `free()` leaks its
+mark until the buffer closes.
 
 ## 5. Command Execution Pipeline
 

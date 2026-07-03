@@ -19,16 +19,20 @@
 //! Staleness safety follows the *gather async, apply sync* idiom: do all
 //! yielding work first, then apply edits in a [`buffer:transact`] segment that
 //! forbids yields (see `buffer.rs`). Marks remap across the intervening edits;
-//! the `E_STALE` guardrail for raw offsets is a later refinement.
+//! raw offsets are covered by the per-resumed-command `E_STALE` guard (see
+//! `stale.rs`): parking records buffer versions, resuming installs them as the
+//! [`StaleGuard`], and positional API calls raise on a version mismatch.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
+use iota_core::buffer::BufferId;
 use mlua::{Function, Lua, MultiValue, Table, Thread, ThreadStatus, Value};
 
 use crate::scheduler::{JobId, Scheduler};
+use crate::stale::{self, StaleGuard};
 use crate::task::JobError;
 
 /// Identifies a parked (demoted) command awaiting resumption.
@@ -73,10 +77,13 @@ struct Resumption {
     value: ResumeValue,
 }
 
-/// A parked command: its coroutine and the background job feeding it.
+/// A parked command: its coroutine, the background job feeding it, and the
+/// buffer versions it had acknowledged when it parked (DESIGN §4.2 — these
+/// become the [`StaleGuard`] for its next resumed segment).
 struct Parked {
     thread: Thread,
     job: JobId,
+    observed: HashMap<BufferId, u64>,
 }
 
 /// Routes input to Lua commands and manages their demotion/resumption.
@@ -196,7 +203,13 @@ impl Dispatcher {
             ThreadStatus::Resumable => {
                 let effect = yielded.into_iter().next().unwrap_or(Value::Nil);
                 let job = self.spawn_effect(lua, id, &effect)?;
-                self.parked.insert(id, Parked { thread, job });
+                // Park-time observation set: on a first park this is every
+                // buffer's current version (the first segment ran
+                // synchronously, nothing edited behind it); on a re-park it
+                // carries the active guard forward so unacknowledged foreign
+                // edits stay stale.
+                let observed = stale::park_observations(lua);
+                self.parked.insert(id, Parked { thread, job, observed });
                 Ok(Dispatch::Demoted(id))
             }
             // Finished (returned) or errored-and-finished: either way it is no
@@ -211,8 +224,13 @@ impl Dispatcher {
             return Ok(());
         };
         let value = resumption.value.into_lua_value(lua)?;
-        self.drive(lua, resumption.id, parked.thread, value)?;
-        Ok(())
+        // The staleness guard is active for exactly this resumed segment;
+        // installing/removing app_data requires no outstanding borrows, which
+        // holds here (between keystrokes, outside any editor borrow).
+        lua.set_app_data(StaleGuard::new(parked.observed));
+        let driven = self.drive(lua, resumption.id, parked.thread, value);
+        lua.remove_app_data::<StaleGuard>();
+        driven.map(|_| ())
     }
 
     /// Interpret a yielded effect table and spawn the Rust work that will
@@ -405,5 +423,272 @@ mod tests {
             Dispatch::Completed
         );
         assert_eq!(buffer_text(&runtime), "ok");
+    }
+
+    // ── E_STALE (DESIGN §4.2 staleness rules, invariant #6) ──────────
+
+    use crate::runtime::LuaRuntime as Rt;
+
+    /// Drive `dispatcher` until nothing is parked (all effects resumed).
+    fn pump_to_completion(runtime: &Rt, dispatcher: &mut Dispatcher) {
+        while dispatcher.parked_count() > 0 {
+            assert!(
+                dispatcher
+                    .pump_blocking(runtime.lua(), Duration::from_secs(2))
+                    .unwrap()
+            );
+        }
+    }
+
+    /// Define a command that parks at a sleep, dispatch it, and assert it
+    /// demoted. The command body is `prefix .. <yield> .. suffix`.
+    fn dispatch_across_yield(
+        runtime: &Rt,
+        dispatcher: &mut Dispatcher,
+        before_yield: &str,
+        after_yield: &str,
+    ) {
+        runtime
+            .exec(&format!(
+                r#"iota.command.define("staleness_case", function()
+                       {before_yield}
+                       iota.async.sleep(5)
+                       {after_yield}
+                   end)"#
+            ))
+            .unwrap();
+        let outcome = dispatcher.dispatch(runtime.lua(), "staleness_case").unwrap();
+        assert!(matches!(outcome, Dispatch::Demoted(_)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_offset_raises_after_foreign_edit() {
+        let (runtime, mut dispatcher) = setup();
+        runtime.exec(r#"TEST_BUFFER:insert(0, "hello")"#).unwrap();
+        dispatch_across_yield(
+            &runtime,
+            &mut dispatcher,
+            "local off = 0",
+            r#"local ok, err = pcall(function() return TEST_BUFFER:slice(off, 5) end)
+               RESULT_OK = ok
+               RESULT_ERR = tostring(err)"#,
+        );
+
+        // A "keystroke" lands while the command is parked: foreign edit.
+        runtime.exec(r#"TEST_BUFFER:insert(0, "xx")"#).unwrap();
+
+        pump_to_completion(&runtime, &mut dispatcher);
+        assert!(!runtime.eval::<bool>("RESULT_OK").unwrap());
+        let err = runtime.eval::<String>("RESULT_ERR").unwrap();
+        assert!(err.contains("E_STALE"), "unexpected error: {err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resumed_command_unaffected_without_foreign_edit() {
+        let (runtime, mut dispatcher) = setup();
+        runtime.exec(r#"TEST_BUFFER:insert(0, "hello")"#).unwrap();
+        dispatch_across_yield(
+            &runtime,
+            &mut dispatcher,
+            "",
+            // Positional read passes; the command's own positional edit
+            // passes and re-blesses; a read after its own edit passes too.
+            r#"assert(TEST_BUFFER:slice(0, 5) == "hello")
+               TEST_BUFFER:insert(5, "!")
+               assert(TEST_BUFFER:slice(0, 6) == "hello!")"#,
+        );
+
+        pump_to_completion(&runtime, &mut dispatcher);
+        assert_eq!(buffer_text(&runtime), "hello!");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mark_read_reblesses_the_guard() {
+        let (runtime, mut dispatcher) = setup();
+        runtime.exec(r#"TEST_BUFFER:insert(0, "hello world")"#).unwrap();
+        dispatch_across_yield(
+            &runtime,
+            &mut dispatcher,
+            "local m = TEST_BUFFER:create_mark(6)",
+            // The mark remaps across the foreign insert; reading it accepts
+            // the current version, so positional calls work again.
+            r#"local at = m:position()
+               RESULT = TEST_BUFFER:slice(at, at + 5)
+               m:free()"#,
+        );
+
+        runtime.exec(r#"TEST_BUFFER:insert(0, ">> ")"#).unwrap();
+
+        pump_to_completion(&runtime, &mut dispatcher);
+        assert_eq!(runtime.eval::<String>("RESULT").unwrap(), "world");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_escape_hatch_accepts_current_state() {
+        let (runtime, mut dispatcher) = setup();
+        runtime.exec(r#"TEST_BUFFER:insert(0, "hello")"#).unwrap();
+        dispatch_across_yield(
+            &runtime,
+            &mut dispatcher,
+            "",
+            r#"local ok = pcall(function() return TEST_BUFFER:slice(0, 2) end)
+               STALE_BEFORE_SYNC = not ok
+               TEST_BUFFER:sync()
+               RESULT = TEST_BUFFER:slice(0, 2)"#,
+        );
+
+        runtime.exec(r#"TEST_BUFFER:insert(0, "xx")"#).unwrap();
+
+        pump_to_completion(&runtime, &mut dispatcher);
+        assert!(runtime.eval::<bool>("STALE_BEFORE_SYNC").unwrap());
+        assert_eq!(runtime.eval::<String>("RESULT").unwrap(), "xx");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn staleness_carries_across_multiple_yields() {
+        let (runtime, mut dispatcher) = setup();
+        runtime.exec(r#"TEST_BUFFER:insert(0, "hello")"#).unwrap();
+        dispatch_across_yield(
+            &runtime,
+            &mut dispatcher,
+            "",
+            // Never acknowledges the foreign edit before parking again: the
+            // staleness must survive the second park/resume cycle.
+            r#"iota.async.sleep(5)
+               local ok, err = pcall(function() return TEST_BUFFER:slice(0, 2) end)
+               RESULT_OK = ok
+               RESULT_ERR = tostring(err)"#,
+        );
+
+        runtime.exec(r#"TEST_BUFFER:insert(0, "xx")"#).unwrap();
+
+        pump_to_completion(&runtime, &mut dispatcher);
+        assert!(!runtime.eval::<bool>("RESULT_OK").unwrap());
+        let err = runtime.eval::<String>("RESULT_ERR").unwrap();
+        assert!(err.contains("E_STALE"), "unexpected error: {err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guard_stays_active_inside_transact() {
+        let (runtime, mut dispatcher) = setup();
+        runtime.exec(r#"TEST_BUFFER:insert(0, "hello")"#).unwrap();
+        dispatch_across_yield(
+            &runtime,
+            &mut dispatcher,
+            "local off = 0",
+            r#"local ok, err = pcall(function()
+                   TEST_BUFFER:transact(function() TEST_BUFFER:insert(off, "!") end)
+               end)
+               RESULT_OK = ok
+               RESULT_ERR = tostring(err)"#,
+        );
+
+        runtime.exec(r#"TEST_BUFFER:insert(0, "xx")"#).unwrap();
+
+        pump_to_completion(&runtime, &mut dispatcher);
+        assert!(!runtime.eval::<bool>("RESULT_OK").unwrap());
+        let err = runtime.eval::<String>("RESULT_ERR").unwrap();
+        assert!(err.contains("E_STALE"), "unexpected error: {err}");
+        // The stale edit was refused: the foreign edit is the only change.
+        assert_eq!(buffer_text(&runtime), "xxhello");
+    }
+
+    /// Open a view on the test buffer and expose it to Lua as `TEST_VIEW`.
+    fn open_test_view(runtime: &Rt) {
+        let view_id = {
+            let mut editor = runtime
+                .lua()
+                .app_data_mut::<iota_core::editor::Editor>()
+                .unwrap();
+            let buffer_id = editor.buffer_ids().next().unwrap();
+            editor.open_view(buffer_id).unwrap()
+        };
+        runtime
+            .lua()
+            .globals()
+            .set("TEST_VIEW", crate::view::ViewHandle::new(view_id))
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn view_cursors_reblesses_and_stale_selections_raise() {
+        let (runtime, mut dispatcher) = setup();
+        runtime.exec(r#"TEST_BUFFER:insert(0, "hello world")"#).unwrap();
+        open_test_view(&runtime);
+
+        dispatch_across_yield(
+            &runtime,
+            &mut dispatcher,
+            "",
+            // Stale raw offsets are refused by the selection API; reading
+            // the live cursor set re-synchronizes, after which writing a
+            // selection derived from it succeeds.
+            r#"local ok, err = pcall(function()
+                   TEST_VIEW:set_selections({ { anchor = 0, head = 5 } })
+               end)
+               RESULT_OK = ok
+               RESULT_ERR = tostring(err)
+               local cur = TEST_VIEW:cursors()[1]
+               TEST_VIEW:set_selections({ { anchor = cur.head, head = cur.head } })"#,
+        );
+
+        runtime.exec(r#"TEST_BUFFER:insert(0, ">> ")"#).unwrap();
+
+        pump_to_completion(&runtime, &mut dispatcher);
+        assert!(!runtime.eval::<bool>("RESULT_OK").unwrap());
+        let err = runtime.eval::<String>("RESULT_ERR").unwrap();
+        assert!(err.contains("E_STALE"), "unexpected error: {err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mark_based_mutation_succeeds_on_stale_buffer_without_blessing() {
+        let (runtime, mut dispatcher) = setup();
+        runtime.exec(r#"TEST_BUFFER:insert(0, "hello")"#).unwrap();
+        open_test_view(&runtime);
+
+        dispatch_across_yield(
+            &runtime,
+            &mut dispatcher,
+            "",
+            // view:insert takes no positional argument: it succeeds on a
+            // stale buffer (cursors are marks and remap) but must not
+            // re-synchronize — captured raw offsets stay stale after it.
+            r#"TEST_VIEW:insert("!")
+               INSERTED = true
+               local ok, err = pcall(function() return TEST_BUFFER:slice(0, 2) end)
+               RESULT_OK = ok
+               RESULT_ERR = tostring(err)"#,
+        );
+
+        runtime.exec(r#"TEST_BUFFER:insert(0, "xx")"#).unwrap();
+
+        pump_to_completion(&runtime, &mut dispatcher);
+        assert!(runtime.eval::<bool>("INSERTED").unwrap());
+        assert!(buffer_text(&runtime).contains('!'));
+        assert!(!runtime.eval::<bool>("RESULT_OK").unwrap());
+        let err = runtime.eval::<String>("RESULT_ERR").unwrap();
+        assert!(err.contains("E_STALE"), "unexpected error: {err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn buffer_created_while_parked_is_fresh() {
+        let (runtime, mut dispatcher) = setup();
+        dispatch_across_yield(
+            &runtime,
+            &mut dispatcher,
+            "",
+            // NEW_BUFFER did not exist when the command parked: it has no
+            // recorded version, so positional calls against it pass even
+            // though the command never acknowledged its creation.
+            r#"NEW_BUFFER:insert(0, "fresh")
+               RESULT = NEW_BUFFER:slice(0, 5)"#,
+        );
+
+        runtime
+            .exec(r#"NEW_BUFFER = iota.create_buffer("")"#)
+            .unwrap();
+
+        pump_to_completion(&runtime, &mut dispatcher);
+        assert_eq!(runtime.eval::<String>("RESULT").unwrap(), "fresh");
     }
 }

@@ -48,10 +48,10 @@ byte offsets* (DECIDED 2026-06-28: refactor the core to byte offsets).
   is now *wired into =iota-server=* — input flows through the Lua keymap layer
   (keymap-design Slice A, 2026-06-30): =KeyEvent → key_token → iota.keymap →
   D7 dispatch=, baseline =insert=/=normal= states + a =ViewHandle= editing
-  surface in =iota-lua=, and the hardcoded =dispatch.rs= is *deleted*. Still
-  pending: =E_STALE= raw-offset guarding, keymap Slices B (trie/counts/timeout)
-  and C (operators), and the =undo.boundary()= policy (D6 tail). The Lua error
-  convention (D8) is done.
+  surface in =iota-lua=, and the hardcoded =dispatch.rs= is *deleted*. Keymap
+  Slices B (trie/counts/timeout), C (operators/registers/selections/repeat),
+  and D-1 (=E_STALE=, 2026-07-02) are done, as is the Lua error convention
+  (D8). Still pending: the =undo.boundary()= policy (D6 tail).
 - MISSING: minimal damaged-line =ViewDelta= emission (server sends full
   snapshots for now); =ClientConn= / socket transport (deferred to Phase 4);
   the golden-message corpus.
@@ -109,10 +109,17 @@ remaining toward a *real* skeleton: damaged-line deltas.
     =<esc>= as accumulated typed text; replayed per current cursor; yank excluded.
     Pure-Lua in the vim package (zero new Rust); core gained only the neutral
     =region_motion=/=region_textobject=/=region_linewise= seam.
-13. NEXT: =E_STALE= positions (D7 tail); the D6 =undo.boundary()= policy
-    (per-command + insert coalescing + idle); minimal damaged-line =ViewDelta=
-    emission + golden-message corpus. Later: named-register selection (="a=),
-    visual-op =.=-repeat, BlockWise editing.
+13. [DONE 2026-07-02] =E_STALE= (D7 tail, keymap Slice D-1): per-resumed-command
+    staleness guard — park records buffer versions, resume installs a
+    =StaleGuard=, positional Lua APIs raise =E_STALE= on version mismatch;
+    re-sync via positional mutations that passed their own check,
+    =mark:position()=, =view:cursors()=, or =buffer:sync()= (mark-based
+    mutations succeed but do not re-sync). Lua gains =buffer:version()= and
+    the mark surface (=create_mark=/=position=/=free=).
+14. NEXT: the D6 =undo.boundary()= policy (per-command + insert coalescing +
+    idle); minimal damaged-line =ViewDelta= emission + golden-message corpus.
+    Later: named-register selection (="a=), visual-op =.=-repeat, BlockWise
+    editing.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

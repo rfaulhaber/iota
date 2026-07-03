@@ -158,7 +158,7 @@ dispatcher exists.
       depends on the command dispatcher (D7). Until then, one transaction =
       one undo step.
 
-### D7 — Yield-demotion command model (LARGELY RESOLVED 2026-06-30; E_STALE + keymap layer deferred)
+### D7 — Yield-demotion command model (LARGELY RESOLVED 2026-06-30; E_STALE landed 2026-07-02; keymap layer in progress)
 
 `DESIGN.md` §4.2: every command runs in a fresh Lua coroutine; completing
 without yielding = interactive; yielding = demoted to background, resumed on
@@ -182,12 +182,23 @@ the existing `Scheduler`.
 - [x] `buffer:transact(fn)` (yield-forbidden apply segment): runs `fn` in a
       child coroutine and rejects a yield as an error. Tested with the
       *gather async, apply sync* idiom (`iota.async.echo` then `transact`).
-- [ ] `E_STALE` enforcement on raw offsets vs buffer version: deferred. The
-      *safe* path is delivered — marks remap across edits, and `transact`
-      guarantees the apply segment can't be interleaved — which is the
-      recommended idiom anyway. `E_STALE` is the guardrail for the unsafe
-      raw-offset path and needs a version-tagged position userdata threaded
-      through the whole Lua buffer API.
+- [x] `E_STALE` enforcement on raw offsets vs buffer version (2026-07-02,
+      keymap Slice D-1). **Deviation from the original §4.2 wording, now
+      reconciled in `DESIGN.md`:** per-position version-tagged userdata was
+      rejected (a userdata allocation + boundary crossing per position on the
+      hottest paths; breaks plain-integer arithmetic). Enforcement is **per
+      resumed command** instead: parking records every buffer's version
+      (`stale::park_observations`, carried forward across re-parks so
+      unacknowledged foreign edits stay stale); resuming installs a
+      `StaleGuard` in `app_data` for exactly that segment; every positional
+      Lua API (offset/range/line-index argument on `BufferHandle`/`ViewHandle`)
+      raises `E_STALE` on a version mismatch. Re-sync ("bless") on: a mutation
+      that passed its own check, `mark:position()`, `view:cursors()`, and the
+      `buffer:sync()` escape hatch (replaces the speculative
+      `pos:revalidate()`/`buffer:at_version(v)`). `buffer:version()` and the
+      mark surface (`buffer:create_mark(offset, bias?)` → `mark:position()`/
+      `mark:free()`) are now exposed to Lua. Interactive commands never see a
+      guard (one absent-`app_data` lookup per positional call).
 - [x] §8 keymap / state / mode resolution — **Slices A + B landed** (2026-06-30).
       Slice A (ownership inversion): `iota-server` holds a `LuaRuntime` (owning
       the `Editor` in `app_data`) + `Dispatcher`; input flows

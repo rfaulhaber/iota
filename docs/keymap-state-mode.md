@@ -480,9 +480,14 @@ implementation needed:
   see §13).
 - **`which-key`-style discovery** (showing pending-prefix candidates) — out of
   scope; the `desc` field reserves space for it.
-- **`E_STALE`** for raw offsets (D7 tail) intersects operator regions captured
-  across a demoted command; the safe path (marks + `transact`) covers operators
-  written in the recommended idiom.
+- ~~**`E_STALE`** for raw offsets (D7 tail)~~ — **landed 2026-07-02 (Slice
+  D-1)**: enforcement is per resumed command (versions recorded at park,
+  checked on every positional call after resume; re-sync via positional
+  mutations that passed their own check, `mark:position()`,
+  `view:cursors()`, or `buffer:sync()` — mark-based mutations like
+  `view:insert` succeed but do not re-sync). An operator
+  region captured across a demoted command now raises rather than applying
+  stale offsets; the safe path (marks + `transact`) is unchanged.
 - Detailed multiple-cursor semantics → `docs/multiple-cursor-semantics.md`.
 - Lua module/naming/error specifics → `docs/lua-stdlib-design.md`.
 
