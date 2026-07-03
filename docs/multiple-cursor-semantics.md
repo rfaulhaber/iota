@@ -188,8 +188,9 @@ Undo is already multi-cursor-correct in shape (D6, DESIGN §7):
 with self-insert coalescing (decision #16). One self-insert keystroke across N
 cursors is already one batch → one node; *consecutive* self-insert keystrokes
 coalesce into that node until broken by motion / non-insert / idle. Operators
-and `.` repeat call `undo.boundary()` (DESIGN §7) to force a node edge so a
-multi-cursor operator is never half-merged with neighbouring inserts.
+run as boundary transactions (DESIGN §7) — they commit the pending group
+before and after — so a multi-cursor operator is never half-merged with
+neighbouring inserts; `.` repeat wraps its replay in an explicit undo group.
 
 **Invariant (test).** N edit-commands then N undos restore the text *and* the
 acting view's full cursor set, including count changes — the property test

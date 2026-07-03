@@ -126,15 +126,14 @@ and a `buffer_views` reverse index. **Cursors live in views** (decision #4).
 - [ ] Scroll anchor is a plain byte offset; revisit as a mark-backed anchor
       when the TUI needs stable scroll across edits.
 
-### D6 — Undo carries cursor/view state + buffer wiring (LARGELY RESOLVED 2026-06-30; Lua boundary policy deferred to D7)
+### D6 — Undo carries cursor/view state + buffer wiring (RESOLVED 2026-07-03; boundary policy landed as Slice D-2)
 
 `DESIGN.md` §7 / decision #16: undo nodes store the acting `ViewId` and the
 acting view's full cursor state (before/after); the default boundary policy is
 per-command with self-insert coalescing (break on motion, non-insert command,
-or 2s idle). The tree primitive now carries cursor/view state and is wired
-through `Buffer` into the batch-apply path; the *transaction* is the undo
-boundary for now, with the Lua coalescing/idle policy layered on in D7 once the
-dispatcher exists.
+or 2s idle). The tree primitive carries cursor/view state and is wired
+through `Buffer` into the batch-apply path; the boundary mechanism/policy
+split landed 2026-07-03 (see the last checkbox).
 
 - [x] Store acting `ViewId` + cursor-set before/after on each node
       (`undo::UndoCursors`, stamped via `Buffer::stamp_undo_cursors`).
@@ -153,10 +152,26 @@ dispatcher exists.
       including caret jumps marks can't reconstruct (invariant #4,
       `editor::tests::undo_restores_text_and_acting_cursors`); plus redo
       restores post-edit cursors and the acting-view-vs-invoking-view case.
-- [ ] Implement the default boundary policy (per-command + self-insert
-      coalescing + 2s idle) in Lua over an `undo.boundary()` primitive;
-      depends on the command dispatcher (D7). Until then, one transaction =
-      one undo step.
+- [x] Default boundary policy (per-command + self-insert coalescing + 2s
+      idle), landed 2026-07-03 (keymap Slice D-2). **Deviation from the
+      speculative `undo.boundary()` shape, now reconciled in `DESIGN.md`
+      §7:** the mechanism is Rust, the policy Lua. `Editor::transact` gained
+      a pending-group model — `transact` (boundary; commits before and
+      after), `transact_coalescing(idle)` (joins the group; breaks lazily on
+      idle or a foreign acting view), and per-buffer holds
+      (`begin_undo_group`/`end_undo_group`) that meld any transactions into
+      one node. The pending group carries merged cursor metadata (first
+      `before`, last `after`) stamped at commit — including the auto-commit
+      inside undo/redo, fixing the read-then-navigate cursor ordering that
+      coalescing would have broken. Cursor-mutating view methods break an
+      unheld group (motion breaks coalescing); `view:undo_boundary()`
+      forces a break even under a hold. Lua surface:
+      `view:insert(text, { coalesce = true | ms })`, `view:undo()`,
+      `view:redo()`, `view:undo_boundary()`,
+      `view:begin_undo_group()`/`end_undo_group()`. Policy layer: base
+      coalesces self-inserts and binds `C-z`/`C-y`; vim wraps insert
+      sessions, change-operator+insert, counted `x`, and `.`-replay in
+      groups, splits on arrow-in-insert, and binds `u`/`C-r`.
 
 ### D7 — Yield-demotion command model (LARGELY RESOLVED 2026-06-30; E_STALE landed 2026-07-02; keymap layer in progress)
 
@@ -245,8 +260,9 @@ the existing `Scheduler`.
       **selection API** deviation is now **resolved** (C-3a): selection-first
       (kakoune/helix) verbs are buildable with no Rust patch. Remaining tracked
       deviation: register/`C-g` must stay Lua-driven.
-- [ ] The D6 undo-boundary `undo.boundary()` primitive now has its prerequisite
-      (a dispatcher); implement the per-command + coalescing + idle policy.
+- [x] The D6 undo-boundary policy (per-command + coalescing + idle) landed
+      2026-07-03 as keymap Slice D-2 — see the last D6 checkbox for the
+      as-built shape.
 
 ### D8 — Lua error convention (RESOLVED 2026-06-30)
 

@@ -217,6 +217,8 @@ end
 
 -- Close an insert-session record on <esc>. Drop the text if the session went
 -- dirty; record nothing for an empty plain insert (keep any prior record).
+-- The replay wraps itself in an undo group so a repeated change (prefix +
+-- typed text) lands as one node, like the original session did.
 local function finish_insert(ctx)
   local vid = ctx.view:id()
   local r = insert_rec[vid]
@@ -226,8 +228,10 @@ local function finish_insert(ctx)
   local prefix = r.prefix
   if not prefix and #text == 0 then return end
   last[vid] = { replay = function(c)
+    c.view:begin_undo_group()
     if prefix then prefix(c) end
     if #text > 0 then c.view:insert(text) end
+    c.view:end_undo_group()
     c.view:set_state("normal")
   end }
 end
@@ -238,6 +242,9 @@ local function play(ctx)
   replaying[ctx.view:id()] = true
   local ok, err = pcall(rec.replay, ctx)
   replaying[ctx.view:id()] = false
+  -- A replay that died mid-group must not leave the hold open (no-op if the
+  -- replay closed it or never opened one).
+  ctx.view:end_undo_group()
   if not ok then error(err) end
 end
 
@@ -251,6 +258,14 @@ local function record_change(ctx, op_name, region_fn)
   if op.after == "insert" then begin_insert(ctx, replay) else set_last(ctx, replay) end
 end
 
+-- A change operator (after = insert) melds its delete with the insert session
+-- that follows into one undo node (vim: `cw` + typed text undoes together).
+-- Called before the operator applies; the group ends on <esc>.
+local function begin_change_group(ctx, op_name)
+  local op = op_name and iota.operator.__defs[op_name]
+  if op and op.after == "insert" then ctx.view:begin_undo_group() end
+end
+
 -- Operator-pending completions that also record. Each reads the pending operator
 -- BEFORE completing (completion clears it) and captures a self-contained region
 -- builder so replay reconstructs the region at the current cursor.
@@ -258,6 +273,7 @@ local function rec_motion(ctx, motion)
   local p = iota.op.__pending[ctx.view:id()]
   local op_name = p and p.name
   local count = ((p and p.count) or 1) * (ctx.count or 1)
+  begin_change_group(ctx, op_name)
   iota.op.complete_motion(ctx, motion)
   record_change(ctx, op_name, function(buf, cur) return iota.op.region_motion(buf, cur, motion, count) end)
 end
@@ -265,6 +281,7 @@ end
 local function rec_textobject(ctx, name)
   local p = iota.op.__pending[ctx.view:id()]
   local op_name = p and p.name
+  begin_change_group(ctx, op_name)
   iota.op.complete_textobject(ctx, name)
   record_change(ctx, op_name, function(buf, cur) return iota.op.region_textobject(buf, cur, name) end)
 end
@@ -273,15 +290,22 @@ local function rec_linewise(ctx)
   local p = iota.op.__pending[ctx.view:id()]
   local op_name = p and p.name
   local count = ((p and p.count) or 1) * (ctx.count or 1)
+  begin_change_group(ctx, op_name)
   iota.op.complete_linewise(ctx)
   record_change(ctx, op_name, function(buf, cur) return iota.op.region_linewise(buf, cur, count) end)
 end
 
--- Single-shot changes (record their own effect).
+-- Single-shot changes (record their own effect). A counted `x` groups its
+-- per-char deletes into one undo node, both live and on replay.
 local function rec_x(ctx)
   local count = ctx.count or 1
-  for _ = 1, count do ctx.view:delete_forward() end
-  set_last(ctx, function(c) for _ = 1, count do c.view:delete_forward() end end)
+  local function run(c)
+    c.view:begin_undo_group()
+    for _ = 1, count do c.view:delete_forward() end
+    c.view:end_undo_group()
+  end
+  run(ctx)
+  set_last(ctx, run)
 end
 
 local function rec_paste(ctx, after)
@@ -290,7 +314,10 @@ local function rec_paste(ctx, after)
 end
 
 -- `i`: enter insert and open an insert-session record (no change prefix).
+-- The whole session is one undo node (vim semantics): the group opened here
+-- is released by `<esc>`.
 local function rec_insert(ctx)
+  ctx.view:begin_undo_group()
   ctx.view:set_state("insert")
   begin_insert(ctx, nil)
 end
@@ -312,8 +339,10 @@ do
   wrap("<tab>", function(ctx) rec_type(ctx, "\t") end)
   wrap("<bs>", rec_backspace)
   wrap("<del>", rec_dirty)
+  -- Caret motion mid-insert starts a new undo point (vim ins-special-special):
+  -- the forced boundary splits the session's held group at the motion.
   for _, k in ipairs({ "<left>", "<right>", "<up>", "<down>", "<home>", "<end>" }) do
-    wrap(k, rec_dirty)
+    wrap(k, function(ctx) ctx.view:undo_boundary(); rec_dirty(ctx) end)
   end
 
   local base_fallback = insert_def.fallback
@@ -338,6 +367,8 @@ iota.state.define("normal", {
     ["0"] = { run = function(ctx) ctx.view:move("line_start") end },
     ["$"] = { run = function(ctx) ctx.view:move("line_end") end },
     ["x"] = { run = function(ctx) rec_x(ctx) end },
+    ["u"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:undo() end end },
+    ["C-r"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:redo() end end },
     ["d"] = { run = function(ctx) iota.op.enter(ctx, "delete") end },
     ["c"] = { run = function(ctx) iota.op.enter(ctx, "change") end },
     ["y"] = { run = function(ctx) iota.op.enter(ctx, "yank") end },
@@ -379,7 +410,8 @@ iota.state.define("visual", {
     ["b"] = { run = function(ctx) iota.op.extend(ctx, "b") end },
     ["e"] = { run = function(ctx) iota.op.extend(ctx, "e") end },
     ["d"] = { run = function(ctx) iota.op.apply_selection(ctx, "delete") end },
-    ["c"] = { run = function(ctx) iota.op.apply_selection(ctx, "change") end },
+    -- Visual change melds the delete with the insert session, like `cw`.
+    ["c"] = { run = function(ctx) ctx.view:begin_undo_group(); iota.op.apply_selection(ctx, "change") end },
     ["y"] = { run = function(ctx) iota.op.apply_selection(ctx, "yank") end },
   },
 })
@@ -406,6 +438,11 @@ iota.state.define("operator-pending", {
 })
 
 -- Enter normal from anywhere; `i` returns to insert. Leaving insert finalizes an
--- in-progress `.`-repeat insert record (`<esc>` is unbound in the insert state,
--- so this base binding handles it).
-iota.keymap.base["<esc>"] = { run = function(ctx) finish_insert(ctx); ctx.view:set_state("normal") end }
+-- in-progress `.`-repeat insert record and releases the session's undo group
+-- (`<esc>` is unbound in the insert state, so this base binding handles it;
+-- end_undo_group is a no-op when no session opened one).
+iota.keymap.base["<esc>"] = { run = function(ctx)
+  finish_insert(ctx)
+  ctx.view:end_undo_group()
+  ctx.view:set_state("normal")
+end }

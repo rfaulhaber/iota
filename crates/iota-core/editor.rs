@@ -9,6 +9,7 @@
 //! protocol exists and there is something concrete for a client to be.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use slotmap::SlotMap;
 
@@ -26,9 +27,17 @@ pub struct Editor {
     views: SlotMap<ViewId, View>,
     /// Reverse index: which views observe a given buffer.
     buffer_views: HashMap<BufferId, HashSet<ViewId>>,
+    /// Buffers whose undo group is held open by an explicit
+    /// [`begin_undo_group`](Editor::begin_undo_group), keyed to the holding
+    /// view (DESIGN §7).
+    undo_holds: HashMap<BufferId, ViewId>,
     /// The single implicit workspace (decision #9; UI exposes one until Phase 11).
     default_workspace: WorkspaceId,
 }
+
+/// The decision-16 default for how long a coalesced insert group may sit idle
+/// before the next edit starts a new undo node.
+pub const DEFAULT_COALESCE_IDLE: Duration = Duration::from_secs(2);
 
 impl Default for Editor {
     fn default() -> Self {
@@ -45,6 +54,7 @@ impl Editor {
             buffers: SlotMap::with_key(),
             views: SlotMap::with_key(),
             buffer_views: HashMap::new(),
+            undo_holds: HashMap::new(),
             default_workspace,
         }
     }
@@ -64,6 +74,7 @@ impl Editor {
 
     /// Close a buffer, discarding every view that observed it.
     pub fn close_buffer(&mut self, id: BufferId) -> Option<Buffer> {
+        self.undo_holds.remove(&id);
         if let Some(view_ids) = self.buffer_views.remove(&id) {
             for view_id in view_ids {
                 self.views.remove(view_id);
@@ -102,10 +113,17 @@ impl Editor {
         Ok(view_id)
     }
 
-    /// Close a view, freeing its cursor marks from the buffer.
+    /// Close a view, freeing its cursor marks from the buffer. A hold the view
+    /// had on its buffer's undo group is released (committing the group).
     pub fn close_view(&mut self, view_id: ViewId) -> Result<()> {
         let mut view = self.views.remove(view_id).ok_or(Error::ViewNotFound)?;
         let buffer_id = view.buffer_id();
+        if self.undo_holds.get(&buffer_id) == Some(&view_id) {
+            self.undo_holds.remove(&buffer_id);
+            if let Some(buffer) = self.buffers.get_mut(buffer_id) {
+                buffer.commit_undo();
+            }
+        }
         if let Some(buffer) = self.buffers.get_mut(buffer_id) {
             view.release(buffer);
         }
@@ -152,21 +170,138 @@ impl Editor {
     /// Run a command against a view and its buffer as one undo step.
     ///
     /// Snapshots the acting view's cursors, runs `f` (which performs the text
-    /// edits via [`Buffer::apply`] and any cursor moves), then commits a single
-    /// undo node spanning the whole command and stamps it with the before/after
-    /// cursor state. This transaction *is* the undo boundary for now; the
-    /// Lua-driven coalescing policy (decision #16) layers on top later.
+    /// edits via [`Buffer::apply`] and any cursor moves), and commits the
+    /// buffer's pending undo group before and after — one command, one node.
+    /// While the buffer's group is [held](Editor::begin_undo_group) by
+    /// `view_id`, the transaction coalesces into the group instead.
     pub fn transact<F>(&mut self, view_id: ViewId, f: F) -> Result<()>
     where
         F: FnOnce(&mut View, &mut Buffer) -> Result<()>,
     {
+        self.transact_grouped(view_id, None, f)
+    }
+
+    /// Run a command like [`transact`](Editor::transact), but coalesce its
+    /// edits into the buffer's pending undo group (DESIGN §7).
+    ///
+    /// The group breaks first — committing as its own node — if it has been
+    /// idle longer than `idle` (`None` = never; checked lazily, no timers) or
+    /// if a different view drove it. Consecutive self-inserts routed through
+    /// here form the decision-16 default of one node per typing burst.
+    pub fn transact_coalescing<F>(
+        &mut self,
+        view_id: ViewId,
+        idle: Option<Duration>,
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&mut View, &mut Buffer) -> Result<()>,
+    {
+        self.transact_grouped(view_id, Some(idle), f)
+    }
+
+    /// The shared transaction body. `coalesce` is `None` for a boundary
+    /// transaction, `Some(idle)` for a coalescing one; an active hold
+    /// overrides either (the holder always coalesces with no idle break, and
+    /// any other view is forced to a boundary so its edits never join the
+    /// held group).
+    fn transact_grouped<F>(
+        &mut self,
+        view_id: ViewId,
+        coalesce: Option<Option<Duration>>,
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&mut View, &mut Buffer) -> Result<()>,
+    {
+        let buffer_id = self.views.get(view_id).ok_or(Error::ViewNotFound)?.buffer_id();
+        let coalesce = match self.undo_holds.get(&buffer_id) {
+            Some(&holder) if holder == view_id => Some(None),
+            Some(_) => None,
+            None => coalesce,
+        };
+
         let (view, buffer) = self.view_and_buffer_mut(view_id).ok_or(Error::ViewNotFound)?;
+        let break_first = match coalesce {
+            None => true,
+            Some(idle) => {
+                buffer.has_pending_undo()
+                    && (buffer.undo_pending_view() != Some(view_id)
+                        || idle.is_some_and(|limit| {
+                            buffer
+                                .undo_pending_since()
+                                .is_some_and(|at| at.elapsed() >= limit)
+                        }))
+            }
+        };
+        if break_first {
+            buffer.commit_undo();
+        }
+
         let before = view.snapshot(buffer);
         f(view, buffer)?;
         let after = view.snapshot(buffer);
-        if buffer.commit_undo() {
-            buffer.stamp_undo_cursors(view_id, before, after);
+        buffer.merge_pending_undo_cursors(view_id, before, after);
+        if coalesce.is_none() {
+            buffer.commit_undo();
         }
+        Ok(())
+    }
+
+    /// Hold `view_id`'s buffer's undo group open: until
+    /// [`end_undo_group`](Editor::end_undo_group), every transaction from this
+    /// view coalesces into one node regardless of its requested grouping.
+    ///
+    /// Any pending group is committed first (the group starts clean). A
+    /// repeated begin by the same holder is a no-op, so replay closures can
+    /// wrap themselves defensively; a begin while another view holds takes
+    /// the hold over (committing that group).
+    pub fn begin_undo_group(&mut self, view_id: ViewId) -> Result<()> {
+        let buffer_id = self.views.get(view_id).ok_or(Error::ViewNotFound)?.buffer_id();
+        if self.undo_holds.get(&buffer_id) == Some(&view_id) {
+            return Ok(());
+        }
+        if let Some(buffer) = self.buffers.get_mut(buffer_id) {
+            buffer.commit_undo();
+        }
+        self.undo_holds.insert(buffer_id, view_id);
+        Ok(())
+    }
+
+    /// Release a hold taken by [`begin_undo_group`](Editor::begin_undo_group),
+    /// committing the held group as one node. A no-op when `view_id` does not
+    /// hold its buffer's group, so an unconditional end is always safe.
+    pub fn end_undo_group(&mut self, view_id: ViewId) -> Result<()> {
+        let buffer_id = self.views.get(view_id).ok_or(Error::ViewNotFound)?.buffer_id();
+        if self.undo_holds.get(&buffer_id) == Some(&view_id) {
+            self.undo_holds.remove(&buffer_id);
+            if let Some(buffer) = self.buffers.get_mut(buffer_id) {
+                buffer.commit_undo();
+            }
+        }
+        Ok(())
+    }
+
+    /// Force an undo boundary on `view_id`'s buffer: commit the pending group
+    /// now, even under a hold (the hold itself survives; subsequent edits
+    /// start a fresh group). This is the Lua `view:undo_boundary()` primitive.
+    pub fn undo_boundary(&mut self, view_id: ViewId) -> Result<()> {
+        let buffer_id = self.views.get(view_id).ok_or(Error::ViewNotFound)?.buffer_id();
+        let buffer = self.buffers.get_mut(buffer_id).ok_or(Error::BufferNotFound)?;
+        buffer.commit_undo();
+        Ok(())
+    }
+
+    /// Commit the pending undo group because the view's cursors moved
+    /// (decision 16: motion breaks coalescing) — unless the group is held,
+    /// since an explicit group means "one node until release".
+    pub fn undo_break_on_motion(&mut self, view_id: ViewId) -> Result<()> {
+        let buffer_id = self.views.get(view_id).ok_or(Error::ViewNotFound)?.buffer_id();
+        if self.undo_holds.contains_key(&buffer_id) {
+            return Ok(());
+        }
+        let buffer = self.buffers.get_mut(buffer_id).ok_or(Error::BufferNotFound)?;
+        buffer.commit_undo();
         Ok(())
     }
 
@@ -416,6 +551,205 @@ mod tests {
         // v1 restored to its pre-edit caret (origin).
         assert_eq!(ed.view(v1).unwrap().primary().head_offset(buffer), Some(0));
         assert_eq!(buffer.text(), "hello world");
+    }
+
+    // ── Undo grouping (DESIGN §7, decision 16) ───────────────────────
+
+    fn snapshot_of(ed: &mut Editor, v: ViewId) -> crate::cursor::CursorSnapshot {
+        let (view, buffer) = ed.view_and_buffer_mut(v).unwrap();
+        view.snapshot(buffer)
+    }
+
+    fn insert_at(ed: &mut Editor, v: ViewId, coalesce: Option<Option<Duration>>, at: usize, s: &str) {
+        let op = EditOp::Insert { at, text: s.into() };
+        match coalesce {
+            None => ed.transact(v, |_view, buffer| {
+                buffer.apply(std::slice::from_ref(&op))?;
+                Ok(())
+            }),
+            Some(idle) => ed.transact_coalescing(v, idle, |_view, buffer| {
+                buffer.apply(std::slice::from_ref(&op))?;
+                Ok(())
+            }),
+        }
+        .unwrap();
+    }
+
+    #[test]
+    fn coalesced_transacts_form_one_undo_node() {
+        let mut ed = Editor::new();
+        let b = ed.create_buffer_from_text("");
+        let v = ed.open_view(b).unwrap();
+
+        insert_at(&mut ed, v, Some(None), 0, "a");
+        insert_at(&mut ed, v, Some(None), 1, "b");
+        insert_at(&mut ed, v, Some(None), 2, "c");
+        assert_eq!(ed.buffer(b).unwrap().text(), "abc");
+
+        assert!(ed.undo(v).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "");
+        assert!(!ed.undo(v).unwrap());
+
+        assert!(ed.redo(v).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "abc");
+    }
+
+    /// The ordering regression: undoing while the coalesced group is still
+    /// open must restore the cursors recorded on *that group* — commit happens
+    /// inside undo, after the group's metadata was already merged.
+    #[test]
+    fn undo_with_open_group_restores_group_cursors() {
+        let mut ed = Editor::new();
+        let b = ed.create_buffer_from_text("hello");
+        let v = ed.open_view(b).unwrap();
+        let orig = snapshot_of(&mut ed, v);
+
+        ed.transact_coalescing(v, None, |view, buffer| {
+            buffer.apply(&[EditOp::Insert { at: 5, text: "!".into() }])?;
+            let end = buffer.len_bytes();
+            view.primary().move_to(buffer, end)?;
+            Ok(())
+        })
+        .unwrap();
+
+        // No explicit boundary before undoing: the group is still pending.
+        assert!(ed.undo(v).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "hello");
+        assert_eq!(snapshot_of(&mut ed, v), orig);
+    }
+
+    #[test]
+    fn boundary_transact_commits_pending_group_first() {
+        let mut ed = Editor::new();
+        let b = ed.create_buffer_from_text("");
+        let v = ed.open_view(b).unwrap();
+
+        insert_at(&mut ed, v, Some(None), 0, "ab");
+        insert_at(&mut ed, v, None, 2, "X"); // boundary: own node
+
+        assert!(ed.undo(v).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "ab");
+        assert!(ed.undo(v).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "");
+    }
+
+    #[test]
+    fn idle_zero_breaks_coalescing_and_none_never_does() {
+        let mut ed = Editor::new();
+        let b = ed.create_buffer_from_text("");
+        let v = ed.open_view(b).unwrap();
+
+        // Duration::ZERO: every elapsed time counts as idle → two nodes.
+        insert_at(&mut ed, v, Some(Some(Duration::ZERO)), 0, "a");
+        insert_at(&mut ed, v, Some(Some(Duration::ZERO)), 1, "b");
+        assert!(ed.undo(v).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "a");
+        assert!(ed.undo(v).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "");
+
+        // idle = None: never breaks on time → one node.
+        insert_at(&mut ed, v, Some(None), 0, "a");
+        insert_at(&mut ed, v, Some(None), 1, "b");
+        assert!(ed.undo(v).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "");
+    }
+
+    #[test]
+    fn foreign_view_breaks_coalescing() {
+        let mut ed = Editor::new();
+        let b = ed.create_buffer_from_text("");
+        let v1 = ed.open_view(b).unwrap();
+        let v2 = ed.open_view(b).unwrap();
+
+        insert_at(&mut ed, v1, Some(None), 0, "a");
+        insert_at(&mut ed, v2, Some(None), 1, "b"); // different actor → new group
+
+        assert!(ed.undo(v1).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "a");
+        assert!(ed.undo(v1).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "");
+    }
+
+    #[test]
+    fn undo_group_melds_boundary_transacts() {
+        let mut ed = Editor::new();
+        let b = ed.create_buffer_from_text("");
+        let v = ed.open_view(b).unwrap();
+
+        ed.begin_undo_group(v).unwrap();
+        insert_at(&mut ed, v, None, 0, "a");
+        insert_at(&mut ed, v, None, 1, "b");
+        insert_at(&mut ed, v, None, 2, "c");
+        ed.end_undo_group(v).unwrap();
+
+        assert!(ed.undo(v).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "");
+        assert!(!ed.undo(v).unwrap());
+    }
+
+    #[test]
+    fn foreign_edit_during_hold_is_its_own_node() {
+        let mut ed = Editor::new();
+        let b = ed.create_buffer_from_text("");
+        let v1 = ed.open_view(b).unwrap();
+        let v2 = ed.open_view(b).unwrap();
+
+        ed.begin_undo_group(v1).unwrap();
+        insert_at(&mut ed, v1, None, 0, "a");
+        insert_at(&mut ed, v2, None, 1, "X"); // commits "a", own node, hold survives
+        insert_at(&mut ed, v1, None, 2, "b");
+        ed.end_undo_group(v1).unwrap();
+
+        // Three nodes: "a", "X", "b".
+        assert!(ed.undo(v1).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "aX");
+        assert!(ed.undo(v1).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "a");
+        assert!(ed.undo(v1).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "");
+    }
+
+    #[test]
+    fn undo_boundary_forces_a_split_even_under_hold() {
+        let mut ed = Editor::new();
+        let b = ed.create_buffer_from_text("");
+        let v = ed.open_view(b).unwrap();
+
+        ed.begin_undo_group(v).unwrap();
+        insert_at(&mut ed, v, None, 0, "a");
+        ed.undo_boundary(v).unwrap();
+        insert_at(&mut ed, v, None, 1, "b");
+        ed.end_undo_group(v).unwrap();
+
+        assert!(ed.undo(v).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "a");
+        assert!(ed.undo(v).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "");
+    }
+
+    #[test]
+    fn motion_break_commits_unless_held() {
+        let mut ed = Editor::new();
+        let b = ed.create_buffer_from_text("");
+        let v = ed.open_view(b).unwrap();
+
+        // Unheld: motion splits the coalesced group.
+        insert_at(&mut ed, v, Some(None), 0, "a");
+        ed.undo_break_on_motion(v).unwrap();
+        insert_at(&mut ed, v, Some(None), 1, "b");
+        assert!(ed.undo(v).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "a");
+        assert!(ed.undo(v).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "");
+
+        // Held: motion does not split.
+        ed.begin_undo_group(v).unwrap();
+        insert_at(&mut ed, v, None, 0, "a");
+        ed.undo_break_on_motion(v).unwrap();
+        insert_at(&mut ed, v, None, 1, "b");
+        ed.end_undo_group(v).unwrap();
+        assert!(ed.undo(v).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "");
     }
 
     // Forward-compatibility (decision #9): the workspace API is plural from

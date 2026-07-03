@@ -285,9 +285,10 @@ used inline is factored into neutral `iota.op.region_motion`/`region_textobject`
 `region_linewise` builders so the replay closure rebuilds the region at the
 *current* cursor without duplicating that logic.
 
-**Deferred:** repeating *visual* operations; named-register replay; coalescing the
-change-then-insert pair into one undo node (the D6 `undo.boundary()` policy —
-today a `c{motion}` change is two nodes, interactively and on replay alike).
+**Deferred:** repeating *visual* operations; named-register replay.
+~~Coalescing the change-then-insert pair into one undo node~~ — **landed
+2026-07-03 (Slice D-2)**: the change wraps itself in an undo group
+(`begin_undo_group`/`end_undo_group`), interactively and on replay alike.
 
 ## 10. Modes (§8.3)
 
@@ -460,9 +461,9 @@ implementation needed:
   `<esc>` only finalizes a genuine insert session (a no-op when none is open,
   e.g. a cancelled `c`). Position-independent by construction.
 - **Replay fans out to the current cursors** because the closures call the
-  multi-cursor `iota.op.run` / `view:insert`. A change-with-insert replays as two
-  undo nodes (delete then insert) — the same shape as the interactive edit;
-  collapsing them awaits the D6 `undo.boundary()` policy.
+  multi-cursor `iota.op.run` / `view:insert`. A change-with-insert replays as
+  one undo node — the replay closure wraps itself in an undo group, the same
+  shape the interactive edit gets from its session group (Slice D-2).
 - **Hardening from the adversarial review** (2 confirmed defects, both fixed): the
   original `buffer:slice(start, caret)` capture re-inserted pre-existing text when
   the caret moved mid-insert (arrow keys resolve via the base map inside the

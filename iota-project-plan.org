@@ -50,8 +50,8 @@ byte offsets* (DECIDED 2026-06-28: refactor the core to byte offsets).
   D7 dispatch=, baseline =insert=/=normal= states + a =ViewHandle= editing
   surface in =iota-lua=, and the hardcoded =dispatch.rs= is *deleted*. Keymap
   Slices B (trie/counts/timeout), C (operators/registers/selections/repeat),
-  and D-1 (=E_STALE=, 2026-07-02) are done, as is the Lua error convention
-  (D8). Still pending: the =undo.boundary()= policy (D6 tail).
+  D-1 (=E_STALE=, 2026-07-02), and D-2 (undo boundary policy, 2026-07-03) are
+  done, as is the Lua error convention (D8). D6 and D7 are fully resolved.
 - MISSING: minimal damaged-line =ViewDelta= emission (server sends full
   snapshots for now); =ClientConn= / socket transport (deferred to Phase 4);
   the golden-message corpus.
@@ -116,8 +116,16 @@ remaining toward a *real* skeleton: damaged-line deltas.
     =mark:position()=, =view:cursors()=, or =buffer:sync()= (mark-based
     mutations succeed but do not re-sync). Lua gains =buffer:version()= and
     the mark surface (=create_mark=/=position=/=free=).
-14. NEXT: the D6 =undo.boundary()= policy (per-command + insert coalescing +
-    idle); minimal damaged-line =ViewDelta= emission + golden-message corpus.
+14. [DONE 2026-07-03] undo boundary policy (D6 tail, keymap Slice D-2):
+    Rust mechanism / Lua policy split — =Editor::transact= grew a pending
+    undo group with =transact_coalescing(idle)= (lazy 2s idle break, foreign
+    view breaks) and per-buffer holds (=begin/end_undo_group=); cursor
+    metadata rides the pending group (first =before=, last =after=), fixing
+    the undo-with-open-group cursor ordering. Motion breaks unheld groups;
+    =view:undo_boundary()= forces through holds. Base coalesces self-inserts
+    + binds =C-z=/=C-y=; vim groups insert sessions, change+insert, counted
+    =x=, =.=-replay, splits on arrow-in-insert, binds =u=/=C-r=.
+15. NEXT: minimal damaged-line =ViewDelta= emission + golden-message corpus.
     Later: named-register selection (="a=), visual-op =.=-repeat, BlockWise
     editing.
 

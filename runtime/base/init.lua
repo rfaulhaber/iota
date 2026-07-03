@@ -5,11 +5,13 @@
 -- keys, and save. No `normal` state, no `<esc>` mode switch — those belong to a
 -- package (runtime/vim, runtime/emacs, …) loaded on top (keymap-state-mode.md §13).
 
+-- Self-inserts coalesce into one undo node per typing burst (decision 16):
+-- broken by cursor motion, any non-insert command, or the default 2s idle.
 iota.state.define("insert", {
   cursor = "bar",
   fallback = function(ctx)
     if ctx.text and #ctx.text > 0 then
-      ctx.view:insert(ctx.text)
+      ctx.view:insert(ctx.text, { coalesce = true })
     end
   end,
 })
@@ -19,8 +21,8 @@ iota.command.define("save", function(ctx)
   iota.status(ctx.view:save(path))
 end)
 
-iota.keymap.base["<cr>"]    = { run = function(ctx) ctx.view:insert("\n") end }
-iota.keymap.base["<tab>"]   = { run = function(ctx) ctx.view:insert("\t") end }
+iota.keymap.base["<cr>"]    = { run = function(ctx) ctx.view:insert("\n", { coalesce = true }) end }
+iota.keymap.base["<tab>"]   = { run = function(ctx) ctx.view:insert("\t", { coalesce = true }) end }
 iota.keymap.base["<bs>"]    = { run = function(ctx) ctx.view:delete_backward() end }
 iota.keymap.base["<del>"]   = { run = function(ctx) ctx.view:delete_forward() end }
 iota.keymap.base["<left>"]  = { run = function(ctx) ctx.view:move("left") end }
@@ -30,3 +32,6 @@ iota.keymap.base["<down>"]  = { run = function(ctx) ctx.view:move("down") end }
 iota.keymap.base["<home>"]  = { run = function(ctx) ctx.view:move("line_start") end }
 iota.keymap.base["<end>"]   = { run = function(ctx) ctx.view:move("line_end") end }
 iota.keymap.base["C-s"]     = { run = "save" }
+-- CUA-style undo/redo: paradigm-neutral defaults a package may rebind.
+iota.keymap.base["C-z"]     = { run = function(ctx) ctx.view:undo() end }
+iota.keymap.base["C-y"]     = { run = function(ctx) ctx.view:redo() end }

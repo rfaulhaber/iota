@@ -57,8 +57,10 @@ function iota.keymap.walk(ctx, tokens)
 end
 
 -- Committed text bypasses key resolution and self-inserts as one batch (§3).
+-- It is a self-insert, so it coalesces into the pending undo group like the
+-- insert-state fallback does (DESIGN §7, decision 16).
 function iota.keymap.commit_text(ctx)
   if ctx.text and #ctx.text > 0 then
-    ctx.view:insert(ctx.text)
+    ctx.view:insert(ctx.text, { coalesce = true })
   end
 end

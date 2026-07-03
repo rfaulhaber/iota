@@ -2,22 +2,26 @@
 //!
 //! A view's *behaviour* (which key inserts, which moves) is defined in Lua, but
 //! the primitives it calls are here: insert/delete at the caret, caret motion,
-//! state transitions, and save. Each method reaches the shared [`Editor`] in the
-//! Lua VM's `app_data` and goes through [`Editor::edit`]/[`Editor::transact`] so
-//! every text change is one undo step (D6).
+//! state transitions, undo, and save. Each method reaches the shared [`Editor`]
+//! in the Lua VM's `app_data` and goes through
+//! [`Editor::edit`]/[`Editor::transact`], so every text change is one undo step
+//! by default; the coalescing and hold primitives (DESIGN §7) let Lua group
+//! more than one transaction into a node.
 //!
 //! The motion and boundary logic is ported verbatim from the old server-side
 //! `dispatch.rs` placeholder. It is an interim Rust stand-in: real motions are
 //! `(cursor, count) -> region` Lua functions (keymap design §9, Slice C). Until
 //! then, a handful of named directions cover the baseline keymap.
 
+use std::time::Duration;
+
 use camino::Utf8PathBuf;
 use iota_core::buffer::Buffer;
 use iota_core::cursor::{CursorKind, CursorSnapshot, ResolvedCursor};
 use iota_core::edit::EditOp;
-use iota_core::editor::Editor;
+use iota_core::editor::{DEFAULT_COALESCE_IDLE, Editor};
 use iota_core::encoding;
-use iota_core::view::ViewId;
+use iota_core::view::{View, ViewId};
 use mlua::{Table, UserData};
 use slotmap::Key;
 
@@ -75,13 +79,18 @@ impl UserData for ViewHandle {
         // Insert `text` at *every* caret as one batch / undo node. Right-gravity
         // marks ride each caret to the end of its own inserted text
         // (multiple-cursor-semantics.md §5.2); a single cursor is the len==1 case.
-        methods.add_method("insert", |lua, this, text: String| {
-            if text.is_empty() {
-                return Ok(());
-            }
-            Self::with_editor_mut(lua, |editor| {
-                editor
-                    .transact(this.id, |view, buffer| {
+        // `opts.coalesce` joins the buffer's pending undo group instead
+        // (DESIGN §7): `true` = the decision-16 default idle break, a number =
+        // a custom idle in milliseconds.
+        methods.add_method(
+            "insert",
+            |lua, this, (text, opts): (String, Option<Table>)| {
+                if text.is_empty() {
+                    return Ok(());
+                }
+                let coalesce = parse_coalesce(opts.as_ref())?;
+                Self::with_editor_mut(lua, |editor| {
+                    let body = |view: &mut View, buffer: &mut Buffer| {
                         let ops: Vec<EditOp> = view
                             .cursors()
                             .iter()
@@ -94,10 +103,15 @@ impl UserData for ViewHandle {
                         buffer.apply(&ops)?;
                         view.normalize(buffer);
                         Ok(())
-                    })
+                    };
+                    match coalesce {
+                        None => editor.transact(this.id, body),
+                        Some(idle) => editor.transact_coalescing(this.id, idle, body),
+                    }
                     .map_err(mlua::Error::external)
-            })
-        });
+                })
+            },
+        );
 
         // Delete one character before every caret as one batch. Each caret
         // collapses to its deletion start (§5.2); coincident carets merge.
@@ -158,6 +172,45 @@ impl UserData for ViewHandle {
             })
         });
 
+        // ── Undo (DESIGN §7) ─────────────────────────────────────────
+        // Navigation plus the boundary-policy primitives packages build on.
+        // None take positional arguments, so like mark-based mutations they
+        // neither consult nor re-synchronize the staleness guard (§4.2).
+
+        methods.add_method("undo", |lua, this, ()| {
+            Self::with_editor_mut(lua, |editor| {
+                editor.undo(this.id).map_err(mlua::Error::external)
+            })
+        });
+
+        methods.add_method("redo", |lua, this, ()| {
+            Self::with_editor_mut(lua, |editor| {
+                editor.redo(this.id).map_err(mlua::Error::external)
+            })
+        });
+
+        // Force a boundary: commit the pending group now, even under a hold.
+        methods.add_method("undo_boundary", |lua, this, ()| {
+            Self::with_editor_mut(lua, |editor| {
+                editor.undo_boundary(this.id).map_err(mlua::Error::external)
+            })
+        });
+
+        // Hold the buffer's undo group open / release it (one node per
+        // begin..end span). Begin under an existing hold and end without one
+        // are no-ops, so closures can wrap themselves defensively.
+        methods.add_method("begin_undo_group", |lua, this, ()| {
+            Self::with_editor_mut(lua, |editor| {
+                editor.begin_undo_group(this.id).map_err(mlua::Error::external)
+            })
+        });
+
+        methods.add_method("end_undo_group", |lua, this, ()| {
+            Self::with_editor_mut(lua, |editor| {
+                editor.end_undo_group(this.id).map_err(mlua::Error::external)
+            })
+        });
+
         // ── Multi-cursor surface (Slice C) ───────────────────────────
 
         // A stable per-view identity for Lua to key transient state on (e.g.
@@ -200,6 +253,7 @@ impl UserData for ViewHandle {
         methods.add_method("add_cursor", |lua, this, offset: usize| {
             Self::with_editor_mut(lua, |editor| {
                 check_stale(lua, editor, this.id)?;
+                editor.undo_break_on_motion(this.id).map_err(mlua::Error::external)?;
                 let (view, buffer) = editor
                     .view_and_buffer_mut(this.id)
                     .ok_or_else(view_closed)?;
@@ -211,6 +265,7 @@ impl UserData for ViewHandle {
 
         methods.add_method("collapse_cursors", |lua, this, ()| {
             Self::with_editor_mut(lua, |editor| {
+                editor.undo_break_on_motion(this.id).map_err(mlua::Error::external)?;
                 let (view, buffer) = editor
                     .view_and_buffer_mut(this.id)
                     .ok_or_else(view_closed)?;
@@ -223,7 +278,8 @@ impl UserData for ViewHandle {
         // The neutral surface a selection-first package (kakoune/helix) or a
         // visual mode builds verbs over. A command reads `cursors()`, computes a
         // new selection set, and writes it back here. None of these change text,
-        // so none create an undo node (§ transact gates on a version bump); the
+        // so none create an undo node — but as cursor motion they commit an
+        // in-progress coalesced group (decision 16) unless it is held; the
         // next edit snapshots the resulting set as its "before".
 
         // Replace the whole cursor set with `selections` (each `{ anchor, head,
@@ -243,6 +299,7 @@ impl UserData for ViewHandle {
                 let snapshot = CursorSnapshot { cursors, primary };
                 Self::with_editor_mut(lua, |editor| {
                     check_stale(lua, editor, this.id)?;
+                    editor.undo_break_on_motion(this.id).map_err(mlua::Error::external)?;
                     let (view, buffer) =
                         editor.view_and_buffer_mut(this.id).ok_or_else(view_closed)?;
                     view.restore(buffer, &snapshot)
@@ -260,6 +317,7 @@ impl UserData for ViewHandle {
             let targets = parse_offsets(&heads)?;
             Self::with_editor_mut(lua, |editor| {
                 check_stale(lua, editor, this.id)?;
+                editor.undo_break_on_motion(this.id).map_err(mlua::Error::external)?;
                 let (view, buffer) =
                     editor.view_and_buffer_mut(this.id).ok_or_else(view_closed)?;
                 for (i, &target) in targets.iter().enumerate() {
@@ -277,6 +335,7 @@ impl UserData for ViewHandle {
         // to a single cursor.
         methods.add_method("collapse_selections", |lua, this, ()| {
             Self::with_editor_mut(lua, |editor| {
+                editor.undo_break_on_motion(this.id).map_err(mlua::Error::external)?;
                 let (view, buffer) =
                     editor.view_and_buffer_mut(this.id).ok_or_else(view_closed)?;
                 for i in 0..view.cursor_count() {
@@ -335,6 +394,9 @@ impl UserData for ViewHandle {
             let motion = Motion::parse(&direction)
                 .ok_or_else(|| mlua::Error::external(format!("unknown motion: {direction}")))?;
             Self::with_editor_mut(lua, |editor| {
+                // `move` on a closed view is silently a no-op (below), so a
+                // failed motion-break is ignored rather than propagated.
+                let _ = editor.undo_break_on_motion(this.id);
                 let Some(target) = target_offset(editor, this.id, motion) else {
                     return Ok(());
                 };
@@ -359,6 +421,26 @@ impl UserData for ViewHandle {
 
 fn view_closed() -> mlua::Error {
     mlua::Error::external("view closed")
+}
+
+/// Parse the optional `{ coalesce = true | ms }` edit option (DESIGN §7).
+/// `None` = boundary transaction; `Some(idle)` = coalescing with the given
+/// idle break (`None` = never break on time).
+fn parse_coalesce(opts: Option<&Table>) -> mlua::Result<Option<Option<Duration>>> {
+    let Some(opts) = opts else {
+        return Ok(None);
+    };
+    match opts.get::<mlua::Value>("coalesce")? {
+        mlua::Value::Nil | mlua::Value::Boolean(false) => Ok(None),
+        mlua::Value::Boolean(true) => Ok(Some(Some(DEFAULT_COALESCE_IDLE))),
+        mlua::Value::Integer(ms) if ms >= 0 => {
+            Ok(Some(Some(Duration::from_millis(ms.unsigned_abs()))))
+        }
+        other => Err(mlua::Error::external(format!(
+            "invalid coalesce option (expected true or a non-negative millisecond count, got {})",
+            other.type_name()
+        ))),
+    }
 }
 
 /// The staleness check (DESIGN §4.2) for view methods taking raw-offset

@@ -319,10 +319,43 @@ prediction is a client-side feature and must not complicate the server.
   the node; all other views' cursors remap through the inverse edits like any
   other edit. (If the acting view no longer exists, the invoking view's
   primary cursor jumps to the edit site.)
-- **Boundary policy** (default, configurable in Lua): one node per command;
-  consecutive self-inserts coalesce until cursor motion, a non-insert
-  command, or 2s idle. An explicit `undo.boundary()` API lets Lua commands
-  force or suppress boundaries (needed by operators and by `.` repeat).
+- **Boundary mechanism vs. policy.** The Rust core provides the mechanism;
+  packages express their paradigm's boundary policy in Lua over it
+  (decision 16). Every `Editor` transaction merges its edits into the
+  buffer's **pending undo group**; the grouping mode decides when the group
+  commits as a node:
+  - `Boundary` (default): commit any pending group first, then commit this
+    transaction's edits as their own node — one command, one node.
+  - `Coalesce { idle }`: join this transaction onto the pending group. The
+    group breaks first only if it has been idle (no edit for the given
+    duration, default 2s, checked lazily at the next edit — no timers) or
+    if a *different view* drove the pending group.
+  The pending group carries the acting view's cursor snapshots — `before`
+  from the group's first transaction, `after` from its last — so a
+  coalesced node undoes/redoes exactly like a single-command node.
+- **Explicit groups.** `begin_undo_group` / `end_undo_group` hold a
+  buffer's group open: while held, every transaction coalesces regardless
+  of its requested mode and implicit breaks are suppressed. This is the
+  primitive under vim's insert-session-as-one-node, a change operator
+  melding with the insert that follows it, and `.`-repeat replaying as a
+  single node. A hold is per buffer and records the holding view; a
+  transaction from another view commits the held-so-far group and becomes
+  its own node (the hold survives). Begin under an existing hold and end
+  without one are no-ops — closures can wrap themselves defensively.
+- **Cursor motion breaks coalescing** (decision 16): cursor-mutating view
+  operations commit the pending group unless it is held. The explicit
+  `view:undo_boundary()` *forces* a boundary, even under a hold (vim's
+  arrow-key-in-insert undo split is exactly this, applied as vim-package
+  policy).
+- **Failed transactions**: edits a transaction applied before erroring stay
+  in the pending group and commit at the next boundary; the transaction
+  mechanism does not roll text back.
+- **Lua surface**: `view:insert(text, { coalesce = true | ms })` opts into
+  coalescing (`true` = the 2s default); `view:undo()` / `view:redo()`
+  navigate; `view:undo_boundary()` forces a commit;
+  `view:begin_undo_group()` / `view:end_undo_group()` hold/release. The
+  neutral base package coalesces self-inserts (fallback, `<cr>`, `<tab>`,
+  committed prefix text); vim layers session groups and `u` / `C-r` on top.
 - Both vim-style branch navigation and emacs/undo-tree-style traversal are
   Lua policies over the same Rust primitive (walk operations on the tree).
 

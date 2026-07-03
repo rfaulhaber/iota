@@ -689,6 +689,166 @@ mod tests {
         assert_eq!(view_text(&rt, v), "alpha beta gamma");
     }
 
+    // ── Undo boundary policy (DESIGN §7, decision 16, Slice D-2) ─────
+
+    fn undo(rt: &LuaRuntime, v: ViewId) -> bool {
+        let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+        editor.undo(v).unwrap()
+    }
+
+    #[tokio::test]
+    async fn typing_burst_is_one_undo_node() {
+        let (rt, mut d, mut r, v) = setup();
+        for t in ["a", "b", "c"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        assert_eq!(view_text(&rt, v), "abc");
+        assert!(undo(&rt, v));
+        assert_eq!(view_text(&rt, v), "");
+        assert!(!undo(&rt, v));
+    }
+
+    #[tokio::test]
+    async fn motion_splits_a_typing_burst() {
+        let (rt, mut d, mut r, v) = setup();
+        key(&mut r, &rt, &mut d, v, "a");
+        key(&mut r, &rt, &mut d, v, "b");
+        key(&mut r, &rt, &mut d, v, "<left>");
+        key(&mut r, &rt, &mut d, v, "c");
+        assert_eq!(view_text(&rt, v), "acb");
+        assert!(undo(&rt, v));
+        assert_eq!(view_text(&rt, v), "ab");
+        assert!(undo(&rt, v));
+        assert_eq!(view_text(&rt, v), "");
+    }
+
+    #[tokio::test]
+    async fn vim_insert_session_is_one_undo_node() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "i");
+        for t in ["h", "i", "<bs>", "e", "y"] {
+            key(&mut r, &rt, &mut d, v, t); // backspace stays in the session
+        }
+        key(&mut r, &rt, &mut d, v, "<esc>");
+        assert_eq!(view_text(&rt, v), "hey");
+        assert!(undo(&rt, v));
+        assert_eq!(view_text(&rt, v), "");
+        assert!(!undo(&rt, v));
+    }
+
+    #[tokio::test]
+    async fn arrow_in_insert_session_starts_a_new_undo_point() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "i");
+        key(&mut r, &rt, &mut d, v, "a");
+        key(&mut r, &rt, &mut d, v, "b");
+        key(&mut r, &rt, &mut d, v, "<left>");
+        key(&mut r, &rt, &mut d, v, "c");
+        key(&mut r, &rt, &mut d, v, "<esc>");
+        assert_eq!(view_text(&rt, v), "acb");
+        assert!(undo(&rt, v));
+        assert_eq!(view_text(&rt, v), "ab");
+        assert!(undo(&rt, v));
+        assert_eq!(view_text(&rt, v), "");
+    }
+
+    #[tokio::test]
+    async fn change_operator_and_inserted_text_are_one_undo_node() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "alpha beta").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "c");
+        key(&mut r, &rt, &mut d, v, "w");
+        key(&mut r, &rt, &mut d, v, "X");
+        key(&mut r, &rt, &mut d, v, "<esc>");
+        assert_eq!(view_text(&rt, v), "Xbeta");
+        assert!(undo(&rt, v));
+        assert_eq!(view_text(&rt, v), "alpha beta");
+    }
+
+    #[tokio::test]
+    async fn counted_x_is_one_undo_node() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abcdef").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "3");
+        key(&mut r, &rt, &mut d, v, "x");
+        assert_eq!(view_text(&rt, v), "def");
+        assert!(undo(&rt, v));
+        assert_eq!(view_text(&rt, v), "abcdef");
+    }
+
+    #[tokio::test]
+    async fn dot_repeat_replays_as_one_undo_node() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "aaaa").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "x");
+        key(&mut r, &rt, &mut d, v, ".");
+        assert_eq!(view_text(&rt, v), "aa");
+        assert!(undo(&rt, v));
+        assert_eq!(view_text(&rt, v), "aaa"); // only the repeat undone
+    }
+
+    #[tokio::test]
+    async fn vim_u_and_ctrl_r_navigate_history() {
+        let (rt, mut d, mut r, v) = setup();
+        for t in ["a", "b", "c"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        key(&mut r, &rt, &mut d, v, "<esc>");
+        key(&mut r, &rt, &mut d, v, "u");
+        assert_eq!(view_text(&rt, v), "");
+        key(&mut r, &rt, &mut d, v, "C-r");
+        assert_eq!(view_text(&rt, v), "abc");
+    }
+
+    #[tokio::test]
+    async fn base_ctrl_z_undoes_a_typing_burst() {
+        let (rt, mut d, mut r, v) = setup();
+        key(&mut r, &rt, &mut d, v, "a");
+        key(&mut r, &rt, &mut d, v, "b");
+        key(&mut r, &rt, &mut d, v, "C-z");
+        assert_eq!(view_text(&rt, v), "");
+        key(&mut r, &rt, &mut d, v, "C-y");
+        assert_eq!(view_text(&rt, v), "ab");
+    }
+
+    #[tokio::test]
+    async fn invalid_coalesce_option_raises() {
+        let (rt, _d, _r, v) = setup();
+        rt.lua()
+            .globals()
+            .set("TEST_VIEW", crate::view::ViewHandle::new(v))
+            .unwrap();
+        let err = rt
+            .exec(r#"TEST_VIEW:insert("x", { coalesce = "soon" })"#)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid coalesce option"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lua_undo_reports_whether_anything_happened() {
+        let (rt, _d, _r, v) = setup();
+        rt.lua()
+            .globals()
+            .set("TEST_VIEW", crate::view::ViewHandle::new(v))
+            .unwrap();
+        assert!(!rt.eval::<bool>("return TEST_VIEW:undo()").unwrap());
+        rt.exec(r#"TEST_VIEW:insert("hi")"#).unwrap();
+        assert!(rt.eval::<bool>("return TEST_VIEW:undo()").unwrap());
+        assert!(rt.eval::<bool>("return TEST_VIEW:redo()").unwrap());
+        assert!(!rt.eval::<bool>("return TEST_VIEW:redo()").unwrap());
+    }
+
     #[tokio::test]
     async fn operator_applies_to_every_cursor_in_one_batch() {
         let (rt, mut d, mut r, v) = setup();

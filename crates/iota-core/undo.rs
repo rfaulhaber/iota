@@ -94,6 +94,12 @@ pub struct UndoTree {
     current: usize,
     /// Edits accumulated but not yet committed as a node.
     pending: Vec<Edit>,
+    /// Cursor/view state for the pending group: `before` from the group's
+    /// first transaction, `after` from its last. Stamped onto the node at
+    /// [`commit`](UndoTree::commit) — including the automatic commit inside
+    /// [`undo`](UndoTree::undo)/[`redo`](UndoTree::redo), which is what makes
+    /// undoing a still-open coalesced group restore the right cursors.
+    pending_cursors: Option<UndoCursors>,
     /// Next sequence number to assign.
     next_seq: u64,
 }
@@ -119,6 +125,7 @@ impl UndoTree {
             nodes: vec![root],
             current: 0,
             pending: Vec::new(),
+            pending_cursors: None,
             next_seq: 1,
         }
     }
@@ -155,7 +162,7 @@ impl UndoTree {
             children: Vec::new(),
             preferred_child: None,
             seq,
-            cursors: None,
+            cursors: self.pending_cursors.take(),
         });
 
         self.nodes[self.current].children.push(new_id);
@@ -171,12 +178,23 @@ impl UndoTree {
 
     // ── Cursor / view metadata (DESIGN §7) ───────────────────────────
 
-    /// Attach cursor/view state to the current node (the one most recently
-    /// committed). No-op at the root, which carries no edits to restore around.
-    pub fn set_current_cursors(&mut self, cursors: UndoCursors) {
-        if self.current != 0 {
-            self.nodes[self.current].cursors = Some(cursors);
+    /// Merge one transaction's cursor/view state into the pending group.
+    ///
+    /// The first merge fixes the group's `view` and `before`; every merge
+    /// updates `after` — so a group spanning several coalesced transactions
+    /// restores like a single-command node. The caller (the
+    /// [`Editor`](crate::editor::Editor)) is responsible for committing the
+    /// group first when the acting view changes.
+    pub fn merge_pending_cursors(&mut self, cursors: UndoCursors) {
+        match &mut self.pending_cursors {
+            Some(existing) => existing.after = cursors.after,
+            none => *none = Some(cursors),
         }
+    }
+
+    /// The view that drove the pending group, if any transaction stamped it.
+    pub fn pending_view(&self) -> Option<ViewId> {
+        self.pending_cursors.as_ref().map(|c| c.view)
     }
 
     /// Cursor/view state of the current node — what an [`undo`](UndoTree::undo)
@@ -198,6 +216,7 @@ impl UndoTree {
     /// The caller can apply these to the buffer to reverse the pending
     /// changes.
     pub fn discard_pending(&mut self) -> Vec<Edit> {
+        self.pending_cursors = None;
         let pending = std::mem::take(&mut self.pending);
         pending.iter().rev().map(|e| e.inverse()).collect()
     }

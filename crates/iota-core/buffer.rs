@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use camino::{Utf8Path, Utf8PathBuf};
 use slotmap::new_key_type;
 
@@ -34,8 +36,11 @@ pub struct Buffer {
     /// Tree-structured edit history (§7). [`apply`](Buffer::apply) records into
     /// its pending group; callers form undo steps via
     /// [`commit_undo`](Buffer::commit_undo) (the [`Editor`](crate::editor::Editor)
-    /// does this per command).
+    /// does this per command, or less often when coalescing).
     undo: UndoTree,
+    /// When the pending undo group last received an edit; feeds the lazy
+    /// coalescing idle check (§7). Meaningless while nothing is pending.
+    undo_pending_at: Option<Instant>,
     file_path: Option<Utf8PathBuf>,
     modified: bool,
     encoding: Encoding,
@@ -52,6 +57,7 @@ impl Default for Buffer {
             version: 0,
             marks: MarkStore::new(),
             undo: UndoTree::new(),
+            undo_pending_at: None,
             file_path: None,
             modified: false,
             encoding: Encoding::default(),
@@ -67,6 +73,7 @@ impl From<&str> for Buffer {
             version: 0,
             marks: MarkStore::new(),
             undo: UndoTree::new(),
+            undo_pending_at: None,
             file_path: None,
             modified: false,
             encoding: Encoding::default(),
@@ -147,6 +154,9 @@ impl Buffer {
         self.commit_changes_to_store(&changes);
         for change in &changes {
             self.undo.record(change.clone());
+        }
+        if !changes.is_empty() {
+            self.undo_pending_at = Some(Instant::now());
         }
 
         Ok(AppliedEdits {
@@ -390,29 +400,53 @@ impl Buffer {
 
     // ── Undo ─────────────────────────────────────────────────────────
 
-    /// Finalize the edits recorded since the last commit as a single undo step.
+    /// Finalize the edits recorded since the last commit as a single undo step,
+    /// stamped with the pending group's cursor metadata.
     ///
     /// Returns `true` if a node was created (i.e. there were pending edits).
-    /// The [`Editor`](crate::editor::Editor) calls this once per command, then
-    /// stamps cursor state with
-    /// [`stamp_undo_cursors`](Buffer::stamp_undo_cursors).
+    /// The [`Editor`](crate::editor::Editor) decides when to call this — per
+    /// command by default, less often when coalescing (DESIGN §7).
     pub fn commit_undo(&mut self) -> bool {
         self.undo.commit()
     }
 
-    /// Attach the acting view and its before/after cursor snapshots to the most
-    /// recently committed undo node (DESIGN §7).
-    pub fn stamp_undo_cursors(
+    /// Merge one transaction's acting view and before/after cursor snapshots
+    /// into the pending undo group (DESIGN §7). No-op when nothing is pending —
+    /// a transaction that edited nothing has nothing to restore around.
+    pub fn merge_pending_undo_cursors(
         &mut self,
         view: ViewId,
         before: CursorSnapshot,
         after: CursorSnapshot,
     ) {
-        self.undo.set_current_cursors(UndoCursors {
-            view,
-            before,
-            after,
-        });
+        if self.undo.has_pending() {
+            self.undo.merge_pending_cursors(UndoCursors {
+                view,
+                before,
+                after,
+            });
+        }
+    }
+
+    /// Whether the undo tree has uncommitted pending edits.
+    pub fn has_pending_undo(&self) -> bool {
+        self.undo.has_pending()
+    }
+
+    /// The view that drove the pending undo group, if one was stamped.
+    pub fn undo_pending_view(&self) -> Option<ViewId> {
+        self.undo.pending_view()
+    }
+
+    /// When the pending undo group last received an edit, if anything is
+    /// pending. Consulted lazily by the coalescing idle rule (DESIGN §7) —
+    /// there are no timers.
+    pub fn undo_pending_since(&self) -> Option<Instant> {
+        if self.undo.has_pending() {
+            self.undo_pending_at
+        } else {
+            None
+        }
     }
 
     /// Undo the current edit group: apply its inverse to the text and report the
@@ -421,6 +455,9 @@ impl Buffer {
     /// Restoring the acting view's cursors from [`UndoStep::cursors`] is the
     /// caller's responsibility (cursors live in views).
     pub fn undo(&mut self) -> Option<UndoStep> {
+        // Commit before reading: with a still-open coalesced group, the node
+        // being undone is the one this commit creates.
+        self.undo.commit();
         let cursors = self.undo.current_cursors().cloned();
         let edits = self.undo.undo()?;
         self.commit_changes_to_store(&edits);
@@ -430,6 +467,9 @@ impl Buffer {
     /// Redo the preferred branch: re-apply its changes and report them plus the
     /// cursor state to restore, or `None` if there is nothing to redo.
     pub fn redo(&mut self) -> Option<UndoStep> {
+        // Commit before reading: committing pending edits creates a new leaf,
+        // which changes (empties) the redo target.
+        self.undo.commit();
         let cursors = self.undo.redo_target_cursors().cloned();
         let edits = self.undo.redo()?;
         self.commit_changes_to_store(&edits);
@@ -553,6 +593,7 @@ impl Buffer {
             version: 0,
             marks: MarkStore::new(),
             undo: UndoTree::new(),
+            undo_pending_at: None,
             file_path,
             modified: false,
             encoding,
