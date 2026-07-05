@@ -21,7 +21,9 @@
 //! authoritative pending state removes the staleness problem a fire-and-forget
 //! timer would have — there are no stray signals to invalidate.
 //!
-//! Still deferred to Slice C: operators/motions/text objects and registers.
+//! Register selection (`"a`, §6) rides the pending state like the count: a
+//! state with `register = "prefix"` lets `"` await a single-character register
+//! name, delivered to the next command as `ctx.register`.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -62,19 +64,26 @@ pub fn install_vim(lua: &Lua) -> mlua::Result<()> {
 
 /// Per-view pending input: the token sequence built so far, its parallel
 /// printable texts (for flushing to a self-insert fallback), an accumulated
-/// count prefix, and the ambiguity-timeout deadline once armed.
+/// count prefix, a register selection, and the ambiguity-timeout deadline once
+/// armed.
 #[derive(Debug, Default)]
 struct Pending {
     tokens: Vec<String>,
     texts: Vec<Option<String>>,
     count: Option<u32>,
+    register: Option<String>,
+    /// Set between `"` and the register-name key that follows it.
+    awaiting_register: bool,
     /// Set when the sequence is an incomplete prefix awaiting disambiguation.
     deadline: Option<Instant>,
 }
 
 impl Pending {
     fn is_idle(&self) -> bool {
-        self.tokens.is_empty() && self.count.is_none()
+        self.tokens.is_empty()
+            && self.count.is_none()
+            && self.register.is_none()
+            && !self.awaiting_register
     }
 }
 
@@ -120,6 +129,28 @@ impl InputRouter {
     ) -> mlua::Result<()> {
         let state = view_state(lua, view)?;
 
+        // Register prefix (§6): with the state's register rule set, `"` awaits
+        // a single-character register name, delivered to the next command as
+        // `ctx.register`. Checked before count digits — digits are legal
+        // register names (`"2p`). A special key while awaiting aborts the whole
+        // pending state (vim's `"<esc>`).
+        if register_rule_is_prefix(lua, &state)? {
+            let pending = self.pending.entry(view).or_default();
+            if pending.awaiting_register {
+                pending.awaiting_register = false;
+                if token.chars().count() == 1 {
+                    pending.register = Some(token.to_owned());
+                } else {
+                    self.pending.remove(&view);
+                }
+                return Ok(());
+            }
+            if pending.tokens.is_empty() && token == "\"" {
+                pending.awaiting_register = true;
+                return Ok(());
+            }
+        }
+
         // Count prefix: a digit at the start of a sequence accumulates rather
         // than resolving. `0` is a count digit only after a non-zero digit;
         // otherwise it is an ordinary key (e.g. line-start). §6.
@@ -135,14 +166,18 @@ impl InputRouter {
             }
         }
 
-        let (tokens, count) = {
+        let (tokens, count, register) = {
             let pending = self.pending.entry(view).or_default();
             pending.tokens.push(token.to_owned());
             pending.texts.push(text.map(str::to_owned));
-            (pending.tokens.clone(), pending.count)
+            (
+                pending.tokens.clone(),
+                pending.count,
+                pending.register.clone(),
+            )
         };
 
-        let ctx = build_context(lua, view, Some(token), text, count, &[])?;
+        let ctx = build_context(lua, view, Some(token), text, count, register.as_deref(), &[])?;
         let outcome = walk(lua, &ctx, &tokens)?;
 
         if outcome.more {
@@ -176,7 +211,7 @@ impl InputRouter {
         text: &str,
     ) -> mlua::Result<()> {
         self.pending.remove(&view);
-        let ctx = build_context(lua, view, None, Some(text), None, &[])?;
+        let ctx = build_context(lua, view, None, Some(text), None, None, &[])?;
         let commit = keymap_fn(lua, "commit_text")?;
         dispatcher.dispatch_function(lua, commit, Value::Table(ctx))?;
         Ok(())
@@ -195,7 +230,7 @@ impl InputRouter {
         let Some(function) = command_def(lua, name)? else {
             return Ok(false);
         };
-        let ctx = build_context(lua, view, None, None, None, args)?;
+        let ctx = build_context(lua, view, None, None, None, None, args)?;
         dispatcher.dispatch_function(lua, function, Value::Table(ctx))?;
         Ok(true)
     }
@@ -241,10 +276,19 @@ impl InputRouter {
         };
         let tokens = pending.tokens.clone();
         let count = pending.count;
+        let register = pending.register.clone();
         let last_token = tokens.last().cloned();
         let last_text = pending.texts.last().cloned().flatten();
 
-        let ctx = build_context(lua, view, last_token.as_deref(), last_text.as_deref(), count, &[])?;
+        let ctx = build_context(
+            lua,
+            view,
+            last_token.as_deref(),
+            last_text.as_deref(),
+            count,
+            register.as_deref(),
+            &[],
+        )?;
         let outcome = walk(lua, &ctx, &tokens)?;
         if let Some(run) = outcome.run {
             dispatcher.dispatch_function(lua, run, Value::Table(ctx))?;
@@ -278,7 +322,7 @@ impl InputRouter {
             None => return Ok(()),
         };
         for (token, text) in buffered {
-            let ctx = build_context(lua, view, Some(&token), text.as_deref(), None, &[])?;
+            let ctx = build_context(lua, view, Some(&token), text.as_deref(), None, None, &[])?;
             dispatcher.dispatch_function(lua, fallback.clone(), Value::Table(ctx))?;
         }
         Ok(())
@@ -323,13 +367,14 @@ fn as_function(value: Value) -> Option<Function> {
 }
 
 /// Build the dispatch context table (keymap design §8):
-/// `{ view, buffer, state, key?, text?, count?, args? }`.
+/// `{ view, buffer, state, key?, text?, count?, register?, args? }`.
 fn build_context(
     lua: &Lua,
     view_id: ViewId,
     key: Option<&str>,
     text: Option<&str>,
     count: Option<u32>,
+    register: Option<&str>,
     args: &[String],
 ) -> mlua::Result<Table> {
     let (state, buffer_id) = {
@@ -355,6 +400,9 @@ fn build_context(
     if let Some(count) = count {
         ctx.set("count", count)?;
     }
+    if let Some(register) = register {
+        ctx.set("register", register)?;
+    }
     if !args.is_empty() {
         let table = lua.create_table()?;
         for (i, arg) in args.iter().enumerate() {
@@ -378,10 +426,19 @@ fn view_state(lua: &Lua, view: ViewId) -> mlua::Result<String> {
 
 /// Whether a state opts into count prefixes (`count = "prefix"`).
 fn count_rule_is_prefix(lua: &Lua, state: &str) -> mlua::Result<bool> {
+    state_rule_is_prefix(lua, state, "count")
+}
+
+/// Whether a state opts into register prefixes (`register = "prefix"`).
+fn register_rule_is_prefix(lua: &Lua, state: &str) -> mlua::Result<bool> {
+    state_rule_is_prefix(lua, state, "register")
+}
+
+fn state_rule_is_prefix(lua: &Lua, state: &str, rule: &str) -> mlua::Result<bool> {
     let iota: Table = lua.globals().get("iota")?;
     let states: Table = iota.get::<Table>("state")?.get("__defs")?;
     match states.get::<Value>(state)? {
-        Value::Table(def) => Ok(def.get::<Option<String>>("count")?.as_deref() == Some("prefix")),
+        Value::Table(def) => Ok(def.get::<Option<String>>(rule)?.as_deref() == Some("prefix")),
         _ => Ok(false),
     }
 }
@@ -1403,5 +1460,182 @@ mod tests {
 
     fn runtime_define(runtime: &LuaRuntime, code: &str) {
         runtime.exec(code).unwrap();
+    }
+
+    // ── Slice D-4: named registers (`"x`) + visual-op `.`-repeat ──────
+
+    #[tokio::test]
+    async fn named_register_survives_a_later_unnamed_yank() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "alpha beta").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        for t in ["\"", "a", "y", "w"] {
+            key(&mut r, &rt, &mut d, v, t); // "ayw → register a holds "alpha "
+        }
+        key(&mut r, &rt, &mut d, v, "w"); // caret to "beta"
+        key(&mut r, &rt, &mut d, v, "y");
+        key(&mut r, &rt, &mut d, v, "w"); // unnamed yank of "beta"
+        key(&mut r, &rt, &mut d, v, "0");
+        for t in ["\"", "a", "P"] {
+            key(&mut r, &rt, &mut d, v, t); // "aP → the named grab, not "beta"
+        }
+        assert_eq!(view_text(&rt, v), "alpha alpha beta");
+    }
+
+    #[tokio::test]
+    async fn named_yank_mirrors_into_the_unnamed_register() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "alpha beta").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        for t in ["\"", "a", "y", "w"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        key(&mut r, &rt, &mut d, v, "P"); // plain paste reads the mirror
+        assert_eq!(view_text(&rt, v), "alpha alpha beta");
+    }
+
+    #[tokio::test]
+    async fn named_delete_cuts_into_the_register_across_operator_pending() {
+        // `"adw`: the register arrives with `d`, the region with `w` — the
+        // pending-operator record must carry the selection across.
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "alpha beta").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        for t in ["\"", "a", "d", "w"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        assert_eq!(view_text(&rt, v), "beta");
+        for t in ["\"", "a", "P"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        assert_eq!(view_text(&rt, v), "alpha beta");
+    }
+
+    #[tokio::test]
+    async fn count_survives_the_register_prefix() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "a b c d e f g").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        for t in ["2", "\"", "a", "d", "w"] {
+            key(&mut r, &rt, &mut d, v, t); // 2"adw → two WORDs
+        }
+        assert_eq!(view_text(&rt, v), "c d e f g");
+    }
+
+    #[tokio::test]
+    async fn digit_register_names_are_registers_not_counts() {
+        // The awaiting-register check runs before count accumulation, so `"2`
+        // selects register "2" rather than starting a count.
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "alpha beta").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        for t in ["\"", "2", "y", "w", "\"", "2", "P"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        assert_eq!(view_text(&rt, v), "alpha alpha beta");
+    }
+
+    #[tokio::test]
+    async fn escape_aborts_the_register_prefix_and_its_count() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abcd").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "3");
+        key(&mut r, &rt, &mut d, v, "\"");
+        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        // The whole pending state died with the abort: bare `x`, not `3x`.
+        key(&mut r, &rt, &mut d, v, "x");
+        assert_eq!(view_text(&rt, v), "bcd");
+    }
+
+    #[tokio::test]
+    async fn register_prefix_works_in_visual_mode() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "alpha beta").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "v");
+        key(&mut r, &rt, &mut d, v, "e"); // selection covers "alpha"
+        for t in ["\"", "a", "y", "\"", "a", "P"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        assert_eq!(view_text(&rt, v), "alphaalpha beta");
+    }
+
+    #[tokio::test]
+    async fn dot_repeat_uses_the_recorded_register() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "aa bb cc").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        for t in ["\"", "a", "d", "w"] {
+            key(&mut r, &rt, &mut d, v, t); // register a = "aa "
+        }
+        key(&mut r, &rt, &mut d, v, "."); // replays "adw → register a = "bb "
+        assert_eq!(view_text(&rt, v), "cc");
+        for t in ["\"", "a", "P"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        assert_eq!(view_text(&rt, v), "bb cc");
+    }
+
+    #[tokio::test]
+    async fn visual_delete_dot_repeats_the_extent() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abcdef").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "v");
+        key(&mut r, &rt, &mut d, v, "l");
+        key(&mut r, &rt, &mut d, v, "l"); // selection "abc"
+        key(&mut r, &rt, &mut d, v, "d");
+        assert_eq!(view_text(&rt, v), "def");
+        key(&mut r, &rt, &mut d, v, "."); // same amount of text from the caret
+        assert_eq!(view_text(&rt, v), "");
+    }
+
+    #[tokio::test]
+    async fn visual_change_dot_repeats_with_its_inserted_text() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "aaa bbb").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "v");
+        key(&mut r, &rt, &mut d, v, "l");
+        key(&mut r, &rt, &mut d, v, "l"); // selection "aaa"
+        key(&mut r, &rt, &mut d, v, "c"); // change → insert
+        key(&mut r, &rt, &mut d, v, "X");
+        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        assert_eq!(view_text(&rt, v), "X bbb");
+        key(&mut r, &rt, &mut d, v, "w"); // caret to "bbb"
+        key(&mut r, &rt, &mut d, v, ".");
+        assert_eq!(view_text(&rt, v), "X X");
+    }
+
+    #[tokio::test]
+    async fn visual_yank_still_does_not_record_for_dot() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "aa bb").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "x"); // the dot record → "a bb"
+        key(&mut r, &rt, &mut d, v, "v");
+        key(&mut r, &rt, &mut d, v, "y"); // visual yank must not replace it
+        key(&mut r, &rt, &mut d, v, ".");
+        assert_eq!(view_text(&rt, v), " bb");
+    }
+
+    #[tokio::test]
+    async fn quote_self_inserts_in_the_neutral_insert_state() {
+        // Only states opting into `register = "prefix"` intercept `"`.
+        let (rt, mut d, mut r, v) = setup();
+        key(&mut r, &rt, &mut d, v, "\"");
+        assert_eq!(view_text(&rt, v), "\"");
     }
 }

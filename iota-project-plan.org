@@ -50,8 +50,9 @@ byte offsets* (DECIDED 2026-06-28: refactor the core to byte offsets).
   D7 dispatch=, baseline =insert=/=normal= states + a =ViewHandle= editing
   surface in =iota-lua=, and the hardcoded =dispatch.rs= is *deleted*. Keymap
   Slices B (trie/counts/timeout), C (operators/registers/selections/repeat),
-  D-1 (=E_STALE=, 2026-07-02), and D-2 (undo boundary policy, 2026-07-03) are
-  done, as is the Lua error convention (D8). D6 and D7 are fully resolved.
+  D-1 (=E_STALE=, 2026-07-02), D-2 (undo boundary policy, 2026-07-03), and
+  D-4 (named registers + visual =.=-repeat, 2026-07-05) are done, as is the
+  Lua error convention (D8). D6 and D7 are fully resolved.
 - MISSING: =ClientConn= / socket transport (deferred to Phase 4). Damaged-line
   =ViewDelta= emission and the golden-message corpus landed 2026-07-03
   (Slice D-3).
@@ -135,9 +136,20 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     message as its sync point. =iota-protocol/tests/golden.rs= hex-pins seven
     messages; the §6.3 one-char-keystroke invariant is a server test (~44
     bytes on the wire).
-16. NEXT: named-register selection (="a=), visual-op =.=-repeat, BlockWise
-    editing — or step out of the keymap track: Phase 2 tree-sitter, or the
-    socket transport (Phase 4 pull-forward).
+16. [DONE 2026-07-05] named-register selection (="a=) + visual-op =.=-repeat
+    (keymap Slice D-4): register capture rides the router's pending state
+    behind a per-state =register = "prefix"= rule (checked before count
+    digits — digits are register names); the neutral operator core carries
+    =ctx.register= across operator-pending like the count; the vim package
+    routes collect/paste through it, mirrors named grabs into ="=, and
+    records the register in the =.=-record (a prefix on =.= overrides).
+    Visual =d=/=c=/=y= route through =rec_visual=: primary-selection extent
+    captured as a char count, replayed as =[head, head+extent)= per cursor;
+    visual =c= melds with its insert session. Uppercase append and
+    count-multiplication around the prefix (=3"a2dd=) are v1 gaps.
+17. NEXT: BlockWise (visual-block) editing — or step out of the keymap
+    track: Phase 2 tree-sitter, or the socket transport (Phase 4
+    pull-forward).
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

@@ -99,8 +99,10 @@ end)
 
 -- ── Registers: yank / cut grab, paste (multiple-cursor-semantics.md MC-5) ────
 
--- Gather each cursor's region text into the unnamed register `"`, normalizing a
--- line-wise grab to bare line content so paste can re-add newlines.
+-- Gather each cursor's region text into the selected register (`ctx.register`,
+-- the `"x` prefix; default `"`), normalizing a line-wise grab to bare line
+-- content so paste can re-add newlines. A named grab also mirrors into `"` —
+-- vim's rule that the unnamed register always holds the last yank/cut.
 local function collect_register(ctx, regions)
   local linewise = regions[1] and regions[1].linewise or false
   local slots = {}
@@ -108,6 +110,9 @@ local function collect_register(ctx, regions)
     local s = ctx.buffer:slice(r.from, r.to)
     if linewise then s = (s:gsub("^\n", "")):gsub("\n$", "") end
     slots[i] = s
+  end
+  if ctx.register and ctx.register ~= '"' then
+    iota.register.set(ctx.register, slots, linewise)
   end
   iota.register.set('"', slots, linewise)
 end
@@ -124,11 +129,12 @@ iota.operator.define("delete", { after = "normal", collect = collect_register, a
 iota.operator.define("change", { after = "insert", collect = collect_register, apply = delete_edits })
 iota.operator.define("yank",   { after = "normal", collect = collect_register, apply = function() return {} end })
 
--- Paste the unnamed register at each cursor. Slot i → cursor i when counts match
--- (MC-5), else the slots are joined. Line-wise pastes open lines below (`p`) or
--- above (`P`); char-wise inserts after (`p`) or at (`P`) the caret.
+-- Paste the selected register (default `"`) at each cursor. Slot i → cursor i
+-- when counts match (MC-5), else the slots are joined. Line-wise pastes open
+-- lines below (`p`) or above (`P`); char-wise inserts after (`p`) or at (`P`)
+-- the caret.
 function iota.op.paste(ctx, after)
-  local slots, linewise = iota.register.get('"')
+  local slots, linewise = iota.register.get(ctx.register or '"')
   if not slots or #slots == 0 then return end
   local cursors = ctx.view:cursors()
   local edits, carets = {}, {}
@@ -250,11 +256,16 @@ end
 
 -- Record a change for `.` after its edit ran: a delete-class op finalizes now; a
 -- change (after = insert) defers, finalizing the inserted text on <esc>. Yank
--- and other non-change ops record nothing.
+-- and other non-change ops record nothing. The register selection is part of
+-- the record; a prefix on `.` itself overrides it (vim's `["x].`).
 local function record_change(ctx, op_name, region_fn)
   if not (op_name and CHANGE_OP[op_name]) then return end
   local op = iota.operator.__defs[op_name]
-  local replay = function(c) iota.op.run(c, op, region_fn) end
+  local reg = ctx.register
+  local replay = function(c)
+    if c.register == nil then c.register = reg end
+    iota.op.run(c, op, region_fn)
+  end
   if op.after == "insert" then begin_insert(ctx, replay) else set_last(ctx, replay) end
 end
 
@@ -310,7 +321,40 @@ end
 
 local function rec_paste(ctx, after)
   iota.op.paste(ctx, after)
-  set_last(ctx, function(c) iota.op.paste(c, after) end)
+  local reg = ctx.register
+  set_last(ctx, function(c)
+    if c.register == nil then c.register = reg end
+    iota.op.paste(c, after)
+  end)
+end
+
+-- Visual verbs: apply the operator to the selection and record it for `.` with
+-- the primary selection's extent in characters (§9.2: vim's "same amount of
+-- text" from the current cursor — exact for single-line selections, a
+-- length-based approximation for multi-line ones). Mirrors rec_motion: the
+-- change-group opens before a change-class operator so visual `c` melds with
+-- its insert session; yank records nothing (record_change filters it).
+local function rec_visual(ctx, op_name)
+  local extent = 0
+  for _, cur in ipairs(ctx.view:cursors()) do
+    if cur.primary then
+      local pos, to = math.min(cur.anchor, cur.head), math.max(cur.anchor, cur.head)
+      while pos < to do
+        pos = ctx.buffer:next_boundary(pos) or to
+        extent = extent + 1
+      end
+    end
+  end
+  begin_change_group(ctx, op_name)
+  iota.op.apply_selection(ctx, op_name)
+  record_change(ctx, op_name, function(buf, cur)
+    local to, len = cur.head, buf:len_bytes()
+    for _ = 1, extent do
+      if to >= len then break end
+      to = buf:next_boundary(to) or len
+    end
+    return { from = cur.head, to = to }
+  end)
 end
 
 -- `i`: enter insert and open an insert-session record (no change prefix).
@@ -357,6 +401,7 @@ end
 iota.state.define("normal", {
   cursor = "block",
   count = "prefix",
+  register = "prefix",
   fallback = function(_ctx) end,
   keymaps = {
     ["i"] = { run = function(ctx) rec_insert(ctx) end },
@@ -398,6 +443,7 @@ iota.state.define("normal", {
 iota.state.define("visual", {
   cursor = "block",
   count = "prefix",
+  register = "prefix",
   fallback = function(_ctx) end,
   keymaps = {
     ["<esc>"] = { run = function(ctx) ctx.view:collapse_selections(); ctx.view:set_state("normal") end },
@@ -409,10 +455,9 @@ iota.state.define("visual", {
     ["w"] = { run = function(ctx) iota.op.extend(ctx, "w") end },
     ["b"] = { run = function(ctx) iota.op.extend(ctx, "b") end },
     ["e"] = { run = function(ctx) iota.op.extend(ctx, "e") end },
-    ["d"] = { run = function(ctx) iota.op.apply_selection(ctx, "delete") end },
-    -- Visual change melds the delete with the insert session, like `cw`.
-    ["c"] = { run = function(ctx) ctx.view:begin_undo_group(); iota.op.apply_selection(ctx, "change") end },
-    ["y"] = { run = function(ctx) iota.op.apply_selection(ctx, "yank") end },
+    ["d"] = { run = function(ctx) rec_visual(ctx, "delete") end },
+    ["c"] = { run = function(ctx) rec_visual(ctx, "change") end },
+    ["y"] = { run = function(ctx) rec_visual(ctx, "yank") end },
   },
 })
 

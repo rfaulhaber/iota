@@ -21,7 +21,7 @@ iota.operator.__defs = iota.operator.__defs or {}
 function iota.operator.define(name, def) iota.operator.__defs[name] = def end
 
 iota.op = iota.op or {}
-iota.op.__pending = iota.op.__pending or {}   -- view id -> { operator, after, count }
+iota.op.__pending = iota.op.__pending or {}   -- view id -> { operator, collect, after, count, register, name }
 
 -- The shared per-cursor gather-then-apply core. `op` is an operator def
 -- ({ apply, collect?, after? }); `region_fn(buf, cur)` yields the region for one
@@ -48,11 +48,14 @@ function iota.op.run(ctx, op, region_fn)
 end
 
 -- Complete the pending operator (set by `enter`) with `region_fn(buf, cur,
--- count)`. Composes operator count × motion count, then defers to `run`.
+-- count)`. Composes operator count × motion count, and carries the operator's
+-- register selection into the completing keystroke's ctx (`"adw`: the register
+-- arrived with `d`, the region arrives with `w`), then defers to `run`.
 function iota.op.complete(ctx, region_fn)
   local pending = iota.op.__pending[ctx.view:id()]
   if not pending then return end
   local count = (pending.count or 1) * (ctx.count or 1)
+  if ctx.register == nil then ctx.register = pending.register end
   local op = { apply = pending.operator, collect = pending.collect, after = pending.after }
   iota.op.__pending[ctx.view:id()] = nil
   iota.op.run(ctx, op, function(buf, cur) return region_fn(buf, cur, count) end)
@@ -122,6 +125,7 @@ function iota.op.enter(ctx, op_name)
     collect = op.collect,
     after = op.after,
     count = ctx.count,
+    register = ctx.register,
     name = op_name,
   }
   ctx.view:set_state("operator-pending")

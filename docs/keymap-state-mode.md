@@ -159,6 +159,19 @@ For a key in context `(client, view, buffer)`:
 Registers (`"a` style) accumulate like counts when the state's grammar calls for
 them, into `ctx.register`.
 
+**As-built (Slice D-4).** A state opts in with `register = "prefix"` (the exact
+analogue of `count = "prefix"`; base and insert states omit it, so `"`
+self-inserts there and the engine stays paradigm-neutral). With the rule set and
+no tokens pending, `"` puts the view's pending state into *awaiting-register*;
+the next key becomes `ctx.register` if it is a single-character token (any
+character — digits are legal names, so this check runs **before** count
+accumulation), while a special token (`<esc>`, `C-x`, …) cancels the whole
+pending state, vim's `"<esc>` abort. The selection lives until the next
+dispatch or fallback clears pending, i.e. it applies to exactly the next
+command. One v1 simplification: counts before and after the register prefix
+concatenate as one number (`3"a2dd` reads the count as 32, not vim's 3×2);
+the digits-then-register-then-digits split is not tracked separately.
+
 **Decision — where the pipeline runs (the hard one).** A *hybrid*:
 
 - The **cross-keystroke state machine is Rust** (in `iota-lua`, beside the
@@ -285,10 +298,49 @@ used inline is factored into neutral `iota.op.region_motion`/`region_textobject`
 `region_linewise` builders so the replay closure rebuilds the region at the
 *current* cursor without duplicating that logic.
 
-**Deferred:** repeating *visual* operations; named-register replay.
+~~Deferred: repeating *visual* operations; named-register replay~~ — **landed
+2026-07-05 (Slice D-4, §9.2)**.
 ~~Coalescing the change-then-insert pair into one undo node~~ — **landed
 2026-07-03 (Slice D-2)**: the change wraps itself in an undo group
 (`begin_undo_group`/`end_undo_group`), interactively and on replay alike.
+
+### 9.2 Named registers and visual repeat (Slice D-4 design)
+
+Two pieces close §9.1's deferred line. Both are policy over existing seams;
+the only engine change is the §6 register grammar rule.
+
+**Named registers.** The register store (`iota-lua/register.rs`) has taken
+arbitrary names since C-2; what was missing was selection. The engine
+accumulates `ctx.register` (§6 as-built); the vim package then:
+
+- routes `collect` and paste through `ctx.register or '"'` — and a named
+  yank/cut *mirrors* into the unnamed register, vim's rule that `"` always
+  holds the last grab;
+- carries the selection across the operator-pending transition exactly like
+  the count: `iota.op.enter` stashes `ctx.register` in the pending record and
+  `complete` restores it into the completing keystroke's ctx (`"adw`: the
+  register arrives with `d`, the region with `w`). This lives in the neutral
+  core (`operator.lua`) because the pending-operator record is already the
+  core's, and a kakoune-style package selecting registers differently still
+  wants the carry;
+- records the register into the `.`-repeat closure. Replay installs the
+  recorded register unless `.` itself got a prefix (`"b.` overrides, matching
+  vim's `["x].`).
+
+Uppercase append (`"Ayw`) is out of scope for v1.
+
+**Visual repeat.** vim's rule (`:help visual-repeat`) is "same amount of
+text from the current cursor". v1 records the **primary selection's extent as
+a character count** at operator time; replay rebuilds, per current cursor,
+the region `[head, head + extent)` by walking that many boundaries (clamped
+at end-of-buffer). This is exact for single-line selections and an
+approximation for multi-line ones (vim re-applies line/column *shape*; we
+re-apply length) — a documented v1 simplification, revisited when linewise
+visual (`V`) exists. The visual verbs route through a `rec_visual` that
+mirrors `rec_motion`: open the change-group when the operator enters insert,
+apply to the selection, then record with the extent-based region builder —
+so visual `c` melds with its insert session and replays as one undo node,
+and yank stays excluded (`record_change` already filters non-changes).
 
 ## 10. Modes (§8.3)
 
@@ -383,8 +435,8 @@ implementation needed:
 - **The register store is a neutral core tool** (`iota-lua/register.rs`):
   server-global, in `lua.app_data` (one VM per server), reached via
   `iota.register.set/get`. A register holds per-cursor **slots** (MC-5) plus a
-  `linewise` flag. Only the unnamed register `"` is wired for now; named-register
-  selection (`"a`) is a later Lua-driven addition.
+  `linewise` flag. ~~Only the unnamed register `"` is wired for now~~ —
+  named-register selection (`"a`) **landed 2026-07-05 (Slice D-4, §6/§9.2)**.
 - **`collect(ctx, regions)` hook** on the operator framework runs once on the
   *pre-edit* regions, so `y` grabs text and `d`/`c` cut (vim's "delete is cut").
   Multi-cursor yank stores N slots; paste maps slot-i→cursor-i, else joins.
@@ -528,7 +580,7 @@ defaults?*
 | selections | visual | mark/region | **first-class multi** | cursors = `(anchor,head)` marks, N per view; `set_selections`/`extend`/`collapse_selections` + `apply_selection`; half-open, package owns inclusivity | ✅ (C-3a) |
 | numeric argument | digits | `C-u` | digits | per-state digit count (`count="prefix"`, opt-in); `C-u` is a package command over per-view state | ✅ overridable |
 | prefix timeout | flush on expiry | **never** | — | per-state `timeout = <ms> | false` | ✅ (fixed) |
-| registers | `"x` | kill-ring / `C-x r` | `"x` | register selection = Lua-driven pending slot (C-2) | ⚠️ must stay Lua-driven |
+| registers | `"x` | kill-ring / `C-x r` | `"x` | store: neutral core (C-2); selection: per-state `register = "prefix"` rule → `ctx.register`, meaning is package policy | ✅ (D-4) |
 | cancel / quit | `<esc>` | `C-g` | `<esc>` | needs an engine "reset pending" the cancel key binds | ⚠️ tracked |
 | repeat | `.` | — | — | `replay(ctx)` closure, replayed per current cursor; entirely in the vim package | ✅ (C-3b) |
 | commands | `:` | `M-x` | `:` | `iota.command` registry + dispatch | ✅ |

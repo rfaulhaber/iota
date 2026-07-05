@@ -201,9 +201,9 @@ extends the existing single-cursor invariant #4.
 Registers are **server-global** (DESIGN §3.3) — shared across views and clients.
 Multi-cursor yank/paste needs a per-cursor shape on top of that.
 
-**Decision — multi-slot registers (MC-5)** *(implemented for the unnamed
-register, Slice C-2: `iota-lua/register.rs` + `runtime/vim`; named-register
-selection still pending)*:
+**Decision — multi-slot registers (MC-5)** *(implemented Slice C-2:
+`iota-lua/register.rs` + `runtime/vim`; named-register selection landed
+Slice D-4, 2026-07-05)*:
 
 - **Yank with N cursors** stores N slots (a `Vec<String>`, in cursor display
   order) under the register, plus the joined text as a fallback.
@@ -218,8 +218,8 @@ selection still pending)*:
   clipboard sees the joined text.
 
 `ctx.register` carries the active register selection (the `"a`-style prefix),
-accumulated by the keymap layer like a count (keymap §6, deferred there to land
-with operators here).
+accumulated by the keymap layer like a count (keymap §6 as-built, Slice D-4;
+states opt in with `register = "prefix"`).
 
 ## 8. Views × clients
 
