@@ -127,7 +127,10 @@ enum Action {
     /// `:w [path]` — save, optionally setting the path first.
     Save(Option<String>),
     /// `:cmd <name> [args…]` — any server-side command, verbatim.
-    Execute { command: String, args: Vec<String> },
+    Execute {
+        command: String,
+        args: Vec<String>,
+    },
     Unknown(String),
 }
 
@@ -249,10 +252,22 @@ fn write_help<W: Write>(output: &mut W) -> io::Result<()> {
         "  :left :right :up :down :home :end   move the caret"
     )?;
     writeln!(output, "  :bs :del :enter move/edit by key")?;
-    writeln!(output, "  :esc            send Escape (e.g. to enter normal mode)")?;
-    writeln!(output, "  :key <chars>    send each char as a key (e.g. :key dd, :key 3l)")?;
-    writeln!(output, "  :ctrl <char>    send a ctrl-modified key (e.g. :ctrl v)")?;
-    writeln!(output, "  :cmd <name> [args…]  run a server command (e.g. :cmd describe-node)")?;
+    writeln!(
+        output,
+        "  :esc            send Escape (e.g. to enter normal mode)"
+    )?;
+    writeln!(
+        output,
+        "  :key <chars>    send each char as a key (e.g. :key dd, :key 3l)"
+    )?;
+    writeln!(
+        output,
+        "  :ctrl <char>    send a ctrl-modified key (e.g. :ctrl v)"
+    )?;
+    writeln!(
+        output,
+        "  :cmd <name> [args…]  run a server command (e.g. :cmd describe-node)"
+    )?;
     Ok(())
 }
 

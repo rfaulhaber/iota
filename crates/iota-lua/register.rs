@@ -45,16 +45,18 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
 
     register.set(
         "set",
-        lua.create_function(|lua, (name, slots, linewise): (String, Table, Option<bool>)| {
-            let slots = slots
-                .sequence_values::<String>()
-                .collect::<mlua::Result<Vec<_>>>()?;
-            let registers = lua
-                .app_data_ref::<Registers>()
-                .ok_or_else(|| mlua::Error::external("register store not initialized"))?;
-            registers.set(name, slots, linewise.unwrap_or(false));
-            Ok(())
-        })?,
+        lua.create_function(
+            |lua, (name, slots, linewise): (String, Table, Option<bool>)| {
+                let slots = slots
+                    .sequence_values::<String>()
+                    .collect::<mlua::Result<Vec<_>>>()?;
+                let registers = lua
+                    .app_data_ref::<Registers>()
+                    .ok_or_else(|| mlua::Error::external("register store not initialized"))?;
+                registers.set(name, slots, linewise.unwrap_or(false));
+                Ok(())
+            },
+        )?,
     )?;
 
     // Returns `slots_table, linewise` — or `nil, false` if the register is empty.

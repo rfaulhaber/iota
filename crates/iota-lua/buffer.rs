@@ -477,9 +477,10 @@ impl UserData for BufferHandle {
                         Err(CoreError::LossyLoadNotAcknowledged)
                     } else {
                         match buf.file_path() {
-                            Some(path) => {
-                                Ok((path.to_owned(), encoding::encode(&buf.text(), buf.encoding())))
-                            }
+                            Some(path) => Ok((
+                                path.to_owned(),
+                                encoding::encode(&buf.text(), buf.encoding()),
+                            )),
                             None => Err(CoreError::NoFilePath),
                         }
                     }

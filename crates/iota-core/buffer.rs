@@ -270,7 +270,9 @@ impl Buffer {
                     });
                 }
                 if !self.store.is_char_boundary(range.start) {
-                    return Err(Error::NotCharBoundary { offset: range.start });
+                    return Err(Error::NotCharBoundary {
+                        offset: range.start,
+                    });
                 }
                 if !self.store.is_char_boundary(range.end) {
                     return Err(Error::NotCharBoundary { offset: range.end });
@@ -819,8 +821,14 @@ mod tests {
     fn multi_cursor_batch_damages_each_touched_line() {
         let mut buf = Buffer::from("one\ntwo\nthree");
         buf.apply(&[
-            EditOp::Insert { at: 0, text: "X".into() },  // line 0
-            EditOp::Insert { at: 8, text: "Y".into() },  // line 2
+            EditOp::Insert {
+                at: 0,
+                text: "X".into(),
+            }, // line 0
+            EditOp::Insert {
+                at: 8,
+                text: "Y".into(),
+            }, // line 2
         ])
         .unwrap();
         let damage = buf.take_damage();

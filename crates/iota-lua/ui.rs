@@ -50,15 +50,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
 
     iota.set(
         "status",
-        lua.create_function(|lua, text: String| {
-            push(lua, UiEffect::Status(text))
-        })?,
+        lua.create_function(|lua, text: String| push(lua, UiEffect::Status(text)))?,
     )?;
     iota.set(
         "message",
-        lua.create_function(|lua, text: String| {
-            push(lua, UiEffect::Message(text))
-        })?,
+        lua.create_function(|lua, text: String| push(lua, UiEffect::Message(text)))?,
     )?;
 
     Ok(())

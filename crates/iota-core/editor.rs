@@ -106,10 +106,16 @@ impl Editor {
     /// independent cursors and scroll (§3.2). To mirror an existing view,
     /// attach a window to its `ViewId` instead (Phase 4).
     pub fn open_view(&mut self, buffer_id: BufferId) -> Result<ViewId> {
-        let buffer = self.buffers.get_mut(buffer_id).ok_or(Error::BufferNotFound)?;
+        let buffer = self
+            .buffers
+            .get_mut(buffer_id)
+            .ok_or(Error::BufferNotFound)?;
         let view = View::new(buffer_id, buffer)?;
         let view_id = self.views.insert(view);
-        self.buffer_views.entry(buffer_id).or_default().insert(view_id);
+        self.buffer_views
+            .entry(buffer_id)
+            .or_default()
+            .insert(view_id);
         Ok(view_id)
     }
 
@@ -214,14 +220,20 @@ impl Editor {
     where
         F: FnOnce(&mut View, &mut Buffer) -> Result<()>,
     {
-        let buffer_id = self.views.get(view_id).ok_or(Error::ViewNotFound)?.buffer_id();
+        let buffer_id = self
+            .views
+            .get(view_id)
+            .ok_or(Error::ViewNotFound)?
+            .buffer_id();
         let coalesce = match self.undo_holds.get(&buffer_id) {
             Some(&holder) if holder == view_id => Some(None),
             Some(_) => None,
             None => coalesce,
         };
 
-        let (view, buffer) = self.view_and_buffer_mut(view_id).ok_or(Error::ViewNotFound)?;
+        let (view, buffer) = self
+            .view_and_buffer_mut(view_id)
+            .ok_or(Error::ViewNotFound)?;
         let break_first = match coalesce {
             None => true,
             Some(idle) => {
@@ -257,7 +269,11 @@ impl Editor {
     /// wrap themselves defensively; a begin while another view holds takes
     /// the hold over (committing that group).
     pub fn begin_undo_group(&mut self, view_id: ViewId) -> Result<()> {
-        let buffer_id = self.views.get(view_id).ok_or(Error::ViewNotFound)?.buffer_id();
+        let buffer_id = self
+            .views
+            .get(view_id)
+            .ok_or(Error::ViewNotFound)?
+            .buffer_id();
         if self.undo_holds.get(&buffer_id) == Some(&view_id) {
             return Ok(());
         }
@@ -272,7 +288,11 @@ impl Editor {
     /// committing the held group as one node. A no-op when `view_id` does not
     /// hold its buffer's group, so an unconditional end is always safe.
     pub fn end_undo_group(&mut self, view_id: ViewId) -> Result<()> {
-        let buffer_id = self.views.get(view_id).ok_or(Error::ViewNotFound)?.buffer_id();
+        let buffer_id = self
+            .views
+            .get(view_id)
+            .ok_or(Error::ViewNotFound)?
+            .buffer_id();
         if self.undo_holds.get(&buffer_id) == Some(&view_id) {
             self.undo_holds.remove(&buffer_id);
             if let Some(buffer) = self.buffers.get_mut(buffer_id) {
@@ -286,8 +306,15 @@ impl Editor {
     /// now, even under a hold (the hold itself survives; subsequent edits
     /// start a fresh group). This is the Lua `view:undo_boundary()` primitive.
     pub fn undo_boundary(&mut self, view_id: ViewId) -> Result<()> {
-        let buffer_id = self.views.get(view_id).ok_or(Error::ViewNotFound)?.buffer_id();
-        let buffer = self.buffers.get_mut(buffer_id).ok_or(Error::BufferNotFound)?;
+        let buffer_id = self
+            .views
+            .get(view_id)
+            .ok_or(Error::ViewNotFound)?
+            .buffer_id();
+        let buffer = self
+            .buffers
+            .get_mut(buffer_id)
+            .ok_or(Error::BufferNotFound)?;
         buffer.commit_undo();
         Ok(())
     }
@@ -296,11 +323,18 @@ impl Editor {
     /// (decision 16: motion breaks coalescing) — unless the group is held,
     /// since an explicit group means "one node until release".
     pub fn undo_break_on_motion(&mut self, view_id: ViewId) -> Result<()> {
-        let buffer_id = self.views.get(view_id).ok_or(Error::ViewNotFound)?.buffer_id();
+        let buffer_id = self
+            .views
+            .get(view_id)
+            .ok_or(Error::ViewNotFound)?
+            .buffer_id();
         if self.undo_holds.contains_key(&buffer_id) {
             return Ok(());
         }
-        let buffer = self.buffers.get_mut(buffer_id).ok_or(Error::BufferNotFound)?;
+        let buffer = self
+            .buffers
+            .get_mut(buffer_id)
+            .ok_or(Error::BufferNotFound)?;
         buffer.commit_undo();
         Ok(())
     }
@@ -324,8 +358,15 @@ impl Editor {
     /// (DESIGN §7), which may differ from `view_id`; other views observing the
     /// buffer follow the text change through their marks.
     pub fn undo(&mut self, view_id: ViewId) -> Result<bool> {
-        let buffer_id = self.views.get(view_id).ok_or(Error::ViewNotFound)?.buffer_id();
-        let buffer = self.buffers.get_mut(buffer_id).ok_or(Error::BufferNotFound)?;
+        let buffer_id = self
+            .views
+            .get(view_id)
+            .ok_or(Error::ViewNotFound)?
+            .buffer_id();
+        let buffer = self
+            .buffers
+            .get_mut(buffer_id)
+            .ok_or(Error::BufferNotFound)?;
         let Some(step) = buffer.undo() else {
             return Ok(false);
         };
@@ -340,8 +381,15 @@ impl Editor {
     /// Redo the next edit group on `view_id`'s buffer, restoring the acting
     /// view's post-edit cursors. Returns `false` if there was nothing to redo.
     pub fn redo(&mut self, view_id: ViewId) -> Result<bool> {
-        let buffer_id = self.views.get(view_id).ok_or(Error::ViewNotFound)?.buffer_id();
-        let buffer = self.buffers.get_mut(buffer_id).ok_or(Error::BufferNotFound)?;
+        let buffer_id = self
+            .views
+            .get(view_id)
+            .ok_or(Error::ViewNotFound)?
+            .buffer_id();
+        let buffer = self
+            .buffers
+            .get_mut(buffer_id)
+            .ok_or(Error::BufferNotFound)?;
         let Some(step) = buffer.redo() else {
             return Ok(false);
         };
@@ -443,8 +491,14 @@ mod tests {
         let b = ed.create_buffer_from_text("hello");
         let v = ed.open_view(b).unwrap();
 
-        ed.edit(v, &[EditOp::Insert { at: 5, text: " world".into() }])
-            .unwrap();
+        ed.edit(
+            v,
+            &[EditOp::Insert {
+                at: 5,
+                text: " world".into(),
+            }],
+        )
+        .unwrap();
         assert_eq!(ed.buffer(b).unwrap().text(), "hello world");
 
         assert!(ed.undo(v).unwrap());
@@ -471,7 +525,10 @@ mod tests {
         // Each command edits text *and* jumps the caret somewhere the edit does
         // not imply, so correct restoration depends on the stored snapshot.
         ed.transact(v, |view, buffer| {
-            buffer.apply(&[EditOp::Insert { at: 11, text: "!".into() }])?;
+            buffer.apply(&[EditOp::Insert {
+                at: 11,
+                text: "!".into(),
+            }])?;
             view.primary().move_to(buffer, 0)?; // jump home
             Ok(())
         })
@@ -506,7 +563,10 @@ mod tests {
         let v = ed.open_view(b).unwrap();
 
         ed.transact(v, |view, buffer| {
-            buffer.apply(&[EditOp::Insert { at: 3, text: "XYZ".into() }])?;
+            buffer.apply(&[EditOp::Insert {
+                at: 3,
+                text: "XYZ".into(),
+            }])?;
             view.primary().move_to(buffer, 0)?; // post-edit caret at home
             Ok(())
         })
@@ -537,7 +597,10 @@ mod tests {
         let v2 = ed.open_view(b).unwrap();
 
         ed.transact(v1, |view, buffer| {
-            buffer.apply(&[EditOp::Insert { at: 0, text: "XX".into() }])?;
+            buffer.apply(&[EditOp::Insert {
+                at: 0,
+                text: "XX".into(),
+            }])?;
             let end = buffer.len_bytes();
             view.primary().move_to(buffer, end)?; // v1 caret jumps to end
             Ok(())
@@ -560,7 +623,13 @@ mod tests {
         view.snapshot(buffer)
     }
 
-    fn insert_at(ed: &mut Editor, v: ViewId, coalesce: Option<Option<Duration>>, at: usize, s: &str) {
+    fn insert_at(
+        ed: &mut Editor,
+        v: ViewId,
+        coalesce: Option<Option<Duration>>,
+        at: usize,
+        s: &str,
+    ) {
         let op = EditOp::Insert { at, text: s.into() };
         match coalesce {
             None => ed.transact(v, |_view, buffer| {
@@ -605,7 +674,10 @@ mod tests {
         let orig = snapshot_of(&mut ed, v);
 
         ed.transact_coalescing(v, None, |view, buffer| {
-            buffer.apply(&[EditOp::Insert { at: 5, text: "!".into() }])?;
+            buffer.apply(&[EditOp::Insert {
+                at: 5,
+                text: "!".into(),
+            }])?;
             let end = buffer.len_bytes();
             view.primary().move_to(buffer, end)?;
             Ok(())

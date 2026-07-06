@@ -38,15 +38,28 @@ pub enum ClientNotification {
     Key(KeyEvent),
     Mouse(MouseEvent),
     /// Committed text from an IME or paste (bracketed paste arrives whole).
-    TextInput { text: String },
+    TextInput {
+        text: String,
+    },
     /// The client's drawable area changed, in cells.
-    Resize { width: u32, height: u32 },
+    Resize {
+        width: u32,
+        height: u32,
+    },
     /// Client-driven scroll: the new topmost logical line for a view.
-    ViewportMoved { view: ViewId, top_line: u64 },
+    ViewportMoved {
+        view: ViewId,
+        top_line: u64,
+    },
     /// Invoke a named command; meaning is resolved server-side.
-    ExecuteCommand { command: String, args: Vec<String> },
+    ExecuteCommand {
+        command: String,
+        args: Vec<String>,
+    },
     /// Release a window's attachment to a view.
-    DetachView { view: ViewId },
+    DetachView {
+        view: ViewId,
+    },
     /// The client is going away cleanly.
     Goodbye,
 }

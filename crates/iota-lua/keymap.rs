@@ -181,7 +181,15 @@ impl InputRouter {
             )
         };
 
-        let ctx = build_context(lua, view, Some(token), text, count, register.as_deref(), &[])?;
+        let ctx = build_context(
+            lua,
+            view,
+            Some(token),
+            text,
+            count,
+            register.as_deref(),
+            &[],
+        )?;
         let outcome = walk(lua, &ctx, &tokens)?;
 
         if outcome.more {
@@ -189,8 +197,8 @@ impl InputRouter {
             // binding at this node (or the fallback) fires if no key follows —
             // unless the active state opts out (`timeout = false`), the
             // emacs-style "prefix keys wait forever" behaviour (§13).
-            let deadline = state_timeout(lua, &state, self.timeout)?
-                .map(|window| Instant::now() + window);
+            let deadline =
+                state_timeout(lua, &state, self.timeout)?.map(|window| Instant::now() + window);
             self.pending.entry(view).or_default().deadline = deadline;
             Ok(())
         } else if let Some(run) = outcome.run {
@@ -629,7 +637,8 @@ mod tests {
     #[tokio::test]
     async fn dw_deletes_a_word_and_d_dollar_to_end_of_line() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "alpha beta gamma").unwrap();
+        r.feed_text(rt.lua(), &mut d, v, "alpha beta gamma")
+            .unwrap();
         set_state(&rt, v, "normal");
         // Caret is at end after typing; go to line start.
         key(&mut r, &rt, &mut d, v, "0");
@@ -737,7 +746,8 @@ mod tests {
     #[tokio::test]
     async fn operator_is_one_undo_node() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "alpha beta gamma").unwrap();
+        r.feed_text(rt.lua(), &mut d, v, "alpha beta gamma")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "d");
@@ -1007,7 +1017,10 @@ mod tests {
         set_state(&rt, v, "emacsish");
         r.feed_key(rt.lua(), &mut d, v, "C-x", None).unwrap();
         assert!(r.has_pending(v));
-        assert!(r.next_deadline().is_none(), "disabled timeout should not arm");
+        assert!(
+            r.next_deadline().is_none(),
+            "disabled timeout should not arm"
+        );
         // The sequence still completes on the next key.
         r.feed_key(rt.lua(), &mut d, v, "C-s", None).unwrap();
         assert!(rt.eval::<bool>("SAVED").unwrap());
@@ -1151,7 +1164,10 @@ mod tests {
             end)
             "#,
         );
-        assert!(r.feed_command(rt.lua(), &mut d, v, "sel_first", &[]).unwrap());
+        assert!(
+            r.feed_command(rt.lua(), &mut d, v, "sel_first", &[])
+                .unwrap()
+        );
         assert_eq!(view_text(&rt, v), "bar");
     }
 
@@ -1187,7 +1203,10 @@ mod tests {
             &rt,
             r#"iota.command.define("add_below", function(ctx) iota.cursors.add_below(ctx) end)"#,
         );
-        assert!(r.feed_command(rt.lua(), &mut d, v, "add_below", &[]).unwrap());
+        assert!(
+            r.feed_command(rt.lua(), &mut d, v, "add_below", &[])
+                .unwrap()
+        );
         set_state(&rt, v, "insert");
         key(&mut r, &rt, &mut d, v, "X"); // self-insert at both carets
         assert_eq!(view_text(&rt, v), "Xab\nXcd");
@@ -1265,7 +1284,10 @@ mod tests {
             end)
             "#,
         );
-        assert!(r.feed_command(rt.lua(), &mut d, v, "del_keep", &[]).unwrap());
+        assert!(
+            r.feed_command(rt.lua(), &mut d, v, "del_keep", &[])
+                .unwrap()
+        );
         assert_eq!(view_text(&rt, v), "bar");
         assert_eq!(view_state(rt.lua(), v).unwrap(), "custom");
     }
@@ -1314,7 +1336,8 @@ mod tests {
     #[tokio::test]
     async fn dot_repeats_a_word_delete() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "alpha beta gamma").unwrap();
+        r.feed_text(rt.lua(), &mut d, v, "alpha beta gamma")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "d");
@@ -1654,7 +1677,8 @@ mod tests {
     #[tokio::test]
     async fn block_delete_removes_the_rectangle() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abcd\nefgh\nijkl").unwrap();
+        r.feed_text(rt.lua(), &mut d, v, "abcd\nefgh\nijkl")
+            .unwrap();
         set_state(&rt, v, "normal");
         for t in ["k", "k", "0", "C-v", "l", "j", "j"] {
             key(&mut r, &rt, &mut d, v, t); // cols 0-1 × rows 0-2
@@ -1738,7 +1762,8 @@ mod tests {
     #[tokio::test]
     async fn block_delete_dot_repeats_at_the_caret() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abcd\nefgh\nijkl\nmnop").unwrap();
+        r.feed_text(rt.lua(), &mut d, v, "abcd\nefgh\nijkl\nmnop")
+            .unwrap();
         set_state(&rt, v, "normal");
         for t in ["k", "k", "k", "0", "C-v", "l", "j", "d"] {
             key(&mut r, &rt, &mut d, v, t); // delete cols 0-1 × rows 0-1
@@ -1771,7 +1796,8 @@ mod tests {
     #[tokio::test]
     async fn block_dollar_extends_to_the_head_rows_end() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abcdef\nabc\nabcdef").unwrap();
+        r.feed_text(rt.lua(), &mut d, v, "abcdef\nabc\nabcdef")
+            .unwrap();
         set_state(&rt, v, "normal");
         for t in ["k", "k", "0", "l", "C-v", "j", "j", "$"] {
             key(&mut r, &rt, &mut d, v, t); // col 1 → head row's end

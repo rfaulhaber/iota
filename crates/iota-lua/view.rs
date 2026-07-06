@@ -201,13 +201,17 @@ impl UserData for ViewHandle {
         // are no-ops, so closures can wrap themselves defensively.
         methods.add_method("begin_undo_group", |lua, this, ()| {
             Self::with_editor_mut(lua, |editor| {
-                editor.begin_undo_group(this.id).map_err(mlua::Error::external)
+                editor
+                    .begin_undo_group(this.id)
+                    .map_err(mlua::Error::external)
             })
         });
 
         methods.add_method("end_undo_group", |lua, this, ()| {
             Self::with_editor_mut(lua, |editor| {
-                editor.end_undo_group(this.id).map_err(mlua::Error::external)
+                editor
+                    .end_undo_group(this.id)
+                    .map_err(mlua::Error::external)
             })
         });
 
@@ -253,11 +257,14 @@ impl UserData for ViewHandle {
         methods.add_method("add_cursor", |lua, this, offset: usize| {
             Self::with_editor_mut(lua, |editor| {
                 check_stale(lua, editor, this.id)?;
-                editor.undo_break_on_motion(this.id).map_err(mlua::Error::external)?;
+                editor
+                    .undo_break_on_motion(this.id)
+                    .map_err(mlua::Error::external)?;
                 let (view, buffer) = editor
                     .view_and_buffer_mut(this.id)
                     .ok_or_else(view_closed)?;
-                view.add_cursor(buffer, offset).map_err(mlua::Error::external)?;
+                view.add_cursor(buffer, offset)
+                    .map_err(mlua::Error::external)?;
                 view.normalize(buffer);
                 Ok(())
             })
@@ -265,7 +272,9 @@ impl UserData for ViewHandle {
 
         methods.add_method("collapse_cursors", |lua, this, ()| {
             Self::with_editor_mut(lua, |editor| {
-                editor.undo_break_on_motion(this.id).map_err(mlua::Error::external)?;
+                editor
+                    .undo_break_on_motion(this.id)
+                    .map_err(mlua::Error::external)?;
                 let (view, buffer) = editor
                     .view_and_buffer_mut(this.id)
                     .ok_or_else(view_closed)?;
@@ -295,13 +304,19 @@ impl UserData for ViewHandle {
                         "set_selections requires at least one selection",
                     ));
                 }
-                let primary = primary.unwrap_or(1).saturating_sub(1).min(cursors.len() - 1);
+                let primary = primary
+                    .unwrap_or(1)
+                    .saturating_sub(1)
+                    .min(cursors.len() - 1);
                 let snapshot = CursorSnapshot { cursors, primary };
                 Self::with_editor_mut(lua, |editor| {
                     check_stale(lua, editor, this.id)?;
-                    editor.undo_break_on_motion(this.id).map_err(mlua::Error::external)?;
-                    let (view, buffer) =
-                        editor.view_and_buffer_mut(this.id).ok_or_else(view_closed)?;
+                    editor
+                        .undo_break_on_motion(this.id)
+                        .map_err(mlua::Error::external)?;
+                    let (view, buffer) = editor
+                        .view_and_buffer_mut(this.id)
+                        .ok_or_else(view_closed)?;
                     view.restore(buffer, &snapshot)
                         .map_err(mlua::Error::external)?;
                     view.normalize(buffer);
@@ -317,12 +332,17 @@ impl UserData for ViewHandle {
             let targets = parse_offsets(&heads)?;
             Self::with_editor_mut(lua, |editor| {
                 check_stale(lua, editor, this.id)?;
-                editor.undo_break_on_motion(this.id).map_err(mlua::Error::external)?;
-                let (view, buffer) =
-                    editor.view_and_buffer_mut(this.id).ok_or_else(view_closed)?;
+                editor
+                    .undo_break_on_motion(this.id)
+                    .map_err(mlua::Error::external)?;
+                let (view, buffer) = editor
+                    .view_and_buffer_mut(this.id)
+                    .ok_or_else(view_closed)?;
                 for (i, &target) in targets.iter().enumerate() {
                     if let Some(cursor) = view.get(i) {
-                        cursor.extend_to(buffer, target).map_err(mlua::Error::external)?;
+                        cursor
+                            .extend_to(buffer, target)
+                            .map_err(mlua::Error::external)?;
                     }
                 }
                 view.normalize(buffer);
@@ -335,9 +355,12 @@ impl UserData for ViewHandle {
         // to a single cursor.
         methods.add_method("collapse_selections", |lua, this, ()| {
             Self::with_editor_mut(lua, |editor| {
-                editor.undo_break_on_motion(this.id).map_err(mlua::Error::external)?;
-                let (view, buffer) =
-                    editor.view_and_buffer_mut(this.id).ok_or_else(view_closed)?;
+                editor
+                    .undo_break_on_motion(this.id)
+                    .map_err(mlua::Error::external)?;
+                let (view, buffer) = editor
+                    .view_and_buffer_mut(this.id)
+                    .ok_or_else(view_closed)?;
                 for i in 0..view.cursor_count() {
                     if let Some(cursor) = view.get(i) {
                         cursor.collapse(buffer).map_err(mlua::Error::external)?;

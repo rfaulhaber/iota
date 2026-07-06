@@ -277,8 +277,7 @@ impl Client {
             ServerRequest::Prompt { .. } => ClientResponse::Prompt { answer: None },
             ServerRequest::ClipboardWrite { .. } => ClientResponse::Ack,
         };
-        self.transport
-            .send(FromClient::Response { id, response })?;
+        self.transport.send(FromClient::Response { id, response })?;
         Ok(())
     }
 

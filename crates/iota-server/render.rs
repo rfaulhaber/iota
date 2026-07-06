@@ -51,7 +51,10 @@ pub(crate) fn render(
     let damage = editor.buffer_mut(buffer_id)?.take_damage();
 
     if last != Some(state) {
-        return Some((Render::Snapshot(snapshot(editor, core_view, wire_view, height)?), state));
+        return Some((
+            Render::Snapshot(snapshot(editor, core_view, wire_view, height)?),
+            state,
+        ));
     }
 
     let view = editor.view(core_view)?;
@@ -100,7 +103,9 @@ pub(crate) fn snapshot(
     let total = buffer.len_lines();
     let end = (top_line + height as usize).min(total);
 
-    let lines = (top_line..end).map(|index| line_update(buffer, index)).collect();
+    let lines = (top_line..end)
+        .map(|index| line_update(buffer, index))
+        .collect();
 
     Some(ViewSnapshot {
         view: wire_view,
@@ -114,7 +119,10 @@ pub(crate) fn snapshot(
 /// The full styled content of one logical line (a single default-styled span
 /// until highlighting lands).
 fn line_update(buffer: &Buffer, index: usize) -> LineUpdate {
-    let text = buffer.line(index).map(|line| strip_eol(&line)).unwrap_or_default();
+    let text = buffer
+        .line(index)
+        .map(|line| strip_eol(&line))
+        .unwrap_or_default();
     let spans = if text.is_empty() {
         Vec::new()
     } else {

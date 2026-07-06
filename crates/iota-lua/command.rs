@@ -209,7 +209,14 @@ impl Dispatcher {
                 // carries the active guard forward so unacknowledged foreign
                 // edits stay stale.
                 let observed = stale::park_observations(lua);
-                self.parked.insert(id, Parked { thread, job, observed });
+                self.parked.insert(
+                    id,
+                    Parked {
+                        thread,
+                        job,
+                        observed,
+                    },
+                );
                 Ok(Dispatch::Demoted(id))
             }
             // Finished (returned) or errored-and-finished: either way it is no
@@ -457,7 +464,9 @@ mod tests {
                    end)"#
             ))
             .unwrap();
-        let outcome = dispatcher.dispatch(runtime.lua(), "staleness_case").unwrap();
+        let outcome = dispatcher
+            .dispatch(runtime.lua(), "staleness_case")
+            .unwrap();
         assert!(matches!(outcome, Dispatch::Demoted(_)));
     }
 
@@ -505,7 +514,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mark_read_reblesses_the_guard() {
         let (runtime, mut dispatcher) = setup();
-        runtime.exec(r#"TEST_BUFFER:insert(0, "hello world")"#).unwrap();
+        runtime
+            .exec(r#"TEST_BUFFER:insert(0, "hello world")"#)
+            .unwrap();
         dispatch_across_yield(
             &runtime,
             &mut dispatcher,
@@ -613,7 +624,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn view_cursors_reblesses_and_stale_selections_raise() {
         let (runtime, mut dispatcher) = setup();
-        runtime.exec(r#"TEST_BUFFER:insert(0, "hello world")"#).unwrap();
+        runtime
+            .exec(r#"TEST_BUFFER:insert(0, "hello world")"#)
+            .unwrap();
         open_test_view(&runtime);
 
         dispatch_across_yield(

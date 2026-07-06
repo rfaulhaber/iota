@@ -117,10 +117,11 @@ impl Server {
             let message = match incoming {
                 Ok(Incoming::Message(message)) => message,
                 Ok(Incoming::Timeout) => {
-                    if let Err(err) =
-                        self.input
-                            .fire_due(self.runtime.lua(), &mut self.dispatcher, Instant::now())
-                    {
+                    if let Err(err) = self.input.fire_due(
+                        self.runtime.lua(),
+                        &mut self.dispatcher,
+                        Instant::now(),
+                    ) {
                         log::warn!("keymap timeout failed: {err}");
                     }
                     self.after_input(&mut conn, &transport)?;
@@ -299,9 +300,13 @@ fn handle_notification(
         ClientNotification::Key(key) => {
             if let Some(token) = key_token(&key) {
                 let text = printable_text(&key);
-                if let Err(err) =
-                    input.feed_key(runtime.lua(), dispatcher, core_view, &token, text.as_deref())
-                {
+                if let Err(err) = input.feed_key(
+                    runtime.lua(),
+                    dispatcher,
+                    core_view,
+                    &token,
+                    text.as_deref(),
+                ) {
                     log::warn!("key dispatch failed: {err}");
                 }
             }
@@ -318,7 +323,9 @@ fn handle_notification(
             }
         }
         ClientNotification::ExecuteCommand { command, args } => {
-            return execute_command(runtime, dispatcher, input, core_view, transport, &command, &args);
+            return execute_command(
+                runtime, dispatcher, input, core_view, transport, &command, &args,
+            );
         }
         ClientNotification::Goodbye => return Ok(Flow::Quit),
         ClientNotification::Mouse(_) | ClientNotification::DetachView { .. } => {}
@@ -484,9 +491,7 @@ fn named_base(code: KeyCode) -> Option<&'static str> {
 /// The text an unmodified printable key should self-insert, or `None`.
 fn printable_text(key: &KeyEvent) -> Option<String> {
     match key.code {
-        KeyCode::Char(c)
-            if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta =>
-        {
+        KeyCode::Char(c) if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta => {
             Some(c.to_string())
         }
         _ => None,
@@ -567,8 +572,11 @@ mod tests {
                 assert_eq!(delta.version, 1);
                 assert_eq!(delta.lines.len(), 1);
                 assert_eq!(delta.truncate, None);
-                let text: String =
-                    delta.lines[0].spans.iter().map(|s| s.text.as_str()).collect();
+                let text: String = delta.lines[0]
+                    .spans
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect();
                 assert_eq!(text, "hello");
                 let cursor = delta.cursors.iter().find(|c| c.primary).unwrap();
                 assert_eq!((cursor.line, cursor.column), (0, 5));
@@ -600,8 +608,7 @@ mod tests {
         match client.recv().unwrap() {
             FromServer::Notification(notification) => {
                 let encoded =
-                    iota_protocol::encode(&FromServer::Notification(notification.clone()))
-                        .unwrap();
+                    iota_protocol::encode(&FromServer::Notification(notification.clone())).unwrap();
                 assert!(
                     encoded.len() < 512,
                     "one-char delta encoded to {} bytes",
@@ -714,8 +721,11 @@ mod tests {
         match client.recv().unwrap() {
             FromServer::Notification(ServerNotification::ViewDelta(delta)) => {
                 assert_eq!(delta.lines.len(), 1);
-                let text: String =
-                    delta.lines[0].spans.iter().map(|s| s.text.as_str()).collect();
+                let text: String = delta.lines[0]
+                    .spans
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect();
                 assert_eq!(text, "");
             }
             other => panic!("expected delta, got {other:?}"),
@@ -754,8 +764,11 @@ mod tests {
 
         match client.recv().unwrap() {
             FromServer::Notification(ServerNotification::ViewDelta(delta)) => {
-                let text: String =
-                    delta.lines[0].spans.iter().map(|s| s.text.as_str()).collect();
+                let text: String = delta.lines[0]
+                    .spans
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect();
                 assert_eq!(text, "!", "rebound key should insert '!' not 'a'");
             }
             other => panic!("expected delta, got {other:?}"),
@@ -786,8 +799,14 @@ mod tests {
     #[test]
     fn key_tokens_normalize_canonically() {
         let tok = |code, modifiers| key_token(&KeyEvent::new(code, modifiers));
-        assert_eq!(tok(KeyCode::Char('a'), Modifiers::NONE).as_deref(), Some("a"));
-        assert_eq!(tok(KeyCode::Char('A'), Modifiers::NONE).as_deref(), Some("A"));
+        assert_eq!(
+            tok(KeyCode::Char('a'), Modifiers::NONE).as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            tok(KeyCode::Char('A'), Modifiers::NONE).as_deref(),
+            Some("A")
+        );
         assert_eq!(
             tok(
                 KeyCode::Char('x'),
@@ -799,7 +818,10 @@ mod tests {
             .as_deref(),
             Some("C-x")
         );
-        assert_eq!(tok(KeyCode::Enter, Modifiers::NONE).as_deref(), Some("<cr>"));
+        assert_eq!(
+            tok(KeyCode::Enter, Modifiers::NONE).as_deref(),
+            Some("<cr>")
+        );
         assert_eq!(
             tok(
                 KeyCode::Tab,

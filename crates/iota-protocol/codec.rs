@@ -76,8 +76,8 @@ mod tests {
 
     #[test]
     fn view_delta_round_trips() {
-        let msg = FromServer::Notification(crate::message::ServerNotification::ViewDelta(
-            ViewDelta {
+        let msg =
+            FromServer::Notification(crate::message::ServerNotification::ViewDelta(ViewDelta {
                 view: ViewId(7),
                 version: 42,
                 scroll: None,
@@ -94,8 +94,7 @@ mod tests {
                     column: 5,
                     primary: true,
                 }],
-            },
-        ));
+            }));
         assert_eq!(round_trip(&msg), msg);
     }
 
