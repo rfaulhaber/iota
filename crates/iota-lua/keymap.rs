@@ -2266,4 +2266,197 @@ mod tests {
             .unwrap();
         assert!(status.contains("@keyword → keyword"), "got: {status}");
     }
+
+    // ── Slice TS-5: indentation (docs/treesitter.md §8) ─────────────────────
+
+    /// Attach `lang`, record `indent_at` for every line (`-1` = no opinion),
+    /// then reindent every line in place.
+    fn probe_and_reindent(rt: &LuaRuntime, lang: &str) {
+        runtime_define(
+            rt,
+            &format!(
+                r#"iota.command.define("probe", function(ctx)
+                     ctx.buffer:set_language("{lang}")
+                     LEVELS = {{}}
+                     for i = 0, ctx.buffer:len_lines() - 1 do
+                       LEVELS[i + 1] = iota.syntax.indent_at(ctx.buffer, i) or -1
+                     end
+                     for i = 0, ctx.buffer:len_lines() - 1 do
+                       iota.syntax.reindent_line(ctx.buffer, i)
+                     end
+                   end)"#
+            ),
+        );
+    }
+
+    #[tokio::test]
+    async fn rust_indent_levels_ignore_existing_whitespace() {
+        let (rt, mut d, mut r, v) = setup();
+        // Deliberately unindented: levels are counted from tree containment
+        // (IN-3), so they must not depend on the whitespace already present.
+        r.feed_text(
+            rt.lua(),
+            &mut d,
+            v,
+            "fn main() {\nif x {\na();\n} else {\nb();\n}\n}",
+        )
+        .unwrap();
+        probe_and_reindent(&rt, "rust");
+        assert!(r.feed_command(rt.lua(), &mut d, v, "probe", &[]).unwrap());
+        assert_eq!(
+            rt.eval::<Vec<i64>>("LEVELS").unwrap(),
+            vec![0, 1, 2, 1, 2, 1, 0],
+        );
+        assert_eq!(
+            view_text(&rt, v),
+            "fn main() {\n    if x {\n        a();\n    } else {\n        b();\n    }\n}",
+        );
+    }
+
+    #[tokio::test]
+    async fn lua_indent_levels_handle_keyword_blocks() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(
+            rt.lua(),
+            &mut d,
+            v,
+            "local function f()\nif x then\na()\nelse\nb()\nend\nend",
+        )
+        .unwrap();
+        probe_and_reindent(&rt, "lua");
+        assert!(r.feed_command(rt.lua(), &mut d, v, "probe", &[]).unwrap());
+        assert_eq!(
+            rt.eval::<Vec<i64>>("LEVELS").unwrap(),
+            vec![0, 1, 2, 1, 2, 1, 0],
+        );
+        // The lua indent unit is two spaces (iota.syntax.indent_units).
+        assert_eq!(
+            view_text(&rt, v),
+            "local function f()\n  if x then\n    a()\n  else\n    b()\n  end\nend",
+        );
+    }
+
+    #[tokio::test]
+    async fn indent_inside_a_string_has_no_opinion() {
+        let (rt, mut d, mut r, v) = setup();
+        // Line 2 sits inside a multi-line string literal: reindenting it
+        // would change the string's contents, so indent_at must return nil
+        // and reindent must leave it untouched.
+        r.feed_text(rt.lua(), &mut d, v, "fn main() {\nlet s = \"a\nb\";\n}")
+            .unwrap();
+        probe_and_reindent(&rt, "rust");
+        assert!(r.feed_command(rt.lua(), &mut d, v, "probe", &[]).unwrap());
+        assert_eq!(rt.eval::<Vec<i64>>("LEVELS").unwrap(), vec![0, 1, -1, 0]);
+        assert_eq!(view_text(&rt, v), "fn main() {\n    let s = \"a\nb\";\n}");
+    }
+
+    #[tokio::test]
+    async fn cr_auto_indents_the_new_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "fn main() {\n}").unwrap();
+        assert!(
+            r.feed_command(rt.lua(), &mut d, v, "set-language", &["rust".into()])
+                .unwrap()
+        );
+        // Caret to the end of line 0 (after `{`), then open a line and type.
+        key(&mut r, &rt, &mut d, v, "<up>");
+        key(&mut r, &rt, &mut d, v, "<end>");
+        key(&mut r, &rt, &mut d, v, "<cr>");
+        r.feed_text(rt.lua(), &mut d, v, "let x = 1;").unwrap();
+        assert_eq!(view_text(&rt, v), "fn main() {\n    let x = 1;\n}");
+    }
+
+    #[tokio::test]
+    async fn cr_between_braces_leaves_the_closer_dedented() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "fn main() {}").unwrap();
+        assert!(
+            r.feed_command(rt.lua(), &mut d, v, "set-language", &["rust".into()])
+                .unwrap()
+        );
+        // Caret between the braces; the `}` becomes the new line's first
+        // token, so the branch rule keeps it at level 0 (IN-6).
+        key(&mut r, &rt, &mut d, v, "<left>");
+        key(&mut r, &rt, &mut d, v, "<cr>");
+        assert_eq!(view_text(&rt, v), "fn main() {\n}");
+    }
+
+    #[tokio::test]
+    async fn cr_after_an_unclosed_brace_indents_while_typing() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "fn main() {").unwrap();
+        assert!(
+            r.feed_command(rt.lua(), &mut d, v, "set-language", &["rust".into()])
+                .unwrap()
+        );
+        // The unclosed `{` parses as a flat ERROR that ends before the fresh
+        // blank line, so this exercises both IN-7 recoveries: the blank-line
+        // probe at the `{` line's end, then the ERROR begin while typing.
+        key(&mut r, &rt, &mut d, v, "<cr>");
+        r.feed_text(rt.lua(), &mut d, v, "let x = 1;").unwrap();
+        assert_eq!(view_text(&rt, v), "fn main() {\n    let x = 1;");
+        key(&mut r, &rt, &mut d, v, "<cr>");
+        r.feed_text(rt.lua(), &mut d, v, "}").unwrap();
+        assert_eq!(view_text(&rt, v), "fn main() {\n    let x = 1;\n    }");
+        // Balanced now: the branch rule snaps the closer back to level 0.
+        assert!(
+            r.feed_command(rt.lua(), &mut d, v, "indent-line", &[])
+                .unwrap()
+        );
+        assert_eq!(view_text(&rt, v), "fn main() {\n    let x = 1;\n}");
+    }
+
+    #[tokio::test]
+    async fn cr_without_language_is_a_plain_newline() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "hello").unwrap();
+        key(&mut r, &rt, &mut d, v, "<cr>");
+        r.feed_text(rt.lua(), &mut d, v, "world").unwrap();
+        assert_eq!(view_text(&rt, v), "hello\nworld");
+    }
+
+    #[tokio::test]
+    async fn indent_line_command_fixes_the_caret_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "fn main() {\n        let x = 1;\n}")
+            .unwrap();
+        assert!(
+            r.feed_command(rt.lua(), &mut d, v, "set-language", &["rust".into()])
+                .unwrap()
+        );
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "k"); // caret onto the over-indented line
+        assert!(
+            r.feed_command(rt.lua(), &mut d, v, "indent-line", &[])
+                .unwrap()
+        );
+        assert_eq!(view_text(&rt, v), "fn main() {\n    let x = 1;\n}");
+    }
+
+    #[tokio::test]
+    async fn describe_indent_reports_the_level_on_the_status_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "fn main() {\nlet x = 1;\n}")
+            .unwrap();
+        assert!(
+            r.feed_command(rt.lua(), &mut d, v, "set-language", &["rust".into()])
+                .unwrap()
+        );
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "k"); // caret onto the body line
+        assert!(
+            r.feed_command(rt.lua(), &mut d, v, "describe-indent", &[])
+                .unwrap()
+        );
+        let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
+        let status = effects
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                ui::UiEffect::Status(s) => Some(s.clone()),
+                ui::UiEffect::Message(_) => None,
+            })
+            .unwrap();
+        assert!(status.contains("level 1"), "got: {status}");
+    }
 }

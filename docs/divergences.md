@@ -319,6 +319,14 @@ the existing `Scheduler`.
       stays on the TS-2 query path (N-5: per-node boundary crossings stay
       forbidden). The staleness contract is as designed: `E_STALE` after any
       edit/detach/re-attach, same discipline as D-1 raw offsets.
+- [x] Tree-sitter indentation landed 2026-07-06 (Slice TS-5,
+      `docs/treesitter.md` §8). One acknowledged divergence: `DESIGN.md`
+      sketches `indent_width` living in the *settings hierarchy*
+      (global → workspace → mode → buffer-local), which has no engine yet;
+      what shipped is a flat `iota.syntax.indent_units[lang]` policy table
+      (IN-5), the same override surface as `capture_groups`/`theme`.
+      Re-home it under settings when that layer lands (Phase 3/11) — a data
+      move, not an API change.
 - [x] Damaged-line `ViewDelta` emission landed 2026-07-03 (Slice D-3). Damage
       is tracked in `iota-core` on the buffer's single mutation path (so
       undo/redo damage like forward edits): non-structural edits damage their

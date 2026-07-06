@@ -46,13 +46,26 @@ pub fn language(name: &str) -> Option<Language> {
 
 /// The bundled highlights query for a compiled-in language. Queries ride the
 /// grammar registry so a grammar/query version mismatch is a build error, not
-/// a runtime condition (docs/treesitter.md §9). `None` for unknown languages
+/// a runtime condition (docs/treesitter.md §10). `None` for unknown languages
 /// or languages that ship no highlights query — feature-testable, not an
 /// error.
 pub fn highlights_query(name: &str) -> Option<&'static str> {
     match name {
         "rust" => Some(tree_sitter_rust::HIGHLIGHTS_QUERY),
         "lua" => Some(tree_sitter_lua::HIGHLIGHTS_QUERY),
+        _ => None,
+    }
+}
+
+/// The bundled indents query for a compiled-in language (docs/treesitter.md
+/// §8, IN-4). Hand-written — the grammar crates ship no indents queries —
+/// and bundled beside the registry so drift against the pinned grammar fails
+/// this crate's tests, not the editor at runtime. `None` for unknown
+/// languages or languages that ship none.
+pub fn indents_query(name: &str) -> Option<&'static str> {
+    match name {
+        "rust" => Some(include_str!("queries/rust/indents.scm")),
+        "lua" => Some(include_str!("queries/lua/indents.scm")),
         _ => None,
     }
 }
@@ -847,6 +860,71 @@ mod tests {
             CompiledQuery::new("cobol", "(identifier) @id"),
             Err(Error::UnknownLanguage(_))
         ));
+    }
+
+    // ── TS-5: bundled indents queries ────────────────────────────────────
+
+    #[test]
+    fn bundled_indents_queries_exist_and_compile() {
+        for lang in ["rust", "lua"] {
+            let source = indents_query(lang).unwrap();
+            CompiledQuery::new(lang, source).unwrap();
+        }
+        assert!(indents_query("cobol").is_none());
+    }
+
+    #[test]
+    fn rust_indents_capture_begin_branch_and_ignore() {
+        let (buf, syntax) = rust_buffer("fn main() {\n    let s = \"a\";\n}\n");
+        let query = CompiledQuery::new("rust", indents_query("rust").unwrap()).unwrap();
+        let caps = syntax.captures(&query, &buf, None).unwrap();
+        assert!(
+            caps.iter()
+                .any(|c| c.name == "indent.begin" && c.kind == "block" && c.start == 10),
+            "missing block begin: {caps:?}"
+        );
+        assert!(
+            caps.iter()
+                .any(|c| c.name == "indent.branch" && c.kind == "}"),
+            "missing closing-brace branch: {caps:?}"
+        );
+        assert!(
+            caps.iter()
+                .any(|c| c.name == "indent.ignore" && c.kind == "string_literal"),
+            "missing string ignore: {caps:?}"
+        );
+    }
+
+    #[test]
+    fn error_nodes_are_indent_begins() {
+        // Unclosed constructs parse as a flat ERROR; the indents query must
+        // capture it so typing inside one still indents (IN-7).
+        let (buf, syntax) = rust_buffer("fn main() {\nlet x = 1;\n");
+        let query = CompiledQuery::new("rust", indents_query("rust").unwrap()).unwrap();
+        let caps = syntax.captures(&query, &buf, None).unwrap();
+        assert!(
+            caps.iter()
+                .any(|c| c.name == "indent.begin" && c.kind == "ERROR"),
+            "ERROR node not captured: {caps:?}"
+        );
+    }
+
+    #[test]
+    fn lua_indents_capture_keyword_blocks() {
+        let mut buf = Buffer::from("if x then\n  f()\nend\n");
+        let syntax = Syntax::new("lua", &mut buf).unwrap();
+        let query = CompiledQuery::new("lua", indents_query("lua").unwrap()).unwrap();
+        let caps = syntax.captures(&query, &buf, None).unwrap();
+        assert!(
+            caps.iter()
+                .any(|c| c.name == "indent.begin" && c.kind == "if_statement"),
+            "missing if begin: {caps:?}"
+        );
+        assert!(
+            caps.iter()
+                .any(|c| c.name == "indent.branch" && c.kind == "end" && c.start == 16),
+            "missing end branch: {caps:?}"
+        );
     }
 
     // ── TS-4: path-based node navigation ─────────────────────────────────

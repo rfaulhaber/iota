@@ -137,7 +137,7 @@ exercise the tree through `ExecuteCommand` without bindings.
 - `iota.syntax.highlights_query(lang)` → the bundled highlights query
   source for a compiled-in language, `nil` when the language is unknown or
   ships none. Bundled queries ride the grammar registry, so grammar/query
-  version mismatch stays a build error (§9).
+  version mismatch stays a build error (§10).
 - `iota.syntax.capture_groups` / `iota.syntax.group_for(name)` — the
   capture-name → highlight-group mapping, *policy in Lua*: the bundled
   grammars don't share a capture vocabulary (tree-sitter-rust uses upstream
@@ -277,9 +277,78 @@ raise `E_STALE` — no separate guard integration needed.
   absorbs the cost.
 - `object_region(…, inner)` degrades body-children-span → body → whole node;
   both bundled grammars expose a `body` field on their function kinds.
-- Injections did not land here and remain deferred (§9).
+- Injections did not land here and remain deferred (§10).
 
-## 8. Slice plan
+## 8. Indentation (TS-5)
+
+TS-5 gives the tree its third consumer: computing what a line's leading
+whitespace *should* be. The original TS-5 line item also named language
+modes (detection → attach); that half needs the Phase 3 hook layer and
+stays deferred (§10) — attachment remains explicit via `set-language`.
+
+### 8.1 Decisions
+
+| # | Decision | Rationale |
+|---|----------|-----------|
+| IN-1 | Indent *computation* is Lua policy over the TS-2 bulk-query path. The only engine addition is bundled indent query sources: `indents_query(lang)` in the registry, `iota.syntax.indents_query(lang)` in Lua — the exact shape of `highlights_query`. | Indent vocabulary, width, and unit are per-language, user-overridable data — the same policy shape as `capture_groups` and `objects`. The computation itself is one point-ranged query per line (the captures are the anchor's ancestor chain, O(depth)), and nothing rides a per-keystroke Rust path, so there is no engine cache to build. |
+| IN-2 | Capture vocabulary, v1: `@indent.begin` (this node opens an indented region), `@indent.branch` (a line *starting* with this token sits one level shallower — closing delimiters, `else`, `elseif`, `end`, `until`), `@indent.ignore` (no opinion inside this node — strings). nvim-treesitter lineage; `@indent.dedent` / `@indent.align` / `@indent.auto` / `@indent.zero` are deferred until a grammar needs them. | The smallest set that indents both bundled languages correctly, including `} else {` lines, match arms, closure bodies, and Lua's keyword-delimited blocks. `@indent.ignore` exists because auto-indent inside a string *changes the string's contents* — silence is the only correct opinion. |
+| IN-3 | The algorithm counts, it does not simulate: `level(line)` = the number of **distinct start lines** among `@indent.begin` nodes that contain the line's *anchor* (first non-blank byte; end of content when blank) and start on an earlier line — minus one when an `@indent.branch` token starts exactly at the anchor. An `@indent.ignore` node spanning the anchor from an earlier line yields `nil`: leave the line alone. | Counting containment against the current tree makes every line's indent independent of its neighbors' (possibly wrong) whitespace — reindenting one line never requires fixing the line above first. Collapsing begins per start line indents `foo(|| {` once, not three times. The branch rule fires only at line start, so `});` dedents while a trailing `}` mid-line does not. |
+| IN-4 | Indents queries are hand-written and bundled in the crate (`crates/iota-treesitter/queries/<lang>/indents.scm`, `include_str!`): the grammar crates ship highlights queries but no indents queries. | Riding the registry keeps grammar/query drift a build-time failure like the other bundled queries (§10); crate tests compile both against their pinned grammars and pin known capture offsets. |
+| IN-5 | Indent *material* is policy data: `iota.syntax.indent_units[lang]`, default four spaces. Reindenting replaces the whole leading whitespace run with `unit:rep(level)` — no tab-width arithmetic, no preservation of mixed tabs/spaces. | The settings hierarchy that should own this (DESIGN §2, `indent_width`) has no engine yet; a flat policy table is the same override surface as `theme`, and re-homing it under settings later is a data move, not an API change. Whole-run replacement makes the result deterministic regardless of what was there. |
+| IN-6 | Neutral commands: `indent-line` (reindent every cursor's line) and `newline-and-indent` (insert `\n`, then reindent each resulting line); the base `<cr>` binding routes through the latter, degrading to a plain newline whenever anything in the chain is `nil` (no language, no indents query, no opinion). Caret placement falls out of mark bias: cursors carry `Bias::After`, so inserting the indent at line start pushes a line-start caret to first non-blank — no explicit cursor surgery. | Auto-indent on `<cr>` is paradigm-neutral (vim, emacs, and every GUI editor do it); packages get the same behavior from the same helpers. Reindenting *after* the newline lands (rather than computing indent into the inserted text) means the branch rule sees the token actually at line start: `<cr>` between `{` and `}` leaves the `}` line correctly dedented. |
+| IN-7 | Unbalanced trees — the while-typing problem — get two recoveries. (a) Both queries capture `(ERROR) @indent.begin`: an unclosed construct parses as one flat `ERROR` node (no `block` exists to count), and the `ERROR` spanning the anchor from an earlier line contributes the one level that makes statements typed inside it indent. (b) A *blank* line whose anchor no capture reaches (the fresh line `<cr>` just opened — the `ERROR` ends at the last token, before the anchor) re-counts at the last content byte of the nearest non-blank line above, under the same begin/branch/ignore rules. | The flagship auto-indent moment is `<cr>` right after an unclosed `{`, and pure containment counting yields 0 there — tree-sitter's recovery gives the fresh line no containing node at all. Probing where the previous line *ends* is the structural version of vim's `autoindent`-plus-opener heuristic: an opener's begin-node starts on that earlier line (+1), a bare closer branch-dedents, a string still ignores. Both recoveries are inert in balanced files — `ERROR` doesn't exist and the primary count returns captures. |
+
+### 8.2 Lua surface
+
+- `iota.syntax.indents_query(lang)` → bundled indents query source, `nil`
+  when the language is unknown or ships none (feature-testable).
+- `iota.syntax.indent_units[lang]` — policy table, one indent level's text;
+  `iota.syntax.indent_unit(lang)` resolves with the four-space default.
+- `iota.syntax.indent_at(buf, line)` → indent level (integer ≥ 0), or `nil`
+  when the engine has no opinion (no language, no query, or the anchor sits
+  inside `@indent.ignore`).
+- `iota.syntax.reindent_line(buf, line)` → rewrites the line's leading
+  whitespace to `indent_unit(lang):rep(level)`; returns whether it edited.
+  Line numbers are stable under reindentation (no newlines are added or
+  removed), so multi-cursor reindent is "dedupe lines, reindent each" in
+  any order.
+- Commands: `indent-line`, `newline-and-indent`, and `describe-indent`
+  (status-line report of the caret line's computed level — the indent
+  layer's sibling of `describe-node` / `describe-captures`).
+
+### 8.3 As-built notes (TS-5, landed 2026-07-06)
+
+- IN-7 was added mid-slice: the first live smoke showed the flagship flow
+  (`<cr>` after an unclosed `{`) not indenting, because tree-sitter-rust
+  recovers `fn main() {` as a flat `(ERROR)` with no `block`, and the ERROR
+  ends before the fresh line's anchor. `(ERROR) @indent.begin` plus the
+  blank-line probe (both verified against real recovery spans) fixed the
+  typing flow without touching the balanced-tree algorithm.
+- `indent_at` runs at most two point-ranged queries per line (primary
+  anchor, then the blank-line probe); each returns only the ancestor chain
+  plus the token at the probe, so reindenting a whole buffer is O(lines ×
+  depth) captures.
+- Caret placement needed no code: cursor marks carry `Bias::After`, so
+  deleting `[line_start, first_content)` leaves a line-start caret in place
+  and inserting the replacement indent at the same offset pushes it to
+  first non-blank.
+- The vim package's insert-state `<cr>` wrapper calls the base binding as a
+  function, so the base `<cr>` stays a function wrapping
+  `iota.syntax.newline_and_indent` rather than a `run = "command"` string.
+  Dot-repeat records the plain `"\n"`; a replayed insert session re-inserts
+  the literal text without recomputing indentation (v1 fidelity gap).
+- `iota.syntax.indent_units` defaults: rust four spaces (rustfmt), lua two
+  (this repo's own runtime files) — user-overridable like `theme`.
+
+Known v1 limits, accepted: continuation indent (chained method calls,
+multi-line binary expressions, non-block match arms) is not modeled — such
+lines get their enclosing block's level; `@indent.ignore` covers strings
+only, so block-comment interiors reindent to the enclosing block level;
+inside unbalanced code the `ERROR` recovery (IN-7) contributes a single
+level, not the true nesting depth — depth snaps in once the construct
+closes, same as TS-3's highlight gap.
+
+## 9. Slice plan
 
 | Slice | Scope | Verification |
 |-------|-------|--------------|
@@ -287,10 +356,13 @@ raise `E_STALE` — no separate guard integration needed.
 | **TS-2** ✓ | Query compilation/execution; bulk captures to Lua; capture-name → group mapping table (policy in Lua). | Highlights query over both grammars; capture offsets verified against known sources; text-predicate filtering; failed compile keeps syntax state; live `describe-captures` smoke. |
 | **TS-3** ✓ | Per-line span tables versioned by buffer version; damage-driven recompute; protocol styled-span extension; debug client ANSI render. | Span table matches damage; golden-message additions; visible highlighting. |
 | **TS-4** ✓ | Retained node handles (epoch+version-checked, §7); neutral structural-object toolbox; vim `]f`/`[f` motions + `af`/`if` text objects. | E_STALE on stale/detached/re-attached handle use; motion/text-object integration tests through the key pipeline; live `]f` + `dif` smoke. |
-| **TS-5** | Indentation queries; language modes once hooks exist (Phase 3). | Indent tests per language. |
+| **TS-5** ✓ | Indent engine (§8): bundled indents queries; Lua `indent_at`/`reindent_line`; `indent-line` / `newline-and-indent` / `describe-indent`; base `<cr>` auto-indent. | Indent tests per language through the key pipeline; `<cr>` auto-indent + no-language fallback; unbalanced-tree typing flow; live smoke. |
 
-## 9. Open decisions / deferred
+## 10. Open decisions / deferred
 
+- **Language modes / detection** (extension → language, automatic attach):
+  needs the Phase 3 hook layer; until then attachment stays explicit via
+  `set-language`. This is the deferred half of the original TS-5 line item.
 - **Injections** (markdown → code fences, etc.): tree-sitter's injection
   queries imply multiple trees per buffer. Deferred to TS-5+; the
   `Syntax`-per-buffer model generalizes to a small forest keyed by injection

@@ -185,6 +185,156 @@ function iota.syntax.object_region(buf, at, object, inner)
   return { from = from, to = to }
 end
 
+-- ── Indentation (TS-5, docs/treesitter.md §8) ───────────────────────────
+--
+-- Indent computation is policy over the bulk-query path (IN-1): one
+-- point-ranged query per line returns the anchor's ancestor chain, and the
+-- level is counted from `@indent.begin` containment (IN-3). What one level
+-- *looks like* is per-language data users override, like `capture_groups`.
+iota.syntax.indent_units = {
+  rust = "    ",
+  lua = "  ",
+}
+
+function iota.syntax.indent_unit(lang)
+  return iota.syntax.indent_units[lang] or "    "
+end
+
+-- A line's indent anchor: the byte offset of its first non-blank character
+-- (end of content when blank). Returns the anchor, the line start, and
+-- whether the line is blank.
+local function indent_anchor(buf, line)
+  local start = buf:line_to_byte(line)
+  local col = buf:line(line):find("[^ \t\r\n]")
+  if col then return start + col - 1, start, false end
+  return start + buf:line_content_len(line), start, true
+end
+
+-- The IN-3 count at one probe position, for the line being indented.
+-- Every capture intersecting [anchor, anchor+1] either contains the anchor
+-- or starts exactly at it, so containment never needs a range check: a
+-- begin/ignore node starting on an earlier line necessarily spans the
+-- anchor, and a branch only counts when its token starts at the anchor.
+-- Returns the level and how many captures were seen; nil for ignore.
+local function count_level(buf, source, anchor, line)
+  local caps = buf:syntax_captures(source, { from = anchor, to = anchor + 1 })
+  local begin_lines, branch = {}, false
+  for _, c in ipairs(caps) do
+    local from_line = buf:byte_to_line(c.from)
+    if from_line < line then
+      if c.capture == "indent.begin" then
+        -- Distinct start lines, not distinct nodes: `foo(|| {` opens the
+        -- arguments and the closure block on one line but indents once.
+        begin_lines[from_line] = true
+      elseif c.capture == "indent.ignore" then
+        return nil
+      end
+    elseif c.capture == "indent.branch" and c.from == anchor then
+      branch = true
+    end
+  end
+  local level = 0
+  for _ in pairs(begin_lines) do level = level + 1 end
+  if branch then level = level - 1 end
+  return math.max(level, 0), #caps
+end
+
+-- Indent level for `line` (IN-3), or nil when the engine has no opinion:
+-- no language, no bundled indents query, or the anchor sits inside an
+-- `@indent.ignore` node that began on an earlier line.
+--
+-- A blank line no capture reaches — typically the fresh line `<cr>` just
+-- opened under an unclosed construct, which tree-sitter's error recovery
+-- ends *before* the anchor — re-counts at the last content byte of the
+-- nearest non-blank line above (IN-7): an opener's begin-node starts on
+-- that earlier line (+1), a bare closer branch-dedents, a string ignores.
+function iota.syntax.indent_at(buf, line)
+  local lang = buf:language()
+  local source = lang and iota.syntax.indents_query(lang)
+  if not source then return nil end
+  local anchor, _, blank = indent_anchor(buf, line)
+  local level, caps = count_level(buf, source, anchor, line)
+  if level == nil or caps > 0 or not blank then return level end
+  for probe_line = line - 1, 0, -1 do
+    local text = buf:line(probe_line)
+    local tail = text:find("[ \t\r\n]*$")
+    if tail > 1 then
+      local probe = buf:line_to_byte(probe_line) + tail - 2
+      return (count_level(buf, source, probe, line))
+    end
+  end
+  return level
+end
+
+-- Rewrite `line`'s leading whitespace to the computed level (IN-5): the
+-- whole run is replaced with `indent_unit(lang):rep(level)`, so the result
+-- is deterministic regardless of what was there. Returns whether the buffer
+-- changed. Carets ride the mark bias (IN-6): a caret at line start is pushed
+-- past the inserted indent, one inside the old run lands at first non-blank.
+function iota.syntax.reindent_line(buf, line)
+  local level = iota.syntax.indent_at(buf, line)
+  if not level then return false end
+  local want = iota.syntax.indent_unit(buf:language()):rep(level)
+  local anchor, start = indent_anchor(buf, line)
+  if buf:slice(start, anchor) == want then return false end
+  if anchor > start then buf:delete(start, anchor) end
+  if #want > 0 then buf:insert(start, want) end
+  return true
+end
+
+-- Reindent every cursor's line, once per line however many cursors share
+-- it. Line numbers are stable under reindentation (no newlines are added or
+-- removed), so no ordering care is needed.
+local function reindent_cursor_lines(ctx)
+  local seen, lines = {}, {}
+  for _, cur in ipairs(ctx.view:cursors()) do
+    local line = ctx.buffer:byte_to_line(cur.head)
+    if not seen[line] then
+      seen[line] = true
+      lines[#lines + 1] = line
+    end
+  end
+  for _, line in ipairs(lines) do
+    iota.syntax.reindent_line(ctx.buffer, line)
+  end
+end
+
+iota.command.define("indent-line", function(ctx)
+  reindent_cursor_lines(ctx)
+end)
+
+-- Insert a newline, then reindent the lines the carets landed on (IN-6).
+-- Reindenting *after* the newline lands means the branch rule sees the
+-- token actually at line start: `<cr>` between `{` and `}` dedents the `}`
+-- line instead of dragging it inward. With no language, query, or opinion
+-- every reindent is a no-op and this is a plain newline — which is what
+-- keeps it fit for the neutral base `<cr>` binding.
+function iota.syntax.newline_and_indent(ctx)
+  ctx.view:insert("\n", { coalesce = true })
+  reindent_cursor_lines(ctx)
+end
+
+iota.command.define("newline-and-indent", function(ctx)
+  iota.syntax.newline_and_indent(ctx)
+end)
+
+-- Report the caret line's computed indent on the status line — the indent
+-- layer's sibling of `describe-node` / `describe-captures`.
+iota.command.define("describe-indent", function(ctx)
+  local head
+  for _, cur in ipairs(ctx.view:cursors()) do
+    if cur.primary then head = cur.head end
+  end
+  local line = ctx.buffer:byte_to_line(head)
+  local level = iota.syntax.indent_at(ctx.buffer, line)
+  if not level then
+    iota.status("describe-indent: no opinion (no language, query, or inside a string)")
+    return
+  end
+  iota.status(string.format("indent: level %d, unit %q",
+    level, iota.syntax.indent_unit(ctx.buffer:language())))
+end)
+
 -- Report the named-node chain at the primary caret (innermost first) on the
 -- status line — the `treesit-inspect` / `:InspectTree` debugging lineage.
 iota.command.define("describe-node", function(ctx)

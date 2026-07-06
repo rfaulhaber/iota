@@ -261,9 +261,35 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     it — counts, operators, registers, and =.=-repeat ride the existing
     =rec_motion=/=rec_textobject= wrappers unchanged. Live smoke: =]f= jumps
     functions, =dif= empties a body keeping braces, highlights re-resolve.
-    Injections remain deferred (treesitter.md §9).
-22. NEXT: TS-5 (indentation queries), or the socket transport (Phase 4
-    pull-forward).
+    Injections remain deferred (treesitter.md §10).
+22. [DONE 2026-07-06] tree-sitter indentation (Slice TS-5, design:
+    =docs/treesitter.md= §8, decisions IN-1..IN-7). Engine addition is just
+    bundled query sources: hand-written =indents.scm= for rust and lua
+    (=indents_query= beside =highlights_query=; the grammar crates ship
+    none), validated against the pinned grammars by crate tests. Everything
+    else is policy in =runtime/core/syntax.lua=: =indent_at= counts
+    =@indent.begin= nodes containing a line's anchor by *distinct start
+    line* (so =foo(|| {= indents once), minus one when an =@indent.branch=
+    token starts the line (closers, =else=/=end=/=until=), nil inside
+    =@indent.ignore= strings — position-independent, so reindenting never
+    needs the line above fixed first. IN-7 (added after the first live
+    smoke): unclosed constructs parse as a flat =(ERROR)= with no block to
+    count, so the queries capture =(ERROR) @indent.begin= and a blank line
+    no capture reaches re-counts at the end of the nearest non-blank line
+    above — =<cr>= after an unclosed ={= indents; true nesting depth snaps
+    in once balanced (documented limit, like TS-3's ERROR highlight gap).
+    =reindent_line= rewrites the leading run with
+    =indent_units[lang]:rep(level)= (rust 4 spaces, lua 2); carets ride
+    =Bias::After= remapping — no cursor surgery. Neutral commands
+    =indent-line= / =newline-and-indent= / =describe-indent=; base =<cr>=
+    routes through =iota.syntax.newline_and_indent= (kept a function so the
+    vim insert-state wrapper's =base.run(ctx)= contract holds), degrading
+    to a plain newline with no language attached. Live smoke: typing
+    =fn main() {= ⏎ =let x = 1;= auto-indents through the protocol; lua
+    =if/then/end= at two-space unit; =indent-line= snaps closers to level 0.
+    Language modes (detection → attach) remain deferred to Phase 3 hooks.
+23. NEXT: the socket transport (Phase 4 pull-forward), or Phase 2 depth
+    (marks/registers polish), or another Phase 6 pull-forward (injections).
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
@@ -469,9 +495,9 @@ indentation; language modes for Rust, Python, Lua, JavaScript, Markdown.
 
 The foundation slice (TS-1: crate, edit stream, incremental sync, rust/lua
 grammars, node introspection surface) was pulled forward and landed
-2026-07-06, followed the same day by TS-2 (queries), TS-3 (highlighting), and
-TS-4 (retained node handles + structural motions/text objects) — see steps
-18–21 in the Phase 1 status list. Remaining here: TS-5 indentation,
+2026-07-06, followed the same day by TS-2 (queries), TS-3 (highlighting),
+TS-4 (retained node handles + structural motions/text objects), and TS-5
+(indentation) — see steps 18–22 in the Phase 1 status list. Remaining here:
 injections, additional grammars, language modes (needs Phase 3 hooks), and
 moving parse/highlight work to the background domain once the server loop is
 async.

@@ -81,6 +81,13 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(iota_treesitter::highlights_query(&name).map(str::to_owned))
         })?,
     )?;
+    // Same contract for the bundled indents queries (docs/treesitter.md §8).
+    syntax.set(
+        "indents_query",
+        lua.create_function(|_, name: String| {
+            Ok(iota_treesitter::indents_query(&name).map(str::to_owned))
+        })?,
+    )?;
     iota.set("syntax", syntax)?;
     Ok(())
 }

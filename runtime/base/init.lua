@@ -21,7 +21,9 @@ iota.command.define("save", function(ctx)
   iota.status(ctx.view:save(path))
 end)
 
-iota.keymap.base["<cr>"]    = { run = function(ctx) ctx.view:insert("\n", { coalesce = true }) end }
+-- Auto-indents when a language is attached; a plain newline otherwise
+-- (docs/treesitter.md §8, IN-6) — still paradigm-neutral either way.
+iota.keymap.base["<cr>"]    = { run = function(ctx) iota.syntax.newline_and_indent(ctx) end }
 iota.keymap.base["<tab>"]   = { run = function(ctx) ctx.view:insert("\t", { coalesce = true }) end }
 iota.keymap.base["<bs>"]    = { run = function(ctx) ctx.view:delete_backward() end }
 iota.keymap.base["<del>"]   = { run = function(ctx) ctx.view:delete_forward() end }
