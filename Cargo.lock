@@ -359,6 +359,7 @@ dependencies = [
  "fs-err",
  "iota-core",
  "iota-treesitter",
+ "log",
  "mlua",
  "parking_lot",
  "slotmap",

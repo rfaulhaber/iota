@@ -59,6 +59,9 @@ byte offsets* (DECIDED 2026-06-28: refactor the core to byte offsets).
   log, rust/lua grammars, =buffer:syntax_node_at= (=docs/treesitter.md=).
   Queries followed the same day (Slice TS-2): compile-once query cache,
   =buffer:syntax_captures= bulk results, capture→group policy in Lua.
+  Highlighting (Slice TS-3, 2026-07-06) made the tree visible: damage-driven
+  per-line span tables, styled spans + style-table pushes over the existing
+  D-3 protocol types, ANSI render in the debug client.
 - MISSING: =ClientConn= / socket transport (deferred to Phase 4). Damaged-line
   =ViewDelta= emission and the golden-message corpus landed 2026-07-03
   (Slice D-3).
@@ -213,8 +216,33 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     nvim =method.call= style). Neutral =describe-captures= command; live
     smoke over the protocol: =@keyword → keyword= on =fn=,
     =@punctuation.bracket → punctuation= on =(=.
-20. NEXT: TS-3 (per-line span tables + protocol styled-span extension +
-    visible highlighting), or the socket transport (Phase 4 pull-forward).
+20. [DONE 2026-07-06] tree-sitter highlighting (Slice TS-3, design:
+    =docs/treesitter.md= §6, decisions HL-1..HL-7): visible syntax
+    highlighting through the whole stack with *no protocol wire changes* —
+    =StyledSpan=/=StyleId=/=StyleTableUpdate= existed since D-3; TS-3
+    populates them. Engine (=iota-lua/highlight.rs=): per-buffer span cache
+    (line → spans, stamped with buffer version) invalidated by render
+    damage ∪ tree-sitter =changed_ranges= (accumulated in =Syntax= across
+    syncs; edit damage alone under-invalidates — =/*= recolors lines below)
+    ∪ attach/detach full-repaint; VM-wide style interner (ids from 1;
+    =StyleId(0)= stays the client default). Policy stays Lua and is resolved
+    *once at attach*: one bulk =iota.syntax.styles_for(capture_names)= call
+    through =group_for= + the new user-overridable =iota.syntax.theme=
+    (group → ={fg, bg, bold, italic, underline}=), so the per-keystroke
+    render path never crosses into Lua. The server render now takes =&Lua=
+    (scoped =Editor= borrows), merges highlight damage into the delta's
+    line set (=Damage::merge=), and pushes newly interned styles as a
+    =StyleTableUpdate= *before* the render referencing them. Debug client
+    renders spans as truecolor SGR (non-default styles only; unstyled
+    output stays escape-free). Golden pins added: colored style table +
+    three-span line (57 bytes — palette indirection keeps highlighted
+    deltas inside the §6.3 budget). Live smoke: =set-language rust= colors
+    =fn=/=let= purple, =main= blue, numbers orange, comments italic grey;
+    cross-line comment edits resend the recolored lines. Known
+    grammar-faithful gap: no styling inside =ERROR= nodes (unterminated
+    =/*=) until the construct closes.
+21. NEXT: TS-4 (version-checked node cursors + structural motions/text
+    objects), or the socket transport (Phase 4 pull-forward).
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
@@ -420,9 +448,10 @@ indentation; language modes for Rust, Python, Lua, JavaScript, Markdown.
 
 The foundation slice (TS-1: crate, edit stream, incremental sync, rust/lua
 grammars, node introspection surface) was pulled forward and landed
-2026-07-06 — see step 18 in the Phase 1 status list. Remaining here:
-TS-2 queries, TS-3 highlighting, TS-4 navigation/text objects, TS-5
-indentation, additional grammars.
+2026-07-06, followed the same day by TS-2 (queries) and TS-3 (highlighting) —
+see steps 18–20 in the Phase 1 status list. Remaining here: TS-4
+navigation/text objects, TS-5 indentation, additional grammars, and moving
+parse/highlight work to the background domain once the server loop is async.
 
 ** Phase 7: Search and Replace
 :PROPERTIES:

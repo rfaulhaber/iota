@@ -342,12 +342,14 @@ impl UserData for BufferHandle {
         methods.add_method("set_language", |lua, this, name: Option<String>| {
             let Some(name) = name else {
                 syntax::remove(lua, this.id);
+                crate::highlight::detach(lua, this.id);
                 return Ok(());
             };
             let built = this.with_buffer_mut(lua, |buf| {
                 iota_treesitter::Syntax::new(&name, buf).map_err(mlua::Error::external)
             })?;
             syntax::put(lua, this.id, built);
+            crate::highlight::attach(lua, this.id, &name)?;
             Ok(())
         });
 

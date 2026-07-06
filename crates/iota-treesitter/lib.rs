@@ -45,7 +45,7 @@ pub fn language(name: &str) -> Option<Language> {
 
 /// The bundled highlights query for a compiled-in language. Queries ride the
 /// grammar registry so a grammar/query version mismatch is a build error, not
-/// a runtime condition (docs/treesitter.md §7). `None` for unknown languages
+/// a runtime condition (docs/treesitter.md §8). `None` for unknown languages
 /// or languages that ship no highlights query — feature-testable, not an
 /// error.
 pub fn highlights_query(name: &str) -> Option<&'static str> {
@@ -79,6 +79,13 @@ impl CompiledQuery {
     /// The language this query was compiled against.
     pub fn language_name(&self) -> &str {
         &self.language
+    }
+
+    /// The query's capture names (without the `@`), in capture-index order.
+    /// The highlight layer hands these to Lua policy at attach time
+    /// (docs/treesitter.md §6, HL-3).
+    pub fn capture_names(&self) -> &[&str] {
+        self.query.capture_names()
     }
 }
 
@@ -139,6 +146,24 @@ pub struct NodeInfo {
     pub named: bool,
 }
 
+/// Lines whose syntactic structure changed since the last drain — the
+/// highlight layer's invalidation feed (docs/treesitter.md §6, HL-2). Edit
+/// damage alone under-invalidates: an opening `/*` recolors every line below
+/// it, and only the reparse knows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangedLines {
+    /// The tree was rebuilt from scratch (or the range log overflowed):
+    /// everything may have changed.
+    All,
+    /// Inclusive `(first, last)` row ranges, in accumulation order.
+    Ranges(Vec<(usize, usize)>),
+}
+
+/// Accumulated changed ranges kept before collapsing to [`ChangedLines::All`].
+/// Any consumer may sync; ranges pile up until the highlighter drains them at
+/// render, so an undrained buffer must not grow without bound.
+const CHANGED_RANGE_CAP: usize = 256;
+
 /// Per-buffer syntax state: parser, current tree, and the buffer version the
 /// tree reflects. Consumers reach a current tree only through
 /// [`sync`](Syntax::sync), so a tree never answers questions about text that
@@ -148,6 +173,8 @@ pub struct Syntax {
     parser: Parser,
     tree: Tree,
     version: u64,
+    changed: Vec<(usize, usize)>,
+    changed_all: bool,
 }
 
 impl std::fmt::Debug for Syntax {
@@ -174,28 +201,60 @@ impl Syntax {
             parser,
             tree,
             version: buffer.version(),
+            changed: Vec::new(),
+            changed_all: false,
         })
     }
 
     /// Bring the tree up to the buffer's current version: drain the edit log,
     /// splice the edits into the old tree, and reparse incrementally (or from
     /// scratch when the log overflowed). No-op when already current.
+    ///
+    /// Each incremental reparse records the changed line ranges between the
+    /// old and new trees for [`take_changed_lines`](Self::take_changed_lines).
     pub fn sync(&mut self, buffer: &mut Buffer) -> Result<(), Error> {
         if self.version == buffer.version() {
             return Ok(());
         }
-        let old = match buffer.take_syntax_edits() {
+        match buffer.take_syntax_edits() {
             SyntaxDrain::Edits(edits) => {
                 for edit in &edits {
                     self.tree.edit(&input_edit(edit));
                 }
-                Some(&self.tree)
+                let new = parse(&mut self.parser, buffer, Some(&self.tree))?;
+                if !self.changed_all {
+                    for range in self.tree.changed_ranges(&new) {
+                        self.changed
+                            .push((range.start_point.row, range.end_point.row));
+                    }
+                    if self.changed.len() > CHANGED_RANGE_CAP {
+                        self.changed.clear();
+                        self.changed_all = true;
+                    }
+                }
+                self.tree = new;
             }
-            SyntaxDrain::Overflowed => None,
-        };
-        self.tree = parse(&mut self.parser, buffer, old)?;
+            SyntaxDrain::Overflowed => {
+                self.tree = parse(&mut self.parser, buffer, None)?;
+                self.changed.clear();
+                self.changed_all = true;
+            }
+        }
         self.version = buffer.version();
         Ok(())
+    }
+
+    /// Drain the lines whose syntactic structure changed since the last
+    /// drain. Ranges accumulated across multiple syncs stay valid to merge
+    /// with render damage: line-shifting edits are structural and carry
+    /// open-tail damage of their own (docs/treesitter.md §6, HL-2).
+    pub fn take_changed_lines(&mut self) -> ChangedLines {
+        if std::mem::take(&mut self.changed_all) {
+            self.changed.clear();
+            ChangedLines::All
+        } else {
+            ChangedLines::Ranges(std::mem::take(&mut self.changed))
+        }
     }
 
     /// The language this syntax state parses.
@@ -469,6 +528,57 @@ mod tests {
         buf.insert(0, "-- header\n").unwrap();
         syntax.sync(&mut buf).unwrap();
         assert_matches_fresh(&buf, &syntax);
+    }
+
+    // ── TS-3: changed-line reporting ─────────────────────────────────────
+
+    #[test]
+    fn cross_line_edits_report_changed_lines_beyond_the_edit() {
+        let (mut buf, mut syntax) = rust_buffer("fn a() {}\nfn b() {}\nfn c() {}\n");
+        let _ = syntax.take_changed_lines();
+
+        // An unterminated block comment swallows every following line: the
+        // reparse must report lines the edit never touched.
+        buf.insert(0, "/*").unwrap();
+        syntax.sync(&mut buf).unwrap();
+        match syntax.take_changed_lines() {
+            ChangedLines::Ranges(ranges) => {
+                let max_row = ranges.iter().map(|&(_, last)| last).max().unwrap();
+                assert!(
+                    max_row >= 1,
+                    "expected changed lines past the edited line, got {ranges:?}"
+                );
+            }
+            ChangedLines::All => {}
+        }
+    }
+
+    #[test]
+    fn changed_lines_drain_and_reset() {
+        let (mut buf, mut syntax) = rust_buffer("fn a() {}\n");
+        buf.insert(0, "//x\n").unwrap();
+        syntax.sync(&mut buf).unwrap();
+        assert_ne!(
+            syntax.take_changed_lines(),
+            ChangedLines::Ranges(Vec::new()),
+            "a structural edit should report changed lines"
+        );
+        assert_eq!(
+            syntax.take_changed_lines(),
+            ChangedLines::Ranges(Vec::new()),
+            "drain should reset the accumulator"
+        );
+    }
+
+    #[test]
+    fn overflowed_log_reports_all_lines_changed() {
+        let (mut buf, mut syntax) = rust_buffer("fn main() {}\n");
+        let _ = syntax.take_changed_lines();
+        for _ in 0..600 {
+            buf.insert(0, "//c\n").unwrap();
+        }
+        syntax.sync(&mut buf).unwrap();
+        assert_eq!(syntax.take_changed_lines(), ChangedLines::All);
     }
 
     // ── TS-2: query compilation and captures ────────────────────────────

@@ -1,6 +1,7 @@
 pub mod buffer;
 pub mod command;
 pub mod error;
+pub mod highlight;
 pub mod keymap;
 pub mod register;
 pub mod runtime;

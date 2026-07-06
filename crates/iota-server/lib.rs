@@ -403,20 +403,25 @@ fn render_focused(
     let Some((wire_view, core_view)) = conn.focused_core() else {
         return Ok(());
     };
-    let rendered = match runtime.lua().app_data_mut::<Editor>() {
-        Some(mut editor) => render::render(
-            &mut editor,
-            core_view,
-            wire_view,
-            conn.height,
-            conn.last_render.get(&wire_view).copied(),
-        ),
-        None => return Ok(()),
-    };
+    let rendered = render::render(
+        runtime.lua(),
+        core_view,
+        wire_view,
+        conn.height,
+        conn.last_render.get(&wire_view).copied(),
+    );
     let Some((message, state)) = rendered else {
         return Ok(());
     };
     conn.last_render.insert(wire_view, state);
+    // Any styles the render interned must reach the client before the spans
+    // that reference them (docs/treesitter.md §6, HL-4).
+    let new_styles = iota_lua::highlight::take_new_styles(runtime.lua());
+    if !new_styles.is_empty() {
+        transport.send(FromServer::Notification(ServerNotification::StyleTable(
+            render::style_updates(new_styles),
+        )))?;
+    }
     transport.send(FromServer::Notification(match message {
         render::Render::Snapshot(snapshot) => ServerNotification::ViewSnapshot(snapshot),
         render::Render::Delta(delta) => ServerNotification::ViewDelta(delta),
@@ -499,10 +504,10 @@ fn printable_text(key: &KeyEvent) -> Option<String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::panic)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use iota_protocol::in_process;
+    use iota_protocol::{Style, in_process};
 
     /// Drive the server with a Hello request and assert it opens a view and
     /// returns a snapshot of the (empty) scratch buffer.
@@ -657,6 +662,79 @@ mod tests {
             }
             other => panic!("expected delta, got {other:?}"),
         }
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    /// `set-language` restyles without any buffer edit: the server must push
+    /// a style table for the new interned styles and a render whose spans
+    /// reference them (docs/treesitter.md §6).
+    #[test]
+    fn set_language_pushes_styles_and_styled_spans() {
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+
+        client
+            .send(FromClient::Notification(ClientNotification::TextInput {
+                text: "fn main() {}".to_owned(),
+            }))
+            .unwrap();
+        client.recv().unwrap(); // the insert's (unstyled) delta
+
+        client
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "set-language".to_owned(),
+                    args: vec!["rust".to_owned()],
+                },
+            ))
+            .unwrap();
+
+        let mut style_entries = Vec::new();
+        let lines = loop {
+            match client.recv().unwrap() {
+                FromServer::Notification(ServerNotification::StyleTable(update)) => {
+                    style_entries.extend(update.entries);
+                }
+                FromServer::Notification(ServerNotification::ViewDelta(delta)) => {
+                    break delta.lines;
+                }
+                FromServer::Notification(ServerNotification::ViewSnapshot(snap)) => {
+                    break snap.lines;
+                }
+                // Status line ("language: rust") and other chatter.
+                FromServer::Notification(_) => {}
+                other => panic!("unexpected message: {other:?}"),
+            }
+        };
+
+        assert!(
+            style_entries
+                .iter()
+                .any(|(id, style)| id.0 > 0 && *style != Style::default()),
+            "expected non-default interned styles, got {style_entries:?}"
+        );
+        let line = lines.iter().find(|l| l.line == 0).expect("line 0 resent");
+        let text: String = line.spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(text, "fn main() {}", "span texts must reassemble the line");
+        assert!(
+            line.spans.len() > 1,
+            "expected multiple styled runs: {:?}",
+            line.spans
+        );
+        let styled: Vec<_> = line.spans.iter().filter(|s| s.style.0 > 0).collect();
+        assert!(!styled.is_empty(), "no span references an interned style");
+        assert!(
+            styled
+                .iter()
+                .all(|s| style_entries.iter().any(|(id, _)| *id == s.style)),
+            "every referenced style id must have been announced first"
+        );
 
         client
             .send(FromClient::Notification(ClientNotification::Goodbye))

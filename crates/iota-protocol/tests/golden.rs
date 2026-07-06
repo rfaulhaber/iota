@@ -13,7 +13,7 @@
 
 use iota_protocol::{
     ClientNotification, ClientRequest, CursorMarker, FromClient, FromServer, HelloResult, KeyCode,
-    KeyEvent, LineUpdate, Modifiers, PROTOCOL_VERSION, RequestId, ServerNotification,
+    KeyEvent, LineUpdate, Modifiers, PROTOCOL_VERSION, RequestId, Rgb, ServerNotification,
     ServerResponse, Style, StyleId, StyleTableUpdate, StyledSpan, ViewDelta, ViewId, ViewSnapshot,
     decode, encode,
 };
@@ -129,6 +129,67 @@ fn view_delta_notification() {
             }],
         })),
         "81ac4e6f74696669636174696f6e81a95669657744656c7461960001c0c09192009192a1610091930001c3",
+    );
+}
+
+/// TS-3: a palette extension carrying a real color — the shape the server
+/// pushes when highlight styles are interned.
+#[test]
+fn styled_style_table_notification() {
+    assert_golden(
+        &FromServer::Notification(ServerNotification::StyleTable(StyleTableUpdate {
+            entries: vec![(
+                StyleId(1),
+                Style {
+                    fg: Some(Rgb {
+                        r: 0xc6,
+                        g: 0x78,
+                        b: 0xdd,
+                    }),
+                    bg: None,
+                    bold: false,
+                    italic: true,
+                    underline: false,
+                },
+            )],
+        })),
+        "81ac4e6f74696669636174696f6e81aa5374796c655461626c65919192019593ccc678ccddc0c2c3c2",
+    );
+}
+
+/// TS-3: a delta whose line carries multiple styled runs.
+#[test]
+fn highlighted_view_delta_notification() {
+    assert_golden(
+        &FromServer::Notification(ServerNotification::ViewDelta(ViewDelta {
+            view: ViewId(0),
+            version: 2,
+            scroll: None,
+            truncate: None,
+            lines: vec![LineUpdate {
+                line: 0,
+                spans: vec![
+                    StyledSpan {
+                        text: "fn".to_owned(),
+                        style: StyleId(1),
+                    },
+                    StyledSpan {
+                        text: " ".to_owned(),
+                        style: StyleId(0),
+                    },
+                    StyledSpan {
+                        text: "main".to_owned(),
+                        style: StyleId(2),
+                    },
+                ],
+            }],
+            cursors: vec![CursorMarker {
+                line: 0,
+                column: 7,
+                primary: true,
+            }],
+        })),
+        "81ac4e6f74696669636174696f6e81a95669657744656c7461960002c0c09192009392a2666e0192a1200092a46d61696e0291930007c3",
     );
 }
 

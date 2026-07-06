@@ -15,6 +15,7 @@ iota-treesitter = { path = "../iota-treesitter" }
 camino.workspace = true
 crossbeam-channel.workspace = true
 fs-err.workspace = true
+log.workspace = true
 mlua = { version = "0.11", features = ["lua54", "async", "send", "serialize", "vendored"] }
 parking_lot.workspace = true
 slotmap.workspace = true

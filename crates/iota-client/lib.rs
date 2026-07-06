@@ -8,12 +8,13 @@
 //!
 //! Per Protocol Discipline (Rule 2), this crate depends only on `iota-protocol`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use iota_protocol::{
     ClientNotification, ClientRequest, ClientResponse, ClientTransport, CursorMarker, Disconnected,
     FromClient, FromServer, KeyEvent, PROTOCOL_VERSION, ProtocolError, ProtocolVersion, RequestId,
-    ServerNotification, ServerRequest, ServerResponse, StyledSpan, ViewDelta, ViewId, ViewSnapshot,
+    ServerNotification, ServerRequest, ServerResponse, Style, StyleId, StyledSpan, ViewDelta,
+    ViewId, ViewSnapshot,
 };
 
 /// Something went wrong talking to the server.
@@ -101,6 +102,8 @@ pub struct Client {
     negotiated: ProtocolVersion,
     views: BTreeMap<ViewId, ViewState>,
     view_order: Vec<ViewId>,
+    /// The server-pushed style palette; spans reference entries by id.
+    styles: HashMap<StyleId, Style>,
     status: String,
     message: String,
     running: bool,
@@ -120,6 +123,7 @@ impl Client {
             negotiated: PROTOCOL_VERSION,
             views: BTreeMap::new(),
             view_order: Vec::new(),
+            styles: HashMap::new(),
             status: String::new(),
             message: String::new(),
             running: true,
@@ -260,10 +264,11 @@ impl Client {
             ServerNotification::StatusUpdate { text } => self.status = text,
             ServerNotification::MessageArea { text } => self.message = text,
             ServerNotification::Shutdown => self.running = false,
-            // Styling, modes, cursor shape, and layout are not yet rendered by
-            // the crude client; they are accepted and ignored.
-            ServerNotification::StyleTable(_)
-            | ServerNotification::ModeChanged { .. }
+            // Extends the palette; entries not listed are unchanged.
+            ServerNotification::StyleTable(update) => self.styles.extend(update.entries),
+            // Modes, cursor shape, and layout are not yet rendered by the
+            // crude client; they are accepted and ignored.
+            ServerNotification::ModeChanged { .. }
             | ServerNotification::CursorStyle { .. }
             | ServerNotification::LayoutUpdate(_) => {}
         }
@@ -313,6 +318,12 @@ impl Client {
 
     pub fn view(&self, view: ViewId) -> Option<&ViewState> {
         self.views.get(&view)
+    }
+
+    /// The palette entry for `id`, defaulting for ids the server never
+    /// announced (renders unstyled rather than failing).
+    pub fn style(&self, id: StyleId) -> Style {
+        self.styles.get(&id).copied().unwrap_or_default()
     }
 
     /// The first view the server announced — the focus target for a single-view

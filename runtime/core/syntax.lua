@@ -57,6 +57,42 @@ function iota.syntax.group_for(capture)
   return nil
 end
 
+-- ── Theme (TS-3, docs/treesitter.md §6.3) ───────────────────────────────
+--
+-- Highlight group → style spec. Like `capture_groups`, this is policy data:
+-- users and packages override entries by assigning into the table. Specs are
+-- `{ fg = "#rrggbb", bg = "#rrggbb", bold = true, italic = true,
+-- underline = true }`; changes take effect on the next `set-language`.
+iota.syntax.theme = {
+  attribute   = { fg = "#d19a66" },
+  comment     = { fg = "#5c6370", italic = true },
+  constant    = { fg = "#d19a66" },
+  ["function"]= { fg = "#61afef" },
+  keyword     = { fg = "#c678dd" },
+  label       = { fg = "#e06c75" },
+  number      = { fg = "#d19a66" },
+  operator    = { fg = "#56b6c2" },
+  property    = { fg = "#e06c75" },
+  punctuation = { fg = "#848b98" },
+  string      = { fg = "#98c379" },
+  type        = { fg = "#e5c07b" },
+  variable    = { fg = "#e06c75" },
+}
+
+-- Resolve query capture names to theme specs in bulk — the engine calls this
+-- once per language attach (one boundary crossing, HL-3) and interns the
+-- result. Captures with no group or no themed group are omitted: they render
+-- in the client's default style.
+function iota.syntax.styles_for(captures)
+  local out = {}
+  for _, name in ipairs(captures) do
+    local group = iota.syntax.group_for(name)
+    local spec = group and iota.syntax.theme[group]
+    if spec then out[name] = spec end
+  end
+  return out
+end
+
 -- Report the named-node chain at the primary caret (innermost first) on the
 -- status line — the `treesit-inspect` / `:InspectTree` debugging lineage.
 iota.command.define("describe-node", function(ctx)

@@ -13,7 +13,7 @@
 use std::io::{self, BufRead, Write};
 
 use iota_client::Client;
-use iota_protocol::{KeyCode, KeyEvent, Modifiers};
+use iota_protocol::{KeyCode, KeyEvent, Modifiers, Style, StyledSpan};
 
 /// Run the REPL until the user quits, the input ends, or the server shuts down.
 pub fn run<R: BufRead, W: Write>(
@@ -216,7 +216,7 @@ fn render<W: Write>(client: &Client, output: &mut W) -> io::Result<()> {
             writeln!(output, "(empty buffer)")?;
         }
         for (&line, spans) in &view.lines {
-            let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+            let text = ansi_line(client, spans);
             let marker = if cursor.is_some_and(|c| c.line == line) {
                 '>'
             } else {
@@ -238,6 +238,48 @@ fn render<W: Write>(client: &Client, output: &mut W) -> io::Result<()> {
         writeln!(output, "message: {}", client.message())?;
     }
     Ok(())
+}
+
+/// A line's spans as text, wrapping styled runs in truecolor SGR sequences
+/// (docs/treesitter.md §6, HL-7). Default-styled spans stay bare, so
+/// unstyled buffers produce escape-free output.
+fn ansi_line(client: &Client, spans: &[StyledSpan]) -> String {
+    let mut out = String::new();
+    for span in spans {
+        let style = client.style(span.style);
+        match sgr(&style) {
+            Some(codes) => {
+                out.push_str(&format!("\x1b[{codes}m{}\x1b[0m", span.text));
+            }
+            None => out.push_str(&span.text),
+        }
+    }
+    out
+}
+
+/// The SGR parameter list for a style, or `None` for the default style.
+fn sgr(style: &Style) -> Option<String> {
+    let mut codes: Vec<String> = Vec::new();
+    if style.bold {
+        codes.push("1".to_owned());
+    }
+    if style.italic {
+        codes.push("3".to_owned());
+    }
+    if style.underline {
+        codes.push("4".to_owned());
+    }
+    if let Some(fg) = style.fg {
+        codes.push(format!("38;2;{};{};{}", fg.r, fg.g, fg.b));
+    }
+    if let Some(bg) = style.bg {
+        codes.push(format!("48;2;{};{};{}", bg.r, bg.g, bg.b));
+    }
+    if codes.is_empty() {
+        None
+    } else {
+        Some(codes.join(";"))
+    }
 }
 
 fn write_help<W: Write>(output: &mut W) -> io::Result<()> {

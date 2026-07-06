@@ -137,7 +137,7 @@ exercise the tree through `ExecuteCommand` without bindings.
 - `iota.syntax.highlights_query(lang)` → the bundled highlights query
   source for a compiled-in language, `nil` when the language is unknown or
   ships none. Bundled queries ride the grammar registry, so grammar/query
-  version mismatch stays a build error (§7).
+  version mismatch stays a build error (§8).
 - `iota.syntax.capture_groups` / `iota.syntax.group_for(name)` — the
   capture-name → highlight-group mapping, *policy in Lua*: the bundled
   grammars don't share a capture vocabulary (tree-sitter-rust uses upstream
@@ -154,20 +154,92 @@ exercise the tree through `ExecuteCommand` without bindings.
 carry the tree version and raise `E_STALE`-style on use after the buffer
 advanced — same discipline as raw offsets across yields (D-1).
 
-## 6. Slice plan
+## 6. Highlighting (TS-3)
+
+TS-3 makes the tree visible: per-line span tables recomputed from damage,
+styled spans over the existing protocol render types, and an ANSI render in
+the debug client. The protocol needed **no new wire types** — `StyledSpan`,
+`StyleId`, and `StyleTableUpdate` have carried every line since the D-3
+render slice (with a one-entry default palette); TS-3 populates them.
+
+### 6.1 Decisions
+
+| # | Decision | Rationale |
+|---|----------|-----------|
+| HL-1 | Span cache lives engine-side (`iota-lua` highlight store): `BufferId` → line → spans, stamped with the buffer version. | The render path must not cross into Lua per keystroke; the cache sits next to the `SyntaxStore` it syncs against. |
+| HL-2 | Invalidation = render damage ∪ tree-sitter `changed_ranges` ∪ attach/detach full repaint. | Edit damage alone under-invalidates: `/*` typed on one line recolors every line below it. `changed_ranges` is computed during each incremental reparse and accumulated in `Syntax` across syncs (any consumer may sync; the highlighter drains at render). |
+| HL-3 | Policy resolves at attach, in bulk: Rust hands the compiled query's capture names to `iota.syntax.styles_for(names)`; Lua maps capture → group (`group_for`) → theme spec (`iota.syntax.theme`); Rust parses the specs and interns the styles. One crossing, cold path. | Keeps capture vocabulary and colors user-overridable Lua data while the per-keystroke path stays pure Rust. Theme edits take effect on re-attach (v1 limitation). |
+| HL-4 | Styles are interned in a VM-wide registry: ids from 1 (`StyleId(0)` stays the client default), new entries drained by the server and pushed as a `StyleTableUpdate` *before* the render message that references them. | Palette-driven rendering (DESIGN §6.3): spans carry indices, never inline colors. |
+| HL-5 | The renderer merges highlight damage into buffer damage (`Damage::merge`) when building a delta. | Lines whose *highlighting* changed without a text edit must still be resent, or clients render stale colors forever. |
+| HL-6 | Paint rule: captures painted in result order (start-byte order), later paint wins within a line. | Children are visited after parents at the same position, so the innermost/most-specific capture ends up on top — nvim-style, good enough for v1; revisit if a grammar's query order fights it. |
+| HL-7 | Debug client renders spans as truecolor SGR sequences, emitted only for non-default styles. | Visible highlighting with zero polish budget; piped output stays clean for unstyled text. |
+
+### 6.2 Data flow
+
+```
+edit → Buffer: damage + SyntaxEdit log            (single mutation path)
+render →
+  take_damage
+  highlight refresh: Syntax::sync (drains edit log, accumulates
+    changed_ranges) → invalidate cached lines → highlight damage
+  merged damage picks the delta's lines (clamped to viewport)
+  line_spans: one query run over the missing lines' covering byte
+    range; captures clamped per line; runs coalesced → cache
+  server slices line text at span boundaries → StyledSpans
+  new interned styles → StyleTableUpdate (sent first)
+```
+
+The cache holds spans only for lines a render has visited; a snapshot
+(scroll, resize) computes and caches its viewport on demand. Cache size is
+bounded by visited lines; eviction is deferred until profiling says
+otherwise. `attach`/`detach` set a full-repaint flag so the next render
+resends the whole viewport styled (or unstyled) — attaching a language is
+not a buffer edit and produces no damage of its own.
+
+### 6.3 Theme (policy, `runtime/core/syntax.lua`)
+
+`iota.syntax.theme` maps highlight group → spec:
+`{ fg = "#rrggbb", bg = "#rrggbb", bold = true, italic = true, underline = true }`.
+A malformed spec raises at attach (programmer error). The default theme
+covers the groups the capture map produces; users override entries the same
+way they override `capture_groups`.
+
+### 6.4 As-built notes (TS-3, landed 2026-07-06)
+
+- No protocol wire changes were needed; the golden corpus gained pins for a
+  colored `StyleTableUpdate` and a three-span highlighted line (57 bytes
+  encoded — the palette indirection keeps highlighted deltas well inside
+  the DESIGN §6.3 budget).
+- `Syntax::sync` accumulates `changed_ranges` rows across syncs (capped at
+  256 ranges, collapsing to "all changed"); `Syntax::take_changed_lines`
+  drains them. Accumulated rows stay mergeable with later render damage
+  because line-shifting edits are structural and carry open-tail damage.
+- Missing policy degrades cleanly: no `iota.syntax.styles_for` (core Lua
+  not loaded) or an unthemed group → captures resolve to nothing → default
+  styling, no errors. A language with no bundled highlights query attaches
+  with no highlighter at all.
+- Grammar-faithful gap: query patterns don't match inside `ERROR` nodes, so
+  an *unterminated* `/*` renders mostly unstyled until closed. The
+  invalidation path still resends the affected lines (verified live) —
+  colors snap in when the comment terminates.
+- `iota-server` render functions now take `&Lua` and scope their `Editor`
+  borrows per phase, since highlight state lives in sibling app-data
+  entries.
+
+## 7. Slice plan
 
 | Slice | Scope | Verification |
 |-------|-------|--------------|
 | **TS-1** ✓ | `SyntaxEdit` log on the mutation path + `chunk_at_byte`; `iota-treesitter` crate (registry: rust, lua; `Syntax`: attach/sync/node_at); `SyntaxStore` + buffer Lua surface; core introspection commands; debug-client `:cmd`. | Incremental-vs-fresh equivalence under random edit batches (property test); point-arithmetic unit tests (multi-line, multibyte); undo/redo tree consistency; overflow → reparse; Lua-level node_at integration tests; live `describe-node` smoke. |
 | **TS-2** ✓ | Query compilation/execution; bulk captures to Lua; capture-name → group mapping table (policy in Lua). | Highlights query over both grammars; capture offsets verified against known sources; text-predicate filtering; failed compile keeps syntax state; live `describe-captures` smoke. |
-| **TS-3** | Per-line span tables versioned by buffer version; damage-driven recompute; protocol styled-span extension; debug client ANSI render. | Span table matches damage; golden-message additions; visible highlighting. |
+| **TS-3** ✓ | Per-line span tables versioned by buffer version; damage-driven recompute; protocol styled-span extension; debug client ANSI render. | Span table matches damage; golden-message additions; visible highlighting. |
 | **TS-4** | Tree cursor userdata (version-checked); structural motions/text objects as package policy over it. | E_STALE on stale node use; vim `]f`-style motions; ts text objects. |
 | **TS-5** | Indentation queries; language modes once hooks exist (Phase 3). | Indent tests per language. |
 
-## 7. Open decisions / deferred
+## 8. Open decisions / deferred
 
 - **Injections** (markdown → code fences, etc.): tree-sitter's injection
-  queries imply multiple trees per buffer. Deferred to TS-3+; the
+  queries imply multiple trees per buffer. Deferred to TS-4+; the
   `Syntax`-per-buffer model generalizes to a small forest keyed by injection
   range without changing the buffer-side seam.
 - **Parse cancellation/budget**: irrelevant while sync is synchronous;

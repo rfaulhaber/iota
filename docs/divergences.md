@@ -300,6 +300,16 @@ the existing `Scheduler`.
       root `iota` binary hosts the in-process skeleton. Boundary check passes
       (clients depend only on protocol/client, verified literally and via
       `cargo tree`).
+- [x] Syntax highlighting landed 2026-07-06 (Slice TS-3,
+      `docs/treesitter.md` §6). Divergence from `DESIGN.md` §12, stated
+      plainly like TS-1's sync parse: the design describes *background-domain*
+      highlighting; v1 computes span tables synchronously at render, seeded
+      by the same damage the renderer drains plus tree-sitter
+      `changed_ranges`. The seam is built for the move (version-stamped
+      caches, damage in/damage out); relocating the computation changes its
+      call site, not its consumers. Revisit with the async server loop
+      (Phase 4/5). No protocol changes were needed — the D-3 styled-span
+      types carry it.
 - [x] Damaged-line `ViewDelta` emission landed 2026-07-03 (Slice D-3). Damage
       is tracked in `iota-core` on the buffer's single mutation path (so
       undo/redo damage like forward edits): non-structural edits damage their

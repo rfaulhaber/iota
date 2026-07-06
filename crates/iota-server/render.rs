@@ -3,19 +3,25 @@
 //! Every handled input ends in exactly one render message for the focused
 //! view (the client's sync point): a full [`ViewSnapshot`] on first render,
 //! resize, or scroll, and a damaged-line [`ViewDelta`] otherwise (DESIGN
-//! §6.3). The delta covers the buffer's accumulated damage clamped to
-//! the viewport — possibly no lines at all, when only cursors moved — and
-//! carries a `truncate` count when a structural edit may have shrunk the
-//! buffer. A `scroll`-carrying delta is a later optimization; scrolling
-//! re-snapshots.
+//! §6.3). The delta covers the buffer's accumulated damage — merged with
+//! highlight damage, since a reparse can recolor lines no edit touched
+//! (docs/treesitter.md §6) — clamped to the viewport, and carries a
+//! `truncate` count when a structural edit may have shrunk the buffer. A
+//! `scroll`-carrying delta is a later optimization; scrolling re-snapshots.
+//!
+//! Everything here takes `&Lua` rather than `&mut Editor`: the highlight
+//! layer keeps its own app-data state beside the editor's, so borrows are
+//! scoped per phase instead of held across the whole render.
 
 use iota_core::buffer::Buffer;
 use iota_core::editor::Editor;
 use iota_core::view::{View, ViewId as CoreViewId};
+use iota_lua::highlight::{self, LineSpan, StyleDef};
 use iota_protocol::{
-    CursorMarker, LineUpdate, Style, StyleId, StyleTableUpdate, StyledSpan, ViewDelta,
+    CursorMarker, LineUpdate, Rgb, Style, StyleId, StyleTableUpdate, StyledSpan, ViewDelta,
     ViewId as WireViewId, ViewSnapshot,
 };
+use mlua::Lua;
 
 /// What the server last rendered for one wire view; the render decision
 /// compares against it (snapshot on viewport change, delta otherwise).
@@ -36,40 +42,59 @@ pub(crate) enum Render {
 /// damaged-line [`ViewDelta`] otherwise. Consumes the buffer's accumulated
 /// damage either way (a snapshot supersedes it).
 pub(crate) fn render(
-    editor: &mut Editor,
+    lua: &Lua,
     core_view: CoreViewId,
     wire_view: WireViewId,
     height: u64,
     last: Option<RenderState>,
 ) -> Option<(Render, RenderState)> {
-    let view = editor.view(core_view)?;
-    let buffer_id = view.buffer_id();
-    let buffer = editor.buffer(buffer_id)?;
-    let top_line = buffer.byte_to_line(view.scroll_top()).unwrap_or(0) as u64;
+    let (buffer_id, top_line, mut damage) = {
+        let mut editor = lua.app_data_mut::<Editor>()?;
+        let view = editor.view(core_view)?;
+        let buffer_id = view.buffer_id();
+        let scroll_top = view.scroll_top();
+        let top_line = editor
+            .buffer(buffer_id)?
+            .byte_to_line(scroll_top)
+            .unwrap_or(0) as u64;
+        let damage = editor.buffer_mut(buffer_id)?.take_damage();
+        (buffer_id, top_line, damage)
+    };
+    // Sync the syntax tree and fold in lines whose highlighting changed
+    // without a text edit (attach repaint, cross-line reparse effects).
+    damage.merge(&highlight::refresh(lua, buffer_id, &damage));
 
     let state = RenderState { top_line, height };
-    let damage = editor.buffer_mut(buffer_id)?.take_damage();
-
     if last != Some(state) {
         return Some((
-            Render::Snapshot(snapshot(editor, core_view, wire_view, height)?),
+            Render::Snapshot(snapshot(lua, core_view, wire_view, height)?),
             state,
         ));
     }
 
+    let (total, version, indices) = {
+        let editor = lua.app_data_ref::<Editor>()?;
+        let buffer = editor.buffer(buffer_id)?;
+        let total = buffer.len_lines();
+        let end = (top_line as usize + height as usize).min(total);
+        let indices: Vec<usize> = (top_line as usize..end)
+            .filter(|&index| damage.contains(index))
+            .collect();
+        (total, buffer.version(), indices)
+    };
+    let spans = highlight::line_spans(lua, buffer_id, &indices);
+
+    let editor = lua.app_data_ref::<Editor>()?;
     let view = editor.view(core_view)?;
     let buffer = editor.buffer(buffer_id)?;
-    let total = buffer.len_lines();
-    let end = (top_line as usize + height as usize).min(total);
-
-    let lines = (top_line as usize..end)
-        .filter(|&index| damage.contains(index))
-        .map(|index| line_update(buffer, index))
+    let lines = indices
+        .iter()
+        .map(|&index| line_update(buffer, index, spans_for(&spans, index)))
         .collect();
 
     let delta = ViewDelta {
         view: wire_view,
-        version: buffer.version(),
+        version,
         scroll: None,
         // A structural edit may have shrunk the buffer; over-reporting is
         // harmless (the client evicts nothing when no cached line is past
@@ -82,59 +107,141 @@ pub(crate) fn render(
 }
 
 /// A one-entry default palette, sent once after `Hello` so deltas/snapshots can
-/// reference [`StyleId`]`(0)`.
+/// reference [`StyleId`]`(0)`. Highlight styles are interned above id 0 and
+/// pushed incrementally as they appear.
 pub(crate) fn default_style_table() -> StyleTableUpdate {
     StyleTableUpdate {
         entries: vec![(StyleId(0), Style::default())],
     }
 }
 
+/// Convert newly interned engine styles into a protocol palette update.
+pub(crate) fn style_updates(defs: Vec<(u32, StyleDef)>) -> StyleTableUpdate {
+    let rgb = |(r, g, b)| Rgb { r, g, b };
+    StyleTableUpdate {
+        entries: defs
+            .into_iter()
+            .map(|(id, def)| {
+                (
+                    StyleId(id),
+                    Style {
+                        fg: def.fg.map(rgb),
+                        bg: def.bg.map(rgb),
+                        bold: def.bold,
+                        italic: def.italic,
+                        underline: def.underline,
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
 /// Build a full-viewport snapshot of `core_view`, addressed by its wire id.
+/// The caller is expected to have run [`highlight::refresh`] this render.
 pub(crate) fn snapshot(
-    editor: &Editor,
+    lua: &Lua,
     core_view: CoreViewId,
     wire_view: WireViewId,
     height: u64,
 ) -> Option<ViewSnapshot> {
+    let (buffer_id, top_line, indices, version) = {
+        let editor = lua.app_data_ref::<Editor>()?;
+        let view = editor.view(core_view)?;
+        let buffer_id = view.buffer_id();
+        let buffer = editor.buffer(buffer_id)?;
+        let top_line = buffer.byte_to_line(view.scroll_top()).unwrap_or(0);
+        let end = (top_line + height as usize).min(buffer.len_lines());
+        let indices: Vec<usize> = (top_line..end).collect();
+        (buffer_id, top_line, indices, buffer.version())
+    };
+    let spans = highlight::line_spans(lua, buffer_id, &indices);
+
+    let editor = lua.app_data_ref::<Editor>()?;
     let view = editor.view(core_view)?;
-    let buffer = editor.buffer(view.buffer_id())?;
-
-    let top_line = buffer.byte_to_line(view.scroll_top()).unwrap_or(0);
-    let total = buffer.len_lines();
-    let end = (top_line + height as usize).min(total);
-
-    let lines = (top_line..end)
-        .map(|index| line_update(buffer, index))
+    let buffer = editor.buffer(buffer_id)?;
+    let lines = indices
+        .iter()
+        .map(|&index| line_update(buffer, index, spans_for(&spans, index)))
         .collect();
 
     Some(ViewSnapshot {
         view: wire_view,
-        version: buffer.version(),
+        version,
         top_line: top_line as u64,
         lines,
         cursors: cursor_markers(view, buffer),
     })
 }
 
-/// The full styled content of one logical line (a single default-styled span
-/// until highlighting lands).
-fn line_update(buffer: &Buffer, index: usize) -> LineUpdate {
+fn spans_for(
+    spans: &Option<std::collections::HashMap<usize, Vec<LineSpan>>>,
+    index: usize,
+) -> Option<&[LineSpan]> {
+    spans
+        .as_ref()
+        .and_then(|map| map.get(&index))
+        .map(Vec::as_slice)
+}
+
+/// The full styled content of one logical line: highlight spans over the
+/// line's text, gaps in the default style. A single default span (the D-3
+/// shape) when the buffer has no highlighter.
+fn line_update(buffer: &Buffer, index: usize, spans: Option<&[LineSpan]>) -> LineUpdate {
     let text = buffer
         .line(index)
         .map(|line| strip_eol(&line))
         .unwrap_or_default();
-    let spans = if text.is_empty() {
-        Vec::new()
-    } else {
-        vec![StyledSpan {
-            text,
-            style: StyleId(0),
-        }]
-    };
     LineUpdate {
         line: index as u64,
-        spans,
+        spans: styled_spans(&text, spans),
     }
+}
+
+fn styled_spans(text: &str, spans: Option<&[LineSpan]>) -> Vec<StyledSpan> {
+    let plain = || -> Vec<StyledSpan> {
+        if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![StyledSpan {
+                text: text.to_owned(),
+                style: StyleId(0),
+            }]
+        }
+    };
+    let Some(spans) = spans.filter(|spans| !spans.is_empty()) else {
+        return plain();
+    };
+    // Highlight offsets are node boundaries and therefore char boundaries;
+    // if clamping ever lands inside a codepoint, fall back to an unstyled
+    // line rather than panicking or splitting a character.
+    let Some(out) = try_styled_spans(text, spans) else {
+        return plain();
+    };
+    out
+}
+
+fn try_styled_spans(text: &str, spans: &[LineSpan]) -> Option<Vec<StyledSpan>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    let mut push = |range: std::ops::Range<usize>, style: u32| -> Option<()> {
+        if range.start < range.end {
+            out.push(StyledSpan {
+                text: text.get(range)?.to_owned(),
+                style: StyleId(style),
+            });
+        }
+        Some(())
+    };
+    for span in spans {
+        let start = span.start.min(text.len()).max(at);
+        let end = span.end.min(text.len()).max(start);
+        push(at..start, 0)?;
+        push(start..end, span.style)?;
+        at = end;
+    }
+    push(at..text.len(), 0)?;
+    Some(out)
 }
 
 fn cursor_markers(view: &View, buffer: &Buffer) -> Vec<CursorMarker> {
@@ -159,4 +266,81 @@ fn cursor_markers(view: &View, buffer: &Buffer) -> Vec<CursorMarker> {
 
 fn strip_eol(line: &str) -> String {
     line.trim_end_matches(['\n', '\r']).to_owned()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn texts(spans: &[StyledSpan]) -> Vec<(String, u32)> {
+        spans
+            .iter()
+            .map(|span| (span.text.clone(), span.style.0))
+            .collect()
+    }
+
+    #[test]
+    fn styled_spans_fill_gaps_with_default() {
+        let spans = [
+            LineSpan {
+                start: 3,
+                end: 5,
+                style: 2,
+            },
+            LineSpan {
+                start: 8,
+                end: 10,
+                style: 4,
+            },
+        ];
+        let out = styled_spans("fn main(): ", Some(&spans));
+        assert_eq!(
+            texts(&out),
+            vec![
+                ("fn ".to_owned(), 0),
+                ("ma".to_owned(), 2),
+                ("in(".to_owned(), 0),
+                ("):".to_owned(), 4),
+                (" ".to_owned(), 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn styled_spans_without_highlighter_match_the_d3_shape() {
+        assert_eq!(
+            texts(&styled_spans("plain", None)),
+            vec![("plain".to_owned(), 0)]
+        );
+        assert!(styled_spans("", None).is_empty());
+        assert!(styled_spans("", Some(&[])).is_empty());
+    }
+
+    #[test]
+    fn styled_spans_clamp_out_of_range_offsets() {
+        let spans = [LineSpan {
+            start: 2,
+            end: 99,
+            style: 1,
+        }];
+        assert_eq!(
+            texts(&styled_spans("abcd", Some(&spans))),
+            vec![("ab".to_owned(), 0), ("cd".to_owned(), 1)]
+        );
+    }
+
+    #[test]
+    fn styled_spans_fall_back_on_mid_codepoint_boundaries() {
+        // 'λ' is two bytes; a span ending inside it must not split the char.
+        let spans = [LineSpan {
+            start: 0,
+            end: 1,
+            style: 1,
+        }];
+        assert_eq!(
+            texts(&styled_spans("λx", Some(&spans))),
+            vec![("λx".to_owned(), 0)]
+        );
+    }
 }

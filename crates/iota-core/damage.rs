@@ -41,6 +41,16 @@ impl Damage {
         self.lines.insert(line);
     }
 
+    /// Fold `other` into this damage: the union covers every line either
+    /// covered. Used by the renderer to combine buffer damage with highlight
+    /// damage (docs/treesitter.md §6, HL-5).
+    pub fn merge(&mut self, other: &Damage) {
+        self.lines.extend(&other.lines);
+        if let Some(from) = other.from {
+            self.from = Some(self.from.map_or(from, |mine| mine.min(from)));
+        }
+    }
+
     /// Record a structural edit starting on `line`: it and everything after
     /// it are damaged.
     pub(crate) fn structural(&mut self, line: usize) {
