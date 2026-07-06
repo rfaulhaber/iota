@@ -310,6 +310,15 @@ the existing `Scheduler`.
       call site, not its consumers. Revisit with the async server loop
       (Phase 4/5). No protocol changes were needed — the D-3 styled-span
       types carry it.
+- [x] Structural navigation landed 2026-07-06 (Slice TS-4,
+      `docs/treesitter.md` §7). One shape divergence from `DESIGN.md` §12,
+      which sketches "a Rust-backed tree cursor exposed as userdata": what
+      shipped is retained *node handles* — immutable
+      `(buffer, epoch, version, path)` re-derivation recipes with named-node
+      navigation methods — not a mutable cursor object, and bulk *search*
+      stays on the TS-2 query path (N-5: per-node boundary crossings stay
+      forbidden). The staleness contract is as designed: `E_STALE` after any
+      edit/detach/re-attach, same discipline as D-1 raw offsets.
 - [x] Damaged-line `ViewDelta` emission landed 2026-07-03 (Slice D-3). Damage
       is tracked in `iota-core` on the buffer's single mutation path (so
       undo/redo damage like forward edits): non-structural edits damage their

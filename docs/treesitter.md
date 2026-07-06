@@ -137,7 +137,7 @@ exercise the tree through `ExecuteCommand` without bindings.
 - `iota.syntax.highlights_query(lang)` → the bundled highlights query
   source for a compiled-in language, `nil` when the language is unknown or
   ships none. Bundled queries ride the grammar registry, so grammar/query
-  version mismatch stays a build error (§8).
+  version mismatch stays a build error (§9).
 - `iota.syntax.capture_groups` / `iota.syntax.group_for(name)` — the
   capture-name → highlight-group mapping, *policy in Lua*: the bundled
   grammars don't share a capture vocabulary (tree-sitter-rust uses upstream
@@ -226,20 +226,73 @@ way they override `capture_groups`.
   borrows per phase, since highlight state lives in sibling app-data
   entries.
 
-## 7. Slice plan
+## 7. Retained node handles and structural objects (TS-4)
+
+TS-4 gives Lua a *retained* handle onto one tree node — the navigation
+surface TS-1 deliberately withheld — and builds the first structural editing
+policy on top of it: `]f`-style motions and function text objects in the vim
+package.
+
+### 7.1 Decisions
+
+| # | Decision | Rationale |
+|---|----------|-----------|
+| N-1 | A handle is `(buffer, tree epoch, buffer version, root-descent path)` — a re-derivation recipe, never a `tree_sitter::Node` (borrow-tied to the tree) and never a cloned tree (would answer questions about text that no longer exists). The path is the raw child-index route from the root; version match guarantees the same tree object, so re-resolution is exact. | The tree is replaced on every reparse; anything a handle retains must be checkable, not dangling. Same discipline as raw offsets across yields (D-1). |
+| N-2 | Every method checks epoch + version first and raises `E_STALE` on mismatch. Handles are created only from a just-synced tree, so at birth handle version == buffer version. There is no revalidation: a stale handle is re-fetched via `buffer:syntax_node`, never patched. | Positions and structure are one thing; if the text moved, the node's identity is gone. The `E_STALE` prefix matches the D-1 guard so policy code handles both alike. |
+| N-3 | The *epoch* is a VM-unique id minted per `Syntax` (per attach). Version alone cannot catch detach → re-attach: attaching is not a buffer edit, so the version does not move while the tree is rebuilt from scratch. | A handle from the previous attach must not resolve its path against an unrelated tree that happens to share a version stamp. |
+| N-4 | Handle navigation is named-node-only (`parent`, `child(i)`, `child_count`, `children`, `next_sibling`/`prev_sibling`) plus `field(name)` for grammar field access (which may surface an unnamed node — field identity beats namedness for text objects). | Matches `syntax_node_at`'s named-only vocabulary; anonymous punctuation is noise for structural editing. Fields are how policy finds a function's `body` without hardcoding child positions. |
+| N-5 | Search is queries, navigation is handles: next/prev-object motions run a generated kind query (`[(function_item)] @object`) through the TS-2 bulk-captures path; handles serve local moves only (ancestor climb, field access, sibling steps). | A DFS over handles is a per-node boundary crossing — exactly what §1 forbids on hot paths. Queries are compiled once (TS-2 cache) and return in bulk. |
+| N-6 | Object *vocabulary* is policy data in Lua: `iota.syntax.objects[lang][name] = { kinds, body }`. The neutral core ships the table plus `object_at` / `next_object` / `prev_object` / `object_region` helpers; the vim package binds `]f` `[f` `af` `if` over them. An "inner" region is the `body` field's named-children span (falling back to the body, then the whole node). | Node kinds are grammar vocabulary, like capture names (TS-2): normalization lives in an overridable table, not in Rust. Any paradigm package — emacs, kakoune, helix — reuses the same helpers. |
+
+### 7.2 Lua surface
+
+- `buffer:syntax_node(from[, to])` → node handle for the smallest named node
+  covering the byte range (syncs first), `nil` when no language is attached.
+- `buffer:syntax_root()` → the root node's handle.
+- Handle methods: `kind()`, `range()` → `from, to`, `parent()`, `child(i)`
+  (1-based, named), `child_count()`, `children()` (bulk), `next_sibling()`,
+  `prev_sibling()`, `field(name)`. Navigation returns new handles stamped
+  with the same epoch/version; `nil` past the ends. Any call after the
+  buffer advances (or the language is detached/re-attached) raises `E_STALE`.
+- `iota.syntax.objects` / `object_at(buf, at, name)` /
+  `next_object(buf, from, name)` / `prev_object(buf, from, name)` /
+  `object_region(buf, at, name, inner)` — the neutral structural toolbox.
+
+Handles compose with the demotion rules for free: a handle captured before a
+yield carries its version, so a foreign edit while parked makes the *handle*
+raise `E_STALE` — no separate guard integration needed.
+
+### 7.3 As-built notes (TS-4, landed 2026-07-06)
+
+- Handle methods never sync: a matching version *proves* the tree current
+  (handles are minted only from a just-synced tree), so navigation is
+  read-only and needs no `&mut Buffer`. Path resolution is O(depth) child
+  walks; no `tree_sitter` type crosses out of `iota-treesitter`.
+- `buffer:syntax_node` consults the D-1 stale guard (positional arguments);
+  `buffer:syntax_root` is positionless and does not, like `buffer:text()` —
+  its handle still goes stale with the version like any other.
+- The object query is rebuilt per call (sorted kinds → stable string) rather
+  than memoized on the spec table, so mutating `spec.kinds` in place can
+  never pin a stale query; the engine's per-(language, source) compile cache
+  absorbs the cost.
+- `object_region(…, inner)` degrades body-children-span → body → whole node;
+  both bundled grammars expose a `body` field on their function kinds.
+- Injections did not land here and remain deferred (§9).
+
+## 8. Slice plan
 
 | Slice | Scope | Verification |
 |-------|-------|--------------|
 | **TS-1** ✓ | `SyntaxEdit` log on the mutation path + `chunk_at_byte`; `iota-treesitter` crate (registry: rust, lua; `Syntax`: attach/sync/node_at); `SyntaxStore` + buffer Lua surface; core introspection commands; debug-client `:cmd`. | Incremental-vs-fresh equivalence under random edit batches (property test); point-arithmetic unit tests (multi-line, multibyte); undo/redo tree consistency; overflow → reparse; Lua-level node_at integration tests; live `describe-node` smoke. |
 | **TS-2** ✓ | Query compilation/execution; bulk captures to Lua; capture-name → group mapping table (policy in Lua). | Highlights query over both grammars; capture offsets verified against known sources; text-predicate filtering; failed compile keeps syntax state; live `describe-captures` smoke. |
 | **TS-3** ✓ | Per-line span tables versioned by buffer version; damage-driven recompute; protocol styled-span extension; debug client ANSI render. | Span table matches damage; golden-message additions; visible highlighting. |
-| **TS-4** | Tree cursor userdata (version-checked); structural motions/text objects as package policy over it. | E_STALE on stale node use; vim `]f`-style motions; ts text objects. |
+| **TS-4** ✓ | Retained node handles (epoch+version-checked, §7); neutral structural-object toolbox; vim `]f`/`[f` motions + `af`/`if` text objects. | E_STALE on stale/detached/re-attached handle use; motion/text-object integration tests through the key pipeline; live `]f` + `dif` smoke. |
 | **TS-5** | Indentation queries; language modes once hooks exist (Phase 3). | Indent tests per language. |
 
-## 8. Open decisions / deferred
+## 9. Open decisions / deferred
 
 - **Injections** (markdown → code fences, etc.): tree-sitter's injection
-  queries imply multiple trees per buffer. Deferred to TS-4+; the
+  queries imply multiple trees per buffer. Deferred to TS-5+; the
   `Syntax`-per-buffer model generalizes to a small forest keyed by injection
   range without changing the buffer-side seam.
 - **Parse cancellation/budget**: irrelevant while sync is synchronous;

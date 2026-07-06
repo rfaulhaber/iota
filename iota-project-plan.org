@@ -241,8 +241,29 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     cross-line comment edits resend the recolored lines. Known
     grammar-faithful gap: no styling inside =ERROR= nodes (unterminated
     =/*=) until the construct closes.
-21. NEXT: TS-4 (version-checked node cursors + structural motions/text
-    objects), or the socket transport (Phase 4 pull-forward).
+21. [DONE 2026-07-06] tree-sitter navigation handles + structural editing
+    (Slice TS-4, design: =docs/treesitter.md= §7, decisions N-1..N-6).
+    Retained node handles for Lua: =(buffer, epoch, version, root-descent
+    path)= re-derivation recipes, never live =tree_sitter::Node=s — every
+    method re-checks the stamp and raises =E_STALE= after any edit, detach,
+    or re-attach (the per-attach *epoch* catches re-attach, which the buffer
+    version cannot: attaching is not an edit). Engine: path navigation on
+    =Syntax= (=path_at=/=node_at_path=/=parent_path=/=named_child_indices=/
+    =sibling_path=/=field_path=); Lua =buffer:syntax_node(from[, to])= /
+    =:syntax_root()= → handles with =kind=/=range=/=parent=/=child=/
+    =children=/=child_count=/=next_sibling=/=prev_sibling=/=field=. Handles
+    never sync (a matching version proves the tree current) and compose with
+    yield demotion for free. Search stays on the TS-2 bulk-query path (N-5:
+    no per-node DFS crossings): the neutral core toolbox
+    (=iota.syntax.objects= kind-set policy data + =object_at=/=next_object=/
+    =prev_object=/=object_region=) generates =[(kind)…] @object= queries;
+    the vim package binds =]f=/=[f= motions and =af=/=if= text objects over
+    it — counts, operators, registers, and =.=-repeat ride the existing
+    =rec_motion=/=rec_textobject= wrappers unchanged. Live smoke: =]f= jumps
+    functions, =dif= empties a body keeping braces, highlights re-resolve.
+    Injections remain deferred (treesitter.md §9).
+22. NEXT: TS-5 (indentation queries), or the socket transport (Phase 4
+    pull-forward).
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
@@ -448,10 +469,12 @@ indentation; language modes for Rust, Python, Lua, JavaScript, Markdown.
 
 The foundation slice (TS-1: crate, edit stream, incremental sync, rust/lua
 grammars, node introspection surface) was pulled forward and landed
-2026-07-06, followed the same day by TS-2 (queries) and TS-3 (highlighting) —
-see steps 18–20 in the Phase 1 status list. Remaining here: TS-4
-navigation/text objects, TS-5 indentation, additional grammars, and moving
-parse/highlight work to the background domain once the server loop is async.
+2026-07-06, followed the same day by TS-2 (queries), TS-3 (highlighting), and
+TS-4 (retained node handles + structural motions/text objects) — see steps
+18–21 in the Phase 1 status list. Remaining here: TS-5 indentation,
+injections, additional grammars, language modes (needs Phase 3 hooks), and
+moving parse/highlight work to the background domain once the server loop is
+async.
 
 ** Phase 7: Search and Replace
 :PROPERTIES:

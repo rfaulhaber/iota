@@ -93,6 +93,98 @@ function iota.syntax.styles_for(captures)
   return out
 end
 
+-- ── Structural objects (TS-4, docs/treesitter.md §7) ────────────────────
+--
+-- Like `capture_groups`, node kinds are grammar vocabulary, so the mapping
+-- from abstract objects ("function") to concrete kinds is policy data, per
+-- language, user-extensible. `body` names the grammar field whose contents
+-- an *inner* region selects. Packages (vim, emacs, …) build motions and
+-- text objects over the helpers below; the core ships no bindings.
+iota.syntax.objects = {
+  rust = {
+    ["function"] = { kinds = { function_item = true }, body = "body" },
+  },
+  lua = {
+    ["function"] = {
+      kinds = { function_declaration = true, function_definition = true },
+      body = "body",
+    },
+  },
+}
+
+local function object_spec(buf, object)
+  local lang = buf:language()
+  local objects = lang and iota.syntax.objects[lang]
+  return objects and objects[object] or nil
+end
+
+-- Search runs through the bulk query path, not a per-node handle walk (N-5):
+-- the kind set becomes `[(kind_a) (kind_b)] @object` (sorted, so the string
+-- is stable and the engine's per-(language, source) compile cache hits).
+local function object_query(spec)
+  local patterns = {}
+  for kind in pairs(spec.kinds) do patterns[#patterns + 1] = "(" .. kind .. ")" end
+  table.sort(patterns)
+  return "[" .. table.concat(patterns, " ") .. "] @object"
+end
+
+-- The innermost enclosing object node at `at` (a handle), or nil when the
+-- caret is outside any such object or no language/spec applies.
+function iota.syntax.object_at(buf, at, object)
+  local spec = object_spec(buf, object)
+  if not spec then return nil end
+  local node = buf:syntax_node(at)
+  while node and not spec.kinds[node:kind()] do node = node:parent() end
+  return node
+end
+
+-- Start offset of the nearest object beginning strictly after / before
+-- `from`, or nil. Captures come back in start-byte order, so the first (or
+-- last) qualifying hit is the answer.
+function iota.syntax.next_object(buf, from, object)
+  local spec = object_spec(buf, object)
+  if not spec then return nil end
+  local caps = buf:syntax_captures(object_query(spec), { from = from, to = buf:len_bytes() })
+  for _, c in ipairs(caps) do
+    if c.from > from then return c.from end
+  end
+  return nil
+end
+
+function iota.syntax.prev_object(buf, from, object)
+  local spec = object_spec(buf, object)
+  if not spec then return nil end
+  local caps = buf:syntax_captures(object_query(spec), { from = 0, to = from })
+  for i = #caps, 1, -1 do
+    if caps[i].from < from then return caps[i].from end
+  end
+  return nil
+end
+
+-- The region the enclosing object covers, as an operator-ready
+-- `{ from, to }`. `inner` selects the `body` field's named-children span
+-- (the block's contents without its delimiters), degrading to the body,
+-- then the whole node, when the grammar offers less.
+function iota.syntax.object_region(buf, at, object, inner)
+  local node = iota.syntax.object_at(buf, at, object)
+  if not node then return nil end
+  if inner then
+    local spec = object_spec(buf, object)
+    local body = spec.body and node:field(spec.body)
+    if body then
+      local count = body:child_count()
+      if count > 0 then
+        local from = body:child(1):range()
+        local _, to = body:child(count):range()
+        return { from = from, to = to }
+      end
+      node = body
+    end
+  end
+  local from, to = node:range()
+  return { from = from, to = to }
+end
+
 -- Report the named-node chain at the primary caret (innermost first) on the
 -- status line — the `treesit-inspect` / `:InspectTree` debugging lineage.
 iota.command.define("describe-node", function(ctx)

@@ -3,6 +3,7 @@ pub mod command;
 pub mod error;
 pub mod highlight;
 pub mod keymap;
+pub mod node;
 pub mod register;
 pub mod runtime;
 pub mod scheduler;

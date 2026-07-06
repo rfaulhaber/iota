@@ -69,6 +69,29 @@ iota.motion.define("b", function(buf, head, count)
   return pos, false
 end)
 
+-- ── Structural motions (TS-4): next/prev function start ─────────────────────
+-- Built on the neutral `iota.syntax` toolbox; with no language attached the
+-- helpers return nil and the motion holds still (feature-testable, no error).
+
+iota.motion.define("]f", function(buf, head, count)
+  local pos = head
+  for _ = 1, count do
+    local nxt = iota.syntax.next_object(buf, pos, "function")
+    if not nxt then break end
+    pos = nxt
+  end
+  return pos, false
+end)
+iota.motion.define("[f", function(buf, head, count)
+  local pos = head
+  for _ = 1, count do
+    local prev = iota.syntax.prev_object(buf, pos, "function")
+    if not prev then break end
+    pos = prev
+  end
+  return pos, false
+end)
+
 -- ── Text objects: function(buf, head) -> { from, to } ───────────────────────
 
 iota.textobject.define("iw", function(buf, head)
@@ -96,6 +119,18 @@ iota.textobject.define("aw", function(buf, head)
   end
   return { from = from, to = inner.to }
 end)
+
+-- Function text objects (TS-4): `af` is the whole enclosing function, `if`
+-- its body's contents. Outside any function (or with no tree) the object is
+-- the empty region at the caret — the operator applies to nothing.
+local function fn_object(inner)
+  return function(buf, head)
+    return iota.syntax.object_region(buf, head, "function", inner)
+      or { from = head, to = head }
+  end
+end
+iota.textobject.define("af", fn_object(false))
+iota.textobject.define("if", fn_object(true))
 
 -- ── Registers: yank / cut grab, paste (multiple-cursor-semantics.md MC-5) ────
 
@@ -620,6 +655,8 @@ iota.state.define("normal", {
     ["w"] = { run = function(ctx) iota.op.move(ctx, "w") end },
     ["b"] = { run = function(ctx) iota.op.move(ctx, "b") end },
     ["e"] = { run = function(ctx) iota.op.move(ctx, "e") end },
+    ["]"] = { ["f"] = { run = function(ctx) iota.op.move(ctx, "]f") end } },
+    ["["] = { ["f"] = { run = function(ctx) iota.op.move(ctx, "[f") end } },
     ["v"] = { run = function(ctx)
       -- Vim's visual is inclusive of the char under the cursor: grow each head
       -- one boundary forward so a bare `vd` deletes that char. Selections stay
@@ -653,6 +690,8 @@ iota.state.define("visual", {
     ["w"] = { run = function(ctx) iota.op.extend(ctx, "w") end },
     ["b"] = { run = function(ctx) iota.op.extend(ctx, "b") end },
     ["e"] = { run = function(ctx) iota.op.extend(ctx, "e") end },
+    ["]"] = { ["f"] = { run = function(ctx) iota.op.extend(ctx, "]f") end } },
+    ["["] = { ["f"] = { run = function(ctx) iota.op.extend(ctx, "[f") end } },
     ["d"] = { run = function(ctx) rec_visual(ctx, "delete") end },
     ["c"] = { run = function(ctx) rec_visual(ctx, "change") end },
     ["y"] = { run = function(ctx) rec_visual(ctx, "yank") end },
@@ -702,8 +741,16 @@ iota.state.define("operator-pending", {
     ["d"] = { run = function(ctx) rec_linewise(ctx) end },
     ["c"] = { run = function(ctx) rec_linewise(ctx) end },
     ["y"] = { run = function(ctx) rec_linewise(ctx) end },
-    ["i"] = { ["w"] = { run = function(ctx) rec_textobject(ctx, "iw") end } },
-    ["a"] = { ["w"] = { run = function(ctx) rec_textobject(ctx, "aw") end } },
+    ["]"] = { ["f"] = { run = function(ctx) rec_motion(ctx, "]f") end } },
+    ["["] = { ["f"] = { run = function(ctx) rec_motion(ctx, "[f") end } },
+    ["i"] = {
+      ["w"] = { run = function(ctx) rec_textobject(ctx, "iw") end },
+      ["f"] = { run = function(ctx) rec_textobject(ctx, "if") end },
+    },
+    ["a"] = {
+      ["w"] = { run = function(ctx) rec_textobject(ctx, "aw") end },
+      ["f"] = { run = function(ctx) rec_textobject(ctx, "af") end },
+    },
   },
 })
 

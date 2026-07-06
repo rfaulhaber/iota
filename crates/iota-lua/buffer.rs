@@ -407,6 +407,55 @@ impl UserData for BufferHandle {
             },
         );
 
+        // Retained node handles (TS-4, docs/treesitter.md §7): the smallest
+        // named node covering `[from, to]` (`to` defaults to `from`) as
+        // version-stamped userdata. Unlike the plain tables above, a handle
+        // survives the call — and raises `E_STALE` once the buffer advances
+        // or the language is re-attached. `nil` when no language is attached.
+        methods.add_method(
+            "syntax_node",
+            |lua, this, (from, to): (usize, Option<usize>)| {
+                let Some(mut syn) = syntax::take(lua, this.id) else {
+                    return Ok(None);
+                };
+                let synced = this.with_buffer_mut(lua, |buf| {
+                    stale::check(lua, this.id, buf.version())?;
+                    syn.sync(buf).map_err(mlua::Error::external)?;
+                    Ok((buf.len_bytes(), buf.version()))
+                });
+                let result = synced.map(|(len, version)| {
+                    let (a, b) = (from.min(len), to.unwrap_or(from).min(len));
+                    syn.path_at(a.min(b), a.max(b)).map(|path| {
+                        crate::node::SyntaxNode::new(this.id, syn.epoch(), version, path)
+                    })
+                });
+                syntax::put(lua, this.id, syn);
+                result
+            },
+        );
+
+        // The root node's handle — the structural toolbox's entry point when
+        // no position is more natural. Same staleness contract as above.
+        methods.add_method("syntax_root", |lua, this, ()| {
+            let Some(mut syn) = syntax::take(lua, this.id) else {
+                return Ok(None);
+            };
+            let synced = this.with_buffer_mut(lua, |buf| {
+                syn.sync(buf).map_err(mlua::Error::external)?;
+                Ok(buf.version())
+            });
+            let result = synced.map(|version| {
+                Some(crate::node::SyntaxNode::new(
+                    this.id,
+                    syn.epoch(),
+                    version,
+                    Vec::new(),
+                ))
+            });
+            syntax::put(lua, this.id, syn);
+            result
+        });
+
         // Run a query over the synced tree: bulk list of
         // `{ capture, kind, from, to }` tables in buffer order, one boundary
         // crossing (docs/treesitter.md §5). Compilation is cached per

@@ -2060,6 +2060,185 @@ mod tests {
         assert_eq!(overridden, "animal");
     }
 
+    // ── Slice TS-4: retained node handles + structural motions ──────────────
+
+    #[tokio::test]
+    async fn syntax_node_handles_navigate_structure() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "fn main() { let x = 1; }")
+            .unwrap();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("probe", function(ctx)
+                 ctx.buffer:set_language("rust")
+                 local node = ctx.buffer:syntax_node(16, 17) -- inside `x`
+                 KIND = node:kind()
+                 local from, to = node:range()
+                 RANGE_OK = from == 16 and to == 17
+                 local decl = node:parent()
+                 while decl and decl:kind() ~= "let_declaration" do decl = decl:parent() end
+                 FOUND_LET = decl ~= nil
+                 local root = ctx.buffer:syntax_root()
+                 ROOT_KIND = root:kind()
+                 local fn_node = root:child(1)
+                 FN_KIND = fn_node:kind()
+                 COUNT_OK = root:child_count() == 1 and #root:children() == 1
+                     and root:child(2) == nil
+                 NAME = ctx.buffer:slice(fn_node:field("name"):range())
+                 NO_FIELD = fn_node:field("no_such_field") == nil
+                 LONELY = fn_node:next_sibling() == nil and fn_node:prev_sibling() == nil
+                 -- Neutral structural toolbox over the same tree.
+                 NEXT_NIL = iota.syntax.next_object(ctx.buffer, 0, "function") == nil
+                 local inner = iota.syntax.object_region(ctx.buffer, 16, "function", true)
+                 INNER_OK = inner.from == 12 and inner.to == 22
+                 local around = iota.syntax.object_region(ctx.buffer, 16, "function", false)
+                 AROUND_OK = around.from == 0 and around.to == 24
+               end)"#,
+        );
+        assert!(r.feed_command(rt.lua(), &mut d, v, "probe", &[]).unwrap());
+        assert_eq!(rt.eval::<String>("KIND").unwrap(), "identifier");
+        assert!(rt.eval::<bool>("RANGE_OK").unwrap());
+        assert!(rt.eval::<bool>("FOUND_LET").unwrap());
+        assert_eq!(rt.eval::<String>("ROOT_KIND").unwrap(), "source_file");
+        assert_eq!(rt.eval::<String>("FN_KIND").unwrap(), "function_item");
+        assert!(rt.eval::<bool>("COUNT_OK").unwrap());
+        assert_eq!(rt.eval::<String>("NAME").unwrap(), "main");
+        assert!(rt.eval::<bool>("NO_FIELD").unwrap());
+        assert!(rt.eval::<bool>("LONELY").unwrap());
+        assert!(rt.eval::<bool>("NEXT_NIL").unwrap());
+        assert!(rt.eval::<bool>("INNER_OK").unwrap());
+        assert!(rt.eval::<bool>("AROUND_OK").unwrap());
+    }
+
+    #[tokio::test]
+    async fn stale_node_handles_raise_e_stale() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "fn main() {}").unwrap();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("mk", function(ctx)
+                 NO_LANG = ctx.buffer:syntax_node(0) == nil
+                 ctx.buffer:set_language("rust")
+                 NODE = ctx.buffer:syntax_node(3) -- `main`
+                 LIVE_KIND = NODE:kind()
+               end)
+               iota.command.define("edit_then_use", function(ctx)
+                 ctx.buffer:insert(0, "// c\n")
+                 local ok, err = pcall(function() return NODE:kind() end)
+                 EDIT_STALE = not ok and tostring(err):find("E_STALE") ~= nil
+                 REFRESH_KIND = ctx.buffer:syntax_node(8):kind()
+               end)
+               iota.command.define("reattach_then_use", function(ctx)
+                 NODE = ctx.buffer:syntax_node(8)
+                 ctx.buffer:set_language(nil)
+                 local ok1, err1 = pcall(function() return NODE:kind() end)
+                 DETACH_STALE = not ok1 and tostring(err1):find("E_STALE") ~= nil
+                 -- Re-attach leaves the buffer version untouched; only the
+                 -- epoch tells the old handle its tree is gone.
+                 ctx.buffer:set_language("rust")
+                 local ok2, err2 = pcall(function() return NODE:kind() end)
+                 EPOCH_STALE = not ok2 and tostring(err2):find("E_STALE") ~= nil
+               end)"#,
+        );
+        assert!(r.feed_command(rt.lua(), &mut d, v, "mk", &[]).unwrap());
+        assert!(rt.eval::<bool>("NO_LANG").unwrap());
+        assert_eq!(rt.eval::<String>("LIVE_KIND").unwrap(), "identifier");
+        assert!(
+            r.feed_command(rt.lua(), &mut d, v, "edit_then_use", &[])
+                .unwrap()
+        );
+        assert!(rt.eval::<bool>("EDIT_STALE").unwrap());
+        assert_eq!(rt.eval::<String>("REFRESH_KIND").unwrap(), "identifier");
+        assert!(
+            r.feed_command(rt.lua(), &mut d, v, "reattach_then_use", &[])
+                .unwrap()
+        );
+        assert!(rt.eval::<bool>("DETACH_STALE").unwrap());
+        assert!(rt.eval::<bool>("EPOCH_STALE").unwrap());
+    }
+
+    #[tokio::test]
+    async fn bracket_f_jumps_between_functions() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "fn a() {}\nfn b() {}\nfn c() {}")
+            .unwrap();
+        assert!(
+            r.feed_command(rt.lua(), &mut d, v, "set-language", &["rust".into()])
+                .unwrap()
+        );
+        set_state(&rt, v, "normal");
+        for t in ["k", "k", "0"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+
+        // `]f` lands on `fn b` (offset 10); `x` proves where the caret is.
+        key(&mut r, &rt, &mut d, v, "]");
+        key(&mut r, &rt, &mut d, v, "f");
+        key(&mut r, &rt, &mut d, v, "x");
+        assert_eq!(view_text(&rt, v), "fn a() {}\nn b() {}\nfn c() {}");
+
+        // Undo puts the caret back at 10; a counted `2]f` saturates at the
+        // last function (`fn c`, offset 20).
+        key(&mut r, &rt, &mut d, v, "u");
+        for t in ["2", "]", "f", "x"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        assert_eq!(view_text(&rt, v), "fn a() {}\nfn b() {}\nn c() {}");
+
+        // `[f` from inside `fn c` jumps back to `fn b`'s start.
+        key(&mut r, &rt, &mut d, v, "u");
+        for t in ["[", "f", "x"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        assert_eq!(view_text(&rt, v), "fn a() {}\nn b() {}\nfn c() {}");
+    }
+
+    #[tokio::test]
+    async fn function_text_objects_drive_operators() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "fn main() { let x = 1; }")
+            .unwrap();
+        assert!(
+            r.feed_command(rt.lua(), &mut d, v, "set-language", &["rust".into()])
+                .unwrap()
+        );
+        set_state(&rt, v, "normal");
+        // Caret onto `x` (offset 16).
+        key(&mut r, &rt, &mut d, v, "0");
+        for _ in 0..16 {
+            key(&mut r, &rt, &mut d, v, "l");
+        }
+
+        // `dif` deletes the body's contents, keeping the braces.
+        for t in ["d", "i", "f"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        assert_eq!(view_text(&rt, v), "fn main() {  }");
+
+        // `daf` takes the whole function.
+        key(&mut r, &rt, &mut d, v, "u");
+        for t in ["0", "d", "a", "f"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        assert_eq!(view_text(&rt, v), "");
+    }
+
+    #[tokio::test]
+    async fn visual_bracket_f_extends_the_selection() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "fn a() {}\nfn b() {}")
+            .unwrap();
+        assert!(
+            r.feed_command(rt.lua(), &mut d, v, "set-language", &["rust".into()])
+                .unwrap()
+        );
+        set_state(&rt, v, "normal");
+        for t in ["k", "0", "v", "]", "f", "d"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        assert_eq!(view_text(&rt, v), "fn b() {}");
+    }
+
     #[tokio::test]
     async fn describe_captures_reports_groups_on_the_status_line() {
         let (rt, mut d, mut r, v) = setup();

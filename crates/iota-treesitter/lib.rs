@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use iota_core::buffer::Buffer;
 use iota_core::syntax::{EditPoint, SyntaxDrain, SyntaxEdit};
@@ -45,7 +46,7 @@ pub fn language(name: &str) -> Option<Language> {
 
 /// The bundled highlights query for a compiled-in language. Queries ride the
 /// grammar registry so a grammar/query version mismatch is a build error, not
-/// a runtime condition (docs/treesitter.md §8). `None` for unknown languages
+/// a runtime condition (docs/treesitter.md §9). `None` for unknown languages
 /// or languages that ship no highlights query — feature-testable, not an
 /// error.
 pub fn highlights_query(name: &str) -> Option<&'static str> {
@@ -164,6 +165,16 @@ pub enum ChangedLines {
 /// render, so an undrained buffer must not grow without bound.
 const CHANGED_RANGE_CAP: usize = 256;
 
+/// Mints the per-attach [`epoch`](Syntax::epoch) ids (N-3): retained node
+/// paths must never resolve against a tree from a different attach, and the
+/// buffer version cannot tell attaches apart (attaching is not an edit).
+static NEXT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// A root-descent path of raw child indices identifying one node (N-1).
+/// Meaningful only against the exact tree it was derived from — callers pair
+/// it with [`Syntax::epoch`] and the buffer version to enforce that.
+pub type NodePath = Vec<usize>;
+
 /// Per-buffer syntax state: parser, current tree, and the buffer version the
 /// tree reflects. Consumers reach a current tree only through
 /// [`sync`](Syntax::sync), so a tree never answers questions about text that
@@ -173,6 +184,7 @@ pub struct Syntax {
     parser: Parser,
     tree: Tree,
     version: u64,
+    epoch: u64,
     changed: Vec<(usize, usize)>,
     changed_all: bool,
 }
@@ -201,6 +213,7 @@ impl Syntax {
             parser,
             tree,
             version: buffer.version(),
+            epoch: NEXT_EPOCH.fetch_add(1, Ordering::Relaxed),
             changed: Vec::new(),
             changed_all: false,
         })
@@ -290,6 +303,107 @@ impl Syntax {
         chain
     }
 
+    /// The VM-unique id of this attach (N-3). A [`NodePath`] is valid only
+    /// against the `(epoch, buffer version)` pair it was derived under.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// The path of the smallest *named* node covering `[start, end]` — the
+    /// retained-handle counterpart of [`node_at`](Self::node_at).
+    pub fn path_at(&self, start: usize, end: usize) -> Option<NodePath> {
+        let node = self
+            .tree
+            .root_node()
+            .named_descendant_for_byte_range(start, end)?;
+        Some(path_of(node))
+    }
+
+    /// Resolve a path to its node's description. `None` means the path does
+    /// not exist in this tree — impossible for a path derived from this tree
+    /// under a matching epoch/version, so callers treat it as a logic error.
+    pub fn node_at_path(&self, path: &[usize]) -> Option<NodeInfo> {
+        self.resolve(path).map(info)
+    }
+
+    /// The nearest *named* ancestor's path; `None` at the root.
+    pub fn parent_path(&self, path: &[usize]) -> Option<NodePath> {
+        let mut p = path.to_vec();
+        while !p.is_empty() {
+            p.pop();
+            if self.resolve(&p)?.is_named() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    /// The raw child indices of the node's *named* children, in order. Bulk:
+    /// one call serves `child(i)`, `child_count`, and `children` alike.
+    pub fn named_child_indices(&self, path: &[usize]) -> Option<Vec<usize>> {
+        let node = self.resolve(path)?;
+        let mut cursor = node.walk();
+        let mut out = Vec::new();
+        if cursor.goto_first_child() {
+            let mut i = 0;
+            loop {
+                if cursor.node().is_named() {
+                    out.push(i);
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+                i += 1;
+            }
+        }
+        Some(out)
+    }
+
+    /// The nearest *named* sibling's path, forward or backward. `None` at the
+    /// root or when no named sibling exists in that direction.
+    pub fn sibling_path(&self, path: &[usize], forward: bool) -> Option<NodePath> {
+        let (&idx, parent) = path.split_last()?;
+        let siblings = self.named_child_indices(parent)?;
+        let found = if forward {
+            siblings.into_iter().find(|&s| s > idx)
+        } else {
+            siblings.into_iter().rev().find(|&s| s < idx)
+        }?;
+        let mut p = parent.to_vec();
+        p.push(found);
+        Some(p)
+    }
+
+    /// The path of the first child filling grammar field `field` (N-4). Field
+    /// children may be unnamed; field identity beats namedness here.
+    pub fn field_path(&self, path: &[usize], field: &str) -> Option<NodePath> {
+        let node = self.resolve(path)?;
+        let mut cursor = node.walk();
+        if !cursor.goto_first_child() {
+            return None;
+        }
+        let mut i = 0;
+        loop {
+            if cursor.field_name() == Some(field) {
+                let mut p = path.to_vec();
+                p.push(i);
+                return Some(p);
+            }
+            if !cursor.goto_next_sibling() {
+                return None;
+            }
+            i += 1;
+        }
+    }
+
+    fn resolve(&self, path: &[usize]) -> Option<tree_sitter::Node<'_>> {
+        let mut node = self.tree.root_node();
+        for &idx in path {
+            node = node.child(idx)?;
+        }
+        Some(node)
+    }
+
     /// Run `query` over the tree, returning every capture whose node
     /// intersects `range` (the whole tree when `None`), ordered by start
     /// byte. Text predicates (`#eq?` / `#match?` / `#any-of?`) are evaluated
@@ -375,6 +489,26 @@ impl<'a> TextProvider<&'a [u8]> for ChunkText<'a> {
             end: node.end_byte().min(self.0.len_bytes()),
         }
     }
+}
+
+/// The root-descent child-index path of `node`, computed by walking up to the
+/// root and locating each node among its parent's children by identity.
+fn path_of(node: tree_sitter::Node<'_>) -> NodePath {
+    let mut path = Vec::new();
+    let mut current = node;
+    while let Some(parent) = current.parent() {
+        let mut cursor = parent.walk();
+        let mut idx = 0;
+        if cursor.goto_first_child() {
+            while cursor.node().id() != current.id() && cursor.goto_next_sibling() {
+                idx += 1;
+            }
+        }
+        path.push(idx);
+        current = parent;
+    }
+    path.reverse();
+    path
 }
 
 fn info(node: tree_sitter::Node<'_>) -> NodeInfo {
@@ -713,6 +847,75 @@ mod tests {
             CompiledQuery::new("cobol", "(identifier) @id"),
             Err(Error::UnknownLanguage(_))
         ));
+    }
+
+    // ── TS-4: path-based node navigation ─────────────────────────────────
+
+    #[test]
+    fn path_at_round_trips_through_node_at_path() {
+        let (_buf, syntax) = rust_buffer("fn main() { let x = 1; }\n");
+        let path = syntax.path_at(16, 17).unwrap(); // inside `x`
+        let node = syntax.node_at_path(&path).unwrap();
+        assert_eq!(node.kind, "identifier");
+        assert_eq!(node, syntax.node_at(16, 17).unwrap());
+        // The root is the empty path.
+        assert_eq!(syntax.node_at_path(&[]).unwrap().kind, "source_file");
+    }
+
+    #[test]
+    fn parent_path_climbs_named_ancestors_to_the_root() {
+        let (_buf, syntax) = rust_buffer("fn main() { let x = 1; }\n");
+        let mut path = syntax.path_at(16, 17).unwrap();
+        let mut kinds = Vec::new();
+        loop {
+            kinds.push(syntax.node_at_path(&path).unwrap().kind);
+            match syntax.parent_path(&path) {
+                Some(p) => path = p,
+                None => break,
+            }
+        }
+        // Must match the TS-1 ancestor chain exactly.
+        let expected: Vec<&str> = syntax.ancestors_at(16, 17).iter().map(|n| n.kind).collect();
+        assert_eq!(kinds, expected);
+    }
+
+    #[test]
+    fn named_children_and_siblings_walk_in_order() {
+        let (_buf, syntax) = rust_buffer("fn a() {}\nfn b() {}\nfn c() {}\n");
+        let children = syntax.named_child_indices(&[]).unwrap();
+        assert_eq!(children.len(), 3);
+
+        let first = vec![children[0]];
+        let second = syntax.sibling_path(&first, true).unwrap();
+        let third = syntax.sibling_path(&second, true).unwrap();
+        assert_eq!(syntax.sibling_path(&third, true), None);
+        assert_eq!(syntax.sibling_path(&second, false).unwrap(), first);
+        assert_eq!(syntax.sibling_path(&[], true), None, "root has no siblings");
+
+        for path in [&first, &second, &third] {
+            assert_eq!(syntax.node_at_path(path).unwrap().kind, "function_item");
+        }
+    }
+
+    #[test]
+    fn field_path_finds_grammar_fields() {
+        let (buf, syntax) = rust_buffer("fn main() { let x = 1; }\n");
+        let func = syntax.path_at(0, 12).unwrap();
+        assert_eq!(syntax.node_at_path(&func).unwrap().kind, "function_item");
+        let name = syntax.field_path(&func, "name").unwrap();
+        let info = syntax.node_at_path(&name).unwrap();
+        assert_eq!(&buf.text()[info.start..info.end], "main");
+        let body = syntax.field_path(&func, "body").unwrap();
+        assert_eq!(syntax.node_at_path(&body).unwrap().kind, "block");
+        assert_eq!(syntax.field_path(&func, "no_such_field"), None);
+    }
+
+    #[test]
+    fn each_attach_mints_a_distinct_epoch() {
+        let mut buf = Buffer::from("fn main() {}\n");
+        let first = Syntax::new("rust", &mut buf).unwrap().epoch();
+        let second = Syntax::new("rust", &mut buf).unwrap().epoch();
+        assert_ne!(first, second);
     }
 
     #[test]
