@@ -8,6 +8,18 @@
 
 iota.cursors = iota.cursors or {}
 
+-- Walk boundaries forward from `start` to the last one at or before `limit`,
+-- so a byte column never yields a mid-codepoint offset.
+local function snap_to_boundary(buf, start, limit)
+  local pos = start
+  while pos < limit do
+    local nb = buf:next_boundary(pos)
+    if not nb or nb > limit then break end
+    pos = nb
+  end
+  return pos
+end
+
 -- Add a collapsed cursor `delta` lines from each current cursor, at the same
 -- byte column (clamped to the target line's content). v1 keeps a byte column
 -- (ASCII-exact), matching the core vertical-motion simplification, but snaps the
@@ -23,14 +35,7 @@ local function add_vertical(ctx, delta)
       local start = buf:line_to_byte(target)
       local content = buf:line_content_len(target)
       local limit = start + (col < content and col or content)
-      -- Walk boundaries forward to the last one at or before the byte column.
-      local pos = start
-      while pos < limit do
-        local nb = buf:next_boundary(pos)
-        if not nb or nb > limit then break end
-        pos = nb
-      end
-      ctx.view:add_cursor(pos)
+      ctx.view:add_cursor(snap_to_boundary(buf, start, limit))
     end
   end
 end
@@ -54,6 +59,29 @@ function iota.cursors.select_all_matches(ctx, needle)
     init = e + 1
   end
   if #sels > 0 then ctx.view:set_selections(sels) end
+end
+
+-- Decompose a rectangle into one char-wise selection per row (keymap §9.3):
+-- corners `a`/`b` are `{ line, col }` in byte-column space, cols half-open
+-- `[left, right)`, and the returned `{ anchor, head }` list (top row first) is
+-- meant to *become* the view's cursors — blockwise-ness lives entirely in this
+-- decomposition, never in a selection kind. Byte columns snap down to char
+-- boundaries (the add_below v1 simplification; both upgrade to display columns
+-- together). A row shorter than the left column yields a zero-width selection
+-- at its line end rather than being skipped, so rows stay aligned with
+-- register slots and a caret survives on every row.
+function iota.cursors.block_selections(buf, a, b)
+  local top, bot = math.min(a.line, b.line), math.max(a.line, b.line)
+  local left, right = math.min(a.col, b.col), math.max(a.col, b.col)
+  local sels = {}
+  for line = top, bot do
+    local start = buf:line_to_byte(line)
+    local content = buf:line_content_len(line)
+    local from = snap_to_boundary(buf, start, start + math.min(left, content))
+    local to = snap_to_boundary(buf, from, start + math.min(right, content))
+    sels[#sels + 1] = { anchor = from, head = to }
+  end
+  return sels
 end
 
 -- Reduce to the primary cursor (kakoune "keep primary selection").

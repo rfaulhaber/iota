@@ -99,12 +99,19 @@ end)
 
 -- ── Registers: yank / cut grab, paste (multiple-cursor-semantics.md MC-5) ────
 
+-- Block-shaped registers (keymap §9.3): a block yank/cut stores one slot per
+-- row through the neutral store like any multi-cursor grab; its *shape* is a
+-- package-private sidecar so paste can rebuild the rectangle. Refreshed on
+-- every write, so a later non-block grab clears the flag.
+local block_regs = {}  -- register name -> true when its last write was a block
+
 -- Gather each cursor's region text into the selected register (`ctx.register`,
 -- the `"x` prefix; default `"`), normalizing a line-wise grab to bare line
 -- content so paste can re-add newlines. A named grab also mirrors into `"` —
 -- vim's rule that the unnamed register always holds the last yank/cut.
 local function collect_register(ctx, regions)
   local linewise = regions[1] and regions[1].linewise or false
+  local blockwise = regions[1] and regions[1].blockwise or nil
   local slots = {}
   for i, r in ipairs(regions) do
     local s = ctx.buffer:slice(r.from, r.to)
@@ -113,8 +120,10 @@ local function collect_register(ctx, regions)
   end
   if ctx.register and ctx.register ~= '"' then
     iota.register.set(ctx.register, slots, linewise)
+    block_regs[ctx.register] = blockwise
   end
   iota.register.set('"', slots, linewise)
+  block_regs['"'] = blockwise
 end
 
 local function delete_edits(region)
@@ -129,13 +138,57 @@ iota.operator.define("delete", { after = "normal", collect = collect_register, a
 iota.operator.define("change", { after = "insert", collect = collect_register, apply = delete_edits })
 iota.operator.define("yank",   { after = "normal", collect = collect_register, apply = function() return {} end })
 
+-- The char-boundary-snapped byte offset of (line, col), clamped to the row.
+local function row_pos(buf, line, col)
+  local start = buf:line_to_byte(line)
+  local limit = start + math.min(col, buf:line_content_len(line))
+  local pos = start
+  while pos < limit do
+    local nb = buf:next_boundary(pos)
+    if not nb or nb > limit then break end
+    pos = nb
+  end
+  return pos
+end
+
+-- Paste a block-shaped register (keymap §9.3): slot j lands at (caret line +
+-- j, the caret's byte column clamped to that row) — each caret spawns the
+-- whole rectangle. Rows past end-of-buffer are appended as one newline-joined
+-- edit; short rows are not space-padded (v1). All offsets are computed against
+-- the pre-edit snapshot; the engine's batch application orders them.
+local function block_paste(ctx, slots, after)
+  local buf = ctx.buffer
+  local edits, carets = {}, {}
+  for i, cur in ipairs(ctx.view:cursors()) do
+    local at = after and (buf:next_boundary(cur.head) or cur.head) or cur.head
+    local line, col = buf:byte_to_line_col(at)
+    carets[i] = at
+    local overflow = {}
+    for j, text in ipairs(slots) do
+      local target = line + j - 1
+      if target >= buf:len_lines() then
+        overflow[#overflow + 1] = text
+      elseif #text > 0 then
+        edits[#edits + 1] = { op = "insert", at = row_pos(buf, target, col), text = text }
+      end
+    end
+    if #overflow > 0 then
+      edits[#edits + 1] =
+        { op = "insert", at = buf:len_bytes(), text = "\n" .. table.concat(overflow, "\n") }
+    end
+  end
+  ctx.view:apply_operator(edits, carets)
+end
+
 -- Paste the selected register (default `"`) at each cursor. Slot i → cursor i
 -- when counts match (MC-5), else the slots are joined. Line-wise pastes open
 -- lines below (`p`) or above (`P`); char-wise inserts after (`p`) or at (`P`)
--- the caret.
+-- the caret. A block-shaped register rebuilds its rectangle instead.
 function iota.op.paste(ctx, after)
-  local slots, linewise = iota.register.get(ctx.register or '"')
+  local name = ctx.register or '"'
+  local slots, linewise = iota.register.get(name)
   if not slots or #slots == 0 then return end
+  if block_regs[name] then return block_paste(ctx, slots, after) end
   local cursors = ctx.view:cursors()
   local edits, carets = {}, {}
   for i, cur in ipairs(cursors) do
@@ -357,6 +410,150 @@ local function rec_visual(ctx, op_name)
   end)
 end
 
+-- ── Visual-block (keymap §9.3) ──────────────────────────────────────────────
+-- A block is a cursor set, never a selection kind: the tracked rectangle is
+-- decomposed into one char-wise selection per row and those selections *are*
+-- the cursors, so operators, registers, undo, and `.` all work unchanged.
+
+local block = {}         -- view id -> { anchor = {line,col}, head = {line,col} }
+local block_insert = {}  -- view id -> true while a block change's insert session is open
+
+-- Decompose the rectangle and apply vim's inclusivity: the column under the
+-- caret is part of the block, so each row's right edge grows one char — unless
+-- the row already ends at or before it (which is what makes rows shorter than
+-- the block ragged, and short-row carets zero-width).
+local function block_sels(buf, rect)
+  local sels = iota.cursors.block_selections(buf, rect.anchor, rect.head)
+  for _, s in ipairs(sels) do
+    local line = buf:byte_to_line(s.anchor)
+    local line_end = buf:line_to_byte(line) + buf:line_content_len(line)
+    if s.head < line_end then s.head = buf:next_boundary(s.head) or s.head end
+  end
+  return sels
+end
+
+-- Rebuild the cursor set from the tracked rectangle; primary = the head row,
+-- so the caret the user is steering stays the primary.
+local function block_rebuild(ctx)
+  local rect = block[ctx.view:id()]
+  local top = math.min(rect.anchor.line, rect.head.line)
+  ctx.view:set_selections(block_sels(ctx.buffer, rect), rect.head.line - top + 1)
+end
+
+-- `h`/`l`: step the head corner by chars *on its own row* (byte columns, like
+-- the rest of the rectangle), clamped to the row.
+local function block_step_col(ctx, dir)
+  local rect = block[ctx.view:id()]
+  local buf = ctx.buffer
+  local start = buf:line_to_byte(rect.head.line)
+  local line_end = start + buf:line_content_len(rect.head.line)
+  local pos = row_pos(buf, rect.head.line, rect.head.col)
+  for _ = 1, ctx.count or 1 do
+    if dir > 0 then
+      local nb = buf:next_boundary(pos)
+      if nb and nb <= line_end then pos = nb end
+    elseif pos > start then
+      pos = buf:prev_boundary(pos) or start
+    end
+  end
+  rect.head.col = pos - start
+  block_rebuild(ctx)
+end
+
+-- `j`/`k`: move the head corner across rows, keeping its column (clamped per
+-- row at decomposition time, so the column survives crossing short rows).
+local function block_step_line(ctx, delta)
+  local rect = block[ctx.view:id()]
+  local target = rect.head.line + delta * (ctx.count or 1)
+  if target < 0 then target = 0 end
+  local last = ctx.buffer:len_lines() - 1
+  if target > last then target = last end
+  rect.head.line = target
+  block_rebuild(ctx)
+end
+
+local function block_set_col(ctx, col)
+  local rect = block[ctx.view:id()]
+  rect.head.col = col
+  block_rebuild(ctx)
+end
+
+local function block_exit(ctx)
+  block[ctx.view:id()] = nil
+  ctx.view:collapse_cursors()
+  ctx.view:collapse_selections()
+  ctx.view:set_state("normal")
+end
+
+-- `C-v`: start a rectangle at the primary caret (a multi-caret set collapses
+-- to the block — one rectangle, not one per caret).
+local function block_enter(ctx)
+  local head
+  for _, cur in ipairs(ctx.view:cursors()) do
+    if cur.primary then head = cur.head end
+  end
+  local line, col = ctx.buffer:byte_to_line_col(head)
+  block[ctx.view:id()] = {
+    anchor = { line = line, col = col },
+    head = { line = line, col = col },
+  }
+  block_rebuild(ctx)
+  ctx.view:set_state("visual-block")
+end
+
+-- The region a block verb feeds the operator: each row's selection span,
+-- tagged blockwise so collect_register records the register's shape.
+local function block_region_fn(_buf, cur)
+  return {
+    from = math.min(cur.anchor, cur.head),
+    to = math.max(cur.anchor, cur.head),
+    blockwise = true,
+  }
+end
+
+-- Block verbs: the decomposed selections are the cursors, so the operator
+-- applies per row unchanged. After delete/yank the set collapses to the
+-- block's top-left (vim's resting position); change keeps every caret for a
+-- live multi-row insert — deliberately better than vim's replicate-on-escape —
+-- and the `<esc>` that ends the session collapses it (block_insert flag).
+-- `.` records the rectangle's *dimensions* and replays a same-size block at
+-- each current caret: the blockwise analogue of §9.2's "same amount of text".
+local function rec_block(ctx, op_name)
+  local vid = ctx.view:id()
+  local rect = block[vid]
+  local height = math.abs(rect.head.line - rect.anchor.line)
+  local width = math.abs(rect.head.col - rect.anchor.col)
+  local reg = ctx.register
+  local op = iota.operator.__defs[op_name]
+  block[vid] = nil
+  begin_change_group(ctx, op_name)
+  iota.op.run(ctx, op, block_region_fn)
+  if op.after == "insert" then
+    block_insert[vid] = true
+  else
+    ctx.view:set_primary(1)
+    ctx.view:collapse_cursors()
+  end
+  if not CHANGE_OP[op_name] then return end
+  local replay = function(c)
+    if c.register == nil then c.register = reg end
+    local buf = c.buffer
+    local sels, last = {}, buf:len_lines() - 1
+    for _, cur in ipairs(c.view:cursors()) do
+      local line, col = buf:byte_to_line_col(cur.head)
+      local r = {
+        anchor = { line = line, col = col },
+        head = { line = math.min(line + height, last), col = col + width },
+      }
+      for _, s in ipairs(block_sels(buf, r)) do sels[#sels + 1] = s end
+    end
+    c.view:set_selections(sels)
+    iota.op.run(c, op, block_region_fn)
+    if op.after ~= "insert" then c.view:set_primary(1); c.view:collapse_cursors() end
+  end
+  if op.after == "insert" then begin_insert(ctx, replay) else set_last(ctx, replay) end
+end
+
 -- `i`: enter insert and open an insert-session record (no change prefix).
 -- The whole session is one undo node (vim semantics): the group opened here
 -- is released by `<esc>`.
@@ -434,6 +631,7 @@ iota.state.define("normal", {
       ctx.view:extend(targets)
       ctx.view:set_state("visual")
     end },
+    ["C-v"] = { run = function(ctx) block_enter(ctx) end },
   },
 })
 
@@ -458,6 +656,33 @@ iota.state.define("visual", {
     ["d"] = { run = function(ctx) rec_visual(ctx, "delete") end },
     ["c"] = { run = function(ctx) rec_visual(ctx, "change") end },
     ["y"] = { run = function(ctx) rec_visual(ctx, "yank") end },
+  },
+})
+
+-- Visual-block mode (keymap §9.3): motions steer the rectangle's head corner
+-- and rebuild the per-row cursor set; the verbs are the same operators applied
+-- to that set. `$` is a fixed-width block to the head row's end (rows shorter
+-- than the block are ragged incidentally; vim's per-row ragged `$` is a v1 gap).
+iota.state.define("visual-block", {
+  cursor = "block",
+  count = "prefix",
+  register = "prefix",
+  fallback = function(_ctx) end,
+  keymaps = {
+    ["<esc>"] = { run = function(ctx) block_exit(ctx) end },
+    ["C-v"]   = { run = function(ctx) block_exit(ctx) end },
+    ["h"] = { run = function(ctx) block_step_col(ctx, -1) end },
+    ["l"] = { run = function(ctx) block_step_col(ctx, 1) end },
+    ["j"] = { run = function(ctx) block_step_line(ctx, 1) end },
+    ["k"] = { run = function(ctx) block_step_line(ctx, -1) end },
+    ["0"] = { run = function(ctx) block_set_col(ctx, 0) end },
+    ["$"] = { run = function(ctx)
+      local rect = block[ctx.view:id()]
+      block_set_col(ctx, ctx.buffer:line_content_len(rect.head.line))
+    end },
+    ["d"] = { run = function(ctx) rec_block(ctx, "delete") end },
+    ["c"] = { run = function(ctx) rec_block(ctx, "change") end },
+    ["y"] = { run = function(ctx) rec_block(ctx, "yank") end },
   },
 })
 
@@ -489,5 +714,13 @@ iota.state.define("operator-pending", {
 iota.keymap.base["<esc>"] = { run = function(ctx)
   finish_insert(ctx)
   ctx.view:end_undo_group()
+  -- A block change's live multi-row insert ends here: collapse to the top
+  -- caret, restoring vim's single-cursor exit (§9.3).
+  local vid = ctx.view:id()
+  if block_insert[vid] then
+    block_insert[vid] = nil
+    ctx.view:set_primary(1)
+    ctx.view:collapse_cursors()
+  end
   ctx.view:set_state("normal")
 end }

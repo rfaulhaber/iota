@@ -296,8 +296,13 @@ and even then behind the §10 threshold.
   `:collapse_selections`). Still open: `cursor per line in selection`, and a Rust
   regex-search primitive (`select_all_matches` is a pure-Lua plain-text scan for
   now).
-- **BlockWise** (rectangular) editing semantics — `kind = BlockWise` exists in
-  the model but its insert/delete behaviour is unspecified; deferred.
+- **BlockWise** (rectangular) editing semantics — resolved **Slice D-5,
+  2026-07-06** (keymap §9.3): a block is *decomposed into one char-wise
+  selection per row*, and those selections are the view's cursors — the
+  multiple-cursor thesis applied to its motivating case, so operators,
+  slotwise registers, undo, and rendering all work unchanged. `kind =
+  BlockWise` stays reserved but no cursor carries it; the visual-block state
+  machine is vim-package policy over a neutral `block_selections` decomposer.
 - **`.` repeat** — landed in **Slice C-3b** (vim package): a `replay(ctx)`
   closure replayed per *current* cursor (so `.` fans out to every caret). Insert
   text is **accumulated as typed** during the session (position-independent, so a

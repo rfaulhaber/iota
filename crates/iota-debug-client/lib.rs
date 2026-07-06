@@ -157,6 +157,24 @@ fn interpret(line: &str) -> Action {
             ),
             None => Action::Unknown("key (needs an argument)".to_owned()),
         },
+        // `:ctrl v` — a ctrl-modified character (the server tokenizes it as
+        // `C-v`), since `:key` has no modifier syntax.
+        "ctrl" => match parts.next().and_then(|arg| {
+            let mut chars = arg.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => Some(c),
+                _ => None,
+            }
+        }) {
+            Some(c) => Action::Key(KeyEvent::new(
+                KeyCode::Char(c),
+                Modifiers {
+                    ctrl: true,
+                    ..Modifiers::NONE
+                },
+            )),
+            None => Action::Unknown("ctrl (needs one character)".to_owned()),
+        },
         other => Action::Unknown(other.to_owned()),
     }
 }
@@ -219,6 +237,7 @@ fn write_help<W: Write>(output: &mut W) -> io::Result<()> {
     writeln!(output, "  :bs :del :enter move/edit by key")?;
     writeln!(output, "  :esc            send Escape (e.g. to enter normal mode)")?;
     writeln!(output, "  :key <chars>    send each char as a key (e.g. :key dd, :key 3l)")?;
+    writeln!(output, "  :ctrl <char>    send a ctrl-modified key (e.g. :ctrl v)")?;
     Ok(())
 }
 

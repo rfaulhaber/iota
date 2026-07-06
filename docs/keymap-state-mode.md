@@ -342,6 +342,84 @@ apply to the selection, then record with the extent-based region builder —
 so visual `c` melds with its insert session and replays as one undo node,
 and yank stays excluded (`record_change` already filters non-changes).
 
+### 9.3 Blockwise (visual-block) editing (Slice D-5 design)
+
+**Decision: a block is a cursor set, not a selection kind.** A rectangle over
+rows *r₁..r₂* and columns *c₁..c₂* is decomposed into one char-wise selection
+per row, and those selections simply *are* the view's cursors. Nothing else
+in the system learns about rectangles: the operator framework applies per
+cursor (§9), the register stores one slot per cursor (MC-5) so a block yank
+is N row-slots, undo restores the whole set as one node, and the renderer
+paints N ordinary selections. This is the multiple-cursor thesis applied to
+its original motivating case — vim's visual-block *is* a 1998 workaround for
+not having multiple cursors, and kakoune/helix dropped the mode for exactly
+this reason. `CursorKind::BlockWise` (DESIGN §3.1) stays reserved but
+unused: wiring a kind through operators, registers, protocol, and rendering
+would special-case every consumer to reconstruct what the decomposition
+gives them for free. If a future need for a single-cursor rectangle
+representation appears (e.g. a live drag-rectangle render hint), the kind is
+where it goes; until then no cursor carries it.
+
+**The neutral tool** (`runtime/core/cursors.lua`):
+`iota.cursors.block_selections(buf, a, b)` maps two corners — `{ line, col }`
+in **byte-column** space — to a list of `{ anchor, head }` selections, one
+per row, cols half-open `[left, right)`. Byte columns snapped down to char
+boundaries are the same v1 simplification as `add_below`/`add_above` and the
+core's vertical motion; they upgrade to display columns together. A row
+shorter than the left column contributes a **zero-width selection at its
+line end** rather than being skipped: rows stay aligned with register slots,
+the caret survives live resize, and a block change inserts on every row.
+(vim instead skips short rows — a deliberate divergence, revisited with
+display columns.) The tool is paradigm-neutral: an emacs package's
+`C-x r`-style rectangle commands and a kakoune column-select build on the
+same decomposition; only the *state machine* below is vim policy.
+
+**The vim `visual-block` state.** `C-v` from normal records a per-view
+rectangle `{ anchor = {line,col}, head = {line,col} }` (both corners at the
+caret) in a package-private table. Motions (`h/l/j/k/0/$`, counted) move the
+head corner and rebuild the cursor set via the tool — right edge = max col
+plus one char, the same package-owned inclusivity as `v` (§13.2); primary =
+the head row so the caret reads correctly. `$` sets the head column to the
+head row's line length — a *fixed-width* block, not vim's ragged
+to-end-of-each-line block (v1 gap; clamping makes shorter rows ragged
+incidentally). `<esc>`/`C-v` collapse to the primary and return to normal.
+
+**Verbs** `d`/`c`/`y` are `apply_selection` unchanged — the decomposed
+selections are the cursors. Policy around them:
+
+- after `d`/`y`, collapse to a single caret at the block's top-left (vim's
+  resting position); a bare multi-caret residue would make the next command
+  fan out surprisingly for a vim user.
+- `c` keeps all carets through the insert session — a live multi-row insert,
+  deliberately better than vim's type-on-first-row-replicate-on-`<esc>` —
+  and the package `<esc>` handler collapses to the top caret when the
+  session was block-born (a per-view flag), restoring vim's single-cursor
+  exit.
+- the register write marks the block **shape in a package-private sidecar**
+  (register name → blockwise flag), refreshed on every `collect`; the
+  neutral store's `linewise` flag is untouched. If a second package needs
+  shapes, the flag graduates into the store as a proper
+  charwise/linewise/blockwise field — not before.
+
+**Block paste.** `p`/`P` on a block-shaped register inserts slot *j* at
+(caret line + *j*, caret byte-column clamped to that row), one edit per row
+against the pre-edit snapshot (the engine's reverse-positional application
+handles ordering); rows past end-of-buffer are appended as a single
+newline-joined edit. No short-row space padding (vim pads to the block
+column; v1 gap). Each caret spawns the whole rectangle — the multi-cursor
+generalization of vim's single-cursor paste.
+
+**`.`-repeat** records the rectangle's *dimensions* (height × width in
+byte-cols) plus the register; replay re-decomposes a same-size rectangle at
+each current caret (`set_selections`, then run the operator), the blockwise
+analogue of §9.2's "same amount of text". A block change defers through the
+insert session exactly like `rec_motion`, so the replayed insert lands on
+every replayed row.
+
+Out of scope for v1 (documented gaps): `I`/`A` block insert/append, `o`
+corner swap, ragged `$` blocks, paste space-padding, `v`↔`C-v` mode
+switching, and a count on `C-v` itself.
+
 ## 10. Modes (§8.3)
 
 `iota.mode.define(name, { category, activate, settings, keybindings, hooks })`.
@@ -578,6 +656,7 @@ defaults?*
 | key sequences / prefixes | leader | `C-x C-s` | space-menu | trie keymaps | ✅ |
 | verb/object **order** | verb→object | — | **object→verb** | order is package policy; engine is agnostic (operator-pending is a vim-package state) | ✅ |
 | selections | visual | mark/region | **first-class multi** | cursors = `(anchor,head)` marks, N per view; `set_selections`/`extend`/`collapse_selections` + `apply_selection`; half-open, package owns inclusivity | ✅ (C-3a) |
+| column / block edit | `C-v` | `C-x r` rectangles | multi-cursor native | neutral `block_selections` decomposer (core cursors) — a block *is* a cursor set; the visual-block state machine is vim policy | ✅ (D-5) |
 | numeric argument | digits | `C-u` | digits | per-state digit count (`count="prefix"`, opt-in); `C-u` is a package command over per-view state | ✅ overridable |
 | prefix timeout | flush on expiry | **never** | — | per-state `timeout = <ms> | false` | ✅ (fixed) |
 | registers | `"x` | kill-ring / `C-x r` | `"x` | store: neutral core (C-2); selection: per-state `register = "prefix"` rule → `ctx.register`, meaning is package policy | ✅ (D-4) |

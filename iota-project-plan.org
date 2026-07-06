@@ -50,8 +50,9 @@ byte offsets* (DECIDED 2026-06-28: refactor the core to byte offsets).
   D7 dispatch=, baseline =insert=/=normal= states + a =ViewHandle= editing
   surface in =iota-lua=, and the hardcoded =dispatch.rs= is *deleted*. Keymap
   Slices B (trie/counts/timeout), C (operators/registers/selections/repeat),
-  D-1 (=E_STALE=, 2026-07-02), D-2 (undo boundary policy, 2026-07-03), and
-  D-4 (named registers + visual =.=-repeat, 2026-07-05) are done, as is the
+  D-1 (=E_STALE=, 2026-07-02), D-2 (undo boundary policy, 2026-07-03),
+  D-4 (named registers + visual =.=-repeat, 2026-07-05), and D-5 (visual-block
+  via multi-cursor decomposition, 2026-07-06) are done, as is the
   Lua error convention (D8). D6 and D7 are fully resolved.
 - MISSING: =ClientConn= / socket transport (deferred to Phase 4). Damaged-line
   =ViewDelta= emission and the golden-message corpus landed 2026-07-03
@@ -147,9 +148,27 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     captured as a char count, replayed as =[head, head+extent)= per cursor;
     visual =c= melds with its insert session. Uppercase append and
     count-multiplication around the prefix (=3"a2dd=) are v1 gaps.
-17. NEXT: BlockWise (visual-block) editing — or step out of the keymap
-    track: Phase 2 tree-sitter, or the socket transport (Phase 4
-    pull-forward).
+17. [DONE 2026-07-06] BlockWise (visual-block) editing (keymap Slice D-5):
+    a block is a *cursor set*, never a selection kind — the neutral
+    =iota.cursors.block_selections= decomposer (core cursors toolkit) maps a
+    =(line, byte-col)= rectangle to one char-wise selection per row (short
+    rows keep a zero-width caret at line end so rows stay slot-aligned), and
+    the vim package's =visual-block= state (=C-v=, =h/l/j/k/0/$= steering a
+    tracked head corner) makes those selections the view's cursors. Verbs
+    =d=/=c=/=y= are the existing operators applied per row; regions carry a
+    =blockwise= tag so the register's shape lands in a package-private
+    sidecar, and paste rebuilds the rectangle (slot j at caret line + j,
+    same clamped column; past-EOF rows append; no space padding). Block =c=
+    is a *live* multi-row insert (better than vim's replicate-on-escape),
+    collapsed to one caret when =<esc>= ends the session; =.= records the
+    rectangle's dimensions and replays a same-size block at each caret.
+    Zero engine changes — =CursorKind::BlockWise= stays reserved and unused.
+    The debug client grew =:ctrl <char>= (ctrl keys were unreachable). v1
+    gaps: =I=/=A= block insert/append, =o= corner swap, ragged =$=, paste
+    padding, =v=↔=C-v= switching.
+18. NEXT: step out of the keymap track — Phase 2 tree-sitter, or the socket
+    transport (Phase 4 pull-forward). (The keymap layer now covers the §13.2
+    sufficiency audit's editing rows end to end.)
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

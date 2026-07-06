@@ -1638,4 +1638,185 @@ mod tests {
         key(&mut r, &rt, &mut d, v, "\"");
         assert_eq!(view_text(&rt, v), "\"");
     }
+
+    // ── Slice D-5: blockwise (visual-block) editing ─────────────────────────
+
+    fn cursor_count(runtime: &LuaRuntime, view: ViewId) -> usize {
+        let editor = runtime.lua().app_data_ref::<Editor>().unwrap();
+        editor.view(view).unwrap().cursor_count()
+    }
+
+    #[tokio::test]
+    async fn block_delete_removes_the_rectangle() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abcd\nefgh\nijkl").unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["k", "k", "0", "C-v", "l", "j", "j"] {
+            key(&mut r, &rt, &mut d, v, t); // cols 0-1 × rows 0-2
+        }
+        key(&mut r, &rt, &mut d, v, "d");
+        assert_eq!(view_text(&rt, v), "cd\ngh\nkl");
+        // The set collapses to a single caret at the block's top-left.
+        assert_eq!(cursor_count(&rt, v), 1);
+        // The whole rectangle is one undo node.
+        key(&mut r, &rt, &mut d, v, "u");
+        assert_eq!(view_text(&rt, v), "abcd\nefgh\nijkl");
+    }
+
+    #[tokio::test]
+    async fn block_yank_then_paste_rebuilds_the_rectangle() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abcd\nefgh").unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["k", "0", "C-v", "l", "j", "y"] {
+            key(&mut r, &rt, &mut d, v, t); // yank block "ab" / "ef"
+        }
+        key(&mut r, &rt, &mut d, v, "l");
+        key(&mut r, &rt, &mut d, v, "l");
+        key(&mut r, &rt, &mut d, v, "P"); // slot j at (line + j, same column)
+        assert_eq!(view_text(&rt, v), "ababcd\nefefgh");
+    }
+
+    #[tokio::test]
+    async fn block_change_live_inserts_on_every_row_and_collapses_on_escape() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abc\ndef").unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["k", "0", "C-v", "j", "c"] {
+            key(&mut r, &rt, &mut d, v, t); // change col 0 on both rows
+        }
+        key(&mut r, &rt, &mut d, v, "X");
+        // Live multi-row insert: every row already shows the typed text.
+        assert_eq!(view_text(&rt, v), "Xbc\nXef");
+        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        assert_eq!(cursor_count(&rt, v), 1);
+    }
+
+    #[tokio::test]
+    async fn block_short_rows_contribute_a_zero_width_caret() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abcd\nx\nijkl").unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["k", "k", "0", "l", "l", "C-v", "l", "j", "j"] {
+            key(&mut r, &rt, &mut d, v, t); // cols 2-3; row "x" is shorter
+        }
+        key(&mut r, &rt, &mut d, v, "d");
+        assert_eq!(view_text(&rt, v), "ab\nx\nij");
+    }
+
+    #[tokio::test]
+    async fn block_paste_slots_stay_row_aligned_over_short_rows() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abcd\nx\nijkl").unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["k", "k", "0", "l", "l", "C-v", "l", "j", "j", "y"] {
+            key(&mut r, &rt, &mut d, v, t); // slots "cd" / "" / "kl"
+        }
+        key(&mut r, &rt, &mut d, v, "P");
+        // The empty middle slot keeps row 2's slot on row 2.
+        assert_eq!(view_text(&rt, v), "abcdcd\nx\nijklkl");
+    }
+
+    #[tokio::test]
+    async fn block_paste_appends_rows_past_end_of_buffer() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "ab\ncd").unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["k", "0", "C-v", "l", "j", "y"] {
+            key(&mut r, &rt, &mut d, v, t); // yank block "ab" / "cd"
+        }
+        key(&mut r, &rt, &mut d, v, "j"); // caret to the last row
+        key(&mut r, &rt, &mut d, v, "P");
+        assert_eq!(view_text(&rt, v), "ab\nabcd\ncd");
+    }
+
+    #[tokio::test]
+    async fn block_delete_dot_repeats_at_the_caret() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abcd\nefgh\nijkl\nmnop").unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["k", "k", "k", "0", "C-v", "l", "j", "d"] {
+            key(&mut r, &rt, &mut d, v, t); // delete cols 0-1 × rows 0-1
+        }
+        assert_eq!(view_text(&rt, v), "cd\ngh\nijkl\nmnop");
+        key(&mut r, &rt, &mut d, v, "j");
+        key(&mut r, &rt, &mut d, v, "j");
+        key(&mut r, &rt, &mut d, v, "."); // same-size block at the caret
+        assert_eq!(view_text(&rt, v), "cd\ngh\nkl\nop");
+    }
+
+    #[tokio::test]
+    async fn block_change_dot_repeats_the_block_insert() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "ab\ncd\nef\ngh").unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["k", "k", "k", "0", "C-v", "j", "c"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        key(&mut r, &rt, &mut d, v, "X");
+        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        assert_eq!(view_text(&rt, v), "Xb\nXd\nef\ngh");
+        for t in ["j", "j", "0"] {
+            key(&mut r, &rt, &mut d, v, t); // caret to row 2, col 0
+        }
+        key(&mut r, &rt, &mut d, v, ".");
+        assert_eq!(view_text(&rt, v), "Xb\nXd\nXf\nXh");
+    }
+
+    #[tokio::test]
+    async fn block_dollar_extends_to_the_head_rows_end() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abcdef\nabc\nabcdef").unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["k", "k", "0", "l", "C-v", "j", "j", "$"] {
+            key(&mut r, &rt, &mut d, v, t); // col 1 → head row's end
+        }
+        key(&mut r, &rt, &mut d, v, "d");
+        // Rows shorter than the block are ragged (clamped at their own end).
+        assert_eq!(view_text(&rt, v), "a\na\na");
+    }
+
+    #[tokio::test]
+    async fn block_register_prefix_selects_a_named_register() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "ab\ncd").unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["k", "0", "C-v", "j", "\"", "a", "y"] {
+            key(&mut r, &rt, &mut d, v, t); // register a = block "a" / "c"
+        }
+        key(&mut r, &rt, &mut d, v, "l");
+        for t in ["\"", "a", "P"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        assert_eq!(view_text(&rt, v), "aab\nccd");
+    }
+
+    #[tokio::test]
+    async fn block_escape_collapses_to_one_cursor() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "ab\ncd").unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["k", "0", "C-v", "j", "l"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        assert_eq!(cursor_count(&rt, v), 2);
+        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        assert_eq!(cursor_count(&rt, v), 1);
+        // Normal mode works after exit (caret rests on the head row).
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "x");
+        assert_eq!(view_text(&rt, v), "ab\nd");
+    }
+
+    #[tokio::test]
+    async fn block_selections_never_split_multibyte_chars() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "αβ\nγδ").unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["k", "0", "C-v", "l", "j"] {
+            key(&mut r, &rt, &mut d, v, t); // both 2-byte cols on both rows
+        }
+        key(&mut r, &rt, &mut d, v, "d");
+        assert_eq!(view_text(&rt, v), "\n");
+    }
 }
