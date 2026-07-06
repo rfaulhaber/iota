@@ -54,6 +54,13 @@ pub trait TextStore: Debug + Send + Sync {
 
     /// Whether `byte` lies on a UTF-8 character boundary (or at the end).
     fn is_char_boundary(&self, byte: usize) -> bool;
+
+    /// The contiguous text chunk containing byte offset `byte`, with the
+    /// chunk's starting byte offset. `byte == len_bytes()` is valid and may
+    /// yield an offset placing it at the chunk's end. Backends choose their
+    /// own chunk granularity (a rope returns its leaves); consumers must only
+    /// assume chunks tile the text in order.
+    fn chunk_at_byte(&self, byte: usize) -> (&str, usize);
 }
 
 /// A [`TextStore`] backed by a [`ropey::Rope`].
@@ -124,6 +131,11 @@ impl TextStore for RopeyStore {
         // was itself a boundary.
         byte <= self.rope.len_bytes()
             && self.rope.char_to_byte(self.rope.byte_to_char(byte)) == byte
+    }
+
+    fn chunk_at_byte(&self, byte: usize) -> (&str, usize) {
+        let (chunk, start, _, _) = self.rope.chunk_at_byte(byte);
+        (chunk, start)
     }
 }
 

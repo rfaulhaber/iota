@@ -1,0 +1,154 @@
+# Tree-sitter Integration — Design
+
+> Expands the `DESIGN.md` §12 sketch into an implementable design. Written
+> 2026-07-06, ahead of Slice TS-1 (a Phase 6 pull-forward, like D-3 was for
+> rendering). Where this document and `DESIGN.md` §12 disagree, this one wins;
+> §12 stays as the summary.
+
+## 1. Goals and constraints
+
+Tree-sitter is a first-class citizen (CLAUDE.md goal 4): the syntax tree is
+the primary model for understanding code structure. The constraints that
+shape everything below:
+
+- **Rust owns parsing and queries; Lua owns policy.** Query *compilation and
+  execution* are Rust; Lua supplies query sources and consumes capture
+  results in bulk — never per-node boundary crossings on hot paths.
+- **The tree must never disagree with the text.** Stale highlights for a
+  frame are acceptable; a tree that answers structural questions about text
+  that no longer exists is not (DESIGN §12).
+- **One mutation path.** Damage tracking (D-3) proved the shape: every
+  consumer that reacts to edits derives its work from the buffer's single
+  mutation path (`Buffer::apply` and undo/redo replay share it). The syntax
+  layer must ride the same seam — no second bookkeeping path to drift.
+- **Paradigm-neutral.** Structural *navigation and text objects* built on
+  the tree are package policy; the tree, queries, and span tables are
+  neutral engine/toolbox layers (keymap-state-mode.md §13.1).
+
+## 2. Ownership and data model
+
+```
+iota-core          Buffer accumulates SyntaxEdit records (like Damage);
+                   knows nothing about tree-sitter.
+iota-treesitter    Language registry (compiled-in grammars) + Syntax:
+                   parser, current tree, and the buffer version it reflects.
+                   Depends on iota-core (Buffer text access, SyntaxEdit);
+                   nothing depends on it except iota-lua.
+iota-lua           SyntaxStore app-data: BufferId → Syntax. The Lua surface
+                   (buffer:set_language / :language / :syntax_node_at).
+runtime/core       Introspection commands (describe-node, set-language) —
+                   neutral tools, not policy.
+```
+
+The tree lives *outside* the buffer: `iota-core` stays grammar-free, the
+protocol never sees a tree, and a buffer without an attached language pays
+only the (bounded) edit log.
+
+**Grammars are compiled in** (v1: `rust`, `lua` — the two languages iota
+itself is written in, so dogfooding exercises both). A dynamic grammar
+loader (`.so`/`.wasm`) is explicitly out of scope until post-1.0; adding a
+compiled-in language is a registry entry plus a Cargo dependency.
+
+## 3. The edit stream: `SyntaxEdit`
+
+Tree-sitter's `Tree::edit` needs byte offsets *and* `(row, byte-col)` points
+for the edit's start, old end, and new end. Points are only cheaply
+computable **at mutation time**: the start point must be resolved against
+the store as it was when that individual change applied. So the buffer
+records a `SyntaxEdit` per change on the single mutation path, exactly where
+damage is recorded, and the syntax layer drains them:
+
+- `start` is resolved against the pre-change store (`byte_to_line` +
+  `line_to_byte`, byte columns — the same space tree-sitter uses).
+- Both *end* points are derived from the change's own text (`Edit` carries
+  the inserted or deleted text): advance the start point over the text's
+  newlines. No post-hoc store queries, no second traversal.
+
+`Buffer::take_syntax_edits()` drains the accumulated log in application
+order. The log is **bounded**: past a cap (`SYNTAX_EDIT_CAP`) it stops
+recording and marks itself overflowed; a drain that reports overflow tells
+the consumer to reparse from scratch instead of replaying edits. This keeps
+buffers with no syntax consumer at O(cap) memory forever, and makes "ten
+thousand edits accumulated while detached" a full reparse rather than ten
+thousand `Tree::edit` calls.
+
+Undo/redo replay flows through the same path, so the tree tracks history
+traversal with no special-casing.
+
+## 4. Sync model: lazy, synchronous, version-stamped (v1)
+
+`Syntax` carries the buffer version its tree reflects. Any syntax query
+first calls `sync(buffer)`: drain the edit log, apply `Tree::edit` for each
+record (or discard the tree on overflow), and reparse incrementally with the
+old tree as the seed, reading text through the store's chunk iterator
+(zero-copy; the `TextStore` trait grows `chunk_at_byte`, which a CRDT
+backend can also satisfy). After `sync`, tree version == buffer version —
+consumers never see a stale tree.
+
+**This is a pull-forward simplification, stated plainly:** v1 parses
+synchronously on the interactive path. Incremental reparses after keystroke
+edits are sub-millisecond; the cost that can blow the budget is the *first*
+parse (attach) of a large file. The DESIGN §12 background path — parse
+against a snapshot in the background domain, hand the tree across on a
+version-stamped channel, render from the last good tree — is the Phase 4/5
+design once the server loop is async. The API shape is built for it now:
+trees are version-stamped, the edit log drains incrementally, and no
+consumer assumes the tree is current except through `sync`. Moving `sync`
+off-thread changes its call site, not its callers.
+
+Highlighting (TS-3) adds the one consumer where stale-but-fast beats
+current-but-blocking; that is where the last-good-tree render rule lands.
+
+## 5. Lua surface
+
+Per the boundary conventions (DESIGN §9): opaque handles, bulk results,
+byte offsets.
+
+**TS-1 (this slice):**
+
+- `buffer:set_language(name)` — attach a grammar and parse; raises on an
+  unknown language (programmer error). `buffer:set_language(nil)` detaches.
+- `buffer:language()` → language name or `nil`.
+- `buffer:syntax_node_at(from[, to])` → `{ kind, from, to, named }` for the
+  smallest named node covering the byte range, or `nil` when no language is
+  attached (feature-testable state, not an error). Plain table, computed
+  fresh per call: **no retained node handles in TS-1**, so there is nothing
+  to go stale when the tree is replaced. `ancestors = true` in an options
+  table returns the node plus its named ancestor chain (innermost first) —
+  one crossing, bulk result.
+
+Language *detection* (extension → language) is policy and belongs to the
+mode/hook layer (Phase 3); until then attachment is explicit. The core
+library ships two neutral introspection commands — `set-language <name>`
+and `describe-node` (status-line report of the node chain at the caret,
+emacs `treesit-inspect` / vim `:InspectTree` lineage) — so any client can
+exercise the tree through `ExecuteCommand` without bindings.
+
+**Later slices:** retained node/cursor userdata for navigation (TS-4) must
+carry the tree version and raise `E_STALE`-style on use after the buffer
+advanced — same discipline as raw offsets across yields (D-1). Queries
+(TS-2) compile once per (language, source) and return bulk capture lists.
+
+## 6. Slice plan
+
+| Slice | Scope | Verification |
+|-------|-------|--------------|
+| **TS-1** (this) | `SyntaxEdit` log on the mutation path + `chunk_at_byte`; `iota-treesitter` crate (registry: rust, lua; `Syntax`: attach/sync/node_at); `SyntaxStore` + buffer Lua surface; core introspection commands; debug-client `:cmd`. | Incremental-vs-fresh equivalence under random edit batches (property test); point-arithmetic unit tests (multi-line, multibyte); undo/redo tree consistency; overflow → reparse; Lua-level node_at integration tests; live `describe-node` smoke. |
+| **TS-2** | Query compilation/execution; bulk captures to Lua; capture-name → group mapping table (policy in Lua). | Highlights query over both grammars; capture offsets verified against known sources. |
+| **TS-3** | Per-line span tables versioned by buffer version; damage-driven recompute; protocol styled-span extension; debug client ANSI render. | Span table matches damage; golden-message additions; visible highlighting. |
+| **TS-4** | Tree cursor userdata (version-checked); structural motions/text objects as package policy over it. | E_STALE on stale node use; vim `]f`-style motions; ts text objects. |
+| **TS-5** | Indentation queries; language modes once hooks exist (Phase 3). | Indent tests per language. |
+
+## 7. Open decisions / deferred
+
+- **Injections** (markdown → code fences, etc.): tree-sitter's injection
+  queries imply multiple trees per buffer. Deferred to TS-3+; the
+  `Syntax`-per-buffer model generalizes to a small forest keyed by injection
+  range without changing the buffer-side seam.
+- **Parse cancellation/budget**: irrelevant while sync is synchronous;
+  becomes the progress-callback + cancellation-token pattern (CLAUDE.md
+  handoff rules) when parsing moves to the background domain.
+- **Grammar versioning**: compiled-in grammars pin their versions in
+  `Cargo.lock`; a mismatch between grammar and bundled queries is a build
+  error, not a runtime condition. Revisit with dynamic loading.
+- **`describe-node` output shape** is debug-grade, not a stability surface.

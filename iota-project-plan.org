@@ -53,7 +53,10 @@ byte offsets* (DECIDED 2026-06-28: refactor the core to byte offsets).
   D-1 (=E_STALE=, 2026-07-02), D-2 (undo boundary policy, 2026-07-03),
   D-4 (named registers + visual =.=-repeat, 2026-07-05), and D-5 (visual-block
   via multi-cursor decomposition, 2026-07-06) are done, as is the
-  Lua error convention (D8). D6 and D7 are fully resolved.
+  Lua error convention (D8). D6 and D7 are fully resolved. The tree-sitter
+  foundation (Slice TS-1, Phase 6 pull-forward) landed 2026-07-06:
+  =iota-treesitter= crate, incremental parse off the buffer's =SyntaxEdit=
+  log, rust/lua grammars, =buffer:syntax_node_at= (=docs/treesitter.md=).
 - MISSING: =ClientConn= / socket transport (deferred to Phase 4). Damaged-line
   =ViewDelta= emission and the golden-message corpus landed 2026-07-03
   (Slice D-3).
@@ -166,9 +169,30 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     The debug client grew =:ctrl <char>= (ctrl keys were unreachable). v1
     gaps: =I=/=A= block insert/append, =o= corner swap, ragged =$=, paste
     padding, =v=↔=C-v= switching.
-18. NEXT: step out of the keymap track — Phase 2 tree-sitter, or the socket
-    transport (Phase 4 pull-forward). (The keymap layer now covers the §13.2
-    sufficiency audit's editing rows end to end.)
+18. [DONE 2026-07-06] tree-sitter foundation (Slice TS-1, a Phase 6
+    pull-forward; design: =docs/treesitter.md=): the buffer records a
+    *bounded* =SyntaxEdit= log (byte spans + (row, byte-col) points, resolved
+    at mutation time next to damage tracking; overflow past 512 records →
+    reparse-from-scratch signal) drained via =take_syntax_edits=; the
+    =TextStore= trait grew =chunk_at_byte= so the parser streams rope chunks
+    zero-copy. New =iota-treesitter= crate: compiled-in grammar registry
+    (rust, lua) and a per-buffer =Syntax= (parser + tree + reflected buffer
+    version) with lazy synchronous =sync= — incremental reparse seeded by the
+    old tree, verified by an incremental-vs-fresh s-expression equivalence
+    test under a 200-edit storm, plus undo/redo and overflow paths. Lua
+    surface (=SyntaxStore= app-data; take/put so Editor and store borrows
+    never overlap): =buffer:set_language= / =:language= /
+    =:syntax_node_at(from[, to][, {ancestors=true}])= returning plain tables
+    (no retained node handles — nothing to go stale). Neutral core commands
+    =set-language= / =describe-node=; debug client grew =:cmd <name> [args]=.
+    Live smoke: =describe-node= over the protocol shows
+    =identifier > let_declaration > block > function_item > source_file=,
+    tracking live edits. Deferred (treesitter.md §6): TS-2 queries, TS-3
+    highlight spans + protocol, TS-4 version-checked node cursors +
+    structural motions, TS-5 indentation; background-domain parsing waits for
+    the async server loop (Phase 4/5).
+19. NEXT: TS-2 (query execution + bulk captures — the prerequisite for
+    highlighting), or the socket transport (Phase 4 pull-forward).
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
@@ -367,10 +391,16 @@ pre-authorized dispatch contingencies — before more features stack on top.
 :CUMULATIVE: ~18 months
 :END:
 
-Per =DESIGN.md= §12: incremental parsing off the =AppliedEdits= stream;
-query execution in Rust; highlighting as background-domain span tables;
-structural navigation and ts text objects; indentation; language modes for
-Rust, Python, Lua, JavaScript, Markdown.
+Per =docs/treesitter.md= (expands =DESIGN.md= §12): incremental parsing off
+the buffer's =SyntaxEdit= log; query execution in Rust; highlighting as
+background-domain span tables; structural navigation and ts text objects;
+indentation; language modes for Rust, Python, Lua, JavaScript, Markdown.
+
+The foundation slice (TS-1: crate, edit stream, incremental sync, rust/lua
+grammars, node introspection surface) was pulled forward and landed
+2026-07-06 — see step 18 in the Phase 1 status list. Remaining here:
+TS-2 queries, TS-3 highlighting, TS-4 navigation/text objects, TS-5
+indentation, additional grammars.
 
 ** Phase 7: Search and Replace
 :PROPERTIES:

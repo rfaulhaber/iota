@@ -51,6 +51,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.load(CORE_KEYMAP).exec()?;
     lua.load(CORE_OPERATOR).exec()?;
     lua.load(CORE_CURSORS).exec()?;
+    lua.load(CORE_SYNTAX).exec()?;
     lua.load(BASE).exec()?;
     Ok(())
 }
@@ -491,6 +492,7 @@ fn command_def(lua: &Lua, name: &str) -> mlua::Result<Option<Function>> {
 const CORE_KEYMAP: &str = include_str!("../../runtime/core/keymap.lua");
 const CORE_OPERATOR: &str = include_str!("../../runtime/core/operator.lua");
 const CORE_CURSORS: &str = include_str!("../../runtime/core/cursors.lua");
+const CORE_SYNTAX: &str = include_str!("../../runtime/core/syntax.lua");
 const BASE: &str = include_str!("../../runtime/base/init.lua");
 const VIM: &str = include_str!("../../runtime/vim/init.lua");
 
@@ -1818,5 +1820,119 @@ mod tests {
         }
         key(&mut r, &rt, &mut d, v, "d");
         assert_eq!(view_text(&rt, v), "\n");
+    }
+
+    // ── Slice TS-1: tree-sitter foundation (docs/treesitter.md) ─────────────
+
+    #[tokio::test]
+    async fn syntax_node_at_reports_structure_through_lua() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "fn main() { let x = 1; }")
+            .unwrap();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("probe", function(ctx)
+                 ctx.buffer:set_language("rust")
+                 PROBE_LANG = ctx.buffer:language()
+                 PROBE_KIND = ctx.buffer:syntax_node_at(16, 17).kind
+                 local chain = ctx.buffer:syntax_node_at(16, 17, { ancestors = true })
+                 PROBE_ROOT = chain[#chain].kind
+               end)"#,
+        );
+        assert!(r.feed_command(rt.lua(), &mut d, v, "probe", &[]).unwrap());
+        assert_eq!(rt.eval::<String>("PROBE_LANG").unwrap(), "rust");
+        assert_eq!(rt.eval::<String>("PROBE_KIND").unwrap(), "identifier");
+        assert_eq!(rt.eval::<String>("PROBE_ROOT").unwrap(), "source_file");
+    }
+
+    #[tokio::test]
+    async fn syntax_tree_follows_edits_through_the_editing_pipeline() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "fn main() {  }").unwrap();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("attach", function(ctx) ctx.buffer:set_language("rust") end)
+               iota.command.define("probe", function(ctx)
+                 local n = ctx.buffer:syntax_node_at(12, 13)
+                 PROBE_KIND = n and n.kind or "?"
+               end)"#,
+        );
+        assert!(r.feed_command(rt.lua(), &mut d, v, "attach", &[]).unwrap());
+
+        // Type a let-binding into the braces via the normal editing pipeline,
+        // then undo it; the tree must track both directions incrementally.
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "1");
+        key(&mut r, &rt, &mut d, v, "2");
+        key(&mut r, &rt, &mut d, v, "l"); // 12l: caret between the braces' spaces
+        key(&mut r, &rt, &mut d, v, "i");
+        r.feed_text(rt.lua(), &mut d, v, "let y = 2;").unwrap();
+        assert_eq!(view_text(&rt, v), "fn main() { let y = 2; }");
+        assert!(r.feed_command(rt.lua(), &mut d, v, "probe", &[]).unwrap());
+        assert_eq!(rt.eval::<String>("PROBE_KIND").unwrap(), "let_declaration");
+
+        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        key(&mut r, &rt, &mut d, v, "u");
+        assert_eq!(view_text(&rt, v), "fn main() {  }");
+        assert!(r.feed_command(rt.lua(), &mut d, v, "probe", &[]).unwrap());
+        assert_ne!(rt.eval::<String>("PROBE_KIND").unwrap(), "let_declaration");
+    }
+
+    #[tokio::test]
+    async fn syntax_detach_and_no_language_return_nil() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "fn main() {}").unwrap();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("probe", function(ctx)
+                 NO_LANG = ctx.buffer:syntax_node_at(0) == nil
+                 ctx.buffer:set_language("rust")
+                 ATTACHED = ctx.buffer:syntax_node_at(0) ~= nil
+                 ctx.buffer:set_language(nil)
+                 DETACHED = ctx.buffer:language() == nil
+                     and ctx.buffer:syntax_node_at(0) == nil
+                 UNKNOWN_RAISES = not pcall(function()
+                   ctx.buffer:set_language("cobol")
+                 end)
+               end)"#,
+        );
+        assert!(r.feed_command(rt.lua(), &mut d, v, "probe", &[]).unwrap());
+        assert!(rt.eval::<bool>("NO_LANG").unwrap());
+        assert!(rt.eval::<bool>("ATTACHED").unwrap());
+        assert!(rt.eval::<bool>("DETACHED").unwrap());
+        assert!(rt.eval::<bool>("UNKNOWN_RAISES").unwrap());
+    }
+
+    #[tokio::test]
+    async fn describe_node_reports_the_chain_on_the_status_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "fn main() { let x = 1; }")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        // Caret to `x` (offset 16): line start, then 16 rights.
+        key(&mut r, &rt, &mut d, v, "0");
+        for _ in 0..16 {
+            key(&mut r, &rt, &mut d, v, "l");
+        }
+        assert!(
+            r.feed_command(rt.lua(), &mut d, v, "set-language", &["rust".into()])
+                .unwrap()
+        );
+        assert!(
+            r.feed_command(rt.lua(), &mut d, v, "describe-node", &[])
+                .unwrap()
+        );
+        let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
+        let status = effects
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                ui::UiEffect::Status(s) => Some(s.clone()),
+                ui::UiEffect::Message(_) => None,
+            })
+            .unwrap();
+        assert!(status.starts_with("identifier"), "got: {status}");
+        assert!(status.ends_with("source_file"), "got: {status}");
     }
 }

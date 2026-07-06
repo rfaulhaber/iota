@@ -89,6 +89,11 @@ pub fn run<R: BufRead, W: Write>(
                     break;
                 }
             }
+            Action::Execute { command, args } => {
+                if client.execute_command(&command, args).is_err() {
+                    break;
+                }
+            }
         }
 
         // Everything above this point that reached the server is answered with
@@ -121,6 +126,8 @@ enum Action {
     Keys(Vec<KeyEvent>),
     /// `:w [path]` — save, optionally setting the path first.
     Save(Option<String>),
+    /// `:cmd <name> [args…]` — any server-side command, verbatim.
+    Execute { command: String, args: Vec<String> },
     Unknown(String),
 }
 
@@ -156,6 +163,13 @@ fn interpret(line: &str) -> Action {
                     .collect(),
             ),
             None => Action::Unknown("key (needs an argument)".to_owned()),
+        },
+        "cmd" => match parts.next() {
+            Some(name) => Action::Execute {
+                command: name.to_owned(),
+                args: parts.map(str::to_owned).collect(),
+            },
+            None => Action::Unknown("cmd (needs a command name)".to_owned()),
         },
         // `:ctrl v` — a ctrl-modified character (the server tokenizes it as
         // `C-v`), since `:key` has no modifier syntax.
@@ -238,6 +252,7 @@ fn write_help<W: Write>(output: &mut W) -> io::Result<()> {
     writeln!(output, "  :esc            send Escape (e.g. to enter normal mode)")?;
     writeln!(output, "  :key <chars>    send each char as a key (e.g. :key dd, :key 3l)")?;
     writeln!(output, "  :ctrl <char>    send a ctrl-modified key (e.g. :ctrl v)")?;
+    writeln!(output, "  :cmd <name> [args…]  run a server command (e.g. :cmd describe-node)")?;
     Ok(())
 }
 

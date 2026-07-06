@@ -9,6 +9,7 @@ use crate::edit::{AppliedEdits, Edit, EditOp};
 use crate::encoding::Encoding;
 use crate::error::{Error, Result};
 use crate::mark::{Bias, MarkId, MarkStore};
+use crate::syntax::{EditPoint, SyntaxDrain, SyntaxEdit, SyntaxLog};
 use crate::textstore::{RopeyStore, TextStore};
 use crate::undo::{UndoCursors, UndoStep, UndoTree};
 use crate::view::ViewId;
@@ -46,6 +47,10 @@ pub struct Buffer {
     /// (DESIGN §6.3); recorded on the single mutation path so undo/redo damage
     /// like forward edits.
     damage: Damage,
+    /// Bounded log of changes for the syntax layer (docs/treesitter.md §3),
+    /// recorded alongside damage and drained via
+    /// [`take_syntax_edits`](Buffer::take_syntax_edits).
+    syntax_edits: SyntaxLog,
     file_path: Option<Utf8PathBuf>,
     modified: bool,
     encoding: Encoding,
@@ -64,6 +69,7 @@ impl Default for Buffer {
             undo: UndoTree::new(),
             undo_pending_at: None,
             damage: Damage::default(),
+            syntax_edits: SyntaxLog::default(),
             file_path: None,
             modified: false,
             encoding: Encoding::default(),
@@ -81,6 +87,7 @@ impl From<&str> for Buffer {
             undo: UndoTree::new(),
             undo_pending_at: None,
             damage: Damage::default(),
+            syntax_edits: SyntaxLog::default(),
             file_path: None,
             modified: false,
             encoding: Encoding::default(),
@@ -182,18 +189,31 @@ impl Buffer {
     /// application order (highest offset first) so lower offsets stay valid.
     fn commit_changes_to_store(&mut self, changes: &[Edit]) {
         for change in changes {
-            // Damage before mutating: the change's own text never affects the
-            // newlines *before* its position, so its line index is the same on
-            // either side — but its start offset is only guaranteed valid now.
+            // Damage and syntax-edit points before mutating: the change's own
+            // text never affects the newlines *before* its position, so its
+            // line index is the same on either side — but its start offset is
+            // only guaranteed valid now.
             let line = self.store.byte_to_line(change.pos());
             if change.text().contains('\n') {
                 self.damage.structural(line);
             } else {
                 self.damage.line(line);
             }
+            let start_point = EditPoint {
+                row: line,
+                col: change.pos() - self.store.line_to_byte(line),
+            };
             match change {
-                Edit::Insert { pos, text } => self.store.insert(*pos, text),
-                Edit::Delete { pos, text } => self.store.remove(*pos..*pos + text.len()),
+                Edit::Insert { pos, text } => {
+                    self.syntax_edits
+                        .record(SyntaxEdit::insert(*pos, start_point, text));
+                    self.store.insert(*pos, text);
+                }
+                Edit::Delete { pos, text } => {
+                    self.syntax_edits
+                        .record(SyntaxEdit::delete(*pos, start_point, text));
+                    self.store.remove(*pos..*pos + text.len());
+                }
             }
         }
         if !changes.is_empty() {
@@ -430,6 +450,20 @@ impl Buffer {
         std::mem::take(&mut self.damage)
     }
 
+    /// Drain the syntax-edit log accumulated since the last drain
+    /// (docs/treesitter.md §3). Like damage, records come from the single
+    /// mutation path, so undo/redo feed the syntax layer like forward edits.
+    pub fn take_syntax_edits(&mut self) -> SyntaxDrain {
+        self.syntax_edits.take()
+    }
+
+    /// The contiguous text chunk containing byte offset `byte`, with the
+    /// chunk's starting offset. Lets zero-copy consumers (the tree-sitter
+    /// parse callback) stream the text without materializing it.
+    pub fn chunk_at_byte(&self, byte: usize) -> (&str, usize) {
+        self.store.chunk_at_byte(byte)
+    }
+
     // ── Undo ─────────────────────────────────────────────────────────
 
     /// Finalize the edits recorded since the last commit as a single undo step,
@@ -627,6 +661,7 @@ impl Buffer {
             undo: UndoTree::new(),
             undo_pending_at: None,
             damage: Damage::default(),
+            syntax_edits: SyntaxLog::default(),
             file_path,
             modified: false,
             encoding,
@@ -809,6 +844,73 @@ mod tests {
         buf.redo().unwrap();
         let damage = buf.take_damage();
         assert!(damage.contains(1));
+    }
+
+    // ── Syntax-edit log (docs/treesitter.md §3) ──────────────────────
+
+    fn drained_edits(buf: &mut Buffer) -> Vec<SyntaxEdit> {
+        match buf.take_syntax_edits() {
+            SyntaxDrain::Edits(edits) => edits,
+            SyntaxDrain::Overflowed => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn syntax_edit_records_points_across_lines_and_multibyte_text() {
+        let mut buf = Buffer::from("αβ\nγδ");
+        buf.take_syntax_edits();
+
+        // Insert on line 1: start column is a byte column (γ is 2 bytes).
+        buf.insert(7, "x\ny").unwrap(); // after γ on line 1
+        let edits = drained_edits(&mut buf);
+        assert_eq!(edits.len(), 1);
+        let e = &edits[0];
+        assert_eq!((e.start_byte, e.old_end_byte, e.new_end_byte), (7, 7, 10));
+        assert_eq!(e.start_point, EditPoint { row: 1, col: 2 });
+        assert_eq!(e.old_end_point, e.start_point);
+        assert_eq!(e.new_end_point, EditPoint { row: 2, col: 1 });
+
+        // Delete spanning the inserted newline: end point re-derived from the
+        // removed text itself.
+        buf.delete(7, 10).unwrap();
+        let edits = drained_edits(&mut buf);
+        let e = &edits[0];
+        assert_eq!((e.start_byte, e.old_end_byte, e.new_end_byte), (7, 10, 7));
+        assert_eq!(e.old_end_point, EditPoint { row: 2, col: 1 });
+        assert_eq!(e.new_end_point, EditPoint { row: 1, col: 2 });
+    }
+
+    #[test]
+    fn syntax_edits_flow_from_undo_and_redo_replay() {
+        let mut buf = Buffer::from("one");
+        buf.insert(3, "!").unwrap();
+        buf.commit_undo();
+        buf.take_syntax_edits();
+
+        buf.undo().unwrap();
+        let edits = drained_edits(&mut buf);
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].old_end_byte, 4); // the undo deletes "!"
+        assert_eq!(edits[0].new_end_byte, 3);
+
+        buf.redo().unwrap();
+        let edits = drained_edits(&mut buf);
+        assert_eq!(edits[0].new_end_byte, 4); // the redo re-inserts it
+    }
+
+    #[test]
+    fn syntax_log_overflow_reports_wholesale() {
+        let mut buf = Buffer::from("");
+        for _ in 0..600 {
+            buf.insert(0, "a").unwrap();
+        }
+        assert_eq!(buf.take_syntax_edits(), SyntaxDrain::Overflowed);
+        // The drain resets the log: the next edit records incrementally again.
+        buf.insert(0, "b").unwrap();
+        assert!(matches!(
+            buf.take_syntax_edits(),
+            SyntaxDrain::Edits(edits) if edits.len() == 1
+        ));
     }
 
     // ── Batch apply / versioning ─────────────────────────────────────

@@ -10,6 +10,7 @@ use mlua::UserData;
 
 use super::error::{LuaOutcomeExt, LuaResultExt};
 use super::stale;
+use super::syntax;
 
 #[derive(Debug)]
 pub struct BufferHandle {
@@ -101,6 +102,15 @@ impl UserData for MarkHandle {
             Ok(())
         });
     }
+}
+
+fn node_table(lua: &mlua::Lua, node: &iota_treesitter::NodeInfo) -> mlua::Result<mlua::Table> {
+    let t = lua.create_table()?;
+    t.set("kind", node.kind)?;
+    t.set("from", node.start)?;
+    t.set("to", node.end)?;
+    t.set("named", node.named)?;
+    Ok(t)
 }
 
 fn parse_bias(bias: Option<&str>) -> mlua::Result<Bias> {
@@ -324,6 +334,76 @@ impl UserData for BufferHandle {
         methods.add_method("is_lossy_load", |lua, this, ()| {
             this.with_buffer(lua, |buf| Ok(buf.is_lossy_load()))
         });
+
+        // ── Syntax (docs/treesitter.md §5) ───────────────────────────────
+
+        // Attach a grammar (full parse now, incremental afterwards); `nil`
+        // detaches. An unknown language is a programmer error and raises.
+        methods.add_method("set_language", |lua, this, name: Option<String>| {
+            let Some(name) = name else {
+                syntax::remove(lua, this.id);
+                return Ok(());
+            };
+            let built = this.with_buffer_mut(lua, |buf| {
+                iota_treesitter::Syntax::new(&name, buf).map_err(mlua::Error::external)
+            })?;
+            syntax::put(lua, this.id, built);
+            Ok(())
+        });
+
+        methods.add_method("language", |lua, this, ()| {
+            Ok(syntax::language_of(lua, this.id))
+        });
+
+        // The smallest named node covering `[from, to]` (`to` defaults to
+        // `from`) as a plain `{ kind, from, to, named }` table — computed
+        // fresh, never retained, so nothing dangles when the tree is
+        // replaced. `{ ancestors = true }` returns the named chain instead,
+        // innermost first. `nil` when no language is attached.
+        methods.add_method(
+            "syntax_node_at",
+            |lua, this, (from, to, opts): (usize, Option<usize>, Option<mlua::Table>)| {
+                let Some(mut syn) = syntax::take(lua, this.id) else {
+                    return Ok(mlua::Value::Nil);
+                };
+                // Sync the tree to the buffer, clamping the query range; the
+                // state goes back into the store on either path so an error
+                // never drops the tree.
+                let synced = this.with_buffer_mut(lua, |buf| {
+                    stale::check(lua, this.id, buf.version())?;
+                    syn.sync(buf).map_err(mlua::Error::external)?;
+                    Ok(buf.len_bytes())
+                });
+                let len = match synced {
+                    Ok(len) => len,
+                    Err(e) => {
+                        syntax::put(lua, this.id, syn);
+                        return Err(e);
+                    }
+                };
+                let (lo, hi) = {
+                    let (a, b) = (from.min(len), to.unwrap_or(from).min(len));
+                    (a.min(b), a.max(b))
+                };
+                let ancestors = opts
+                    .and_then(|t| t.get::<Option<bool>>("ancestors").ok().flatten())
+                    .unwrap_or(false);
+                let result = if ancestors {
+                    let list = lua.create_table()?;
+                    for (i, node) in syn.ancestors_at(lo, hi).iter().enumerate() {
+                        list.set(i + 1, node_table(lua, node)?)?;
+                    }
+                    Ok(mlua::Value::Table(list))
+                } else {
+                    match syn.node_at(lo, hi) {
+                        Some(node) => Ok(mlua::Value::Table(node_table(lua, &node)?)),
+                        None => Ok(mlua::Value::Nil),
+                    }
+                };
+                syntax::put(lua, this.id, syn);
+                result
+            },
+        );
 
         // Environmental failures (lossy guard, missing path, I/O) return
         // `nil, { code, message }` per DESIGN §9; a closed handle or

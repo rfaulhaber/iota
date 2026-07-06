@@ -475,17 +475,23 @@ until the user acknowledges (`buffer.acknowledge_lossy_load()`), picks an
 explicit encoding override, or discards. Hex/binary editing of
 non-textual files is aspirational and out of scope.
 
-## 12. Tree-sitter (Phase 6 sketch)
+## 12. Tree-sitter (Phase 6; detailed design in `docs/treesitter.md`)
 
 One tree per buffer, owned by `iota-treesitter`, updated incrementally from
-the same `AppliedEdits` stream that drives marks and undo. Query
-**compilation and execution are Rust**; Lua supplies queries (strings/files)
-and consumes capture results (bulk, not per-node crossings). Highlighting is
-a background-domain task producing per-line span tables versioned by buffer
-version; the interactive path renders the latest available spans (stale
-highlights for ≤1 frame are acceptable, stale text is not). Structural
-navigation and text objects consume a Rust-backed tree cursor exposed as
-userdata.
+the buffer's single mutation path. Query **compilation and execution are
+Rust**; Lua supplies queries (strings/files) and consumes capture results
+(bulk, not per-node crossings). Highlighting is a background-domain task
+producing per-line span tables versioned by buffer version; the interactive
+path renders the latest available spans (stale highlights for ≤1 frame are
+acceptable, stale text is not). Structural navigation and text objects
+consume a Rust-backed tree cursor exposed as userdata.
+
+*As-built (Slice TS-1, 2026-07-06, pulled forward):* the edit stream is a
+bounded per-buffer `SyntaxEdit` log recorded next to damage tracking and
+drained by the syntax layer (`docs/treesitter.md` §3); sync is lazy and
+synchronous on access, version-stamped for the background migration (§4);
+grammars (rust, lua) are compiled in; the TS-1 Lua surface is
+`buffer:set_language` / `:language` / `:syntax_node_at`.
 
 ## 13. LSP (Phase 9 sketch)
 

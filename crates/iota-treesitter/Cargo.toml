@@ -1,0 +1,17 @@
+[package]
+name = "iota-treesitter"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+iota-core = { path = "../iota-core" }
+thiserror.workspace = true
+tree-sitter.workspace = true
+tree-sitter-rust.workspace = true
+tree-sitter-lua.workspace = true
+
+[lints]
+workspace = true

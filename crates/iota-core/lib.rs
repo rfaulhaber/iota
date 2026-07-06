@@ -8,6 +8,7 @@ pub mod error;
 pub mod io;
 pub mod mark;
 pub mod region;
+pub mod syntax;
 pub mod textstore;
 pub mod undo;
 pub mod view;
