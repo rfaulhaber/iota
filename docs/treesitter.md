@@ -104,7 +104,7 @@ current-but-blocking; that is where the last-good-tree render rule lands.
 Per the boundary conventions (DESIGN §9): opaque handles, bulk results,
 byte offsets.
 
-**TS-1 (this slice):**
+**TS-1:**
 
 - `buffer:set_language(name)` — attach a grammar and parse; raises on an
   unknown language (programmer error). `buffer:set_language(nil)` detaches.
@@ -124,17 +124,42 @@ and `describe-node` (status-line report of the node chain at the caret,
 emacs `treesit-inspect` / vim `:InspectTree` lineage) — so any client can
 exercise the tree through `ExecuteCommand` without bindings.
 
+**TS-2 (queries):**
+
+- `buffer:syntax_captures(source[, { from =, to = }])` → bulk list of
+  `{ capture, kind, from, to }` tables in start-byte order — every capture
+  whose node intersects the byte range (whole tree when omitted). One
+  crossing per call; compilation is cached per (language, source) VM-wide,
+  so passing the same source string repeatedly costs one compile. Text
+  predicates (`#eq?` / `#match?` / `#any-of?`) are evaluated against buffer
+  text through the chunk iterator. `nil` when no language is attached
+  (feature-testable); a malformed query source raises (programmer error).
+- `iota.syntax.highlights_query(lang)` → the bundled highlights query
+  source for a compiled-in language, `nil` when the language is unknown or
+  ships none. Bundled queries ride the grammar registry, so grammar/query
+  version mismatch stays a build error (§7).
+- `iota.syntax.capture_groups` / `iota.syntax.group_for(name)` — the
+  capture-name → highlight-group mapping, *policy in Lua*: the bundled
+  grammars don't share a capture vocabulary (tree-sitter-rust uses upstream
+  names like `function.method`; tree-sitter-lua uses nvim-style names like
+  `method.call`, `conditional`, `repeat`), so normalization is a user-
+  overridable table, resolved exact-name-first with dotted-segment fallback
+  (`keyword.return` → `keyword`). `group_for` returns `nil` for unmapped
+  captures; the consumer decides the fallback.
+- `describe-captures` — neutral introspection command reporting the
+  captures covering the caret with their resolved groups (the query layer's
+  sibling of `describe-node`).
+
 **Later slices:** retained node/cursor userdata for navigation (TS-4) must
 carry the tree version and raise `E_STALE`-style on use after the buffer
-advanced — same discipline as raw offsets across yields (D-1). Queries
-(TS-2) compile once per (language, source) and return bulk capture lists.
+advanced — same discipline as raw offsets across yields (D-1).
 
 ## 6. Slice plan
 
 | Slice | Scope | Verification |
 |-------|-------|--------------|
-| **TS-1** (this) | `SyntaxEdit` log on the mutation path + `chunk_at_byte`; `iota-treesitter` crate (registry: rust, lua; `Syntax`: attach/sync/node_at); `SyntaxStore` + buffer Lua surface; core introspection commands; debug-client `:cmd`. | Incremental-vs-fresh equivalence under random edit batches (property test); point-arithmetic unit tests (multi-line, multibyte); undo/redo tree consistency; overflow → reparse; Lua-level node_at integration tests; live `describe-node` smoke. |
-| **TS-2** | Query compilation/execution; bulk captures to Lua; capture-name → group mapping table (policy in Lua). | Highlights query over both grammars; capture offsets verified against known sources. |
+| **TS-1** ✓ | `SyntaxEdit` log on the mutation path + `chunk_at_byte`; `iota-treesitter` crate (registry: rust, lua; `Syntax`: attach/sync/node_at); `SyntaxStore` + buffer Lua surface; core introspection commands; debug-client `:cmd`. | Incremental-vs-fresh equivalence under random edit batches (property test); point-arithmetic unit tests (multi-line, multibyte); undo/redo tree consistency; overflow → reparse; Lua-level node_at integration tests; live `describe-node` smoke. |
+| **TS-2** ✓ | Query compilation/execution; bulk captures to Lua; capture-name → group mapping table (policy in Lua). | Highlights query over both grammars; capture offsets verified against known sources; text-predicate filtering; failed compile keeps syntax state; live `describe-captures` smoke. |
 | **TS-3** | Per-line span tables versioned by buffer version; damage-driven recompute; protocol styled-span extension; debug client ANSI render. | Span table matches damage; golden-message additions; visible highlighting. |
 | **TS-4** | Tree cursor userdata (version-checked); structural motions/text objects as package policy over it. | E_STALE on stale node use; vim `]f`-style motions; ts text objects. |
 | **TS-5** | Indentation queries; language modes once hooks exist (Phase 3). | Indent tests per language. |

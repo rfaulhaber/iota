@@ -405,6 +405,59 @@ impl UserData for BufferHandle {
             },
         );
 
+        // Run a query over the synced tree: bulk list of
+        // `{ capture, kind, from, to }` tables in buffer order, one boundary
+        // crossing (docs/treesitter.md §5). Compilation is cached per
+        // (language, source). `{ from =, to = }` restricts to captures
+        // intersecting the byte range. `nil` when no language is attached; a
+        // malformed query raises (programmer error).
+        methods.add_method(
+            "syntax_captures",
+            |lua, this, (source, opts): (String, Option<mlua::Table>)| {
+                let Some(mut syn) = syntax::take(lua, this.id) else {
+                    return Ok(mlua::Value::Nil);
+                };
+                let query = match syntax::cached_query(lua, syn.language_name(), &source) {
+                    Ok(query) => query,
+                    Err(e) => {
+                        syntax::put(lua, this.id, syn);
+                        return Err(e);
+                    }
+                };
+                let range = match &opts {
+                    Some(t) => {
+                        let from: Option<usize> = t.get("from")?;
+                        let to: Option<usize> = t.get("to")?;
+                        if from.is_none() && to.is_none() {
+                            None
+                        } else {
+                            Some((from.unwrap_or(0), to.unwrap_or(usize::MAX)))
+                        }
+                    }
+                    None => None,
+                };
+                // As in syntax_node_at: the state goes back into the store on
+                // either path so an error never drops the tree.
+                let captured = this.with_buffer_mut(lua, |buf| {
+                    stale::check(lua, this.id, buf.version())?;
+                    syn.sync(buf).map_err(mlua::Error::external)?;
+                    syn.captures(&query, buf, range)
+                        .map_err(mlua::Error::external)
+                });
+                syntax::put(lua, this.id, syn);
+                let list = lua.create_table()?;
+                for (i, capture) in captured?.iter().enumerate() {
+                    let t = lua.create_table()?;
+                    t.set("capture", capture.name)?;
+                    t.set("kind", capture.kind)?;
+                    t.set("from", capture.start)?;
+                    t.set("to", capture.end)?;
+                    list.set(i + 1, t)?;
+                }
+                Ok(mlua::Value::Table(list))
+            },
+        );
+
         // Environmental failures (lossy guard, missing path, I/O) return
         // `nil, { code, message }` per DESIGN §9; a closed handle or
         // uninitialized editor is a programmer error and raises.

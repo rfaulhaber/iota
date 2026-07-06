@@ -48,6 +48,9 @@ const DEFAULT_TIMEOUT_MS: u64 = 500;
 /// [`Dispatcher::install`](crate::command::Dispatcher::install)), and
 /// `iota.status` (from [`ui::install`](crate::ui::install)) to already exist.
 pub fn install(lua: &Lua) -> mlua::Result<()> {
+    // `iota.syntax` (engine accessors) must exist before core/syntax.lua
+    // layers its policy onto it.
+    crate::syntax::install(lua)?;
     lua.load(CORE_KEYMAP).exec()?;
     lua.load(CORE_OPERATOR).exec()?;
     lua.load(CORE_CURSORS).exec()?;
@@ -1934,5 +1937,128 @@ mod tests {
             .unwrap();
         assert!(status.starts_with("identifier"), "got: {status}");
         assert!(status.ends_with("source_file"), "got: {status}");
+    }
+
+    // ── Slice TS-2: queries, bulk captures, capture→group policy ────────────
+
+    #[tokio::test]
+    async fn syntax_captures_returns_bulk_spans_with_known_offsets() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "fn main() { let x = 1; }")
+            .unwrap();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("probe", function(ctx)
+                 ctx.buffer:set_language("rust")
+                 local q = iota.syntax.highlights_query("rust")
+                 local caps = ctx.buffer:syntax_captures(q)
+                 TOTAL = #caps
+                 FN_KEYWORD, MAIN_FN, ORDERED = false, false, true
+                 local last = 0
+                 for _, c in ipairs(caps) do
+                   if c.capture == "keyword" and c.from == 0 and c.to == 2 then
+                     FN_KEYWORD = true
+                   end
+                   if c.capture == "function" and c.from == 3 and c.to == 7
+                       and c.kind == "identifier" then
+                     MAIN_FN = true
+                   end
+                   if c.from < last then ORDERED = false end
+                   last = c.from
+                 end
+                 -- Range restriction: only captures intersecting `fn`.
+                 local narrow = ctx.buffer:syntax_captures(q, { from = 0, to = 2 })
+                 NARROW_OK = #narrow >= 1 and #narrow < TOTAL
+               end)"#,
+        );
+        assert!(r.feed_command(rt.lua(), &mut d, v, "probe", &[]).unwrap());
+        assert!(rt.eval::<usize>("TOTAL").unwrap() >= 5);
+        assert!(rt.eval::<bool>("FN_KEYWORD").unwrap());
+        assert!(rt.eval::<bool>("MAIN_FN").unwrap());
+        assert!(rt.eval::<bool>("ORDERED").unwrap());
+        assert!(rt.eval::<bool>("NARROW_OK").unwrap());
+    }
+
+    #[tokio::test]
+    async fn syntax_captures_without_language_is_nil_and_bad_query_raises() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "fn main() {}").unwrap();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("probe", function(ctx)
+                 NO_LANG = ctx.buffer:syntax_captures("(identifier) @id") == nil
+                 ctx.buffer:set_language("rust")
+                 BAD_RAISES = not pcall(function()
+                   ctx.buffer:syntax_captures("(no_such_node) @x")
+                 end)
+                 GOOD_AFTER_BAD = #ctx.buffer:syntax_captures("(identifier) @id") > 0
+               end)"#,
+        );
+        assert!(r.feed_command(rt.lua(), &mut d, v, "probe", &[]).unwrap());
+        assert!(rt.eval::<bool>("NO_LANG").unwrap());
+        assert!(rt.eval::<bool>("BAD_RAISES").unwrap());
+        // The failed compile must not have dropped the syntax state.
+        assert!(rt.eval::<bool>("GOOD_AFTER_BAD").unwrap());
+    }
+
+    #[tokio::test]
+    async fn capture_groups_resolve_with_dotted_fallback() {
+        let (rt, _d, _r, _v) = setup();
+        // Exact, single-step fallback, multi-step fallback, alias families
+        // from both grammars' vocabularies, and an unmapped name.
+        for (capture, group) in [
+            ("keyword", "keyword"),
+            ("function.macro", "function"),
+            ("keyword.return", "keyword"),
+            ("method.call", "function"),
+            ("punctuation.bracket", "punctuation"),
+            ("repeat", "keyword"),
+            ("string.escape", "string"),
+        ] {
+            let got: String = rt
+                .eval(&format!("iota.syntax.group_for({capture:?})"))
+                .unwrap();
+            assert_eq!(got, group, "capture {capture}");
+        }
+        let unmapped: Option<String> = rt
+            .eval(r#"iota.syntax.group_for("zebra.stripes")"#)
+            .unwrap();
+        assert_eq!(unmapped, None);
+        // The table is policy: user overrides win.
+        let overridden: String = rt
+            .eval(
+                r#"(function() iota.syntax.capture_groups.zebra = "animal"
+                      return iota.syntax.group_for("zebra.stripes") end)()"#,
+            )
+            .unwrap();
+        assert_eq!(overridden, "animal");
+    }
+
+    #[tokio::test]
+    async fn describe_captures_reports_groups_on_the_status_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "fn main() { let x = 1; }")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        // Caret to offset 0 (`fn` — a keyword capture).
+        key(&mut r, &rt, &mut d, v, "0");
+        assert!(
+            r.feed_command(rt.lua(), &mut d, v, "set-language", &["rust".into()])
+                .unwrap()
+        );
+        assert!(
+            r.feed_command(rt.lua(), &mut d, v, "describe-captures", &[])
+                .unwrap()
+        );
+        let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
+        let status = effects
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                ui::UiEffect::Status(s) => Some(s.clone()),
+                ui::UiEffect::Message(_) => None,
+            })
+            .unwrap();
+        assert!(status.contains("@keyword → keyword"), "got: {status}");
     }
 }

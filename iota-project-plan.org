@@ -57,6 +57,8 @@ byte offsets* (DECIDED 2026-06-28: refactor the core to byte offsets).
   foundation (Slice TS-1, Phase 6 pull-forward) landed 2026-07-06:
   =iota-treesitter= crate, incremental parse off the buffer's =SyntaxEdit=
   log, rust/lua grammars, =buffer:syntax_node_at= (=docs/treesitter.md=).
+  Queries followed the same day (Slice TS-2): compile-once query cache,
+  =buffer:syntax_captures= bulk results, capture→group policy in Lua.
 - MISSING: =ClientConn= / socket transport (deferred to Phase 4). Damaged-line
   =ViewDelta= emission and the golden-message corpus landed 2026-07-03
   (Slice D-3).
@@ -191,8 +193,28 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     highlight spans + protocol, TS-4 version-checked node cursors +
     structural motions, TS-5 indentation; background-domain parsing waits for
     the async server loop (Phase 4/5).
-19. NEXT: TS-2 (query execution + bulk captures — the prerequisite for
-    highlighting), or the socket transport (Phase 4 pull-forward).
+19. [DONE 2026-07-06] tree-sitter queries (Slice TS-2): query compilation
+    and execution stay Rust; Lua supplies sources and consumes bulk results
+    (treesitter.md §1). =iota-treesitter=: =CompiledQuery= (bound to its
+    language; running it against another language's tree is an error),
+    =QueryCache= (compile once per (language, source)),
+    =Syntax::captures= — every capture intersecting a byte range in
+    start-byte order, with text predicates (=#eq?=/=#match?=/=#any-of?=)
+    evaluated against rope chunks via a =TextProvider= (predicates are
+    binding-side, not in the C library); bundled =highlights.scm= sources
+    ride the grammar registry. Lua surface:
+    =buffer:syntax_captures(source[, {from=, to=}])= → bulk
+    ={capture, kind, from, to}= tables (nil when detached, raise on bad
+    source — the failed compile never drops the syntax state);
+    =iota.syntax.highlights_query(lang)=. Capture-name → group mapping is
+    *policy in Lua* (=iota.syntax.capture_groups= +
+    =group_for= dotted-segment fallback) because the bundled grammars use
+    different capture vocabularies (upstream =function.method= style vs
+    nvim =method.call= style). Neutral =describe-captures= command; live
+    smoke over the protocol: =@keyword → keyword= on =fn=,
+    =@punctuation.bracket → punctuation= on =(=.
+20. NEXT: TS-3 (per-line span tables + protocol styled-span extension +
+    visible highlighting), or the socket transport (Phase 4 pull-forward).
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

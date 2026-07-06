@@ -7,10 +7,16 @@
 //! compiled in (§2): adding a language is a [`language`] registry arm plus a
 //! Cargo dependency.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use iota_core::buffer::Buffer;
 use iota_core::syntax::{EditPoint, SyntaxDrain, SyntaxEdit};
 use thiserror::Error;
-use tree_sitter::{InputEdit, Language, Parser, Point, Tree};
+use tree_sitter::{
+    InputEdit, Language, Parser, Point, Query, QueryCursor, StreamingIterator as _, TextProvider,
+    Tree,
+};
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -22,6 +28,10 @@ pub enum Error {
     /// timeout configured this indicates a bug, not an environmental state.
     #[error("parse produced no tree")]
     ParseFailed,
+    #[error("query rejected by tree-sitter: {0}")]
+    Query(#[from] tree_sitter::QueryError),
+    #[error("query compiled for `{query}` cannot run against a `{syntax}` tree")]
+    QueryLanguageMismatch { query: String, syntax: String },
 }
 
 /// The compiled-in grammar registry (docs/treesitter.md §2).
@@ -31,6 +41,89 @@ pub fn language(name: &str) -> Option<Language> {
         "lua" => Some(tree_sitter_lua::LANGUAGE.into()),
         _ => None,
     }
+}
+
+/// The bundled highlights query for a compiled-in language. Queries ride the
+/// grammar registry so a grammar/query version mismatch is a build error, not
+/// a runtime condition (docs/treesitter.md §7). `None` for unknown languages
+/// or languages that ship no highlights query — feature-testable, not an
+/// error.
+pub fn highlights_query(name: &str) -> Option<&'static str> {
+    match name {
+        "rust" => Some(tree_sitter_rust::HIGHLIGHTS_QUERY),
+        "lua" => Some(tree_sitter_lua::HIGHLIGHTS_QUERY),
+        _ => None,
+    }
+}
+
+/// A query compiled for one language. Queries bind to the grammar, never to a
+/// tree, so one compilation serves every buffer and survives every reparse.
+/// Compilation is the expensive step — callers share these through
+/// [`QueryCache`].
+pub struct CompiledQuery {
+    language: String,
+    query: Query,
+}
+
+impl CompiledQuery {
+    pub fn new(language_name: &str, source: &str) -> Result<Self, Error> {
+        let lang = language(language_name)
+            .ok_or_else(|| Error::UnknownLanguage(language_name.to_owned()))?;
+        let query = Query::new(&lang, source)?;
+        Ok(Self {
+            language: language_name.to_owned(),
+            query,
+        })
+    }
+
+    /// The language this query was compiled against.
+    pub fn language_name(&self) -> &str {
+        &self.language
+    }
+}
+
+impl std::fmt::Debug for CompiledQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledQuery")
+            .field("language", &self.language)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Compile-once cache keyed by (language, source) — docs/treesitter.md §5.
+/// Nested maps so a hit borrows `&str` keys without allocating.
+#[derive(Debug, Default)]
+pub struct QueryCache {
+    map: HashMap<String, HashMap<String, Arc<CompiledQuery>>>,
+}
+
+impl QueryCache {
+    pub fn get_or_compile(
+        &mut self,
+        language: &str,
+        source: &str,
+    ) -> Result<Arc<CompiledQuery>, Error> {
+        if let Some(query) = self.map.get(language).and_then(|m| m.get(source)) {
+            return Ok(Arc::clone(query));
+        }
+        let compiled = Arc::new(CompiledQuery::new(language, source)?);
+        self.map
+            .entry(language.to_owned())
+            .or_default()
+            .insert(source.to_owned(), Arc::clone(&compiled));
+        Ok(compiled)
+    }
+}
+
+/// One captured node from a query run: capture name (without the `@`), the
+/// node's byte range, and its kind. Plain data returned in bulk — like
+/// [`NodeInfo`], nothing here can go stale when the tree is replaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capture<'q> {
+    pub name: &'q str,
+    pub start: usize,
+    pub end: usize,
+    pub kind: &'static str,
 }
 
 /// A lightweight, non-retained description of one tree node. Computed fresh
@@ -138,10 +231,90 @@ impl Syntax {
         chain
     }
 
+    /// Run `query` over the tree, returning every capture whose node
+    /// intersects `range` (the whole tree when `None`), ordered by start
+    /// byte. Text predicates (`#eq?` / `#match?` / `#any-of?`) are evaluated
+    /// against `buffer` through its chunk iterator — the tree alone cannot
+    /// answer them, which is why the buffer appears here at all. The caller
+    /// must have [`sync`](Self::sync)ed first; `buffer` is only the
+    /// predicate text source.
+    pub fn captures<'q>(
+        &self,
+        query: &'q CompiledQuery,
+        buffer: &Buffer,
+        range: Option<(usize, usize)>,
+    ) -> Result<Vec<Capture<'q>>, Error> {
+        if query.language != self.name {
+            return Err(Error::QueryLanguageMismatch {
+                query: query.language.clone(),
+                syntax: self.name.clone(),
+            });
+        }
+        let mut cursor = QueryCursor::new();
+        if let Some((a, b)) = range {
+            cursor.set_byte_range(a.min(b)..a.max(b));
+        }
+        let names = query.query.capture_names();
+        let mut out = Vec::new();
+        let mut captures = cursor.captures(&query.query, self.tree.root_node(), ChunkText(buffer));
+        while let Some((matched, index)) = captures.next() {
+            let Some(capture) = matched.captures.get(*index) else {
+                continue;
+            };
+            out.push(Capture {
+                name: names.get(capture.index as usize).copied().unwrap_or(""),
+                start: capture.node.start_byte(),
+                end: capture.node.end_byte(),
+                kind: capture.node.kind(),
+            });
+        }
+        Ok(out)
+    }
+
     /// The root node's s-expression — test and `describe-node` debug surface,
     /// not a stability contract.
     pub fn root_sexp(&self) -> String {
         self.tree.root_node().to_sexp()
+    }
+}
+
+/// Streams a node's text out of the buffer chunk-by-chunk for query text
+/// predicates — the query path's analogue of the parse callback.
+struct ChunkText<'a>(&'a Buffer);
+
+struct ChunkIter<'a> {
+    buffer: &'a Buffer,
+    at: usize,
+    end: usize,
+}
+
+impl<'a> Iterator for ChunkIter<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        if self.at >= self.end {
+            return None;
+        }
+        let (chunk, start) = self.buffer.chunk_at_byte(self.at);
+        let lo = self.at - start;
+        let hi = chunk.len().min(self.end - start);
+        if hi <= lo {
+            return None;
+        }
+        self.at = start + hi;
+        chunk.as_bytes().get(lo..hi)
+    }
+}
+
+impl<'a> TextProvider<&'a [u8]> for ChunkText<'a> {
+    type I = ChunkIter<'a>;
+
+    fn text(&mut self, node: tree_sitter::Node) -> ChunkIter<'a> {
+        ChunkIter {
+            buffer: self.0,
+            at: node.start_byte(),
+            end: node.end_byte().min(self.0.len_bytes()),
+        }
     }
 }
 
@@ -296,6 +469,140 @@ mod tests {
         buf.insert(0, "-- header\n").unwrap();
         syntax.sync(&mut buf).unwrap();
         assert_matches_fresh(&buf, &syntax);
+    }
+
+    // ── TS-2: query compilation and captures ────────────────────────────
+
+    /// Every capture as `(name, captured text)` — offsets are asserted
+    /// separately where they matter.
+    fn capture_texts(buf: &Buffer, caps: &[Capture<'_>]) -> Vec<(String, String)> {
+        caps.iter()
+            .map(|c| {
+                let text = buf.text().as_str()[c.start..c.end].to_owned();
+                (c.name.to_owned(), text)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bundled_highlights_queries_exist_and_compile() {
+        for lang in ["rust", "lua"] {
+            let source = highlights_query(lang).unwrap();
+            CompiledQuery::new(lang, source).unwrap();
+        }
+        assert!(highlights_query("cobol").is_none());
+    }
+
+    #[test]
+    fn rust_highlights_capture_expected_spans() {
+        let (buf, syntax) = rust_buffer("fn main() { let x = 1; }\n");
+        let query = CompiledQuery::new("rust", highlights_query("rust").unwrap()).unwrap();
+        let caps = syntax.captures(&query, &buf, None).unwrap();
+
+        // Exact offsets against a known source: `fn` keyword and the
+        // function name.
+        assert!(
+            caps.iter()
+                .any(|c| c.name == "keyword" && (c.start, c.end) == (0, 2)),
+            "missing `fn` keyword capture: {caps:?}"
+        );
+        assert!(
+            caps.iter().any(|c| c.name == "function"
+                && (c.start, c.end) == (3, 7)
+                && c.kind == "identifier"),
+            "missing `main` function capture: {caps:?}"
+        );
+        assert!(
+            capture_texts(&buf, &caps).contains(&("keyword".into(), "let".into())),
+            "missing `let` keyword capture"
+        );
+
+        // next_capture yields in start-byte order.
+        let starts: Vec<usize> = caps.iter().map(|c| c.start).collect();
+        assert!(
+            starts.is_sorted(),
+            "captures not in buffer order: {starts:?}"
+        );
+    }
+
+    #[test]
+    fn lua_text_predicates_filter_matches() {
+        // tree-sitter-lua's highlights query captures `@constant` only for
+        // identifiers passing `(#match? @constant "^[A-Z][A-Z_0-9]*$")` — a
+        // predicate evaluated against buffer text, exercising ChunkText.
+        let mut buf = Buffer::from("local FOO = 1\nlocal bar = 2\n");
+        let syntax = Syntax::new("lua", &mut buf).unwrap();
+        let query = CompiledQuery::new("lua", highlights_query("lua").unwrap()).unwrap();
+        let caps = syntax.captures(&query, &buf, None).unwrap();
+        let texts = capture_texts(&buf, &caps);
+        assert!(
+            texts.contains(&("constant".into(), "FOO".into())),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.contains(&("constant".into(), "bar".into())),
+            "predicate failed to filter lowercase identifier: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn byte_range_restricts_captures() {
+        let (buf, syntax) = rust_buffer("fn main() { let x = 1; }\n");
+        let query = CompiledQuery::new("rust", highlights_query("rust").unwrap()).unwrap();
+        // Only the `fn` keyword's range: nothing at or past `main`.
+        let caps = syntax.captures(&query, &buf, Some((0, 2))).unwrap();
+        assert!(caps.iter().any(|c| c.name == "keyword" && c.start == 0));
+        assert!(
+            caps.iter().all(|c| c.start < 2),
+            "capture outside requested range: {caps:?}"
+        );
+    }
+
+    #[test]
+    fn captures_track_edits_after_sync() {
+        let (mut buf, mut syntax) = rust_buffer("fn main() {}\n");
+        buf.insert(0, "// header\n").unwrap();
+        syntax.sync(&mut buf).unwrap();
+        let query = CompiledQuery::new("rust", highlights_query("rust").unwrap()).unwrap();
+        let caps = syntax.captures(&query, &buf, None).unwrap();
+        assert!(
+            caps.iter()
+                .any(|c| c.name == "keyword" && (c.start, c.end) == (10, 12)),
+            "`fn` keyword did not shift with the edit: {caps:?}"
+        );
+    }
+
+    #[test]
+    fn query_cache_compiles_once_per_language_and_source() {
+        let mut cache = QueryCache::default();
+        let source = highlights_query("rust").unwrap();
+        let a = cache.get_or_compile("rust", source).unwrap();
+        let b = cache.get_or_compile("rust", source).unwrap();
+        assert!(Arc::ptr_eq(&a, &b), "same (language, source) recompiled");
+        let c = cache.get_or_compile("rust", "(identifier) @id").unwrap();
+        assert!(!Arc::ptr_eq(&a, &c));
+    }
+
+    #[test]
+    fn query_language_mismatch_is_an_error() {
+        let (buf, syntax) = rust_buffer("fn main() {}\n");
+        let query = CompiledQuery::new("lua", highlights_query("lua").unwrap()).unwrap();
+        assert!(matches!(
+            syntax.captures(&query, &buf, None),
+            Err(Error::QueryLanguageMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn malformed_query_source_is_an_error() {
+        assert!(matches!(
+            CompiledQuery::new("rust", "(no_such_node) @x"),
+            Err(Error::Query(_))
+        ));
+        assert!(matches!(
+            CompiledQuery::new("cobol", "(identifier) @id"),
+            Err(Error::UnknownLanguage(_))
+        ));
     }
 
     #[test]
