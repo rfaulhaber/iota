@@ -29,6 +29,14 @@ function iota.keymap.walk(ctx, tokens)
   local state = iota.state.__defs[ctx.state]
   local candidates = {}
   if state and state.keymaps then candidates[#candidates + 1] = state.keymaps end
+  -- Active modes contribute keymaps below the state map and above base, in
+  -- category-priority order (DESIGN §8.1 step 2). Guarded so a runtime without
+  -- the mode framework loaded still walks (the base install always loads it).
+  if iota.mode then
+    for _, map in ipairs(iota.mode.candidate_keymaps(ctx.buffer)) do
+      candidates[#candidates + 1] = map
+    end
+  end
   candidates[#candidates + 1] = iota.keymap.base
 
   local run, more, capture = nil, false, false

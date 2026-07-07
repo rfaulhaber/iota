@@ -65,17 +65,95 @@ using the existing `runtime_define`/`feed_command` harness.
 (only intra-event ordering), priority classes beyond explicit deps, and routing
 the §4.1 state hooks through this system (they stay standalone for now).
 
-## Slice E-2: modes (roadmap, expands DESIGN §8.3)
+## Slice E-2: modes (design, expands DESIGN §8.3)
 
-`iota.mode.define(name, { category, activate, settings, keybindings, hooks })`.
-A `buffer-open` handler (installed by the mode framework) evaluates every mode's
-`activate` predicate (`{ extensions = {...}, shebang = "..." }`) against the
-event's `path`/first line and activates matches: contributes the mode's keymap
-(as a candidate map at its category priority — the §6 pipeline already supports
-this), applies its settings (E-3), and runs its `enter` hook. The bundled
-`rust`/`lua` modes' `enter` hook calls the existing `buffer:set_language`, so
-**opening a file auto-highlights and auto-indents** — the visible Phase 3 win.
-Mode categories/priority and `mode-enter`/`mode-exit` events land here.
+Status: drafted 2026-07-07. The visible Phase 3 payoff — open `foo.rs` and it
+highlights and indents itself with no `:set-language`. A mode is a named bundle
+`iota.mode.define(name, { category, activate, settings, keybindings, hooks })`
+(DESIGN §8.3); the framework detects a buffer's type on the E-1 `buffer-open`
+seam and activates matching modes, each contributing a keymap (at its category
+priority) and running its `enter` hook.
+
+### Decisions
+
+- **M-1 (framework vs. content).** The neutral *framework* is a core tool,
+  `runtime/core/mode.lua` (`iota.mode.*`, detection, activation, the walk
+  contribution, categories, the `mode-enter`/`mode-exit` events) — a sibling of
+  `hook.lua`/`command.lua`, loaded after `CORE_HOOK` (it registers a
+  `buffer-open` handler and fires typed events). The *bundled* `rust`/`lua`
+  language modes are **defaults**, `runtime/base/modes.lua`, loaded after
+  `BASE`. So a minimal embedder can load core (get the framework) and define
+  its own modes; base ships the auto-attach defaults. This mirrors the existing
+  split: `syntax.lua` holds neutral per-language *data* in core, while the
+  *decision to auto-attach rust for `.rs`* is a default in base.
+
+- **M-2 (active modes keyed by buffer, ordered).** `iota.mode.__active[buf_id]`
+  is an array of active mode names, ordered by **descending category priority,
+  then registration order** (DESIGN §8.3). Buffer-keyed because a mode reflects
+  the file's *type*: two views on one buffer share its modes (like vim's
+  named-mark table, §9.5). Categories are data — `iota.mode.categories =
+  { language = 1, service = 2, completion = 3, ui = 4 }` (higher wins,
+  UI > completion > service > language) — user-extensible.
+
+- **M-3 (detection).** `activate` is either a **table**
+  `{ extensions = {...}, shebang = "<lua pattern>" }` (declarative: exact match
+  on the lowercased path extension; the shebang pattern matched against a `#!`
+  first line) or a **function** `activate(info) -> bool` (the escape hatch for
+  filename globs, modelines, content sniffing). `info =
+  { path, extension, first_line, buffer }`, computed once per open.
+
+- **M-4 (activation diff on `buffer-open`).** One framework handler (id
+  `mode-activation`) recomputes the desired set and **diffs** it against
+  `__active`: exits modes no longer desired (their `exit` hook, then the
+  `mode-exit` event), enters newly desired ones (their `enter` hook, then
+  `mode-enter`), and stores the new ordered set. Re-opening the same type does
+  not churn (`rust`→`rust` leaves rust active and its grammar attached);
+  switching type swaps (`rust`→`lua`). Each per-mode hook runs under `pcall`
+  (framework-level isolation mirroring the hook bus) so one broken mode never
+  blocks the others; the `mode-enter`/`mode-exit` events are isolated by the bus
+  itself.
+
+- **M-5 (keymap contribution, zero Rust).** `iota.keymap.walk` inserts each
+  active mode's `keybindings` as a candidate map, between the state map and base
+  in `__active` order (already priority-sorted, DESIGN §8.1 step 2). Guarded so
+  a runtime with no mode system still walks. This is the *only* edit outside the
+  new files — the Rust router is untouched because the walk `ctx` already
+  carries `buffer` (Slice B).
+
+- **M-6 (language modes: enter attaches, exit detaches).** The bundled
+  `rust`/`lua` modes' `enter` calls `buffer:set_language(name)` and `exit` calls
+  `buffer:set_language(nil)`, so switching a buffer's file type leaves no stale
+  grammar. Highlighting/indent then ride the existing TS-3/TS-5 machinery
+  unchanged — attaching via a mode is identical to a manual `:set-language`.
+
+- **M-7 (settings inert until E-3).** `spec.settings` is accepted and stored but
+  not resolved — the settings hierarchy is E-3. Documented as the seam so the
+  mode-def shape is stable now.
+
+**Deferred to E-3:** a `markdown` mode (no bundled grammar, so
+`set_language("markdown")` would raise; markdown demonstrates buffer-local
+settings + keybindings, which need E-3 and no grammar); `spec.settings`
+resolution; `when`-predicate conflict resolution between same-category modes
+(the pipeline already falls through on a false `when`, but no bundled mode uses
+it yet); a `buffer-save` typed event; and routing the §4.1 state `on_enter`/
+`on_exit` through this system.
+
+### As-built (2026-07-07)
+
+Shipped as designed. `runtime/core/mode.lua` is the framework (loaded after
+`CORE_HOOK`); `runtime/base/modes.lua` bundles the `rust`/`lua` language modes
+(loaded after `BASE`/`CORE_SYNTAX`). The only edit outside the two new files is
+the `iota.keymap.walk` candidate-map insertion (M-5) — the Rust router is
+untouched, as M-5 predicted, because the walk `ctx` already carried `buffer`.
+`iota.mode.active(buffer)` and `iota.mode.candidate_keymaps(buffer)` are the
+introspection/walk seams. Detection lowercases the path extension so `Foo.RS`
+matches `rs`. Live smoke over the debug client: `iota --debug main.rs`
+highlights `fn`/`let` purple, `main` blue, `42` orange with no `:set-language`;
+`.lua` files (or a `#!…lua` shebang) attach lua; `:e other.lua` on a rust buffer
+swaps grammars (rust exits/detaches, lua enters/attaches). 7 tests in
+`iota-lua/keymap.rs`: extension attach, shebang-without-extension, type swap,
+mode keybinding through the walk, higher-category-wins, `mode-enter`/`mode-exit`
+events, and broken-hook isolation.
 
 ## Slice E-3: settings (roadmap, expands DESIGN §10)
 

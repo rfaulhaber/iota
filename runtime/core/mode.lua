@@ -1,0 +1,191 @@
+-- iota standard library (core): the mode framework — file-type detection and
+-- per-buffer mode activation (docs/hooks-modes-settings.md §E-2, DESIGN §8.3).
+--
+-- A *mode* is a named bundle `{ category, activate, settings, keybindings,
+-- hooks }`. This is the neutral mechanism — the registry, the extension/shebang
+-- detector, the buffer-open activation diff, the keymap contribution, and the
+-- `mode-enter`/`mode-exit` typed events. It imposes no paradigm and ships no
+-- concrete modes; the bundled `rust`/`lua` language modes are defaults in
+-- `runtime/base/modes.lua`. Loaded after the hook bus (it subscribes to
+-- `buffer-open` and fires typed events through `iota.hook`).
+
+iota.mode = iota.mode or {}
+iota.mode.__defs = iota.mode.__defs or {}      -- name → spec
+iota.mode.__active = iota.mode.__active or {}  -- buffer id → ordered active names
+iota.mode.__order = iota.mode.__order or 0     -- registration counter (tiebreak)
+
+-- Category → priority. Higher wins (DESIGN §8.1: UI > completion > service >
+-- language). Data, so packages and users can add categories or reprioritize.
+iota.mode.categories = iota.mode.categories or {
+  language = 1,
+  service = 2,
+  completion = 3,
+  ui = 4,
+}
+
+-- Register a mode. `spec` (all fields optional):
+--   category    = "language"|"service"|"completion"|"ui" (default "language")
+--   activate    = { extensions = {...}, shebang = "<lua pattern>" }
+--                 | function(info) -> boolean
+--   keybindings = a keymap table contributed as a candidate map when active
+--   hooks       = { enter = function(payload), exit = function(payload) }
+--   settings    = buffer-local settings (stored; resolved in E-3)
+function iota.mode.define(name, spec)
+  assert(type(name) == "string", "mode name must be a string")
+  assert(type(spec) == "table", "mode definition must be a table")
+  spec.name = name
+  spec.category = spec.category or "language"
+  iota.mode.__order = iota.mode.__order + 1
+  spec.__order = iota.mode.__order
+  iota.mode.__defs[name] = spec
+end
+
+local function priority_of(name)
+  local spec = iota.mode.__defs[name]
+  return spec and (iota.mode.categories[spec.category] or 0) or 0
+end
+
+-- Sort mode names into firing/candidate order: descending category priority,
+-- then registration order (DESIGN §8.3). Sorts in place, returns the array.
+local function order_modes(names)
+  table.sort(names, function(a, b)
+    local pa, pb = priority_of(a), priority_of(b)
+    if pa ~= pb then return pa > pb end
+    local sa = iota.mode.__defs[a].__order or 0
+    local sb = iota.mode.__defs[b].__order or 0
+    return sa < sb
+  end)
+  return names
+end
+
+-- The lowercased extension of a path (text after the last dot in the basename),
+-- or nil when the file has no extension. `foo/bar.RS` → `rs`.
+local function path_extension(path)
+  if not path then return nil end
+  local base = path:match("[^/\\]*$")
+  local ext = base:match("%.([^.]+)$")
+  return ext and ext:lower() or nil
+end
+
+-- Does mode `spec` claim this file? A function `activate` decides directly; a
+-- table matches on extension (exact, lowercased) or a `#!` shebang pattern.
+local function spec_matches(spec, info)
+  local act = spec.activate
+  if act == nil then return false end
+  if type(act) == "function" then
+    return act(info) and true or false
+  end
+  if act.extensions and info.extension then
+    for _, ext in ipairs(act.extensions) do
+      if ext:lower() == info.extension then return true end
+    end
+  end
+  if act.shebang and info.first_line and info.first_line:match("^#!") then
+    if info.first_line:match(act.shebang) then return true end
+  end
+  return false
+end
+
+-- Every registered mode whose `activate` claims `info`, unordered.
+function iota.mode.detect(info)
+  local matches = {}
+  for name, spec in pairs(iota.mode.__defs) do
+    if spec_matches(spec, info) then matches[#matches + 1] = name end
+  end
+  return matches
+end
+
+-- Run one mode's own `enter`/`exit` hook under pcall so a broken mode never
+-- blocks its siblings (mirrors the hook bus's per-handler isolation). The
+-- global `mode-enter`/`mode-exit` events are isolated by the bus itself.
+local function run_mode_hook(spec, which, payload)
+  local fn = spec.hooks and spec.hooks[which]
+  if type(fn) ~= "function" then return end
+  local ok, err = pcall(fn, payload)
+  if not ok then
+    iota.message("mode '" .. spec.name .. "' " .. which .. " hook error: " .. tostring(err))
+  end
+end
+
+-- Activate mode `name` on `buffer` (visible in `view`): its `enter` hook, then
+-- the `mode-enter` event. Callers maintain `__active`; this is the transition.
+function iota.mode.enter(view, buffer, name)
+  local spec = iota.mode.__defs[name]
+  if not spec then return end
+  local payload = { view = view, buffer = buffer, mode = name }
+  run_mode_hook(spec, "enter", payload)
+  iota.hook.run("mode-enter", payload)
+end
+
+function iota.mode.exit(view, buffer, name)
+  local spec = iota.mode.__defs[name]
+  if not spec then return end
+  local payload = { view = view, buffer = buffer, mode = name }
+  run_mode_hook(spec, "exit", payload)
+  iota.hook.run("mode-exit", payload)
+end
+
+-- Introspection: the active mode names for a buffer, in candidate order.
+function iota.mode.active(buffer)
+  return iota.mode.__active[buffer:id()] or {}
+end
+
+-- Build the detection `info` from a `buffer-open` payload — path + extension,
+-- and the first line (for shebangs) read straight off the buffer.
+local function file_info(payload)
+  local first_line
+  if payload.buffer then
+    local ok, line = pcall(function() return payload.buffer:line(0) end)
+    if ok then first_line = line end
+  end
+  return {
+    path = payload.path,
+    extension = path_extension(payload.path),
+    first_line = first_line,
+    buffer = payload.buffer,
+  }
+end
+
+-- The `buffer-open` handler (M-4): recompute the desired mode set and diff it
+-- against what is active — exit the departed, enter the arrived, store the new
+-- ordered set. Re-opening the same type is a no-op; switching type swaps.
+local function on_buffer_open(payload)
+  local buffer, view = payload.buffer, payload.view
+  if not buffer then return end
+  local bufid = buffer:id()
+
+  local desired = order_modes(iota.mode.detect(file_info(payload)))
+  local desired_set = {}
+  for _, n in ipairs(desired) do desired_set[n] = true end
+
+  local current = iota.mode.__active[bufid] or {}
+  local current_set = {}
+  for _, n in ipairs(current) do current_set[n] = true end
+
+  for _, n in ipairs(current) do
+    if not desired_set[n] then iota.mode.exit(view, buffer, n) end
+  end
+  for _, n in ipairs(desired) do
+    if not current_set[n] then iota.mode.enter(view, buffer, n) end
+  end
+
+  iota.mode.__active[bufid] = desired
+end
+
+iota.hook.add("buffer-open", on_buffer_open, { id = "mode-activation" })
+
+-- The keymap candidate maps an open buffer's active modes contribute, highest
+-- category priority first (the stored order). Consulted by `iota.keymap.walk`
+-- between the state map and base (DESIGN §8.1 step 2). Empty when no mode is
+-- active or the buffer has none.
+function iota.mode.candidate_keymaps(buffer)
+  local out = {}
+  if not buffer then return out end
+  local active = iota.mode.__active[buffer:id()]
+  if not active then return out end
+  for _, name in ipairs(active) do
+    local spec = iota.mode.__defs[name]
+    if spec and spec.keybindings then out[#out + 1] = spec.keybindings end
+  end
+  return out
+end

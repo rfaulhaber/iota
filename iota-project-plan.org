@@ -476,17 +476,53 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     =before=/=after= (only intra-event ordering), priority classes beyond
     explicit deps, and routing the §4.1 state hooks through this system (they
     stay standalone for now).
-30. NEXT: *Phase 3* continues with *Slice E-2* (modes: file-type detection —
-    extension/shebang → auto-attach the language's tree-sitter highlight +
-    indent on the =buffer-open= seam, so opening =foo.rs= highlights/indents
-    itself with no =:set-language=; the visible Phase 3 payoff), then *E-3*
-    (settings hierarchy: global → workspace → mode → buffer-local, DESIGN §10;
-    modes contribute buffer-local settings) and config loading (=init.lua= as
-    the entry point choosing packages). Remaining *Phase 5* polish (splits
-    /layout, viewport management, status-line content, base-keybinding fill-out)
-    and eventually *Phase 4* sockets (=iota --daemon= / =--connect=) follow.
-    Deferred as before: clipboard registers (=\"+=/=\"*=, need Phase 4 request
-    plumbing) and tree-sitter injections.
+30. [DONE 2026-07-07] mode system + file-type detection (Slice E-2, second
+    Phase 3 slice; design: =docs/hooks-modes-settings.md= §E-2, decisions
+    M-1..M-7). The visible Phase 3 payoff: opening =foo.rs= highlights and
+    indents itself with no =:set-language=. A mode is
+    =iota.mode.define(name, { category, activate, settings, keybindings, hooks })=
+    (DESIGN §8.3). *Framework vs. content (M-1):* the neutral framework is a core
+    tool =runtime/core/mode.lua= (registry, detection, activation, the
+    =mode-enter=/=mode-exit= typed events, the walk contribution) loaded after
+    =CORE_HOOK=; the bundled =rust=/=lua= language modes are defaults in
+    =runtime/base/modes.lua= loaded after =BASE=. *Active modes (M-2)* are keyed
+    by *buffer* id (=iota.mode.__active[buf]=), ordered by descending category
+    priority (UI > completion > service > language) then registration order.
+    *Detection (M-3):* =activate= is a table
+    ={ extensions = {...}, shebang = "<lua pattern>" }= (exact match on the
+    lowercased path extension; shebang against a =#!= first line) or a
+    =function(info)= escape hatch. *Activation (M-4)* is a single =buffer-open=
+    handler that *diffs* desired vs. active — exits departed modes (exit hook +
+    =mode-exit=), enters arrived ones (enter hook + =mode-enter=) — so re-opening
+    the same type does not churn and switching type swaps; per-mode hooks run
+    under =pcall= so one broken mode never blocks its siblings. *Keymap
+    contribution (M-5)* is the *only* edit outside the two new files:
+    =iota.keymap.walk= inserts each active mode's =keybindings= as a candidate
+    map between the state map and base (DESIGN §8.1 step 2) — zero Rust router
+    change, because the walk =ctx= already carried =buffer= (Slice B). *Language
+    modes (M-6):* =enter= calls =buffer:set_language(name)=, =exit= calls
+    =set_language(nil)=, so a type switch leaves no stale grammar; highlight and
+    indent then ride the existing TS-3/TS-5 machinery unchanged. =spec.settings=
+    is accepted but inert until E-3 (M-7). 7 tests (=iota-lua/keymap.rs=):
+    extension attach, shebang-without-extension, type swap, mode keybinding
+    through the walk, higher-category-wins, the typed events, broken-hook
+    isolation. Boundary/clippy/fmt clean; live smoke over =iota --debug=:
+    =main.rs= colours =fn=/=let= purple, =main= blue, =42= orange with no
+    =:set-language=; =.lua= (or a =#!…lua= shebang) attaches lua; =:e other.lua=
+    swaps grammars. v1 gaps: =markdown= mode (deferred to E-3 — no bundled
+    grammar, and it best demonstrates settings/keybindings); =spec.settings=
+    resolution; a =buffer-save= event; =when=-based conflict resolution between
+    same-category modes (pipeline supports it, no bundled mode uses it); routing
+    the §4.1 state hooks through the typed system.
+31. NEXT: *Phase 3* continues with *Slice E-3* (settings hierarchy: global →
+    workspace → mode → buffer-local, DESIGN §10; modes contribute buffer-local
+    settings, and a =markdown= mode demonstrates settings + keybindings with no
+    grammar) and config loading (=init.lua= as the entry point choosing
+    packages). Remaining *Phase 5* polish (splits/layout, viewport management,
+    status-line content, base-keybinding fill-out) and eventually *Phase 4*
+    sockets (=iota --daemon= / =--connect=) follow. Deferred as before: clipboard
+    registers (=\"+=/=\"*=, need Phase 4 request plumbing) and tree-sitter
+    injections.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

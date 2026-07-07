@@ -64,6 +64,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // the `iota` global (and `iota.message` for error isolation, from
     // ui::install). Load it before BASE, whose `edit` command fires `buffer-open`.
     lua.load(CORE_HOOK).exec()?;
+    // The mode framework subscribes to `buffer-open` and fires `mode-enter`/
+    // `mode-exit`, so it needs the hook bus loaded above; its bundled language
+    // modes (BASE_MODES) load after BASE.
+    lua.load(CORE_MODE).exec()?;
     // After CORE_KEYMAP: the command-line state needs `iota.state`/`iota.keymap`
     // (loaded above) and `iota.command.run` (from Dispatcher::install, earlier).
     lua.load(CORE_COMMANDLINE).exec()?;
@@ -71,6 +75,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.load(CORE_CURSORS).exec()?;
     lua.load(CORE_SYNTAX).exec()?;
     lua.load(BASE).exec()?;
+    // The bundled `rust`/`lua` language modes: after BASE (they call
+    // `iota.mode.define` from CORE_MODE) and after CORE_SYNTAX (their `enter`
+    // attaches a grammar). Highlighting/indent then ride the existing machinery.
+    lua.load(BASE_MODES).exec()?;
     Ok(())
 }
 
@@ -635,11 +643,13 @@ fn command_def(lua: &Lua, name: &str) -> mlua::Result<Option<Function>> {
 // `base` the minimal modeless default, `vim` an opt-in paradigm package.
 const CORE_KEYMAP: &str = include_str!("../../runtime/core/keymap.lua");
 const CORE_HOOK: &str = include_str!("../../runtime/core/hook.lua");
+const CORE_MODE: &str = include_str!("../../runtime/core/mode.lua");
 const CORE_COMMANDLINE: &str = include_str!("../../runtime/core/commandline.lua");
 const CORE_OPERATOR: &str = include_str!("../../runtime/core/operator.lua");
 const CORE_CURSORS: &str = include_str!("../../runtime/core/cursors.lua");
 const CORE_SYNTAX: &str = include_str!("../../runtime/core/syntax.lua");
 const BASE: &str = include_str!("../../runtime/base/init.lua");
+const BASE_MODES: &str = include_str!("../../runtime/base/modes.lua");
 const VIM: &str = include_str!("../../runtime/vim/init.lua");
 
 #[cfg(test)]
@@ -3532,5 +3542,189 @@ mod tests {
         r.feed_command(rt.lua(), &mut d, v, "edit", std::slice::from_ref(&path))
             .unwrap();
         assert_eq!(rt.eval::<String>("OPENED_PATH").unwrap(), path);
+    }
+
+    // ── Slice E-2: modes ──────────────────────────────────────────────────
+
+    // A command that captures the current buffer's language and active modes
+    // into globals, so a test can read them after an `edit`.
+    const PROBE_MODE: &str = r#"
+        iota.command.define("probe_mode", function(ctx)
+          LANG = ctx.buffer:language()
+          ACTIVE = table.concat(iota.mode.active(ctx.buffer), ",")
+        end)
+    "#;
+
+    fn edit(
+        r: &mut InputRouter,
+        rt: &LuaRuntime,
+        d: &mut Dispatcher,
+        v: ViewId,
+        path: &str,
+        text: &str,
+    ) {
+        fs_err::write(path, text).unwrap();
+        r.feed_command(
+            rt.lua(),
+            d,
+            v,
+            "edit",
+            std::slice::from_ref(&path.to_string()),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn opening_a_rust_file_attaches_the_grammar() {
+        // The visible Phase 3 payoff: `.rs` → rust mode → tree-sitter attached,
+        // with no `:set-language`.
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/main.rs", dir.path().display());
+        runtime_define(&rt, PROBE_MODE);
+        edit(&mut r, &rt, &mut d, v, &path, "fn main() {}\n");
+        r.feed_command(rt.lua(), &mut d, v, "probe_mode", &[])
+            .unwrap();
+        assert_eq!(rt.eval::<String>("LANG").unwrap(), "rust");
+        assert_eq!(rt.eval::<String>("ACTIVE").unwrap(), "rust");
+    }
+
+    #[tokio::test]
+    async fn a_shebang_activates_a_mode_without_an_extension() {
+        // No recognized extension, but `#!...lua` on the first line detects lua.
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/script", dir.path().display());
+        runtime_define(&rt, PROBE_MODE);
+        edit(
+            &mut r,
+            &rt,
+            &mut d,
+            v,
+            &path,
+            "#!/usr/bin/env lua\nprint(1)\n",
+        );
+        r.feed_command(rt.lua(), &mut d, v, "probe_mode", &[])
+            .unwrap();
+        assert_eq!(rt.eval::<String>("LANG").unwrap(), "lua");
+        assert_eq!(rt.eval::<String>("ACTIVE").unwrap(), "lua");
+    }
+
+    #[tokio::test]
+    async fn switching_file_type_swaps_modes() {
+        // Re-editing into a different type exits the old mode (detaching its
+        // grammar) and enters the new one — the M-4 activation diff.
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let rs = format!("{}/a.rs", dir.path().display());
+        let lua = format!("{}/b.lua", dir.path().display());
+        runtime_define(&rt, PROBE_MODE);
+        edit(&mut r, &rt, &mut d, v, &rs, "fn f() {}\n");
+        edit(&mut r, &rt, &mut d, v, &lua, "print(1)\n");
+        r.feed_command(rt.lua(), &mut d, v, "probe_mode", &[])
+            .unwrap();
+        assert_eq!(rt.eval::<String>("LANG").unwrap(), "lua");
+        assert_eq!(rt.eval::<String>("ACTIVE").unwrap(), "lua");
+    }
+
+    #[tokio::test]
+    async fn a_mode_keybinding_reaches_the_walk() {
+        // M-5: an active mode's `keybindings` become a candidate map, so a key
+        // unbound in the state/base resolves to the mode's binding.
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/x.probe", dir.path().display());
+        runtime_define(
+            &rt,
+            r#"
+            PROBE_RAN = false
+            iota.mode.define("probetest", {
+              activate = { extensions = { "probe" } },
+              keybindings = { ["Q"] = { run = function() PROBE_RAN = true end } },
+            })
+        "#,
+        );
+        edit(&mut r, &rt, &mut d, v, &path, "hello\n");
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "Q");
+        assert!(rt.eval::<bool>("PROBE_RAN").unwrap());
+    }
+
+    #[tokio::test]
+    async fn higher_category_mode_wins_the_key() {
+        // Two modes claim the file; the higher-priority category's binding wins
+        // (M-2 ordering feeding M-5's candidate order).
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/x.probe", dir.path().display());
+        runtime_define(
+            &rt,
+            r#"
+            WON = nil
+            iota.mode.define("lang_probe", {
+              category = "language",
+              activate = { extensions = { "probe" } },
+              keybindings = { ["Q"] = { run = function() WON = "language" end } },
+            })
+            iota.mode.define("ui_probe", {
+              category = "ui",
+              activate = { extensions = { "probe" } },
+              keybindings = { ["Q"] = { run = function() WON = "ui" end } },
+            })
+        "#,
+        );
+        edit(&mut r, &rt, &mut d, v, &path, "hello\n");
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "Q");
+        assert_eq!(rt.eval::<String>("WON").unwrap(), "ui");
+    }
+
+    #[tokio::test]
+    async fn mode_enter_and_exit_events_fire() {
+        // The typed `mode-enter`/`mode-exit` events bracket a mode's lifetime:
+        // enter on open, exit when a later open no longer matches.
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let rs = format!("{}/a.rs", dir.path().display());
+        let txt = format!("{}/b.txt", dir.path().display());
+        runtime_define(
+            &rt,
+            r#"
+            EVENTS = {}
+            iota.hook.add("mode-enter", function(p) EVENTS[#EVENTS+1] = "enter:" .. p.mode end)
+            iota.hook.add("mode-exit",  function(p) EVENTS[#EVENTS+1] = "exit:"  .. p.mode end)
+        "#,
+        );
+        edit(&mut r, &rt, &mut d, v, &rs, "fn f() {}\n");
+        edit(&mut r, &rt, &mut d, v, &txt, "plain text\n");
+        assert_eq!(
+            rt.eval::<String>("table.concat(EVENTS, ',')").unwrap(),
+            "enter:rust,exit:rust"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_broken_mode_hook_is_isolated() {
+        // One mode's enter hook raising must not stop a sibling mode on the same
+        // file from activating (framework-level pcall, mirroring the hook bus).
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/x.boom", dir.path().display());
+        runtime_define(
+            &rt,
+            r#"
+            GOOD_RAN = false
+            iota.mode.define("boom", {
+              activate = { extensions = { "boom" } },
+              hooks = { enter = function() error("kaboom") end },
+            })
+            iota.mode.define("good", {
+              activate = { extensions = { "boom" } },
+              hooks = { enter = function() GOOD_RAN = true end },
+            })
+        "#,
+        );
+        edit(&mut r, &rt, &mut d, v, &path, "data\n");
+        assert!(rt.eval::<bool>("GOOD_RAN").unwrap());
     }
 }
