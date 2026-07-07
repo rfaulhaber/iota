@@ -69,11 +69,18 @@ impl UserData for ViewHandle {
         });
 
         methods.add_method("set_state", |lua, this, name: String| {
-            Self::with_editor_mut(lua, |editor| {
+            // Record the transition for the router to fire `on_exit`/`on_enter`
+            // hooks after the command (§4.1) — never synchronously here.
+            let from = Self::with_editor_mut(lua, |editor| {
                 let view = editor.view_mut(this.id).ok_or_else(view_closed)?;
-                view.set_state(name);
-                Ok(())
-            })
+                let from = view.state().to_owned();
+                view.set_state(name.as_str());
+                Ok(from)
+            })?;
+            if from != name {
+                crate::state::record(lua, this.id, from, name);
+            }
+            Ok(())
         });
 
         // Insert `text` at *every* caret as one batch / undo node. Right-gravity

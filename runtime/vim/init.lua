@@ -730,6 +730,12 @@ do
 
   local base_commit = iota.keymap.commit_text
   iota.keymap.commit_text = function(ctx) base_commit(ctx); rec_type(ctx, ctx.text) end
+
+  -- Mode indicator via state entry/exit hooks (§4.1): vim's `-- INSERT --`,
+  -- shown on entry and cleared on exit. The first user-facing use of on_enter/
+  -- on_exit; visual and visual-block carry their own below.
+  insert_def.on_enter = function() iota.status("-- INSERT --") end
+  insert_def.on_exit = function() iota.status("") end
 end
 
 -- ── Find-char motions (keymap-state-mode.md §6.1) ────────────────────────────
@@ -1010,6 +1016,8 @@ iota.state.define("visual", {
   count = "prefix",
   register = "prefix",
   fallback = function(_ctx) end,
+  on_enter = function() iota.status("-- VISUAL --") end,
+  on_exit = function() iota.status("") end,
   keymaps = {
     ["<esc>"] = { run = function(ctx) ctx.view:collapse_selections(); ctx.view:set_state("normal") end },
     ["v"]     = { run = function(ctx) ctx.view:collapse_selections(); ctx.view:set_state("normal") end },
@@ -1037,6 +1045,8 @@ iota.state.define("visual-block", {
   count = "prefix",
   register = "prefix",
   fallback = function(_ctx) end,
+  on_enter = function() iota.status("-- VISUAL BLOCK --") end,
+  on_exit = function() iota.status("") end,
   keymaps = {
     ["<esc>"] = { run = function(ctx) block_exit(ctx) end },
     ["C-v"]   = { run = function(ctx) block_exit(ctx) end },

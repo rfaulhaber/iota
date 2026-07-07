@@ -34,10 +34,15 @@ use mlua::{Function, Lua, Table, Value};
 
 use crate::buffer::BufferHandle;
 use crate::command::Dispatcher;
+use crate::state::StateTransitions;
 use crate::view::ViewHandle;
 
 /// Default ambiguity-timeout window (§7). Configurable per [`InputRouter`].
 const DEFAULT_TIMEOUT_MS: u64 = 500;
+
+/// Upper bound on state-hook drain rounds per command (§4.1): a pair of hooks
+/// that transition into each other cannot hang input; the excess is logged.
+const MAX_HOOK_DRAIN: usize = 32;
 
 /// Install the neutral keymap surface: the `iota.state`/`iota.keymap` registries
 /// and trie walk, the operator/motion/text-object framework, and the minimal
@@ -48,6 +53,9 @@ const DEFAULT_TIMEOUT_MS: u64 = 500;
 /// [`Dispatcher::install`](crate::command::Dispatcher::install)), and
 /// `iota.status` (from [`ui::install`](crate::ui::install)) to already exist.
 pub fn install(lua: &Lua) -> mlua::Result<()> {
+    // The state-transition queue backs `on_enter`/`on_exit` hooks (§4.1); it
+    // must exist before any `view:set_state` runs.
+    crate::state::install(lua);
     // `iota.syntax` (engine accessors) must exist before core/syntax.lua
     // layers its policy onto it.
     crate::syntax::install(lua)?;
@@ -174,7 +182,7 @@ impl InputRouter {
             if token.chars().count() == 1 {
                 let ctx = build_context(lua, view, Some(token), text, count, None, &[])?;
                 ctx.set("arg", token)?;
-                dispatcher.dispatch_function(lua, run, Value::Table(ctx))?;
+                self.dispatch_and_fire(lua, dispatcher, run, Value::Table(ctx))?;
             }
             return Ok(());
         }
@@ -263,7 +271,7 @@ impl InputRouter {
                 }
                 return Ok(());
             }
-            dispatcher.dispatch_function(lua, run, Value::Table(ctx))?;
+            self.dispatch_and_fire(lua, dispatcher, run, Value::Table(ctx))?;
             self.pending.remove(&view);
             Ok(())
         } else {
@@ -286,7 +294,7 @@ impl InputRouter {
         self.pending.remove(&view);
         let ctx = build_context(lua, view, None, Some(text), None, None, &[])?;
         let commit = keymap_fn(lua, "commit_text")?;
-        dispatcher.dispatch_function(lua, commit, Value::Table(ctx))?;
+        self.dispatch_and_fire(lua, dispatcher, commit, Value::Table(ctx))?;
         Ok(())
     }
 
@@ -304,8 +312,51 @@ impl InputRouter {
             return Ok(false);
         };
         let ctx = build_context(lua, view, None, None, None, None, args)?;
-        dispatcher.dispatch_function(lua, function, Value::Table(ctx))?;
+        self.dispatch_and_fire(lua, dispatcher, function, Value::Table(ctx))?;
         Ok(true)
+    }
+
+    /// Dispatch `function` with `arg`, then fire any state-entry/exit hooks the
+    /// command's `set_state` calls triggered (§4.1). Every command reaches Lua
+    /// through this seam, so hooks fire in the same input cycle as their cause.
+    fn dispatch_and_fire(
+        &mut self,
+        lua: &Lua,
+        dispatcher: &mut Dispatcher,
+        function: Function,
+        arg: Value,
+    ) -> mlua::Result<()> {
+        dispatcher.dispatch_function(lua, function, arg)?;
+        self.fire_state_hooks(lua, dispatcher)
+    }
+
+    /// Drain the recorded state transitions and dispatch each state's `on_exit`
+    /// then `on_enter` as its *own* coroutine — so a hook demotes on yield like
+    /// any command (§4.2), rather than running re-entrantly inside `set_state`.
+    /// A hook may transition again, so this loops until the queue drains, bounded
+    /// by [`MAX_HOOK_DRAIN`] so a ping-ponging pair of hooks cannot hang input.
+    fn fire_state_hooks(&mut self, lua: &Lua, dispatcher: &mut Dispatcher) -> mlua::Result<()> {
+        for _ in 0..MAX_HOOK_DRAIN {
+            let transitions = match lua.app_data_ref::<StateTransitions>() {
+                Some(queue) => queue.drain(),
+                None => return Ok(()),
+            };
+            if transitions.is_empty() {
+                return Ok(());
+            }
+            for transition in transitions {
+                if let Some(hook) = state_hook(lua, &transition.from, "on_exit")? {
+                    let ctx = build_context(lua, transition.view, None, None, None, None, &[])?;
+                    dispatcher.dispatch_function(lua, hook, Value::Table(ctx))?;
+                }
+                if let Some(hook) = state_hook(lua, &transition.to, "on_enter")? {
+                    let ctx = build_context(lua, transition.view, None, None, None, None, &[])?;
+                    dispatcher.dispatch_function(lua, hook, Value::Table(ctx))?;
+                }
+            }
+        }
+        log::warn!("state hook drain exceeded {MAX_HOOK_DRAIN} rounds; dropping the remainder");
+        Ok(())
     }
 
     /// The earliest armed timeout deadline across all views, if any. The server
@@ -364,7 +415,7 @@ impl InputRouter {
         )?;
         let outcome = walk(lua, &ctx, &tokens)?;
         if let Some(run) = outcome.run {
-            dispatcher.dispatch_function(lua, run, Value::Table(ctx))?;
+            self.dispatch_and_fire(lua, dispatcher, run, Value::Table(ctx))?;
         } else {
             self.flush_to_fallback(lua, dispatcher, view, outcome.fallback.as_ref())?;
         }
@@ -396,7 +447,7 @@ impl InputRouter {
         };
         for (token, text) in buffered {
             let ctx = build_context(lua, view, Some(&token), text.as_deref(), None, None, &[])?;
-            dispatcher.dispatch_function(lua, fallback.clone(), Value::Table(ctx))?;
+            self.dispatch_and_fire(lua, dispatcher, fallback.clone(), Value::Table(ctx))?;
         }
         Ok(())
     }
@@ -534,6 +585,20 @@ fn state_timeout(lua: &Lua, state: &str, default: Duration) -> mlua::Result<Opti
         Value::Number(ms) if ms >= 0.0 => Ok(Some(Duration::from_millis(ms as u64))),
         // nil, `true`, or anything else → the router default.
         _ => Ok(Some(default)),
+    }
+}
+
+/// The `on_enter` / `on_exit` hook of state `name`, if defined as a function
+/// (§4.1). An absent state or a nil / non-function field yields `None`.
+fn state_hook(lua: &Lua, name: &str, hook: &str) -> mlua::Result<Option<Function>> {
+    let iota: Table = lua.globals().get("iota")?;
+    let states: Table = iota.get::<Table>("state")?.get("__defs")?;
+    let Value::Table(def) = states.get::<Value>(name)? else {
+        return Ok(None);
+    };
+    match def.get::<Value>(hook)? {
+        Value::Function(hook) => Ok(Some(hook)),
+        _ => Ok(None),
     }
 }
 
@@ -3124,5 +3189,140 @@ mod tests {
         assert_eq!(view_text(&rt, v), "");
         r.feed_key(rt.lua(), &mut d, v, "<cr>", None).unwrap();
         assert_eq!(rt.eval::<String>("CAPARGS").unwrap(), "one,two");
+    }
+
+    // ── State entry/exit hooks (Slice D-9, keymap-state-mode.md §4.1) ──
+
+    #[tokio::test]
+    async fn on_enter_hook_fires_on_a_transition() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"
+            HOOK_LOG = {}
+            iota.state.define("probe", {
+                on_enter = function() HOOK_LOG[#HOOK_LOG + 1] = "enter" end,
+                on_exit  = function() HOOK_LOG[#HOOK_LOG + 1] = "exit" end,
+            })
+            iota.command.define("to-probe", function(ctx) ctx.view:set_state("probe") end)
+        "#,
+        );
+        r.feed_command(rt.lua(), &mut d, v, "to-probe", &[])
+            .unwrap();
+        assert_eq!(
+            rt.eval::<String>("table.concat(HOOK_LOG, ',')").unwrap(),
+            "enter"
+        );
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "probe");
+    }
+
+    #[tokio::test]
+    async fn on_exit_hook_fires_when_leaving_a_state() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"
+            HOOK_LOG = {}
+            iota.state.define("probe", { on_exit = function() HOOK_LOG[#HOOK_LOG + 1] = "exit" end })
+            iota.command.define("to-probe", function(ctx) ctx.view:set_state("probe") end)
+            iota.command.define("leave", function(ctx) ctx.view:set_state("normal") end)
+        "#,
+        );
+        r.feed_command(rt.lua(), &mut d, v, "to-probe", &[])
+            .unwrap();
+        r.feed_command(rt.lua(), &mut d, v, "leave", &[]).unwrap();
+        assert_eq!(
+            rt.eval::<String>("table.concat(HOOK_LOG, ',')").unwrap(),
+            "exit"
+        );
+    }
+
+    #[tokio::test]
+    async fn exit_of_the_old_state_fires_before_enter_of_the_new() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"
+            HOOK_LOG = {}
+            iota.state.define("a", { on_exit  = function() HOOK_LOG[#HOOK_LOG + 1] = "exit-a" end })
+            iota.state.define("b", { on_enter = function() HOOK_LOG[#HOOK_LOG + 1] = "enter-b" end })
+            iota.command.define("to-a", function(ctx) ctx.view:set_state("a") end)
+            iota.command.define("to-b", function(ctx) ctx.view:set_state("b") end)
+        "#,
+        );
+        r.feed_command(rt.lua(), &mut d, v, "to-a", &[]).unwrap();
+        r.feed_command(rt.lua(), &mut d, v, "to-b", &[]).unwrap();
+        assert_eq!(
+            rt.eval::<String>("table.concat(HOOK_LOG, ',')").unwrap(),
+            "exit-a,enter-b"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_state_fires_no_hook() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"
+            HOOK_COUNT = 0
+            iota.state.define("probe", { on_enter = function() HOOK_COUNT = HOOK_COUNT + 1 end })
+            iota.command.define("to-probe", function(ctx) ctx.view:set_state("probe") end)
+        "#,
+        );
+        r.feed_command(rt.lua(), &mut d, v, "to-probe", &[])
+            .unwrap();
+        // Already in `probe`: `set_state("probe")` records no transition.
+        r.feed_command(rt.lua(), &mut d, v, "to-probe", &[])
+            .unwrap();
+        assert_eq!(rt.eval::<i64>("HOOK_COUNT").unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_hook_that_transitions_again_chains() {
+        // A hook is a real dispatched command, so it may itself `set_state`; the
+        // router's drain loop picks up the follow-on transition.
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"
+            HOOK_LOG = {}
+            iota.state.define("mid", { on_enter = function(ctx)
+                HOOK_LOG[#HOOK_LOG + 1] = "mid"; ctx.view:set_state("final")
+            end })
+            iota.state.define("final", { on_enter = function() HOOK_LOG[#HOOK_LOG + 1] = "final" end })
+            iota.command.define("go", function(ctx) ctx.view:set_state("mid") end)
+        "#,
+        );
+        r.feed_command(rt.lua(), &mut d, v, "go", &[]).unwrap();
+        assert_eq!(
+            rt.eval::<String>("table.concat(HOOK_LOG, ',')").unwrap(),
+            "mid,final"
+        );
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "final");
+    }
+
+    #[tokio::test]
+    async fn vim_insert_mode_indicator_shows_and_clears() {
+        // The first user-facing use: entering insert shows `-- INSERT --`,
+        // exiting clears it — via the insert state's on_enter/on_exit.
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "x").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "i");
+        let shown = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
+        assert!(
+            shown
+                .iter()
+                .any(|e| matches!(e, ui::UiEffect::Status(s) if s == "-- INSERT --")),
+            "entering insert should show the indicator: {shown:?}"
+        );
+        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        let cleared = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
+        assert!(
+            cleared
+                .iter()
+                .any(|e| matches!(e, ui::UiEffect::Status(s) if s.is_empty())),
+            "leaving insert should clear the indicator: {cleared:?}"
+        );
     }
 }

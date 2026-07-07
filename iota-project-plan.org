@@ -372,10 +372,39 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     and in-line cursor editing (left/right within the line — append/backspace
     only); arrow/=C-s= keys in the command line still fall through to the base
     map (a corollary of the no-inline-editing gap).
-26. NEXT: the socket transport (Phase 4 pull-forward), or another Phase 6
-    pull-forward (tree-sitter injections), or any remaining Phase 2 depth —
-    the command prompt was the last big §8 Lua gap; the vim package now covers
-    the core modal vocabulary.
+26. [DONE 2026-07-07] Phase 2 depth — state entry/exit hooks (keymap Slice D-9;
+    design: =docs/keymap-state-mode.md= §4.1). The genuinely-last open Phase 2
+    Lua sub-item: a state def may carry =on_enter=/=on_exit= (flat fields beside
+    =fallback=/=commit=), fired when a view transitions state — the primitive
+    Phase 3's =mode-enter=/=mode-exit= will build on. *Decision:* record the
+    transition, fire hooks as *dispatched coroutines after the command*, never
+    synchronously inside =set_state= (which runs deep in a command's Lua
+    execution — a synchronous hook would risk unbounded re-entrancy and, worse,
+    be unable to yield across the =set_state= C-call boundary). Mechanism:
+    =view:set_state= records =(view, from, to)= in a new =StateTransitions= queue
+    in Lua =app_data= (mirroring =UiEffects=, only when =from ≠ to=); the
+    =InputRouter= drains it after every dispatch via one =dispatch_and_fire=
+    seam, dispatching each state's =on_exit= then =on_enter= as its own
+    coroutine (so a hook demotes on yield like any command). The drain loops
+    until empty — a hook may transition again — bounded by =MAX_HOOK_DRAIN= (32)
+    so a ping-ponging pair cannot hang input. New =crates/iota-lua/state.rs=;
+    =set_state= records; =keymap::install= installs the queue (covers server +
+    tests). *First user-facing use* (vim policy): mode indicators — =insert= /
+    =visual= / =visual-block= carry =on_enter= showing =-- INSERT --= /
+    =-- VISUAL --= / =-- VISUAL BLOCK --= via =iota.status=, cleared on =on_exit=.
+    6 new tests (enter, exit, exit-before-enter order, no-op on unchanged state,
+    a hook that chains another transition, the vim indicator). Live smoke: =i= /
+    =v= / =C-v= show the three indicators over the protocol. *Phase 2's Lua
+    checklist is now functionally complete.* v1 gaps: multi-handler ordering /
+    dependencies / error-isolation per event (that is the Phase 3 typed-hook
+    system; a state has at most one =on_enter=/=on_exit=).
+27. NEXT: Phase 2 Lua is complete. Options: the socket transport (Phase 4
+    pull-forward), tree-sitter injections (Phase 6 pull-forward), or beginning
+    Phase 3 proper (settings hierarchy, mode system, the typed hook system that
+    generalizes §4.1's single-handler state hooks). The last remaining Phase 2
+    *register* gap (clipboard =\"+=/=\"*= via client mediation) is deferred: it
+    needs server-initiated request plumbing (=ServerRequest::ClipboardRead=)
+    that the synchronous interactive path can't block on — genuinely Phase 4.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

@@ -101,6 +101,46 @@ The **baseline** ships two states so the editor is usable: `insert` (fallback =
 self-insert; cursor = bar) and `normal` (fallback = bell/no-op; cursor = block).
 Modeless use just stays in `insert`.
 
+### 4.1 State entry/exit hooks (Slice D-9 design)
+
+A state definition may carry `on_enter` / `on_exit` functions (flat fields
+beside `fallback`/`commit`, matching the state-def style; the `DESIGN.md` §8.3
+`hooks = { enter, exit }` shape is reserved for *modes* in Phase 3). When a view
+transitions state, the old state's `on_exit` fires, then the new state's
+`on_enter` — each with a fresh dispatch context (`ctx.view`/`ctx.buffer`). These
+are the state-machine's entry/exit hooks (the last open Phase 2 Lua item) and
+the primitive Phase 3's `mode-enter`/`mode-exit` will build on. Canonical use:
+vim mode indicators (`-- INSERT --` / `-- VISUAL --` via `iota.status`) and
+per-state setup/teardown.
+
+**Decision — record the transition, fire hooks as dispatched coroutines after
+the command, not synchronously inside `set_state`.** `view:set_state` runs deep
+inside a command's Lua execution, holding no borrow it could safely call back
+across, and firing a Lua hook there would (a) risk unbounded re-entrancy if the
+hook itself transitions and (b) forbid the hook from yielding — it would try to
+`coroutine.yield` across the `set_state` C-call boundary and error. Instead:
+
+- `view:set_state` records `(view, from, to)` in a `StateTransitions` queue in
+  the Lua VM's `app_data` (mirroring `UiEffects`), only when `from ≠ to`.
+- After a command dispatch completes, the `InputRouter` **drains** the queue and
+  dispatches each state's `on_exit`/`on_enter` as its own fresh coroutine — so a
+  hook demotes on yield exactly like a command (§4.2 two-domain model), and a
+  hook that transitions again just enqueues more work. The drain loops until the
+  queue is empty, bounded by a depth guard (a hook ping-ponging between two
+  states cannot hang the editor; excess is logged and dropped).
+- The drain runs after every dispatch site (key, committed text, command,
+  timeout) via one `dispatch_and_fire` wrapper, so hooks fire in the same input
+  cycle as the transition that caused them.
+
+`on_exit`'s context reflects the already-changed state label (the transition is
+recorded post-change); a hook identifies itself by *being* a given state's hook,
+not by reading `ctx.state`. Ordering across a chain (A→B where B's `on_enter`
+goes B→C) is exit(A), enter(B), exit(B), enter(C) — drained in order. Out of
+scope (v1): hook ordering/dependencies and error-isolation across *multiple*
+handlers per event (that is the Phase 3 typed-hook system); a state has at most
+one `on_enter`/`on_exit`, and an erroring hook surfaces through the normal
+dispatch error boundary.
+
 ## 5. Keymaps as tries
 
 A keymap is a trie keyed by canonical tokens. **Decision — represent it as
