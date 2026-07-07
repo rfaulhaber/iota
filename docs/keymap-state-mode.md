@@ -191,6 +191,40 @@ and for the dispatcher, while behavior and data stay in Lua. It is compatible
 with the later boundary-cost contingency of compiling hot tries into Rust
 (`CLAUDE.md`): the `step` function is the seam to optimize.
 
+### 6.1 Literal key-argument capture (Slice D-6b design)
+
+Some bindings consume *the next key as an opaque argument*, not as a trie step:
+vim's `m{a-z}` (set mark), `` `{a-z} `` / `'{a-z}` (jump to mark), `r{char}`
+(replace), `f{char}`/`t{char}` (find), `q{reg}`/`@{reg}` (macros); emacs's
+`C-x r {char}` register commands. The key that follows is data — any character —
+so it cannot be enumerated as trie children without listing the whole alphabet,
+and it must bypass count/register/trie resolution the way the register name
+after `"` already does (§6 as-built).
+
+The engine generalizes the `awaiting_register` special-case into a neutral
+**capture** rule at the *binding* level. A keymap node may carry `capture =
+true` alongside its `run`. When the trie walk resolves such a binding, the
+router does not dispatch immediately: it stores the resolved function in the
+view's pending state (`awaiting_arg`) and waits. The next key's token is
+delivered to that function as `ctx.arg` (a single string), then pending clears.
+A special token (`<esc>`, `C-x`, …) while awaiting the argument cancels the
+whole pending state — vim's `m<esc>` abort, the exact mirror of `"<esc>`.
+
+This is neutral mechanism: the engine never learns what the argument *means*
+(a mark name, a register, a literal to insert). vim binds `m`/`` ` ``/`'` with
+`capture = true`; a macro package would bind `q`/`@` the same way; nothing in
+Rust knows about marks. Any accumulated count rides through to the captured
+command (so a future `3rx` works). The register prefix (`"`) remains its own
+specialized rule rather than being re-expressed over capture — `"` feeds
+`ctx.register` with its mirroring and count-multiplication semantics (§9.4),
+whereas capture feeds the generic `ctx.arg`; folding one into the other is a
+possible later cleanup, not this slice's work.
+
+The walk (`iota.keymap.walk`) reports `capture` beside `run` so the router sees
+it without a second lookup; `capture` is treated as binding metadata (like
+`run`/`when`/`desc`), never as a continuation key, so a `capture` binding stays
+a leaf rather than looking like an ambiguous prefix.
+
 ## 7. Ambiguity timeout
 
 A pending sequence that is *both* a complete binding and a prefix (`d` vs `dd`)
@@ -471,6 +505,41 @@ registers wait on the Phase 4 `ClipboardRead`/`ClipboardWrite` protocol
 requests), and count-multiplication interacting with an *appended* count on the
 motion beyond the single product (`3"a2d3w` corner).
 
+### 9.5 Named marks (Slice D-6b design)
+
+vim's `m{a-z}` / `` `{a-z} `` / `'{a-z}` — set a mark, jump to its exact
+position (`` ` ``) or the first non-blank of its line (`'`) — plus the
+jump-back mark `` `` ``/`''` (the position before the last jump). This is the
+first *user-facing* use of the core `MarkStore` (`DESIGN.md` §4.3): a named
+mark is a `buffer:create_mark(offset)` handle, so it **remaps across edits for
+free** — that is the entire reason marks exist as a primitive. No new engine
+position-tracking; the marks ride the same remapping the cursors do.
+
+Built on the §6.1 capture mechanism: `m`/`` ` ``/`'` are bindings with
+`capture = true`, so the mark name arrives as `ctx.arg`. Policy in
+`runtime/vim`:
+
+- A per-buffer table `name → mark handle`, keyed by `buffer:id()` (the new
+  neutral accessor mirroring `view:id()`). Re-setting a mark frees the old
+  handle (marks are explicitly-freed buffer resources, §4.3) before allocating
+  the new one — no leak.
+- `` `a `` collapses to one cursor and moves it to `mark:position()`; `'a`
+  moves to the first non-blank column of the mark's line. Movement reuses the
+  `apply_operator({}, {target})` pure-move path — no undo node.
+- Every jump first records the pre-jump position as the **context mark**
+  (`` ` ``/`'`), so `` `` `` jumps there; because recording happens *before*
+  the move, `` `` `` toggles between the two positions, matching vim.
+- `mark:position()` blesses the staleness guard (§4.2), so a jump inside a
+  resumed command re-syncs like any mark read.
+
+Out of scope (documented v1 gaps): uppercase/global marks `` `A `` (need
+multi-file), the numbered `` `0 ``–`` `9 `` viminfo marks, the change/yank
+bound marks `` `[ `` / `` `] `` / `` `< `` / `` `> ``, `` `^ `` last-insert,
+and mark-jumps as operator-pending *motions* (`` d`a ``) — the motion
+signature is `(buf, head, count)`, with no room for the mark argument, so
+motion-form marks want a small framework widening deferred to when `f`/`t`
+(also argument-taking motions) land.
+
 ## 10. Modes (§8.3)
 
 `iota.mode.define(name, { category, activate, settings, keybindings, hooks })`.
@@ -711,6 +780,8 @@ defaults?*
 | numeric argument | digits | `C-u` | digits | per-state digit count (`count="prefix"`, opt-in); `C-u` is a package command over per-view state | ✅ overridable |
 | prefix timeout | flush on expiry | **never** | — | per-state `timeout = <ms> | false` | ✅ (fixed) |
 | registers | `"x` + special (`"_`/`"0`/`"1-9`/`"-`/`"A`) | kill-ring / `C-x r` | `"x` | store: neutral core (C-2); selection: per-state `register = "prefix"` rule → `ctx.register`; the *special-register model* (black hole, numbered ring, small-delete, uppercase append) is package policy over the store; only count-multiplication is engine | ✅ (D-4, D-6a) |
+| literal key argument | `m`/`` ` ``/`'`/`r`/`f`/`t`/`q`/`@` | `C-x r {c}` | `m`/`r`/… | binding-level `capture = true` → next key as `ctx.arg`; engine never learns its meaning | ✅ (D-6b) |
+| marks / saved positions | `` `a ``/`'a`/`` `` `` | registers, `C-x C-x` | `` `a `` | core `MarkStore` (edit-remapped) via `buffer:create_mark`; the named-mark table + jump-back are package policy over capture + marks | ✅ (D-6b) |
 | cancel / quit | `<esc>` | `C-g` | `<esc>` | needs an engine "reset pending" the cancel key binds | ⚠️ tracked |
 | repeat | `.` | — | — | `replay(ctx)` closure, replayed per current cursor; entirely in the vim package | ✅ (C-3b) |
 | commands | `:` | `M-x` | `:` | `iota.command` registry + dispatch | ✅ |

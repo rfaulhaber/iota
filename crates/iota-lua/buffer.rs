@@ -7,6 +7,7 @@ use iota_core::{
     mark::{Bias, MarkId},
 };
 use mlua::UserData;
+use slotmap::Key;
 
 use super::error::{LuaOutcomeExt, LuaResultExt};
 use super::stale;
@@ -244,6 +245,10 @@ impl UserData for BufferHandle {
         methods.add_method("is_empty", |lua, this, ()| {
             this.with_buffer(lua, |buf| Ok(buf.is_empty()))
         });
+
+        // Stable per-buffer identity (mirrors `view:id()`): the key a package
+        // uses to scope buffer-local Lua state such as vim's named-mark table.
+        methods.add_method("id", |_lua, this, ()| Ok(this.id.data().as_ffi()));
 
         methods.add_method("line_content_len", |lua, this, idx: usize| {
             this.with_buffer(lua, |buf| {

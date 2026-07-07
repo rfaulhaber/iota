@@ -83,6 +83,9 @@ struct Pending {
     register: Option<String>,
     /// Set between `"` and the register-name key that follows it.
     awaiting_register: bool,
+    /// A binding that captured the next key as a literal argument (§6.1): `m`,
+    /// `` ` ``, `'`, … The next token is delivered to it as `ctx.arg`.
+    awaiting_arg: Option<Function>,
     /// Set when the sequence is an incomplete prefix awaiting disambiguation.
     deadline: Option<Instant>,
 }
@@ -94,6 +97,7 @@ impl Pending {
             && self.count_before_register.is_none()
             && self.register.is_none()
             && !self.awaiting_register
+            && self.awaiting_arg.is_none()
     }
 }
 
@@ -148,6 +152,27 @@ impl InputRouter {
         text: Option<&str>,
     ) -> mlua::Result<()> {
         let state = view_state(lua, view)?;
+
+        // Literal argument capture (§6.1): a binding (`m`, `` ` ``, `'`) asked
+        // for the next key as an opaque argument. Deliver it as `ctx.arg` and
+        // dispatch that binding, carrying any accumulated count (`3rx`). A
+        // special multi-char token (`<esc>`, …) aborts. Checked first, so the
+        // argument key is taken literally — even `"` or a digit.
+        let captured = self.pending.get_mut(&view).and_then(|pending| {
+            pending
+                .awaiting_arg
+                .take()
+                .map(|run| (run, combine_counts(pending.count_before_register, pending.count)))
+        });
+        if let Some((run, count)) = captured {
+            self.pending.remove(&view);
+            if token.chars().count() == 1 {
+                let ctx = build_context(lua, view, Some(token), text, count, None, &[])?;
+                ctx.set("arg", token)?;
+                dispatcher.dispatch_function(lua, run, Value::Table(ctx))?;
+            }
+            return Ok(());
+        }
 
         // Register prefix (§6): with the state's register rule set, `"` awaits
         // a single-character register name, delivered to the next command as
@@ -221,6 +246,18 @@ impl InputRouter {
             self.pending.entry(view).or_default().deadline = deadline;
             Ok(())
         } else if let Some(run) = outcome.run {
+            if outcome.capture {
+                // The binding wants one more key as its argument (§6.1): park it
+                // and wait, keeping count/register for the captured command. The
+                // resolved tokens are consumed, so drop them (and any deadline).
+                if let Some(pending) = self.pending.get_mut(&view) {
+                    pending.tokens.clear();
+                    pending.texts.clear();
+                    pending.deadline = None;
+                    pending.awaiting_arg = Some(run);
+                }
+                return Ok(());
+            }
             dispatcher.dispatch_function(lua, run, Value::Table(ctx))?;
             self.pending.remove(&view);
             Ok(())
@@ -373,6 +410,8 @@ impl InputRouter {
 struct Walk {
     run: Option<Function>,
     more: bool,
+    /// The resolved binding wants the next key as a literal argument (§6.1).
+    capture: bool,
     fallback: Option<Function>,
 }
 
@@ -386,6 +425,7 @@ fn walk(lua: &Lua, ctx: &Table, tokens: &[String]) -> mlua::Result<Walk> {
     Ok(Walk {
         run: as_function(result.get("run")?),
         more: result.get::<Option<bool>>("more")?.unwrap_or(false),
+        capture: result.get::<Option<bool>>("capture")?.unwrap_or(false),
         fallback: as_function(result.get("fallback")?),
     })
 }
@@ -2625,5 +2665,127 @@ mod tests {
             key(&mut r, &rt, &mut d, v, t);
         }
         assert_eq!(view_text(&rt, v), "/tmp/foo.rs");
+    }
+
+    // ── Named marks (Slice D-6b, keymap-state-mode.md §9.5) ────────────
+
+    /// The primary cursor's head offset.
+    fn head(rt: &LuaRuntime, view: ViewId) -> usize {
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let view = editor.view(view).unwrap();
+        let buffer = editor.buffer(view.buffer_id()).unwrap();
+        let cursors = view.resolved_cursors(buffer);
+        cursors[view.primary_index()].head
+    }
+
+    #[tokio::test]
+    async fn mark_set_then_jump_returns_to_it() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "one\ntwo\nthree").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "k");
+        key(&mut r, &rt, &mut d, v, "k");
+        key(&mut r, &rt, &mut d, v, "0"); // caret at byte 0
+        key(&mut r, &rt, &mut d, v, "m");
+        key(&mut r, &rt, &mut d, v, "a"); // mark a = 0
+        key(&mut r, &rt, &mut d, v, "$"); // move away
+        assert_ne!(head(&rt, v), 0);
+        key(&mut r, &rt, &mut d, v, "`");
+        key(&mut r, &rt, &mut d, v, "a"); // `a jumps back
+        assert_eq!(head(&rt, v), 0);
+    }
+
+    #[tokio::test]
+    async fn line_mark_jumps_to_first_non_blank() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "one\n    indented").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0"); // on the indented line, at its start (byte 4)
+        key(&mut r, &rt, &mut d, v, "m");
+        key(&mut r, &rt, &mut d, v, "a");
+        key(&mut r, &rt, &mut d, v, "k"); // move to another line
+        key(&mut r, &rt, &mut d, v, "'");
+        key(&mut r, &rt, &mut d, v, "a"); // 'a → first non-blank of the mark's line
+        assert_eq!(head(&rt, v), 8); // "one\n" (4) + four spaces
+    }
+
+    #[tokio::test]
+    async fn double_backtick_toggles_between_two_positions() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abcdefgh").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        for _ in 0..3 {
+            key(&mut r, &rt, &mut d, v, "l"); // caret at byte 3
+        }
+        key(&mut r, &rt, &mut d, v, "m");
+        key(&mut r, &rt, &mut d, v, "b"); // mark b = 3
+        key(&mut r, &rt, &mut d, v, "0"); // pre-jump position = 0
+        key(&mut r, &rt, &mut d, v, "`");
+        key(&mut r, &rt, &mut d, v, "b"); // jump to 3; context becomes 0
+        assert_eq!(head(&rt, v), 3);
+        key(&mut r, &rt, &mut d, v, "`");
+        key(&mut r, &rt, &mut d, v, "`"); // `` back to 0; context becomes 3
+        assert_eq!(head(&rt, v), 0);
+        key(&mut r, &rt, &mut d, v, "`");
+        key(&mut r, &rt, &mut d, v, "`"); // `` toggles back to 3
+        assert_eq!(head(&rt, v), 3);
+    }
+
+    #[tokio::test]
+    async fn marks_remap_across_edits() {
+        // The whole point of building marks on the core MarkStore: an edit
+        // before a mark shifts it, and the jump still lands on the same text.
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "hello").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        for _ in 0..4 {
+            key(&mut r, &rt, &mut d, v, "l"); // caret on 'o' (byte 4)
+        }
+        key(&mut r, &rt, &mut d, v, "m");
+        key(&mut r, &rt, &mut d, v, "a"); // mark a on 'o'
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "i"); // insert "XYZ" before everything
+        for t in ["X", "Y", "Z"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        assert_eq!(view_text(&rt, v), "XYZhello");
+        key(&mut r, &rt, &mut d, v, "`");
+        key(&mut r, &rt, &mut d, v, "a"); // still lands on 'o', now at byte 7
+        assert_eq!(head(&rt, v), 7);
+    }
+
+    #[tokio::test]
+    async fn resetting_a_mark_moves_where_it_points() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abcdef").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "m");
+        key(&mut r, &rt, &mut d, v, "a"); // a = 0
+        for _ in 0..3 {
+            key(&mut r, &rt, &mut d, v, "l");
+        }
+        key(&mut r, &rt, &mut d, v, "m");
+        key(&mut r, &rt, &mut d, v, "a"); // reset a = 3 (old handle freed)
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "`");
+        key(&mut r, &rt, &mut d, v, "a");
+        assert_eq!(head(&rt, v), 3);
+    }
+
+    #[tokio::test]
+    async fn escape_aborts_a_pending_mark_key() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "m"); // await the mark name
+        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap(); // abort
+        assert!(!r.has_pending(v));
+        key(&mut r, &rt, &mut d, v, "x"); // a plain command, not swallowed by `m`
+        assert_eq!(view_text(&rt, v), "bc");
     }
 }

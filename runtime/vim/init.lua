@@ -732,6 +732,71 @@ do
   iota.keymap.commit_text = function(ctx) base_commit(ctx); rec_type(ctx, ctx.text) end
 end
 
+-- ── Named marks (keymap-state-mode.md §9.5) ──────────────────────────────────
+-- `m{a-z}` sets a mark, `` `{a-z} `` jumps to it exactly, `'{a-z}` to the first
+-- non-blank of its line; `` `` ``/`''` jump back to the pre-jump position. A mark
+-- is a core mark handle (`buffer:create_mark`), so it remaps across edits for
+-- free (DESIGN §4.3) — the first user-facing use of the mark store. The `m`/
+-- `` ` ``/`'` bindings carry the mark name in `ctx.arg` via the §6.1 capture rule.
+
+local named_marks = {}   -- buffer id -> { [name] = mark handle }
+local context_mark = {}  -- view id -> mark handle (the `` / '' pre-jump position)
+
+local function marks_for(buf)
+  local id = buf:id()
+  local t = named_marks[id]
+  if not t then t = {}; named_marks[id] = t end
+  return t
+end
+
+local function primary_head(ctx)
+  for _, cur in ipairs(ctx.view:cursors()) do
+    if cur.primary then return cur.head end
+  end
+  return 0
+end
+
+-- Set mark `name` at the primary caret. Re-setting frees the old handle first
+-- (marks are explicitly-freed buffer resources, §4.3).
+local function set_mark(ctx, name)
+  local marks = marks_for(ctx.buffer)
+  if marks[name] then marks[name]:free() end
+  marks[name] = ctx.buffer:create_mark(primary_head(ctx))
+end
+
+-- Collapse to one caret at `offset`, first recording the pre-jump position as
+-- the context mark so `` `` `` returns here. Recording before the move makes
+-- `` `` `` toggle between the two positions (vim).
+local function jump_to(ctx, offset)
+  local vid = ctx.view:id()
+  if context_mark[vid] then context_mark[vid]:free() end
+  context_mark[vid] = ctx.buffer:create_mark(primary_head(ctx))
+  ctx.view:collapse_cursors()
+  ctx.view:apply_operator({}, { offset })
+end
+
+-- First non-blank byte of a line (line start if the line is all blanks).
+local function first_non_blank(buf, line)
+  local start = buf:line_to_byte(line)
+  local stop = start + buf:line_content_len(line)
+  local pos = start
+  while pos < stop and is_space(buf, pos) do pos = buf:next_boundary(pos) or stop end
+  return pos
+end
+
+-- Jump to mark `name`: exact position, or (linewise) the first non-blank of its
+-- line. The special names `` ` ``/`'` mean the jump-back context mark. A missing
+-- mark is a silent no-op (vim beeps; we hold still).
+local function goto_mark(ctx, name, linewise)
+  local mark
+  if name == "`" or name == "'" then mark = context_mark[ctx.view:id()]
+  else mark = marks_for(ctx.buffer)[name] end
+  if not mark then return end
+  local target = mark:position()
+  if linewise then target = first_non_blank(ctx.buffer, ctx.buffer:byte_to_line(target)) end
+  jump_to(ctx, target)
+end
+
 -- ── States ──────────────────────────────────────────────────────────────────
 
 iota.state.define("normal", {
@@ -756,6 +821,10 @@ iota.state.define("normal", {
     ["p"] = { run = function(ctx) rec_paste(ctx, true) end },
     ["P"] = { run = function(ctx) rec_paste(ctx, false) end },
     ["."] = { run = function(ctx) play(ctx) end },
+    -- Named marks (§9.5): the next key is the mark name (`ctx.arg`, §6.1 capture).
+    ["m"] = { capture = true, run = function(ctx) set_mark(ctx, ctx.arg) end },
+    ["`"] = { capture = true, run = function(ctx) goto_mark(ctx, ctx.arg, false) end },
+    ["'"] = { capture = true, run = function(ctx) goto_mark(ctx, ctx.arg, true) end },
     ["w"] = { run = function(ctx) iota.op.move(ctx, "w") end },
     ["b"] = { run = function(ctx) iota.op.move(ctx, "b") end },
     ["e"] = { run = function(ctx) iota.op.move(ctx, "e") end },
