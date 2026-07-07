@@ -446,6 +446,16 @@ impl UserData for ViewHandle {
         methods.add_method("save", |lua, this, path: Option<String>| {
             Self::with_editor_mut(lua, |editor| Ok(save(editor, this.id, path.as_deref())))
         });
+
+        // Load `path` into the current view's buffer, replacing its content and
+        // adopting the file as the save target. Returns `(status)` on success or
+        // `(nil, error)` on an environmental failure (Lua convention, DESIGN §9),
+        // so the caller repositions the caret only when the load took. Reads
+        // synchronously via `fs_err` like `save` — the async atomic path
+        // (`iota_core::io`) waits for the async server loop.
+        methods.add_method("edit", |lua, this, path: Option<String>| {
+            Self::with_editor_mut(lua, |editor| Ok(edit(editor, this.id, path.as_deref())))
+        });
     }
 }
 
@@ -611,6 +621,55 @@ fn save(editor: &mut Editor, view: ViewId, path: Option<&str>) -> String {
         }
         Err(err) => format!("save failed: {err}"),
     }
+}
+
+/// Load `path` into `view`'s buffer, replacing its content in one transaction
+/// and adopting the file (path, encoding, lossy flag). `(Some(status), None)` on
+/// success; `(None, Some(error))` on failure so the caller keeps the caret put.
+fn edit(editor: &mut Editor, view: ViewId, path: Option<&str>) -> (Option<String>, Option<String>) {
+    let Some(path) = path else {
+        return (None, Some("no file path (use :e <path>)".to_owned()));
+    };
+    let bytes = match fs_err::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => return (None, Some(format!("open failed: {err}"))),
+    };
+    let encoding = encoding::detect(&bytes);
+    let (text, lossy) = encoding::decode(&bytes, encoding);
+    let Some(buffer_id) = editor.view(view).map(|v| v.buffer_id()) else {
+        return (None, Some("no view to edit".to_owned()));
+    };
+
+    // Replace the whole buffer content as one undo node.
+    let replaced = editor.transact(view, |view, buffer| {
+        let len = buffer.len_bytes();
+        let mut ops = Vec::new();
+        if len > 0 {
+            ops.push(EditOp::Delete { range: 0..len });
+        }
+        if !text.is_empty() {
+            ops.push(EditOp::Insert {
+                at: 0,
+                text: text.clone(),
+            });
+        }
+        buffer.apply(&ops)?;
+        view.normalize(buffer);
+        Ok(())
+    });
+    if let Err(err) = replaced {
+        return (None, Some(format!("open failed: {err}")));
+    }
+
+    // Metadata (not undoable): the file becomes the save target, and a freshly
+    // loaded buffer is unmodified.
+    if let Some(buffer) = editor.buffer_mut(buffer_id) {
+        buffer.set_file_path(Some(Utf8PathBuf::from(path)));
+        buffer.set_encoding(encoding);
+        buffer.set_lossy_load(lossy);
+        buffer.set_modified(false);
+    }
+    (Some(format!("opened {path}")), None)
 }
 
 fn target_offset(editor: &Editor, view: ViewId, motion: Motion) -> Option<usize> {

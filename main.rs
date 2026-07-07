@@ -8,7 +8,9 @@
 //! a socket instead; nothing else changes (Protocol Discipline).
 //!
 //! Default: the interactive [`iota_tui`] terminal client. `--debug` selects the
-//! crude line-oriented [`iota_debug_client`] REPL (a protocol test harness).
+//! crude line-oriented [`iota_debug_client`] REPL (a protocol test harness). A
+//! non-flag argument (`iota <file>`) is opened via the `edit` command once
+//! connected.
 
 use std::io;
 use std::thread;
@@ -19,7 +21,15 @@ use iota_server::Server;
 fn main() {
     env_logger::init();
 
-    let debug = std::env::args().skip(1).any(|arg| arg == "--debug");
+    let mut debug = false;
+    let mut file: Option<String> = None;
+    for arg in std::env::args().skip(1) {
+        if arg == "--debug" {
+            debug = true;
+        } else if !arg.starts_with('-') && file.is_none() {
+            file = Some(arg);
+        }
+    }
 
     let (client_transport, server_transport) = in_process();
 
@@ -45,6 +55,14 @@ fn main() {
             return;
         }
     };
+
+    // Open the requested file before the first paint (one render per input, so
+    // tick to fold the load into the cache). A load error surfaces in the
+    // message area; the editor still opens on an empty buffer.
+    if let Some(file) = file {
+        let _ = client.execute_command("edit", vec![file]);
+        let _ = client.tick();
+    }
 
     let result = if debug {
         let stdin = io::stdin();

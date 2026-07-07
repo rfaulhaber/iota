@@ -641,6 +641,12 @@ impl Buffer {
         self.lossy_load
     }
 
+    /// Set the `lossy_load` flag, e.g. when reloading a file into an existing
+    /// buffer (`:e`) whose bytes did not decode cleanly.
+    pub fn set_lossy_load(&mut self, lossy: bool) {
+        self.lossy_load = lossy;
+    }
+
     /// Clear the `lossy_load` flag, allowing save to proceed.
     pub fn acknowledge_lossy_load(&mut self) {
         self.lossy_load = false;

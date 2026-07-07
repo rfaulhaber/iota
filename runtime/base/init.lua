@@ -21,6 +21,20 @@ iota.command.define("save", function(ctx)
   iota.status(ctx.view:save(path))
 end)
 
+-- Load a file into the current view, replacing its content. On success the
+-- caret returns to the top (like every editor's open); a failure (missing file,
+-- bad path) reports via the message area and leaves the buffer and caret alone.
+iota.command.define("edit", function(ctx)
+  local status, err = ctx.view:edit(ctx.args and ctx.args[1])
+  if err then
+    iota.message(err)
+    return
+  end
+  ctx.view:collapse_cursors()
+  ctx.view:apply_operator({}, { 0 })
+  iota.status(status)
+end)
+
 -- Auto-indents when a language is attached; a plain newline otherwise
 -- (docs/treesitter.md §8, IN-6) — still paradigm-neutral either way.
 iota.keymap.base["<cr>"]    = { run = function(ctx) iota.syntax.newline_and_indent(ctx) end }

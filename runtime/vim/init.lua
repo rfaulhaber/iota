@@ -1007,6 +1007,7 @@ iota.state.define("normal", {
 -- there is no server-side lifecycle command yet (a documented v1 gap).
 iota.command.__defs.w = iota.command.__defs.save
 iota.command.__defs.write = iota.command.__defs.save
+iota.command.__defs.e = iota.command.__defs.edit
 
 -- Visual (char-wise selection) mode: motions *extend* the selection; an operator
 -- applies to the selection (object→verb). This is vim's own selection-first

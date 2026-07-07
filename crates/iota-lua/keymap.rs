@@ -3325,4 +3325,78 @@ mod tests {
             "leaving insert should clear the indicator: {cleared:?}"
         );
     }
+
+    // ── File open: `edit` command / `:e` / `iota <file>` (Slice D-11) ──
+
+    #[tokio::test]
+    async fn edit_command_loads_a_file() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/open_me.txt", dir.path().display());
+        fs_err::write(&path, "line one\nline two").unwrap();
+
+        r.feed_command(rt.lua(), &mut d, v, "edit", &[path])
+            .unwrap();
+        assert_eq!(view_text(&rt, v), "line one\nline two");
+        assert_eq!(head(&rt, v), 0); // the caret returns to the top
+    }
+
+    #[tokio::test]
+    async fn edit_missing_file_reports_and_keeps_the_buffer() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "keep me").unwrap();
+        set_state(&rt, v, "normal");
+
+        r.feed_command(
+            rt.lua(),
+            &mut d,
+            v,
+            "edit",
+            &["/no/such/iota/file".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(view_text(&rt, v), "keep me"); // buffer untouched
+        let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, ui::UiEffect::Message(m) if m.contains("open failed"))),
+            "a failed open should report to the message area: {effects:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn colon_e_loads_a_file_through_the_command_line() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/via_cmdline.txt", dir.path().display());
+        fs_err::write(&path, "from :e").unwrap();
+
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, ":");
+        // The path (with its space after `e`) accumulates into the command line.
+        r.feed_text(rt.lua(), &mut d, v, &format!("e {path}"))
+            .unwrap();
+        r.feed_key(rt.lua(), &mut d, v, "<cr>", None).unwrap();
+        assert_eq!(view_text(&rt, v), "from :e");
+    }
+
+    #[tokio::test]
+    async fn editing_a_file_adopts_it_as_the_save_target() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/roundtrip.txt", dir.path().display());
+        fs_err::write(&path, "original").unwrap();
+
+        r.feed_command(rt.lua(), &mut d, v, "edit", std::slice::from_ref(&path))
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "i"); // insert at the top
+        r.feed_text(rt.lua(), &mut d, v, "X").unwrap();
+        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        // `:w` with no path writes back to the opened file.
+        r.feed_command(rt.lua(), &mut d, v, "save", &[]).unwrap();
+
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "Xoriginal");
+    }
 }
