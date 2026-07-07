@@ -587,6 +587,61 @@ aborting a capture mid-operator with `` df<esc> `` leaves the operator pending
 until the next key (a general capture/operator-pending seam quirk, not
 find-specific); and word-class awareness is irrelevant to find (it is literal).
 
+### 9.7 Command prompt (Slice D-8 design)
+
+The last open Phase 2 Lua item: a **minimal command prompt** — type `:name
+args`, edit the line, dispatch it against the `iota.command` registry. The
+registry, `ctx.args` dispatch (`feed_command`), and the message-area surface
+(`iota.status`/`iota.message`) already exist; the missing piece is the *prompt*
+— the line-entry UI and its dispatch.
+
+**Decision — editor-owned command-line state, not a `ServerRequest::Prompt`
+round-trip.** The protocol has a `ServerRequest::Prompt`/`ClientResponse::Prompt`
+pair, but using it for `:` would put line editing on the *client* and invert the
+"semantics live on the server" rule. Instead the command line is an ordinary
+editor **state** whose keystrokes accumulate a Lua-side string echoed to the
+status line. `ServerRequest::Prompt` stays reserved for genuinely
+*server-initiated* prompts (e.g. "save lossy buffer? [y/n]"), which are a
+different interaction.
+
+**Neutral core vs. package policy.** The line-entry *mechanism* is
+paradigm-neutral and lives in `runtime/core` (like the neutral `insert` state):
+
+- A `command-line` state with **no count/register rules** (every key is literal
+  text): its `fallback` appends `ctx.text` to a per-view line accumulator and
+  re-echoes; its keymap binds `<enter>` (submit), `<esc>` (cancel), `<bs>`
+  (delete last char; on an empty line, cancel).
+- `iota.commandline.enter(ctx, prefix)` — begin entry with a prompt prefix
+  (default `:`), switching to the `command-line` state and echoing the prefix.
+- Submit parses the line into a command name + whitespace-split args, then
+  dispatches through a new `iota.command.run(ctx, name, args)` helper (sets
+  `ctx.args`, calls `iota.command.__defs[name]`; unknown name → `iota.message`
+  an error, no raise). Returns to `normal` if that state exists, else the
+  package's resting state (stored at entry).
+
+The **`:` binding is vim policy** (`runtime/vim`, in the `normal` state), as is
+the ex-command vocabulary. Emacs would bind `M-x` to the same
+`iota.commandline.enter` with its own parse; the mechanism does not assume `:`.
+vim registers ex-command aliases over existing commands (`w`/`write` → `save`);
+`q`/quit is **deferred** (no server-side lifecycle/quit command yet — a v1 gap).
+
+**Committed-text routing (one small neutral generalization).** `feed_text`
+(pasted/committed text) flows through `iota.keymap.commit_text`, which
+self-inserts into the buffer — wrong while a command line is open. Generalize:
+`commit_text` checks the active state for a `commit` handler and calls it if
+present (else self-insert as today). The `command-line` state sets `commit` to
+append-to-line. This also lets the debug client type a command *with spaces*
+(send the prefix key `:`, then a plain line as committed text), since `:key`
+tokens are whitespace-split and cannot carry a space.
+
+**Scope / tests.** Per-key entry, dispatch, args, `<esc>` cancel, `<bs>` edit,
+empty-`<bs>` cancel, and unknown-command error are the unit tests (in
+`iota-lua/keymap.rs`, matching the existing `key`/`feed_text` harness). Live
+smoke through the debug client: `:` then `w <path>` then `<enter>` saves;
+`:set-language rust` colours the buffer. Deferred v1 gaps: `:q`/quit, ex ranges
+(`:%s`), history/completion, and rich in-line cursor editing (left/right within
+the line) — the minimal line is append/backspace only.
+
 ## 10. Modes (§8.3)
 
 `iota.mode.define(name, { category, activate, settings, keybindings, hooks })`.
