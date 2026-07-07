@@ -1,77 +1,150 @@
-//! The iota walking skeleton (decision #17).
+//! The iota entry binary.
 //!
-//! Runs the server and a client in one process, wired by the in-process
-//! transport. This is the one place allowed to see both worlds — `iota-core`
-//! (to build the [`Editor`]) and the client crates — because embedding both
-//! ends *is* what in-process transport means. When the server moves out of
-//! process (Phase 4), this binary keeps only the client half and connects over
-//! a socket instead; nothing else changes (Protocol Discipline).
+//! Three modes:
+//! - **default** (`iota [file]`): the walking skeleton (decision #17) — server
+//!   and client in one process over the in-process transport, the one place
+//!   allowed to see both worlds.
+//! - **`--daemon`**: bind a socket and serve one connection (F-1; the accept loop
+//!   + multi-client is F-2). The server half only.
+//! - **`--connect [file]`**: connect to a daemon's socket and run the client
+//!   half. Proof that the client/server split is a transport swap, not a rewrite.
 //!
-//! Default: the interactive [`iota_tui`] terminal client. `--debug` selects the
-//! crude line-oriented [`iota_debug_client`] REPL (a protocol test harness). A
-//! non-flag argument (`iota <file>`) is opened via the `edit` command once
-//! connected.
+//! `--debug` selects the crude line-oriented [`iota_debug_client`] REPL instead
+//! of the interactive [`iota_tui`]; a non-flag argument (`iota <file>`) is opened
+//! via the `edit` command once connected (default / `--connect`).
 
 use std::io;
 use std::thread;
 
+use iota_client::Client;
 use iota_protocol::in_process;
 use iota_server::Server;
+
+enum Mode {
+    InProcess,
+    Daemon,
+    Connect,
+}
 
 fn main() {
     env_logger::init();
 
+    let mut mode = Mode::InProcess;
     let mut debug = false;
     let mut file: Option<String> = None;
     for arg in std::env::args().skip(1) {
-        if arg == "--debug" {
-            debug = true;
-        } else if !arg.starts_with('-') && file.is_none() {
-            file = Some(arg);
+        match arg.as_str() {
+            "--debug" => debug = true,
+            "--daemon" => mode = Mode::Daemon,
+            "--connect" => mode = Mode::Connect,
+            other if !other.starts_with('-') && file.is_none() => file = Some(other.to_owned()),
+            _ => {}
         }
     }
 
+    match mode {
+        Mode::InProcess => run_in_process(debug, file),
+        Mode::Daemon => run_daemon(),
+        Mode::Connect => run_connect(debug, file),
+    }
+}
+
+/// The default: server and client in one process over the in-process transport.
+fn run_in_process(debug: bool, file: Option<String>) {
     let (client_transport, server_transport) = in_process();
 
-    // The user's init.lua chooses packages (E-4). Resolve the config dir from the
-    // environment before spawning so the read happens once.
+    let server = thread::spawn(move || {
+        if let Some(server) = build_server()
+            && let Err(err) = server.run(server_transport)
+        {
+            log::error!("server stopped: {err}");
+        }
+    });
+
+    match Client::connect(client_transport, "iota") {
+        Ok(client) => run_client(client, debug, file),
+        Err(err) => log::error!("failed to connect: {err}"),
+    }
+
+    let _ = server.join();
+}
+
+/// `--daemon`: bind the socket and serve a single connection (F-1). The listener
+/// removes its socket file on drop, so a clean exit leaves no stale path.
+fn run_daemon() {
+    let socket = socket_path();
+    if let Err(err) = iota_protocol::ensure_socket_dir(&socket) {
+        log::error!("could not prepare {socket}: {err}");
+        return;
+    }
+    let listener = match iota_protocol::listen(&socket) {
+        Ok(listener) => listener,
+        Err(err) => {
+            log::error!("could not bind {socket}: {err}");
+            return;
+        }
+    };
+    let Some(server) = build_server() else {
+        return;
+    };
+    log::info!("iota daemon listening on {socket}");
+    match listener.accept() {
+        Ok(transport) => {
+            if let Err(err) = server.run(transport) {
+                log::error!("server stopped: {err}");
+            }
+        }
+        Err(err) => log::error!("accept failed: {err}"),
+    }
+}
+
+/// `--connect`: run the client half against a daemon over the socket.
+fn run_connect(debug: bool, file: Option<String>) {
+    let socket = socket_path();
+    let transport = match iota_protocol::connect(&socket) {
+        Ok(transport) => transport,
+        Err(err) => {
+            log::error!("could not connect to iota daemon at {socket}: {err}");
+            return;
+        }
+    };
+    match Client::connect(transport, "iota") {
+        Ok(client) => run_client(client, debug, file),
+        Err(err) => log::error!("handshake failed: {err}"),
+    }
+}
+
+/// Build the server and apply the config policy (E-4): load the user's init.lua
+/// if present, else fall back to the vim package (the demo binary's zero-config
+/// default). `None` if the runtime failed to initialize.
+fn build_server() -> Option<Server> {
     let config_dir = iota_server::resolve_config_dir(
         std::env::var("IOTA_CONFIG").ok().as_deref(),
         std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
         std::env::var("HOME").ok().as_deref(),
     );
-
-    let server = thread::spawn(move || match Server::new() {
-        Ok(server) => {
-            // Load the user's init.lua if present (it `require`s the packages it
-            // wants). With no config, fall back to the vim package so the demo
-            // binary stays usable out of the box — the binary's zero-config
-            // default, not the library's (which is paradigm-neutral).
-            let loaded = match &config_dir {
-                Some(dir) => server.load_user_config(dir).unwrap_or_else(|err| {
-                    log::error!("failed to load config from {dir}: {err}");
-                    false
-                }),
-                None => false,
-            };
-            if !loaded && let Err(err) = server.enable_vim_bindings() {
-                log::error!("failed to load vim bindings: {err}");
-            }
-            if let Err(err) = server.run(server_transport) {
-                log::error!("server stopped: {err}");
-            }
-        }
-        Err(err) => log::error!("server failed to start: {err}"),
-    });
-
-    let mut client = match iota_client::Client::connect(client_transport, "debug-client") {
-        Ok(client) => client,
+    let server = match Server::new() {
+        Ok(server) => server,
         Err(err) => {
-            log::error!("failed to connect: {err}");
-            return;
+            log::error!("server failed to start: {err}");
+            return None;
         }
     };
+    let loaded = match &config_dir {
+        Some(dir) => server.load_user_config(dir).unwrap_or_else(|err| {
+            log::error!("failed to load config from {dir}: {err}");
+            false
+        }),
+        None => false,
+    };
+    if !loaded && let Err(err) = server.enable_vim_bindings() {
+        log::error!("failed to load vim bindings: {err}");
+    }
+    Some(server)
+}
 
+/// Open the requested file, then run the chosen client to completion.
+fn run_client(mut client: Client, debug: bool, file: Option<String>) {
     // Open the requested file before the first paint (one render per input, so
     // tick to fold the load into the cache). A load error surfaces in the
     // message area; the editor still opens on an empty buffer.
@@ -90,6 +163,13 @@ fn main() {
     if let Err(err) = result {
         log::error!("client i/o error: {err}");
     }
+}
 
-    let _ = server.join();
+/// The socket path shared by `--daemon` and `--connect` (P4-4).
+fn socket_path() -> String {
+    iota_protocol::resolve_socket_path(
+        std::env::var("IOTA_SOCKET").ok().as_deref(),
+        std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
+        &std::env::var("USER").unwrap_or_else(|_| "shared".to_owned()),
+    )
 }

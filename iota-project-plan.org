@@ -574,13 +574,46 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     falls back to vim. *Phase 3 is complete* (settings/modes/hooks + config).
     v1 gaps: on-disk package search paths (only compiled-in packages preload);
     config hot-reload; a sandboxed config env.
-33. NEXT: with Phase 3 done, the frontier is *Phase 5* polish (splits/layout,
-    viewport management, status-line content, base-keybinding fill-out) and
-    eventually *Phase 4* sockets (=iota --daemon= / =--connect=). The no-config
-    binary default (vim fallback) is a candidate to revisit — a shipped starter
-    =init.lua= or a neutral default would move the paradigm choice fully into
-    config. Deferred as before: clipboard registers (=\"+=/=\"*=, need Phase 4
-    request plumbing) and tree-sitter injections.
+33. *Config default (decided 2026-07-07):* the vim fallback is a *development*
+    convenience only. The *release* default will be a neutral, discoverable
+    CUA-style package (nano/vscode-like — modeless, =C-s= save, =C-c=/=C-v=,
+    arrows), not vim. Building that base package + making it the no-config
+    default is deferred (a Phase 5 base-keybinding item); vim stays the dev
+    fallback until then.
+34. [DONE 2026-07-07] socket transport + daemon/connect (Slice F-1, first
+    Phase 4 slice; design: =docs/protocol.md= §F-1, decisions P4-1..P4-6). The
+    "transport swap" the architecture was built for, proven across two
+    processes. *Transport as enum (P4-1):* =ServerTransport=/=ClientTransport=
+    became =InProcess= | =Socket= enums, so the server loop and client keep their
+    signatures — socket support is additive. *Socket transport (P4-2/P4-3):* a
+    new =iota-protocol::socket= module — =SocketEnd<In>= holds a locked send half
+    + a reader-thread-fed crossbeam channel that decodes =u32=-BE length-prefixed
+    MessagePack frames (=MAX_FRAME= cap), so =recv=/=recv_deadline=/=try_recv=
+    match the in-process channel semantics (the keymap timeout works over sockets
+    for free). *Socket path (P4-4):* =resolve_socket_path= (pure) →
+    =$IOTA_SOCKET= else =$XDG_RUNTIME_DIR/iota/default.sock= else
+    =/tmp/iota-<user>/=; kept short because a Unix path over ~108 bytes fails to
+    bind. *CLI (P4-5):* =iota --daemon= binds + accepts one connection + runs the
+    existing loop over the socket (accept loop is F-2); =iota --connect [file]=
+    runs the client half; no flag = the in-process default. =interprocess= +
+    =parking_lot= + =fs-err= are new =iota-protocol= deps. Verified up front:
+    =Stream::split()= yields usable halves; the =sun_path= 108-byte limit.
+    3 socket tests + existing transport tests; boundary/clippy/fmt clean. Live
+    smoke: =iota --daemon= bound the socket and logged the connect; a separate
+    =iota --connect --debug= typed text and =:w= wrote the file *from the daemon
+    process* over the socket; =:q= disconnected and the daemon exited, removing
+    the socket. v1 gaps: single connection (F-2 multi-client); a =SocketEnd=
+    dropped in-process leaks its blocked reader thread (peer-initiated disconnect
+    via process exit is clean; shutdown-on-drop is F-4).
+35. NEXT: *Slice F-2* — multi-client server: an accept loop + connection
+    multiplexing onto the single Lua thread (per-connection reader threads → one
+    merged, connection-tagged inbound channel the loop drains), per-client
+    =Connection= state over shared editor state. Milestone: two =iota --connect=
+    terminals see shared buffers, independent views by default. Then F-3
+    (shared/mirrored + per-client views), F-4 (lifecycle: detach/reconnect,
+    shutdown-on-drop), F-5 (message catalog + protocol test suite). Deferred as
+    before: clipboard registers (=\"+=/=\"*=, ride Phase 4 request plumbing) and
+    tree-sitter injections.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

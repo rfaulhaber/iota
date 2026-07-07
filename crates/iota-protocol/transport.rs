@@ -1,17 +1,20 @@
-//! In-process transport: a duplex pair of typed channels (DESIGN §6.1).
+//! The transport seam: either an in-process duplex pair of typed channels or a
+//! framed socket, behind one enum each direction (DESIGN §6.1, docs/protocol.md).
 //!
 //! In-process mode is a transport, not a shortcut (Protocol Discipline Rule 3):
 //! the server still owns all state and the client still only sends events and
 //! receives messages. The sole difference from a socket is that typed protocol
 //! values travel through an in-memory channel instead of being MessagePack-framed
-//! over a byte stream. The socket transport (Phase 4) implements the same two
-//! methods with [`encode`](crate::encode)/[`decode`](crate::decode) on each end.
+//! over a byte stream. The [`Socket`](ServerTransport::Socket) variant (Phase 4,
+//! [`socket`](crate::socket)) offers the identical methods over
+//! [`encode`](crate::encode)/[`decode`](crate::decode) on each end.
 
 use std::time::Instant;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, unbounded};
 
 use crate::message::{FromClient, FromServer};
+use crate::socket::SocketEnd;
 
 /// The peer hung up; no further messages can be sent or received.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -29,17 +32,44 @@ pub enum Incoming {
 }
 
 /// The client end of a connection: sends [`FromClient`], receives [`FromServer`].
-#[derive(Debug)]
-pub struct ClientTransport {
-    tx: Sender<FromClient>,
-    rx: Receiver<FromServer>,
+/// Either an in-process channel pair or a framed [`Socket`](Self::Socket).
+pub enum ClientTransport {
+    InProcess {
+        tx: Sender<FromClient>,
+        rx: Receiver<FromServer>,
+    },
+    Socket(SocketEnd<FromServer>),
 }
 
 /// The server end of a connection: receives [`FromClient`], sends [`FromServer`].
-#[derive(Debug)]
-pub struct ServerTransport {
-    tx: Sender<FromServer>,
-    rx: Receiver<FromClient>,
+/// Either an in-process channel pair or a framed [`Socket`](Self::Socket).
+pub enum ServerTransport {
+    InProcess {
+        tx: Sender<FromServer>,
+        rx: Receiver<FromClient>,
+    },
+    Socket(SocketEnd<FromClient>),
+}
+
+// Hand-written so a struct holding a transport can still `derive(Debug)`; the
+// socket internals (a send half, a reader-thread handle) are not `Debug`, and
+// the variant name is all a debug print needs anyway.
+impl std::fmt::Debug for ClientTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InProcess { .. } => f.write_str("ClientTransport::InProcess"),
+            Self::Socket(_) => f.write_str("ClientTransport::Socket"),
+        }
+    }
+}
+
+impl std::fmt::Debug for ServerTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InProcess { .. } => f.write_str("ServerTransport::InProcess"),
+            Self::Socket(_) => f.write_str("ServerTransport::Socket"),
+        }
+    }
 }
 
 /// Create a connected client/server transport pair backed by in-memory channels.
@@ -47,11 +77,11 @@ pub fn in_process() -> (ClientTransport, ServerTransport) {
     let (to_server, from_client) = unbounded::<FromClient>();
     let (to_client, from_server) = unbounded::<FromServer>();
     (
-        ClientTransport {
+        ClientTransport::InProcess {
             tx: to_server,
             rx: from_server,
         },
-        ServerTransport {
+        ServerTransport::InProcess {
             tx: to_client,
             rx: from_client,
         },
@@ -61,20 +91,29 @@ pub fn in_process() -> (ClientTransport, ServerTransport) {
 impl ClientTransport {
     /// Send a message to the server.
     pub fn send(&self, message: FromClient) -> Result<(), Disconnected> {
-        self.tx.send(message).map_err(|_| Disconnected)
+        match self {
+            Self::InProcess { tx, .. } => tx.send(message).map_err(|_| Disconnected),
+            Self::Socket(end) => end.send(message),
+        }
     }
 
     /// Block until a message arrives from the server.
     pub fn recv(&self) -> Result<FromServer, Disconnected> {
-        self.rx.recv().map_err(|_| Disconnected)
+        match self {
+            Self::InProcess { rx, .. } => rx.recv().map_err(|_| Disconnected),
+            Self::Socket(end) => end.recv_msg(),
+        }
     }
 
     /// Take the next message if one is already waiting, without blocking.
     pub fn try_recv(&self) -> Result<Option<FromServer>, Disconnected> {
-        match self.rx.try_recv() {
-            Ok(message) => Ok(Some(message)),
-            Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => Err(Disconnected),
+        match self {
+            Self::InProcess { rx, .. } => match rx.try_recv() {
+                Ok(message) => Ok(Some(message)),
+                Err(TryRecvError::Empty) => Ok(None),
+                Err(TryRecvError::Disconnected) => Err(Disconnected),
+            },
+            Self::Socket(end) => end.try_recv_msg(),
         }
     }
 }
@@ -82,31 +121,46 @@ impl ClientTransport {
 impl ServerTransport {
     /// Send a message to the client.
     pub fn send(&self, message: FromServer) -> Result<(), Disconnected> {
-        self.tx.send(message).map_err(|_| Disconnected)
+        match self {
+            Self::InProcess { tx, .. } => tx.send(message).map_err(|_| Disconnected),
+            Self::Socket(end) => end.send(message),
+        }
     }
 
     /// Block until a message arrives from the client.
     pub fn recv(&self) -> Result<FromClient, Disconnected> {
-        self.rx.recv().map_err(|_| Disconnected)
+        match self {
+            Self::InProcess { rx, .. } => rx.recv().map_err(|_| Disconnected),
+            Self::Socket(end) => end.recv_msg(),
+        }
     }
 
     /// Block for a message until `deadline`, returning [`Incoming::Timeout`] if
     /// none arrives in time. Used by the server loop to honour the keymap
     /// ambiguity timeout without a background timer.
     pub fn recv_deadline(&self, deadline: Instant) -> Result<Incoming, Disconnected> {
-        match self.rx.recv_deadline(deadline) {
-            Ok(message) => Ok(Incoming::Message(message)),
-            Err(RecvTimeoutError::Timeout) => Ok(Incoming::Timeout),
-            Err(RecvTimeoutError::Disconnected) => Err(Disconnected),
+        match self {
+            Self::InProcess { rx, .. } => match rx.recv_deadline(deadline) {
+                Ok(message) => Ok(Incoming::Message(message)),
+                Err(RecvTimeoutError::Timeout) => Ok(Incoming::Timeout),
+                Err(RecvTimeoutError::Disconnected) => Err(Disconnected),
+            },
+            Self::Socket(end) => match end.recv_deadline_msg(deadline)? {
+                Some(message) => Ok(Incoming::Message(message)),
+                None => Ok(Incoming::Timeout),
+            },
         }
     }
 
     /// Take the next message if one is already waiting, without blocking.
     pub fn try_recv(&self) -> Result<Option<FromClient>, Disconnected> {
-        match self.rx.try_recv() {
-            Ok(message) => Ok(Some(message)),
-            Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => Err(Disconnected),
+        match self {
+            Self::InProcess { rx, .. } => match rx.try_recv() {
+                Ok(message) => Ok(Some(message)),
+                Err(TryRecvError::Empty) => Ok(None),
+                Err(TryRecvError::Disconnected) => Err(Disconnected),
+            },
+            Self::Socket(end) => end.try_recv_msg(),
         }
     }
 }

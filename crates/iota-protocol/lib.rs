@@ -22,6 +22,7 @@ pub mod ids;
 pub mod input;
 pub mod message;
 pub mod render;
+pub mod socket;
 pub mod transport;
 pub mod version;
 
@@ -35,6 +36,9 @@ pub use message::{
 pub use render::{
     CursorMarker, CursorShape, CursorStyle, LineUpdate, Rgb, Style, StyleId, StyleTableUpdate,
     StyledSpan, ViewDelta, ViewSnapshot,
+};
+pub use socket::{
+    SocketEnd, SocketListener, connect, ensure_socket_dir, listen, resolve_socket_path,
 };
 pub use transport::{ClientTransport, Disconnected, Incoming, ServerTransport, in_process};
 pub use version::{PROTOCOL_VERSION, ProtocolVersion};
