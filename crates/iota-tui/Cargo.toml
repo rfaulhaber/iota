@@ -3,10 +3,6 @@ name = "iota-tui"
 version = "0.1.0"
 edition = "2024"
 
-[[bin]]
-name = "tui"
-path = "main.rs"
-
 [lib]
 path = "lib.rs"
 
@@ -14,3 +10,7 @@ path = "lib.rs"
 workspace = true
 
 [dependencies]
+iota-protocol = { path = "../iota-protocol" }
+iota-client = { path = "../iota-client" }
+crossterm = "0.28"
+ratatui = "0.29"

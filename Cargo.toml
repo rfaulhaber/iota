@@ -20,6 +20,7 @@ iota-protocol = { path = "crates/iota-protocol" }
 iota-server = { path = "crates/iota-server" }
 iota-client = { path = "crates/iota-client" }
 iota-debug-client = { path = "crates/iota-debug-client" }
+iota-tui = { path = "crates/iota-tui" }
 env_logger.workspace = true
 log.workspace = true
 

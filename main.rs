@@ -1,11 +1,14 @@
 //! The iota walking skeleton (decision #17).
 //!
-//! Runs the server and the crude debug client in one process, wired by the
-//! in-process transport. This is the one place allowed to see both worlds —
-//! `iota-core` (to build the [`Editor`]) and the client crates — because
-//! embedding both ends *is* what in-process transport means. When the server
-//! moves out of process (Phase 4), this binary keeps only the client half and
-//! connects over a socket instead; nothing else changes (Protocol Discipline).
+//! Runs the server and a client in one process, wired by the in-process
+//! transport. This is the one place allowed to see both worlds — `iota-core`
+//! (to build the [`Editor`]) and the client crates — because embedding both
+//! ends *is* what in-process transport means. When the server moves out of
+//! process (Phase 4), this binary keeps only the client half and connects over
+//! a socket instead; nothing else changes (Protocol Discipline).
+//!
+//! Default: the interactive [`iota_tui`] terminal client. `--debug` selects the
+//! crude line-oriented [`iota_debug_client`] REPL (a protocol test harness).
 
 use std::io;
 use std::thread;
@@ -15,6 +18,8 @@ use iota_server::Server;
 
 fn main() {
     env_logger::init();
+
+    let debug = std::env::args().skip(1).any(|arg| arg == "--debug");
 
     let (client_transport, server_transport) = in_process();
 
@@ -41,9 +46,14 @@ fn main() {
         }
     };
 
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    if let Err(err) = iota_debug_client::run(&mut client, stdin.lock(), stdout.lock()) {
+    let result = if debug {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        iota_debug_client::run(&mut client, stdin.lock(), stdout.lock())
+    } else {
+        iota_tui::run(&mut client)
+    };
+    if let Err(err) = result {
         log::error!("client i/o error: {err}");
     }
 

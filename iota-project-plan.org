@@ -398,13 +398,40 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     checklist is now functionally complete.* v1 gaps: multi-handler ordering /
     dependencies / error-isolation per event (that is the Phase 3 typed-hook
     system; a state has at most one =on_enter=/=on_exit=).
-27. NEXT: Phase 2 Lua is complete. Options: the socket transport (Phase 4
-    pull-forward), tree-sitter injections (Phase 6 pull-forward), or beginning
-    Phase 3 proper (settings hierarchy, mode system, the typed hook system that
-    generalizes §4.1's single-handler state hooks). The last remaining Phase 2
-    *register* gap (clipboard =\"+=/=\"*= via client mediation) is deferred: it
-    needs server-initiated request plumbing (=ServerRequest::ClipboardRead=)
-    that the synchronous interactive path can't block on — genuinely Phase 4.
+27. [DONE 2026-07-07] minimal interactive TUI (Slice D-10, a Phase 5
+    pull-forward; design: =docs/tui.md=). The first *real* client — an
+    interactive terminal editor over the existing protocol, so iota is now
+    something you can sit in and use, not just poke via the line-oriented debug
+    REPL. *Decision:* the blocker to a playable editor was the client, not
+    Phase 3 (settings/modes) or Phase 4 (sockets); the socket split is *not* a
+    prerequisite — the TUI runs in-process like the debug client, so Phase 4
+    stays deferred. =iota-tui= is a *client-pure* crate (Protocol Discipline
+    Rule 2: depends only on =iota-client= + =iota-protocol= + ratatui/crossterm,
+    never core/server — verified by =cargo tree=), a library exposing =run(client)=;
+    the root =iota= binary wires the server in-process and dispatches to
+    =iota_tui::run= (default) or =iota_debug_client::run= (=--debug=). Pieces:
+    =key.rs= translates crossterm → protocol =KeyEvent= (pure, 7 tests; drops
+    =Release=, drops redundant shift on =Char= to mirror the server's
+    =key_token=); =render.rs= paints the cached =ViewState= with ratatui —
+    styled spans → =Color::Rgb=/modifiers, a status line (=message= else =status=,
+    carrying the mode indicator / =:=-line / results), caret via a pure
+    =cursor_position= helper (4 tests incl. a =TestBackend= render assertion);
+    =lib.rs= owns the event loop (=poll= → =send_key=/=tick=, =drain= between
+    keys) and a panic-safe raw-mode/alt-screen setup+teardown. Quit is TUI-local
+    =C-q= (no server quit yet). 11 new tests; boundary-clean; live smoke drove
+    the *real* TUI through a pseudo-terminal — typed text, =:w <path>= saved to
+    disk (spaces and all, which the =:key= REPL could not send), =C-q= quit with
+    exit 0 (clean teardown). v1 gaps (=docs/tui.md=): wide-grapheme cursor
+    columns, no splits/mouse/bracketed-paste/line-numbers, client viewport is
+    whatever the server sends, stale =message= persists until the next status.
+28. NEXT: with a playable editor in hand, the natural next steps are *Phase 3*
+    (file-type modes so opening =foo.rs= auto-highlights/indents without
+    =:set-language=; settings hierarchy; the typed multi-handler hook system
+    generalizing §4.1's single-handler state hooks) to make the TUI *pleasant*,
+    then remaining *Phase 5* polish (splits/layout, viewport management, status
+    -line content, base-keybinding fill-out) and eventually *Phase 4* sockets
+    (=iota --daemon= / =--connect=). Deferred as before: clipboard registers
+    (=\"+=/=\"*=, need Phase 4 request plumbing) and tree-sitter injections.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
