@@ -549,14 +549,37 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     protocol. v1 gaps: mode keybindings are not state-scoped (markdown's =<tab>=
     is shadowed by vim's insert =<tab>= and fires in vim normal); memoization;
     multi-workspace keying; =scope=-field enforcement; =indent_style=/tabs.
-32. NEXT: *Phase 3* finishes with *config loading* (=init.lua= as the entry
-    point with =require= paths, so a user's config *is* the same hook/mode/
-    settings/keymap API the editor ships with; the root binary's
-    =enable_vim_bindings= becomes "load the user's =init.lua=, which chooses
-    packages" — =load_config= already exists as the seam). Then *Phase 5* polish
-    (splits/layout, viewport management, status-line content, base-keybinding
-    fill-out) and eventually *Phase 4* sockets (=iota --daemon= / =--connect=)
-    follow. Deferred as before: clipboard registers (=\"+=/=\"*=, need Phase 4
+32. [DONE 2026-07-07] config loading (Slice E-4, the final Phase 3 slice;
+    design: =docs/hooks-modes-settings.md= §E-4, decisions C-1..C-5).
+    *=init.lua= as the entry point* — a user's config *is* the same
+    hook/mode/settings/keymap Lua API the packages use (decision 13). *Packages
+    become requireable (C-2):* =keymap::register_packages= sets
+    =package.preload["vim"]= to a loader wrapping the compiled-in source, so
+    =require("vim")= loads the package once (cached); the *config* chooses
+    paradigms, not the binary. *Discovery (C-3):* =resolve_config_dir= (pure over
+    =$IOTA_CONFIG= / =$XDG_CONFIG_HOME= / =$HOME=) picks the config dir; it is
+    prepended to =package.path= so =init.lua= can =require= sibling modules — the
+    "require paths". *Mechanism/policy split (C-4):* =iota-server= owns
+    =Server::load_user_config(dir)= (extend =package.path=, run =<dir>/init.lua=
+    if present, return whether one loaded, =ServerError::Config= on a read
+    error); the root binary resolves the dir from the env and, with no config,
+    falls back to =enable_vim_bindings()= — the demo binary's zero-config
+    default, while the library =Server= stays paradigm-neutral. Verified up front
+    that mlua's safe =Lua::new()= has working =package.preload= and a =.lua= file
+    searcher (no custom searcher needed). 5 tests (=iota-server=): dir-precedence,
+    =require("vim")= loading vim, init.lua running + returning true, absent →
+    false, and a sibling-module =require=. Boundary/clippy/fmt clean; live smoke:
+    an =IOTA_CONFIG= init.lua that =require("vim")= + binds =C-g= runs the user
+    command; =require("vim")= makes normal-mode =x= work; an empty config dir
+    falls back to vim. *Phase 3 is complete* (settings/modes/hooks + config).
+    v1 gaps: on-disk package search paths (only compiled-in packages preload);
+    config hot-reload; a sandboxed config env.
+33. NEXT: with Phase 3 done, the frontier is *Phase 5* polish (splits/layout,
+    viewport management, status-line content, base-keybinding fill-out) and
+    eventually *Phase 4* sockets (=iota --daemon= / =--connect=). The no-config
+    binary default (vim fallback) is a candidate to revisit — a shipped starter
+    =init.lua= or a neutral default would move the paradigm choice fully into
+    config. Deferred as before: clipboard registers (=\"+=/=\"*=, need Phase 4
     request plumbing) and tree-sitter injections.
 
 * Phase 0: Pre-Code Design Closure

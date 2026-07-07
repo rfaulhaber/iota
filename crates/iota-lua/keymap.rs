@@ -92,6 +92,17 @@ pub fn install_vim(lua: &Lua) -> mlua::Result<()> {
     lua.load(VIM).exec()
 }
 
+/// Register the compiled-in packages as `require`-able modules
+/// (`package.preload`), so a user's `init.lua` chooses paradigms with
+/// `require("vim")` (E-4, C-2). The loader runs the same source `install_vim`
+/// does; `require` runs it once and caches the result. Sibling packages (emacs,
+/// …) register here as they land.
+pub fn register_packages(lua: &Lua) -> mlua::Result<()> {
+    let preload: Table = lua.globals().get::<Table>("package")?.get("preload")?;
+    preload.set("vim", lua.create_function(|lua, ()| lua.load(VIM).exec())?)?;
+    Ok(())
+}
+
 /// Per-view pending input: the token sequence built so far, its parallel
 /// printable texts (for flushing to a self-insert fallback), an accumulated
 /// count prefix, a register selection, and the ambiguity-timeout deadline once

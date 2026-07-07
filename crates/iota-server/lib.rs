@@ -44,6 +44,31 @@ pub enum ServerError {
     /// The background-domain tokio runtime could not be built.
     #[error("async runtime initialization failed: {0}")]
     Runtime(#[from] std::io::Error),
+    /// The user config file exists but could not be read.
+    #[error("reading config failed: {0}")]
+    Config(std::io::Error),
+}
+
+/// Resolve the config directory holding `init.lua` (E-4, C-3), from the three
+/// relevant environment values: `$IOTA_CONFIG` (an explicit override) wins, else
+/// `$XDG_CONFIG_HOME/iota`, else `$HOME/.config/iota`. Pure over its arguments so
+/// the binary reads the process env and this stays testable; `None` when none is
+/// set (the binary then applies its zero-config default).
+pub fn resolve_config_dir(
+    iota_config: Option<&str>,
+    xdg_config_home: Option<&str>,
+    home: Option<&str>,
+) -> Option<camino::Utf8PathBuf> {
+    if let Some(dir) = iota_config.filter(|s| !s.is_empty()) {
+        return Some(camino::Utf8PathBuf::from(dir));
+    }
+    if let Some(xdg) = xdg_config_home.filter(|s| !s.is_empty()) {
+        return Some(camino::Utf8PathBuf::from(xdg).join("iota"));
+    }
+    if let Some(home) = home.filter(|s| !s.is_empty()) {
+        return Some(camino::Utf8PathBuf::from(home).join(".config").join("iota"));
+    }
+    None
 }
 
 /// The editor server: owns the Lua runtime, the dispatcher, and the background
@@ -78,6 +103,9 @@ impl Server {
         let dispatcher = Dispatcher::new(scheduler);
         dispatcher.install(runtime.lua())?;
         keymap::install(runtime.lua())?;
+        // Make the shipped packages `require`-able so a user's `init.lua` can
+        // `require("vim")` (E-4, C-2); this does not load them.
+        keymap::register_packages(runtime.lua())?;
 
         Ok(Self {
             runtime,
@@ -91,6 +119,34 @@ impl Server {
     /// or a test rebinding a key). Errors surface as [`ServerError::Lua`].
     pub fn load_config(&self, code: &str) -> Result<(), ServerError> {
         self.runtime.exec(code).map_err(ServerError::from)
+    }
+
+    /// Load a user's configuration from `dir` (E-4). Prepends `dir` to Lua's
+    /// `package.path` so `init.lua` can `require` sibling modules (the "require
+    /// paths", C-3), then runs `dir/init.lua` if it exists. Returns whether a
+    /// config was loaded — `false` (not an error) when there is no `init.lua`,
+    /// so the caller can apply its own zero-config default.
+    pub fn load_user_config(&self, dir: &camino::Utf8Path) -> Result<bool, ServerError> {
+        self.extend_package_path(dir)?;
+        let init = dir.join("init.lua");
+        match fs_err::read_to_string(init.as_std_path()) {
+            Ok(code) => {
+                self.runtime.exec(&code)?;
+                Ok(true)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(ServerError::Config(err)),
+        }
+    }
+
+    /// Prepend `dir/?.lua` and `dir/?/init.lua` to Lua's `package.path`, so a
+    /// config's `require("name")` resolves against the config directory first.
+    fn extend_package_path(&self, dir: &camino::Utf8Path) -> Result<(), ServerError> {
+        let package: mlua::Table = self.runtime.lua().globals().get("package")?;
+        let current: String = package.get("path")?;
+        let prefixed = format!("{dir}/?.lua;{dir}/?/init.lua;{current}");
+        package.set("path", prefixed)?;
+        Ok(())
     }
 
     /// Load the opt-in vim keybinding package over the neutral baseline. The
@@ -912,5 +968,85 @@ mod tests {
             .as_deref(),
             Some("C-S-<tab>")
         );
+    }
+
+    // ── Slice E-4: config loading ─────────────────────────────────────────
+
+    #[test]
+    fn resolve_config_dir_precedence() {
+        // $IOTA_CONFIG overrides everything.
+        assert_eq!(
+            resolve_config_dir(Some("/explicit"), Some("/xdg"), Some("/home")),
+            Some(camino::Utf8PathBuf::from("/explicit")),
+        );
+        // else $XDG_CONFIG_HOME/iota.
+        assert_eq!(
+            resolve_config_dir(None, Some("/xdg"), Some("/home")),
+            Some(camino::Utf8PathBuf::from("/xdg/iota")),
+        );
+        // else $HOME/.config/iota.
+        assert_eq!(
+            resolve_config_dir(None, None, Some("/home")),
+            Some(camino::Utf8PathBuf::from("/home/.config/iota")),
+        );
+        // Empty strings are skipped; nothing set → None.
+        assert_eq!(resolve_config_dir(Some(""), None, None), None);
+        assert_eq!(resolve_config_dir(None, None, None), None);
+    }
+
+    #[test]
+    fn require_loads_the_vim_package() {
+        let srv = Server::new().unwrap();
+        // Neutral until required: vim's `normal` state does not exist yet.
+        assert!(
+            !srv.runtime
+                .eval::<bool>("return iota.state.__defs.normal ~= nil")
+                .unwrap()
+        );
+        srv.load_config("require('vim')").unwrap();
+        assert!(
+            srv.runtime
+                .eval::<bool>("return iota.state.__defs.normal ~= nil")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn load_user_config_runs_init_lua() {
+        let dir = tempfile::tempdir().unwrap();
+        fs_err::write(dir.path().join("init.lua"), "CONFIG_MARK = 'loaded'").unwrap();
+        let cfg = camino::Utf8Path::from_path(dir.path()).unwrap();
+
+        let srv = Server::new().unwrap();
+        assert!(srv.load_user_config(cfg).unwrap());
+        assert_eq!(
+            srv.runtime.eval::<String>("return CONFIG_MARK").unwrap(),
+            "loaded",
+        );
+    }
+
+    #[test]
+    fn load_user_config_absent_returns_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let srv = Server::new().unwrap();
+        assert!(!srv.load_user_config(cfg).unwrap());
+    }
+
+    #[test]
+    fn init_lua_can_require_a_sibling_module() {
+        // The "require paths": a module beside init.lua resolves via package.path.
+        let dir = tempfile::tempdir().unwrap();
+        fs_err::write(dir.path().join("helper.lua"), "return { value = 7 }").unwrap();
+        fs_err::write(
+            dir.path().join("init.lua"),
+            "REQUIRED = require('helper').value",
+        )
+        .unwrap();
+        let cfg = camino::Utf8Path::from_path(dir.path()).unwrap();
+
+        let srv = Server::new().unwrap();
+        assert!(srv.load_user_config(cfg).unwrap());
+        assert_eq!(srv.runtime.eval::<i64>("return REQUIRED").unwrap(), 7);
     }
 }

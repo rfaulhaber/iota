@@ -33,12 +33,28 @@ fn main() {
 
     let (client_transport, server_transport) = in_process();
 
+    // The user's init.lua chooses packages (E-4). Resolve the config dir from the
+    // environment before spawning so the read happens once.
+    let config_dir = iota_server::resolve_config_dir(
+        std::env::var("IOTA_CONFIG").ok().as_deref(),
+        std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    );
+
     let server = thread::spawn(move || match Server::new() {
         Ok(server) => {
-            // The demo binary opts into the vim package so normal-mode editing
-            // (operators, `dd`, word motions) is reachable; the library default
-            // is paradigm-neutral. Eventually the user's init.lua chooses.
-            if let Err(err) = server.enable_vim_bindings() {
+            // Load the user's init.lua if present (it `require`s the packages it
+            // wants). With no config, fall back to the vim package so the demo
+            // binary stays usable out of the box — the binary's zero-config
+            // default, not the library's (which is paradigm-neutral).
+            let loaded = match &config_dir {
+                Some(dir) => server.load_user_config(dir).unwrap_or_else(|err| {
+                    log::error!("failed to load config from {dir}: {err}");
+                    false
+                }),
+                None => false,
+            };
+            if !loaded && let Err(err) = server.enable_vim_bindings() {
                 log::error!("failed to load vim bindings: {err}");
             }
             if let Err(err) = server.run(server_transport) {

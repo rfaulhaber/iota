@@ -248,9 +248,73 @@ else binds `<tab>` (vim normal). It behaves cleanly in the neutral base runtime
 mode keymaps (`keybindings = { insert = {...}, normal = {...} }`) are the fix,
 deferred until a mode needs them.
 
-## Config loading (folds in across E-1..E-3)
+## Slice E-4: config loading (design)
 
-`init.lua` as the entry point with `require` paths, so a user's config *is* the
-same hook/mode/settings/keymap API the editor ships with. The root binary's
-current `enable_vim_bindings` becomes "load the user's `init.lua`, which chooses
-packages" (DESIGN, `load_config` already exists as the seam).
+Status: drafted 2026-07-07. `init.lua` as the entry point with `require` paths,
+so a user's config *is* the same hook/mode/settings/keymap API the editor ships
+with. Closes Phase 3. Grounded in the existing `Server::load_config` seam.
+
+### Decisions
+
+- **C-1 (init.lua is executed Lua, not data).** The config is `init.lua`, a Lua
+  chunk run against the *same* runtime the editor is built from (via the
+  existing `Server::load_config`) — so a user's config uses the identical
+  `iota.hook`/`iota.mode`/`iota.settings`/`iota.keymap`/`iota.command` API the
+  packages do (decision 13: configuration is pure Lua; no TOML/YAML).
+
+- **C-2 (packages are `require`-able).** Shipped packages (vim; emacs when it
+  exists) register as `package.preload["vim"]` loaders wrapping the compiled-in
+  source, so `require("vim")` loads the package once (cached, idempotent —
+  re-running the chunk only re-`define`s the same states/bindings). This is what
+  lets the *config* choose paradigms rather than the binary. `install_vim`/
+  `enable_vim_bindings` stay as the direct Rust API (tests, the no-config
+  fallback). Verified: mlua's safe `Lua::new()` has `package`, `require`,
+  `preload`, and a working `.lua` file searcher.
+
+- **C-3 (discovery: XDG + override).** The config dir is `$IOTA_CONFIG` (explicit
+  override) else `$XDG_CONFIG_HOME/iota` else `$HOME/.config/iota`; `init.lua` is
+  `<dir>/init.lua`. `resolve_config_dir(iota_config, xdg, home)` is a pure
+  function over the three env values (testable without touching process env).
+  The dir is prepended to `package.path` (`<dir>/?.lua`, `<dir>/?/init.lua`) so a
+  config can `require("my_module")` from beside `init.lua` — the "require paths".
+
+- **C-4 (server mechanism, binary policy).** `iota-server` owns the mechanism:
+  `Server::new` registers the package loaders; `Server::load_user_config(dir)`
+  extends `package.path` and runs `<dir>/init.lua` if it exists (returning
+  whether one was loaded). The binary owns policy: resolve the dir, call
+  `load_user_config`, and on *no* config fall back to `enable_vim_bindings()` —
+  the demo binary's zero-config default, usable out of the box. The library
+  (`Server` with no config) stays paradigm-neutral; the vim fallback is the
+  *binary's* convenience, replaced the moment a user writes an `init.lua`. A
+  config that errors is logged and the editor still starts on the neutral base
+  (decision 12 extended to config: no config error crashes the editor).
+
+- **C-5 (load order).** Config runs after the neutral base + packages are
+  installable, before the client attaches — so `init.lua` sees the full `iota.*`
+  surface, and requiring a package layers it over base exactly as
+  `enable_vim_bindings` did.
+
+**Deferred:** `require`-ing packages from a search path on disk (only compiled-in
+packages are preloaded; user modules load from the config dir); config
+hot-reload; a `buffer-save`-style `config-loaded` hook; multi-file package
+layout for the shipped packages (they stay single `init.lua` chunks); and a
+sandboxed config environment (init.lua runs with full `iota.*` and stdlib
+access, which is fine for a local single-user editor).
+
+### As-built (2026-07-07)
+
+Shipped as designed. `keymap::register_packages` sets `package.preload["vim"]`
+(called from `Server::new`); `iota-server` gained `camino`/`fs-err` deps,
+`resolve_config_dir` (pure), `Server::load_user_config` (extends `package.path`,
+runs `<dir>/init.lua` via `fs_err`, `Ok(false)` on `NotFound`), and a
+`ServerError::Config` variant. The binary resolves the dir from
+`IOTA_CONFIG`/`XDG_CONFIG_HOME`/`HOME` before spawning the server thread and
+falls back to `enable_vim_bindings()` when no config loaded. Verified up front
+that mlua's safe `Lua::new()` has working `package.preload` *and* a `.lua` file
+searcher, so no custom searcher was needed. 5 tests (`iota-server`):
+`resolve_config_dir` precedence, `require("vim")` loading the package,
+`load_user_config` running init.lua + returning true, absent → false, and an
+init.lua `require`-ing a sibling module (the require path). Live smoke: an
+`IOTA_CONFIG` init.lua that `require("vim")` + binds `C-g` runs the user command
+(`C-g` inserts its text); `require("vim")` makes normal-mode `x` work; an empty
+config dir falls back to vim. **This completes Phase 3.**
