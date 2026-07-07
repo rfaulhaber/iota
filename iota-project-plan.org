@@ -288,8 +288,38 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     =fn main() {= ⏎ =let x = 1;= auto-indents through the protocol; lua
     =if/then/end= at two-space unit; =indent-line= snaps closers to level 0.
     Language modes (detection → attach) remain deferred to Phase 3 hooks.
-23. NEXT: the socket transport (Phase 4 pull-forward), or Phase 2 depth
-    (marks/registers polish), or another Phase 6 pull-forward (injections).
+23. [DONE 2026-07-07] Phase 2 depth — marks/registers polish (keymap Slices
+    D-6a + D-6b; design: =docs/keymap-state-mode.md= §6.1, §9.4, §9.5). Two
+    commits. *Registers (D-6a):* the vim special-register model as package
+    policy over the neutral store — black hole =\"_= (discards, never mirrors),
+    =\"0= last-yank, the =\"1=–=\"9= delete ring with the =\"-= small-delete
+    register (a named target skips the ring, per =:help quote1=), uppercase
+    =\"A=–=\"Z= append (read-concat-write, no engine primitive), and read-only
+    =\"%= (file path) / =\".= (last insert); =x= now fills the register so
+    =xp= transposes. The one engine change is count-multiplication around the
+    register prefix (=3\"a2dd= = 6 lines): the router stashes the pre-prefix
+    count and multiplies at dispatch, keeping "no count" distinct from an
+    explicit 1. Also fixed a latent paste crash (linewise paste below the last
+    line set the caret to =len+1=, invalid pre-edit — =apply_operator=
+    positions carets before applying edits). *Marks (D-6b):* vim named marks —
+    =m{a-z}= set, =`{a-z}=/='{a-z}= jump exact / first-non-blank, =``=/='='
+    jump-back — as the first user-facing use of the core =MarkStore=: a mark is
+    a =buffer:create_mark= handle, so it remaps across edits for free (no new
+    position tracking). Rides a new neutral engine primitive, *literal
+    key-argument capture* (§6.1): a keymap node with =capture = true= parks the
+    next key and delivers it as =ctx.arg= (the mechanism behind vim
+    =m/`/'/r/f/t/q/@= and emacs =C-x r {char}=; generalizes the
+    =awaiting_register= special-case, engine-neutral). New =buffer:id()=
+    accessor scopes the per-buffer mark table; jumps record the pre-jump
+    position so =``= toggles. 15 new tests; live smoke: =xp= transposes, and
+    =`a= lands on the remapped position after inserting before the mark. v1
+    gaps documented: clipboard/expr/command-line registers (need Phase 4 /
+    later subsystems), global/numbered/bound marks, and =d`a= operator-pending
+    mark motions.
+24. NEXT: the socket transport (Phase 4 pull-forward), or another Phase 6
+    pull-forward (injections), or further Phase 2 depth (=f=/=t=/=;=/=,=
+    find-char motions over the same §6.1 capture primitive; the command prompt
+    =:=).
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
