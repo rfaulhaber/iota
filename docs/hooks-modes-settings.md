@@ -155,13 +155,98 @@ swaps grammars (rust exits/detaches, lua enters/attaches). 7 tests in
 mode keybinding through the walk, higher-category-wins, `mode-enter`/`mode-exit`
 events, and broken-hook isolation.
 
-## Slice E-3: settings (roadmap, expands DESIGN §10)
+## Slice E-3: settings (design, expands DESIGN §10)
 
-`iota.settings.define{ name, type, default, doc, scope }` then get/resolve over
-global → workspace → mode → buffer-local. Pure resolution over
-`(workspace, buffer, active modes)`, memoized, invalidated on scope change. The
-Phase 1 `#[ignore]`d two-workspace test is the forward-compat anchor. Modes from
-E-2 contribute buffer-local settings (e.g. `indent_width = 4`).
+Status: drafted 2026-07-07. The settings hierarchy —
+`iota.settings.define{ name, type, default, doc, scope }` and a get/resolve over
+`global → workspace → mode → buffer-local` (DESIGN §10) — plus the E-2-deferred
+`markdown` mode as the Phase 3 milestone (buffer-local settings + keybindings +
+enter/exit hooks).
+
+### Decisions
+
+- **S-1 (Lua-owned store, Rust provides identity).** Settings resolution is a
+  Lua responsibility (CLAUDE.md); `runtime/core/settings.lua` is a neutral tool
+  (like `hook.lua`/`mode.lua`) holding the store keyed by scope instance —
+  buffer id, a single implicit workspace, global — and resolving. Rust provides
+  only scope identity (`buffer:id()`; workspace ids in Phase 11). One `install`
+  load line, no Rust core change. Framework/content split as in E-1/E-2:
+  `settings.lua` defines *no concrete settings*; the indent settings live with
+  their consumer (`syntax.lua`), and bundled modes carry their own `settings`.
+
+- **S-2 (resolution order).** buffer-local → active modes (highest category
+  first, reusing E-2's `iota.mode.active` order) → workspace → global →
+  definition default. **Mode scope is not a separate store:** a mode's
+  `settings` table in its def *is* the mode-scope layer (E-2's inert M-7 field
+  goes live), so activation/deactivation needs no settings bookkeeping —
+  resolution just reads the active modes.
+
+- **S-3 (define before use, type-checked).** `type ∈ { number, integer,
+  boolean, string }` (Lua 5.4 `math.type` distinguishes integer). `define`/`set`
+  type-check and **raise** on mismatch (programmer error, §9 convention);
+  `get`/`set` on an undefined name raise. `default` is **optional** — omitting it
+  (nil) lets a consumer layer its own fallback, which indentation relies on so
+  the language default still shows through when nothing is set.
+
+- **S-4 (set scopes; mode scope read-only).** `iota.settings.set(name, value,
+  { scope, buffer, workspace })` writes global / workspace / buffer-local;
+  mode-scope values live in the mode def and are not settable through `set`.
+  Scope inferred: a `buffer` opt → buffer, else `scope`, else global. Workspace
+  is a single implicit instance here (decision #9); **Phase 11** keys it by
+  workspace id and resolves the active workspace from the view/client context —
+  the `#[ignore]`d two-workspace core test stays the anchor.
+
+- **S-5 (first consumer: indentation width).** `iota.syntax.indent_unit` now
+  takes the *buffer* and resolves `indent_width` **over** the language default
+  `indent_units[lang]`: with nothing set the nil default falls through to the
+  language table (so the neutral `:set-language` path is unchanged), while an
+  explicit `set-option indent_width N` (buffer/workspace/global) or a mode's
+  `settings.indent_width` overrides it. Neutral `set-option`/`describe-setting`
+  commands are the user/live-smoke surface (value coerced by the setting's type;
+  a type error becomes a message, not a crash, since it is command-line input).
+
+- **S-6 (markdown mode, the milestone).** The E-2-deferred `markdown` mode ships
+  here: activates on `.md`/`.markdown`, contributes buffer-local
+  `settings = { indent_width = 2 }`, a `<tab>` soft-tab keybinding that reads
+  that setting, and `enter`/`exit` hooks (a `-- markdown --` indicator) — all
+  three milestone features, in a grammar-less mode so it exercises the framework
+  rather than tree-sitter.
+
+- **S-7 (memoization deferred).** Resolution is direct — a buffer-table lookup
+  plus O(active modes) reads. DESIGN §10's memoization/invalidation is deferred
+  as an optimization: the reads are cheap, and correct invalidation (every set
+  and every mode change) is the error-prone part best added under a profile.
+
+**Deferred:** memoization; multi-workspace keying + active-workspace resolution
+(Phase 11); `scope`-field *enforcement* (which scopes may set a given setting —
+stored for introspection, not enforced); non-scalar setting types (tables /
+enums); an `indent_style`/tabs-vs-spaces setting; and settings-change
+events/observers.
+
+### As-built (2026-07-07)
+
+Shipped as designed. `runtime/core/settings.lua` (loaded after `CORE_MODE`,
+before `CORE_SYNTAX`) is the framework; `indent_width` is defined in
+`syntax.lua`; the `markdown` mode is in `base/modes.lua`. Resolution is direct
+(no memo). `iota.syntax.indent_unit` took the buffer instead of a language name
+(two call sites updated); with `indent_width` unset the nil default falls
+through to `indent_units[lang]`, so the `:set-language` indent tests pass
+unchanged. `set-option`/`describe-setting` are the neutral command surface.
+5 tests in `iota-lua/keymap.rs`: default→global→workspace precedence,
+type-mismatch/unknown-name raise, buffer>mode>default, `set-option` dropping a
+rust buffer's indent 4→2 through `indent_unit`, and the markdown mode
+(active + `indent_width = 2` + its `<tab>` soft-tab). Live smoke over
+`iota --debug`: `describe-setting indent_width` reports `2` on a `.md` buffer;
+`set-option indent_width 2` reindents a rust line from 4 spaces to 2.
+
+**As-built gap (mode keybindings are not state-scoped).** A mode's `keybindings`
+are one candidate map consulted in *every* state (below the state map, above
+base). So markdown's `<tab>` soft-tab is shadowed by a package that binds
+`<tab>` in the insert *state* (vim does), and it fires in states where nothing
+else binds `<tab>` (vim normal). It behaves cleanly in the neutral base runtime
+(base's `<tab>` lives in the base map, which the mode overrides). State-scoped
+mode keymaps (`keybindings = { insert = {...}, normal = {...} }`) are the fix,
+deferred until a mode needs them.
 
 ## Config loading (folds in across E-1..E-3)
 

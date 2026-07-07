@@ -1,0 +1,167 @@
+-- iota standard library (core): the settings hierarchy
+-- (docs/hooks-modes-settings.md §E-3, DESIGN §10).
+--
+-- A neutral tool like `hook`/`mode`: it defines *how* a setting resolves over
+-- `global → workspace → mode → buffer-local`, imposing no concrete settings
+-- (those live with their consumers, e.g. `indent_width` in syntax.lua, and in
+-- bundled modes' `settings` tables). Settings are Lua-owned (CLAUDE.md); Rust
+-- provides only scope identity (`buffer:id()`, and workspace ids in Phase 11).
+
+iota.settings = iota.settings or {}
+iota.settings.__defs = iota.settings.__defs or {}       -- name → { type, default, doc, scope }
+iota.settings.__global = iota.settings.__global or {}   -- name → value
+-- Single implicit workspace (decision #9); Phase 11 keys this by workspace id
+-- and resolves the active workspace from the view/client context.
+iota.settings.__workspace = iota.settings.__workspace or {}
+iota.settings.__buffer = iota.settings.__buffer or {}   -- buffer id → { name → value }
+
+-- Type predicates. Lua 5.4's `math.type` distinguishes an integer from a float,
+-- which the byte-offset-heavy API cares about.
+local TYPE_CHECK = {
+  number = function(v) return type(v) == "number" end,
+  integer = function(v) return math.type(v) == "integer" end,
+  boolean = function(v) return type(v) == "boolean" end,
+  string = function(v) return type(v) == "string" end,
+}
+
+-- Register a setting. `spec`: `{ name, type?, default?, doc?, scope? }`. `type`
+-- (when given) is one of `number`/`integer`/`boolean`/`string`; a value that
+-- fails it raises on `set` (§9: a type error is a programmer error). `default`
+-- is optional — nil means "no opinion", letting a consumer layer its own
+-- fallback. `scope` is the finest scope the setting is meant for (stored for
+-- introspection; not enforced in v1).
+function iota.settings.define(spec)
+  assert(type(spec) == "table", "setting definition must be a table")
+  assert(type(spec.name) == "string", "setting must have a string name")
+  local t = spec.type
+  assert(t == nil or TYPE_CHECK[t], "unknown setting type: " .. tostring(t))
+  if spec.default ~= nil and t then
+    assert(TYPE_CHECK[t](spec.default),
+      "default for '" .. spec.name .. "' is not a " .. t)
+  end
+  iota.settings.__defs[spec.name] = {
+    type = t,
+    default = spec.default,
+    doc = spec.doc,
+    scope = spec.scope or "buffer",
+  }
+end
+
+local function require_def(name)
+  local def = iota.settings.__defs[name]
+  assert(def, "unknown setting: " .. tostring(name))
+  return def
+end
+
+-- Set `name` at a scope. `opts`: `{ scope = "global"|"workspace"|"buffer",
+-- buffer = <handle>, workspace = <id> }`. Scope is inferred when absent: a
+-- `buffer` handle → buffer-local, else global. Mode scope is deliberately not
+-- settable here — a mode's values live in its def's `settings` table (S-2).
+function iota.settings.set(name, value, opts)
+  opts = opts or {}
+  local def = require_def(name)
+  if def.type and value ~= nil then
+    assert(TYPE_CHECK[def.type](value),
+      "setting '" .. name .. "' expects a " .. def.type)
+  end
+  local scope = opts.scope or (opts.buffer and "buffer") or "global"
+  if scope == "buffer" then
+    assert(opts.buffer, "buffer scope requires opts.buffer")
+    local id = opts.buffer:id()
+    local t = iota.settings.__buffer[id]
+    if not t then
+      t = {}
+      iota.settings.__buffer[id] = t
+    end
+    t[name] = value
+  elseif scope == "workspace" then
+    iota.settings.__workspace[name] = value
+  elseif scope == "global" then
+    iota.settings.__global[name] = value
+  else
+    error("cannot set '" .. name .. "' at scope '" .. tostring(scope) .. "'")
+  end
+end
+
+-- Resolve `name` for a context. `opts`: `{ buffer = <handle> }` (omit for the
+-- global/workspace layers only). Order (S-2): buffer-local → active modes
+-- (highest category first) → workspace → global → the definition default.
+function iota.settings.get(name, opts)
+  opts = opts or {}
+  local def = require_def(name)
+  local buf = opts.buffer
+  if buf then
+    local t = iota.settings.__buffer[buf:id()]
+    if t and t[name] ~= nil then return t[name] end
+    if iota.mode then
+      for _, mname in ipairs(iota.mode.active(buf)) do
+        local spec = iota.mode.__defs[mname]
+        local ms = spec and spec.settings
+        if ms and ms[name] ~= nil then return ms[name] end
+      end
+    end
+  end
+  if iota.settings.__workspace[name] ~= nil then return iota.settings.__workspace[name] end
+  if iota.settings.__global[name] ~= nil then return iota.settings.__global[name] end
+  return def.default
+end
+
+-- Introspection: a setting's definition, and the sorted list of defined names.
+function iota.settings.describe(name)
+  return iota.settings.__defs[name]
+end
+
+function iota.settings.definitions()
+  local names = {}
+  for n in pairs(iota.settings.__defs) do names[#names + 1] = n end
+  table.sort(names)
+  return names
+end
+
+-- Coerce a command-line string to the setting's type. Returns the value, or nil
+-- plus an error message when the string does not parse.
+local function coerce(def, raw)
+  if raw == nil then return nil, "missing value" end
+  if def.type == "integer" then
+    local n = tonumber(raw)
+    if not n then return nil, "not a number: " .. raw end
+    return math.floor(n)
+  elseif def.type == "number" then
+    local n = tonumber(raw)
+    if not n then return nil, "not a number: " .. raw end
+    return n
+  elseif def.type == "boolean" then
+    if raw == "true" then return true end
+    if raw == "false" then return false end
+    return nil, "not a boolean: " .. raw
+  end
+  return raw -- string / untyped
+end
+
+-- Set a buffer-local setting from the command line: `set-option <name> <value>`.
+-- Buffer-local is the common `:set` case. Unknown names and type/parse errors
+-- report via the message area rather than crashing (command-line input, like
+-- `feed_command`), mirroring `set-language`.
+iota.command.define("set-option", function(ctx)
+  local name = ctx.args and ctx.args[1]
+  if not name then iota.message("set-option: need a setting name"); return end
+  local def = iota.settings.__defs[name]
+  if not def then iota.message("unknown setting: " .. name); return end
+  local value, err = coerce(def, ctx.args and ctx.args[2])
+  if err then iota.message("set-option: " .. err); return end
+  local ok, set_err = pcall(iota.settings.set, name, value, { buffer = ctx.buffer })
+  if not ok then iota.message("set-option: " .. tostring(set_err)); return end
+  iota.status(string.format("%s = %s (buffer)", name, tostring(value)))
+end)
+
+-- Report a setting's resolved value at the primary caret's buffer, plus its
+-- definition — the settings layer's `describe-*` sibling.
+iota.command.define("describe-setting", function(ctx)
+  local name = ctx.args and ctx.args[1]
+  if not name then iota.message("describe-setting: need a setting name"); return end
+  local def = iota.settings.__defs[name]
+  if not def then iota.message("unknown setting: " .. name); return end
+  local value = iota.settings.get(name, { buffer = ctx.buffer })
+  iota.status(string.format("%s = %s (type %s, default %s)",
+    name, tostring(value), tostring(def.type), tostring(def.default)))
+end)

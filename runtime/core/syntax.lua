@@ -190,14 +190,31 @@ end
 -- Indent computation is policy over the bulk-query path (IN-1): one
 -- point-ranged query per line returns the anchor's ancestor chain, and the
 -- level is counted from `@indent.begin` containment (IN-3). What one level
--- *looks like* is per-language data users override, like `capture_groups`.
+-- *looks like* is per-language data users override, like `capture_groups` —
+-- the mode-less fallback beneath the `indent_width` setting (E-3, S-5).
 iota.syntax.indent_units = {
   rust = "    ",
   lua = "  ",
 }
 
-function iota.syntax.indent_unit(lang)
-  return iota.syntax.indent_units[lang] or "    "
+-- The `indent_width` setting (E-3). No default: an unset width falls through to
+-- the language default in `indent_units`, so the neutral `:set-language` path is
+-- unchanged while `set-option`/a mode's `settings.indent_width` can override it.
+if iota.settings then
+  iota.settings.define({
+    name = "indent_width",
+    type = "integer",
+    doc = "spaces per indent level; overrides the language default",
+    scope = "buffer",
+  })
+end
+
+-- One indent level's whitespace for `buf`: the resolved `indent_width` (as
+-- spaces) when set at any scope, else the language default, else four spaces.
+function iota.syntax.indent_unit(buf)
+  local width = iota.settings and iota.settings.get("indent_width", { buffer = buf })
+  if width then return (" "):rep(width) end
+  return iota.syntax.indent_units[buf:language()] or "    "
 end
 
 -- A line's indent anchor: the byte offset of its first non-blank character
@@ -267,14 +284,14 @@ function iota.syntax.indent_at(buf, line)
 end
 
 -- Rewrite `line`'s leading whitespace to the computed level (IN-5): the
--- whole run is replaced with `indent_unit(lang):rep(level)`, so the result
+-- whole run is replaced with `indent_unit(buf):rep(level)`, so the result
 -- is deterministic regardless of what was there. Returns whether the buffer
 -- changed. Carets ride the mark bias (IN-6): a caret at line start is pushed
 -- past the inserted indent, one inside the old run lands at first non-blank.
 function iota.syntax.reindent_line(buf, line)
   local level = iota.syntax.indent_at(buf, line)
   if not level then return false end
-  local want = iota.syntax.indent_unit(buf:language()):rep(level)
+  local want = iota.syntax.indent_unit(buf):rep(level)
   local anchor, start = indent_anchor(buf, line)
   if buf:slice(start, anchor) == want then return false end
   if anchor > start then buf:delete(start, anchor) end
@@ -332,7 +349,7 @@ iota.command.define("describe-indent", function(ctx)
     return
   end
   iota.status(string.format("indent: level %d, unit %q",
-    level, iota.syntax.indent_unit(ctx.buffer:language())))
+    level, iota.syntax.indent_unit(ctx.buffer)))
 end)
 
 -- Report the named-node chain at the primary caret (innermost first) on the

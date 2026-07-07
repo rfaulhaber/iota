@@ -68,6 +68,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // `mode-exit`, so it needs the hook bus loaded above; its bundled language
     // modes (BASE_MODES) load after BASE.
     lua.load(CORE_MODE).exec()?;
+    // The settings hierarchy: resolution reads active modes (CORE_MODE), and
+    // CORE_SYNTAX below defines the `indent_width` setting through it.
+    lua.load(CORE_SETTINGS).exec()?;
     // After CORE_KEYMAP: the command-line state needs `iota.state`/`iota.keymap`
     // (loaded above) and `iota.command.run` (from Dispatcher::install, earlier).
     lua.load(CORE_COMMANDLINE).exec()?;
@@ -644,6 +647,7 @@ fn command_def(lua: &Lua, name: &str) -> mlua::Result<Option<Function>> {
 const CORE_KEYMAP: &str = include_str!("../../runtime/core/keymap.lua");
 const CORE_HOOK: &str = include_str!("../../runtime/core/hook.lua");
 const CORE_MODE: &str = include_str!("../../runtime/core/mode.lua");
+const CORE_SETTINGS: &str = include_str!("../../runtime/core/settings.lua");
 const CORE_COMMANDLINE: &str = include_str!("../../runtime/core/commandline.lua");
 const CORE_OPERATOR: &str = include_str!("../../runtime/core/operator.lua");
 const CORE_CURSORS: &str = include_str!("../../runtime/core/cursors.lua");
@@ -3726,5 +3730,141 @@ mod tests {
         );
         edit(&mut r, &rt, &mut d, v, &path, "data\n");
         assert!(rt.eval::<bool>("GOOD_RAN").unwrap());
+    }
+
+    // ── Slice E-3: settings ───────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn resolution_precedence_default_global_workspace() {
+        // Without a buffer: default → global → workspace, each overriding the
+        // one before (S-2).
+        let (rt, _d, _r, _v) = setup();
+        runtime_define(
+            &rt,
+            r#"iota.settings.define{ name = "probe_num", type = "integer", default = 1 }"#,
+        );
+        assert_eq!(rt.eval::<i64>("iota.settings.get('probe_num')").unwrap(), 1);
+        rt.exec("iota.settings.set('probe_num', 5)").unwrap();
+        assert_eq!(rt.eval::<i64>("iota.settings.get('probe_num')").unwrap(), 5);
+        rt.exec("iota.settings.set('probe_num', 7, { scope = 'workspace' })")
+            .unwrap();
+        assert_eq!(rt.eval::<i64>("iota.settings.get('probe_num')").unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn type_mismatch_and_unknown_name_raise() {
+        // A wrong-typed value and an undefined name are programmer errors (§9).
+        let (rt, _d, _r, _v) = setup();
+        runtime_define(
+            &rt,
+            r#"iota.settings.define{ name = "flagx", type = "boolean", default = false }"#,
+        );
+        assert!(
+            !rt.eval::<bool>("return (pcall(iota.settings.set, 'flagx', 'nope'))")
+                .unwrap()
+        );
+        // The rejected set left the default intact.
+        assert!(!rt.eval::<bool>("iota.settings.get('flagx')").unwrap());
+        assert!(
+            !rt.eval::<bool>("return (pcall(iota.settings.get, 'undefined_setting'))")
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn buffer_local_beats_mode_beats_default() {
+        // The per-buffer layers: an active mode's `settings` override the
+        // default, and a buffer-local `set` overrides the mode (S-2).
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/x.pm", dir.path().display());
+        runtime_define(
+            &rt,
+            r#"
+            iota.settings.define{ name = "probe_w", type = "integer", default = 4 }
+            iota.mode.define("probemode", {
+              activate = { extensions = { "pm" } },
+              settings = { probe_w = 9 },
+            })
+            iota.command.define("probe_pw", function(ctx)
+              RESOLVED = iota.settings.get("probe_w", { buffer = ctx.buffer })
+            end)
+            iota.command.define("set_pw3", function(ctx)
+              iota.settings.set("probe_w", 3, { buffer = ctx.buffer })
+            end)
+        "#,
+        );
+        edit(&mut r, &rt, &mut d, v, &path, "hi\n");
+        r.feed_command(rt.lua(), &mut d, v, "probe_pw", &[])
+            .unwrap();
+        assert_eq!(rt.eval::<i64>("RESOLVED").unwrap(), 9);
+        r.feed_command(rt.lua(), &mut d, v, "set_pw3", &[]).unwrap();
+        r.feed_command(rt.lua(), &mut d, v, "probe_pw", &[])
+            .unwrap();
+        assert_eq!(rt.eval::<i64>("RESOLVED").unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn set_option_overrides_the_language_indent_width() {
+        // The visible payoff on a real language: a rust buffer indents 4 spaces
+        // by default, and `set-option indent_width 2` (buffer-local, coerced to
+        // an integer) drops it to 2 through `iota.syntax.indent_unit` (S-5).
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/a.rs", dir.path().display());
+        runtime_define(
+            &rt,
+            r#"
+            iota.command.define("probe_unit", function(ctx)
+              UNIT = iota.syntax.indent_unit(ctx.buffer)
+              WIDTH = iota.settings.get("indent_width", { buffer = ctx.buffer })
+            end)
+        "#,
+        );
+        edit(&mut r, &rt, &mut d, v, &path, "fn f() {}\n");
+        r.feed_command(rt.lua(), &mut d, v, "probe_unit", &[])
+            .unwrap();
+        assert_eq!(rt.eval::<String>("UNIT").unwrap(), "    ");
+        r.feed_command(
+            rt.lua(),
+            &mut d,
+            v,
+            "set-option",
+            &["indent_width".into(), "2".into()],
+        )
+        .unwrap();
+        r.feed_command(rt.lua(), &mut d, v, "probe_unit", &[])
+            .unwrap();
+        assert_eq!(rt.eval::<String>("UNIT").unwrap(), "  ");
+        assert_eq!(rt.eval::<i64>("WIDTH").unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn markdown_mode_carries_settings_and_a_keybinding() {
+        // The Phase 3 milestone: a grammar-less markdown mode activates on
+        // `.md`, contributes a buffer-local setting, and binds `<tab>` to a
+        // soft-tab that reads that setting.
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/notes.md", dir.path().display());
+        runtime_define(
+            &rt,
+            r#"
+            iota.command.define("probe_md", function(ctx)
+              ACTIVE = table.concat(iota.mode.active(ctx.buffer), ",")
+              WIDTH = iota.settings.get("indent_width", { buffer = ctx.buffer })
+            end)
+        "#,
+        );
+        edit(&mut r, &rt, &mut d, v, &path, "# title\n");
+        r.feed_command(rt.lua(), &mut d, v, "probe_md", &[])
+            .unwrap();
+        assert_eq!(rt.eval::<String>("ACTIVE").unwrap(), "markdown");
+        assert_eq!(rt.eval::<i64>("WIDTH").unwrap(), 2);
+        // The mode's `<tab>` reaches the walk (unbound in normal) and inserts
+        // its `indent_width` in spaces.
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "<tab>");
+        assert_eq!(view_text(&rt, v), "  # title\n");
     }
 }

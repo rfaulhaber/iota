@@ -514,15 +514,50 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     resolution; a =buffer-save= event; =when=-based conflict resolution between
     same-category modes (pipeline supports it, no bundled mode uses it); routing
     the §4.1 state hooks through the typed system.
-31. NEXT: *Phase 3* continues with *Slice E-3* (settings hierarchy: global →
-    workspace → mode → buffer-local, DESIGN §10; modes contribute buffer-local
-    settings, and a =markdown= mode demonstrates settings + keybindings with no
-    grammar) and config loading (=init.lua= as the entry point choosing
-    packages). Remaining *Phase 5* polish (splits/layout, viewport management,
-    status-line content, base-keybinding fill-out) and eventually *Phase 4*
-    sockets (=iota --daemon= / =--connect=) follow. Deferred as before: clipboard
-    registers (=\"+=/=\"*=, need Phase 4 request plumbing) and tree-sitter
-    injections.
+31. [DONE 2026-07-07] settings hierarchy (Slice E-3, third Phase 3 slice;
+    design: =docs/hooks-modes-settings.md= §E-3, decisions S-1..S-7). The
+    settings layer plus the =markdown= milestone mode. *Lua-owned store (S-1):*
+    =runtime/core/settings.lua= is a neutral tool (like =hook=/=mode=) holding
+    the store keyed by scope instance — buffer id, a single implicit workspace,
+    global — and resolving; Rust provides only scope identity (=buffer:id()=), so
+    one =install= load line, no Rust core change. Loaded after =CORE_MODE= (it
+    reads active modes), before =CORE_SYNTAX= (which defines =indent_width=
+    through it). *Resolution (S-2):* buffer-local → active modes (highest
+    category first, reusing E-2's =iota.mode.active= order) → workspace → global →
+    the definition default; *mode scope is not a separate store* — a mode's
+    =settings= table in its def *is* the mode layer (E-2's inert M-7 field goes
+    live). *API (S-3/S-4):* =iota.settings.define{ name, type, default, doc,
+    scope }= with =type ∈ {number,integer,boolean,string}= (Lua 5.4 =math.type=
+    for integers), type-checked and raising on mismatch/undefined (§9);
+    =set(name, value, { scope, buffer, workspace })= writes global/workspace/
+    buffer-local (mode scope read-only); =get=, =describe=, =definitions=.
+    Workspace is a single implicit instance (decision #9); Phase 11 keys it by id
+    and resolves the active workspace from the view/client context — the
+    =#[ignore]=d two-workspace core test stays the anchor. *First consumer
+    (S-5):* =iota.syntax.indent_unit= now takes the buffer and resolves
+    =indent_width= *over* =indent_units[lang]= (nil default falls through, so the
+    neutral =:set-language= indent path is unchanged); neutral =set-option=/
+    =describe-setting= commands. *Milestone (S-6):* the E-2-deferred =markdown=
+    mode ships — activates on =.md=/=.markdown=, carries buffer-local
+    ={ indent_width = 2 }=, a =<tab>= soft-tab keybinding reading it, and
+    enter/exit hooks (=-- markdown --=). Memoization deferred (S-7). 5 tests
+    (=iota-lua/keymap.rs=): default→global→workspace precedence, type-mismatch/
+    unknown-name raise, buffer>mode>default, =set-option= dropping a rust
+    buffer's indent 4→2, and the markdown mode. Boundary/clippy/fmt clean; live
+    smoke: =describe-setting indent_width= → =2= on a =.md= buffer;
+    =set-option indent_width 2= reindents a rust line 4→2 spaces over the
+    protocol. v1 gaps: mode keybindings are not state-scoped (markdown's =<tab>=
+    is shadowed by vim's insert =<tab>= and fires in vim normal); memoization;
+    multi-workspace keying; =scope=-field enforcement; =indent_style=/tabs.
+32. NEXT: *Phase 3* finishes with *config loading* (=init.lua= as the entry
+    point with =require= paths, so a user's config *is* the same hook/mode/
+    settings/keymap API the editor ships with; the root binary's
+    =enable_vim_bindings= becomes "load the user's =init.lua=, which chooses
+    packages" — =load_config= already exists as the seam). Then *Phase 5* polish
+    (splits/layout, viewport management, status-line content, base-keybinding
+    fill-out) and eventually *Phase 4* sockets (=iota --daemon= / =--connect=)
+    follow. Deferred as before: clipboard registers (=\"+=/=\"*=, need Phase 4
+    request plumbing) and tree-sitter injections.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
