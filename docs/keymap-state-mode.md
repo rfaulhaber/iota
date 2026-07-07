@@ -535,10 +535,57 @@ Built on the §6.1 capture mechanism: `m`/`` ` ``/`'` are bindings with
 Out of scope (documented v1 gaps): uppercase/global marks `` `A `` (need
 multi-file), the numbered `` `0 ``–`` `9 `` viminfo marks, the change/yank
 bound marks `` `[ `` / `` `] `` / `` `< `` / `` `> ``, `` `^ `` last-insert,
-and mark-jumps as operator-pending *motions* (`` d`a ``) — the motion
-signature is `(buf, head, count)`, with no room for the mark argument, so
-motion-form marks want a small framework widening deferred to when `f`/`t`
-(also argument-taking motions) land.
+and mark-jumps as operator-pending *motions* (`` d`a ``). The last one is no
+longer a framework question — §9.6 resolves argument-taking motions by making a
+motion a *closure* that captures its argument, so `` d`a `` is expressible as a
+motion closure over `mark:position()`; it is simply unbound in v1.
+
+### 9.6 Find-char motions (Slice D-7 design)
+
+vim's `f{c}` / `t{c}` / `F{c}` / `T{c}` — search the current line for a literal
+char, landing on it (`f`/`F`) or just short of it (`t`/`T`), forward (`f`/`t`)
+or backward (`F`/`T`) — plus `;` / `,` to repeat the last find in the same /
+opposite direction. Charwise, line-bounded, count-aware.
+
+The char is data, so it rides the same §6.1 capture rule as marks: `f`/`t`/`F`/
+`T` are `capture = true` bindings whose `run` receives the target as `ctx.arg`.
+`;`/`,` are ordinary bindings that read a per-view *last-find* record (`,`
+inverts the direction for the press without rewriting the record, so a later `;`
+still follows the original direction — vim).
+
+**The one engine widening: a motion may be a closure, not just a name.** The
+operator/motion framework keyed motions by registered name
+(`iota.motion.__defs[name]`), but a find is *parameterized* by a runtime char and
+has no static name. Rather than widen the motion signature (the concern §9.5
+raised), the neutral core (`runtime/core/operator.lua`) now resolves a motion
+reference that is *either* a name *or* a function, at the three seams that
+consume one (`region_motion`, `move`, `extend`). A find is then a plain motion
+closure `(buf, head, count) -> to, inclusive, found` over the captured char, and
+operators (`dfx`), visual (`vfx`), counts (`3fx`, `d2tx`), and `.`-repeat compose
+through the existing machinery unchanged — `.` replays the closure, so it repeats
+with the *same* char, not the current last-find. This is paradigm-neutral: any
+package with argument-bearing motions (mark-jump motions, sneak-style two-char
+finds) rides it.
+
+Policy details in `runtime/vim`:
+
+- Inclusivity follows vim: `f`/`t` are inclusive (the operator seam grows the
+  region one boundary past an inclusive endpoint), `F`/`T` exclusive; `t`/`T`
+  land one boundary short of / past the match.
+- A `;`/`,` repeat of a *till* (`t`/`T`) steps the scan origin one char past the
+  caret first, so it clears the match it is already resting against and advances
+  (the classic "`;` after `tx` must move on").
+- A failed find holds still, and in operator-pending it *cancels* the operator
+  (`dfz` with no `z` does nothing) — crucially so `cfz` does not fall through
+  into insert on an empty region.
+- Visual find searches from the true highlighted caret, not the grown exclusive
+  boundary, so `vfx` onto an adjacent match is not skipped.
+
+Out of scope (documented v1 gaps): the clipboard/expr edge cases do not apply;
+multi-line `f` (vim's is line-bounded too, so this is parity, not a gap);
+aborting a capture mid-operator with `` df<esc> `` leaves the operator pending
+until the next key (a general capture/operator-pending seam quirk, not
+find-specific); and word-class awareness is irrelevant to find (it is literal).
 
 ## 10. Modes (§8.3)
 
@@ -782,6 +829,7 @@ defaults?*
 | registers | `"x` + special (`"_`/`"0`/`"1-9`/`"-`/`"A`) | kill-ring / `C-x r` | `"x` | store: neutral core (C-2); selection: per-state `register = "prefix"` rule → `ctx.register`; the *special-register model* (black hole, numbered ring, small-delete, uppercase append) is package policy over the store; only count-multiplication is engine | ✅ (D-4, D-6a) |
 | literal key argument | `m`/`` ` ``/`'`/`r`/`f`/`t`/`q`/`@` | `C-x r {c}` | `m`/`r`/… | binding-level `capture = true` → next key as `ctx.arg`; engine never learns its meaning | ✅ (D-6b) |
 | marks / saved positions | `` `a ``/`'a`/`` `` `` | registers, `C-x C-x` | `` `a `` | core `MarkStore` (edit-remapped) via `buffer:create_mark`; the named-mark table + jump-back are package policy over capture + marks | ✅ (D-6b) |
+| find-char motions | `f`/`t`/`F`/`T`/`;`/`,` | `C-s` char | `f`/`t` | a motion may be a *closure* (not just a name), so a find captures its `ctx.arg` char and composes with operators/visual/counts/`.`-repeat unchanged; direction/inclusivity are vim policy | ✅ (D-7) |
 | cancel / quit | `<esc>` | `C-g` | `<esc>` | needs an engine "reset pending" the cancel key binds | ⚠️ tracked |
 | repeat | `.` | — | — | `replay(ctx)` closure, replayed per current cursor; entirely in the vim package | ✅ (C-3b) |
 | commands | `:` | `M-x` | `:` | `iota.command` registry + dispatch | ✅ |

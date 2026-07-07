@@ -316,10 +316,31 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     gaps documented: clipboard/expr/command-line registers (need Phase 4 /
     later subsystems), global/numbered/bound marks, and =d`a= operator-pending
     mark motions.
-24. NEXT: the socket transport (Phase 4 pull-forward), or another Phase 6
-    pull-forward (injections), or further Phase 2 depth (=f=/=t=/=;=/=,=
-    find-char motions over the same §6.1 capture primitive; the command prompt
-    =:=).
+24. [DONE 2026-07-07] Phase 2 depth — find-char motions (keymap Slice D-7;
+    design: =docs/keymap-state-mode.md= §9.6). =f=/=t=/=F=/=T= search the current
+    line for a literal char — captured as =ctx.arg= via the same §6.1 rule as
+    marks — and =;=/=,= repeat the last find same / opposite direction. Charwise,
+    line-bounded, count-aware. The *one engine widening* is neutral and small: a
+    motion reference may now be a *closure*, not only a registered name, resolved
+    at the three core seams (=region_motion=/=move=/=extend=) — so a
+    parameterized find is a plain motion closure over its captured char and
+    composes with operators (=dfx=), visual (=vfx=), counts (=3fx=, =d2tx=), and
+    =.=-repeat (replays the *same* char) with zero find-specific plumbing. This
+    is exactly the resolution §9.5 foreshadowed for argument-taking motions
+    (closures, not a widened =(buf,head,count)= signature), and it also unblocks
+    =d`a= mark-motions as a future closure. vim policy in =runtime/vim=:
+    inclusivity (=f=/=t= inclusive, =F=/=T= exclusive; till lands one short/past),
+    the =;=-after-=t= advance (step the scan origin one char so a repeat clears
+    the match it rests against), operator abort on a failed find (=dfz= does
+    nothing; =cfz= must not fall into insert), and visual search from the true
+    caret (not the grown boundary, so =vfx= onto an adjacent match isn't skipped).
+    16 new tests; live smoke: =dfX= over the protocol leaves =def= (saved to
+    disk), and =f,=;=;=;=,= walks the caret =1→3→5→3= across commas. v1 gaps:
+    =df<esc>= leaves the operator pending (a general capture/op-pending seam
+    quirk), and no sneak-style multi-char finds.
+25. NEXT: the socket transport (Phase 4 pull-forward), or another Phase 6
+    pull-forward (injections), or further Phase 2 depth (the command prompt =:=,
+    now the last big §8 gap before the vim package feels complete).
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

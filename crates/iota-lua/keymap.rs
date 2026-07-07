@@ -2788,4 +2788,199 @@ mod tests {
         key(&mut r, &rt, &mut d, v, "x"); // a plain command, not swallowed by `m`
         assert_eq!(view_text(&rt, v), "bc");
     }
+
+    // ── Find-char motions (Slice D-7, keymap-state-mode.md §6.1) ───────
+
+    /// Feed a find command: the operator (if any), the `f`/`t`/`F`/`T` key, then
+    /// the target char (captured as `ctx.arg` via §6.1).
+    fn to_start(rt: &LuaRuntime, d: &mut Dispatcher, r: &mut InputRouter, v: ViewId, text: &str) {
+        r.feed_text(rt.lua(), d, v, text).unwrap();
+        set_state(rt, v, "normal");
+        key(r, rt, d, v, "0");
+    }
+
+    #[tokio::test]
+    async fn f_moves_onto_the_char() {
+        let (rt, mut d, mut r, v) = setup();
+        to_start(&rt, &mut d, &mut r, v, "abcabc");
+        key(&mut r, &rt, &mut d, v, "f");
+        key(&mut r, &rt, &mut d, v, "c"); // first 'c'
+        assert_eq!(head(&rt, v), 2);
+    }
+
+    #[tokio::test]
+    async fn t_stops_before_the_char() {
+        let (rt, mut d, mut r, v) = setup();
+        to_start(&rt, &mut d, &mut r, v, "abcabc");
+        key(&mut r, &rt, &mut d, v, "t");
+        key(&mut r, &rt, &mut d, v, "c"); // just before the first 'c'
+        assert_eq!(head(&rt, v), 1);
+    }
+
+    #[tokio::test]
+    async fn capital_f_searches_backward() {
+        let (rt, mut d, mut r, v) = setup();
+        to_start(&rt, &mut d, &mut r, v, "abcabc");
+        for _ in 0..5 {
+            key(&mut r, &rt, &mut d, v, "l"); // caret at byte 5 ('c')
+        }
+        key(&mut r, &rt, &mut d, v, "F");
+        key(&mut r, &rt, &mut d, v, "a"); // the prior 'a', at byte 3
+        assert_eq!(head(&rt, v), 3);
+    }
+
+    #[tokio::test]
+    async fn capital_t_stops_after_the_char_backward() {
+        let (rt, mut d, mut r, v) = setup();
+        to_start(&rt, &mut d, &mut r, v, "abcabc");
+        for _ in 0..5 {
+            key(&mut r, &rt, &mut d, v, "l"); // caret at byte 5
+        }
+        key(&mut r, &rt, &mut d, v, "T");
+        key(&mut r, &rt, &mut d, v, "a"); // one past the prior 'a' (byte 3) → byte 4
+        assert_eq!(head(&rt, v), 4);
+    }
+
+    #[tokio::test]
+    async fn find_targets_an_uppercase_char() {
+        // A shifted target tokenizes to a bare "X" (no `S-`), so the capture rule
+        // delivers it as `ctx.arg` unchanged.
+        let (rt, mut d, mut r, v) = setup();
+        to_start(&rt, &mut d, &mut r, v, "aXbXc");
+        key(&mut r, &rt, &mut d, v, "f");
+        key(&mut r, &rt, &mut d, v, "X");
+        assert_eq!(head(&rt, v), 1);
+    }
+
+    #[tokio::test]
+    async fn count_finds_the_nth_char() {
+        let (rt, mut d, mut r, v) = setup();
+        to_start(&rt, &mut d, &mut r, v, "abcabc");
+        key(&mut r, &rt, &mut d, v, "2");
+        key(&mut r, &rt, &mut d, v, "f");
+        key(&mut r, &rt, &mut d, v, "c"); // the 2nd 'c', at byte 5
+        assert_eq!(head(&rt, v), 5);
+    }
+
+    #[tokio::test]
+    async fn find_is_line_bounded() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "ab\ncd").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "k"); // up to line 0 (feed_text leaves the caret on line 1)
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "f");
+        key(&mut r, &rt, &mut d, v, "c"); // 'c' is on the next line → no move
+        assert_eq!(head(&rt, v), 0);
+    }
+
+    #[tokio::test]
+    async fn delete_find_is_inclusive() {
+        let (rt, mut d, mut r, v) = setup();
+        to_start(&rt, &mut d, &mut r, v, "abcabc");
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "f");
+        key(&mut r, &rt, &mut d, v, "c"); // dfc removes "abc"
+        assert_eq!(view_text(&rt, v), "abc");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+    }
+
+    #[tokio::test]
+    async fn delete_till_excludes_the_char() {
+        let (rt, mut d, mut r, v) = setup();
+        to_start(&rt, &mut d, &mut r, v, "abcabc");
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "t");
+        key(&mut r, &rt, &mut d, v, "c"); // dtc removes "ab", leaving the 'c'
+        assert_eq!(view_text(&rt, v), "cabc");
+    }
+
+    #[tokio::test]
+    async fn change_find_deletes_then_inserts() {
+        let (rt, mut d, mut r, v) = setup();
+        to_start(&rt, &mut d, &mut r, v, "abcabc");
+        key(&mut r, &rt, &mut d, v, "c");
+        key(&mut r, &rt, &mut d, v, "f");
+        key(&mut r, &rt, &mut d, v, "c"); // cfc removes "abc" and enters insert
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "insert");
+        key(&mut r, &rt, &mut d, v, "X");
+        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        assert_eq!(view_text(&rt, v), "Xabc");
+    }
+
+    #[tokio::test]
+    async fn change_find_failure_stays_in_normal() {
+        // vim: `cfz` with no `z` does nothing — crucially, it must not fall into
+        // insert on the empty region a miss would otherwise produce.
+        let (rt, mut d, mut r, v) = setup();
+        to_start(&rt, &mut d, &mut r, v, "abcabc");
+        key(&mut r, &rt, &mut d, v, "c");
+        key(&mut r, &rt, &mut d, v, "f");
+        key(&mut r, &rt, &mut d, v, "z"); // no 'z' on the line
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+        assert_eq!(view_text(&rt, v), "abcabc");
+    }
+
+    #[tokio::test]
+    async fn semicolon_repeats_and_comma_reverses() {
+        let (rt, mut d, mut r, v) = setup();
+        to_start(&rt, &mut d, &mut r, v, "abcabc");
+        key(&mut r, &rt, &mut d, v, "f");
+        key(&mut r, &rt, &mut d, v, "c"); // first 'c' at 2
+        assert_eq!(head(&rt, v), 2);
+        key(&mut r, &rt, &mut d, v, ";"); // next 'c' at 5
+        assert_eq!(head(&rt, v), 5);
+        key(&mut r, &rt, &mut d, v, ","); // back to the 'c' at 2 (opposite direction)
+        assert_eq!(head(&rt, v), 2);
+    }
+
+    #[tokio::test]
+    async fn semicolon_after_t_advances_past_the_resting_match() {
+        // The classic vim fix: `;` after `t{c}` must clear the match it is already
+        // sitting against, not stall on it.
+        let (rt, mut d, mut r, v) = setup();
+        to_start(&rt, &mut d, &mut r, v, "a-b-c");
+        key(&mut r, &rt, &mut d, v, "t");
+        key(&mut r, &rt, &mut d, v, "-"); // just before the first '-' → byte 0 (no move)
+        assert_eq!(head(&rt, v), 0);
+        key(&mut r, &rt, &mut d, v, ";"); // advance to just before the second '-' → byte 2
+        assert_eq!(head(&rt, v), 2);
+    }
+
+    #[tokio::test]
+    async fn find_failure_aborts_the_operator() {
+        let (rt, mut d, mut r, v) = setup();
+        to_start(&rt, &mut d, &mut r, v, "abcabc");
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "f");
+        key(&mut r, &rt, &mut d, v, "z"); // no 'z' → nothing deleted, back to normal
+        assert_eq!(view_text(&rt, v), "abcabc");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+    }
+
+    #[tokio::test]
+    async fn visual_find_extends_onto_an_adjacent_match() {
+        // The visual caret is grown one boundary for inclusivity; a naive search
+        // from the grown boundary would skip the adjacent 'x' and jump to the far
+        // one. `vfx` here must select just "ax", not "axbx".
+        let (rt, mut d, mut r, v) = setup();
+        to_start(&rt, &mut d, &mut r, v, "axbx");
+        key(&mut r, &rt, &mut d, v, "v");
+        key(&mut r, &rt, &mut d, v, "f");
+        key(&mut r, &rt, &mut d, v, "x");
+        key(&mut r, &rt, &mut d, v, "d"); // delete the selection
+        assert_eq!(view_text(&rt, v), "bx");
+    }
+
+    #[tokio::test]
+    async fn dot_repeats_a_find_delete_with_its_char() {
+        let (rt, mut d, mut r, v) = setup();
+        to_start(&rt, &mut d, &mut r, v, "abcabc");
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "f");
+        key(&mut r, &rt, &mut d, v, "c"); // removes the first "abc"
+        assert_eq!(view_text(&rt, v), "abc");
+        key(&mut r, &rt, &mut d, v, "."); // repeats dfc → removes the rest
+        assert_eq!(view_text(&rt, v), "");
+    }
 }

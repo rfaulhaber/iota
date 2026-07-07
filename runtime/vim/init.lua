@@ -732,6 +732,155 @@ do
   iota.keymap.commit_text = function(ctx) base_commit(ctx); rec_type(ctx, ctx.text) end
 end
 
+-- ── Find-char motions (keymap-state-mode.md §6.1) ────────────────────────────
+-- `f`/`t`/`F`/`T` search the current line for a literal char — captured as
+-- `ctx.arg` via the §6.1 capture rule, the same mechanism named marks use — and
+-- `;`/`,` repeat the last find in the same / opposite direction. Charwise,
+-- line-bounded, count-aware. Each resolves to a plain motion *closure* over the
+-- captured char, so operators (`dfx`), visual (`vfx`), counts (`3fx`, `d2tx`),
+-- and `.`-repeat compose through the neutral operator machinery — which accepts a
+-- motion function as well as a name — with no find-specific plumbing.
+
+local FIND = {
+  f = { dir = 1,  inclusive = true,  till = false },  -- onto the char
+  t = { dir = 1,  inclusive = true,  till = true  },  -- up to just before it
+  F = { dir = -1, inclusive = false, till = false },  -- back onto the char
+  T = { dir = -1, inclusive = false, till = true  },  -- back to just after it
+}
+local INVERT = { f = "F", F = "f", t = "T", T = "t" }  -- `,` flips the direction
+local last_find = {}  -- view id -> { kind = "f"|"t"|"F"|"T", char = <string> }
+
+-- Scan `[line_start, line_end)` for the `count`-th occurrence of `char` strictly
+-- to one side of `from` (dir +1 forward / -1 backward). Byte offset, or nil when
+-- the line holds fewer than `count`. Compares whole scalars, like is_space.
+local function scan_char(buf, from, line_start, line_end, char, count, dir)
+  local pos, remaining = from, count
+  while true do
+    if dir > 0 then
+      pos = buf:next_boundary(pos)
+      if not pos or pos >= line_end then return nil end
+    else
+      if pos <= line_start then return nil end
+      pos = buf:prev_boundary(pos) or line_start
+    end
+    if buf:char_at(pos) == char then
+      remaining = remaining - 1
+      if remaining == 0 then return pos end
+    end
+  end
+end
+
+-- A find as a motion closure `(buf, head, count) -> to, inclusive, found`. A
+-- `;`/`,` repeat of a *till* (`t`/`T`) steps the scan origin one char past the
+-- caret first, so it clears the match it is already resting against and advances
+-- (vim's classic "`;` after `tx` must move on"). Not found → hold still.
+local function find_motion(kind, char, is_repeat)
+  local spec = FIND[kind]
+  return function(buf, head, count)
+    local line = buf:byte_to_line(head)
+    local line_start = buf:line_to_byte(line)
+    local line_end = line_start + buf:line_content_len(line)
+    local from = head
+    if is_repeat and spec.till then
+      if spec.dir > 0 then from = math.min(buf:next_boundary(head) or head, line_end)
+      else from = math.max(buf:prev_boundary(head) or head, line_start) end
+    end
+    local target = scan_char(buf, from, line_start, line_end, char, count, spec.dir)
+    if not target then return head, spec.inclusive, false end
+    if spec.till then
+      target = spec.dir > 0 and (buf:prev_boundary(target) or target)
+                            or  (buf:next_boundary(target) or target)
+    end
+    return target, spec.inclusive, true
+  end
+end
+
+-- Direct finds record themselves for `;`/`,`; repeats reuse the record without
+-- rewriting it, so `,` does not flip the *stored* direction (vim). `comma`
+-- inverts for this press only. No prior find → nil (a silent no-op).
+local function record_find(ctx, kind, char) last_find[ctx.view:id()] = { kind = kind, char = char } end
+local function repeat_find(ctx, comma)
+  local lf = last_find[ctx.view:id()]
+  if not lf then return nil end
+  return (comma and INVERT[lf.kind] or lf.kind), lf.char
+end
+
+-- The three context runners: normal moves, visual extends, operator-pending
+-- completes the pending operator (and records for `.`). Each records the find
+-- unless it is a repeat, then routes the closure through the neutral entry point.
+local function find_move(ctx, kind, char, is_repeat)
+  if not char then return end
+  if not is_repeat then record_find(ctx, kind, char) end
+  iota.op.move(ctx, find_motion(kind, char, is_repeat))
+end
+-- Visual find can't route through `iota.op.extend`: that state grows each head
+-- one boundary past the visually-highlighted caret (the vim `v` inclusivity
+-- policy), and searching from the grown boundary would skip a match sitting
+-- right under the caret (`vfx` on "axbx" would jump to the second `x`). So search
+-- from the true caret — head-1 on a rightward selection, head on a leftward one —
+-- then apply the same inclusive-grow the other visual motions get.
+local function find_extend(ctx, kind, char, is_repeat)
+  if not char then return end
+  if not is_repeat then record_find(ctx, kind, char) end
+  local buf = ctx.buffer
+  local motion = find_motion(kind, char, is_repeat)
+  local count = ctx.count or 1
+  local targets = {}
+  for i, cur in ipairs(ctx.view:cursors()) do
+    local origin = (cur.head > cur.anchor) and (buf:prev_boundary(cur.head) or cur.head) or cur.head
+    local to, inclusive, found = motion(buf, origin, count)
+    if not found then
+      to = cur.head
+    elseif inclusive and to < buf:len_bytes() then
+      to = buf:next_boundary(to) or to
+    end
+    targets[i] = to
+  end
+  ctx.view:extend(targets)
+end
+
+-- Does `motion` locate its target under the primary cursor at `count`? An
+-- operator aborts on a failed find (vim: `dfz` with no `z` does nothing; a change
+-- must *not* fall through into insert on the empty region a miss would produce).
+local function find_hits(ctx, motion, count)
+  for _, cur in ipairs(ctx.view:cursors()) do
+    if cur.primary then
+      local _, _, found = motion(ctx.buffer, cur.head, count)
+      return found
+    end
+  end
+  return false
+end
+local function find_operate(ctx, kind, char, is_repeat)
+  if not char then return end
+  if not is_repeat then record_find(ctx, kind, char) end
+  local p = iota.op.__pending[ctx.view:id()]
+  local count = ((p and p.count) or 1) * (ctx.count or 1)
+  local motion = find_motion(kind, char, is_repeat)
+  if not find_hits(ctx, motion, count) then iota.op.cancel(ctx); return end
+  rec_motion(ctx, motion)
+end
+
+-- Install `f`/`F`/`t`/`T` (each captures the target char as `ctx.arg`, §6.1) and
+-- `;`/`,` (repeat, `,` inverting) into a state's keymap, all routed through
+-- `run(ctx, kind, char, is_repeat)`. `on_empty` handles a repeat with no prior
+-- find (operator-pending cancels; normal/visual no-op). Injected post-hoc like
+-- the insert-state augmentation, so the four capture bindings stay DRY.
+local function install_find_keys(keymaps, run, on_empty)
+  for _, kind in ipairs({ "f", "F", "t", "T" }) do
+    keymaps[kind] = { capture = true, run = function(ctx) run(ctx, kind, ctx.arg, false) end }
+  end
+  local function repeater(comma)
+    return function(ctx)
+      local kind, char = repeat_find(ctx, comma)
+      if kind then run(ctx, kind, char, true)
+      elseif on_empty then on_empty(ctx) end
+    end
+  end
+  keymaps[";"] = { run = repeater(false) }
+  keymaps[","] = { run = repeater(true) }
+end
+
 -- ── Named marks (keymap-state-mode.md §9.5) ──────────────────────────────────
 -- `m{a-z}` sets a mark, `` `{a-z} `` jumps to it exactly, `'{a-z}` to the first
 -- non-blank of its line; `` `` ``/`''` jump back to the pre-jump position. A mark
@@ -926,6 +1075,13 @@ iota.state.define("operator-pending", {
     },
   },
 })
+
+-- Wire the find-char keys into each state: normal moves, visual extends,
+-- operator-pending completes the operator (and cancels a repeat with no prior
+-- find). The three states' keymap tables already exist, so this augments them.
+install_find_keys(iota.state.__defs.normal.keymaps, find_move)
+install_find_keys(iota.state.__defs.visual.keymaps, find_extend)
+install_find_keys(iota.state.__defs["operator-pending"].keymaps, find_operate, iota.op.cancel)
 
 -- Enter normal from anywhere; `i` returns to insert. Leaving insert finalizes an
 -- in-progress `.`-repeat insert record and releases the session's undo group

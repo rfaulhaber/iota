@@ -23,6 +23,14 @@ function iota.operator.define(name, def) iota.operator.__defs[name] = def end
 iota.op = iota.op or {}
 iota.op.__pending = iota.op.__pending or {}   -- view id -> { operator, collect, after, count, register, name }
 
+-- A motion is referenced by registered name *or* supplied directly as a closure.
+-- Parameterized motions (vim's find-char, which captures its target char) have no
+-- static name, so the motion-consuming seams below resolve either form. Neutral:
+-- any package with argument-bearing motions rides this without a special case.
+local function motion_fn(motion)
+  return type(motion) == "function" and motion or iota.motion.__defs[motion]
+end
+
 -- The shared per-cursor gather-then-apply core. `op` is an operator def
 -- ({ apply, collect?, after? }); `region_fn(buf, cur)` yields the region for one
 -- cursor. Gathers every cursor's region against the *pre-edit* snapshot, runs
@@ -76,8 +84,8 @@ end
 -- Region builders (pure): map one cursor to the region a motion / text object /
 -- linewise count covers. Exposed so callers (operator completion, `.`-repeat
 -- replay) reconstruct the region at the current cursor without duplicating this.
-function iota.op.region_motion(buf, cur, motion_name, count)
-  local to, inclusive = iota.motion.__defs[motion_name](buf, cur.head, count)
+function iota.op.region_motion(buf, cur, motion, count)
+  local to, inclusive = motion_fn(motion)(buf, cur.head, count)
   local lo, hi = math.min(cur.head, to), math.max(cur.head, to)
   if inclusive and hi < buf:len_bytes() then hi = buf:next_boundary(hi) or hi end
   return { from = lo, to = hi }
@@ -100,9 +108,9 @@ function iota.op.region_linewise(buf, cur, count)
   return { from = from, to = buf:len_bytes(), linewise = true }
 end
 
-function iota.op.complete_motion(ctx, motion_name)
+function iota.op.complete_motion(ctx, motion)
   iota.op.complete(ctx, function(buf, cur, count)
-    return iota.op.region_motion(buf, cur, motion_name, count)
+    return iota.op.region_motion(buf, cur, motion, count)
   end)
 end
 
@@ -137,10 +145,11 @@ function iota.op.cancel(ctx)
 end
 
 -- Plain (non-operator) movement: collapse every cursor to the motion target.
-function iota.op.move(ctx, motion_name)
+function iota.op.move(ctx, motion)
+  local fn = motion_fn(motion)
   local targets = {}
   for i, cur in ipairs(ctx.view:cursors()) do
-    targets[i] = (iota.motion.__defs[motion_name](ctx.buffer, cur.head, ctx.count or 1))
+    targets[i] = (fn(ctx.buffer, cur.head, ctx.count or 1))
   end
   ctx.view:apply_operator({}, targets)
 end
@@ -149,10 +158,11 @@ end
 -- leaving anchors in place (visual mode / selection grow). An *inclusive* motion
 -- (e.g. vim `e`) lands on its last char; since selections are half-open, grow the
 -- head one boundary past it so that char is covered — mirroring complete_motion.
-function iota.op.extend(ctx, motion_name)
+function iota.op.extend(ctx, motion)
+  local fn = motion_fn(motion)
   local targets = {}
   for i, cur in ipairs(ctx.view:cursors()) do
-    local to, inclusive = iota.motion.__defs[motion_name](ctx.buffer, cur.head, ctx.count or 1)
+    local to, inclusive = fn(ctx.buffer, cur.head, ctx.count or 1)
     if inclusive and to < ctx.buffer:len_bytes() then to = ctx.buffer:next_boundary(to) or to end
     targets[i] = to
   end
