@@ -46,6 +46,57 @@ connection-tagged inbound channel** that the single loop drains — an extension
 of F-1's reader-thread transport. F-1 deliberately lands the transport first so
 F-2 is "add an accept loop + a connection tag," not a rewrite.
 
+## Slice F-3: shared-view mirroring
+
+A client can *mirror* another's view (tmux-style) instead of getting its own —
+sharing cursors and scroll (DESIGN §3.2).
+
+### Decisions
+
+- **P4-12 (the session primary; mirror the one primary).** Wire `ViewId`s are
+  connection-scoped, so a client cannot name *another* client's view directly.
+  F-3 mirrors a single **session primary view** — the first view opened. `serve`
+  tracks `primary_view: Option<CoreViewId>` (set on the first `Hello`); a client
+  that mirrors attaches its focused window to it. Naming *arbitrary* shared views
+  (multiple primaries) needs a view-enumeration message and is deferred, so the
+  `AttachView` request's `view` field is advisory for F-3 (the server uses its
+  primary).
+
+- **P4-13 (attach = re-point focus; input dispatches against the shared view).**
+  On `AttachView`, the server registers the primary core view under a fresh wire
+  id in that connection, focuses it, replies `AttachView { view }`, and renders
+  it. Because dispatch context is `(client, focused view)` and both clients now
+  focus the *same* core view, input from either drives it and both see the
+  result — cursors live in the view (DESIGN §3.1), so they are shared for free.
+  Each connection keeps its own `RenderState` (its own wire id), so render
+  bookkeeping stays independent even for the shared view.
+
+- **P4-14 (mirror-aware render broadcast).** A cursor-only move advances no
+  buffer version, so P4-10's version gate would miss it for a mirror. The
+  broadcast now also re-renders any session whose focused **core view** *is* the
+  acting view — so A moving its caret re-renders B, which mirrors it. (An edit
+  still reaches non-mirror observers via the version gate.) The client caches the
+  view the server most recently rendered as its focus, so a mirror attach
+  switches which view a single-window client shows.
+
+### As-built (2026-07-07)
+
+Shipped as designed. `serve` threads a `primary_view` (`get_or_insert` on the
+first Hello) through `handle_client_message` → `handle_request`; `AttachView`
+(previously rejected) attaches to it. `broadcast_to_observers` gained an
+`acting_core` argument and the mirror gate. `iota-client` gained `Client::mirror`
+and a `focused` field (updated on every render) so `primary_view()` follows the
+mirrored view; the binary gained `--connect --mirror`. 1 new test (a mirroring
+client shares the caret); all existing tests pass. Boundary/clippy/fmt clean.
+Live smoke contrast on one daemon: after A types "hello" and moves its caret to
+column 3, a plain `--connect` shows *its own* caret at column 0, while
+`--connect --mirror` shows A's content and caret at column 3.
+
+**As-built gaps.** `DetachView` is still ignored (a mirror lasts until the client
+disconnects — no detach-back-to-own-view). Only the single primary is
+mirrorable; multiple named shared views need view enumeration (later). Scroll is
+shared via the view but the crude clients don't drive scroll yet.
+
 ## Slice F-2: multi-client sessions
 
 Two `--connect` terminals share buffer state, each with its own view. Design

@@ -31,12 +31,14 @@ fn main() {
 
     let mut mode = Mode::InProcess;
     let mut debug = false;
+    let mut mirror = false;
     let mut file: Option<String> = None;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--debug" => debug = true,
             "--daemon" => mode = Mode::Daemon,
             "--connect" => mode = Mode::Connect,
+            "--mirror" => mirror = true,
             other if !other.starts_with('-') && file.is_none() => file = Some(other.to_owned()),
             _ => {}
         }
@@ -45,7 +47,7 @@ fn main() {
     match mode {
         Mode::InProcess => run_in_process(debug, file),
         Mode::Daemon => run_daemon(),
-        Mode::Connect => run_connect(debug, file),
+        Mode::Connect => run_connect(debug, mirror, file),
     }
 }
 
@@ -92,8 +94,10 @@ fn run_daemon() {
     }
 }
 
-/// `--connect`: run the client half against a daemon over the socket.
-fn run_connect(debug: bool, file: Option<String>) {
+/// `--connect`: run the client half against a daemon over the socket. With
+/// `--mirror`, attach to the session's shared primary view (F-3) instead of
+/// opening an independent one.
+fn run_connect(debug: bool, mirror: bool, file: Option<String>) {
     let socket = socket_path();
     let transport = match iota_protocol::connect(&socket) {
         Ok(transport) => transport,
@@ -102,10 +106,18 @@ fn run_connect(debug: bool, file: Option<String>) {
             return;
         }
     };
-    match Client::connect(transport, "iota") {
-        Ok(client) => run_client(client, debug, file),
-        Err(err) => log::error!("handshake failed: {err}"),
+    let mut client = match Client::connect(transport, "iota") {
+        Ok(client) => client,
+        Err(err) => {
+            log::error!("handshake failed: {err}");
+            return;
+        }
+    };
+    if mirror && let Err(err) = client.mirror() {
+        log::error!("failed to mirror the shared view: {err}");
+        return;
     }
+    run_client(client, debug, file);
 }
 
 /// Build the server and apply the config policy (E-4): load the user's init.lua

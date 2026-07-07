@@ -630,14 +630,34 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     types "shared" and client B's view of the shared buffer shows it. v1 gaps:
     double thread per socket client (reader + forwarder); =render_all= over-
     renders on the rare timeout path; shared/mirrored explicit view attach is F-3.
-36. NEXT: *Slice F-3* — shared-view attachment (mirroring) + per-client views
-    (DESIGN §3.2): the =AttachView= request (currently rejected) so a client can
-    mirror another's view (tmux-style) or take an independent one; per-client
-    view lifecycle. Then F-4 (lifecycle: detach/reconnect, persistent daemon,
-    shutdown-on-drop) and F-5 (complete the message catalog + protocol test
-    suite: sync, reconnection, version negotiation). Deferred as before:
-    clipboard registers (=\"+=/=\"*=, ride Phase 4 request plumbing) and
-    tree-sitter injections.
+36. [DONE 2026-07-07] shared-view mirroring (Slice F-3; design:
+    =docs/protocol.md= §F-3, decisions P4-12..P4-14). A client can mirror
+    another's view (tmux-style), sharing cursors + scroll (DESIGN §3.2).
+    *Session primary (P4-12):* wire =ViewId=s are per-connection, so a client
+    can't name another's view; F-3 mirrors a single *primary* view (the first
+    opened) that =serve= tracks. *Attach (P4-13):* the previously-rejected
+    =AttachView= re-points the connection's focus to the primary core view — and
+    since dispatch context is =(client, focused view)= and cursors live in the
+    view, both clients then drive and see the same cursors for free. *Mirror-aware
+    broadcast (P4-14):* a cursor-only move advances no buffer version, so the
+    broadcast also re-renders any session whose focused *core view* is the acting
+    one. =iota-client= gained =Client::mirror= + a =focused= field so a
+    single-window client follows the mirrored view; the binary gained
+    =--connect --mirror=. 1 new test (a mirroring client shares the caret); all
+    existing pass. Boundary/clippy/fmt clean. Live smoke: after A types "hello"
+    and moves its caret to col 3, a plain =--connect= shows its *own* caret at
+    col 0 while =--connect --mirror= shows A's content and caret at col 3. v1
+    gaps: =DetachView= ignored (mirror lasts until disconnect); only the single
+    primary is mirrorable (multiple named shared views need view enumeration);
+    clients don't drive scroll yet.
+37. NEXT: *Slice F-4* — connection lifecycle: a *persistent* daemon (survives
+    zero clients, so =iota --daemon= stays up to reconnect to), detach/reconnect,
+    =DetachView= (mirror → back to own view), and shutdown-on-drop for clean
+    local teardown (the F-1 reader-thread leak). Then F-5 (complete the message
+    catalog — =StatusUpdate=/=ModeChanged=/=LayoutUpdate=/=Prompt=/clipboard — +
+    the protocol test suite: sync, reconnection, version negotiation, golden
+    expansion). Deferred as before: clipboard registers (=\"+=/=\"*=, ride the
+    Phase 4 request plumbing) and tree-sitter injections.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

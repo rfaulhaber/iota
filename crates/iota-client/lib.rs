@@ -102,6 +102,10 @@ pub struct Client {
     negotiated: ProtocolVersion,
     views: BTreeMap<ViewId, ViewState>,
     view_order: Vec<ViewId>,
+    /// The view the server most recently rendered — the one a single-window
+    /// client shows. Tracks focus changes (e.g. a mirror attach, F-3) that
+    /// announce a different view than the initial one.
+    focused: Option<ViewId>,
     /// The server-pushed style palette; spans reference entries by id.
     styles: HashMap<StyleId, Style>,
     status: String,
@@ -123,6 +127,7 @@ impl Client {
             negotiated: PROTOCOL_VERSION,
             views: BTreeMap::new(),
             view_order: Vec::new(),
+            focused: None,
             styles: HashMap::new(),
             status: String::new(),
             message: String::new(),
@@ -187,6 +192,33 @@ impl Client {
             command: command.into(),
             args,
         })
+    }
+
+    /// Mirror the session's primary shared view (F-3, DESIGN §3.2): the client's
+    /// focus re-points to the shared view, so it then sees the same cursors and
+    /// scroll as the client that owns it (tmux-style). Blocks for the attach
+    /// response and the initial render, and returns the mirrored view's id.
+    pub fn mirror(&mut self) -> Result<ViewId, ClientError> {
+        // The `view` field is advisory for the single primary (F-3): the server
+        // attaches to its primary regardless.
+        let target = self.primary_view().map(|(id, _)| id).unwrap_or(ViewId(0));
+        let id = self.alloc_request_id();
+        self.transport.send(FromClient::Request {
+            id,
+            request: ClientRequest::AttachView { view: target },
+        })?;
+        let attached = loop {
+            match self.transport.recv()? {
+                FromServer::Response { id: rid, result } if rid == id => match result {
+                    Ok(ServerResponse::AttachView { view }) => break view,
+                    Ok(_) => return Err(ClientError::Protocol("expected AttachView response")),
+                    Err(err) => return Err(ClientError::Rejected(err)),
+                },
+                other => self.process(other)?,
+            }
+        };
+        self.pump_until_render()?;
+        Ok(attached)
     }
 
     /// Tell the server this client is leaving.
@@ -255,10 +287,12 @@ impl Client {
         match notification {
             ServerNotification::ViewSnapshot(snapshot) => {
                 let view = snapshot.view;
+                self.focused = Some(view);
                 self.view_state_mut(view).apply_snapshot(snapshot);
             }
             ServerNotification::ViewDelta(delta) => {
                 let view = delta.view;
+                self.focused = Some(view);
                 self.view_state_mut(view).apply_delta(delta);
             }
             ServerNotification::StatusUpdate { text } => self.status = text,
@@ -326,10 +360,11 @@ impl Client {
         self.styles.get(&id).copied().unwrap_or_default()
     }
 
-    /// The first view the server announced — the focus target for a single-view
-    /// crude client.
+    /// The view a single-window client shows: the one the server most recently
+    /// rendered (so a mirror attach, F-3, is reflected), falling back to the
+    /// first announced view.
     pub fn primary_view(&self) -> Option<(ViewId, &ViewState)> {
-        let id = *self.view_order.first()?;
+        let id = self.focused.or_else(|| self.view_order.first().copied())?;
         self.views.get(&id).map(|state| (id, state))
     }
 }

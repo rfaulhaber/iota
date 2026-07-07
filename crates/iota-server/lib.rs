@@ -210,6 +210,9 @@ impl Server {
         let mut sessions: HashMap<ConnId, Session> = HashMap::new();
         let mut next_conn: ConnId = 0;
         let mut ever_connected = false;
+        // The session's primary shared view — the first view opened. A client
+        // that mirrors (F-3) attaches to it, sharing its cursors and scroll.
+        let mut primary_view: Option<CoreViewId> = None;
 
         for transport in initial {
             register_session(&mut sessions, &mut next_conn, &events_tx, transport);
@@ -255,6 +258,7 @@ impl Server {
                         &mut self.dispatcher,
                         &mut self.input,
                         &mut sessions,
+                        &mut primary_view,
                         id,
                         shared_buffer,
                         message,
@@ -333,6 +337,7 @@ fn handle_client_message(
     dispatcher: &mut Dispatcher,
     input: &mut InputRouter,
     sessions: &mut HashMap<ConnId, Session>,
+    primary_view: &mut Option<CoreViewId>,
     id: ConnId,
     shared_buffer: BufferId,
     message: FromClient,
@@ -354,6 +359,7 @@ fn handle_client_message(
                 request_id,
                 request,
                 shared_buffer,
+                primary_view,
             )
             .is_err(),
             // Input: run it, then resume, flush effects, and render the acting
@@ -386,20 +392,28 @@ fn handle_client_message(
             FromClient::Response { .. } => false,
         }
     };
+    // The view the acting session drove — an observer mirroring it (F-3) must
+    // re-render even on a cursor-only move, which advances no buffer version.
+    let acting_core = sessions
+        .get(&id)
+        .and_then(|session| session.conn.focused_core())
+        .map(|(_, core)| core);
     if gone {
         sessions.remove(&id);
     }
-    broadcast_to_observers(runtime, sessions, id);
+    broadcast_to_observers(runtime, sessions, id, acting_core);
 }
 
-/// Re-render every session *other* than `acting` whose focused view's buffer
-/// version advanced (P4-10): the acting view already rendered a delta and drained
-/// the damage, so an observer re-syncs with a snapshot. A send failure prunes
-/// that observer (its forwarder will also report the disconnect).
+/// Re-render every session *other* than `acting` that needs it: one **mirroring**
+/// the acting view (same core view — F-3, so a shared cursor/scroll change shows
+/// up), or an **observer** on the same buffer whose version advanced (P4-10, it
+/// re-syncs with a snapshot since the acting delta drained the damage). A send
+/// failure prunes that observer (its forwarder will also report the disconnect).
 fn broadcast_to_observers(
     runtime: &LuaRuntime,
     sessions: &mut HashMap<ConnId, Session>,
     acting: ConnId,
+    acting_core: Option<CoreViewId>,
 ) {
     let mut disconnected = Vec::new();
     for (&id, session) in sessions.iter_mut() {
@@ -409,14 +423,14 @@ fn broadcast_to_observers(
         let Some((wire, core)) = session.conn.focused_core() else {
             continue;
         };
-        let current = view_buffer_version(runtime, core);
-        if session
+        let mirrors_acting = acting_core == Some(core);
+        let version_advanced = session
             .conn
             .last_render
             .get(&wire)
             .map(|state| state.version)
-            == Some(current)
-        {
+            != Some(view_buffer_version(runtime, core));
+        if !mirrors_acting && !version_advanced {
             continue;
         }
         if render_focused(runtime, &mut session.conn, &session.transport).is_err() {
@@ -511,6 +525,7 @@ fn handle_request(
     id: RequestId,
     request: ClientRequest,
     shared_buffer: BufferId,
+    primary_view: &mut Option<CoreViewId>,
 ) -> Result<(), Disconnected> {
     match request {
         ClientRequest::Hello {
@@ -544,6 +559,9 @@ fn handle_request(
                     return transport.send(reject("failed to open view", id));
                 }
             };
+            // The first view opened is the session's primary — the one a later
+            // client mirrors (F-3).
+            primary_view.get_or_insert(core_view);
             let wire_view = conn.register_view(core_view);
             conn.focused = Some(wire_view);
 
@@ -559,10 +577,23 @@ fn handle_request(
             )))?;
             render_focused(runtime, conn, transport)
         }
-        ClientRequest::AttachView { .. } => transport.send(reject(
-            "view attach is not supported by the skeleton server",
-            id,
-        )),
+        // Mirror the session's primary view (F-3, DESIGN §3.2): the client's
+        // focused window re-points to the shared primary view, so it sees the
+        // same cursors and scroll as the client that owns it. (F-3 supports the
+        // one primary; naming arbitrary shared views needs a view-enumeration
+        // message, deferred — so the request's `view` field is unused here.)
+        ClientRequest::AttachView { .. } => {
+            let Some(core_view) = *primary_view else {
+                return transport.send(reject("no view to mirror yet", id));
+            };
+            let wire_view = conn.register_view(core_view);
+            conn.focused = Some(wire_view);
+            transport.send(FromServer::Response {
+                id,
+                result: Ok(ServerResponse::AttachView { view: wire_view }),
+            })?;
+            render_focused(runtime, conn, transport)
+        }
     }
 }
 
@@ -1356,6 +1387,86 @@ mod tests {
             .unwrap();
         assert_eq!(render_text(&client_b.recv().unwrap()).as_deref(), Some("Y"));
 
+        drop(client_b);
+        handle.join().unwrap().unwrap();
+    }
+
+    // ── Slice F-3: shared-view mirroring ──────────────────────────────────
+
+    /// Send `AttachView` and drain through the attach response and its render, so
+    /// the client is now focused on the shared primary view.
+    fn mirror(client: &iota_protocol::ClientTransport) {
+        client
+            .send(FromClient::Request {
+                id: RequestId(1),
+                request: ClientRequest::AttachView {
+                    view: iota_protocol::ViewId(0),
+                },
+            })
+            .unwrap();
+        loop {
+            match client.recv().unwrap() {
+                FromServer::Notification(
+                    ServerNotification::ViewSnapshot(_) | ServerNotification::ViewDelta(_),
+                ) => break,
+                _ => continue,
+            }
+        }
+    }
+
+    /// Block for the next render and return its primary cursor's column.
+    fn recv_cursor_column(client: &iota_protocol::ClientTransport) -> u64 {
+        loop {
+            let cursors = match client.recv().unwrap() {
+                FromServer::Notification(ServerNotification::ViewSnapshot(s)) => s.cursors,
+                FromServer::Notification(ServerNotification::ViewDelta(d)) => d.cursors,
+                _ => continue,
+            };
+            let cursor = cursors
+                .iter()
+                .find(|c| c.primary)
+                .or_else(|| cursors.first())
+                .copied()
+                .expect("a render carries at least one cursor");
+            return cursor.column;
+        }
+    }
+
+    #[test]
+    fn a_mirroring_client_shares_the_cursor() {
+        // Client B mirrors A's (primary) view, so A moving its cursor moves B's
+        // — they are the *same* view (F-3), not two independent views on one
+        // buffer.
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            Server::new().unwrap().serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        // A types "ab" (round-tripping each render so the edits are committed
+        // before B connects — no race on the merged channel).
+        for ch in ['a', 'b'] {
+            client_a
+                .send(FromClient::Notification(ClientNotification::Key(
+                    KeyEvent::new(KeyCode::Char(ch), Modifiers::NONE),
+                )))
+                .unwrap();
+            let _ = client_a.recv().unwrap();
+        }
+
+        hello(&client_b);
+        mirror(&client_b); // B now focuses A's primary view; caret rests at col 2.
+
+        // A moves its caret one column left; B, mirroring, sees the same move.
+        client_a
+            .send(FromClient::Notification(ClientNotification::Key(
+                KeyEvent::new(KeyCode::Left, Modifiers::NONE),
+            )))
+            .unwrap();
+        assert_eq!(recv_cursor_column(&client_b), 1, "B should share A's caret");
+
+        drop(client_a);
         drop(client_b);
         handle.join().unwrap().unwrap();
     }
