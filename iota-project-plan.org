@@ -424,7 +424,28 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     exit 0 (clean teardown). v1 gaps (=docs/tui.md=): wide-grapheme cursor
     columns, no splits/mouse/bracketed-paste/line-numbers, client viewport is
     whatever the server sends, stale =message= persists until the next status.
-28. [DONE 2026-07-07] typed hook system (Slice E-1, first Phase 3 slice;
+28. [DONE 2026-07-07] file open — =iota <file>=, the =:e= command, and
+    =view:edit= (Slice D-11). Opening an existing file, the step between "type
+    and save" and a dogfoodable editor. A neutral =edit= command loads a file
+    into the current view's buffer. *Decision:* replace the buffer content
+    *in place* in one transaction (delete-all + insert) rather than swapping
+    buffers (which would need to re-point the view's marks); the file is adopted
+    as the save target (path, encoding, lossy flag, clean-modified). =iota-core=
+    gained =Buffer::set_lossy_load(bool)=; =iota-lua= =view:edit(path)= reads
+    synchronously via =fs_err= (like =save=, since the interactive path is sync),
+    detects encoding + decodes, and returns =(status)= on success or =(nil,
+    error)= (Lua convention) so the caller repositions the caret only on success.
+    =runtime/base= =edit= command: on success collapses to one caret at the top
+    (every editor's open) and fires =buffer-open= (E-1); a failure reports via the
+    message area and leaves buffer + caret untouched. vim aliases =:e= → =edit=.
+    The root binary opens =iota <file>= via =execute_command("edit")= + a =tick=
+    before the first paint (both TUI and =--debug=). 4 tests (load, missing-file,
+    =:e= via the command line, save-target round-trip); live smoke: =iota --debug
+    fileA= opens at startup, then =edit fileB= replaces it. v1 gaps: sync read
+    (not the async =io::load_buffer= atomic path — waits for the async server
+    loop); =:e= is undoable (one undo node); no =:e!= force-reload or
+    modified-buffer guard.
+29. [DONE 2026-07-07] typed hook system (Slice E-1, first Phase 3 slice;
     design: =docs/hooks-modes-settings.md=). The neutral event bus modes and
     user config subscribe to — generalizes §4.1's single-handler state hooks
     (=on_enter=/=on_exit=) into named events carrying *many* ordered,
@@ -455,7 +476,7 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     =before=/=after= (only intra-event ordering), priority classes beyond
     explicit deps, and routing the §4.1 state hooks through this system (they
     stay standalone for now).
-29. NEXT: *Phase 3* continues with *Slice E-2* (modes: file-type detection —
+30. NEXT: *Phase 3* continues with *Slice E-2* (modes: file-type detection —
     extension/shebang → auto-attach the language's tree-sitter highlight +
     indent on the =buffer-open= seam, so opening =foo.rs= highlights/indents
     itself with no =:set-language=; the visible Phase 3 payoff), then *E-3*
