@@ -25,7 +25,8 @@ end)
 -- caret returns to the top (like every editor's open); a failure (missing file,
 -- bad path) reports via the message area and leaves the buffer and caret alone.
 iota.command.define("edit", function(ctx)
-  local status, err = ctx.view:edit(ctx.args and ctx.args[1])
+  local path = ctx.args and ctx.args[1]
+  local status, err = ctx.view:edit(path)
   if err then
     iota.message(err)
     return
@@ -33,6 +34,9 @@ iota.command.define("edit", function(ctx)
   ctx.view:collapse_cursors()
   ctx.view:apply_operator({}, { 0 })
   iota.status(status)
+  -- The seam modes hang activation off (E-2): a real file was loaded, so its
+  -- type can now be detected and its language attached.
+  iota.hook.run("buffer-open", { view = ctx.view, buffer = ctx.buffer, path = path })
 end)
 
 -- Auto-indents when a language is attached; a plain newline otherwise

@@ -60,6 +60,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // layers its policy onto it.
     crate::syntax::install(lua)?;
     lua.load(CORE_KEYMAP).exec()?;
+    // The hook bus is a neutral tool with no keymap dependency; it only needs
+    // the `iota` global (and `iota.message` for error isolation, from
+    // ui::install). Load it before BASE, whose `edit` command fires `buffer-open`.
+    lua.load(CORE_HOOK).exec()?;
     // After CORE_KEYMAP: the command-line state needs `iota.state`/`iota.keymap`
     // (loaded above) and `iota.command.run` (from Dispatcher::install, earlier).
     lua.load(CORE_COMMANDLINE).exec()?;
@@ -630,6 +634,7 @@ fn command_def(lua: &Lua, name: &str) -> mlua::Result<Option<Function>> {
 // at compile time (keymap-state-mode.md §13): `core` is the neutral toolbox,
 // `base` the minimal modeless default, `vim` an opt-in paradigm package.
 const CORE_KEYMAP: &str = include_str!("../../runtime/core/keymap.lua");
+const CORE_HOOK: &str = include_str!("../../runtime/core/hook.lua");
 const CORE_COMMANDLINE: &str = include_str!("../../runtime/core/commandline.lua");
 const CORE_OPERATOR: &str = include_str!("../../runtime/core/operator.lua");
 const CORE_CURSORS: &str = include_str!("../../runtime/core/cursors.lua");
@@ -3398,5 +3403,134 @@ mod tests {
         r.feed_command(rt.lua(), &mut d, v, "save", &[]).unwrap();
 
         assert_eq!(fs_err::read_to_string(&path).unwrap(), "Xoriginal");
+    }
+
+    // ── Typed hook system (Slice E-1) ────────────────────────────────
+
+    #[tokio::test]
+    async fn hooks_fire_in_registration_order() {
+        let (rt, _d, _r, _v) = setup();
+        runtime_define(
+            &rt,
+            r#"
+            HOOK_LOG = {}
+            iota.hook.add("evt", function() HOOK_LOG[#HOOK_LOG + 1] = "a" end)
+            iota.hook.add("evt", function() HOOK_LOG[#HOOK_LOG + 1] = "b" end)
+            iota.hook.add("evt", function() HOOK_LOG[#HOOK_LOG + 1] = "c" end)
+            iota.hook.run("evt")
+        "#,
+        );
+        assert_eq!(
+            rt.eval::<String>("table.concat(HOOK_LOG, ',')").unwrap(),
+            "a,b,c"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_erroring_handler_is_isolated() {
+        let (rt, _d, _r, _v) = setup();
+        runtime_define(
+            &rt,
+            r#"
+            HOOK_LOG = {}
+            iota.hook.add("evt", function() HOOK_LOG[#HOOK_LOG + 1] = "before" end)
+            iota.hook.add("evt", function() error("boom") end)
+            iota.hook.add("evt", function() HOOK_LOG[#HOOK_LOG + 1] = "after" end)
+            iota.hook.run("evt")
+        "#,
+        );
+        // The throwing handler neither aborts its siblings nor raises.
+        assert_eq!(
+            rt.eval::<String>("table.concat(HOOK_LOG, ',')").unwrap(),
+            "before,after"
+        );
+        let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, ui::UiEffect::Message(m) if m.contains("boom"))),
+            "the failure should be reported: {effects:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn after_dependency_orders_handlers() {
+        let (rt, _d, _r, _v) = setup();
+        // `b` registered first but ordered after `a`.
+        runtime_define(
+            &rt,
+            r#"
+            HOOK_LOG = {}
+            iota.hook.add("evt", function() HOOK_LOG[#HOOK_LOG + 1] = "b" end, { id = "b", after = "a" })
+            iota.hook.add("evt", function() HOOK_LOG[#HOOK_LOG + 1] = "a" end, { id = "a" })
+            iota.hook.run("evt")
+        "#,
+        );
+        assert_eq!(
+            rt.eval::<String>("table.concat(HOOK_LOG, ',')").unwrap(),
+            "a,b"
+        );
+        assert_eq!(
+            rt.eval::<String>("table.concat(iota.hook.handlers('evt'), ',')")
+                .unwrap(),
+            "a,b"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_unregisters_a_handler() {
+        let (rt, _d, _r, _v) = setup();
+        runtime_define(
+            &rt,
+            r#"
+            HOOK_LOG = {}
+            iota.hook.add("evt", function() HOOK_LOG[#HOOK_LOG + 1] = "keep" end, { id = "keep" })
+            local gone = iota.hook.add("evt", function() HOOK_LOG[#HOOK_LOG + 1] = "gone" end)
+            iota.hook.remove("evt", gone)
+            iota.hook.run("evt")
+        "#,
+        );
+        assert_eq!(
+            rt.eval::<String>("table.concat(HOOK_LOG, ',')").unwrap(),
+            "keep"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dependency_cycle_degrades_gracefully() {
+        let (rt, _d, _r, _v) = setup();
+        // `a after b` and `b after a`: still fires both in registration order.
+        runtime_define(
+            &rt,
+            r#"
+            HOOK_LOG = {}
+            iota.hook.add("evt", function() HOOK_LOG[#HOOK_LOG + 1] = "a" end, { id = "a", after = "b" })
+            iota.hook.add("evt", function() HOOK_LOG[#HOOK_LOG + 1] = "b" end, { id = "b", after = "a" })
+            iota.hook.run("evt")
+        "#,
+        );
+        assert_eq!(
+            rt.eval::<String>("table.concat(HOOK_LOG, ',')").unwrap(),
+            "a,b"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_fires_buffer_open_with_the_path() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/hooked.txt", dir.path().display());
+        fs_err::write(&path, "content").unwrap();
+
+        runtime_define(
+            &rt,
+            r#"
+            OPENED_PATH = nil
+            iota.hook.add("buffer-open", function(p) OPENED_PATH = p.path end)
+        "#,
+        );
+        r.feed_command(rt.lua(), &mut d, v, "edit", std::slice::from_ref(&path))
+            .unwrap();
+        assert_eq!(rt.eval::<String>("OPENED_PATH").unwrap(), path);
     }
 }

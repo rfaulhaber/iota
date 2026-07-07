@@ -424,14 +424,48 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     exit 0 (clean teardown). v1 gaps (=docs/tui.md=): wide-grapheme cursor
     columns, no splits/mouse/bracketed-paste/line-numbers, client viewport is
     whatever the server sends, stale =message= persists until the next status.
-28. NEXT: with a playable editor in hand, the natural next steps are *Phase 3*
-    (file-type modes so opening =foo.rs= auto-highlights/indents without
-    =:set-language=; settings hierarchy; the typed multi-handler hook system
-    generalizing §4.1's single-handler state hooks) to make the TUI *pleasant*,
-    then remaining *Phase 5* polish (splits/layout, viewport management, status
-    -line content, base-keybinding fill-out) and eventually *Phase 4* sockets
-    (=iota --daemon= / =--connect=). Deferred as before: clipboard registers
-    (=\"+=/=\"*=, need Phase 4 request plumbing) and tree-sitter injections.
+28. [DONE 2026-07-07] typed hook system (Slice E-1, first Phase 3 slice;
+    design: =docs/hooks-modes-settings.md=). The neutral event bus modes and
+    user config subscribe to — generalizes §4.1's single-handler state hooks
+    (=on_enter=/=on_exit=) into named events carrying *many* ordered,
+    error-isolated handlers. =runtime/core/hook.lua= is a neutral tool like
+    =command=/=keymap= (loaded in =keymap::install= after =CORE_KEYMAP=, before
+    =BASE=, so it is always present in server *and* tests): =iota.hook.add(event,
+    handler, opts?)= registers =handler(payload)= under a string event (unknown
+    names are fine — =add= creates the list) and returns an id (auto =event#N=
+    when =opts.id= is absent) for =remove=; =iota.hook.run(event, payload?)=
+    fires every handler in dependency order under =pcall=, reporting a failure
+    via =iota.message= and still running its siblings (DESIGN §8.3);
+    =iota.hook.remove(event, id)= and =iota.hook.handlers(event)= (the ordered
+    id list) round out the surface. *Decision:* ordering is a stable Kahn
+    topological sort over =after=/=before= id deps with **registration order as
+    the tiebreaker** (and when there are no deps); a dependency **cycle** is
+    reported once and degrades to registration order rather than raising, so
+    =run= never hangs or errors out. Handlers are plain synchronous Lua — one
+    that yields simply demotes the firing command (§4.2), no coroutine machinery
+    here. *Wiring:* the neutral =edit= command (=runtime/base/init.lua=) fires
+    =buffer-open= with ={ view, buffer, path }= after a *successful* load (never
+    on the error path; the initial empty buffer fires nothing) — the seam E-2's
+    modes hang activation off; pure Lua atop one =include_str!= load, no other
+    Rust change. 6 new tests (=iota-lua/keymap.rs=): registration order, error
+    isolation, =after= ordering, =remove=, cycle degradation, and =:e <file>=
+    firing =buffer-open= with the right path (the end-to-end evidence — no
+    visible subscriber exists until E-2). Boundary-clean; clippy/fmt clean. v1
+    gaps (=docs/hooks-modes-settings.md=): async handlers, cross-event
+    =before=/=after= (only intra-event ordering), priority classes beyond
+    explicit deps, and routing the §4.1 state hooks through this system (they
+    stay standalone for now).
+29. NEXT: *Phase 3* continues with *Slice E-2* (modes: file-type detection —
+    extension/shebang → auto-attach the language's tree-sitter highlight +
+    indent on the =buffer-open= seam, so opening =foo.rs= highlights/indents
+    itself with no =:set-language=; the visible Phase 3 payoff), then *E-3*
+    (settings hierarchy: global → workspace → mode → buffer-local, DESIGN §10;
+    modes contribute buffer-local settings) and config loading (=init.lua= as
+    the entry point choosing packages). Remaining *Phase 5* polish (splits
+    /layout, viewport management, status-line content, base-keybinding fill-out)
+    and eventually *Phase 4* sockets (=iota --daemon= / =--connect=) follow.
+    Deferred as before: clipboard registers (=\"+=/=\"*=, need Phase 4 request
+    plumbing) and tree-sitter injections.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
