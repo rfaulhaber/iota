@@ -24,11 +24,14 @@ use iota_protocol::{
 use mlua::Lua;
 
 /// What the server last rendered for one wire view; the render decision
-/// compares against it (snapshot on viewport change, delta otherwise).
+/// compares against it (snapshot on viewport change, delta otherwise). The
+/// `version` is the buffer version last shown — a view whose buffer advanced but
+/// whose damage another view already drained re-syncs with a snapshot (P4-10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RenderState {
     pub(crate) top_line: u64,
     pub(crate) height: u64,
+    pub(crate) version: u64,
 }
 
 /// One render message: a full snapshot or a damaged-line delta.
@@ -48,7 +51,7 @@ pub(crate) fn render(
     height: u64,
     last: Option<RenderState>,
 ) -> Option<(Render, RenderState)> {
-    let (buffer_id, top_line, mut damage) = {
+    let (buffer_id, top_line, version, mut damage) = {
         let mut editor = lua.app_data_mut::<Editor>()?;
         let view = editor.view(core_view)?;
         let buffer_id = view.buffer_id();
@@ -57,22 +60,32 @@ pub(crate) fn render(
             .buffer(buffer_id)?
             .byte_to_line(scroll_top)
             .unwrap_or(0) as u64;
+        let version = editor.buffer(buffer_id)?.version();
         let damage = editor.buffer_mut(buffer_id)?.take_damage();
-        (buffer_id, top_line, damage)
+        (buffer_id, top_line, version, damage)
     };
     // Sync the syntax tree and fold in lines whose highlighting changed
     // without a text edit (attach repaint, cross-line reparse effects).
     damage.merge(&highlight::refresh(lua, buffer_id, &damage));
 
-    let state = RenderState { top_line, height };
-    if last != Some(state) {
+    let state = RenderState {
+        top_line,
+        height,
+        version,
+    };
+    // Snapshot on a viewport change (resize / scroll) or — the multi-client
+    // observer case (P4-10) — when the buffer advanced but a sibling view already
+    // drained the damage, leaving no damaged lines to send as a delta.
+    let viewport_changed = last.is_none_or(|l| l.top_line != top_line || l.height != height);
+    let stale_without_damage = damage.is_empty() && last.is_some_and(|l| l.version != version);
+    if viewport_changed || stale_without_damage {
         return Some((
             Render::Snapshot(snapshot(lua, core_view, wire_view, height)?),
             state,
         ));
     }
 
-    let (total, version, indices) = {
+    let (total, indices) = {
         let editor = lua.app_data_ref::<Editor>()?;
         let buffer = editor.buffer(buffer_id)?;
         let total = buffer.len_lines();
@@ -80,7 +93,7 @@ pub(crate) fn render(
         let indices: Vec<usize> = (top_line as usize..end)
             .filter(|&index| damage.contains(index))
             .collect();
-        (total, buffer.version(), indices)
+        (total, indices)
     };
     let spans = highlight::line_spans(lua, buffer_id, &indices);
 

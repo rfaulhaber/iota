@@ -9,11 +9,14 @@
 //! ownership inversion — the editor's behaviour is Lua, the server is the
 //! transport-and-state shell around it.
 //!
-//! The loop is still synchronous and single-connection: a walking skeleton, not
-//! the final two-domain async server. But it is now genuinely Lua-driven —
-//! `dispatch.rs` is gone. The server is the *only* place that maps
-//! connection-scoped wire ids ([`iota_protocol::ViewId`]) to `iota-core` slotmap
-//! keys; clients never see a core type (Protocol Discipline Rule 1).
+//! The loop is synchronous but **multi-client** (F-2): per-connection forwarder
+//! threads drain each transport into one merged, connection-tagged channel the
+//! single Lua thread services (`docs/protocol.md` P4-8), so many clients share
+//! one editor without a background async runtime yet. Clients open independent
+//! views onto shared buffers; an edit from one is broadcast to the others. The
+//! server is the *only* place that maps connection-scoped wire ids
+//! ([`iota_protocol::ViewId`]) to `iota-core` slotmap keys; clients never see a
+//! core type (Protocol Discipline Rule 1).
 
 mod render;
 
@@ -21,6 +24,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use iota_core::buffer::BufferId;
 use iota_core::editor::Editor;
 use iota_core::view::ViewId as CoreViewId;
 use iota_lua::command::Dispatcher;
@@ -30,8 +34,8 @@ use iota_lua::scheduler::Scheduler;
 use iota_lua::ui::{self, UiEffect, UiEffects};
 use iota_lua::{keymap, register};
 use iota_protocol::{
-    ClientNotification, ClientRequest, Disconnected, FromClient, FromServer, HelloResult, Incoming,
-    KeyCode, KeyEvent, Modifiers, PROTOCOL_VERSION, ProtocolError, RequestId, ServerNotification,
+    ClientNotification, ClientRequest, Disconnected, FromClient, FromServer, HelloResult, KeyCode,
+    KeyEvent, Modifiers, PROTOCOL_VERSION, ProtocolError, RequestId, ServerNotification,
     ServerResponse, ServerTransport, ViewId as WireViewId,
 };
 
@@ -156,23 +160,78 @@ impl Server {
         keymap::install_vim(self.runtime.lua()).map_err(ServerError::from)
     }
 
-    /// Drive one connection until the client leaves, asks to quit, or the
-    /// transport disconnects.
-    ///
-    /// When a key leaves the keymap in an ambiguous-prefix state, the loop waits
-    /// only until that prefix's timeout deadline (via `recv_deadline`) rather
-    /// than blocking for the next client message — so `d`-then-pause resolves on
-    /// its own (keymap design §7).
-    pub fn run(mut self, transport: ServerTransport) -> Result<(), Disconnected> {
-        let mut conn = Connection::new();
+    /// Serve a single in-process connection until it leaves — the default binary
+    /// and tests. Equivalent to [`serve`](Self::serve) with no listener and one
+    /// initial transport.
+    pub fn run(self, transport: ServerTransport) -> Result<(), Disconnected> {
+        self.serve(None, vec![transport])
+    }
+
+    /// Serve multiple clients over `listener` — the daemon (F-2). Accepts
+    /// connections, multiplexes their input onto this single Lua thread, and
+    /// shares buffer state across them.
+    pub fn serve_socket(self, listener: iota_protocol::SocketListener) -> Result<(), Disconnected> {
+        self.serve(Some(listener), Vec::new())
+    }
+
+    /// The multi-client loop (P4-8/9/10/11). One merged channel carries accepted
+    /// connections and every client's forwarded input; the loop drains it with a
+    /// deadline (the keymap ambiguity timeout, §7). All clients share one scratch
+    /// buffer; each `Hello` opens its own view onto it. The loop ends once every
+    /// client has left (after at least one connected).
+    fn serve(
+        mut self,
+        listener: Option<iota_protocol::SocketListener>,
+        initial: Vec<ServerTransport>,
+    ) -> Result<(), Disconnected> {
+        let (events_tx, events_rx) = crossbeam_channel::unbounded::<ServerEvent>();
+
+        // The accept thread turns each new connection into an `Accepted` event.
+        if let Some(listener) = listener {
+            let tx = events_tx.clone();
+            std::thread::spawn(move || {
+                while let Ok(transport) = listener.accept() {
+                    if tx.send(ServerEvent::Accepted(transport)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+
+        // One scratch buffer shared by every client's initial view (P4-9).
+        let shared_buffer = match self.runtime.lua().app_data_mut::<Editor>() {
+            Some(mut editor) => editor.create_buffer_from_text(""),
+            None => {
+                log::error!("editor not initialized");
+                return Ok(());
+            }
+        };
+
+        let mut sessions: HashMap<ConnId, Session> = HashMap::new();
+        let mut next_conn: ConnId = 0;
+        let mut ever_connected = false;
+
+        for transport in initial {
+            register_session(&mut sessions, &mut next_conn, &events_tx, transport);
+            ever_connected = true;
+        }
+
         loop {
-            let incoming = match self.input.next_deadline() {
-                Some(deadline) => transport.recv_deadline(deadline),
-                None => transport.recv().map(Incoming::Message),
+            let event = match self.input.next_deadline() {
+                Some(deadline) => match events_rx.recv_deadline(deadline) {
+                    Ok(event) => Some(event),
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return Ok(()),
+                },
+                None => match events_rx.recv() {
+                    Ok(event) => Some(event),
+                    Err(_) => return Ok(()),
+                },
             };
-            let message = match incoming {
-                Ok(Incoming::Message(message)) => message,
-                Ok(Incoming::Timeout) => {
+
+            match event {
+                // Keymap ambiguity timeout: fire due prefixes, then re-render all.
+                None => {
                     if let Err(err) = self.input.fire_due(
                         self.runtime.lua(),
                         &mut self.dispatcher,
@@ -180,52 +239,227 @@ impl Server {
                     ) {
                         log::warn!("keymap timeout failed: {err}");
                     }
-                    self.after_input(&mut conn, &transport)?;
-                    continue;
+                    pump(&self.runtime, &mut self.dispatcher);
+                    render_all(&self.runtime, &mut sessions);
                 }
-                Err(Disconnected) => return Ok(()),
-            };
-            match message {
-                FromClient::Request { id, request } => {
-                    handle_request(&self.runtime, &mut conn, &transport, id, request)?;
+                Some(ServerEvent::Accepted(transport)) => {
+                    register_session(&mut sessions, &mut next_conn, &events_tx, transport);
+                    ever_connected = true;
                 }
-                FromClient::Notification(notification) => {
-                    let flow = handle_notification(
+                Some(ServerEvent::Client(id, ClientEvent::Disconnected)) => {
+                    sessions.remove(&id);
+                }
+                Some(ServerEvent::Client(id, ClientEvent::Message(message))) => {
+                    handle_client_message(
                         &self.runtime,
                         &mut self.dispatcher,
                         &mut self.input,
-                        &mut conn,
-                        &transport,
-                        notification,
-                    )?;
-                    match flow {
-                        Flow::Continue => self.after_input(&mut conn, &transport)?,
-                        Flow::Quit => {
-                            transport
-                                .send(FromServer::Notification(ServerNotification::Shutdown))?;
-                            return Ok(());
-                        }
-                    }
+                        &mut sessions,
+                        id,
+                        shared_buffer,
+                        message,
+                    );
                 }
-                // The client only answers our requests; the skeleton issues none,
-                // so a stray response is ignored.
-                FromClient::Response { .. } => {}
+            }
+
+            if ever_connected && sessions.is_empty() {
+                return Ok(());
             }
         }
     }
+}
 
-    /// After any input (a key, a timeout, a command): resume demoted commands,
-    /// flush queued UI effects, and re-render the focused view.
-    fn after_input(
-        &mut self,
-        conn: &mut Connection,
-        transport: &ServerTransport,
-    ) -> Result<(), Disconnected> {
-        if let Err(err) = self.dispatcher.pump(self.runtime.lua()) {
-            log::warn!("command pump failed: {err}");
+/// A connection identifier, local to one [`Server::serve`] run.
+type ConnId = u64;
+
+/// A connected client: its transport (for sending) and per-connection state.
+struct Session {
+    transport: ServerTransport,
+    conn: Connection,
+}
+
+/// The merged event stream the single loop drains (P4-8): accepted connections
+/// and every client's forwarded input, tagged by connection.
+enum ServerEvent {
+    Accepted(ServerTransport),
+    Client(ConnId, ClientEvent),
+}
+
+enum ClientEvent {
+    Message(FromClient),
+    Disconnected,
+}
+
+/// Register a new connection: assign an id, spawn a forwarder thread that drains
+/// the connection's inbound receiver into the merged channel (P4-8), and record
+/// the session. The transport stays in the session for sending.
+fn register_session(
+    sessions: &mut HashMap<ConnId, Session>,
+    next_conn: &mut ConnId,
+    events_tx: &crossbeam_channel::Sender<ServerEvent>,
+    transport: ServerTransport,
+) {
+    let id = *next_conn;
+    *next_conn += 1;
+
+    let rx = transport.receiver_clone();
+    let tx = events_tx.clone();
+    std::thread::spawn(move || {
+        while let Ok(message) = rx.recv() {
+            if tx
+                .send(ServerEvent::Client(id, ClientEvent::Message(message)))
+                .is_err()
+            {
+                return;
+            }
         }
-        emit_ui_effects(&self.runtime, transport)?;
-        render_focused(&self.runtime, conn, transport)
+        let _ = tx.send(ServerEvent::Client(id, ClientEvent::Disconnected));
+    });
+
+    sessions.insert(
+        id,
+        Session {
+            transport,
+            conn: Connection::new(),
+        },
+    );
+}
+
+/// Route one message to session `id`, run the after-input step for that (acting)
+/// session, then broadcast the resulting buffer change to observer sessions
+/// (P4-10). A quit or a mid-handling disconnect removes only that session.
+fn handle_client_message(
+    runtime: &LuaRuntime,
+    dispatcher: &mut Dispatcher,
+    input: &mut InputRouter,
+    sessions: &mut HashMap<ConnId, Session>,
+    id: ConnId,
+    shared_buffer: BufferId,
+    message: FromClient,
+) {
+    let gone = {
+        let Some(session) = sessions.get_mut(&id) else {
+            return;
+        };
+        match message {
+            // A request handles its own reply and render (Hello sends the initial
+            // snapshot); it is not an input, so no after-input step follows.
+            FromClient::Request {
+                id: request_id,
+                request,
+            } => handle_request(
+                runtime,
+                &mut session.conn,
+                &session.transport,
+                request_id,
+                request,
+                shared_buffer,
+            )
+            .is_err(),
+            // Input: run it, then resume, flush effects, and render the acting
+            // view (a delta, draining this buffer's damage).
+            FromClient::Notification(notification) => match handle_notification(
+                runtime,
+                dispatcher,
+                input,
+                &mut session.conn,
+                &session.transport,
+                notification,
+            ) {
+                Ok(Flow::Continue) => {
+                    pump(runtime, dispatcher);
+                    emit_ui_effects(runtime, &session.transport)
+                        .and_then(|()| {
+                            render_focused(runtime, &mut session.conn, &session.transport)
+                        })
+                        .is_err()
+                }
+                Ok(Flow::Quit) => {
+                    let _ = session
+                        .transport
+                        .send(FromServer::Notification(ServerNotification::Shutdown));
+                    true
+                }
+                Err(Disconnected) => true,
+            },
+            // The client only answers our requests; the skeleton issues none.
+            FromClient::Response { .. } => false,
+        }
+    };
+    if gone {
+        sessions.remove(&id);
+    }
+    broadcast_to_observers(runtime, sessions, id);
+}
+
+/// Re-render every session *other* than `acting` whose focused view's buffer
+/// version advanced (P4-10): the acting view already rendered a delta and drained
+/// the damage, so an observer re-syncs with a snapshot. A send failure prunes
+/// that observer (its forwarder will also report the disconnect).
+fn broadcast_to_observers(
+    runtime: &LuaRuntime,
+    sessions: &mut HashMap<ConnId, Session>,
+    acting: ConnId,
+) {
+    let mut disconnected = Vec::new();
+    for (&id, session) in sessions.iter_mut() {
+        if id == acting {
+            continue;
+        }
+        let Some((wire, core)) = session.conn.focused_core() else {
+            continue;
+        };
+        let current = view_buffer_version(runtime, core);
+        if session
+            .conn
+            .last_render
+            .get(&wire)
+            .map(|state| state.version)
+            == Some(current)
+        {
+            continue;
+        }
+        if render_focused(runtime, &mut session.conn, &session.transport).is_err() {
+            disconnected.push(id);
+        }
+    }
+    for id in disconnected {
+        sessions.remove(&id);
+    }
+}
+
+/// Re-render every session's focused view (after a keymap timeout, which has no
+/// single acting connection). Prunes any that disconnect on send.
+fn render_all(runtime: &LuaRuntime, sessions: &mut HashMap<ConnId, Session>) {
+    let mut disconnected = Vec::new();
+    for (&id, session) in sessions.iter_mut() {
+        if render_focused(runtime, &mut session.conn, &session.transport).is_err() {
+            disconnected.push(id);
+        }
+    }
+    for id in disconnected {
+        sessions.remove(&id);
+    }
+}
+
+/// The current version of the buffer a view shows (0 if the view or buffer is
+/// gone) — the observer-broadcast staleness signal (P4-10).
+fn view_buffer_version(runtime: &LuaRuntime, core: CoreViewId) -> u64 {
+    let Some(editor) = runtime.lua().app_data_ref::<Editor>() else {
+        return 0;
+    };
+    let Some(buffer_id) = editor.view(core).map(|view| view.buffer_id()) else {
+        return 0;
+    };
+    editor
+        .buffer(buffer_id)
+        .map_or(0, |buffer| buffer.version())
+}
+
+/// Resume any demoted commands. A pump failure is logged, never fatal.
+fn pump(runtime: &LuaRuntime, dispatcher: &mut Dispatcher) {
+    if let Err(err) = dispatcher.pump(runtime.lua()) {
+        log::warn!("command pump failed: {err}");
     }
 }
 
@@ -276,6 +510,7 @@ fn handle_request(
     transport: &ServerTransport,
     id: RequestId,
     request: ClientRequest,
+    shared_buffer: BufferId,
 ) -> Result<(), Disconnected> {
     match request {
         ClientRequest::Hello {
@@ -293,11 +528,10 @@ fn handle_request(
             }
             log::info!("client {client_name:?} connected (protocol {version:?})");
 
+            // Each client opens its *own* view onto the *shared* scratch buffer
+            // (P4-9): independent views, shared state.
             let opened = match runtime.lua().app_data_mut::<Editor>() {
-                Some(mut editor) => {
-                    let buffer = editor.create_buffer_from_text("");
-                    editor.open_view(buffer)
-                }
+                Some(mut editor) => editor.open_view(shared_buffer),
                 None => {
                     log::error!("editor not initialized");
                     return transport.send(reject("editor not initialized", id));
@@ -1048,5 +1282,81 @@ mod tests {
         let srv = Server::new().unwrap();
         assert!(srv.load_user_config(cfg).unwrap());
         assert_eq!(srv.runtime.eval::<i64>("return REQUIRED").unwrap(), 7);
+    }
+
+    // ── Slice F-2: multi-client sessions ──────────────────────────────────
+
+    /// Concatenated text of a render message's lines, or `None` if the message
+    /// is not a snapshot/delta.
+    fn render_text(message: &FromServer) -> Option<String> {
+        let lines = match message {
+            FromServer::Notification(ServerNotification::ViewSnapshot(snapshot)) => &snapshot.lines,
+            FromServer::Notification(ServerNotification::ViewDelta(delta)) => &delta.lines,
+            _ => return None,
+        };
+        Some(
+            lines
+                .iter()
+                .flat_map(|line| line.spans.iter().map(|span| span.text.as_str()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn two_clients_share_buffer_state() {
+        // Two connections onto one server open independent views on the *same*
+        // scratch buffer (P4-9), so one client's edit is broadcast to the other
+        // (P4-10) — the F-2 milestone.
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            Server::new().unwrap().serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        hello(&client_b);
+
+        // Client A inserts 'X' into the shared buffer.
+        client_a
+            .send(FromClient::Notification(ClientNotification::Key(
+                KeyEvent::new(KeyCode::Char('X'), Modifiers::NONE),
+            )))
+            .unwrap();
+
+        // Client B, viewing the same buffer, receives a render carrying 'X'.
+        let seen = render_text(&client_b.recv().unwrap());
+        assert_eq!(seen.as_deref(), Some("X"), "observer B should see A's edit");
+
+        // Both leave; the server loop returns once the last client is gone.
+        drop(client_a);
+        drop(client_b);
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_client_leaving_does_not_disturb_the_other() {
+        // One client disconnecting removes only its session; the other keeps
+        // editing the shared buffer (P4-11).
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            Server::new().unwrap().serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        hello(&client_b);
+
+        drop(client_a); // A leaves.
+
+        // B can still type and get its own render back.
+        client_b
+            .send(FromClient::Notification(ClientNotification::Key(
+                KeyEvent::new(KeyCode::Char('Y'), Modifiers::NONE),
+            )))
+            .unwrap();
+        assert_eq!(render_text(&client_b.recv().unwrap()).as_deref(), Some("Y"));
+
+        drop(client_b);
+        handle.join().unwrap().unwrap();
     }
 }

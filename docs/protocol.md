@@ -46,6 +46,76 @@ connection-tagged inbound channel** that the single loop drains — an extension
 of F-1's reader-thread transport. F-1 deliberately lands the transport first so
 F-2 is "add an accept loop + a connection tag," not a rewrite.
 
+## Slice F-2: multi-client sessions
+
+Two `--connect` terminals share buffer state, each with its own view. Design
+below; see F-2 decisions.
+
+### Decisions
+
+- **P4-8 (merged inbound channel, not `Select`).** The Lua runtime is
+  single-threaded, so connections cannot each run on their own thread touching
+  Lua. Each connection gets a **forwarder thread** that drains its
+  `ServerTransport`'s inbound `Receiver<FromClient>` (cloned — crossbeam
+  receivers are MPMC) into **one merged `crossbeam` channel** of
+  `ServerEvent { Accepted(transport) | Client(ConnId, Message|Disconnected) }`.
+  The single loop drains that channel with `recv_deadline` — reusing F-1's
+  keymap-ambiguity-timeout pattern verbatim. (Chosen over `crossbeam::Select`
+  over per-connection receivers: `Select`'s borrows of the session map fight the
+  add/remove mutation the same loop must do; the merged channel has no such
+  borrow.) The connection keeps its `ServerTransport` for **sending**; only the
+  receive side is forwarded, so no `Arc`/`Sync` on the transport is needed.
+
+- **P4-9 (shared scratch buffer; independent views).** `serve` creates one
+  scratch buffer up front; every client's `Hello` opens *its own view* onto that
+  shared buffer (DESIGN §3.2: independent views by default, shared buffers). So
+  two clients editing see each other's text. (F-1's per-`Hello`
+  `create_buffer_from_text` gave each client a *separate* buffer — that is the
+  change that makes state shared.)
+
+- **P4-10 (version-aware render broadcast).** Buffer damage is a single
+  destructive accumulator (`take_damage`), so the first view to render drains it.
+  After an input from connection C, the loop renders **C's** focused view first
+  (damage present → a `ViewDelta`, the latency path), then every *other*
+  connection's focused view: `RenderState` gains a `version`, so a view whose
+  buffer version advanced but whose damage is already drained re-syncs with a
+  **`ViewSnapshot`**; a view whose version is unchanged renders nothing. Deltas
+  for observers (peek-render-drain instead of snapshot) are a later optimization.
+
+- **P4-11 (lifecycle for F-2).** `serve(listener?, initial)` unifies both paths:
+  in-process `run(transport)` is `serve(None, [transport])`; the daemon is
+  `serve(Some(listener), [])` with an accept thread pushing `Accepted` events.
+  A client `Goodbye`/quit or a dropped connection **removes that session only**
+  (Shutdown goes to that client), never the others. The loop exits when the
+  session set empties after at least one client connected — enough for tests and
+  smoke; a persistent always-on daemon (survives zero clients) is F-4.
+
+### As-built (2026-07-07)
+
+Shipped as designed. `iota-server` gained `serve(listener?, initial)` behind
+`run`/`serve_socket`, the `Session`/`ConnId`/`ServerEvent`/`ClientEvent` types,
+`register_session` (spawns the forwarder), `handle_client_message`,
+`broadcast_to_observers`, `render_all`, `view_buffer_version`, and `pump`;
+`ServerTransport::receiver_clone()` (crossbeam MPMC clone) is the one
+`iota-protocol` addition; `crossbeam-channel` is a new `iota-server` dep. `render`
+gained `RenderState.version` and the observer snapshot rule. `handle_request`
+takes the shared buffer. One subtlety caught in test: only a **notification**
+runs the after-input render — a `Hello` request already renders its own snapshot,
+so rendering again there emitted a spurious delta that shifted every existing
+test's `recv` sequence. 2 new tests (shared-state broadcast; a client leaving
+doesn't disturb the other); all existing single-client tests pass unchanged. Live
+smoke: one `iota --daemon`, two `iota --connect` processes (daemon logs both
+connects); client A types "shared" and client B's view of the *shared buffer*
+shows it.
+
+**As-built note (double thread per socket client).** A socket connection has its
+`SocketEnd` reader thread *and* a forwarder thread draining that into the merged
+channel — the forwarder keeps `iota-protocol` unaware of `ConnId`/the merged
+channel. Collapsing them (the reader pushing tagged straight to the merged
+channel) is a future optimization. Timeout re-render (`render_all`) currently
+re-renders every session, not just the one whose prefix fired — harmless
+over-render on a rare path.
+
 ## Slice F-1: socket transport + daemon/connect
 
 ### Decisions

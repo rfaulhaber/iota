@@ -605,14 +605,38 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     the socket. v1 gaps: single connection (F-2 multi-client); a =SocketEnd=
     dropped in-process leaks its blocked reader thread (peer-initiated disconnect
     via process exit is clean; shutdown-on-drop is F-4).
-35. NEXT: *Slice F-2* — multi-client server: an accept loop + connection
-    multiplexing onto the single Lua thread (per-connection reader threads → one
-    merged, connection-tagged inbound channel the loop drains), per-client
-    =Connection= state over shared editor state. Milestone: two =iota --connect=
-    terminals see shared buffers, independent views by default. Then F-3
-    (shared/mirrored + per-client views), F-4 (lifecycle: detach/reconnect,
-    shutdown-on-drop), F-5 (message catalog + protocol test suite). Deferred as
-    before: clipboard registers (=\"+=/=\"*=, ride Phase 4 request plumbing) and
+35. [DONE 2026-07-07] multi-client sessions (Slice F-2; design:
+    =docs/protocol.md= §F-2, decisions P4-8..P4-11). Two =iota --connect=
+    terminals share buffer state, each with its own view. *Merged inbound channel
+    (P4-8):* the Lua runtime is single-threaded, so each connection gets a
+    *forwarder thread* draining its =ServerTransport='s inbound receiver
+    (=receiver_clone=, crossbeam MPMC) into one merged =ServerEvent= channel the
+    single loop drains with =recv_deadline= — reusing F-1's keymap-timeout
+    pattern; chosen over =crossbeam::Select= (whose borrows fight the session-map
+    mutation). The transport stays for *sending*. *Shared buffer (P4-9):* =serve=
+    creates one scratch buffer; every =Hello= opens its *own* view onto it
+    (independent views, shared state) — F-1's per-=Hello= =create_buffer= was
+    what made state unshared. *Version-aware render (P4-10):* buffer damage is a
+    single destructive accumulator, so after an edit the acting view renders a
+    =ViewDelta= (drains damage) and observers on the changed buffer re-sync via a
+    =ViewSnapshot= (=RenderState= gained a =version=). *Lifecycle (P4-11):*
+    =serve(listener?, initial)= unifies =run= (in-process) and =serve_socket=
+    (daemon accept loop); a client quit/disconnect removes only its session; the
+    loop exits when the last client leaves (persistent daemon is F-4). One
+    =iota-protocol= addition (=receiver_clone=); =crossbeam-channel= a new
+    =iota-server= dep. 2 new tests (shared-state broadcast; a client leaving
+    doesn't disturb the other); all existing single-client tests pass. Boundary/
+    clippy/fmt clean. Live smoke: one daemon, two =--connect= processes; client A
+    types "shared" and client B's view of the shared buffer shows it. v1 gaps:
+    double thread per socket client (reader + forwarder); =render_all= over-
+    renders on the rare timeout path; shared/mirrored explicit view attach is F-3.
+36. NEXT: *Slice F-3* — shared-view attachment (mirroring) + per-client views
+    (DESIGN §3.2): the =AttachView= request (currently rejected) so a client can
+    mirror another's view (tmux-style) or take an independent one; per-client
+    view lifecycle. Then F-4 (lifecycle: detach/reconnect, persistent daemon,
+    shutdown-on-drop) and F-5 (complete the message catalog + protocol test
+    suite: sync, reconnection, version negotiation). Deferred as before:
+    clipboard registers (=\"+=/=\"*=, ride Phase 4 request plumbing) and
     tree-sitter injections.
 
 * Phase 0: Pre-Code Design Closure

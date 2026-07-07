@@ -85,13 +85,10 @@ fn run_daemon() {
         return;
     };
     log::info!("iota daemon listening on {socket}");
-    match listener.accept() {
-        Ok(transport) => {
-            if let Err(err) = server.run(transport) {
-                log::error!("server stopped: {err}");
-            }
-        }
-        Err(err) => log::error!("accept failed: {err}"),
+    // Serve every client that connects, sharing buffer state (F-2); returns when
+    // the last client leaves.
+    if let Err(err) = server.serve_socket(listener) {
+        log::error!("server stopped: {err}");
     }
 }
 

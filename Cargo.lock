@@ -533,6 +533,7 @@ name = "iota-server"
 version = "0.1.0"
 dependencies = [
  "camino",
+ "crossbeam-channel",
  "fs-err",
  "iota-core",
  "iota-lua",

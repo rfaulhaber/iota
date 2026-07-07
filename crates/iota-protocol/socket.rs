@@ -90,6 +90,13 @@ impl<In: DeserializeOwned + Send + 'static> SocketEnd<In> {
             Err(TryRecvError::Disconnected) => Err(Disconnected),
         }
     }
+
+    /// A clone of the inbound receiver, for a forwarder thread to drain into a
+    /// merged channel (multi-client, P4-8). Crossbeam receivers are MPMC, so the
+    /// clone and the original observe the same closed/empty state.
+    pub(crate) fn receiver_clone(&self) -> Receiver<In> {
+        self.rx.clone()
+    }
 }
 
 /// Read length-prefixed frames off `recv`, decode each to `In`, and forward it

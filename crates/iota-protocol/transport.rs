@@ -163,6 +163,16 @@ impl ServerTransport {
             Self::Socket(end) => end.try_recv_msg(),
         }
     }
+
+    /// A clone of the inbound `FromClient` receiver, for a forwarder thread that
+    /// drains it into a merged multi-client channel (P4-8). The transport itself
+    /// stays owned by the loop for sending.
+    pub fn receiver_clone(&self) -> Receiver<FromClient> {
+        match self {
+            Self::InProcess { rx, .. } => rx.clone(),
+            Self::Socket(end) => end.receiver_clone(),
+        }
+    }
 }
 
 #[cfg(test)]
