@@ -520,6 +520,7 @@ dependencies = [
  "crossbeam-channel",
  "fs-err",
  "interprocess",
+ "libc",
  "parking_lot",
  "rmp-serde",
  "serde",

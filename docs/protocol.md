@@ -92,6 +92,26 @@ F-2 is "add an accept loop + a connection tag," not a rewrite.
   The TUI/debug clients consume `Client`, so they are untouched — only `main.rs`
   learns the two flags.
 
+- **P4-7 (socket-path security; added after a review).** A Unix-domain socket is
+  reachable by anyone who can traverse to it and open it, so on a multi-user host
+  a naive path lets another user connect and *drive the editor* (run commands,
+  read/write the victim's files). Standard mitigation (tmux/gpg-agent):
+  - The socket lives in a **per-user directory** that is a real directory,
+    **owned by the real uid**, mode **`0o700`**. `listen` creates it that way
+    (`DirBuilder::mode(0o700)`, non-recursive so a pre-existing path is *not*
+    silently adopted); if it already exists, it **verifies** owner + mode via
+    `symlink_metadata` (which does not follow a symlink) and **refuses to bind**
+    otherwise — defeating a local attacker who pre-creates a predictable path as
+    a symlink or a world-accessible directory. The directory is the race-free
+    primary guard (other users cannot traverse a `0o700` dir).
+  - The `/tmp` fallback is tagged by the **real numeric uid** (`getuid`, never a
+    spoofable `$USER`; `getuid` cannot fail, so there is no "unknown user" case).
+  - The socket file itself is chmod'd to **`0o600`** as defense in depth.
+  - Residual: the verify→bind window is a narrow TOCTOU that `interprocess`'s
+    path-based bind cannot fully close (no `openat`); the `0o700` owner-checked
+    directory makes it impractical. Windows named-pipe ACLs are a separate model
+    (the hardening is `#[cfg(unix)]`; non-Unix falls back to `create_dir_all`).
+
 ### Where code lives
 
 The socket transport is a new `iota-protocol::socket` module (the crate already
@@ -104,15 +124,20 @@ resolve the path, bind+accept (daemon) or connect (client).
 Shipped as designed. `iota-protocol::socket` holds `SocketEnd<In>` (a
 `Mutex<SendHalf>` + reader-thread-fed `Receiver<In>`), `read_loop` (u32-BE length
 prefix + `MAX_FRAME` cap), `listen`/`connect`/`SocketListener` (removes its
-socket file on drop), and the pure `resolve_socket_path`/`ensure_socket_dir`.
-`ServerTransport`/`ClientTransport` became enums (`InProcess` | `Socket`) with a
-hand-written `Debug` (the socket internals aren't `Debug`); the server loop and
-client are otherwise untouched. `main.rs` grew `--daemon`/`--connect` over a
-shared `socket_path()`. `interprocess` + `parking_lot` + `fs-err` are new
+socket file on drop), the pure `resolve_socket_path`, and the P4-7 security
+surface (`secure_socket_dir` / `current_uid` / `restrict_socket_file`, all
+`#[cfg(unix)]`). `ServerTransport`/`ClientTransport` became enums (`InProcess` |
+`Socket`) with a hand-written `Debug` (the socket internals aren't `Debug`); the
+server loop and client are otherwise untouched. `main.rs` grew
+`--daemon`/`--connect` over a shared `socket_path()`. `interprocess` +
+`parking_lot` + `fs-err` (and `libc` on Unix, for `getuid`) are new
 `iota-protocol` deps. Verified up front: `interprocess` 2.x `Stream::split()`
 gives usable recv/send halves, and a Unix socket path over ~108 bytes fails to
-bind (drove P4-4's short-path default). 3 socket tests + the existing transport
-tests pass.
+bind (drove P4-4's short-path default). 5 socket tests (incl. two P4-7 security
+tests: a world-accessible dir is refused, and `listen` yields a `0o600` socket)
++ the existing transport tests pass. Security live smoke: the daemon's socket
+dir is `drwx------` (0700) and its socket `srw-------` (0600); a socket placed
+directly in world-writable `/tmp` is refused ("not owned by this user").
 
 **As-built note (reader-thread teardown).** A `SocketEnd` dropped *in-process*
 leaves its reader thread blocked on `read` (holding the recv half), so a local

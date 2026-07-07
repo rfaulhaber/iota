@@ -73,10 +73,7 @@ fn run_in_process(debug: bool, file: Option<String>) {
 /// removes its socket file on drop, so a clean exit leaves no stale path.
 fn run_daemon() {
     let socket = socket_path();
-    if let Err(err) = iota_protocol::ensure_socket_dir(&socket) {
-        log::error!("could not prepare {socket}: {err}");
-        return;
-    }
+    // `listen` secures the containing directory (per-user, 0o700, owner-verified).
     let listener = match iota_protocol::listen(&socket) {
         Ok(listener) => listener,
         Err(err) => {
@@ -165,11 +162,12 @@ fn run_client(mut client: Client, debug: bool, file: Option<String>) {
     }
 }
 
-/// The socket path shared by `--daemon` and `--connect` (P4-4).
+/// The socket path shared by `--daemon` and `--connect` (P4-4). Tagged by the
+/// real uid so a shared `/tmp` fallback is per-user (P4-7).
 fn socket_path() -> String {
     iota_protocol::resolve_socket_path(
         std::env::var("IOTA_SOCKET").ok().as_deref(),
         std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
-        &std::env::var("USER").unwrap_or_else(|_| "shared".to_owned()),
+        iota_protocol::current_uid(),
     )
 }

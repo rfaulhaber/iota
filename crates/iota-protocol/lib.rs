@@ -38,7 +38,7 @@ pub use render::{
     StyledSpan, ViewDelta, ViewSnapshot,
 };
 pub use socket::{
-    SocketEnd, SocketListener, connect, ensure_socket_dir, listen, resolve_socket_path,
+    SocketEnd, SocketListener, connect, current_uid, listen, resolve_socket_path, secure_socket_dir,
 };
 pub use transport::{ClientTransport, Disconnected, Incoming, ServerTransport, in_process};
 pub use version::{PROTOCOL_VERSION, ProtocolVersion};

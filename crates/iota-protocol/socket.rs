@@ -176,12 +176,15 @@ impl Drop for SocketListener {
     }
 }
 
-/// Bind a listener at `path`, first removing any stale socket file left by a
-/// previous daemon (a crashed daemon does not clean up after itself).
+/// Bind a listener at `path`. Secures the containing directory (per-user,
+/// `0o700`, owner-verified — P4-7), removes any stale socket file left by a
+/// crashed daemon, binds, and restricts the socket file to `0o600`.
 pub fn listen(path: &str) -> io::Result<SocketListener> {
+    secure_socket_dir(path, current_uid())?;
     let _ = fs_err::remove_file(path);
     let name = path.to_fs_name::<GenericFilePath>()?;
     let inner = ListenerOptions::new().name(name).create_sync()?;
+    restrict_socket_file(path)?;
     Ok(SocketListener {
         inner,
         path: path.to_owned(),
@@ -198,14 +201,15 @@ pub fn connect(path: &str) -> io::Result<ClientTransport> {
 /// Resolve the socket path both ends agree on (P4-4), from the relevant env
 /// values: `$IOTA_SOCKET` (an explicit path) wins, else
 /// `$XDG_RUNTIME_DIR/iota/default.sock` (per-user, tmpfs, the normal Linux case),
-/// else `/tmp/iota-<id>/default.sock` where `id` is a per-user tag (e.g. `$USER`)
-/// so a shared `/tmp` does not collide. Kept short because a Unix socket path
-/// over ~108 bytes fails to bind (`sockaddr_un.sun_path`). Pure over its
-/// arguments, so both the daemon and the connecting client compute the same path.
+/// else `/tmp/iota-<uid>/default.sock` — tagged by the real numeric uid (never a
+/// spoofable `$USER`), so a shared `/tmp` cannot collide (P4-7). Kept short
+/// because a Unix socket path over ~108 bytes fails to bind
+/// (`sockaddr_un.sun_path`). Pure over its arguments, so both the daemon and the
+/// connecting client compute the same path.
 pub fn resolve_socket_path(
     iota_socket: Option<&str>,
     xdg_runtime_dir: Option<&str>,
-    id: &str,
+    uid: u32,
 ) -> String {
     if let Some(explicit) = iota_socket.filter(|s| !s.is_empty()) {
         return explicit.to_owned();
@@ -213,18 +217,100 @@ pub fn resolve_socket_path(
     if let Some(runtime) = xdg_runtime_dir.filter(|s| !s.is_empty()) {
         return format!("{}/iota/default.sock", runtime.trim_end_matches('/'));
     }
-    format!("/tmp/iota-{id}/default.sock")
+    format!("/tmp/iota-{uid}/default.sock")
 }
 
-/// Create the parent directory of a socket path (e.g. `$XDG_RUNTIME_DIR/iota`)
-/// so `listen` can bind there. A no-op when the path has no directory component.
-pub fn ensure_socket_dir(path: &str) -> io::Result<()> {
-    if let Some(slash) = path.rfind('/') {
-        let parent = &path[..slash];
+/// The current user's real uid — the per-user tag and the ownership the socket
+/// directory must have (P4-7). `getuid` cannot fail. Non-Unix targets (Windows
+/// named pipes have a separate ACL model) report 0.
+#[cfg(unix)]
+pub fn current_uid() -> u32 {
+    // SAFETY: `getuid` is always safe — it reads the caller's real uid and
+    // cannot fail or touch memory.
+    unsafe { libc::getuid() }
+}
+
+#[cfg(not(unix))]
+pub fn current_uid() -> u32 {
+    0
+}
+
+/// Prepare the directory that will hold the socket so no other user can reach
+/// it (P4-7): the containing directory must be a real directory, owned by
+/// `uid`, with mode `0o700`. We create it that way if absent; if it already
+/// exists we *verify* those properties (using `symlink_metadata`, which does not
+/// follow a symlink) and refuse to bind otherwise — a local attacker who
+/// pre-creates a predictable path (e.g. under `/tmp`) as a symlink or a
+/// world-accessible directory cannot then intercept the socket.
+#[cfg(unix)]
+pub fn secure_socket_dir(socket_path: &str, uid: u32) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    let Some(slash) = socket_path.rfind('/') else {
+        return Ok(());
+    };
+    let dir = &socket_path[..slash];
+    if dir.is_empty() {
+        return Ok(());
+    }
+
+    // Grandparents (`$XDG_RUNTIME_DIR`, `/tmp`) already exist; an explicit
+    // `$IOTA_SOCKET` path with deep parents is the user's own trusted choice.
+    if let Some(pslash) = dir.rfind('/') {
+        let parent = &dir[..pslash];
         if !parent.is_empty() {
             fs_err::create_dir_all(parent)?;
         }
     }
+
+    // `create` (non-recursive) fails with `AlreadyExists` rather than adopting a
+    // pre-existing directory — so we only trust a directory we just made 0o700.
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let md = fs_err::symlink_metadata(dir)?;
+            let hijack = |what: &str| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing to use socket dir {dir}: {what} (possible path hijack)"),
+                ))
+            };
+            if !md.is_dir() {
+                return hijack("not a directory");
+            }
+            if md.uid() != uid {
+                return hijack("not owned by this user");
+            }
+            if md.mode() & 0o077 != 0 {
+                return hijack("group/other-accessible");
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+pub fn secure_socket_dir(socket_path: &str, _uid: u32) -> io::Result<()> {
+    if let Some(slash) = socket_path.rfind('/') {
+        let parent = &socket_path[..slash];
+        if !parent.is_empty() {
+            fs_err::create_dir_all(parent)?;
+        }
+    }
+    Ok(())
+}
+
+/// Restrict the bound socket file to owner-only (`0o600`) — defense in depth
+/// beneath the `0o700` directory, which is what actually blocks other users.
+#[cfg(unix)]
+fn restrict_socket_file(path: &str) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs_err::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn restrict_socket_file(_path: &str) -> io::Result<()> {
     Ok(())
 }
 
@@ -238,23 +324,53 @@ mod tests {
     #[test]
     fn resolve_socket_path_precedence() {
         assert_eq!(
-            resolve_socket_path(Some("/x/y.sock"), Some("/run/u"), "ryan"),
+            resolve_socket_path(Some("/x/y.sock"), Some("/run/u"), 1000),
             "/x/y.sock",
         );
         assert_eq!(
-            resolve_socket_path(None, Some("/run/user/1000/"), "ryan"),
+            resolve_socket_path(None, Some("/run/user/1000/"), 1000),
             "/run/user/1000/iota/default.sock",
         );
         assert_eq!(
-            resolve_socket_path(None, None, "ryan"),
-            "/tmp/iota-ryan/default.sock",
+            resolve_socket_path(None, None, 1000),
+            "/tmp/iota-1000/default.sock",
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secure_socket_dir_refuses_a_world_accessible_directory() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        // A group/other-accessible directory a local attacker could have made.
+        let bad = format!("{}/bad", dir.path().display());
+        std::fs::DirBuilder::new().mode(0o755).create(&bad).unwrap();
+        let socket = format!("{bad}/s.sock");
+        let err = secure_socket_dir(&socket, current_uid()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Tightening it to 0o700 makes it acceptable.
+        fs_err::set_permissions(&bad, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(secure_socket_dir(&socket, current_uid()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listen_creates_an_owner_only_socket() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/run/s.sock", dir.path().display());
+        let _listener = listen(&path).unwrap();
+        let md = fs_err::symlink_metadata(&path).unwrap();
+        assert_eq!(md.mode() & 0o777, 0o600, "socket must be owner-only");
     }
 
     #[test]
     fn socket_round_trips_both_directions() {
         let dir = tempfile::tempdir().unwrap();
-        let path = format!("{}/s.sock", dir.path().display());
+        let path = format!("{}/run/s.sock", dir.path().display());
 
         let listener = listen(&path).unwrap();
         let client_path = path.clone();
@@ -295,7 +411,7 @@ mod tests {
         // (a `SocketEnd` dropped in-process leaves its reader thread blocked until
         // process exit; clean local teardown is an F-4 lifecycle concern).
         let dir = tempfile::tempdir().unwrap();
-        let path = format!("{}/s.sock", dir.path().display());
+        let path = format!("{}/run/s.sock", dir.path().display());
         let listener = listen(&path).unwrap();
         let client_path = path.clone();
         let handle = std::thread::spawn(move || {

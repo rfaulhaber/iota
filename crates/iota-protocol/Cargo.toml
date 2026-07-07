@@ -18,5 +18,10 @@ parking_lot.workspace = true
 fs-err.workspace = true
 thiserror.workspace = true
 
+# The socket transport is a Unix-domain socket; securing its path (per-user
+# 0o700 dir, ownership check, real uid) needs getuid.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile.workspace = true
