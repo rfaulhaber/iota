@@ -52,6 +52,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // layers its policy onto it.
     crate::syntax::install(lua)?;
     lua.load(CORE_KEYMAP).exec()?;
+    // After CORE_KEYMAP: the command-line state needs `iota.state`/`iota.keymap`
+    // (loaded above) and `iota.command.run` (from Dispatcher::install, earlier).
+    lua.load(CORE_COMMANDLINE).exec()?;
     lua.load(CORE_OPERATOR).exec()?;
     lua.load(CORE_CURSORS).exec()?;
     lua.load(CORE_SYNTAX).exec()?;
@@ -562,6 +565,7 @@ fn command_def(lua: &Lua, name: &str) -> mlua::Result<Option<Function>> {
 // at compile time (keymap-state-mode.md §13): `core` is the neutral toolbox,
 // `base` the minimal modeless default, `vim` an opt-in paradigm package.
 const CORE_KEYMAP: &str = include_str!("../../runtime/core/keymap.lua");
+const CORE_COMMANDLINE: &str = include_str!("../../runtime/core/commandline.lua");
 const CORE_OPERATOR: &str = include_str!("../../runtime/core/operator.lua");
 const CORE_CURSORS: &str = include_str!("../../runtime/core/cursors.lua");
 const CORE_SYNTAX: &str = include_str!("../../runtime/core/syntax.lua");
@@ -2987,5 +2991,138 @@ mod tests {
         assert_eq!(view_text(&rt, v), "abc");
         key(&mut r, &rt, &mut d, v, "."); // repeats dfc → removes the rest
         assert_eq!(view_text(&rt, v), "");
+    }
+
+    // ── Command prompt (Slice D-8, keymap-state-mode.md §9.7) ──────────
+    // The server tokenizes Enter as `<cr>` (§3), so the submit path uses that
+    // (the friendly `<enter>` alias is bound too).
+
+    #[tokio::test]
+    async fn colon_enters_the_command_line() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, ":");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "command-line");
+    }
+
+    #[tokio::test]
+    async fn command_line_dispatches_a_registered_command() {
+        let (rt, mut d, mut r, v) = setup();
+        // A throwaway command that marks the buffer when it runs.
+        runtime_define(
+            &rt,
+            r#"iota.command.define("flagcmd", function(ctx) ctx.view:insert("Z") end)"#,
+        );
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, ":");
+        for ch in ["f", "l", "a", "g", "c", "m", "d"] {
+            key(&mut r, &rt, &mut d, v, ch);
+        }
+        r.feed_key(rt.lua(), &mut d, v, "<cr>", None).unwrap();
+        assert_eq!(view_text(&rt, v), "Z");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+    }
+
+    #[tokio::test]
+    async fn command_line_passes_args() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("rec", function(ctx) RARGS = table.concat(ctx.args, ",") end)"#,
+        );
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, ":");
+        // `rec a b` — space keys separate the args.
+        for ch in ["r", "e", "c", " ", "a", " ", "b"] {
+            key(&mut r, &rt, &mut d, v, ch);
+        }
+        r.feed_key(rt.lua(), &mut d, v, "<cr>", None).unwrap();
+        assert_eq!(rt.eval::<String>("RARGS").unwrap(), "a,b");
+    }
+
+    #[tokio::test]
+    async fn command_line_escape_cancels() {
+        let (rt, mut d, mut r, v) = setup();
+        // A command that would mutate the buffer if it ever ran.
+        runtime_define(
+            &rt,
+            r#"iota.command.define("boom", function(ctx) ctx.view:insert("!") end)"#,
+        );
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, ":");
+        for ch in ["b", "o", "o", "m"] {
+            key(&mut r, &rt, &mut d, v, ch);
+        }
+        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+        assert_eq!(view_text(&rt, v), ""); // command never ran
+    }
+
+    #[tokio::test]
+    async fn command_line_backspace_edits_the_line() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("go", function(ctx) ctx.view:insert("Z") end)"#,
+        );
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, ":");
+        for ch in ["g", "o", "x"] {
+            key(&mut r, &rt, &mut d, v, ch);
+        }
+        r.feed_key(rt.lua(), &mut d, v, "<bs>", None).unwrap(); // drop the typo 'x'
+        r.feed_key(rt.lua(), &mut d, v, "<cr>", None).unwrap();
+        // Without the correction the line would be "gox" (unknown) and nothing runs.
+        assert_eq!(view_text(&rt, v), "Z");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+    }
+
+    #[tokio::test]
+    async fn backspace_on_empty_command_line_cancels() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, ":");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "command-line");
+        r.feed_key(rt.lua(), &mut d, v, "<bs>", None).unwrap();
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+    }
+
+    #[tokio::test]
+    async fn unknown_command_reports_a_message() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, ":");
+        for ch in ["n", "o", "p", "e"] {
+            key(&mut r, &rt, &mut d, v, ch);
+        }
+        r.feed_key(rt.lua(), &mut d, v, "<cr>", None).unwrap(); // no panic, no raise
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+        let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
+        let msg = effects
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                ui::UiEffect::Message(m) => Some(m.clone()),
+                ui::UiEffect::Status(_) => None,
+            })
+            .unwrap();
+        assert!(msg.contains("unknown command"), "got: {msg}");
+        assert!(msg.contains("nope"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn committed_text_appends_to_the_command_line() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("cap", function(ctx) CAPARGS = table.concat(ctx.args, ",") end)"#,
+        );
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, ":");
+        // A committed batch (with a space) accumulates into the line, not the buffer.
+        r.feed_text(rt.lua(), &mut d, v, "cap one two").unwrap();
+        assert_eq!(view_text(&rt, v), "");
+        r.feed_key(rt.lua(), &mut d, v, "<cr>", None).unwrap();
+        assert_eq!(rt.eval::<String>("CAPARGS").unwrap(), "one,two");
     }
 }

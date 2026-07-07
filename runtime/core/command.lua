@@ -12,6 +12,21 @@ function iota.command.define(name, fn)
   iota.command.__defs[name] = fn
 end
 
+-- Look up and run a registered command by name, mirroring the Rust
+-- `feed_command` convention: `args` (an array of strings) becomes `ctx.args`.
+-- An unknown name reports a message and returns rather than raising, so a
+-- mistyped command (e.g. from the `:` prompt) cannot crash the editor
+-- (CLAUDE.md decision 12).
+function iota.command.run(ctx, name, args)
+  local fn = iota.command.__defs[name]
+  if fn == nil then
+    iota.message("unknown command: " .. tostring(name))
+    return
+  end
+  ctx.args = args
+  return fn(ctx)
+end
+
 iota.async = iota.async or {}
 function iota.async.sleep(ms)
   return coroutine.yield({ __effect = "sleep", ms = ms })

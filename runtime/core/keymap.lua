@@ -65,7 +65,16 @@ end
 -- Committed text bypasses key resolution and self-inserts as one batch (§3).
 -- It is a self-insert, so it coalesces into the pending undo group like the
 -- insert-state fallback does (DESIGN §7, decision 16).
+--
+-- A state may intercept committed text with a `commit` handler (§9.7): the
+-- `command-line` state routes it to its line accumulator rather than the
+-- buffer, so pasted/committed text edits the prompt, not the document.
 function iota.keymap.commit_text(ctx)
+  local state = iota.state.__defs[ctx.state]
+  if state and type(state.commit) == "function" then
+    state.commit(ctx)
+    return
+  end
   if ctx.text and #ctx.text > 0 then
     ctx.view:insert(ctx.text, { coalesce = true })
   end

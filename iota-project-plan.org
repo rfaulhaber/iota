@@ -338,9 +338,44 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     disk), and =f,=;=;=;=,= walks the caret =1→3→5→3= across commas. v1 gaps:
     =df<esc>= leaves the operator pending (a general capture/op-pending seam
     quirk), and no sneak-style multi-char finds.
-25. NEXT: the socket transport (Phase 4 pull-forward), or another Phase 6
-    pull-forward (injections), or further Phase 2 depth (the command prompt =:=,
-    now the last big §8 gap before the vim package feels complete).
+25. [DONE 2026-07-07] Phase 2 depth — command prompt (keymap Slice D-8;
+    design: =docs/keymap-state-mode.md= §9.7). A minimal =:=-command line: type
+    =:name args=, edit the line (append/backspace), dispatch it against the
+    =iota.command= registry. The *decision* was to make the command line an
+    ordinary editor *state* whose keystrokes accumulate a Lua-side string echoed
+    to the status area — not a =ServerRequest::Prompt= round-trip (that would put
+    line editing on the client and invert "semantics live on the server"; it
+    stays reserved for genuinely server-initiated prompts). *Neutral core:* a new
+    =runtime/core/commandline.lua= defines a =command-line= state with *no
+    count/register rules* (every key is literal text) — its =fallback= appends
+    printables and its =commit= handler appends committed/pasted batches to a
+    per-view line, =<cr>=/=<enter>= submit, =<esc>= cancels, =<bs>= drops the
+    last UTF-8 scalar (cancels on an empty line); plus =iota.commandline.enter=
+    (records the resting state, switches state, echoes the prefix) and a small
+    =iota.command.run= helper in =core/command.lua= (sets =ctx.args=, looks up
+    =__defs[name]=; unknown → =iota.message= an error, *no raise*, mirroring the
+    Rust =feed_command=). *One neutral generalization:* =iota.keymap.commit_text=
+    now checks the active state for a =commit= handler before self-inserting, so
+    committed text edits the prompt rather than the buffer (and composes with the
+    vim package's own =commit_text= wrapper). *vim policy* (=runtime/vim=): the
+    =:= binding in =normal=, and =w=/=write= ex-aliases over =save=. *Load-order
+    gotcha handled:* =command.lua= loads before =keymap.lua= (=iota.state= absent
+    then), so =iota.command.run= lives in =command.lua= but the state + entry
+    helper live in the new file, loaded in the Rust =install= right *after*
+    =CORE_KEYMAP=. Enter tokenizes as =<cr>= (§3, verified in =iota-server=), not
+    =<enter>= — both are bound; tests feed =<cr>= to mirror the live path. 8 new
+    tests (=iota-lua/keymap.rs=). Live smoke over the debug client: =:key :=
+    enters, a plain line =w <path>= appends, =:enter= runs =save= and writes the
+    file (=hello= on disk); =:set-language rust= colours the buffer; =:nope=
+    reports "unknown command: nope" with no crash. v1 gaps: =:q=/quit (no
+    server-side lifecycle command yet), ex ranges (=:%s=), history/completion,
+    and in-line cursor editing (left/right within the line — append/backspace
+    only); arrow/=C-s= keys in the command line still fall through to the base
+    map (a corollary of the no-inline-editing gap).
+26. NEXT: the socket transport (Phase 4 pull-forward), or another Phase 6
+    pull-forward (tree-sitter injections), or any remaining Phase 2 depth —
+    the command prompt was the last big §8 Lua gap; the vim package now covers
+    the core modal vocabulary.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
