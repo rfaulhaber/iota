@@ -159,10 +159,12 @@ impl InputRouter {
         // special multi-char token (`<esc>`, …) aborts. Checked first, so the
         // argument key is taken literally — even `"` or a digit.
         let captured = self.pending.get_mut(&view).and_then(|pending| {
-            pending
-                .awaiting_arg
-                .take()
-                .map(|run| (run, combine_counts(pending.count_before_register, pending.count)))
+            pending.awaiting_arg.take().map(|run| {
+                (
+                    run,
+                    combine_counts(pending.count_before_register, pending.count),
+                )
+            })
         });
         if let Some((run, count)) = captured {
             self.pending.remove(&view);
@@ -2534,7 +2536,8 @@ mod tests {
         // `3"a2dd` = 6 lines into register a (vim multiplies the counts on
         // either side of the prefix; §9.4). The engine fix lives in the router.
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "a\nb\nc\nd\ne\nf\ng").unwrap();
+        r.feed_text(rt.lua(), &mut d, v, "a\nb\nc\nd\ne\nf\ng")
+            .unwrap();
         set_state(&rt, v, "normal");
         for _ in 0..6 {
             key(&mut r, &rt, &mut d, v, "k"); // caret to the first line
@@ -2612,7 +2615,8 @@ mod tests {
     #[tokio::test]
     async fn uppercase_register_appends() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "alpha beta gamma").unwrap();
+        r.feed_text(rt.lua(), &mut d, v, "alpha beta gamma")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         for t in ["\"", "a", "y", "w"] {
@@ -2698,7 +2702,8 @@ mod tests {
     #[tokio::test]
     async fn line_mark_jumps_to_first_non_blank() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "one\n    indented").unwrap();
+        r.feed_text(rt.lua(), &mut d, v, "one\n    indented")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0"); // on the indented line, at its start (byte 4)
         key(&mut r, &rt, &mut d, v, "m");
