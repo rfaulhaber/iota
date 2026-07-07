@@ -132,7 +132,10 @@ end
 iota.textobject.define("af", fn_object(false))
 iota.textobject.define("if", fn_object(true))
 
--- ── Registers: yank / cut grab, paste (multiple-cursor-semantics.md MC-5) ────
+-- ── Registers: the vim register model (keymap-state-mode.md §9.4) ────────────
+-- The store (`iota.register`) is neutral core; everything here is vim policy —
+-- the special registers (black hole `"_`, numbered `"0`/`"1`-`"9`, small-delete
+-- `"-`, uppercase append `"A`-`"Z`) and the unnamed-register mirroring rule.
 
 -- Block-shaped registers (keymap §9.3): a block yank/cut stores one slot per
 -- row through the neutral store like any multi-cursor grab; its *shape* is a
@@ -140,25 +143,97 @@ iota.textobject.define("if", fn_object(true))
 -- every write, so a later non-block grab clears the flag.
 local block_regs = {}  -- register name -> true when its last write was a block
 
--- Gather each cursor's region text into the selected register (`ctx.register`,
--- the `"x` prefix; default `"`), normalizing a line-wise grab to bare line
--- content so paste can re-add newlines. A named grab also mirrors into `"` —
--- vim's rule that the unnamed register always holds the last yank/cut.
-local function collect_register(ctx, regions)
+local function is_upper(name)  -- an append target `"A`-`"Z`
+  return name and #name == 1 and name >= "A" and name <= "Z"
+end
+
+-- Concatenate an existing grab with a new one slot-wise (uppercase append). A
+-- linewise component makes the whole result linewise and joins with a newline;
+-- an empty side is skipped so appending to an empty register is a plain set.
+local function append_slots(old, old_line, new, new_line)
+  local linewise = old_line or new_line
+  local sep = linewise and "\n" or ""
+  local out = {}
+  for i = 1, math.max(#old, #new) do
+    local a, b = old[i] or "", new[i] or ""
+    if #a == 0 then out[i] = b
+    elseif #b == 0 then out[i] = a
+    else out[i] = a .. sep .. b end
+  end
+  return out, linewise
+end
+
+-- Write into register `name`, honoring the black hole (`"_`, discards) and
+-- uppercase append (`"A` → append to `"a`). The block-shape sidecar rides along.
+local function write_register(name, slots, linewise, blockwise)
+  if name == "_" then return end
+  if is_upper(name) then
+    local low = name:lower()
+    local old, old_line = iota.register.get(low)
+    if old then slots, linewise = append_slots(old, old_line, slots, linewise) end
+    name = low
+  end
+  iota.register.set(name, slots, linewise)
+  block_regs[name] = blockwise
+end
+
+-- Shift the delete ring `"9`←`"8`←…←`"1` (oldest drops) and land the new cut in
+-- `"1`. Iterating high→low reads each source before it is overwritten.
+local function shift_delete_ring(slots, linewise, blockwise)
+  for i = 9, 2, -1 do
+    local src, dst = tostring(i - 1), tostring(i)
+    local s, lw = iota.register.get(src)
+    if s then iota.register.set(dst, s, lw); block_regs[dst] = block_regs[src] end
+  end
+  iota.register.set("1", slots, linewise)
+  block_regs["1"] = blockwise
+end
+
+-- Store a *cut* (delete / change / `x`) per vim's rules. A named target skips
+-- the numbered registers (`:help quote1`); otherwise linewise/multi-line cuts
+-- shift the ring and small (charwise, single-line) cuts go to `"-`. The unnamed
+-- register always mirrors, except the black hole.
+local function store_cut(name, slots, linewise, blockwise, multiline)
+  local named = name and name ~= '"'
+  if named then
+    write_register(name, slots, linewise, blockwise)
+    if name == "_" then return end
+  end
+  write_register('"', slots, linewise, blockwise)
+  if not named then
+    if linewise or multiline then shift_delete_ring(slots, linewise, blockwise)
+    else write_register("-", slots, linewise, blockwise) end
+  end
+end
+
+-- Store a *yank* per vim's rules: the unnamed register mirrors, and — unless a
+-- register was named (`:help quote0`) — `"0` holds the last yank.
+local function store_yank(name, slots, linewise, blockwise)
+  local named = name and name ~= '"'
+  if named then
+    write_register(name, slots, linewise, blockwise)
+    if name == "_" then return end
+  end
+  write_register('"', slots, linewise, blockwise)
+  if not named then write_register("0", slots, linewise, blockwise) end
+end
+
+-- Gather each cursor's region text and route it into registers. `is_cut`
+-- distinguishes delete/change (fills the numbered ring / small-delete) from
+-- yank (fills `"0`); a linewise grab is normalized to bare line content so
+-- paste can re-add newlines.
+local function collect_register(ctx, regions, is_cut)
   local linewise = regions[1] and regions[1].linewise or false
   local blockwise = regions[1] and regions[1].blockwise or nil
-  local slots = {}
+  local slots, multiline = {}, blockwise ~= nil
   for i, r in ipairs(regions) do
     local s = ctx.buffer:slice(r.from, r.to)
     if linewise then s = (s:gsub("^\n", "")):gsub("\n$", "") end
+    if s:find("\n") then multiline = true end
     slots[i] = s
   end
-  if ctx.register and ctx.register ~= '"' then
-    iota.register.set(ctx.register, slots, linewise)
-    block_regs[ctx.register] = blockwise
-  end
-  iota.register.set('"', slots, linewise)
-  block_regs['"'] = blockwise
+  if is_cut then store_cut(ctx.register, slots, linewise, blockwise, multiline)
+  else store_yank(ctx.register, slots, linewise, blockwise) end
 end
 
 local function delete_edits(region)
@@ -167,11 +242,15 @@ local function delete_edits(region)
 end
 
 -- ── Operators ───────────────────────────────────────────────────────────────
--- delete/change also fill the register (vim's "delete is cut").
+-- delete/change fill the register as cuts (vim's "delete is cut"); yank fills it
+-- as a yank. The `collect` hook closes over which, so the register policy above
+-- sees the distinction the operator name would otherwise carry.
+local function cut_collect(ctx, regions) collect_register(ctx, regions, true) end
+local function yank_collect(ctx, regions) collect_register(ctx, regions, false) end
 
-iota.operator.define("delete", { after = "normal", collect = collect_register, apply = delete_edits })
-iota.operator.define("change", { after = "insert", collect = collect_register, apply = delete_edits })
-iota.operator.define("yank",   { after = "normal", collect = collect_register, apply = function() return {} end })
+iota.operator.define("delete", { after = "normal", collect = cut_collect, apply = delete_edits })
+iota.operator.define("change", { after = "insert", collect = cut_collect, apply = delete_edits })
+iota.operator.define("yank",   { after = "normal", collect = yank_collect, apply = function() return {} end })
 
 -- The char-boundary-snapped byte offset of (line, col), clamped to the row.
 local function row_pos(buf, line, col)
@@ -221,9 +300,17 @@ end
 -- the caret. A block-shaped register rebuilds its rectangle instead.
 function iota.op.paste(ctx, after)
   local name = ctx.register or '"'
-  local slots, linewise = iota.register.get(name)
+  local slots, linewise, blockwise
+  if name == "%" then
+    -- Read-only filename register: computed on demand, never stored.
+    local path = ctx.buffer:file_path()
+    slots, linewise = path and { path } or {}, false
+  else
+    slots, linewise = iota.register.get(name)
+    blockwise = block_regs[name]
+  end
   if not slots or #slots == 0 then return end
-  if block_regs[name] then return block_paste(ctx, slots, after) end
+  if blockwise then return block_paste(ctx, slots, after) end
   local cursors = ctx.view:cursors()
   local edits, carets = {}, {}
   for i, cur in ipairs(cursors) do
@@ -242,9 +329,13 @@ function iota.op.paste(ctx, after)
         edits[#edits + 1] = { op = "insert", at = at, text = text .. "\n" }
         carets[i] = at
       else
+        -- Last line: append below it. The caret is a *pre-edit* coordinate
+        -- (`apply_operator` positions carets before applying edits), so it must
+        -- be `at` (end of buffer), not `at + 1` — which only exists once the
+        -- pasted "\n" lands and would be out of bounds pre-edit.
         local at = ctx.buffer:len_bytes()
         edits[#edits + 1] = { op = "insert", at = at, text = "\n" .. text }
-        carets[i] = at + 1
+        carets[i] = at
       end
     else
       local at = after and (ctx.buffer:next_boundary(cur.head) or cur.head) or cur.head
@@ -318,6 +409,9 @@ local function finish_insert(ctx)
   local r = insert_rec[vid]
   if not r or replaying[vid] then return end
   insert_rec[vid] = nil
+  -- The read-only `".` register holds the last inserted text (§9.4), even if
+  -- caret motion made the session non-repeatable for `.`.
+  if #r.text > 0 then iota.register.set(".", { r.text }, false) end
   local text = (not r.dirty) and r.text or ""
   local prefix = r.prefix
   if not prefix and #text == 0 then return end
@@ -395,10 +489,20 @@ local function rec_linewise(ctx)
 end
 
 -- Single-shot changes (record their own effect). A counted `x` groups its
--- per-char deletes into one undo node, both live and on replay.
+-- per-char deletes into one undo node, both live and on replay. `x` also fills
+-- the register as a small delete (vim: `xp` transposes), grabbing the doomed
+-- chars per cursor before deleting; a prefix register on `x` (or `.`) targets it.
 local function rec_x(ctx)
   local count = ctx.count or 1
+  local reg = ctx.register
   local function run(c)
+    local slots = {}
+    for i, cur in ipairs(c.view:cursors()) do
+      local to = cur.head
+      for _ = 1, count do to = c.buffer:next_boundary(to) or to end
+      slots[i] = c.buffer:slice(cur.head, to)
+    end
+    store_cut(c.register or reg, slots, false, nil, false)
     c.view:begin_undo_group()
     for _ = 1, count do c.view:delete_forward() end
     c.view:end_undo_group()

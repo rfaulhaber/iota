@@ -75,6 +75,11 @@ struct Pending {
     tokens: Vec<String>,
     texts: Vec<Option<String>>,
     count: Option<u32>,
+    /// A count accumulated *before* the register prefix (`3"a2dd`). vim
+    /// multiplies the counts on either side of `"reg`; it is stashed here when
+    /// the register name is delivered so later digits accumulate fresh in
+    /// `count`, and the two multiply at dispatch (§9.4).
+    count_before_register: Option<u32>,
     register: Option<String>,
     /// Set between `"` and the register-name key that follows it.
     awaiting_register: bool,
@@ -86,8 +91,19 @@ impl Pending {
     fn is_idle(&self) -> bool {
         self.tokens.is_empty()
             && self.count.is_none()
+            && self.count_before_register.is_none()
             && self.register.is_none()
             && !self.awaiting_register
+    }
+}
+
+/// Multiply the counts on either side of a register prefix (§9.4). Absent
+/// factors are 1, but if *both* are absent the result stays `None` so
+/// "no count was given" remains distinguishable from an explicit `1`.
+fn combine_counts(before: Option<u32>, after: Option<u32>) -> Option<u32> {
+    match (before, after) {
+        (None, None) => None,
+        (a, b) => Some(a.unwrap_or(1).saturating_mul(b.unwrap_or(1))),
     }
 }
 
@@ -144,6 +160,9 @@ impl InputRouter {
                 pending.awaiting_register = false;
                 if token.chars().count() == 1 {
                     pending.register = Some(token.to_owned());
+                    // A count typed before `"reg` multiplies with one typed
+                    // after it (§9.4): stash it and let later digits start fresh.
+                    pending.count_before_register = pending.count.take();
                 } else {
                     self.pending.remove(&view);
                 }
@@ -176,7 +195,7 @@ impl InputRouter {
             pending.texts.push(text.map(str::to_owned));
             (
                 pending.tokens.clone(),
-                pending.count,
+                combine_counts(pending.count_before_register, pending.count),
                 pending.register.clone(),
             )
         };
@@ -287,7 +306,7 @@ impl InputRouter {
             return Ok(());
         };
         let tokens = pending.tokens.clone();
-        let count = pending.count;
+        let count = combine_counts(pending.count_before_register, pending.count);
         let register = pending.register.clone();
         let last_token = tokens.last().cloned();
         let last_text = pending.texts.last().cloned().flatten();
@@ -2458,5 +2477,153 @@ mod tests {
             })
             .unwrap();
         assert!(status.contains("level 1"), "got: {status}");
+    }
+
+    // ── Register model (Slice D-6a, keymap-state-mode.md §9.4) ─────────
+
+    /// First slot of a register, or "" if empty/absent.
+    fn reg(rt: &LuaRuntime, name: &str) -> String {
+        rt.eval::<String>(&format!(
+            "local s = iota.register.get({name:?}); return (s and s[1]) or \"\""
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn count_multiplies_around_the_register_prefix() {
+        // `3"a2dd` = 6 lines into register a (vim multiplies the counts on
+        // either side of the prefix; §9.4). The engine fix lives in the router.
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "a\nb\nc\nd\ne\nf\ng").unwrap();
+        set_state(&rt, v, "normal");
+        for _ in 0..6 {
+            key(&mut r, &rt, &mut d, v, "k"); // caret to the first line
+        }
+        for t in ["3", "\"", "a", "2", "d", "d"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        assert_eq!(view_text(&rt, v), "g"); // six of seven lines gone
+        for t in ["\"", "a", "p"] {
+            key(&mut r, &rt, &mut d, v, t); // register a holds the six lines
+        }
+        assert_eq!(view_text(&rt, v), "g\na\nb\nc\nd\ne\nf");
+    }
+
+    #[tokio::test]
+    async fn black_hole_register_discards_and_preserves_the_unnamed() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "alpha beta").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "y");
+        key(&mut r, &rt, &mut d, v, "w"); // unnamed holds "alpha "
+        for t in ["\"", "_", "d", "w"] {
+            key(&mut r, &rt, &mut d, v, t); // delete into the black hole
+        }
+        assert_eq!(view_text(&rt, v), "beta");
+        key(&mut r, &rt, &mut d, v, "p"); // unnamed is still "alpha ", not "alpha "
+        assert_eq!(view_text(&rt, v), "balpha eta");
+        assert_eq!(reg(&rt, "_"), ""); // the black hole never holds anything
+    }
+
+    #[tokio::test]
+    async fn deletes_shift_the_numbered_ring() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "one\ntwo\nthree").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "k");
+        key(&mut r, &rt, &mut d, v, "k"); // caret to line 0
+        for _ in 0..3 {
+            key(&mut r, &rt, &mut d, v, "d");
+            key(&mut r, &rt, &mut d, v, "d"); // dd three times: one, two, three
+        }
+        assert_eq!(reg(&rt, "1"), "three"); // newest delete
+        assert_eq!(reg(&rt, "2"), "two");
+        assert_eq!(reg(&rt, "3"), "one"); // oldest, shifted up the ring
+    }
+
+    #[tokio::test]
+    async fn small_delete_uses_the_dash_register_not_the_ring() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "hello world").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "w"); // charwise, single line → small delete
+        assert_eq!(reg(&rt, "-"), "hello ");
+        assert_eq!(reg(&rt, "1"), ""); // the ring stays untouched
+        assert_eq!(reg(&rt, "\""), "hello "); // unnamed still mirrors
+    }
+
+    #[tokio::test]
+    async fn yank_fills_register_zero_and_survives_a_later_delete() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "alpha beta").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "y");
+        key(&mut r, &rt, &mut d, v, "w"); // "0 = "alpha "
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "w"); // a delete does not touch "0
+        assert_eq!(reg(&rt, "0"), "alpha ");
+        assert_eq!(reg(&rt, "\""), "alpha "); // unnamed followed the delete's text
+    }
+
+    #[tokio::test]
+    async fn uppercase_register_appends() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "alpha beta gamma").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        for t in ["\"", "a", "y", "w"] {
+            key(&mut r, &rt, &mut d, v, t); // "a = "alpha "
+        }
+        key(&mut r, &rt, &mut d, v, "w"); // caret to "beta"
+        for t in ["\"", "A", "y", "w"] {
+            key(&mut r, &rt, &mut d, v, t); // "A appends "beta "
+        }
+        assert_eq!(reg(&rt, "a"), "alpha beta ");
+    }
+
+    #[tokio::test]
+    async fn x_fills_the_register_so_xp_transposes() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "x"); // delete 'a' into the register
+        assert_eq!(view_text(&rt, v), "bc");
+        key(&mut r, &rt, &mut d, v, "p"); // paste it after 'b'
+        assert_eq!(view_text(&rt, v), "bac");
+        assert_eq!(reg(&rt, "-"), "a"); // x is a small delete
+    }
+
+    #[tokio::test]
+    async fn last_insert_register_holds_the_typed_text() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "i"); // open an insert session
+        key(&mut r, &rt, &mut d, v, "h");
+        key(&mut r, &rt, &mut d, v, "i");
+        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        assert_eq!(reg(&rt, "."), "hi");
+    }
+
+    #[tokio::test]
+    async fn filename_register_pastes_the_buffer_path() {
+        let (rt, mut d, mut r, v) = setup();
+        {
+            let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+            let bid = editor.view(v).unwrap().buffer_id();
+            editor
+                .buffer_mut(bid)
+                .unwrap()
+                .set_file_path(Some("/tmp/foo.rs".into()));
+        }
+        set_state(&rt, v, "normal");
+        for t in ["\"", "%", "p"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        assert_eq!(view_text(&rt, v), "/tmp/foo.rs");
     }
 }

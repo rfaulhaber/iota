@@ -420,6 +420,57 @@ Out of scope for v1 (documented gaps): `I`/`A` block insert/append, `o`
 corner swap, ragged `$` blocks, paste space-padding, `v`↔`C-v` mode
 switching, and a count on `C-v` itself.
 
+### 9.4 Special registers and count-multiplication (Slice D-6a design)
+
+D-4 gave the vim package register *selection* (`"a`) but left the register set
+shallow: every write replaced its target, only the named and unnamed registers
+existed, and `3"a2dd` mis-read its count. This slice completes the vim register
+*model*. All of it is policy in `runtime/vim` except one engine fix, honoring
+"the store is neutral core; which key writes which register is package policy"
+(§13.2).
+
+**The one engine change — count-multiplication (`3"a2dd`).** Counts on either
+side of the register prefix multiply in vim (`3"a2dd` = 6 lines into `a`); the
+§6 as-built concatenated them (reading `32`). Counts live in the router's
+per-view pending state, so this is a Rust fix: when the register name is
+delivered, the accumulated count is moved aside into
+`count_before_register`, and later digits accumulate fresh; at dispatch the
+effective `ctx.count` is their product (each absent factor treated as 1, both
+absent → `nil`, so "no count given" is still distinguishable). This is neutral:
+any package using `register = "prefix"` gets vim's count grammar, and a package
+that never selects registers never triggers it.
+
+**The vim register model (policy).** `collect`/paste consult a small policy
+layer keyed on the register name:
+
+- **Black hole `"_`** — writes are discarded and do *not* mirror into `"`;
+  reads yield nothing. The one register whose whole point is to edit without
+  disturbing the others.
+- **Numbered registers.** `"0` holds the last *yank* only. `"1`–`"9` are a
+  ring of the last nine *deletes/changes*: a linewise or multi-line delete
+  shifts `"1`→`"2`→…→`"9` (the oldest drops) and lands in `"1`. A small
+  (charwise, single-line) delete instead goes to the **small-delete register
+  `"-`**, not the ring — vim's rule that intra-line deletes don't pollute the
+  delete history.
+- **Uppercase append `"A`–`"Z`** (the D-4 gap) — writing to an uppercase name
+  *appends* to the lowercase register rather than replacing it. Append is
+  slot-wise across the multi-cursor slots; a linewise component makes the
+  result linewise and joins with a newline. Done in Lua as read-concat-write
+  (no engine primitive — string concatenation is not something the neutral
+  store needs to own).
+- **Read-only `"%`** (buffer file path, via `buffer:file_path()`) and **`".`**
+  (the text of the last insert, captured off the existing `.`-repeat insert
+  record) — paste-only sources.
+
+The unnamed-register mirroring rule (a named grab also fills `"`) stays from
+D-4; `"0`/ring/small-delete writes happen *in addition to* `"` on every
+delete/yank, so bare `p` after `dd` still pastes the last delete. Out of scope
+(documented v1 gaps): `":`/`"/`/`"=`/`"#`/`"*`/`"+` (no command line, search,
+expression eval, alternate file, or clipboard mediation yet — the clipboard
+registers wait on the Phase 4 `ClipboardRead`/`ClipboardWrite` protocol
+requests), and count-multiplication interacting with an *appended* count on the
+motion beyond the single product (`3"a2d3w` corner).
+
 ## 10. Modes (§8.3)
 
 `iota.mode.define(name, { category, activate, settings, keybindings, hooks })`.
@@ -659,7 +710,7 @@ defaults?*
 | column / block edit | `C-v` | `C-x r` rectangles | multi-cursor native | neutral `block_selections` decomposer (core cursors) — a block *is* a cursor set; the visual-block state machine is vim policy | ✅ (D-5) |
 | numeric argument | digits | `C-u` | digits | per-state digit count (`count="prefix"`, opt-in); `C-u` is a package command over per-view state | ✅ overridable |
 | prefix timeout | flush on expiry | **never** | — | per-state `timeout = <ms> | false` | ✅ (fixed) |
-| registers | `"x` | kill-ring / `C-x r` | `"x` | store: neutral core (C-2); selection: per-state `register = "prefix"` rule → `ctx.register`, meaning is package policy | ✅ (D-4) |
+| registers | `"x` + special (`"_`/`"0`/`"1-9`/`"-`/`"A`) | kill-ring / `C-x r` | `"x` | store: neutral core (C-2); selection: per-state `register = "prefix"` rule → `ctx.register`; the *special-register model* (black hole, numbered ring, small-delete, uppercase append) is package policy over the store; only count-multiplication is engine | ✅ (D-4, D-6a) |
 | cancel / quit | `<esc>` | `C-g` | `<esc>` | needs an engine "reset pending" the cancel key binds | ⚠️ tracked |
 | repeat | `.` | — | — | `replay(ctx)` closure, replayed per current cursor; entirely in the vim package | ✅ (C-3b) |
 | commands | `:` | `M-x` | `:` | `iota.command` registry + dispatch | ✅ |
