@@ -32,11 +32,25 @@ iota.command.define("shutdown", function() iota.shutdown() end)
 -- bad path) reports via the message area and leaves the buffer and caret alone.
 iota.command.define("edit", function(ctx)
   local path = ctx.args and ctx.args[1]
+  -- Bare `:e` (no path): ask the client (P4-23). The prompt yields, so the
+  -- command demotes and resumes with the answer; a nil answer (declined or
+  -- cancelled) aborts without touching the buffer.
+  if path == nil then
+    path = iota.prompt("File: ")
+    if path == nil then
+      iota.message("edit: cancelled")
+      return
+    end
+  end
   local status, err = ctx.view:edit(path)
   if err then
     iota.message(err)
     return
   end
+  -- The load replaced the buffer wholesale. On the demoted (prompt) path a
+  -- staleness guard is active, so accept the new version before the positional
+  -- caret reset below (a no-op on the synchronous `:e <path>` path).
+  ctx.buffer:sync()
   ctx.view:collapse_cursors()
   ctx.view:apply_operator({}, { 0 })
   iota.status(status)

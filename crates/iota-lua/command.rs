@@ -31,6 +31,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use iota_core::buffer::BufferId;
 use mlua::{Function, Lua, MultiValue, Table, Thread, ThreadStatus, Value};
 
+use crate::client_request::{self, ClientRequestEffect};
 use crate::scheduler::{JobId, Scheduler};
 use crate::stale::{self, StaleGuard};
 use crate::task::JobError;
@@ -77,12 +78,16 @@ struct Resumption {
     value: ResumeValue,
 }
 
-/// A parked command: its coroutine, the background job feeding it, and the
-/// buffer versions it had acknowledged when it parked (DESIGN §4.2 — these
+/// A parked command: its coroutine, the background job feeding it (if any), and
+/// the buffer versions it had acknowledged when it parked (DESIGN §4.2 — these
 /// become the [`StaleGuard`] for its next resumed segment).
+///
+/// `job` is `None` for a command parked on a *server-initiated request* (P4-21):
+/// a prompt or clipboard read has no tokio job to cancel — it is resolved by a
+/// wire `Response`, not a background future.
 struct Parked {
     thread: Thread,
-    job: JobId,
+    job: Option<JobId>,
     observed: HashMap<BufferId, u64>,
 }
 
@@ -164,11 +169,15 @@ impl Dispatcher {
     }
 
     /// Cancel a parked command: drop its coroutine (it is simply never resumed)
-    /// and signal its background job to stop (DESIGN §4.2 cancellation).
+    /// and signal its background job to stop (DESIGN §4.2 cancellation). A
+    /// command parked on a client request (P4-21) has no job to cancel; a late
+    /// `Response` then resolves a dead id and is dropped by [`resume`].
     pub fn cancel(&mut self, id: CommandId) -> bool {
         match self.parked.remove(&id) {
             Some(parked) => {
-                self.scheduler.cancel(parked.job);
+                if let Some(job) = parked.job {
+                    self.scheduler.cancel(job);
+                }
                 true
             }
             None => false,
@@ -178,8 +187,25 @@ impl Dispatcher {
     /// Cancel every parked command (the `C-g` sweep).
     pub fn cancel_all(&mut self) {
         for (_, parked) in self.parked.drain() {
-            self.scheduler.cancel(parked.job);
+            if let Some(job) = parked.job {
+                self.scheduler.cancel(job);
+            }
         }
+    }
+
+    /// Resolve a command parked on a server-initiated request (P4-21): feed the
+    /// client's answer back over the resumption channel so the next
+    /// [`pump`](Dispatcher::pump) resumes it. `None` resumes the command with
+    /// `nil` (a declined prompt or absent clipboard); `Some(text)` with the
+    /// string. A resolve for a cancelled id sends harmlessly — [`resume`] drops
+    /// it under the existing stale-resumption rule. The send failing (channel
+    /// gone) is ignored, matching the background-effect path.
+    pub fn resolve(&self, id: CommandId, value: Option<String>) {
+        let value = match value {
+            None => ResumeValue::Unit,
+            Some(text) => ResumeValue::Text(text),
+        };
+        let _ = self.resume_tx.send(Resumption { id, value });
     }
 
     // ── Internals ────────────────────────────────────────────────────
@@ -240,9 +266,18 @@ impl Dispatcher {
         driven.map(|_| ())
     }
 
-    /// Interpret a yielded effect table and spawn the Rust work that will
-    /// eventually resume command `id`.
-    fn spawn_effect(&self, _lua: &Lua, id: CommandId, effect: &Value) -> mlua::Result<JobId> {
+    /// Interpret a yielded effect table. A background effect (`sleep`, `echo`)
+    /// spawns a Rust job that eventually resumes command `id` and returns its
+    /// [`JobId`]. A server-initiated request (`prompt`, `clipboard_read`, P4-21)
+    /// spawns *no* job: it records a [`ClientRequestEffect`] tagged with `id`
+    /// for the server to relay, and is resumed later by [`resolve`] over the wire
+    /// — so it returns `None`.
+    fn spawn_effect(
+        &self,
+        lua: &Lua,
+        id: CommandId,
+        effect: &Value,
+    ) -> mlua::Result<Option<JobId>> {
         let table = effect
             .as_table()
             .ok_or_else(|| mlua::Error::external("async effect must be a table"))?;
@@ -252,7 +287,7 @@ impl Dispatcher {
         let job = match kind.as_str() {
             "sleep" => {
                 let ms: u64 = table.get("ms")?;
-                self.scheduler.spawn(move |cancel| async move {
+                Some(self.scheduler.spawn(move |cancel| async move {
                     tokio::select! {
                         () = cancel.cancelled() => {}
                         () = tokio::time::sleep(Duration::from_millis(ms)) => {
@@ -260,17 +295,41 @@ impl Dispatcher {
                         }
                     }
                     Ok::<(), JobError>(())
-                })
+                }))
             }
             "echo" => {
                 let text: String = table.get("text")?;
-                self.scheduler.spawn(move |_cancel| async move {
+                Some(self.scheduler.spawn(move |_cancel| async move {
                     let _ = tx.send(Resumption {
                         id,
                         value: ResumeValue::Text(text),
                     });
                     Ok::<(), JobError>(())
-                })
+                }))
+            }
+            "prompt" => {
+                let message: String = table.get("message")?;
+                let default: Option<String> = table.get("default")?;
+                client_request::push(
+                    lua,
+                    ClientRequestEffect::Prompt {
+                        message,
+                        default,
+                        command: id,
+                    },
+                )?;
+                None
+            }
+            "clipboard_read" => {
+                let register: Option<String> = table.get("register")?;
+                client_request::push(
+                    lua,
+                    ClientRequestEffect::ClipboardRead {
+                        register,
+                        command: id,
+                    },
+                )?;
+                None
             }
             other => {
                 return Err(mlua::Error::external(format!(
@@ -303,6 +362,7 @@ mod tests {
     use tokio::runtime::Handle;
 
     use super::*;
+    use crate::client_request::{ClientRequestEffect, ClientRequests};
     use crate::runtime::LuaRuntime;
     use crate::scheduler::Scheduler;
 
@@ -311,6 +371,10 @@ mod tests {
         let scheduler = Arc::new(Scheduler::new(Handle::current()));
         let dispatcher = Dispatcher::new(scheduler);
         dispatcher.install(runtime.lua()).unwrap();
+        // The client-request queue (and `iota.clipboard.write`) normally installs
+        // in `keymap::install`; the command tests exercise the dispatcher alone,
+        // so install it directly for the prompt/clipboard effects (P4-21/P4-22).
+        crate::client_request::install(runtime.lua()).unwrap();
         runtime
             .exec(r#"TEST_BUFFER = iota.create_buffer("")"#)
             .unwrap();
@@ -430,6 +494,161 @@ mod tests {
             Dispatch::Completed
         );
         assert_eq!(buffer_text(&runtime), "ok");
+    }
+
+    // ── Server-initiated requests (P4-21/P4-22) ──────────────────────
+
+    fn demoted(outcome: Dispatch) -> CommandId {
+        match outcome {
+            Dispatch::Demoted(id) => id,
+            Dispatch::Completed => unreachable!("expected the command to demote"),
+        }
+    }
+
+    fn client_requests(runtime: &LuaRuntime) -> Vec<ClientRequestEffect> {
+        runtime
+            .lua()
+            .app_data_ref::<ClientRequests>()
+            .unwrap()
+            .drain()
+    }
+
+    #[tokio::test]
+    async fn prompt_parks_then_resolves_with_text() {
+        let (runtime, mut dispatcher) = setup();
+        runtime
+            .exec(
+                r#"iota.command.define("ask", function()
+                       local answer = iota.prompt("Name?", "world")
+                       if answer ~= nil then TEST_BUFFER:insert(0, answer) end
+                   end)"#,
+            )
+            .unwrap();
+
+        let id = demoted(dispatcher.dispatch(runtime.lua(), "ask").unwrap());
+        assert_eq!(dispatcher.parked_count(), 1);
+        // The command parked at the prompt; nothing applied yet.
+        assert_eq!(buffer_text(&runtime), "");
+        assert_eq!(
+            client_requests(&runtime),
+            vec![ClientRequestEffect::Prompt {
+                message: "Name?".to_owned(),
+                default: Some("world".to_owned()),
+                command: id,
+            }]
+        );
+
+        dispatcher.resolve(id, Some("answer".to_owned()));
+        dispatcher.pump(runtime.lua()).unwrap();
+        assert_eq!(dispatcher.parked_count(), 0);
+        assert_eq!(buffer_text(&runtime), "answer");
+    }
+
+    #[tokio::test]
+    async fn prompt_resolves_with_nil_on_decline() {
+        let (runtime, mut dispatcher) = setup();
+        runtime
+            .exec(
+                r#"iota.command.define("ask", function()
+                       ANSWERED_NIL = (iota.prompt("Name?") == nil)
+                   end)"#,
+            )
+            .unwrap();
+
+        let id = demoted(dispatcher.dispatch(runtime.lua(), "ask").unwrap());
+        // An omitted default is `None` on the wire.
+        assert_eq!(
+            client_requests(&runtime),
+            vec![ClientRequestEffect::Prompt {
+                message: "Name?".to_owned(),
+                default: None,
+                command: id,
+            }]
+        );
+
+        dispatcher.resolve(id, None);
+        dispatcher.pump(runtime.lua()).unwrap();
+        assert_eq!(dispatcher.parked_count(), 0);
+        assert!(runtime.eval::<bool>("ANSWERED_NIL").unwrap());
+    }
+
+    #[tokio::test]
+    async fn clipboard_read_parks_then_resolves() {
+        let (runtime, mut dispatcher) = setup();
+        runtime
+            .exec(
+                r#"iota.command.define("paste_clip", function()
+                       local text = iota.clipboard.read("+")
+                       if text ~= nil then TEST_BUFFER:insert(0, text) end
+                   end)"#,
+            )
+            .unwrap();
+
+        let id = demoted(dispatcher.dispatch(runtime.lua(), "paste_clip").unwrap());
+        assert_eq!(dispatcher.parked_count(), 1);
+        assert_eq!(
+            client_requests(&runtime),
+            vec![ClientRequestEffect::ClipboardRead {
+                register: Some("+".to_owned()),
+                command: id,
+            }]
+        );
+
+        dispatcher.resolve(id, Some("clip".to_owned()));
+        dispatcher.pump(runtime.lua()).unwrap();
+        assert_eq!(buffer_text(&runtime), "clip");
+    }
+
+    #[tokio::test]
+    async fn clipboard_write_enqueues_without_parking() {
+        let (runtime, mut dispatcher) = setup();
+        runtime
+            .exec(
+                r#"iota.command.define("copy", function()
+                       iota.clipboard.write("payload\n", "+")
+                   end)"#,
+            )
+            .unwrap();
+
+        // Fire-and-forget (P4-22): the command completes in the interactive
+        // domain — no yield, no park — but the request is enqueued.
+        assert_eq!(
+            dispatcher.dispatch(runtime.lua(), "copy").unwrap(),
+            Dispatch::Completed
+        );
+        assert_eq!(dispatcher.parked_count(), 0);
+        assert_eq!(
+            client_requests(&runtime),
+            vec![ClientRequestEffect::ClipboardWrite {
+                register: Some("+".to_owned()),
+                text: "payload\n".to_owned(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_all_drops_a_later_prompt_resolution() {
+        let (runtime, mut dispatcher) = setup();
+        runtime
+            .exec(
+                r#"iota.command.define("ask", function()
+                       iota.prompt("Q?")
+                       RESUMED = true
+                   end)"#,
+            )
+            .unwrap();
+
+        let id = demoted(dispatcher.dispatch(runtime.lua(), "ask").unwrap());
+        assert_eq!(dispatcher.parked_count(), 1);
+
+        // The `C-g` sweep drops the parked command; a client answer arriving
+        // afterwards resolves a dead id and must be dropped harmlessly.
+        dispatcher.cancel_all();
+        assert_eq!(dispatcher.parked_count(), 0);
+        dispatcher.resolve(id, Some("late".to_owned()));
+        dispatcher.pump(runtime.lua()).unwrap();
+        assert_eq!(dispatcher.parked_count(), 0);
+        assert!(runtime.eval::<Option<bool>>("RESUMED").unwrap().is_none());
     }
 
     // ── E_STALE (DESIGN §4.2 staleness rules, invariant #6) ──────────

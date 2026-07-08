@@ -167,6 +167,17 @@ end
 -- uppercase append (`"A` → append to `"a`). The block-shape sidecar rides along.
 local function write_register(name, slots, linewise, blockwise)
   if name == "_" then return end
+  -- System clipboard (P4-27/P4-22): "+/"* write through the wire, not the
+  -- neutral store. Slots join with "\n"; a linewise grab carries the trailing
+  -- "\n" sentinel so a later read recovers its shape (paste's read heuristic).
+  -- Fire-and-forget (no yield); the unnamed-register mirror in store_cut/
+  -- store_yank still lands locally, so `"+yy` then plain `p` works.
+  if name == "+" or name == "*" then
+    local joined = table.concat(slots, "\n")
+    if linewise then joined = joined .. "\n" end
+    iota.clipboard.write(joined, name)
+    return
+  end
   if is_upper(name) then
     local low = name:lower()
     local old, old_line = iota.register.get(low)
@@ -305,6 +316,21 @@ function iota.op.paste(ctx, after)
     -- Read-only filename register: computed on demand, never stored.
     local path = ctx.buffer:file_path()
     slots, linewise = path and { path } or {}, false
+  elseif name == "+" or name == "*" then
+    -- System clipboard (P4-27): the read yields, so the command demotes and
+    -- resumes with the clipboard text — or `nil` if the client has no clipboard
+    -- or declined, in which case the operator aborts with a message and no edit.
+    local text = iota.clipboard.read(name)
+    if text == nil then
+      iota.message("clipboard unavailable")
+      return
+    end
+    -- Trailing "\n" ⇒ linewise, matching vim's own clipboard heuristic. Strip
+    -- the sentinel so the linewise paste below re-adds it. The clipboard is one
+    -- slot: every cursor pastes the same text (the one-slot rule).
+    linewise = text:sub(-1) == "\n"
+    if linewise then text = text:sub(1, -2) end
+    slots = { text }
   else
     slots, linewise = iota.register.get(name)
     blockwise = block_regs[name]
@@ -733,9 +759,11 @@ do
 
   -- Mode indicator via state entry/exit hooks (§4.1): vim's `-- INSERT --`,
   -- shown on entry and cleared on exit. The first user-facing use of on_enter/
-  -- on_exit; visual and visual-block carry their own below.
-  insert_def.on_enter = function() iota.status("-- INSERT --") end
-  insert_def.on_exit = function() iota.status("") end
+  -- on_exit; visual and visual-block carry their own below. The caret also
+  -- narrows to a bar in insert and restores to a block on exit (P4-25) — which
+  -- mode wears which shape is vim policy, not Rust's.
+  insert_def.on_enter = function(ctx) iota.status("-- INSERT --"); iota.cursor_style(ctx.view, "bar") end
+  insert_def.on_exit = function(ctx) iota.status(""); iota.cursor_style(ctx.view, "block") end
 end
 
 -- ── Find-char motions (keymap-state-mode.md §6.1) ────────────────────────────

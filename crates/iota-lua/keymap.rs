@@ -54,8 +54,13 @@ const MAX_HOOK_DRAIN: usize = 32;
 /// `iota.status` (from [`ui::install`](crate::ui::install)) to already exist.
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     // The state-transition queue backs `on_enter`/`on_exit` hooks (§4.1); it
-    // must exist before any `view:set_state` runs.
+    // must exist before any `view:set_state` runs. It also installs the P4-24
+    // `ModeChanges` mirror the router feeds below.
     crate::state::install(lua);
+    // Server-initiated request queue + `iota.clipboard.write` (P4-21/P4-22).
+    // `iota.clipboard.read`/`iota.prompt` come from command.lua (Dispatcher::install,
+    // which the server and tests run before this); the install is order-safe.
+    crate::client_request::install(lua)?;
     // `iota.syntax` (engine accessors) must exist before core/syntax.lua
     // layers its policy onto it.
     crate::syntax::install(lua)?;
@@ -371,6 +376,12 @@ impl InputRouter {
                 return Ok(());
             }
             for transition in transitions {
+                // Mirror the destination mode for the server (P4-24): it relays
+                // `ModeChanged` to every session focused on this view. Recorded
+                // here, where hooks fire, so a chained hook transition emits one
+                // entry each; the drain is bounded by MAX_HOOK_DRAIN like the
+                // hooks themselves.
+                crate::state::record_mode_change(lua, transition.view, transition.to.clone());
                 if let Some(hook) = state_hook(lua, &transition.from, "on_exit")? {
                     let ctx = build_context(lua, transition.view, None, None, None, None, &[])?;
                     dispatcher.dispatch_function(lua, hook, Value::Table(ctx))?;
@@ -3877,5 +3888,155 @@ mod tests {
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "<tab>");
         assert_eq!(view_text(&rt, v), "  # title\n");
+    }
+
+    // ── Slice F-5: mode/cursor mirror + clipboard registers + prompt ────
+
+    fn client_requests(rt: &LuaRuntime) -> Vec<crate::client_request::ClientRequestEffect> {
+        rt.lua()
+            .app_data_ref::<crate::client_request::ClientRequests>()
+            .unwrap()
+            .drain()
+    }
+
+    fn ui_effects(rt: &LuaRuntime) -> Vec<crate::ui::UiEffect> {
+        rt.lua()
+            .app_data_ref::<crate::ui::UiEffects>()
+            .unwrap()
+            .drain()
+    }
+
+    #[tokio::test]
+    async fn mode_change_mirrors_a_hook_transition() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        // `i` transitions normal → insert; the hook drain both fires on_enter
+        // and records the change into the server-visible ModeChanges mirror.
+        key(&mut r, &rt, &mut d, v, "i");
+        let changes = rt
+            .lua()
+            .app_data_ref::<crate::state::ModeChanges>()
+            .unwrap()
+            .drain();
+        assert!(
+            changes
+                .iter()
+                .any(|(view, mode)| *view == v && mode.as_str() == "insert"),
+            "expected an (view, insert) mode change, got {changes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn vim_insert_enter_pushes_cursor_style_bar() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "i");
+        let effects = ui_effects(&rt);
+        let has_bar = effects.iter().any(|e| match e {
+            crate::ui::UiEffect::CursorStyle { view, shape, blink } => {
+                *view == v && shape.as_str() == "bar" && !*blink
+            }
+            _ => false,
+        });
+        assert!(
+            has_bar,
+            "expected a CursorStyle bar effect, got {effects:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn vim_clipboard_paste_reads_then_pastes_linewise() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        for t in ["\"", "+", "p"] {
+            key(&mut r, &rt, &mut d, v, t); // "+p reads the system clipboard
+        }
+        // The paste demoted at clipboard.read; the request is enqueued.
+        assert_eq!(d.parked_count(), 1);
+        let id = match client_requests(&rt).as_slice() {
+            [crate::client_request::ClientRequestEffect::ClipboardRead { register, command }] => {
+                assert_eq!(register.as_deref(), Some("+"));
+                *command
+            }
+            other => unreachable!("expected one ClipboardRead, got {other:?}"),
+        };
+        // Trailing "\n" ⇒ linewise: opens a new line below.
+        d.resolve(id, Some("clip\n".to_owned()));
+        d.pump(rt.lua()).unwrap();
+        assert_eq!(d.parked_count(), 0);
+        assert_eq!(view_text(&rt, v), "abc\nclip");
+    }
+
+    #[tokio::test]
+    async fn vim_clipboard_paste_declined_leaves_buffer_and_messages() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        for t in ["\"", "+", "p"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        let id = match client_requests(&rt).as_slice() {
+            [crate::client_request::ClientRequestEffect::ClipboardRead { command, .. }] => *command,
+            other => unreachable!("expected one ClipboardRead, got {other:?}"),
+        };
+        // A declined read (nil) aborts the operator: no edit, a message.
+        d.resolve(id, None);
+        d.pump(rt.lua()).unwrap();
+        assert_eq!(view_text(&rt, v), "abc");
+        let effects = ui_effects(&rt);
+        let messaged = effects.iter().any(|e| match e {
+            crate::ui::UiEffect::Message(m) => m.as_str() == "clipboard unavailable",
+            _ => false,
+        });
+        assert!(
+            messaged,
+            "expected a clipboard-unavailable message, got {effects:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn vim_clipboard_yank_writes_without_parking() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        for t in ["\"", "+", "y", "y"] {
+            key(&mut r, &rt, &mut d, v, t); // "+yy: linewise yank to the clipboard
+        }
+        // Fire-and-forget (P4-22): the yank did not demote.
+        assert_eq!(d.parked_count(), 0);
+        assert_eq!(
+            client_requests(&rt),
+            vec![crate::client_request::ClientRequestEffect::ClipboardWrite {
+                register: Some("+".to_owned()),
+                text: "abc\n".to_owned(),
+            }]
+        );
+        // The unnamed-register mirror still landed: a plain `p` pastes locally.
+        key(&mut r, &rt, &mut d, v, "p");
+        assert_eq!(d.parked_count(), 0);
+        assert_eq!(view_text(&rt, v), "abc\nabc");
+    }
+
+    #[tokio::test]
+    async fn edit_without_path_prompts() {
+        let (rt, mut d, mut r, v) = setup();
+        // Bare `:e` (no args) prompts for the path (P4-23), demoting the command.
+        assert!(r.feed_command(rt.lua(), &mut d, v, "edit", &[]).unwrap());
+        assert_eq!(d.parked_count(), 1);
+        assert!(
+            matches!(
+                client_requests(&rt).as_slice(),
+                [crate::client_request::ClientRequestEffect::Prompt {
+                    message,
+                    default: None,
+                    ..
+                }] if message.as_str() == "File: "
+            ),
+            "expected a File: prompt"
+        );
     }
 }

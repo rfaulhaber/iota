@@ -685,12 +685,53 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     (inherited from D-7); listener accept thread lingers until process exit;
     non-Unix teardown keeps the detached-thread status quo; only the single
     primary is mirrorable (unchanged).
-38. NEXT: *Slice F-5* — complete the message catalog
-    (=StatusUpdate=/=ModeChanged=/=LayoutUpdate=/=Prompt=/clipboard requests) +
-    the protocol test suite: sync, reconnection, version negotiation, golden
-    expansion. Deferred as before: clipboard registers (=\"+=/=\"*=, ride the
-    Phase 4 request plumbing), view enumeration (arbitrary named shared
-    views), and tree-sitter injections.
+38. [DONE 2026-07-08] completing the message catalog (Slice F-5; design:
+    =docs/protocol.md= §F-5, decisions P4-21..P4-28). *Phase 4 is complete.*
+    Every DESIGN §6.2 message now has a producer and a consumer.
+    *Server-initiated requests ride yield demotion* (P4-21): =iota.prompt= /
+    =iota.clipboard.read= yield like any async primitive, but instead of a
+    tokio job the dispatcher records a =ClientRequests= entry the server
+    relays as =ServerRequest::Prompt=/=ClipboardRead= to the acting client;
+    the =Response= resolves the parked command via the one new seam
+    (=Dispatcher::resolve=) — E_STALE, =C-g= cancellation, and
+    drop-stale-resumptions all inherited unchanged, and =remove_session=
+    resolves a departed client's pending requests with nil. *Clipboard write
+    is fire-and-forget* (P4-22): a =\"+= yank must not demote to await an Ack;
+    transport FIFO makes write-then-read safe. *Clients* (P4-23): optional
+    handlers with decline defaults — the debug client answers prompts
+    interactively from its own stdin and backs =\"+=/=\"*= with an in-memory
+    clipboard (=:clip=); the TUI writes via OSC 52 (hand-rolled base64, no new
+    dep) and applies caret shapes via crossterm. *=ModeChanged=* (P4-24)
+    mirrors the D-9 transition queue into a server-visible =ModeChanges=
+    queue, routed to every session focused on the view (mirrors included);
+    *=CursorStyle=* (P4-25) is Lua paradigm policy (=iota.cursor_style=; vim:
+    bar in insert) riding a view-tagged UI effect; *=LayoutUpdate=* (P4-26) is
+    a deliberately minimal one-window emission on Hello/attach/resize so the
+    type is exercised before the freeze. *vim =\"+=/=\"*= registers* (P4-27)
+    close the D-6a gap on schedule: joined-slot text with a trailing-newline
+    linewise sentinel; declined read → message, no edit. First neutral prompt
+    use: *no-arg =edit= asks =File:= * (and surfaced a real E_STALE
+    interaction, fixed with the documented =buffer:sync()= re-sync rule).
+    *Golden corpus* (P4-28) grew 23 pins to 32 — full catalog coverage, the
+    freeze's regression net — plus convergence, wrong-connection-response,
+    and disconnect-with-pending tests. 58 new tests (591 total);
+    boundary/clippy/fmt clean. Live smoke over a daemon socket: the full
+    =\"+yy= → =:clip= → =\"+p= clipboard round trip; =[block]=/=[bar]= caret
+    tags; the interactive =File:= prompt opening the answered path and
+    cancelling cleanly; TUI DECSCUSR block/bar/reset over a pty, one each.
+    v1 gaps: TUI modal prompt + real layouts (Phase 5); OSC 52 read;
+    request timeouts; the demoted-command attribution gap (async server
+    loop owns it).
+39. NEXT: *Phase 5 — terminal client depth.* The minimal TUI (D-10) becomes
+    the daily driver: client-driven viewport/scrolling, splits + real
+    =LayoutUpdate= (window management policy in Lua), bracketed paste, the
+    TUI modal prompt, wide-grapheme cursor columns — and the *release
+    default keymap* (step 33: the neutral CUA/nano/vscode-style base package,
+    replacing the vim dev fallback as the no-config default). Phase 5 ends at
+    the *protocol freeze* risk checkpoint (golden corpus is now
+    full-catalog, ready to arm). The async server loop (background-domain
+    parsing, effect attribution) remains the standing cross-cutting refactor
+    to schedule against Phase 5/6 needs.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

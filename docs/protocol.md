@@ -208,6 +208,44 @@ it back; `:e<cr>` with no path prompts interactively and opens the answered
 file; `i`/`<esc>` shows mode lines and a caret-shape tag; the TUI cursor
 visibly changes shape in insert mode.
 
+### As-built (2026-07-08)
+
+Shipped as designed, in two waves (iota-lua/clients/golden in parallel, then
+the server against the landed API). The feed step of `handle_client_message`
+now returns a `Routed` outcome and the after-input work runs as `ServeLoop`
+methods (`after_input` → pump, effects, request relay, mode changes, render
+last; `handle_response` re-enters the same path, so a response-resumed
+command's edits render and broadcast like any input). 58 new tests → 591
+total; the golden corpus grew 23 pins to 32 and now covers the whole catalog.
+Boundary/clippy/fmt clean.
+
+**Deviations and catches worth recording.** (1) The no-arg `edit` prompt hit
+a real E_STALE interaction: on the demoted path a `StaleGuard` is active on
+resume, and `view:edit`'s wholesale buffer replacement made the subsequent
+positional caret reset raise — fixed with `buffer:sync()` after a successful
+load (a no-op on the synchronous path); exactly the documented re-sync rule,
+found by the machinery working as specified. (2) A same-size `Resize`
+produces no render (the snapshot trigger is a *changed* viewport), which
+deadlocked an early convergence-test draft pinned to a redundant resize —
+the test now resizes to a genuinely new size. (3) The debug client's caret
+tag treats "the server has pushed any style" as non-default rather than
+comparing against `Block`. (4) `emit_ui_effects` moved onto `ServeLoop` for
+session-map access: `CursorStyle` routes to every session focused on the
+tagged view (mirrors share the caret's shape); status/message stay
+actor-only. Known edge inside the documented attribution gap: a quit and a
+prompt queued in the same tick by *different* commands leaves the prompt in
+the VM queue until the next input relays it.
+
+Live smoke over a real daemon socket: `"+yy` landed the line (with its
+linewise trailing newline) in the client's fake clipboard (`:clip` showed
+it); `"+p` pasted it back through a genuine `ClipboardRead` round trip; the
+caret tag flipped `[block]`/`[bar]` with `-- INSERT --` alongside; a
+reconnect saw the persisted buffer, `:cmd edit` printed `File: `,
+the answered path loaded ("opened …"), and an empty answer cancelled without
+hanging; `shutdown` removed daemon and socket. TUI over a pty: DECSCUSR
+steady-block on `<esc>`, steady-bar on `i`, default-shape reset on quit —
+one each.
+
 ### Deferred
 
 TUI modal prompt UI and real split layouts (Phase 5); OSC 52 clipboard

@@ -12,10 +12,12 @@
 #![allow(clippy::unwrap_used)]
 
 use iota_protocol::{
-    ClientNotification, ClientRequest, CursorMarker, FromClient, FromServer, HelloResult, KeyCode,
-    KeyEvent, LineUpdate, Modifiers, PROTOCOL_VERSION, RequestId, Rgb, ServerNotification,
-    ServerResponse, Style, StyleId, StyleTableUpdate, StyledSpan, ViewDelta, ViewId, ViewSnapshot,
-    decode, encode,
+    ClientNotification, ClientRequest, ClientResponse, CursorMarker, CursorShape, CursorStyle,
+    FromClient, FromServer, HelloResult, KeyCode, KeyEvent, Layout, LineUpdate, Modifiers,
+    MouseButton, MouseEvent, MouseKind, PROTOCOL_VERSION, ProtocolError, ProtocolVersion,
+    RequestId, Rgb, ServerNotification, ServerRequest, ServerResponse, Style, StyleId,
+    StyleTableUpdate, StyledSpan, ViewDelta, ViewId, ViewSnapshot, Window, WindowId, decode,
+    encode,
 };
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -211,5 +213,285 @@ fn view_snapshot_notification() {
             }],
         })),
         "81ac4e6f74696669636174696f6e81ac56696577536e617073686f74950000009192009091930000c3",
+    );
+}
+
+// ── ServerNotification: remaining catalog variants (P4-28) ─────────
+
+#[test]
+fn status_update_notification() {
+    assert_golden(
+        &FromServer::Notification(ServerNotification::StatusUpdate {
+            text: "-- INSERT --".to_owned(),
+        }),
+        "81ac4e6f74696669636174696f6e81ac53746174757355706461746591ac2d2d20494e53455254202d2d",
+    );
+}
+
+#[test]
+fn message_area_notification() {
+    assert_golden(
+        &FromServer::Notification(ServerNotification::MessageArea {
+            text: "written".to_owned(),
+        }),
+        "81ac4e6f74696669636174696f6e81ab4d6573736167654172656191a77772697474656e",
+    );
+}
+
+#[test]
+fn mode_changed_notification() {
+    assert_golden(
+        &FromServer::Notification(ServerNotification::ModeChanged {
+            view: ViewId(1),
+            mode: "insert".to_owned(),
+        }),
+        "81ac4e6f74696669636174696f6e81ab4d6f64654368616e6765649201a6696e73657274",
+    );
+}
+
+#[test]
+fn cursor_style_notification() {
+    assert_golden(
+        &FromServer::Notification(ServerNotification::CursorStyle {
+            view: ViewId(1),
+            style: CursorStyle {
+                shape: CursorShape::Bar,
+                blink: false,
+            },
+        }),
+        "81ac4e6f74696669636174696f6e81ab437572736f725374796c65920192a3426172c2",
+    );
+}
+
+#[test]
+fn layout_update_notification() {
+    assert_golden(
+        &FromServer::Notification(ServerNotification::LayoutUpdate(Layout {
+            windows: vec![Window {
+                id: WindowId(0),
+                view: ViewId(0),
+                x: 0,
+                y: 0,
+                width: 80,
+                height: 24,
+            }],
+        })),
+        "81ac4e6f74696669636174696f6e81ac4c61796f7574557064617465919196000000005018",
+    );
+}
+
+#[test]
+fn shutdown_notification() {
+    assert_golden(
+        &FromServer::Notification(ServerNotification::Shutdown),
+        "81ac4e6f74696669636174696f6ea853687574646f776e",
+    );
+}
+
+// ── ServerRequest: server-initiated requests (P4-21/22) ────────────
+
+#[test]
+fn prompt_request() {
+    assert_golden(
+        &FromServer::Request {
+            id: RequestId(1),
+            request: ServerRequest::Prompt {
+                message: "File: ".to_owned(),
+                default: None,
+            },
+        },
+        "81a752657175657374920181a650726f6d707492a646696c653a20c0",
+    );
+}
+
+#[test]
+fn clipboard_read_request() {
+    assert_golden(
+        &FromServer::Request {
+            id: RequestId(1),
+            request: ServerRequest::ClipboardRead {
+                register: Some("+".to_owned()),
+            },
+        },
+        "81a752657175657374920181ad436c6970626f6172645265616491a12b",
+    );
+}
+
+#[test]
+fn clipboard_write_request() {
+    assert_golden(
+        &FromServer::Request {
+            id: RequestId(1),
+            request: ServerRequest::ClipboardWrite {
+                register: Some("+".to_owned()),
+                text: "hello\n".to_owned(),
+            },
+        },
+        "81a752657175657374920181ae436c6970626f617264577269746592a12ba668656c6c6f0a",
+    );
+}
+
+// ── ClientResponse: replies to ServerRequest ────────────────────────
+
+#[test]
+fn prompt_response_answered() {
+    assert_golden(
+        &FromClient::Response {
+            id: RequestId(1),
+            response: ClientResponse::Prompt {
+                answer: Some("a.txt".to_owned()),
+            },
+        },
+        "81a8526573706f6e7365920181a650726f6d707491a5612e747874",
+    );
+}
+
+#[test]
+fn prompt_response_cancelled() {
+    assert_golden(
+        &FromClient::Response {
+            id: RequestId(1),
+            response: ClientResponse::Prompt { answer: None },
+        },
+        "81a8526573706f6e7365920181a650726f6d707491c0",
+    );
+}
+
+#[test]
+fn clipboard_response() {
+    assert_golden(
+        &FromClient::Response {
+            id: RequestId(1),
+            response: ClientResponse::Clipboard {
+                text: Some("hello\n".to_owned()),
+            },
+        },
+        "81a8526573706f6e7365920181a9436c6970626f61726491a668656c6c6f0a",
+    );
+}
+
+#[test]
+fn ack_response() {
+    assert_golden(
+        &FromClient::Response {
+            id: RequestId(1),
+            response: ClientResponse::Ack,
+        },
+        "81a8526573706f6e73659201a341636b",
+    );
+}
+
+// ── ClientRequest: AttachView + its ServerResponse ──────────────────
+
+#[test]
+fn attach_view_request() {
+    assert_golden(
+        &FromClient::Request {
+            id: RequestId(1),
+            request: ClientRequest::AttachView { view: ViewId(3) },
+        },
+        "81a752657175657374920181aa417474616368566965779103",
+    );
+}
+
+#[test]
+fn attach_view_response() {
+    assert_golden(
+        &FromServer::Response {
+            id: RequestId(1),
+            result: Ok(ServerResponse::AttachView { view: ViewId(3) }),
+        },
+        "81a8526573706f6e7365920181a24f6b81aa417474616368566965779103",
+    );
+}
+
+// ── ClientNotification: remaining catalog variants (P4-28) ─────────
+
+#[test]
+fn detach_view_notification() {
+    assert_golden(
+        &FromClient::Notification(ClientNotification::DetachView { view: ViewId(2) }),
+        "81ac4e6f74696669636174696f6e81aa446574616368566965779102",
+    );
+}
+
+#[test]
+fn goodbye_notification() {
+    assert_golden(
+        &FromClient::Notification(ClientNotification::Goodbye),
+        "81ac4e6f74696669636174696f6ea7476f6f64627965",
+    );
+}
+
+#[test]
+fn execute_command_notification() {
+    assert_golden(
+        &FromClient::Notification(ClientNotification::ExecuteCommand {
+            command: "edit".to_owned(),
+            args: vec!["a.txt".to_owned()],
+        }),
+        "81ac4e6f74696669636174696f6e81ae45786563757465436f6d6d616e6492a46564697491a5612e747874",
+    );
+}
+
+#[test]
+fn resize_notification() {
+    assert_golden(
+        &FromClient::Notification(ClientNotification::Resize {
+            width: 80,
+            height: 24,
+        }),
+        "81ac4e6f74696669636174696f6e81a6526573697a65925018",
+    );
+}
+
+#[test]
+fn viewport_moved_notification() {
+    assert_golden(
+        &FromClient::Notification(ClientNotification::ViewportMoved {
+            view: ViewId(0),
+            top_line: 3,
+        }),
+        "81ac4e6f74696669636174696f6e81ad56696577706f72744d6f766564920003",
+    );
+}
+
+#[test]
+fn mouse_notification() {
+    assert_golden(
+        &FromClient::Notification(ClientNotification::Mouse(MouseEvent {
+            kind: MouseKind::Press(MouseButton::Left),
+            row: 2,
+            col: 5,
+            modifiers: Modifiers::NONE,
+        })),
+        "81ac4e6f74696669636174696f6e81a54d6f7573659481a55072657373a44c656674020594c2c2c2c2",
+    );
+}
+
+// ── Error responses ──────────────────────────────────────────────────
+
+#[test]
+fn bad_request_error_response() {
+    assert_golden(
+        &FromServer::Response {
+            id: RequestId(1),
+            result: Err(ProtocolError::BadRequest("nope".to_owned())),
+        },
+        "81a8526573706f6e7365920181a345727281aa42616452657175657374a46e6f7065",
+    );
+}
+
+#[test]
+fn incompatible_version_error_response() {
+    assert_golden(
+        &FromServer::Response {
+            id: RequestId(1),
+            result: Err(ProtocolError::IncompatibleVersion {
+                server: PROTOCOL_VERSION,
+                client: ProtocolVersion::new(1, 0),
+            }),
+        },
+        "81a8526573706f6e7365920181a345727281b3496e636f6d70617469626c6556657273696f6e92920001920100",
     );
 }

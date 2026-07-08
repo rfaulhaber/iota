@@ -27,16 +27,19 @@ use std::time::Instant;
 use iota_core::buffer::BufferId;
 use iota_core::editor::Editor;
 use iota_core::view::ViewId as CoreViewId;
-use iota_lua::command::Dispatcher;
+use iota_lua::client_request::{ClientRequestEffect, ClientRequests};
+use iota_lua::command::{CommandId, Dispatcher};
 use iota_lua::keymap::InputRouter;
 use iota_lua::runtime::LuaRuntime;
 use iota_lua::scheduler::Scheduler;
+use iota_lua::state::ModeChanges;
 use iota_lua::ui::{self, UiEffect, UiEffects};
 use iota_lua::{keymap, register};
 use iota_protocol::{
-    ClientNotification, ClientRequest, Disconnected, FromClient, FromServer, HelloResult, KeyCode,
-    KeyEvent, Modifiers, PROTOCOL_VERSION, ProtocolError, ProtocolVersion, RequestId,
-    ServerNotification, ServerResponse, ServerTransport, ViewId as WireViewId,
+    ClientNotification, ClientRequest, ClientResponse, CursorShape, CursorStyle, Disconnected,
+    FromClient, FromServer, HelloResult, KeyCode, KeyEvent, Layout, Modifiers, PROTOCOL_VERSION,
+    ProtocolError, ProtocolVersion, RequestId, ServerNotification, ServerRequest, ServerResponse,
+    ServerTransport, ViewId as WireViewId, Window, WindowId,
 };
 
 /// A failure setting up the server before its loop runs.
@@ -228,6 +231,8 @@ impl Server {
             shared_buffer,
             persistent,
             events_tx,
+            next_request: 0,
+            pending_requests: HashMap::new(),
         }
         .run(&events_rx, initial)
     }
@@ -279,6 +284,13 @@ struct ServeLoop {
     /// when its last client leaves.
     persistent: bool,
     events_tx: crossbeam_channel::Sender<ServerEvent>,
+    /// The next server→client request id (P4-21). Server-initiated requests are
+    /// their own MessagePack-RPC number space, independent of the client's.
+    next_request: u64,
+    /// Requests awaiting a client response (P4-21): which connection each was
+    /// sent to and the parked [`CommandId`] to resume (`None` for a
+    /// fire-and-forget clipboard write, whose `Ack` resolves nothing).
+    pending_requests: HashMap<RequestId, (ConnId, Option<CommandId>)>,
 }
 
 impl ServeLoop {
@@ -322,6 +334,9 @@ impl ServeLoop {
                         }
                         pump(runtime, dispatcher);
                     }
+                    // P4-24: a timed-out prefix may transition state; route the
+                    // mode changes by view (no acting session needed), then render.
+                    self.emit_mode_changes();
                     self.render_all();
                 }
                 Some(ServerEvent::Accepted(transport)) => {
@@ -384,7 +399,10 @@ impl ServeLoop {
     /// (P4-19 `shutdown`). A `quit` or a mid-handling disconnect removes only
     /// that session (P4-16).
     fn handle_client_message(&mut self, id: ConnId, message: FromClient) -> bool {
-        let (gone, shutdown) = {
+        // The feed step touches only the acting session (borrow-split); the
+        // after-input step (P4-21/24/25) needs the whole session map, so it runs
+        // as its own methods once the feed's outcome is known.
+        let routed = {
             let Self {
                 runtime,
                 dispatcher,
@@ -403,8 +421,8 @@ impl ServeLoop {
                 FromClient::Request {
                     id: request_id,
                     request,
-                } => (
-                    handle_request(
+                } => Routed::Handled {
+                    gone: handle_request(
                         runtime,
                         &mut session.conn,
                         &session.transport,
@@ -414,10 +432,7 @@ impl ServeLoop {
                         primary_view,
                     )
                     .is_err(),
-                    false,
-                ),
-                // Input: run it, resume, flush effects (which also reports the
-                // P4-19 quit/shutdown verbs), then render the acting view.
+                },
                 FromClient::Notification(notification) => match handle_notification(
                     runtime,
                     dispatcher,
@@ -426,38 +441,43 @@ impl ServeLoop {
                     &session.transport,
                     notification,
                 ) {
-                    Ok(Flow::Continue) => {
-                        pump(runtime, dispatcher);
-                        match emit_ui_effects(runtime, &session.transport) {
-                            // Messages have been forwarded already; the verb wins.
-                            Ok(outcome) if outcome.shutdown => (false, true),
-                            Ok(outcome) if outcome.quit => {
-                                let _ = session
-                                    .transport
-                                    .send(FromServer::Notification(ServerNotification::Shutdown));
-                                (true, false)
-                            }
-                            Ok(_) => (
-                                render_focused(runtime, &mut session.conn, &session.transport)
-                                    .is_err(),
-                                false,
-                            ),
-                            Err(Disconnected) => (true, false),
-                        }
-                    }
+                    Ok(Flow::Continue) => Routed::Input,
                     // `Goodbye` is a protocol-level leave, not a command (P4-19).
                     Ok(Flow::Quit) => {
                         let _ = session
                             .transport
                             .send(FromServer::Notification(ServerNotification::Shutdown));
-                        (true, false)
+                        Routed::Gone
                     }
-                    Err(Disconnected) => (true, false),
+                    Err(Disconnected) => Routed::Gone,
                 },
-                // The client only answers our requests; the skeleton issues none.
-                FromClient::Response { .. } => (false, false),
+                // The client's answer to a server-initiated request (P4-21).
+                FromClient::Response {
+                    id: request_id,
+                    response,
+                } => Routed::Response {
+                    request_id,
+                    response,
+                },
             }
         };
+
+        let AfterInput { gone, shutdown } = match routed {
+            Routed::Handled { gone } => AfterInput {
+                gone,
+                shutdown: false,
+            },
+            Routed::Gone => AfterInput {
+                gone: true,
+                shutdown: false,
+            },
+            Routed::Input => self.after_input(id),
+            Routed::Response {
+                request_id,
+                response,
+            } => self.handle_response(id, request_id, response),
+        };
+
         if shutdown {
             return true;
         }
@@ -473,6 +493,266 @@ impl ServeLoop {
         }
         self.broadcast_to_observers(id, acting_core);
         false
+    }
+
+    /// The after-input step for the acting session `id` (P4-21/24/25): resume
+    /// demoted commands, drain UI effects (status/message to the actor, cursor
+    /// styles to every mirror), relay newly-queued client requests to the actor,
+    /// emit mode changes, and render the actor's focused view. The render stays
+    /// last — it is the client's sync point. `gone` reports whether a send to the
+    /// actor failed; `shutdown` whether a command asked the server to stop.
+    fn after_input(&mut self, id: ConnId) -> AfterInput {
+        {
+            let Self {
+                runtime,
+                dispatcher,
+                ..
+            } = &mut *self;
+            pump(runtime, dispatcher);
+        }
+        let (outcome, mut gone) = self.emit_ui_effects(id);
+        if outcome.shutdown {
+            return AfterInput {
+                gone: false,
+                shutdown: true,
+            };
+        }
+        if outcome.quit {
+            // The command asked this client to leave (P4-19): tell it, then drop it.
+            if let Some(session) = self.sessions.get(&id) {
+                let _ = session
+                    .transport
+                    .send(FromServer::Notification(ServerNotification::Shutdown));
+            }
+            return AfterInput {
+                gone: true,
+                shutdown: false,
+            };
+        }
+        if !gone {
+            gone = self.relay_client_requests(id);
+        }
+        self.emit_mode_changes();
+        if !gone {
+            gone = self.render_acting(id);
+        }
+        AfterInput {
+            gone,
+            shutdown: false,
+        }
+    }
+
+    /// Handle a client's response to a server-initiated request (P4-21). The
+    /// response is honored only from the connection the request was sent to;
+    /// anything else (unknown id, wrong connection) is ignored. A matched entry
+    /// carrying a [`CommandId`] resumes that command with the answer, then runs
+    /// the full after-input step — the resumed command may edit or prompt again.
+    /// An entry with no command (a fire-and-forget write's `Ack`) is just dropped.
+    fn handle_response(
+        &mut self,
+        id: ConnId,
+        request_id: RequestId,
+        response: ClientResponse,
+    ) -> AfterInput {
+        let quiet = AfterInput {
+            gone: false,
+            shutdown: false,
+        };
+        let Some(&(conn_id, command)) = self.pending_requests.get(&request_id) else {
+            log::debug!("response for unknown request {request_id:?} ignored");
+            return quiet;
+        };
+        if conn_id != id {
+            log::debug!("response for {request_id:?} from the wrong connection ignored");
+            return quiet;
+        }
+        self.pending_requests.remove(&request_id);
+        let Some(command) = command else {
+            // A fire-and-forget clipboard write's `Ack`: nothing parked on it.
+            return quiet;
+        };
+        let value = match response {
+            ClientResponse::Prompt { answer } => answer,
+            ClientResponse::Clipboard { text } => text,
+            ClientResponse::Ack => None,
+        };
+        self.dispatcher.resolve(command, value);
+        self.after_input(id)
+    }
+
+    /// Drain the UI-effect queue after a command (P4-19/25). Status/message
+    /// effects go to the acting session only; a [`UiEffect::CursorStyle`] goes to
+    /// every session focused on the tagged view — mirrors included, since a shared
+    /// caret shares its shape — translated to each session's own wire id. `quit`
+    /// / `shutdown` verbs are reported via [`EffectOutcome`]. Returns whether a
+    /// send to the acting session failed; other sessions that fail are torn down.
+    fn emit_ui_effects(&mut self, acting: ConnId) -> (EffectOutcome, bool) {
+        let effects = match self.runtime.lua().app_data_ref::<UiEffects>() {
+            Some(queue) => queue.drain(),
+            None => return (EffectOutcome::default(), false),
+        };
+        let mut outcome = EffectOutcome::default();
+        let mut acting_gone = false;
+        let mut failed: Vec<ConnId> = Vec::new();
+        for effect in effects {
+            match effect {
+                UiEffect::Status(text) => {
+                    if let Some(session) = self.sessions.get(&acting)
+                        && session
+                            .transport
+                            .send(FromServer::Notification(ServerNotification::StatusUpdate {
+                                text,
+                            }))
+                            .is_err()
+                    {
+                        acting_gone = true;
+                    }
+                }
+                UiEffect::Message(text) => {
+                    if let Some(session) = self.sessions.get(&acting)
+                        && session
+                            .transport
+                            .send(FromServer::Notification(ServerNotification::MessageArea {
+                                text,
+                            }))
+                            .is_err()
+                    {
+                        acting_gone = true;
+                    }
+                }
+                UiEffect::Quit => outcome.quit = true,
+                UiEffect::Shutdown => outcome.shutdown = true,
+                UiEffect::CursorStyle { view, shape, blink } => {
+                    let Some(shape) = parse_cursor_shape(&shape) else {
+                        log::warn!("ignoring unknown cursor shape {shape:?} (P4-25)");
+                        continue;
+                    };
+                    let style = CursorStyle { shape, blink };
+                    for (&sid, session) in &self.sessions {
+                        let Some((wire, core)) = session.conn.focused_core() else {
+                            continue;
+                        };
+                        if core != view {
+                            continue;
+                        }
+                        if session
+                            .transport
+                            .send(FromServer::Notification(ServerNotification::CursorStyle {
+                                view: wire,
+                                style,
+                            }))
+                            .is_err()
+                        {
+                            if sid == acting {
+                                acting_gone = true;
+                            } else {
+                                failed.push(sid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for sid in failed {
+            self.remove_session(sid);
+        }
+        (outcome, acting_gone)
+    }
+
+    /// Relay the client requests a command queued this turn to the acting session
+    /// (P4-21/22), recording each in the pending map keyed by a fresh server→client
+    /// request id. A `Prompt`/`ClipboardRead` keeps its parked [`CommandId`] so the
+    /// eventual response resumes it; a `ClipboardWrite` is fire-and-forget (`None`).
+    /// If the actor is already gone, the parked command is resolved with `nil` so
+    /// it never waits forever. Returns whether a send to the actor failed.
+    fn relay_client_requests(&mut self, acting: ConnId) -> bool {
+        let requests = match self.runtime.lua().app_data_ref::<ClientRequests>() {
+            Some(queue) => queue.drain(),
+            None => return false,
+        };
+        let mut acting_gone = false;
+        for request in requests {
+            let (wire_request, command) = match request {
+                ClientRequestEffect::Prompt {
+                    message,
+                    default,
+                    command,
+                } => (ServerRequest::Prompt { message, default }, Some(command)),
+                ClientRequestEffect::ClipboardRead { register, command } => {
+                    (ServerRequest::ClipboardRead { register }, Some(command))
+                }
+                ClientRequestEffect::ClipboardWrite { register, text } => {
+                    (ServerRequest::ClipboardWrite { register, text }, None)
+                }
+            };
+            let request_id = RequestId(self.next_request);
+            self.next_request += 1;
+            let sent = match self.sessions.get(&acting) {
+                Some(session) => session
+                    .transport
+                    .send(FromServer::Request {
+                        id: request_id,
+                        request: wire_request,
+                    })
+                    .is_ok(),
+                None => false,
+            };
+            if sent {
+                self.pending_requests.insert(request_id, (acting, command));
+            } else {
+                acting_gone = true;
+                if let Some(command) = command {
+                    self.dispatcher.resolve(command, None);
+                }
+            }
+        }
+        acting_gone
+    }
+
+    /// Drain the mode-change queue (P4-24) and send `ModeChanged` to every session
+    /// focused on the transitioned view — mirrors included, translated to each
+    /// session's own wire id. Chained hook transitions emit one message each.
+    /// Runs before the render, which stays the client's sync point.
+    fn emit_mode_changes(&mut self) {
+        let changes = match self.runtime.lua().app_data_ref::<ModeChanges>() {
+            Some(queue) => queue.drain(),
+            None => return,
+        };
+        let mut failed: Vec<ConnId> = Vec::new();
+        for (view, mode) in changes {
+            for (&sid, session) in &self.sessions {
+                let Some((wire, core)) = session.conn.focused_core() else {
+                    continue;
+                };
+                if core != view {
+                    continue;
+                }
+                if session
+                    .transport
+                    .send(FromServer::Notification(ServerNotification::ModeChanged {
+                        view: wire,
+                        mode: mode.clone(),
+                    }))
+                    .is_err()
+                {
+                    failed.push(sid);
+                }
+            }
+        }
+        for sid in failed {
+            self.remove_session(sid);
+        }
+    }
+
+    /// Render the acting session's focused view. Returns whether the send failed.
+    fn render_acting(&mut self, id: ConnId) -> bool {
+        let Self {
+            runtime, sessions, ..
+        } = &mut *self;
+        let Some(session) = sessions.get_mut(&id) else {
+            return false;
+        };
+        render_focused(runtime, &mut session.conn, &session.transport).is_err()
     }
 
     /// Re-render every session *other* than `acting` that needs it: one
@@ -537,7 +817,22 @@ impl ServeLoop {
     /// primary — the durable seat a reconnecting mirror resumes — and (b) any
     /// view another live session still references. A no-op for an unknown id (a
     /// session already removed by its `quit` flow, then reported disconnected).
+    ///
+    /// P4-21 tail: any server request this connection still owes an answer to is
+    /// resolved with `nil` first, so a command parked on a prompt/clipboard read
+    /// resumes rather than waiting forever on a vanished client.
     fn remove_session(&mut self, id: ConnId) {
+        let owed: Vec<RequestId> = self
+            .pending_requests
+            .iter()
+            .filter(|&(_, &(conn_id, _))| conn_id == id)
+            .map(|(&request_id, _)| request_id)
+            .collect();
+        for request_id in owed {
+            if let Some((_, Some(command))) = self.pending_requests.remove(&request_id) {
+                self.dispatcher.resolve(command, None);
+            }
+        }
         let Some(session) = self.sessions.remove(&id) else {
             return;
         };
@@ -625,6 +920,9 @@ struct Connection {
     own_view: Option<WireViewId>,
     /// Viewport height in lines (updated by `Resize`).
     height: u64,
+    /// Viewport width in columns (updated by `Resize`); the `LayoutUpdate`
+    /// window's width (P4-26).
+    width: u64,
     /// What was last rendered per view — the snapshot-vs-delta decision
     /// compares against it (DESIGN §6.3).
     last_render: HashMap<WireViewId, render::RenderState>,
@@ -638,6 +936,7 @@ impl Connection {
             focused: None,
             own_view: None,
             height: 24,
+            width: 80,
             last_render: HashMap::new(),
         }
     }
@@ -666,6 +965,30 @@ enum Flow {
 #[derive(Debug, Default, Clone, Copy)]
 struct EffectOutcome {
     quit: bool,
+    shutdown: bool,
+}
+
+/// What the feed step decided a message needs next — the after-input step and
+/// the observer broadcast run against the whole session map afterwards.
+enum Routed {
+    /// A request (Hello/AttachView) that replied and rendered itself.
+    Handled { gone: bool },
+    /// An input notification fed cleanly: run the after-input step.
+    Input,
+    /// The session leaves (a `Goodbye`, or a feed that hit a dead transport).
+    Gone,
+    /// A response to a server-initiated request (P4-21).
+    Response {
+        request_id: RequestId,
+        response: ClientResponse,
+    },
+}
+
+/// The outcome of an after-input step: whether the acting session left (a send
+/// failed or a `quit` verb) and whether the whole server should stop (`shutdown`).
+#[derive(Debug, Default, Clone, Copy)]
+struct AfterInput {
+    gone: bool,
     shutdown: bool,
 }
 
@@ -737,6 +1060,11 @@ fn handle_request(
             transport.send(FromServer::Notification(ServerNotification::StyleTable(
                 render::default_style_table(),
             )))?;
+            // P4-26: a one-window layout precedes the initial snapshot so the
+            // client caches its geometry before the first content arrives.
+            if let Some(layout) = layout_notification(conn) {
+                transport.send(FromServer::Notification(layout))?;
+            }
             render_focused(runtime, conn, transport)
         }
         // Mirror the session's primary view (F-3, DESIGN §3.2): the client's
@@ -759,8 +1087,41 @@ fn handle_request(
                 id,
                 result: Ok(ServerResponse::AttachView { view: wire_view }),
             })?;
+            // P4-26: focus moved to the mirrored view, so the layout's window
+            // now names it — re-emit before the render.
+            if let Some(layout) = layout_notification(conn) {
+                transport.send(FromServer::Notification(layout))?;
+            }
             render_focused(runtime, conn, transport)
         }
+    }
+}
+
+/// The one-window `LayoutUpdate` for `conn`'s current focus (P4-26): window 0
+/// showing the focused view over the full drawable area from the last `Resize`.
+/// `None` before the handshake gives the connection a focused view.
+fn layout_notification(conn: &Connection) -> Option<ServerNotification> {
+    let view = conn.focused?;
+    Some(ServerNotification::LayoutUpdate(Layout {
+        windows: vec![Window {
+            id: WindowId(0),
+            view,
+            x: 0,
+            y: 0,
+            width: conn.width as u32,
+            height: conn.height as u32,
+        }],
+    }))
+}
+
+/// Parse a Lua cursor-shape name (P4-25) to its protocol enum; `None` for an
+/// unknown name, which the caller warns about and skips.
+fn parse_cursor_shape(shape: &str) -> Option<CursorShape> {
+    match shape {
+        "block" => Some(CursorShape::Block),
+        "bar" => Some(CursorShape::Bar),
+        "underline" => Some(CursorShape::Underline),
+        _ => None,
     }
 }
 
@@ -804,7 +1165,15 @@ fn handle_notification(
                 log::warn!("text input failed: {err}");
             }
         }
-        ClientNotification::Resize { height, .. } => conn.height = u64::from(height).max(1),
+        ClientNotification::Resize { width, height } => {
+            conn.height = u64::from(height).max(1);
+            conn.width = u64::from(width).max(1);
+            // P4-26: the drawable area changed, so the layout does — emit it
+            // before the after-input render (which stays the sync point).
+            if let Some(layout) = layout_notification(conn) {
+                transport.send(FromServer::Notification(layout))?;
+            }
+        }
         ClientNotification::ViewportMoved { view, top_line } => {
             if let Some(&core) = conn.views.get(&view) {
                 set_scroll(runtime, core, top_line);
@@ -861,37 +1230,6 @@ fn execute_command(
         Err(err) => log::warn!("command {command:?} failed: {err}"),
     }
     Ok(())
-}
-
-/// Drain the UI-effect queue after a command: forward status/message effects as
-/// notifications and report which P4-19 lifecycle verbs were seen. Messages are
-/// forwarded before the verb takes effect.
-fn emit_ui_effects(
-    runtime: &LuaRuntime,
-    transport: &ServerTransport,
-) -> Result<EffectOutcome, Disconnected> {
-    let effects = match runtime.lua().app_data_ref::<UiEffects>() {
-        Some(queue) => queue.drain(),
-        None => return Ok(EffectOutcome::default()),
-    };
-    let mut outcome = EffectOutcome::default();
-    for effect in effects {
-        match effect {
-            UiEffect::Status(text) => {
-                transport.send(FromServer::Notification(ServerNotification::StatusUpdate {
-                    text,
-                }))?
-            }
-            UiEffect::Message(text) => {
-                transport.send(FromServer::Notification(ServerNotification::MessageArea {
-                    text,
-                }))?
-            }
-            UiEffect::Quit => outcome.quit = true,
-            UiEffect::Shutdown => outcome.shutdown = true,
-        }
-    }
-    Ok(outcome)
 }
 
 fn set_scroll(runtime: &LuaRuntime, core: CoreViewId, top_line: u64) {
@@ -1055,6 +1393,15 @@ mod tests {
             client.recv().unwrap(),
             FromServer::Notification(ServerNotification::StyleTable(_))
         ));
+        // P4-26: a one-window layout naming the focused view precedes the snapshot.
+        match client.recv().unwrap() {
+            FromServer::Notification(ServerNotification::LayoutUpdate(layout)) => {
+                assert_eq!(layout.windows.len(), 1);
+                assert_eq!(layout.windows[0].id, WindowId(0));
+                assert_eq!(layout.windows[0].view, WireViewId(0));
+            }
+            other => panic!("expected layout, got {other:?}"),
+        }
         match client.recv().unwrap() {
             FromServer::Notification(ServerNotification::ViewSnapshot(snap)) => {
                 assert_eq!(snap.view, WireViewId(0));
@@ -1274,6 +1621,11 @@ mod tests {
             }))
             .unwrap();
 
+        // P4-26: the resize re-emits the layout ahead of the forced snapshot.
+        assert!(matches!(
+            client.recv().unwrap(),
+            FromServer::Notification(ServerNotification::LayoutUpdate(_))
+        ));
         assert!(matches!(
             client.recv().unwrap(),
             FromServer::Notification(ServerNotification::ViewSnapshot(_))
@@ -1375,7 +1727,8 @@ mod tests {
         handle.join().unwrap().unwrap();
     }
 
-    /// Handshake + drain the Hello response, style table, and initial snapshot.
+    /// Handshake + drain the Hello response, style table, layout, and initial
+    /// snapshot (F-5 P4-26 added the layout ahead of the snapshot).
     fn hello(client: &iota_protocol::ClientTransport) {
         client
             .send(FromClient::Request {
@@ -1386,7 +1739,7 @@ mod tests {
                 },
             })
             .unwrap();
-        for _ in 0..3 {
+        for _ in 0..4 {
             client.recv().unwrap();
         }
     }
@@ -1824,6 +2177,10 @@ mod tests {
             c2.recv().unwrap(),
             FromServer::Notification(ServerNotification::StyleTable(_))
         ));
+        assert!(matches!(
+            c2.recv().unwrap(),
+            FromServer::Notification(ServerNotification::LayoutUpdate(_))
+        ));
         let snap = c2.recv().unwrap();
         assert_eq!(
             render_parts(&snap).map(|(_, text, _)| text).as_deref(),
@@ -2049,5 +2406,495 @@ mod tests {
             vec![owned],
             "only the departing connection's own unshared view closes, once",
         );
+    }
+
+    // ── Slice F-5: server-initiated requests, mode/cursor/layout emission ──
+
+    /// An escape keystroke (leaves vim insert for normal).
+    fn esc_key() -> FromClient {
+        FromClient::Notification(ClientNotification::Key(KeyEvent::new(
+            KeyCode::Escape,
+            Modifiers::NONE,
+        )))
+    }
+
+    /// Drain a client's stream until the server issues a request; return its id
+    /// and payload, skipping any renders/notifications in between.
+    fn recv_request(client: &iota_protocol::ClientTransport) -> (RequestId, ServerRequest) {
+        loop {
+            if let FromServer::Request { id, request } = client.recv().unwrap() {
+                return (id, request);
+            }
+        }
+    }
+
+    /// Drain until both a `ModeChanged` and a `CursorStyle` have arrived (their
+    /// relative order is unimportant, P4-24/25), returning the mode and shape.
+    fn recv_mode_and_style(
+        client: &iota_protocol::ClientTransport,
+    ) -> (String, iota_protocol::CursorShape) {
+        let mut mode = None;
+        let mut shape = None;
+        loop {
+            match client.recv().unwrap() {
+                FromServer::Notification(ServerNotification::ModeChanged { mode: m, .. }) => {
+                    mode = Some(m);
+                }
+                FromServer::Notification(ServerNotification::CursorStyle { style, .. }) => {
+                    shape = Some(style.shape);
+                }
+                _ => continue,
+            }
+            if let (Some(mode), Some(shape)) = (&mode, &shape) {
+                return (mode.clone(), *shape);
+            }
+        }
+    }
+
+    /// Drain until a full snapshot at `version` arrives (skipping stale observer
+    /// snapshots queued from earlier edits); return its concatenated line text.
+    fn snapshot_text_at(client: &iota_protocol::ClientTransport, version: u64) -> String {
+        loop {
+            if let FromServer::Notification(ServerNotification::ViewSnapshot(snap)) =
+                client.recv().unwrap()
+                && snap.version == version
+            {
+                return snap
+                    .lines
+                    .iter()
+                    .flat_map(|line| line.spans.iter().map(|span| span.text.as_str()))
+                    .collect();
+            }
+        }
+    }
+
+    /// Drain until a render whose concatenated text contains `needle`.
+    fn recv_render_containing(client: &iota_protocol::ClientTransport, needle: &str) {
+        loop {
+            let msg = client.recv().unwrap();
+            if let Some((_, text, _)) = render_parts(&msg)
+                && text.contains(needle)
+            {
+                return;
+            }
+        }
+    }
+
+    /// A command that prompts and inserts the answer, or reports a cancel — the
+    /// full P4-21 suspend/resume round trip driven from Lua.
+    const ASK_COMMAND: &str = r#"
+        iota.command.define("ask", function(ctx)
+            local a = iota.prompt("Name? ")
+            if a then ctx.view:insert(a) else iota.message("cancelled") end
+        end)
+    "#;
+
+    #[test]
+    fn prompt_round_trip() {
+        // A command suspends on `iota.prompt`; the server relays a `Prompt`
+        // request, feeds the answer back, and the resumed command edits (P4-21).
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(ASK_COMMAND).unwrap();
+            srv.run(server)
+        });
+
+        hello(&client);
+        client
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "ask".to_owned(),
+                    args: vec![],
+                },
+            ))
+            .unwrap();
+
+        let (id, request) = recv_request(&client);
+        match request {
+            ServerRequest::Prompt { message, default } => {
+                assert_eq!(message, "Name? ");
+                assert_eq!(default, None);
+            }
+            other => panic!("expected Prompt, got {other:?}"),
+        }
+
+        client
+            .send(FromClient::Response {
+                id,
+                response: ClientResponse::Prompt {
+                    answer: Some("bob".to_owned()),
+                },
+            })
+            .unwrap();
+
+        recv_render_containing(&client, "bob");
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn declined_prompt_resumes_nil() {
+        // A declined prompt resumes the command with `nil` (P4-21): no edit, but
+        // the command's cancel branch runs, so a message still arrives (no hang).
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(ASK_COMMAND).unwrap();
+            srv.run(server)
+        });
+
+        hello(&client);
+        client
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "ask".to_owned(),
+                    args: vec![],
+                },
+            ))
+            .unwrap();
+
+        let (id, _) = recv_request(&client);
+        client
+            .send(FromClient::Response {
+                id,
+                response: ClientResponse::Prompt { answer: None },
+            })
+            .unwrap();
+
+        let cancelled = loop {
+            if let FromServer::Notification(ServerNotification::MessageArea { text }) =
+                client.recv().unwrap()
+            {
+                break text;
+            }
+        };
+        assert_eq!(cancelled, "cancelled");
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn response_from_wrong_connection_is_ignored() {
+        // A response is honored only from the connection the request was sent to
+        // (P4-21): B answering A's prompt is dropped, so A's own answer still
+        // resumes the command.
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(ASK_COMMAND).unwrap();
+            srv.serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        hello(&client_b);
+
+        client_a
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "ask".to_owned(),
+                    args: vec![],
+                },
+            ))
+            .unwrap();
+        let (id, _) = recv_request(&client_a);
+
+        // B tries to answer A's request; it must be ignored.
+        client_b
+            .send(FromClient::Response {
+                id,
+                response: ClientResponse::Prompt {
+                    answer: Some("evil".to_owned()),
+                },
+            })
+            .unwrap();
+
+        // A answers for real — proving the request was never consumed by B.
+        client_a
+            .send(FromClient::Response {
+                id,
+                response: ClientResponse::Prompt {
+                    answer: Some("bob".to_owned()),
+                },
+            })
+            .unwrap();
+        recv_render_containing(&client_a, "bob");
+
+        drop(client_a);
+        drop(client_b);
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn disconnect_with_pending_prompt_resolves_nil() {
+        // A client that drops with a prompt outstanding must not wedge the loop
+        // (P4-21 tail): its parked command is resolved `nil` on teardown, and the
+        // server keeps serving the other client.
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(ASK_COMMAND).unwrap();
+            srv.serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        hello(&client_b);
+
+        client_a
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "ask".to_owned(),
+                    args: vec![],
+                },
+            ))
+            .unwrap();
+        recv_request(&client_a); // the prompt is now pending on A
+        drop(client_a);
+
+        // The server still responds to B after A vanishes mid-prompt.
+        client_b.send(char_key('Q')).unwrap();
+        recv_render_containing(&client_b, "Q");
+
+        drop(client_b);
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn vim_clipboard_round_trip() {
+        // `"+yy` writes the line to the wire clipboard (fire-and-forget, P4-22);
+        // `"+p` reads it back over a server request (P4-27) and pastes it.
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.enable_vim_bindings().unwrap();
+            srv.run(server)
+        });
+
+        hello(&client);
+
+        // Type a line, then leave insert for normal (like vim_colon_q_quits).
+        client
+            .send(FromClient::Notification(ClientNotification::TextInput {
+                text: "hello".to_owned(),
+            }))
+            .unwrap();
+        client.send(esc_key()).unwrap();
+
+        // `"+yy`: yank the line into the system-clipboard register.
+        for ch in ['"', '+', 'y', 'y'] {
+            client.send(char_key(ch)).unwrap();
+        }
+        let (write_id, request) = recv_request(&client);
+        match request {
+            ServerRequest::ClipboardWrite { register, text } => {
+                assert_eq!(register.as_deref(), Some("+"));
+                assert_eq!(text, "hello\n");
+            }
+            other => panic!("expected ClipboardWrite, got {other:?}"),
+        }
+        client
+            .send(FromClient::Response {
+                id: write_id,
+                response: ClientResponse::Ack,
+            })
+            .unwrap();
+
+        // `"+p`: read the clipboard back and paste it.
+        for ch in ['"', '+', 'p'] {
+            client.send(char_key(ch)).unwrap();
+        }
+        let (read_id, request) = recv_request(&client);
+        match request {
+            ServerRequest::ClipboardRead { register } => {
+                assert_eq!(register.as_deref(), Some("+"));
+            }
+            other => panic!("expected ClipboardRead, got {other:?}"),
+        }
+        client
+            .send(FromClient::Response {
+                id: read_id,
+                response: ClientResponse::Clipboard {
+                    text: Some("clip\n".to_owned()),
+                },
+            })
+            .unwrap();
+        recv_render_containing(&client, "clip");
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn mode_changed_and_cursor_style_on_insert() {
+        // Entering/leaving vim insert emits `ModeChanged` + `CursorStyle`
+        // (P4-24/25) to the actor *and* a mirror sharing its view.
+        use iota_protocol::CursorShape;
+
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.enable_vim_bindings().unwrap();
+            srv.serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        hello(&client_b);
+        mirror(&client_b); // B shares A's caret, so it shares its mode/shape.
+
+        // Reach vim normal first (the fresh view opens in the modeless baseline).
+        client_a.send(esc_key()).unwrap();
+        assert_eq!(
+            recv_mode_and_style(&client_a),
+            ("normal".to_owned(), CursorShape::Block)
+        );
+        assert_eq!(
+            recv_mode_and_style(&client_b),
+            ("normal".to_owned(), CursorShape::Block)
+        );
+
+        client_a.send(char_key('i')).unwrap();
+        assert_eq!(
+            recv_mode_and_style(&client_a),
+            ("insert".to_owned(), CursorShape::Bar)
+        );
+        assert_eq!(
+            recv_mode_and_style(&client_b),
+            ("insert".to_owned(), CursorShape::Bar),
+            "the mirror shares the caret's shape",
+        );
+
+        client_a.send(esc_key()).unwrap();
+        assert_eq!(
+            recv_mode_and_style(&client_a),
+            ("normal".to_owned(), CursorShape::Block)
+        );
+        assert_eq!(
+            recv_mode_and_style(&client_b),
+            ("normal".to_owned(), CursorShape::Block)
+        );
+
+        drop(client_a);
+        drop(client_b);
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn layout_update_on_hello_and_resize() {
+        // The one-window layout is pinned on hello and re-emitted on resize with
+        // the new drawable size (P4-26).
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        client
+            .send(FromClient::Request {
+                id: RequestId(0),
+                request: ClientRequest::Hello {
+                    client_name: "test".to_owned(),
+                    version: PROTOCOL_VERSION,
+                },
+            })
+            .unwrap();
+        // Response, style table, then the layout — before the initial snapshot.
+        client.recv().unwrap();
+        client.recv().unwrap();
+        match client.recv().unwrap() {
+            FromServer::Notification(ServerNotification::LayoutUpdate(layout)) => {
+                assert_eq!(layout.windows.len(), 1);
+                let window = layout.windows[0];
+                assert_eq!(window.id, WindowId(0));
+                assert_eq!(window.view, WireViewId(0));
+                assert_eq!((window.width, window.height), (80, 24));
+            }
+            other => panic!("expected layout, got {other:?}"),
+        }
+        assert!(matches!(
+            client.recv().unwrap(),
+            FromServer::Notification(ServerNotification::ViewSnapshot(_))
+        ));
+
+        client
+            .send(FromClient::Notification(ClientNotification::Resize {
+                width: 100,
+                height: 40,
+            }))
+            .unwrap();
+        match client.recv().unwrap() {
+            FromServer::Notification(ServerNotification::LayoutUpdate(layout)) => {
+                let window = layout.windows[0];
+                assert_eq!((window.width, window.height), (100, 40));
+            }
+            other => panic!("expected layout, got {other:?}"),
+        }
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn two_clients_converge() {
+        // Interleaved edits from two independent views on the shared buffer leave
+        // both clients rendering the same final text (P4-10/28 convergence).
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            Server::new().unwrap().serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        hello(&client_b);
+
+        // Round-trip each edit (drain the actor's render) so they serialize.
+        for (client, ch) in [
+            (&client_a, 'a'),
+            (&client_b, 'b'),
+            (&client_a, 'c'),
+            (&client_b, 'd'),
+        ] {
+            client
+                .send(FromClient::Notification(ClientNotification::TextInput {
+                    text: ch.to_string(),
+                }))
+                .unwrap();
+            loop {
+                if render_parts(&client.recv().unwrap()).is_some() {
+                    break;
+                }
+            }
+        }
+
+        // A resize to a new size forces each a full snapshot (a same-size resize
+        // is a no-op); four edits leave the shared buffer at version 4, the
+        // version both must converge on.
+        for client in [&client_a, &client_b] {
+            client
+                .send(FromClient::Notification(ClientNotification::Resize {
+                    width: 100,
+                    height: 40,
+                }))
+                .unwrap();
+        }
+        let text_a = snapshot_text_at(&client_a, 4);
+        let text_b = snapshot_text_at(&client_b, 4);
+        assert_eq!(
+            text_a, text_b,
+            "both clients converge on the same buffer text"
+        );
+
+        drop(client_a);
+        drop(client_b);
+        handle.join().unwrap().unwrap();
     }
 }

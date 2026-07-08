@@ -11,11 +11,21 @@
 use std::collections::{BTreeMap, HashMap};
 
 use iota_protocol::{
-    ClientNotification, ClientRequest, ClientResponse, ClientTransport, CursorMarker, Disconnected,
-    FromClient, FromServer, KeyEvent, PROTOCOL_VERSION, ProtocolError, ProtocolVersion, RequestId,
-    ServerNotification, ServerRequest, ServerResponse, Style, StyleId, StyledSpan, ViewDelta,
-    ViewId, ViewSnapshot,
+    ClientNotification, ClientRequest, ClientResponse, ClientTransport, CursorMarker, CursorStyle,
+    Disconnected, FromClient, FromServer, KeyEvent, Layout, PROTOCOL_VERSION, ProtocolError,
+    ProtocolVersion, RequestId, ServerNotification, ServerRequest, ServerResponse, Style, StyleId,
+    StyledSpan, ViewDelta, ViewId, ViewSnapshot,
 };
+
+/// Answers a [`ServerRequest::Prompt`]: the question and an optional default,
+/// returning the user's answer (`None` = cancelled). See P4-23.
+type PromptHandler = Box<dyn FnMut(&str, Option<&str>) -> Option<String>>;
+/// Answers a [`ServerRequest::ClipboardRead`]: the register name, returning the
+/// clipboard text if available. See P4-23.
+type ClipboardReadHandler = Box<dyn FnMut(Option<&str>) -> Option<String>>;
+/// Handles a [`ServerRequest::ClipboardWrite`]: the register name and the text
+/// to store. See P4-23.
+type ClipboardWriteHandler = Box<dyn FnMut(Option<&str>, &str)>;
 
 /// Something went wrong talking to the server.
 #[derive(Debug, thiserror::Error)]
@@ -94,7 +104,6 @@ impl ViewState {
 }
 
 /// A connection to an iota server, with a cached view of rendered state.
-#[derive(Debug)]
 pub struct Client {
     transport: ClientTransport,
     next_request_id: u64,
@@ -111,6 +120,42 @@ pub struct Client {
     status: String,
     message: String,
     running: bool,
+    /// Per-view mode string, read model over `ModeChanged` (P4-24).
+    modes: HashMap<ViewId, String>,
+    /// Per-view caret appearance, read model over `CursorStyle` (P4-25).
+    cursor_styles: HashMap<ViewId, CursorStyle>,
+    /// The last `LayoutUpdate`, read model (P4-26).
+    layout: Option<Layout>,
+    on_prompt: Option<PromptHandler>,
+    on_clipboard_read: Option<ClipboardReadHandler>,
+    on_clipboard_write: Option<ClipboardWriteHandler>,
+}
+
+// Hand-written because the boxed handler closures (P4-23) have no `Debug`
+// impl; presence is shown instead of contents, mirroring `ClientTransport`'s
+// manual impl for the same reason.
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("transport", &self.transport)
+            .field("next_request_id", &self.next_request_id)
+            .field("server_name", &self.server_name)
+            .field("negotiated", &self.negotiated)
+            .field("views", &self.views)
+            .field("view_order", &self.view_order)
+            .field("focused", &self.focused)
+            .field("styles", &self.styles)
+            .field("status", &self.status)
+            .field("message", &self.message)
+            .field("running", &self.running)
+            .field("modes", &self.modes)
+            .field("cursor_styles", &self.cursor_styles)
+            .field("layout", &self.layout)
+            .field("on_prompt", &self.on_prompt.is_some())
+            .field("on_clipboard_read", &self.on_clipboard_read.is_some())
+            .field("on_clipboard_write", &self.on_clipboard_write.is_some())
+            .finish()
+    }
 }
 
 impl Client {
@@ -132,6 +177,12 @@ impl Client {
             status: String::new(),
             message: String::new(),
             running: true,
+            modes: HashMap::new(),
+            cursor_styles: HashMap::new(),
+            layout: None,
+            on_prompt: None,
+            on_clipboard_read: None,
+            on_clipboard_write: None,
         };
 
         let id = client.alloc_request_id();
@@ -254,6 +305,34 @@ impl Client {
         Ok(())
     }
 
+    // ── Server-request handlers (P4-23) ─────────────────────────────────
+    //
+    // `Client` auto-declines every server-initiated request (`None`/`Ack`) by
+    // default so it stays behavior-identical until a concrete client opts in.
+    // Registering a handler here is what "opting in" means.
+
+    /// Answer `ServerRequest::Prompt`: called with the question and an
+    /// optional default, returning the user's answer (`None` = cancelled).
+    /// Unregistered, every prompt is declined — unchanged from pre-F-5
+    /// behavior.
+    pub fn on_prompt(&mut self, f: impl FnMut(&str, Option<&str>) -> Option<String> + 'static) {
+        self.on_prompt = Some(Box::new(f));
+    }
+
+    /// Answer `ServerRequest::ClipboardRead`: called with the register name,
+    /// returning the clipboard text if available. Unregistered, every read
+    /// reports unavailable (`None`) — unchanged from pre-F-5 behavior.
+    pub fn on_clipboard_read(&mut self, f: impl FnMut(Option<&str>) -> Option<String> + 'static) {
+        self.on_clipboard_read = Some(Box::new(f));
+    }
+
+    /// Handle `ServerRequest::ClipboardWrite`: called with the register name
+    /// and the text to store. Always `Ack`s the server regardless of whether
+    /// a handler is registered — a write has no answer to withhold.
+    pub fn on_clipboard_write(&mut self, f: impl FnMut(Option<&str>, &str) + 'static) {
+        self.on_clipboard_write = Some(Box::new(f));
+    }
+
     // ── Inbound pump ─────────────────────────────────────────────────
 
     /// Block until the server's terminal render for the last input arrives,
@@ -322,21 +401,44 @@ impl Client {
             ServerNotification::Shutdown => self.running = false,
             // Extends the palette; entries not listed are unchanged.
             ServerNotification::StyleTable(update) => self.styles.extend(update.entries),
-            // Modes, cursor shape, and layout are not yet rendered by the
-            // crude client; they are accepted and ignored.
-            ServerNotification::ModeChanged { .. }
-            | ServerNotification::CursorStyle { .. }
-            | ServerNotification::LayoutUpdate(_) => {}
+            // Read models only (P4-24/25/26): rendering policy (e.g. vim's
+            // `-- INSERT --` status text) belongs to Lua, not this cache.
+            ServerNotification::ModeChanged { view, mode } => {
+                self.modes.insert(view, mode);
+            }
+            ServerNotification::CursorStyle { view, style } => {
+                self.cursor_styles.insert(view, style);
+            }
+            ServerNotification::LayoutUpdate(layout) => self.layout = Some(layout),
         }
     }
 
-    /// Auto-answer a server request. The crude client owns no clipboard or modal
-    /// UI, so it declines cleanly rather than leaving the server waiting.
-    fn answer(&self, id: RequestId, request: ServerRequest) -> Result<(), ClientError> {
+    /// Answer a server request through the registered handler, or the P4-23
+    /// decline default (`None`/`Ack`) when none is registered — the concrete
+    /// client (debug client, TUI) opts in via `on_prompt`/`on_clipboard_read`/
+    /// `on_clipboard_write`; every other client stays behavior-identical.
+    fn answer(&mut self, id: RequestId, request: ServerRequest) -> Result<(), ClientError> {
         let response = match request {
-            ServerRequest::ClipboardRead { .. } => ClientResponse::Clipboard { text: None },
-            ServerRequest::Prompt { .. } => ClientResponse::Prompt { answer: None },
-            ServerRequest::ClipboardWrite { .. } => ClientResponse::Ack,
+            ServerRequest::ClipboardRead { register } => {
+                let text = match &mut self.on_clipboard_read {
+                    Some(handler) => handler(register.as_deref()),
+                    None => None,
+                };
+                ClientResponse::Clipboard { text }
+            }
+            ServerRequest::Prompt { message, default } => {
+                let answer = match &mut self.on_prompt {
+                    Some(handler) => handler(&message, default.as_deref()),
+                    None => None,
+                };
+                ClientResponse::Prompt { answer }
+            }
+            ServerRequest::ClipboardWrite { register, text } => {
+                if let Some(handler) = &mut self.on_clipboard_write {
+                    handler(register.as_deref(), &text);
+                }
+                ClientResponse::Ack
+            }
         };
         self.transport.send(FromClient::Response { id, response })?;
         Ok(())
@@ -389,13 +491,36 @@ impl Client {
         let id = self.focused.or_else(|| self.view_order.first().copied())?;
         self.views.get(&id).map(|state| (id, state))
     }
+
+    /// `view`'s current mode string, as last announced by `ModeChanged`
+    /// (P4-24). Read model only: the status-line text (e.g. vim's
+    /// `-- INSERT --`) remains the keymap package's own policy, not this
+    /// cache's concern.
+    pub fn mode(&self, view: ViewId) -> Option<&str> {
+        self.modes.get(&view).map(String::as_str)
+    }
+
+    /// `view`'s current caret appearance, as last announced by `CursorStyle`
+    /// (P4-25) — Lua policy over a view-tagged effect, cached here read-only.
+    pub fn cursor_style(&self, view: ViewId) -> Option<CursorStyle> {
+        self.cursor_styles.get(&view).copied()
+    }
+
+    /// The most recently announced window layout (P4-26). `None` until the
+    /// server's first `LayoutUpdate` (sent on `Hello`, so any connected
+    /// client has one after its initial render).
+    pub fn layout(&self) -> Option<&Layout> {
+        self.layout.as_ref()
+    }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use iota_protocol::{HelloResult, LineUpdate, StyleId, in_process};
+    use iota_protocol::{
+        CursorShape, HelloResult, LineUpdate, StyleId, Window, WindowId, in_process,
+    };
 
     #[test]
     fn delta_patches_cached_lines() {
@@ -561,5 +686,166 @@ mod tests {
 
         // The advisory `view` field names the view being left (the mirror).
         assert_eq!(fake_server.join().unwrap(), ViewId(2));
+    }
+
+    /// Handshakes a fake server that then issues one `ServerRequest::Prompt`
+    /// and expects an answer, sending a terminal render afterward so the
+    /// caller's `tick()` returns.
+    fn connect_and_prompt(
+        message: &'static str,
+        default: Option<&'static str>,
+        expected: ClientResponse,
+    ) -> (Client, std::thread::JoinHandle<()>) {
+        let (client_t, server_t) = in_process();
+        let fake_server = std::thread::spawn(move || {
+            let FromClient::Request {
+                id,
+                request: ClientRequest::Hello { .. },
+            } = server_t.recv().unwrap()
+            else {
+                unreachable!("expected Hello");
+            };
+            server_t
+                .send(FromServer::Response {
+                    id,
+                    result: Ok(ServerResponse::Hello(HelloResult {
+                        server_name: "test".to_owned(),
+                        version: PROTOCOL_VERSION,
+                    })),
+                })
+                .unwrap();
+            server_t
+                .send(FromServer::Notification(snapshot_for(ViewId(1))))
+                .unwrap();
+
+            let req_id = RequestId(100);
+            server_t
+                .send(FromServer::Request {
+                    id: req_id,
+                    request: ServerRequest::Prompt {
+                        message: message.to_owned(),
+                        default: default.map(str::to_owned),
+                    },
+                })
+                .unwrap();
+            let FromClient::Response { id, response } = server_t.recv().unwrap() else {
+                unreachable!("expected a Response to the Prompt request");
+            };
+            assert_eq!(id, req_id);
+            assert_eq!(response, expected);
+
+            // Terminal render so the caller's `tick()` (blocked processing the
+            // Prompt request above) returns.
+            server_t
+                .send(FromServer::Notification(snapshot_for(ViewId(1))))
+                .unwrap();
+        });
+
+        (Client::connect(client_t, "test").unwrap(), fake_server)
+    }
+
+    #[test]
+    fn registered_prompt_handler_answers() {
+        let (mut client, fake_server) = connect_and_prompt(
+            "path?",
+            None,
+            ClientResponse::Prompt {
+                answer: Some("answer.txt".to_owned()),
+            },
+        );
+        client.on_prompt(|message, default| {
+            assert_eq!(message, "path?");
+            assert_eq!(default, None);
+            Some("answer.txt".to_owned())
+        });
+        client.tick().unwrap();
+        fake_server.join().unwrap();
+    }
+
+    #[test]
+    fn unregistered_prompt_still_declines() {
+        // No handler registered (P4-23 default): behavior-identical to
+        // pre-F-5 auto-decline.
+        let (mut client, fake_server) =
+            connect_and_prompt("path?", None, ClientResponse::Prompt { answer: None });
+        client.tick().unwrap();
+        fake_server.join().unwrap();
+    }
+
+    #[test]
+    fn mode_cursor_style_and_layout_notifications_populate_caches() {
+        let (client_t, server_t) = in_process();
+        let fake_server = std::thread::spawn(move || {
+            let FromClient::Request {
+                id,
+                request: ClientRequest::Hello { .. },
+            } = server_t.recv().unwrap()
+            else {
+                unreachable!("expected Hello");
+            };
+            server_t
+                .send(FromServer::Response {
+                    id,
+                    result: Ok(ServerResponse::Hello(HelloResult {
+                        server_name: "test".to_owned(),
+                        version: PROTOCOL_VERSION,
+                    })),
+                })
+                .unwrap();
+            server_t
+                .send(FromServer::Notification(snapshot_for(ViewId(1))))
+                .unwrap();
+
+            server_t
+                .send(FromServer::Notification(ServerNotification::ModeChanged {
+                    view: ViewId(1),
+                    mode: "insert".to_owned(),
+                }))
+                .unwrap();
+            server_t
+                .send(FromServer::Notification(ServerNotification::CursorStyle {
+                    view: ViewId(1),
+                    style: CursorStyle {
+                        shape: CursorShape::Bar,
+                        blink: true,
+                    },
+                }))
+                .unwrap();
+            server_t
+                .send(FromServer::Notification(ServerNotification::LayoutUpdate(
+                    Layout {
+                        windows: vec![Window {
+                            id: WindowId(0),
+                            view: ViewId(1),
+                            x: 0,
+                            y: 0,
+                            width: 80,
+                            height: 24,
+                        }],
+                    },
+                )))
+                .unwrap();
+
+            // Terminal render so the caller's `tick()` returns.
+            server_t
+                .send(FromServer::Notification(snapshot_for(ViewId(1))))
+                .unwrap();
+        });
+
+        let mut client = Client::connect(client_t, "test").unwrap();
+        client.tick().unwrap();
+
+        assert_eq!(client.mode(ViewId(1)), Some("insert"));
+        assert_eq!(
+            client.cursor_style(ViewId(1)),
+            Some(CursorStyle {
+                shape: CursorShape::Bar,
+                blink: true,
+            })
+        );
+        assert_eq!(client.layout().unwrap().windows.len(), 1);
+        assert_eq!(client.layout().unwrap().windows[0].view, ViewId(1));
+
+        fake_server.join().unwrap();
     }
 }

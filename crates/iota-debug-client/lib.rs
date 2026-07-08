@@ -8,28 +8,46 @@
 //!
 //! Each input line is either editor text (inserted at the caret) or a `:`
 //! command. After anything that reaches the server it blocks for the re-render
-//! and reprints the view.
+//! and reprints the view. This is also the reference client for the P4-23
+//! server-request handlers: an interactive `Prompt` and an in-memory fake
+//! clipboard backing `"+`/`"*` (`:clip`).
 
+use std::cell::RefCell;
 use std::io::{self, BufRead, Write};
+use std::rc::Rc;
 
 use iota_client::Client;
-use iota_protocol::{KeyCode, KeyEvent, Modifiers, Style, StyledSpan};
+use iota_protocol::{CursorShape, KeyCode, KeyEvent, Modifiers, Style, StyledSpan};
 
 /// Run the REPL until the user quits, the input ends, or the server shuts down.
-pub fn run<R: BufRead, W: Write>(
+///
+/// `input` and `output` are shared (`Rc<RefCell<_>>`) with the handlers
+/// registered below (P4-23): an interactive `Prompt` reads its answer from the
+/// same stream the REPL reads commands from, and prints through the same
+/// stream the REPL renders through — one terminal, one conversation. The
+/// `'static` bounds are what let those handler closures live inside `client`
+/// past this call's own stack frame.
+pub fn run<R: BufRead + 'static, W: Write + 'static>(
     client: &mut Client,
-    mut input: R,
-    mut output: W,
+    input: R,
+    output: W,
 ) -> io::Result<()> {
-    render(client, &mut output)?;
+    let input = Rc::new(RefCell::new(input));
+    let output = Rc::new(RefCell::new(output));
+    let clipboard: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+
+    install_prompt_handler(client, Rc::clone(&input), Rc::clone(&output));
+    install_clipboard_handlers(client, Rc::clone(&clipboard));
+
+    render(client, &mut *output.borrow_mut())?;
 
     let mut line = String::new();
     loop {
-        write!(output, "\niota> ")?;
-        output.flush()?;
+        write!(output.borrow_mut(), "\niota> ")?;
+        output.borrow_mut().flush()?;
 
         line.clear();
-        if input.read_line(&mut line)? == 0 {
+        if input.borrow_mut().read_line(&mut line)? == 0 {
             let _ = client.goodbye();
             break;
         }
@@ -41,15 +59,22 @@ pub fn run<R: BufRead, W: Write>(
                 break;
             }
             Action::Help => {
-                write_help(&mut output)?;
+                write_help(&mut *output.borrow_mut())?;
                 continue;
             }
             Action::Refresh => {
-                render(client, &mut output)?;
+                render(client, &mut *output.borrow_mut())?;
+                continue;
+            }
+            Action::Clip => {
+                match clipboard.borrow().as_deref() {
+                    Some(text) => writeln!(output.borrow_mut(), "{text}")?,
+                    None => writeln!(output.borrow_mut(), "(empty)")?,
+                }
                 continue;
             }
             Action::Unknown(command) => {
-                writeln!(output, "unknown command: :{command} (try :h)")?;
+                writeln!(output.borrow_mut(), "unknown command: :{command} (try :h)")?;
                 continue;
             }
             Action::Insert(text) => {
@@ -77,10 +102,10 @@ pub fn run<R: BufRead, W: Write>(
                     break;
                 }
                 if !client.is_running() {
-                    writeln!(output, "server shut down")?;
+                    writeln!(output.borrow_mut(), "server shut down")?;
                     break;
                 }
-                render(client, &mut output)?;
+                render(client, &mut *output.borrow_mut())?;
                 continue;
             }
             Action::Save(path) => {
@@ -98,8 +123,8 @@ pub fn run<R: BufRead, W: Write>(
                 // `mirror` blocks for its own render, so handle it like
                 // `Keys`: print here and skip the shared tick+render below.
                 match client.mirror() {
-                    Ok(_) => render(client, &mut output)?,
-                    Err(err) => writeln!(output, "mirror failed: {err}")?,
+                    Ok(_) => render(client, &mut *output.borrow_mut())?,
+                    Err(err) => writeln!(output.borrow_mut(), "mirror failed: {err}")?,
                 }
                 continue;
             }
@@ -112,7 +137,7 @@ pub fn run<R: BufRead, W: Write>(
                 if client.drain().is_err() {
                     break;
                 }
-                render(client, &mut output)?;
+                render(client, &mut *output.borrow_mut())?;
                 continue;
             }
         }
@@ -123,14 +148,60 @@ pub fn run<R: BufRead, W: Write>(
             break;
         }
         if !client.is_running() {
-            writeln!(output, "server shut down")?;
+            writeln!(output.borrow_mut(), "server shut down")?;
             break;
         }
-        render(client, &mut output)?;
+        render(client, &mut *output.borrow_mut())?;
     }
 
-    writeln!(output, "bye")?;
+    writeln!(output.borrow_mut(), "bye")?;
     Ok(())
+}
+
+/// Wire the interactive prompt (P4-23): print the question — and the default,
+/// if the server offered one — to the REPL's own output stream, then read the
+/// answer from the REPL's own input stream (empty line, including EOF,
+/// cancels). This is what makes the debug client the reference implementation
+/// for `ServerRequest::Prompt`: every other client either declines (the
+/// `Client` default) or, for the TUI, defers to Phase 5.
+fn install_prompt_handler<R: BufRead + 'static, W: Write + 'static>(
+    client: &mut Client,
+    input: Rc<RefCell<R>>,
+    output: Rc<RefCell<W>>,
+) {
+    client.on_prompt(move |message, default| {
+        let prompt = match default {
+            Some(default) => format!("{message} [{default}]"),
+            None => message.to_owned(),
+        };
+        let _ = writeln!(output.borrow_mut(), "\n{prompt}");
+        let _ = write!(output.borrow_mut(), "> ");
+        let _ = output.borrow_mut().flush();
+
+        let mut line = String::new();
+        match input.borrow_mut().read_line(&mut line) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
+        }
+        let trimmed = line.trim_end_matches(['\n', '\r']);
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    });
+}
+
+/// One in-memory slot backs both `"+` and `"*` (P4-23, P4-27): the debug
+/// client doesn't distinguish clipboard registers by name, only whether one
+/// was written — enough to smoke a full `"+yy` / `:clip` / `"+p` round trip in
+/// one terminal.
+fn install_clipboard_handlers(client: &mut Client, slot: Rc<RefCell<Option<String>>>) {
+    let read_slot = Rc::clone(&slot);
+    client.on_clipboard_read(move |_register| read_slot.borrow().clone());
+    client.on_clipboard_write(move |_register, text| {
+        *slot.borrow_mut() = Some(text.to_owned());
+    });
 }
 
 /// What an input line means.
@@ -156,6 +227,8 @@ enum Action {
     Mirror,
     /// `:detach` — release a mirror and return to this client's own view (F-4, P4-17).
     Detach,
+    /// `:clip` — show the fake clipboard's current contents (P4-23).
+    Clip,
     Unknown(String),
 }
 
@@ -201,6 +274,7 @@ fn interpret(line: &str) -> Action {
         },
         "mirror" => Action::Mirror,
         "detach" => Action::Detach,
+        "clip" => Action::Clip,
         // `:ctrl v` — a ctrl-modified character (the server tokenizes it as
         // `C-v`), since `:key` has no modifier syntax.
         "ctrl" => match parts.next().and_then(|arg| {
@@ -237,7 +311,7 @@ fn render<W: Write>(client: &Client, output: &mut W) -> io::Result<()> {
         version.minor
     )?;
 
-    if let Some((_, view)) = client.primary_view() {
+    if let Some((view_id, view)) = client.primary_view() {
         let cursor = view.primary_cursor();
         if view.lines.is_empty() {
             writeln!(output, "(empty buffer)")?;
@@ -252,7 +326,18 @@ fn render<W: Write>(client: &Client, output: &mut W) -> io::Result<()> {
             writeln!(output, "{marker}{line:>3} │ {text}")?;
         }
         if let Some(c) = cursor {
-            writeln!(output, "    caret: line {}, col {}", c.line, c.column)?;
+            // Non-`None` only once a mode-hook has pushed a `CursorStyle`
+            // (P4-25) for this view; cheap and test-visible in lieu of an
+            // actual terminal cursor.
+            let shape = client
+                .cursor_style(view_id)
+                .map(|style| format!(" [{}]", shape_name(style.shape)))
+                .unwrap_or_default();
+            writeln!(
+                output,
+                "    caret: line {}, col {}{shape}",
+                c.line, c.column
+            )?;
         }
     } else {
         writeln!(output, "(no view)")?;
@@ -265,6 +350,14 @@ fn render<W: Write>(client: &Client, output: &mut W) -> io::Result<()> {
         writeln!(output, "message: {}", client.message())?;
     }
     Ok(())
+}
+
+fn shape_name(shape: CursorShape) -> &'static str {
+    match shape {
+        CursorShape::Block => "block",
+        CursorShape::Bar => "bar",
+        CursorShape::Underline => "underline",
+    }
 }
 
 /// A line's spans as text, wrapping styled runs in truecolor SGR sequences
@@ -345,6 +438,10 @@ fn write_help<W: Write>(output: &mut W) -> io::Result<()> {
         output,
         "  :detach         release a mirror, return to your own view"
     )?;
+    writeln!(
+        output,
+        "  :clip           show the fake clipboard's contents"
+    )?;
     Ok(())
 }
 
@@ -396,5 +493,131 @@ mod tests {
     fn mirror_and_detach_commands_parse() {
         assert!(matches!(interpret(":mirror"), Action::Mirror));
         assert!(matches!(interpret(":detach"), Action::Detach));
+    }
+
+    #[test]
+    fn clip_command_parses() {
+        assert!(matches!(interpret(":clip"), Action::Clip));
+    }
+
+    /// A `Write` sink over a shared buffer so a test can read back what `run`
+    /// printed after the fact.
+    #[derive(Clone)]
+    struct SharedBuf(Rc<RefCell<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn interactive_prompt_reads_the_answer_from_the_repl_input_stream() {
+        use iota_client::Client;
+        use iota_protocol::{
+            ClientNotification, ClientRequest, ClientResponse, FromClient, FromServer, HelloResult,
+            PROTOCOL_VERSION, RequestId, ServerNotification, ServerRequest, ServerResponse, ViewId,
+            ViewSnapshot, in_process,
+        };
+
+        // The fake server drives just the wire-level shape of a prompt round
+        // trip (P4-23); it is not `iota-server`, so nothing here depends on
+        // the Lua-side command that would trigger a real prompt.
+        let (client_t, server_t) = in_process();
+        let fake_server = std::thread::spawn(move || {
+            let FromClient::Request {
+                id,
+                request: ClientRequest::Hello { .. },
+            } = server_t.recv().unwrap()
+            else {
+                unreachable!("expected Hello");
+            };
+            server_t
+                .send(FromServer::Response {
+                    id,
+                    result: Ok(ServerResponse::Hello(HelloResult {
+                        server_name: "test".to_owned(),
+                        version: PROTOCOL_VERSION,
+                    })),
+                })
+                .unwrap();
+            server_t
+                .send(FromServer::Notification(ServerNotification::ViewSnapshot(
+                    ViewSnapshot {
+                        view: ViewId(1),
+                        version: 1,
+                        top_line: 0,
+                        lines: vec![],
+                        cursors: vec![],
+                    },
+                )))
+                .unwrap();
+
+            // The REPL's first scripted line ("hello") reaches the server as
+            // plain inserted text before the prompt fires.
+            let FromClient::Notification(ClientNotification::TextInput { text }) =
+                server_t.recv().unwrap()
+            else {
+                unreachable!("expected TextInput");
+            };
+            assert_eq!(text, "hello");
+
+            let req_id = RequestId(7);
+            server_t
+                .send(FromServer::Request {
+                    id: req_id,
+                    request: ServerRequest::Prompt {
+                        message: "path?".to_owned(),
+                        default: None,
+                    },
+                })
+                .unwrap();
+            let FromClient::Response { id, response } = server_t.recv().unwrap() else {
+                unreachable!("expected a Response to the Prompt request");
+            };
+            assert_eq!(id, req_id);
+            assert_eq!(
+                response,
+                ClientResponse::Prompt {
+                    answer: Some("myanswer".to_owned())
+                }
+            );
+
+            server_t
+                .send(FromServer::Notification(ServerNotification::ViewSnapshot(
+                    ViewSnapshot {
+                        view: ViewId(1),
+                        version: 2,
+                        top_line: 0,
+                        lines: vec![],
+                        cursors: vec![],
+                    },
+                )))
+                .unwrap();
+
+            let FromClient::Notification(ClientNotification::Goodbye) = server_t.recv().unwrap()
+            else {
+                unreachable!("expected Goodbye");
+            };
+        });
+
+        let mut client = Client::connect(client_t, "test").unwrap();
+        // "hello" is inserted (triggering the tick that surfaces the prompt
+        // mid-flight); "myanswer" is read by the prompt handler, not
+        // `interpret`; ":q" ends the REPL.
+        let input = io::Cursor::new(b"hello\nmyanswer\n:q\n".to_vec());
+        let out_buf = Rc::new(RefCell::new(Vec::new()));
+        let output = SharedBuf(Rc::clone(&out_buf));
+
+        run(&mut client, input, output).unwrap();
+
+        let printed = String::from_utf8(out_buf.borrow().clone()).unwrap();
+        assert!(printed.contains("path?"));
+
+        fake_server.join().unwrap();
     }
 }

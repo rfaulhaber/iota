@@ -6,18 +6,24 @@
 //! `iota-protocol` (plus ratatui/crossterm). The server is wired in-process by
 //! the root binary, which hands us a connected [`Client`].
 
+mod cursor_style;
 mod key;
+mod osc52;
 mod render;
 
-use std::io::{self, Stdout};
+use std::cell::Cell;
+use std::io::{self, Stdout, Write};
+use std::rc::Rc;
 use std::time::Duration;
 
+use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use iota_client::Client;
+use iota_protocol::CursorStyle;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
@@ -41,6 +47,16 @@ pub fn run(client: &mut Client) -> io::Result<()> {
 }
 
 fn event_loop(terminal: &mut Term, client: &mut Client) -> io::Result<()> {
+    // Set once per run: the handler is a `'static` closure stored inside
+    // `client`, not something threaded through the loop by value.
+    let clipboard_dirty = Rc::new(Cell::new(false));
+    install_osc52_clipboard(client, Rc::clone(&clipboard_dirty));
+    // Read and prompt are left unregistered (P4-23): OSC 52 read is widely
+    // disabled by terminals, and the modal prompt UI is a Phase 5 gap — both
+    // fall through to `Client`'s decline default.
+
+    let mut applied_cursor_style: Option<CursorStyle> = None;
+
     loop {
         terminal.draw(|frame| render::draw(frame, client))?;
 
@@ -70,10 +86,55 @@ fn event_loop(terminal: &mut Term, client: &mut Client) -> io::Result<()> {
             break;
         }
 
+        // A clipboard write (P4-23) emits an OSC 52 escape straight to stdout
+        // from inside the handler above, bypassing ratatui's diffed frame
+        // buffer entirely. OSC 52 is invisible on a compliant terminal (no
+        // glyph, no cursor move), but force a full repaint anyway so a less
+        // compliant one can't leave a visible artifact — the draw at the top
+        // of the next iteration then paints over it.
+        if clipboard_dirty.take() {
+            terminal.clear()?;
+        }
+
+        apply_cursor_style(terminal, client, &mut applied_cursor_style)?;
+
         if !client.is_running() {
             break;
         }
     }
+    Ok(())
+}
+
+/// Register the OSC 52 clipboard-write handler (P4-23). The write goes
+/// straight to the process's own stdout — not the ratatui backend's buffered
+/// writer — since it must reach the terminal immediately as a control
+/// sequence, not wait for the next diffed frame.
+fn install_osc52_clipboard(client: &mut Client, dirty: Rc<Cell<bool>>) {
+    client.on_clipboard_write(move |_register, text| {
+        let mut stdout = io::stdout();
+        let _ = stdout.write_all(osc52::clipboard_write_sequence(text).as_bytes());
+        let _ = stdout.flush();
+        dirty.set(true);
+    });
+}
+
+/// Apply the focused view's cached [`CursorStyle`] (P4-25) via crossterm,
+/// re-issuing the escape only when the style actually changed.
+fn apply_cursor_style(
+    terminal: &mut Term,
+    client: &Client,
+    applied: &mut Option<CursorStyle>,
+) -> io::Result<()> {
+    let style = client
+        .primary_view()
+        .and_then(|(view, _)| client.cursor_style(view));
+    if style == *applied {
+        return Ok(());
+    }
+    if let Some(style) = style {
+        execute!(terminal.backend_mut(), cursor_style::to_crossterm(style))?;
+    }
+    *applied = style;
     Ok(())
 }
 
@@ -97,6 +158,13 @@ fn setup() -> io::Result<Term> {
 
 fn restore(terminal: &mut Term) -> io::Result<()> {
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    // Restore the terminal's own cursor shape (P4-25) alongside the rest of
+    // the teardown — otherwise a session left in `bar` (e.g. mid-insert)
+    // would leak that shape into the shell prompt after exit.
+    execute!(
+        terminal.backend_mut(),
+        SetCursorStyle::DefaultUserShape,
+        LeaveAlternateScreen
+    )?;
     terminal.show_cursor()
 }

@@ -34,3 +34,22 @@ end
 function iota.async.echo(text)
   return coroutine.yield({ __effect = "echo", text = text })
 end
+
+-- Server-initiated requests (P4-21). Unlike `iota.async.*`, these do not spawn a
+-- background job: the yielded effect is relayed to the acting client as a
+-- protocol request and the command resumes with the client's answer. Both demote
+-- the command on their yield like any async primitive.
+
+-- Ask the client for a line of input, resuming with the answer or `nil` on
+-- cancel/decline. `default` is a suggested value the client may pre-fill.
+function iota.prompt(message, default)
+  return coroutine.yield({ __effect = "prompt", message = message, default = default })
+end
+
+-- Read the client's clipboard, resuming with the text or `nil` if unavailable.
+-- `write` is installed in Rust (fire-and-forget, P4-22); `or {}` keeps whichever
+-- install ran first from clobbering the other.
+iota.clipboard = iota.clipboard or {}
+function iota.clipboard.read(register)
+  return coroutine.yield({ __effect = "clipboard_read", register = register })
+end

@@ -1,4 +1,5 @@
 pub mod buffer;
+pub mod client_request;
 pub mod command;
 pub mod error;
 pub mod highlight;
@@ -8,7 +9,7 @@ pub mod register;
 pub mod runtime;
 pub mod scheduler;
 pub(crate) mod stale;
-pub(crate) mod state;
+pub mod state;
 pub(crate) mod syntax;
 pub mod task;
 pub mod ui;

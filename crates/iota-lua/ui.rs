@@ -14,6 +14,7 @@
 //! (keymap design §8) will subsume it; until then it keeps the server free of
 //! any knowledge of *which* Lua command set a status.
 
+use iota_core::view::ViewId;
 use mlua::Lua;
 use parking_lot::Mutex;
 
@@ -30,6 +31,16 @@ pub enum UiEffect {
     /// The editor was asked to stop (P4-19): every session is shut down and the
     /// serve loop returns.
     Shutdown,
+    /// A view's caret shape is now `shape` (P4-25). Which mode gets which shape
+    /// is Lua paradigm policy, so the shape rides as a *string* — `iota-lua`
+    /// stays protocol-type-free; the server parses it to a `CursorShape` and
+    /// warns/skips on an unknown name. Routed like `ModeChanged`: every session
+    /// focused on `view`.
+    CursorStyle {
+        view: ViewId,
+        shape: String,
+        blink: bool,
+    },
 }
 
 /// A FIFO of pending [`UiEffect`]s, shared between Lua (producer) and the
@@ -72,6 +83,29 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     iota.set(
         "shutdown",
         lua.create_function(|lua, ()| push(lua, UiEffect::Shutdown))?,
+    )?;
+
+    // `iota.cursor_style(view, shape[, blink])` (P4-25). `view` is a view handle
+    // (the `ctx.view` a command / state hook receives); `blink` defaults false.
+    iota.set(
+        "cursor_style",
+        lua.create_function(
+            |lua,
+             (view, shape, blink): (
+                mlua::UserDataRef<crate::view::ViewHandle>,
+                String,
+                Option<bool>,
+            )| {
+                push(
+                    lua,
+                    UiEffect::CursorStyle {
+                        view: view.view_id(),
+                        shape,
+                        blink: blink.unwrap_or(false),
+                    },
+                )
+            },
+        )?,
     )?;
 
     Ok(())

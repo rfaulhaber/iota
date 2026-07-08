@@ -38,6 +38,12 @@ impl ViewHandle {
         Self { id }
     }
 
+    /// The core [`ViewId`] this handle names, for Rust callers that receive a
+    /// handle from Lua (e.g. `iota.cursor_style`).
+    pub(crate) fn view_id(&self) -> ViewId {
+        self.id
+    }
+
     fn with_editor<T>(
         lua: &mlua::Lua,
         f: impl FnOnce(&Editor) -> mlua::Result<T>,
