@@ -37,7 +37,7 @@ catalog** + protocol test suite.
 | **F-2** | Multi-client server: an accept loop + connection multiplexing onto the single Lua thread; per-client `Connection`; shared editor state. Two `--connect` terminals see shared buffers. |
 | **F-3** | Shared-view attachment (mirroring) + per-client views (DESIGN §3.2): `AttachView` request; independent views by default, mirrored on request. |
 | **F-4** | Connection lifecycle: **persistent daemon** (survives zero clients), detach/reconnect, `DetachView` (mirror → own view), Lua-visible `quit`/`shutdown`, **shutdown-on-drop** transport teardown (the F-1 reader-thread leak), version-negotiation hardening. |
-| **F-5** | Complete the message catalog (DESIGN §6.2: `StatusUpdate`, `ModeChanged`, `LayoutUpdate`, `Prompt`, clipboard requests, …) + protocol test suite (sync, reconnection, version negotiation) and golden-corpus expansion. |
+| **F-5** | Complete the message catalog: **server-initiated request plumbing** (`Prompt`, clipboard requests → the `"+`/`"*` registers) riding the yield-demotion machinery, `ModeChanged`/`CursorStyle`/`LayoutUpdate` emission, client-side handlers + protocol test suite and golden-corpus expansion. |
 
 Multi-client (F-2) is the deep one: the Lua runtime is single-threaded (one Lua
 state on the main thread), so connections cannot be thread-per-client touching
@@ -45,6 +45,176 @@ Lua. The intended model is **per-connection reader threads feeding one merged,
 connection-tagged inbound channel** that the single loop drains — an extension
 of F-1's reader-thread transport. F-1 deliberately lands the transport first so
 F-2 is "add an accept loop + a connection tag," not a rewrite.
+
+## Slice F-5: completing the message catalog
+
+Every message DESIGN §6.2 promised now has a producer and a consumer. The deep
+piece is **server-initiated requests**: `Prompt` and the clipboard requests
+need a Lua command to suspend mid-execution, wait for a *protocol response*
+(not a background job), and resume — the first real composition of the D-7
+yield-demotion machinery with the wire. Everything else is emission and
+policy: `ModeChanged`/`CursorStyle` from state transitions, a minimal
+`LayoutUpdate`, the vim `"+`/`"*` clipboard registers the D-6a design
+explicitly parked for this slice, and the golden/test-suite expansion the
+Phase 5 freeze needs. **No wire-format changes** — the catalog types have
+existed since D-3/F-1; F-5 makes them real.
+
+### Decisions
+
+- **P4-21 (server-initiated requests ride yield demotion).** A command calls
+  `iota.prompt(message[, default])` or `iota.clipboard.read([register])`;
+  the shim yields an effect table like any async primitive. The dispatcher
+  recognizes these kinds and, instead of spawning a background job, records
+  the request in a server-visible **`ClientRequests`** app-data queue tagged
+  with the parked `CommandId` (`Parked.job` becomes `Option<JobId>` — there
+  is no tokio job to cancel). The server drains the queue on the acting path
+  (beside `UiEffects`), allocates a wire `RequestId` from its own counter
+  (server→client ids are an independent number space per MessagePack-RPC),
+  sends the `ServerRequest` to the **acting connection**, and records
+  `RequestId → (ConnId, Option<CommandId>)` in a pending map. When
+  `FromClient::Response` arrives — verified against the recorded `ConnId`,
+  otherwise ignored — the answer becomes a resume value via a new public
+  `Dispatcher::resolve(id, Option<String>)` seam over the existing resumption
+  channel, and the response is handled as a full after-input step (pump,
+  effects, render: the resumed command may edit). Everything downstream is
+  inherited for free: `E_STALE` guards the resumed segment, `C-g` cancels the
+  parked command (a late response resolves a dead id and is dropped — the
+  existing stale-resumption rule), and F-4's `remove_session` resolves the
+  departing connection's pending entries with `nil` so no coroutine parks
+  forever on a vanished client. No answer timeout (local trusted clients;
+  `C-g` is the escape hatch). Known inherited gap: the drain attributes
+  requests to the acting session, so a command that slept *then* prompted may
+  ask the wrong client — same attribution rule as `UiEffects`, resolved by
+  the async server loop, not here.
+
+- **P4-22 (clipboard write is fire-and-forget).** `iota.clipboard.write(text[,
+  register])` enqueues a `ClipboardWrite` entry **without yielding** — a yank
+  to `"+` must not demote the command to await an `Ack` nobody consumes. The
+  pending-map entry carries `CommandId: None`; the eventual `Ack` resolves
+  nothing and is dropped. Ordering is safe unawaited: the transport is FIFO,
+  so a subsequent `"+p`'s `ClipboardRead` is processed by the client after
+  the write it depends on. The wire shape stays a request (per the §6.2
+  catalog) — only the server's interest in the reply changed.
+
+- **P4-23 (client handlers, decline defaults).** `Client` grows optional
+  handlers — prompt, clipboard-read, clipboard-write — defaulting to today's
+  auto-decline (`None`/`Ack`), so every existing client is behavior-identical
+  until it opts in. The **debug client** becomes the reference implementation:
+  a `Prompt` prints the question and reads the answer from its own stdin line
+  stream (empty line = cancel/`nil`), and an **in-memory string** backs the
+  clipboard (`:clip` prints it) — enough to smoke the full round trip in one
+  terminal pair. The **TUI** implements clipboard *write* via **OSC 52**
+  (no new dependency, works over SSH; terminals widely disable OSC 52 *read*
+  for good reason, so read declines), and defers the modal prompt UI to
+  Phase 5 — a declined prompt is a `nil` answer, which callers must handle
+  anyway. First neutral use of the prompt: **`edit` with no argument prompts
+  for the path** (base package); `nil` → "edit: cancelled" in the message
+  area.
+
+- **P4-24 (`ModeChanged` mirrors the D-9 transition queue).** State
+  transitions are recorded in `StateTransitions` and consumed entirely inside
+  `InputRouter::fire_state_hooks` — the server never sees them. The hook
+  drain now *also* records `(view, to)` into a server-visible **`ModeChanges`**
+  app-data queue (same pattern as `UiEffects`); the server drains it after
+  input and sends `ModeChanged { view, mode }` to **every session whose
+  focused core view is the transitioned view** — mirrors included, which is
+  the point: a mirror shares cursors, so it must share the caret's mode
+  context too. Chained hook transitions emit one message each; clients render
+  the last. The client caches a per-view mode string (read model only; the
+  status-line `-- INSERT --` text remains vim's `iota.status` policy,
+  untouched).
+
+- **P4-25 (`CursorStyle` is Lua policy over a view-tagged effect).** Which
+  mode gets which caret shape is paradigm policy and must not live in Rust:
+  a new `iota.cursor_style(view, shape[, blink])` pushes
+  `UiEffect::CursorStyle { view, shape, blink }` (shape as a *string* —
+  `iota-lua` stays protocol-type-free; the server parses to `CursorShape`,
+  warns and skips on an unknown name). The vim package extends its existing
+  mode-indicator hooks: `insert` enters → `bar`, exits → `block`. Routing
+  matches P4-24 (every session focused on the view). The TUI applies it via
+  crossterm `SetCursorStyle` (restoring the terminal default on teardown);
+  the debug client appends the shape to its caret line — cheap and
+  test-visible.
+
+- **P4-26 (`LayoutUpdate`: minimal single-window emission).** The server
+  pushes a one-window `Layout` (window 0 = the focused view, full drawable
+  area from the last `Resize`) on `Hello`, `AttachView`, and `Resize`.
+  Clients cache it; nothing renders differently yet — real split layouts are
+  Phase 5 Lua window management. This exists so the message has a producer,
+  a consumer, and a golden pin before the freeze, not because it is useful
+  today.
+
+- **P4-27 (vim `"+`/`"*` as clipboard-mediated registers).** Exactly the
+  D-6a v1 gap closing on schedule (`keymap-state-mode.md` §9.4 deferred them
+  to "the Phase 4 ClipboardRead/ClipboardWrite protocol requests"). In the
+  vim register policy (if/else chains, matching the existing `"%` shape):
+  *reads* — `iota.op.paste` gains a `"+`/`"*` branch issuing
+  `iota.clipboard.read(name)` (the command demotes; on resume, `nil` →
+  "clipboard unavailable" message and no edit); *writes* — `write_register`
+  gains an early branch issuing `iota.clipboard.write` (fire-and-forget,
+  P4-22). The clipboard sees **joined text** (multiple-cursor-semantics.md:
+  slots joined with `\n`; linewise content carries a trailing `\n`) and a
+  read produces a single slot (every cursor pastes the same text — the
+  existing one-slot rule). The trailing-`\n` ⇒ linewise heuristic matches
+  vim's own clipboard behavior. `"+` and `"*` are distinct names on the wire
+  (`register: Option<String>`); what they mean is the client's affair (the
+  debug client's fake backs both with one string).
+
+- **P4-28 (protocol test suite + golden expansion).** Golden pins for every
+  still-unpinned catalog variant (`StatusUpdate`, `MessageArea`, `ModeChanged`,
+  `CursorStyle`, `LayoutUpdate`, `Shutdown`, `AttachView` request/response,
+  `DetachView`, `Goodbye`, `ExecuteCommand`, `Resize`, `ViewportMoved`,
+  `ServerRequest::{Prompt, ClipboardRead, ClipboardWrite}`,
+  `ClientResponse::{Prompt, Clipboard, Ack}`, and an error response) — after
+  F-5 the corpus covers the whole catalog, which is the freeze's regression
+  net. Plus: a two-client **convergence** test (interleaved edits, both
+  clients' final text identical), server-level prompt and clipboard round
+  trips, a response-from-the-wrong-connection ignored, and
+  disconnect-with-pending-prompt resolving `nil` (the command completes, the
+  daemon does not wedge).
+
+### Where code lives
+
+The cross-chunk contract, pinned here so the pieces compose: `iota-lua` gains
+`client_request.rs` — `ClientRequests` app-data queue of
+`ClientRequestEffect::{Prompt { message, default, command }, ClipboardRead {
+register, command }, ClipboardWrite { register, text } }` (installed in
+`keymap::install`), `Dispatcher::resolve(&self, CommandId, Option<String>)`,
+`state::ModeChanges` (drain → `Vec<(CoreViewId, String)>`), and
+`UiEffect::CursorStyle { view, shape, blink }`; the prompt/clipboard shims
+live in `runtime/core/command.lua` beside `iota.async`; register policy in
+`runtime/vim`; the no-arg `edit` prompt in `runtime/base`. `iota-server`
+owns the drains, the pending-request map, the `Response` arm, and the
+P4-24/25/26 emission. `iota-client` owns the handlers and the mode/cursor/
+layout caches; `iota-tui` OSC 52 + `SetCursorStyle`; `iota-debug-client` the
+interactive prompt, the fake clipboard, and `:clip`. `iota-protocol` is
+untouched except `tests/golden.rs`.
+
+### Tests
+
+`iota-lua`: a prompt effect parks the command and `resolve` resumes it with
+the text / with `nil`; a clipboard write enqueues without parking;
+`cancel_all` with a pending prompt drops the late resolution harmlessly; the
+`ModeChanges` mirror records what hooks consumed. `iota-server`: prompt
+round trip (command → `ServerRequest::Prompt` → answer → buffer carries it);
+declined prompt; wrong-connection response ignored; disconnect-with-pending
+resolves `nil`; `"+yy`/`"+p` full clipboard round trip against a scripted
+client; `ModeChanged` + `CursorStyle` on vim `i`/`<esc>` (and delivered to a
+mirror); `LayoutUpdate` on hello/resize; convergence. `iota-client`: handler
+plumbing (a registered prompt handler answers; default declines); cache
+updates. Golden: the P4-28 list. Live smoke: two `--connect --debug`
+terminals — `"+yy` in one, `:clip` shows the line client-side, `"+p` pastes
+it back; `:e<cr>` with no path prompts interactively and opens the answered
+file; `i`/`<esc>` shows mode lines and a caret-shape tag; the TUI cursor
+visibly changes shape in insert mode.
+
+### Deferred
+
+TUI modal prompt UI and real split layouts (Phase 5); OSC 52 clipboard
+*read* (terminal support is scarce and off by default); a system-clipboard
+crate (arboard) behind a feature if OSC 52 proves insufficient; request
+timeouts (local clients; `C-g` cancels); effect/request attribution for
+demoted commands (the async-server-loop rewrite owns it).
 
 ## Slice F-4: connection lifecycle
 
