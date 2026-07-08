@@ -425,7 +425,13 @@ impl Client {
             ServerNotification::CursorStyle { view, style } => {
                 self.cursor_styles.insert(view, style);
             }
-            ServerNotification::LayoutUpdate(layout) => self.layout = Some(layout),
+            // The layout names the focused view (G3-3) — authoritative over the
+            // render-inferred focus, so a multi-window client tracks it even
+            // when the next render targets a non-focused window.
+            ServerNotification::LayoutUpdate(layout) => {
+                self.focused = Some(layout.focused);
+                self.layout = Some(layout);
+            }
         }
     }
 
@@ -884,6 +890,7 @@ mod tests {
                             width: 80,
                             height: 24,
                         }],
+                        focused: ViewId(1),
                     },
                 )))
                 .unwrap();

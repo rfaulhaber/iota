@@ -1124,6 +1124,7 @@ fn layout_notification(conn: &Connection) -> Option<ServerNotification> {
             width: conn.width as u32,
             height: conn.height as u32,
         }],
+        focused: view,
     }))
 }
 

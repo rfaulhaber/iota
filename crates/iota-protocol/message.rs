@@ -139,11 +139,13 @@ pub struct HelloResult {
 
 /// A flat description of the client's window layout (DESIGN §2.1).
 ///
-/// A minimal first cut: a list of rectangular windows, each showing one view.
-/// The richer split-tree model arrives with the TUI in Phase 5.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// A list of rectangular windows, each showing one view, plus which view holds
+/// focus (G3-3) — a multi-window client places its hardware cursor there. The
+/// split-*tree* stays server-side Lua policy; the wire carries only rectangles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Layout {
     pub windows: Vec<Window>,
+    pub focused: ViewId,
 }
 
 /// One window in the layout: a view shown in a viewport rectangle, in cells.
