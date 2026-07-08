@@ -96,7 +96,10 @@ fn event_loop(terminal: &mut Term, client: &mut Client) -> io::Result<()> {
                         // G1-4: a wheel scroll is a peek, not a caret motion —
                         // move the focused view's viewport only; the server's
                         // caret-moved gate (G1-1) leaves it alone until the
-                        // next caret motion snaps it back.
+                        // next caret motion snaps it back. `primary_view`
+                        // already resolves through `Client::focused`, which a
+                        // `LayoutUpdate` points at the layout's focused view
+                        // (G3-6), so this needs no window-awareness of its own.
                         let target = client.primary_view().map(|(view, state)| {
                             (view, mouse::wheel_target(state.top_line, direction))
                         });

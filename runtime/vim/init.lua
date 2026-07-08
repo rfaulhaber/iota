@@ -1060,17 +1060,28 @@ iota.state.define("normal", {
       ctx.view:set_state("visual")
     end },
     ["C-v"] = { run = function(ctx) block_enter(ctx) end },
+    -- Window splits (G3-7): the classic `C-w` chords over the neutral
+    -- `iota.window` split-tree. Multi-token trie (Slice B), like `]f`/`[f`.
+    ["C-w"] = {
+      ["s"] = { run = function(ctx) iota.window.split(ctx, "h") end },
+      ["v"] = { run = function(ctx) iota.window.split(ctx, "v") end },
+      ["w"] = { run = function(ctx) iota.window.focus_next(ctx) end },
+      ["q"] = { run = function(ctx) iota.window.close(ctx) end },
+    },
     -- Ex command line (§9.7): `:` is vim policy over the neutral command-line
     -- state; the prompt prefix and ex-command vocabulary are this package's.
     [":"] = { run = function(ctx) iota.commandline.enter(ctx, ":") end },
   },
 })
 
--- Ex-command aliases over existing commands (§9.7).
+-- Ex-command aliases over existing commands (§9.7). `sp`/`vs` alias the neutral
+-- window commands (G3-7); `close-window`/`focus-next` are reachable by name.
 iota.command.__defs.w = iota.command.__defs.save
 iota.command.__defs.write = iota.command.__defs.save
 iota.command.__defs.e = iota.command.__defs.edit
 iota.command.__defs.q = iota.command.__defs.quit
+iota.command.__defs.sp = iota.command.__defs.split
+iota.command.__defs.vs = iota.command.__defs.vsplit
 
 -- Visual (char-wise selection) mode: motions *extend* the selection; an operator
 -- applies to the selection (object→verb). This is vim's own selection-first

@@ -4,6 +4,7 @@ use mlua::{FromLuaMulti, Lua};
 
 use crate::buffer::BufferHandle;
 use crate::error::LuaOutcomeExt;
+use crate::view::ViewHandle;
 
 /// Wraps a [`Lua`] VM with the editor's shared state and registered API.
 ///
@@ -81,6 +82,23 @@ impl LuaRuntime {
                     }
                     Err(err) => Err::<BufferHandle, _>(err).into_outcome(&lua),
                 }
+            })?,
+        )?;
+
+        // Open a fresh core view on a buffer handle's buffer, returning its own
+        // `ViewHandle` (G3-2). The one new engine surface splits need: window.lua
+        // creates the view a new window shows this way. Independent cursors/scroll
+        // by default (DESIGN §3.2), like any freshly opened view.
+        iota.set(
+            "open_view",
+            lua.create_function(|lua, buffer: mlua::UserDataRef<BufferHandle>| {
+                let mut editor = lua
+                    .app_data_mut::<Editor>()
+                    .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+                let view_id = editor
+                    .open_view(buffer.id())
+                    .map_err(mlua::Error::external)?;
+                Ok(ViewHandle::new(view_id))
             })?,
         )?;
 

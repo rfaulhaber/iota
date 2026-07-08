@@ -112,6 +112,51 @@ Live smoke: real TUI — `:sp` (vim), type in the top window, watch the
 bottom window mirror the buffer; `C-w w` to switch; independent scrolling
 (page down in one, the other holds); `C-w q` back to one window.
 
+### As-built (2026-07-08)
+
+Shipped as designed, with three corrections discovered en route — each now
+pinned by a test:
+
+1. **`needs_resync` gained a fourth condition (rect changed).** A split's
+   sibling keeps its wire id *and* buffer version, so only its shrunk
+   viewport signals staleness; without the rect check the sibling never
+   re-rendered on split (and unchanged windows emitted spurious deltas on
+   `focus-next`).
+2. **Splits inherit the splitting view's state.** A fresh view starts in
+   the core `insert` default, so a vim `:sp` opened an insert-mode window —
+   caught in the live smoke when `i` self-inserted. `iota.window.split` now
+   copies the current view's state to the new one (paradigm-neutral: vim
+   normal stays normal, cua insert stays insert).
+3. **Single-window layouts draw no window status row** (vim `laststatus=1`
+   semantics). The server intentionally stamps full viewport height for
+   never-split connections and `rect.height − 1` only for real splits;
+   since every connection gets a one-window `LayoutUpdate` at `Hello`, a
+   uniform per-window status row would have hidden the bottom text row.
+   An integration seam defect between two independently-correct choices,
+   caught in cross-chunk review.
+
+Mechanism shape: `Connection` caches the fractional layout
+(`None` = never-split); `apply_layout` registers wire ids, re-points focus,
+computes edge-stable cell rects (neighbouring edges round the same value —
+no gaps, no overflow), stamps viewport heights, emits `LayoutUpdate`, and
+runs the visibility diff through the same `views_to_close` rule F-4's
+disconnect teardown uses (one reap owner). `Resize` re-multiplies cached
+fractions with no Lua round trip, as designed. Renders generalized
+focused→visible; the TUI's `draw_layout` clamps rects defensively against
+resize races. 20 new tests across the three chunks + the inheritance pin
+(638 total); boundary/clippy/fmt clean. Live smoke (vim, 40×100 pty): `:sp`
+split with both status rows, an insert painting at rows 1 *and* 21 (both
+windows mirroring one buffer), `-- INSERT --` proving state inheritance,
+`C-w w` + `C-f` paging one window while the other held, `C-w q` collapsing
+back, clean exit.
+
+### Deferred (G-3 gaps)
+
+Ratios and interactive window resizing; `:split <file>`; mouse
+focus-follows-click (G-4); buffer names on the wire for window status
+labels; cua window bindings (needs its command-line story); the emacs
+`C-x 2` family (no emacs package yet).
+
 Today the viewport never moves: `View::scroll_top` exists but nothing writes
 it except `ViewportMoved` (which no client sends), the server renders every
 view at the default height of 24 because the TUI never reports `Resize`

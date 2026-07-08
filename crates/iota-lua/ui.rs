@@ -18,8 +18,13 @@ use iota_core::view::ViewId;
 use mlua::Lua;
 use parking_lot::Mutex;
 
+use crate::view::ViewHandle;
+
 /// A user-facing or session effect a command asked the editor to perform.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Not `Eq`: [`UiEffect::Layout`] carries `f64` fractions (G3-3), which do not
+/// implement `Eq`. `PartialEq` is all the drain-order tests need.
+#[derive(Debug, Clone, PartialEq)]
 pub enum UiEffect {
     /// Persistent status line text (e.g. save result).
     Status(String),
@@ -41,6 +46,29 @@ pub enum UiEffect {
         shape: String,
         blink: bool,
     },
+    /// This connection's window layout (G3-3): `windows` are the visible views
+    /// with their fractional rects, `focused` the view whose caret owns the
+    /// hardware cursor. The split-tree policy in `window.lua` computes this and
+    /// enqueues it via `iota.window.__emit`; the server multiplies the fractions
+    /// by the client's cell size, diffs visibility, and paints. Fractions (not
+    /// cells) so a terminal resize reflows with no Lua round trip (G3-1).
+    Layout {
+        client: u64,
+        focused: ViewId,
+        windows: Vec<LayoutWindow>,
+    },
+}
+
+/// One window in a client's fractional layout (G3-3): the view `view` occupies
+/// the rect `(fx, fy, fw, fh)`, every component a fraction of the drawable area
+/// in `0..1`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutWindow {
+    pub view: ViewId,
+    pub fx: f64,
+    pub fy: f64,
+    pub fw: f64,
+    pub fh: f64,
 }
 
 /// A FIFO of pending [`UiEffect`]s, shared between Lua (producer) and the
@@ -107,6 +135,48 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             },
         )?,
     )?;
+
+    // The raw layout emitter (G3-3): `window.lua`'s split-tree policy computes
+    // the fractional window list and calls this to enqueue the `Layout` effect.
+    // Kept private-ish (`__emit`) so packages drive the public `iota.window.*`
+    // surface `window.lua` installs on top of this table; `iota.window = iota.window
+    // or {}` there preserves this entry regardless of load order.
+    let window = lua.create_table()?;
+    window.set(
+        "__emit",
+        lua.create_function(
+            |lua, (client, focused, windows): (u64, mlua::UserDataRef<ViewHandle>, mlua::Table)| {
+                let focused_id = focused.view_id();
+                // The focused view is also one of `windows`, so the loop borrows
+                // the same handle; release this one first (shared UserDataRefs of
+                // one userdata still conflict in mlua).
+                drop(focused);
+                let mut list = Vec::new();
+                for entry in windows.sequence_values::<mlua::Table>() {
+                    let entry = entry?;
+                    let view = entry.get::<mlua::UserDataRef<ViewHandle>>("view")?;
+                    let view_id = view.view_id();
+                    drop(view);
+                    list.push(LayoutWindow {
+                        view: view_id,
+                        fx: entry.get("fx")?,
+                        fy: entry.get("fy")?,
+                        fw: entry.get("fw")?,
+                        fh: entry.get("fh")?,
+                    });
+                }
+                push(
+                    lua,
+                    UiEffect::Layout {
+                        client,
+                        focused: focused_id,
+                        windows: list,
+                    },
+                )
+            },
+        )?,
+    )?;
+    iota.set("window", window)?;
 
     Ok(())
 }

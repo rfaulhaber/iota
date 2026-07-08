@@ -33,7 +33,7 @@ use iota_lua::keymap::InputRouter;
 use iota_lua::runtime::LuaRuntime;
 use iota_lua::scheduler::Scheduler;
 use iota_lua::state::ModeChanges;
-use iota_lua::ui::{self, UiEffect, UiEffects};
+use iota_lua::ui::{self, LayoutWindow, UiEffect, UiEffects};
 use iota_lua::{keymap, register};
 use iota_protocol::{
     ClientNotification, ClientRequest, ClientResponse, CursorShape, CursorStyle, Disconnected,
@@ -444,6 +444,7 @@ impl ServeLoop {
                     runtime,
                     dispatcher,
                     input,
+                    id,
                     &mut session.conn,
                     &session.transport,
                     notification,
@@ -658,6 +659,22 @@ impl ServeLoop {
                         }
                     }
                 }
+                // G3-3: apply a window layout to the connection it names. The
+                // effect carries the acting `ctx.client` (G3-2); an effect for a
+                // session that has since gone is dropped inside `apply_layout`.
+                UiEffect::Layout {
+                    client,
+                    focused,
+                    windows,
+                } => {
+                    if self.apply_layout(client, focused, windows) {
+                        if client as ConnId == acting {
+                            acting_gone = true;
+                        } else {
+                            failed.push(client as ConnId);
+                        }
+                    }
+                }
             }
         }
         for sid in failed {
@@ -751,7 +768,10 @@ impl ServeLoop {
         }
     }
 
-    /// Render the acting session's focused view. Returns whether the send failed.
+    /// Render every visible window of the acting session (G3-5): the focused view
+    /// first (its delta drains the buffer damage), then each sibling window the
+    /// gate says is stale (a split's new/resized window, another view on the same
+    /// buffer). Returns whether a send failed.
     fn render_acting(&mut self, id: ConnId) -> bool {
         let Self {
             runtime, sessions, ..
@@ -759,14 +779,17 @@ impl ServeLoop {
         let Some(session) = sessions.get_mut(&id) else {
             return false;
         };
-        render_focused(runtime, &mut session.conn, &session.transport).is_err()
+        let acting_core = session.conn.focused_core().map(|(_, core)| core);
+        render_connection(runtime, &mut session.conn, &session.transport, acting_core).is_err()
     }
 
-    /// Re-render every session *other* than `acting` that needs it: one
-    /// **mirroring** the acting view (same core view — F-3, so a shared
-    /// cursor/scroll change shows up), or an **observer** on the same buffer
-    /// whose version advanced (P4-10, it re-syncs with a snapshot since the
-    /// acting delta drained the damage). A send failure tears down that observer.
+    /// Re-render every *visible* window of every session other than `acting` that
+    /// needs it (G3-5): a window **mirroring** the acting view (same core view —
+    /// F-3, so a shared cursor/scroll change shows up), or an **observer** on the
+    /// same buffer whose version advanced (P4-10, it re-syncs with a snapshot
+    /// since the acting delta drained the damage). Only stale windows render, so
+    /// no unchanged sibling emits an empty delta. A send failure tears down that
+    /// session.
     fn broadcast_to_observers(&mut self, acting: ConnId, acting_core: Option<CoreViewId>) {
         let mut disconnected = Vec::new();
         {
@@ -777,20 +800,37 @@ impl ServeLoop {
                 if id == acting {
                     continue;
                 }
-                let Some((wire, core)) = session.conn.focused_core() else {
-                    continue;
-                };
-                let mirrors_acting = acting_core == Some(core);
-                let version_advanced = session
-                    .conn
-                    .last_render
-                    .get(&wire)
-                    .map(|state| state.version)
-                    != Some(view_buffer_version(runtime, core));
-                if !mirrors_acting && !version_advanced {
-                    continue;
+                for (wire, core) in visible_views(&session.conn) {
+                    if !needs_resync(&session.conn, runtime, wire, core, acting_core) {
+                        continue;
+                    }
+                    if render_view(runtime, &mut session.conn, &session.transport, wire, core)
+                        .is_err()
+                    {
+                        disconnected.push(id);
+                        break;
+                    }
                 }
-                if render_focused(runtime, &mut session.conn, &session.transport).is_err() {
+            }
+        }
+        for id in disconnected {
+            self.remove_session(id);
+        }
+    }
+
+    /// Re-render every session's visible windows (after a keymap timeout, which
+    /// has no single acting connection): the focused window unconditionally (its
+    /// state may have transitioned), the rest gated. Tears down any that
+    /// disconnect on send.
+    fn render_all(&mut self) {
+        let mut disconnected = Vec::new();
+        {
+            let Self {
+                runtime, sessions, ..
+            } = &mut *self;
+            for (&id, session) in sessions.iter_mut() {
+                if render_connection(runtime, &mut session.conn, &session.transport, None).is_err()
+                {
                     disconnected.push(id);
                 }
             }
@@ -800,23 +840,111 @@ impl ServeLoop {
         }
     }
 
-    /// Re-render every session's focused view (after a keymap timeout, which has
-    /// no single acting connection). Tears down any that disconnect on send.
-    fn render_all(&mut self) {
-        let mut disconnected = Vec::new();
-        {
-            let Self {
-                runtime, sessions, ..
-            } = &mut *self;
-            for (&id, session) in sessions.iter_mut() {
-                if render_focused(runtime, &mut session.conn, &session.transport).is_err() {
-                    disconnected.push(id);
+    /// Apply a `UiEffect::Layout` to the connection it names (G3-3). For that
+    /// connection: register wire ids for views it has not seen, re-point focus to
+    /// the effect's focused view, cache the fractional layout, multiply it to
+    /// cell rects, stamp each view's viewport height (window height minus its
+    /// status row, G3-6), and emit `LayoutUpdate`. Then run the G3-4 visibility
+    /// diff — a view this connection stopped showing that no connection still
+    /// shows (and is not the session primary) is closed and unregistered.
+    ///
+    /// The application does **not** render new windows (G3-5): the render pass
+    /// right after handles them via the no-`RenderState` rule; only the
+    /// `LayoutUpdate` is emitted here. Returns whether the send to the named
+    /// connection failed. A vanished connection drops the effect.
+    fn apply_layout(
+        &mut self,
+        client: u64,
+        focused: CoreViewId,
+        windows: Vec<LayoutWindow>,
+    ) -> bool {
+        let id = client as ConnId;
+        let Self {
+            runtime,
+            sessions,
+            primary_view,
+            ..
+        } = &mut *self;
+
+        // The set this connection showed *before* this layout, captured against
+        // the old cache before it is overwritten (the visibility diff's `from`).
+        let previously_visible: HashSet<CoreViewId> = match sessions.get(&id) {
+            Some(session) => visible_cores(&session.conn).into_iter().collect(),
+            None => return false,
+        };
+        let now_visible: HashSet<CoreViewId> = windows.iter().map(|window| window.view).collect();
+
+        let gone = {
+            let Some(session) = sessions.get_mut(&id) else {
+                return false;
+            };
+            let conn = &mut session.conn;
+            for window in &windows {
+                if conn.wire_for(window.view).is_none() {
+                    conn.register_view(window.view);
+                }
+            }
+            if let Some(wire) = conn.wire_for(focused) {
+                conn.focused = Some(wire);
+            }
+            conn.layout = Some(
+                windows
+                    .iter()
+                    .map(|window| (window.view, window.fx, window.fy, window.fw, window.fh))
+                    .collect(),
+            );
+            let cells = compute_cells(
+                conn,
+                conn.width,
+                conn.height,
+                windows
+                    .iter()
+                    .map(|window| (window.view, window.fx, window.fy, window.fw, window.fh)),
+            );
+            for (core, window) in &cells {
+                set_view_height(runtime, *core, viewport_rows(window.height));
+            }
+            match conn.focused {
+                Some(focused_wire) => session
+                    .transport
+                    .send(FromServer::Notification(ServerNotification::LayoutUpdate(
+                        Layout {
+                            windows: cells.into_iter().map(|(_, window)| window).collect(),
+                            focused: focused_wire,
+                        },
+                    )))
+                    .is_err(),
+                None => false,
+            }
+        };
+
+        // G3-4: close views that dropped out of this connection's visible set and
+        // are shown by no connection (spare the session primary — F-4's rule,
+        // shared via `views_to_close`). Computed after the cache above so `spared`
+        // reflects the new visible sets.
+        let candidates = previously_visible
+            .into_iter()
+            .filter(|core| !now_visible.contains(core));
+        let spared: HashSet<CoreViewId> = sessions
+            .values()
+            .flat_map(|session| visible_cores(&session.conn))
+            .collect();
+        let to_close: HashSet<CoreViewId> = views_to_close(candidates, &spared, *primary_view)
+            .into_iter()
+            .collect();
+        if !to_close.is_empty() {
+            if let Some(session) = sessions.get_mut(&id) {
+                unregister_views(&mut session.conn, &to_close);
+            }
+            if let Some(mut editor) = runtime.lua().app_data_mut::<Editor>() {
+                for core in to_close {
+                    if let Err(err) = editor.close_view(core) {
+                        log::warn!("closing an orphaned window's view failed (G3-4): {err}");
+                    }
                 }
             }
         }
-        for id in disconnected {
-            self.remove_session(id);
-        }
+        gone
     }
 
     /// Remove session `id` and tear down the core views it opened (P4-16). Closes
@@ -843,12 +971,16 @@ impl ServeLoop {
         let Some(session) = self.sessions.remove(&id) else {
             return;
         };
-        let others: HashSet<CoreViewId> = self
+        let spared: HashSet<CoreViewId> = self
             .sessions
             .values()
             .flat_map(|session| session.conn.views.values().copied())
             .collect();
-        let to_close = views_to_close(&session.conn, &others, self.primary_view);
+        let to_close = views_to_close(
+            session.conn.views.values().copied(),
+            &spared,
+            self.primary_view,
+        );
         if to_close.is_empty() {
             return;
         }
@@ -872,20 +1004,24 @@ impl ServeLoop {
     }
 }
 
-/// The core views a departing connection opened that must be closed now (P4-16):
-/// all of its registered views except (a) the session `primary` (the durable
-/// seat) and (b) any view another live session still references (`others`). A
-/// connection may register one core view under several wire ids (a mirror is a
-/// second registration), so the result is deduplicated.
+/// The views from `candidates` that must be closed now, sparing (a) the session
+/// `primary` (the durable seat) and (b) any view in `spared` — a view another
+/// live connection still references or shows. Deduplicated, since a core may
+/// reach the candidate set under several wire ids (a mirror is a second
+/// registration). Shared by the F-4 disconnect teardown (candidates = the
+/// departing connection's registered views, spared = every other connection's
+/// registered views, P4-16) and the G3-4 visibility diff (candidates = the
+/// views this connection stopped showing, spared = every connection's current
+/// visible set).
 fn views_to_close(
-    departing: &Connection,
-    others: &HashSet<CoreViewId>,
+    candidates: impl IntoIterator<Item = CoreViewId>,
+    spared: &HashSet<CoreViewId>,
     primary: Option<CoreViewId>,
 ) -> Vec<CoreViewId> {
     let mut seen = HashSet::new();
     let mut to_close = Vec::new();
-    for &core in departing.views.values() {
-        if Some(core) == primary || others.contains(&core) {
+    for core in candidates {
+        if Some(core) == primary || spared.contains(&core) {
             continue;
         }
         if seen.insert(core) {
@@ -916,6 +1052,10 @@ fn pump(runtime: &LuaRuntime, dispatcher: &mut Dispatcher) {
     }
 }
 
+/// One window of a connection's cached fractional layout (G3-3): a core view and
+/// its `(fx, fy, fw, fh)` rect in `0..1` of the drawable area.
+type LayoutFrame = (CoreViewId, f64, f64, f64, f64);
+
 /// Per-connection wire-id ↔ core-id translation and viewport state.
 struct Connection {
     next_wire_view: u64,
@@ -930,6 +1070,13 @@ struct Connection {
     /// Viewport width in columns (updated by `Resize`); the `LayoutUpdate`
     /// window's width (P4-26).
     width: u64,
+    /// The fractional split layout this connection last received (G3-3), as
+    /// `(view, fx, fy, fw, fh)` in `0..1`. `None` for a never-split connection —
+    /// the implicit single window over the focused view (its visible set is then
+    /// `{focused}`). Cached so a terminal `Resize` reflows by re-multiplying the
+    /// fractions with no Lua round trip, and so the visibility diff (G3-4) knows
+    /// what this connection was showing before a new layout arrived.
+    layout: Option<Vec<LayoutFrame>>,
     /// What was last rendered per view — the snapshot-vs-delta decision
     /// compares against it (DESIGN §6.3).
     last_render: HashMap<WireViewId, render::RenderState>,
@@ -944,6 +1091,7 @@ impl Connection {
             own_view: None,
             height: 24,
             width: 80,
+            layout: None,
             last_render: HashMap::new(),
         }
     }
@@ -958,6 +1106,40 @@ impl Connection {
     fn focused_core(&self) -> Option<(WireViewId, CoreViewId)> {
         let wire = self.focused?;
         self.views.get(&wire).map(|&core| (wire, core))
+    }
+
+    /// The wire id this connection registered for `core`, if any. A connection
+    /// normally holds one wire id per core; a mirror (F-3) is a second
+    /// registration of the primary, so first-match is the window's own id.
+    fn wire_for(&self, core: CoreViewId) -> Option<WireViewId> {
+        self.views
+            .iter()
+            .find_map(|(&wire, &c)| (c == core).then_some(wire))
+    }
+}
+
+/// The core views this connection currently shows (G3-5): its cached layout's
+/// views, or — for a never-split connection — the single focused view.
+fn visible_cores(conn: &Connection) -> Vec<CoreViewId> {
+    match &conn.layout {
+        Some(layout) => layout.iter().map(|&(core, ..)| core).collect(),
+        None => conn
+            .focused_core()
+            .map(|(_, core)| core)
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// The `(wire, core)` windows this connection currently shows (G3-5): its cached
+/// layout resolved to wire ids, or the single focused window when never split.
+fn visible_views(conn: &Connection) -> Vec<(WireViewId, CoreViewId)> {
+    match &conn.layout {
+        Some(layout) => layout
+            .iter()
+            .filter_map(|&(core, ..)| conn.wire_for(core).map(|wire| (wire, core)))
+            .collect(),
+        None => conn.focused_core().into_iter().collect(),
     }
 }
 
@@ -1128,6 +1310,102 @@ fn layout_notification(conn: &Connection) -> Option<ServerNotification> {
     }))
 }
 
+/// Map a fractional edge (`0..1`) to a cell column/row over an `extent`-cell axis
+/// (G3-3). Rounds then clamps so the `f64`→`u32` cast can neither truncate a
+/// boundary nor wrap. Edge-stable by construction: a window's right edge
+/// (`round((fx+fw)·W)`) and its neighbour's left edge (`round(fx'·W)`, where
+/// `fx' == fx+fw`) round the *same* value, so rects tile with no gap or overlap,
+/// and the last window's `fx+fw == 1.0` lands exactly on `extent`.
+fn frac_to_cell(frac: f64, extent: u64) -> u32 {
+    let extent = extent as f64;
+    (frac * extent).round().clamp(0.0, extent) as u32
+}
+
+/// The viewport (text) rows a window `height` cells tall gives its view (G3-6):
+/// one row is the window's status bar. At least one row, so a degenerate window
+/// still renders a line.
+fn viewport_rows(window_height: u32) -> u64 {
+    u64::from(window_height.saturating_sub(1).max(1))
+}
+
+/// Multiply a connection's fractional windows by its `width`×`height` cell area
+/// into concrete [`Window`] rects (G3-3), pairing each with its core view for the
+/// viewport-height stamp. A window whose core has no wire id is skipped (it was
+/// dropped between caching and this call).
+fn compute_cells(
+    conn: &Connection,
+    width: u64,
+    height: u64,
+    frames: impl Iterator<Item = LayoutFrame>,
+) -> Vec<(CoreViewId, Window)> {
+    let mut cells = Vec::new();
+    for (index, (core, fx, fy, fw, fh)) in frames.enumerate() {
+        let Some(wire) = conn.wire_for(core) else {
+            continue;
+        };
+        let x = frac_to_cell(fx, width);
+        let y = frac_to_cell(fy, height);
+        cells.push((
+            core,
+            Window {
+                id: WindowId(index as u64),
+                view: wire,
+                x,
+                y,
+                width: frac_to_cell(fx + fw, width).saturating_sub(x),
+                height: frac_to_cell(fy + fh, height).saturating_sub(y),
+            },
+        ));
+    }
+    cells
+}
+
+/// Reflow a split connection's cached fractions to the current cell size (G3-3):
+/// re-multiply, restamp each view's viewport height, and re-emit `LayoutUpdate`.
+/// Visibility does not change on a resize, so no diff runs. A never-split
+/// connection (`layout` is `None`) is handled by [`layout_notification`] instead.
+fn reflow(
+    runtime: &LuaRuntime,
+    conn: &mut Connection,
+    transport: &ServerTransport,
+) -> Result<(), Disconnected> {
+    let Some(layout) = conn.layout.clone() else {
+        return Ok(());
+    };
+    let cells = compute_cells(conn, conn.width, conn.height, layout.into_iter());
+    for (core, window) in &cells {
+        set_view_height(runtime, *core, viewport_rows(window.height));
+    }
+    let Some(focused) = conn.focused else {
+        return Ok(());
+    };
+    transport.send(FromServer::Notification(ServerNotification::LayoutUpdate(
+        Layout {
+            windows: cells.into_iter().map(|(_, window)| window).collect(),
+            focused,
+        },
+    )))
+}
+
+/// Drop `cores` from `conn`'s wire-id maps after their views were closed (G3-4):
+/// remove every wire id registered for each, and clear `own_view` if it named
+/// one. A later `DetachView` with no `own_view` then no-ops (documented in
+/// [`handle_notification`]).
+fn unregister_views(conn: &mut Connection, cores: &HashSet<CoreViewId>) {
+    let stale: Vec<WireViewId> = conn
+        .views
+        .iter()
+        .filter_map(|(&wire, core)| cores.contains(core).then_some(wire))
+        .collect();
+    for wire in stale {
+        conn.views.remove(&wire);
+        conn.last_render.remove(&wire);
+        if conn.own_view == Some(wire) {
+            conn.own_view = None;
+        }
+    }
+}
+
 /// Parse a Lua cursor-shape name (P4-25) to its protocol enum; `None` for an
 /// unknown name, which the caller warns about and skips.
 fn parse_cursor_shape(shape: &str) -> Option<CursorShape> {
@@ -1150,6 +1428,7 @@ fn handle_notification(
     runtime: &LuaRuntime,
     dispatcher: &mut Dispatcher,
     input: &mut InputRouter,
+    client: ConnId,
     conn: &mut Connection,
     transport: &ServerTransport,
     notification: ClientNotification,
@@ -1166,6 +1445,7 @@ fn handle_notification(
                 if let Err(err) = input.feed_key(
                     runtime.lua(),
                     dispatcher,
+                    client,
                     core_view,
                     &token,
                     text.as_deref(),
@@ -1175,20 +1455,27 @@ fn handle_notification(
             }
         }
         ClientNotification::TextInput { text } => {
-            if let Err(err) = input.feed_text(runtime.lua(), dispatcher, core_view, &text) {
+            if let Err(err) = input.feed_text(runtime.lua(), dispatcher, client, core_view, &text) {
                 log::warn!("text input failed: {err}");
             }
         }
         ClientNotification::Resize { width, height } => {
             conn.height = u64::from(height).max(1);
             conn.width = u64::from(width).max(1);
-            // G1-2/G1-5: the resize sizes the focused view (the clamp and page
-            // motions read the view's height), last writer wins.
-            set_view_height(runtime, core_view, conn.height);
-            // P4-26: the drawable area changed, so the layout does — emit it
-            // before the after-input render (which stays the sync point).
-            if let Some(layout) = layout_notification(conn) {
-                transport.send(FromServer::Notification(layout))?;
+            if conn.layout.is_some() {
+                // G3-3: a split connection reflows with no Lua round trip —
+                // re-multiply the cached fractions, restamp each window's
+                // viewport height, and re-emit `LayoutUpdate`.
+                reflow(runtime, conn, transport)?;
+            } else {
+                // G1-2/G1-5: a never-split connection sizes the focused view (the
+                // clamp and page motions read the view's height), last writer
+                // wins, and re-emits the one-window layout (P4-26). Both precede
+                // the after-input render, which stays the sync point.
+                set_view_height(runtime, core_view, conn.height);
+                if let Some(layout) = layout_notification(conn) {
+                    transport.send(FromServer::Notification(layout))?;
+                }
             }
         }
         ClientNotification::ViewportMoved { view, top_line } => {
@@ -1198,7 +1485,7 @@ fn handle_notification(
         }
         ClientNotification::ExecuteCommand { command, args } => {
             execute_command(
-                runtime, dispatcher, input, core_view, transport, &command, &args,
+                runtime, dispatcher, input, client, core_view, transport, &command, &args,
             )?;
         }
         // P4-17: re-point focus to this connection's own view (the one its
@@ -1228,16 +1515,20 @@ fn handle_notification(
 /// Run a named command through the Lua command registry. Lifecycle verbs
 /// (`quit`/`shutdown`) are no longer special-cased here (P4-19): they flow as
 /// ordinary commands that enqueue effects the loop turns into flow control.
+// G3-2 threaded the acting client through the feed path; this thin wrapper picks
+// up the extra argument.
+#[allow(clippy::too_many_arguments)]
 fn execute_command(
     runtime: &LuaRuntime,
     dispatcher: &mut Dispatcher,
     input: &mut InputRouter,
+    client: ConnId,
     core_view: CoreViewId,
     transport: &ServerTransport,
     command: &str,
     args: &[String],
 ) -> Result<(), Disconnected> {
-    match input.feed_command(runtime.lua(), dispatcher, core_view, command, args) {
+    match input.feed_command(runtime.lua(), dispatcher, client, core_view, command, args) {
         Ok(true) => {}
         Ok(false) => {
             transport.send(FromServer::Notification(ServerNotification::MessageArea {
@@ -1287,6 +1578,20 @@ fn render_focused(
     let Some((wire_view, core_view)) = conn.focused_core() else {
         return Ok(());
     };
+    render_view(runtime, conn, transport, wire_view, core_view)
+}
+
+/// Render one `(wire, core)` window of `conn` against what was last sent for it
+/// (snapshot vs delta, DESIGN §6.3), updating that view's `last_render`. The
+/// per-window generalization of the focused render (G3-5): `render_focused`
+/// picks the focused pair, the visible-set passes render the rest.
+fn render_view(
+    runtime: &LuaRuntime,
+    conn: &mut Connection,
+    transport: &ServerTransport,
+    wire_view: WireViewId,
+    core_view: CoreViewId,
+) -> Result<(), Disconnected> {
     let rendered = render::render(
         runtime.lua(),
         core_view,
@@ -1309,6 +1614,70 @@ fn render_focused(
         render::Render::Snapshot(snapshot) => ServerNotification::ViewSnapshot(snapshot),
         render::Render::Delta(delta) => ServerNotification::ViewDelta(delta),
     }))
+}
+
+/// Render every visible window of `conn`, focused first (G3-5): the focused view
+/// is always re-rendered — it is the client's sync point, even a cursor-only
+/// delta — then each other visible window the gate ([`needs_resync`]) reports
+/// stale. `acting_core` is the view the input drove (the focused view on the
+/// acting path; `None` on the timeout path, which has no actor).
+fn render_connection(
+    runtime: &LuaRuntime,
+    conn: &mut Connection,
+    transport: &ServerTransport,
+    acting_core: Option<CoreViewId>,
+) -> Result<(), Disconnected> {
+    render_focused(runtime, conn, transport)?;
+    let focused = conn.focused;
+    for (wire, core) in visible_views(conn) {
+        // The focused view rendered above; do not double-render it (G3-5).
+        if Some(wire) == focused {
+            continue;
+        }
+        if needs_resync(conn, runtime, wire, core, acting_core) {
+            render_view(runtime, conn, transport, wire, core)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a non-focused visible window needs re-rendering (G3-5), the pre-filter
+/// that keeps an unchanged window from emitting a spurious empty delta. It fires
+/// when the window: mirrors the acting view (F-3, a shared caret/scroll moved
+/// with no version bump); was never rendered or its buffer advanced (P4-10, the
+/// acting delta drained the damage so this re-syncs with a snapshot); or its rect
+/// changed (a split/resize restamped this view's height, G3-3). The snapshot-vs-
+/// delta decision itself stays inside `render`.
+fn needs_resync(
+    conn: &Connection,
+    runtime: &LuaRuntime,
+    wire: WireViewId,
+    core: CoreViewId,
+    acting_core: Option<CoreViewId>,
+) -> bool {
+    if acting_core == Some(core) {
+        return true;
+    }
+    let last = conn.last_render.get(&wire);
+    if last.map(|state| state.version) != Some(view_buffer_version(runtime, core)) {
+        return true;
+    }
+    match (last, view_viewport(runtime, core)) {
+        (Some(last), Some((top, height))) => last.top_line != top || last.height != height,
+        _ => false,
+    }
+}
+
+/// A view's current viewport origin and height — the `(top_line, height)` the
+/// next render will use — for the [`needs_resync`] rect-change check. `None` when
+/// the view or its buffer is gone.
+fn view_viewport(runtime: &LuaRuntime, core: CoreViewId) -> Option<(u64, u64)> {
+    let editor = runtime.lua().app_data_ref::<Editor>()?;
+    let view = editor.view(core)?;
+    let height = view.viewport_height() as u64;
+    let buffer = editor.buffer(view.buffer_id())?;
+    let top = buffer.byte_to_line(view.scroll_top()).unwrap_or(0) as u64;
+    Some((top, height))
 }
 
 // ── Key normalization (keymap design §3) ─────────────────────────────
@@ -2457,8 +2826,8 @@ mod tests {
         let _dup = departing.register_view(owned);
         let _dup_again = departing.register_view(owned); // same core, second wire id
 
-        let others: HashSet<CoreViewId> = [shared].into_iter().collect();
-        let to_close = views_to_close(&departing, &others, Some(primary));
+        let spared: HashSet<CoreViewId> = [shared].into_iter().collect();
+        let to_close = views_to_close(departing.views.values().copied(), &spared, Some(primary));
 
         assert_eq!(
             to_close,
@@ -3203,6 +3572,336 @@ mod tests {
 
         drop(client_a);
         drop(client_b);
+        handle.join().unwrap().unwrap();
+    }
+
+    // ── Slice G-3: splits & windows ───────────────────────────────────────
+
+    /// A `TextInput` notification carrying `text`.
+    fn text_input(text: &str) -> FromClient {
+        FromClient::Notification(ClientNotification::TextInput {
+            text: text.to_owned(),
+        })
+    }
+
+    /// An `ExecuteCommand` notification for a no-argument command.
+    fn execute(command: &str) -> FromClient {
+        FromClient::Notification(ClientNotification::ExecuteCommand {
+            command: command.to_owned(),
+            args: vec![],
+        })
+    }
+
+    /// Block until the next `LayoutUpdate`, returning its layout; discard anything
+    /// in between. A layout always precedes the renders it triggers, so draining
+    /// to it never skips a render a test then wants.
+    fn recv_layout(client: &iota_protocol::ClientTransport) -> Layout {
+        loop {
+            if let FromServer::Notification(ServerNotification::LayoutUpdate(layout)) =
+                client.recv().unwrap()
+            {
+                return layout;
+            }
+        }
+    }
+
+    /// Resize a never-split connection and drain its response: the re-emitted
+    /// one-window `LayoutUpdate` (P4-26) plus the after-input render.
+    fn resize(client: &iota_protocol::ClientTransport, width: u32, height: u32) {
+        client
+            .send(FromClient::Notification(ClientNotification::Resize {
+                width,
+                height,
+            }))
+            .unwrap();
+        recv_layout(client);
+        recv_render(client);
+    }
+
+    #[test]
+    fn split_emits_a_two_window_layout_and_snapshots_the_new_view() {
+        // `split` (G3-3) opens a new window on the same buffer, stacked above the
+        // original over the drawable area, and both windows render.
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+        resize(&client, 80, 24);
+
+        client.send(text_input("hello")).unwrap();
+        let (orig_view, orig_text, _) = render_parts(&recv_render(&client)).unwrap();
+        assert_eq!(orig_text, "hello");
+
+        client.send(execute("split")).unwrap();
+
+        let layout = recv_layout(&client);
+        assert_eq!(layout.windows.len(), 2, "a split yields two windows");
+        // Stacked, full width, equal heights summing to the 24-row area, y 0 / 12.
+        assert_eq!((layout.windows[0].x, layout.windows[0].y), (0, 0));
+        assert_eq!(
+            (layout.windows[0].width, layout.windows[0].height),
+            (80, 12)
+        );
+        assert_eq!((layout.windows[1].x, layout.windows[1].y), (0, 12));
+        assert_eq!(
+            (layout.windows[1].width, layout.windows[1].height),
+            (80, 12)
+        );
+        // The new (upper) window is focused, under a fresh wire id; the original
+        // is the lower window.
+        let new_view = layout.windows[0].view;
+        assert_eq!(layout.focused, new_view, "the new window takes focus");
+        assert_ne!(new_view, orig_view, "the new window has its own wire id");
+        assert_eq!(layout.windows[1].view, orig_view);
+
+        // The focused (new) window snapshots first, carrying the shared text.
+        let (first_view, first_text, _) = render_parts(&recv_render(&client)).unwrap();
+        assert_eq!(first_view, new_view);
+        assert_eq!(first_text, "hello", "the new view shows the shared buffer");
+        // The original window re-syncs (its rect shrank) — same text.
+        let (second_view, second_text, _) = render_parts(&recv_render(&client)).unwrap();
+        assert_eq!(second_view, orig_view, "the sibling window re-syncs");
+        assert_eq!(second_text, "hello", "both windows show the same buffer");
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn focus_next_routes_input_to_the_other_window() {
+        // After a split (focus on the new window), `focus-next` moves focus back
+        // to the original, so subsequent input edits the original view — with an
+        // independent caret from the new window's (G3-2/G3-5).
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+        resize(&client, 80, 24);
+
+        client.send(text_input("hello")).unwrap();
+        let (orig_view, _, _) = render_parts(&recv_render(&client)).unwrap();
+
+        client.send(execute("split")).unwrap();
+        let new_view = recv_layout(&client).focused;
+        recv_render(&client); // new window snapshot
+        recv_render(&client); // sibling re-sync
+
+        client.send(execute("focus-next")).unwrap();
+        assert_eq!(
+            recv_layout(&client).focused,
+            orig_view,
+            "focus-next cycles back to the original window",
+        );
+        recv_render(&client); // the refocused window's cursor-only delta
+
+        // Input now edits the original view; its caret advances, the new view's
+        // stays at 0.
+        client.send(text_input("X")).unwrap();
+        let (delta_view, delta_text, delta_col) = render_parts(&recv_render(&client)).unwrap();
+        assert_eq!(
+            delta_view, orig_view,
+            "input routes to the refocused window"
+        );
+        assert_eq!(delta_text, "helloX");
+        assert_eq!(delta_col, 6, "the original caret advanced past the insert");
+        let (sibling_view, _, sibling_col) = render_parts(&recv_render(&client)).unwrap();
+        assert_eq!(sibling_view, new_view);
+        assert_eq!(
+            sibling_col, 0,
+            "the new window's caret is independent, still 0"
+        );
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn edit_renders_both_windows_on_the_same_buffer() {
+        // An edit in the focused window renders its delta and re-syncs the sibling
+        // window on the same buffer with a snapshot (P4-10/G3-5: the acting delta
+        // drained the damage, so the sibling has none to send as a delta).
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+        resize(&client, 80, 24);
+
+        client.send(text_input("hello")).unwrap();
+        let (orig_view, _, _) = render_parts(&recv_render(&client)).unwrap();
+
+        client.send(execute("split")).unwrap();
+        let new_view = recv_layout(&client).focused;
+        recv_render(&client);
+        recv_render(&client);
+
+        // Focus is on the new window; an insert there edits the shared buffer.
+        client.send(text_input("Z")).unwrap();
+        let acting = recv_render(&client);
+        let (acting_view, acting_text, _) = render_parts(&acting).unwrap();
+        assert_eq!(acting_view, new_view, "the acting window renders");
+        assert!(
+            matches!(
+                acting,
+                FromServer::Notification(ServerNotification::ViewDelta(_))
+            ),
+            "the acting window sends a delta",
+        );
+        assert_eq!(acting_text, "Zhello");
+
+        let sibling = recv_render(&client);
+        let (sibling_view, sibling_text, _) = render_parts(&sibling).unwrap();
+        assert_eq!(sibling_view, orig_view, "the sibling window re-syncs");
+        assert!(
+            matches!(
+                sibling,
+                FromServer::Notification(ServerNotification::ViewSnapshot(_))
+            ),
+            "the sibling re-syncs with a snapshot (its damage was drained)",
+        );
+        assert_eq!(
+            sibling_text, "Zhello",
+            "both windows show the edited buffer"
+        );
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn close_window_closes_the_orphaned_view() {
+        // `close-window` drops back to one full-area window and reaps the view no
+        // window shows (G3-4). The session primary survives, so a later mirror
+        // still attaches to it — the behavioural proof the reap spared the seat.
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            Server::new().unwrap().serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        resize(&client_a, 80, 24);
+        client_a.send(text_input("hello")).unwrap();
+        recv_render(&client_a);
+
+        client_a.send(execute("split")).unwrap();
+        recv_layout(&client_a);
+        recv_render(&client_a);
+        recv_render(&client_a);
+
+        client_a.send(execute("close-window")).unwrap();
+        let layout = recv_layout(&client_a);
+        assert_eq!(layout.windows.len(), 1, "close returns to a single window");
+        assert_eq!(
+            (layout.windows[0].width, layout.windows[0].height),
+            (80, 24),
+            "the surviving window fills the drawable area again",
+        );
+        recv_render(&client_a); // the survivor re-syncs; the server does not crash
+
+        // The primary was not reaped: a second client mirrors it and sees "hello".
+        hello(&client_b);
+        client_b
+            .send(FromClient::Request {
+                id: RequestId(1),
+                request: ClientRequest::AttachView {
+                    view: iota_protocol::ViewId(0),
+                },
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                client_b.recv().unwrap(),
+                FromServer::Response {
+                    result: Ok(ServerResponse::AttachView { .. }),
+                    ..
+                }
+            ),
+            "attaching to the intact primary succeeds",
+        );
+        let (_, mirror_text, _) = render_parts(&recv_render(&client_b)).unwrap();
+        assert_eq!(mirror_text, "hello", "the mirror sees the intact primary");
+
+        drop(client_a);
+        drop(client_b);
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn resize_reflows_a_split_layout_without_lua() {
+        // A split connection reflows on `Resize` by re-multiplying its cached
+        // fractions — no Lua round trip (G3-3).
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+        resize(&client, 80, 24);
+
+        client.send(execute("split")).unwrap();
+        recv_layout(&client);
+        recv_render(&client);
+        recv_render(&client);
+
+        client
+            .send(FromClient::Notification(ClientNotification::Resize {
+                width: 100,
+                height: 40,
+            }))
+            .unwrap();
+        let layout = recv_layout(&client);
+        assert_eq!(layout.windows.len(), 2);
+        // Fractions re-multiplied by 100×40: two stacked 100×20 windows, y 0 / 20.
+        assert_eq!((layout.windows[0].y, layout.windows[0].width), (0, 100));
+        assert_eq!(layout.windows[0].height, 20);
+        assert_eq!((layout.windows[1].y, layout.windows[1].width), (20, 100));
+        assert_eq!(layout.windows[1].height, 20);
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn viewport_heights_follow_the_window_rects() {
+        // Each split window sizes its view's clamp to the *window* height, not the
+        // terminal's (G3-3/G3-6). A 12-row window is 11 text rows, so driving the
+        // caret to line 20 scrolls the view to top = 20 - (11 - 1) = 10 — the
+        // window height, not the terminal's 24.
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+        resize(&client, 80, 24);
+
+        client.send(execute("split")).unwrap();
+        let layout = recv_layout(&client);
+        let new_view = layout.focused;
+        assert_eq!(
+            layout.windows[0].height, 12,
+            "a 24-row area splits into 12-row windows",
+        );
+        recv_render(&client); // new window snapshot
+        recv_render(&client); // sibling re-sync
+
+        client.send(text_input(&"\n".repeat(20))).unwrap();
+        let render = recv_render(&client);
+        let (view, _, _) = render_parts(&render).unwrap();
+        assert_eq!(view, new_view, "the focused window renders first");
+        assert_eq!(
+            snapshot_top_line(&render),
+            Some(10),
+            "the clamp uses the 11-row window height, not the full terminal",
+        );
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
         handle.join().unwrap().unwrap();
     }
 }

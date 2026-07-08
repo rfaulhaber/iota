@@ -774,14 +774,42 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     =-- INSERT --= and =:q=. v1 gaps (G2-7): TUI prompt for =C-o= (G-4), no
     =C-f= find (Phase 7), word-step duplicated from vim, no shift-page
     extends or multi-cursor chords.
-41. NEXT: *Slice G-3 — splits & windows* (needs its own design section in
-    =docs/tui.md= before code): Lua window-management policy
-    (split/close/focus/navigate), a real multi-window =Layout=, per-window
-    renders + delta routing (the render path currently renders only the
-    focused view), TUI multi-window painting with focus indication. Then
-    G-4 input/render polish, G-5 dogfooding + the protocol freeze. The
-    async server loop (background parsing, effect attribution) remains the
-    standing cross-cutting refactor.
+41. [DONE 2026-07-08] splits & windows (Slice G-3; design: =docs/tui.md=
+    §G-3, decisions G3-1..G3-7). Real splits, mechanism/policy split intact:
+    *the split tree is Lua policy with fractional geometry* (G3-1 —
+    =runtime/core/window.lua= keeps per-client trees and emits =(view, fx,
+    fy, fw, fh)= fractions plus focus; the server owns cells, so a =Resize=
+    reflows with *no Lua round trip*). Engine additions were exactly the two
+    designed: =ctx.client= threaded through the input router (G3-2; the
+    timeout-pending state records it) and =iota.open_view=. The layout
+    effect (G3-3) registers wire ids, re-points focus, computes *edge-stable*
+    cell rects, stamps per-window viewport heights (=rect−1= for the window
+    status row), emits =LayoutUpdate= (which grew a =focused= field —
+    pre-freeze wire change, golden pin regenerated), and closes
+    no-longer-visible views through the same F-4 =views_to_close= rule
+    (G3-4: one reap owner). Renders generalized focused→visible (G3-5);
+    vim got =C-w s/v/w/q= + =:sp=/=:vs=; the TUI paints per-window status
+    rows with reversed-video focus (G3-6). Three corrections found en route,
+    each pinned: the resync gate needed a *rect-changed* condition (a
+    split's sibling keeps id+version; only its shrunk viewport signals);
+    *splits inherit the splitting view's state* (a vim =:sp= opened an
+    insert-mode window — caught live); *single-window layouts draw no
+    window status row* (vim =laststatus=1= semantics — the server/TUI seam
+    defect between two individually-correct choices). 21 new tests (638
+    total); boundary/clippy/fmt clean. Live smoke (vim, 40×100 pty): =:sp=,
+    one insert painting in *both* windows, =C-w w= + =C-f= paging one while
+    the other held, =C-w q= collapsing back, clean exit. Process note: one
+    agent's out-of-scope fmt-revert clobbered another's uncommitted work
+    (recovered by resuming the agent; delegation rules tightened). v1 gaps:
+    ratios/resize, =:split <file>=, mouse focus, buffer names in status
+    labels, cua/emacs window bindings.
+42. NEXT: *Slice G-4 — input/render polish*: bracketed paste →
+    =TextInput=, wide-grapheme cursor columns, the TUI modal prompt (the
+    F-5/G-2 =C-o= gap), mouse click-to-caret + hover wheel routing, line
+    numbers + =~= past-EOF markers, timed message clear. Then G-5
+    dogfooding + the protocol freeze. The async server loop (background
+    parsing, effect attribution) remains the standing cross-cutting
+    refactor.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

@@ -81,6 +81,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.load(CORE_COMMANDLINE).exec()?;
     lua.load(CORE_OPERATOR).exec()?;
     lua.load(CORE_CURSORS).exec()?;
+    // The window/split module (G3-1): after CORE_CURSORS, before BASE. It defines
+    // the neutral `split`/`vsplit`/`close-window`/`focus-next` commands and emits
+    // layouts through `iota.window.__emit` (installed by ui::install, run earlier).
+    lua.load(CORE_WINDOW).exec()?;
     lua.load(CORE_SYNTAX).exec()?;
     lua.load(BASE).exec()?;
     // The bundled `rust`/`lua` language modes: after BASE (they call
@@ -139,6 +143,10 @@ struct Pending {
     awaiting_arg: Option<Function>,
     /// Set when the sequence is an incomplete prefix awaiting disambiguation.
     deadline: Option<Instant>,
+    /// The connection that armed this sequence (G3-2). Recorded alongside the
+    /// deadline so a command dispatched by [`fire_due`](InputRouter::fire_due) on
+    /// timeout carries the same `ctx.client` the live keystroke would have.
+    client: u64,
 }
 
 impl Pending {
@@ -198,6 +206,7 @@ impl InputRouter {
         &mut self,
         lua: &Lua,
         dispatcher: &mut Dispatcher,
+        client: u64,
         view: ViewId,
         token: &str,
         text: Option<&str>,
@@ -220,9 +229,9 @@ impl InputRouter {
         if let Some((run, count)) = captured {
             self.pending.remove(&view);
             if token.chars().count() == 1 {
-                let ctx = build_context(lua, view, Some(token), text, count, None, &[])?;
+                let ctx = build_context(lua, client, view, Some(token), text, count, None, &[])?;
                 ctx.set("arg", token)?;
-                self.dispatch_and_fire(lua, dispatcher, run, Value::Table(ctx))?;
+                self.dispatch_and_fire(lua, dispatcher, client, run, Value::Table(ctx))?;
             }
             return Ok(());
         }
@@ -280,6 +289,7 @@ impl InputRouter {
 
         let ctx = build_context(
             lua,
+            client,
             view,
             Some(token),
             text,
@@ -293,10 +303,13 @@ impl InputRouter {
             // Incomplete prefix: keep waiting. Arm the timeout so a complete
             // binding at this node (or the fallback) fires if no key follows —
             // unless the active state opts out (`timeout = false`), the
-            // emacs-style "prefix keys wait forever" behaviour (§13).
+            // emacs-style "prefix keys wait forever" behaviour (§13). Stamp the
+            // acting client (G3-2) so the timeout dispatch carries it.
             let deadline =
                 state_timeout(lua, &state, self.timeout)?.map(|window| Instant::now() + window);
-            self.pending.entry(view).or_default().deadline = deadline;
+            let pending = self.pending.entry(view).or_default();
+            pending.deadline = deadline;
+            pending.client = client;
             Ok(())
         } else if let Some(run) = outcome.run {
             if outcome.capture {
@@ -311,11 +324,11 @@ impl InputRouter {
                 }
                 return Ok(());
             }
-            self.dispatch_and_fire(lua, dispatcher, run, Value::Table(ctx))?;
+            self.dispatch_and_fire(lua, dispatcher, client, run, Value::Table(ctx))?;
             self.pending.remove(&view);
             Ok(())
         } else {
-            self.flush_to_fallback(lua, dispatcher, view, outcome.fallback.as_ref())?;
+            self.flush_to_fallback(lua, dispatcher, client, view, outcome.fallback.as_ref())?;
             self.pending.remove(&view);
             Ok(())
         }
@@ -328,13 +341,14 @@ impl InputRouter {
         &mut self,
         lua: &Lua,
         dispatcher: &mut Dispatcher,
+        client: u64,
         view: ViewId,
         text: &str,
     ) -> mlua::Result<()> {
         self.pending.remove(&view);
-        let ctx = build_context(lua, view, None, Some(text), None, None, &[])?;
+        let ctx = build_context(lua, client, view, None, Some(text), None, None, &[])?;
         let commit = keymap_fn(lua, "commit_text")?;
-        self.dispatch_and_fire(lua, dispatcher, commit, Value::Table(ctx))?;
+        self.dispatch_and_fire(lua, dispatcher, client, commit, Value::Table(ctx))?;
         Ok(())
     }
 
@@ -344,6 +358,7 @@ impl InputRouter {
         &mut self,
         lua: &Lua,
         dispatcher: &mut Dispatcher,
+        client: u64,
         view: ViewId,
         name: &str,
         args: &[String],
@@ -351,8 +366,8 @@ impl InputRouter {
         let Some(function) = command_def(lua, name)? else {
             return Ok(false);
         };
-        let ctx = build_context(lua, view, None, None, None, None, args)?;
-        self.dispatch_and_fire(lua, dispatcher, function, Value::Table(ctx))?;
+        let ctx = build_context(lua, client, view, None, None, None, None, args)?;
+        self.dispatch_and_fire(lua, dispatcher, client, function, Value::Table(ctx))?;
         Ok(true)
     }
 
@@ -363,11 +378,12 @@ impl InputRouter {
         &mut self,
         lua: &Lua,
         dispatcher: &mut Dispatcher,
+        client: u64,
         function: Function,
         arg: Value,
     ) -> mlua::Result<()> {
         dispatcher.dispatch_function(lua, function, arg)?;
-        self.fire_state_hooks(lua, dispatcher)
+        self.fire_state_hooks(lua, dispatcher, client)
     }
 
     /// Drain the recorded state transitions and dispatch each state's `on_exit`
@@ -375,7 +391,12 @@ impl InputRouter {
     /// any command (§4.2), rather than running re-entrantly inside `set_state`.
     /// A hook may transition again, so this loops until the queue drains, bounded
     /// by [`MAX_HOOK_DRAIN`] so a ping-ponging pair of hooks cannot hang input.
-    fn fire_state_hooks(&mut self, lua: &Lua, dispatcher: &mut Dispatcher) -> mlua::Result<()> {
+    fn fire_state_hooks(
+        &mut self,
+        lua: &Lua,
+        dispatcher: &mut Dispatcher,
+        client: u64,
+    ) -> mlua::Result<()> {
         for _ in 0..MAX_HOOK_DRAIN {
             let transitions = match lua.app_data_ref::<StateTransitions>() {
                 Some(queue) => queue.drain(),
@@ -392,11 +413,13 @@ impl InputRouter {
                 // hooks themselves.
                 crate::state::record_mode_change(lua, transition.view, transition.to.clone());
                 if let Some(hook) = state_hook(lua, &transition.from, "on_exit")? {
-                    let ctx = build_context(lua, transition.view, None, None, None, None, &[])?;
+                    let ctx =
+                        build_context(lua, client, transition.view, None, None, None, None, &[])?;
                     dispatcher.dispatch_function(lua, hook, Value::Table(ctx))?;
                 }
                 if let Some(hook) = state_hook(lua, &transition.to, "on_enter")? {
-                    let ctx = build_context(lua, transition.view, None, None, None, None, &[])?;
+                    let ctx =
+                        build_context(lua, client, transition.view, None, None, None, None, &[])?;
                     dispatcher.dispatch_function(lua, hook, Value::Table(ctx))?;
                 }
             }
@@ -447,11 +470,13 @@ impl InputRouter {
         let tokens = pending.tokens.clone();
         let count = combine_counts(pending.count_before_register, pending.count);
         let register = pending.register.clone();
+        let client = pending.client;
         let last_token = tokens.last().cloned();
         let last_text = pending.texts.last().cloned().flatten();
 
         let ctx = build_context(
             lua,
+            client,
             view,
             last_token.as_deref(),
             last_text.as_deref(),
@@ -461,9 +486,9 @@ impl InputRouter {
         )?;
         let outcome = walk(lua, &ctx, &tokens)?;
         if let Some(run) = outcome.run {
-            self.dispatch_and_fire(lua, dispatcher, run, Value::Table(ctx))?;
+            self.dispatch_and_fire(lua, dispatcher, client, run, Value::Table(ctx))?;
         } else {
-            self.flush_to_fallback(lua, dispatcher, view, outcome.fallback.as_ref())?;
+            self.flush_to_fallback(lua, dispatcher, client, view, outcome.fallback.as_ref())?;
         }
         self.pending.remove(&view);
         Ok(())
@@ -476,6 +501,7 @@ impl InputRouter {
         &mut self,
         lua: &Lua,
         dispatcher: &mut Dispatcher,
+        client: u64,
         view: ViewId,
         fallback: Option<&Function>,
     ) -> mlua::Result<()> {
@@ -492,8 +518,17 @@ impl InputRouter {
             None => return Ok(()),
         };
         for (token, text) in buffered {
-            let ctx = build_context(lua, view, Some(&token), text.as_deref(), None, None, &[])?;
-            self.dispatch_and_fire(lua, dispatcher, fallback.clone(), Value::Table(ctx))?;
+            let ctx = build_context(
+                lua,
+                client,
+                view,
+                Some(&token),
+                text.as_deref(),
+                None,
+                None,
+                &[],
+            )?;
+            self.dispatch_and_fire(lua, dispatcher, client, fallback.clone(), Value::Table(ctx))?;
         }
         Ok(())
     }
@@ -540,9 +575,14 @@ fn as_function(value: Value) -> Option<Function> {
 }
 
 /// Build the dispatch context table (keymap design §8):
-/// `{ view, buffer, state, key?, text?, count?, register?, args? }`.
+/// `{ client, view, buffer, state, key?, text?, count?, register?, args? }`.
+///
+/// `client` is the acting connection id (G3-2): per-client window trees key on
+/// it, so window commands know which client acted.
+#[allow(clippy::too_many_arguments)]
 fn build_context(
     lua: &Lua,
+    client: u64,
     view_id: ViewId,
     key: Option<&str>,
     text: Option<&str>,
@@ -561,6 +601,7 @@ fn build_context(
     };
 
     let ctx = lua.create_table()?;
+    ctx.set("client", client)?;
     ctx.set("view", ViewHandle::new(view_id))?;
     ctx.set("buffer", BufferHandle::new(buffer_id))?;
     ctx.set("state", state)?;
@@ -682,6 +723,7 @@ const CORE_SETTINGS: &str = include_str!("../../runtime/core/settings.lua");
 const CORE_COMMANDLINE: &str = include_str!("../../runtime/core/commandline.lua");
 const CORE_OPERATOR: &str = include_str!("../../runtime/core/operator.lua");
 const CORE_CURSORS: &str = include_str!("../../runtime/core/cursors.lua");
+const CORE_WINDOW: &str = include_str!("../../runtime/core/window.lua");
 const CORE_SYNTAX: &str = include_str!("../../runtime/core/syntax.lua");
 const BASE: &str = include_str!("../../runtime/base/init.lua");
 const BASE_MODES: &str = include_str!("../../runtime/base/modes.lua");
@@ -701,6 +743,11 @@ mod tests {
     use crate::runtime::LuaRuntime;
     use crate::scheduler::Scheduler;
     use crate::ui;
+
+    /// The acting connection id every test feeds under (G3-2). Single-client
+    /// tests use one constant; the window tests below pass explicit ids to prove
+    /// per-client isolation.
+    const TEST_CLIENT: u64 = 0;
 
     fn setup() -> (LuaRuntime, Dispatcher, InputRouter, ViewId) {
         let mut editor = Editor::new();
@@ -745,7 +792,7 @@ mod tests {
             None
         };
         router
-            .feed_key(runtime.lua(), dispatcher, view, token, text)
+            .feed_key(runtime.lua(), dispatcher, TEST_CLIENT, view, token, text)
             .unwrap();
     }
 
@@ -791,14 +838,16 @@ mod tests {
     #[tokio::test]
     async fn committed_text_self_inserts_as_a_batch() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "hello world").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "hello world")
+            .unwrap();
         assert_eq!(view_text(&rt, v), "hello world");
     }
 
     #[tokio::test]
     async fn d_enters_operator_pending_then_dd_deletes_a_line() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "one\ntwo\nthree").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "one\ntwo\nthree")
+            .unwrap();
         set_state(&rt, v, "normal");
         // Move to the top so `dd` removes "one".
         key(&mut r, &rt, &mut d, v, "k");
@@ -818,7 +867,7 @@ mod tests {
     #[tokio::test]
     async fn dw_deletes_a_word_and_d_dollar_to_end_of_line() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "alpha beta gamma")
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "alpha beta gamma")
             .unwrap();
         set_state(&rt, v, "normal");
         // Caret is at end after typing; go to line start.
@@ -836,7 +885,8 @@ mod tests {
     #[tokio::test]
     async fn count_composes_across_operator_and_motion() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "a b c d e f g").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "a b c d e f g")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         // 3dw → delete 3 WORDs ("a b c " → leaves "d e f g").
@@ -849,7 +899,8 @@ mod tests {
     #[tokio::test]
     async fn diw_deletes_inner_word() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "foo bar baz").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo bar baz")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "w"); // caret at "bar"
@@ -862,7 +913,8 @@ mod tests {
     #[tokio::test]
     async fn change_deletes_then_enters_insert() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "foo bar").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo bar")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "c");
@@ -875,7 +927,8 @@ mod tests {
     #[tokio::test]
     async fn yank_word_then_paste() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "alpha beta").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "alpha beta")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "y"); // yank
@@ -888,7 +941,8 @@ mod tests {
     #[tokio::test]
     async fn delete_is_a_cut_then_paste_restores() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "alpha beta").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "alpha beta")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "d");
@@ -901,7 +955,8 @@ mod tests {
     #[tokio::test]
     async fn linewise_yank_and_paste_opens_a_line_below() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "one\ntwo").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "one\ntwo")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "k"); // to line 0 ("one")
         key(&mut r, &rt, &mut d, v, "y");
@@ -913,7 +968,8 @@ mod tests {
     #[tokio::test]
     async fn dd_then_paste_round_trips_a_line() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "one\ntwo\nthree").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "one\ntwo\nthree")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "k");
         key(&mut r, &rt, &mut d, v, "k"); // line 0
@@ -927,7 +983,7 @@ mod tests {
     #[tokio::test]
     async fn operator_is_one_undo_node() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "alpha beta gamma")
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "alpha beta gamma")
             .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
@@ -1010,7 +1066,8 @@ mod tests {
     #[tokio::test]
     async fn change_operator_and_inserted_text_are_one_undo_node() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "alpha beta").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "alpha beta")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "c");
@@ -1025,7 +1082,8 @@ mod tests {
     #[tokio::test]
     async fn counted_x_is_one_undo_node() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abcdef").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcdef")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "3");
@@ -1038,7 +1096,8 @@ mod tests {
     #[tokio::test]
     async fn dot_repeat_replays_as_one_undo_node() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "aaaa").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "aaaa")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "x");
@@ -1105,7 +1164,8 @@ mod tests {
     #[tokio::test]
     async fn operator_applies_to_every_cursor_in_one_batch() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "foo bar").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo bar")
+            .unwrap();
         set_state(&rt, v, "normal");
         // Two cursors: one at the start of each word.
         {
@@ -1128,7 +1188,8 @@ mod tests {
     #[tokio::test]
     async fn count_prefix_repeats_a_motion() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abcdef").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcdef")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0"); // line start (0 is not a count here)
         // 3l → right three times.
@@ -1196,14 +1257,16 @@ mod tests {
                })"#,
         );
         set_state(&rt, v, "emacsish");
-        r.feed_key(rt.lua(), &mut d, v, "C-x", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "C-x", None)
+            .unwrap();
         assert!(r.has_pending(v));
         assert!(
             r.next_deadline().is_none(),
             "disabled timeout should not arm"
         );
         // The sequence still completes on the next key.
-        r.feed_key(rt.lua(), &mut d, v, "C-s", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "C-s", None)
+            .unwrap();
         assert!(rt.eval::<bool>("SAVED").unwrap());
         assert!(!r.has_pending(v));
     }
@@ -1294,7 +1357,10 @@ mod tests {
     #[tokio::test]
     async fn unknown_command_reports_not_found() {
         let (rt, mut d, mut r, v) = setup();
-        assert!(!r.feed_command(rt.lua(), &mut d, v, "nope", &[]).unwrap());
+        assert!(
+            !r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "nope", &[])
+                .unwrap()
+        );
     }
 
     // ── Slice C-3a: selections + multi-cursor creation ─────────────────
@@ -1302,7 +1368,8 @@ mod tests {
     #[tokio::test]
     async fn visual_delete_removes_the_selection() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abcdef").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcdef")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "v"); // select "a" (head grows +1)
@@ -1316,7 +1383,8 @@ mod tests {
     #[tokio::test]
     async fn visual_yank_then_paste_before() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abc")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "v"); // select "a"
@@ -1331,7 +1399,8 @@ mod tests {
         // Object→verb (kakoune/helix) is buildable with only core primitives:
         // set a selection, then a verb consumes it — no vim, no Rust patch.
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "foobar").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foobar")
+            .unwrap();
         runtime_define(
             &rt,
             r#"
@@ -1346,7 +1415,7 @@ mod tests {
             "#,
         );
         assert!(
-            r.feed_command(rt.lua(), &mut d, v, "sel_first", &[])
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "sel_first", &[])
                 .unwrap()
         );
         assert_eq!(view_text(&rt, v), "bar");
@@ -1355,7 +1424,8 @@ mod tests {
     #[tokio::test]
     async fn set_selections_round_trips_through_cursors() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "hello world").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "hello world")
+            .unwrap();
         runtime_define(
             &rt,
             r#"iota.command.define("probe", function(ctx)
@@ -1366,7 +1436,10 @@ mod tests {
                  PROBE_PRIMARY = cs[2].primary
                end)"#,
         );
-        assert!(r.feed_command(rt.lua(), &mut d, v, "probe", &[]).unwrap());
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe", &[])
+                .unwrap()
+        );
         assert_eq!(rt.eval::<usize>("PROBE_N").unwrap(), 2);
         assert_eq!(rt.eval::<usize>("PROBE_A1").unwrap(), 1);
         assert_eq!(rt.eval::<usize>("PROBE_H1").unwrap(), 4);
@@ -1376,7 +1449,8 @@ mod tests {
     #[tokio::test]
     async fn add_cursor_below_then_self_insert_hits_every_cursor() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "ab\ncd").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "ab\ncd")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "k"); // up to line 0
         key(&mut r, &rt, &mut d, v, "0"); // col 0
@@ -1385,7 +1459,7 @@ mod tests {
             r#"iota.command.define("add_below", function(ctx) iota.cursors.add_below(ctx) end)"#,
         );
         assert!(
-            r.feed_command(rt.lua(), &mut d, v, "add_below", &[])
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "add_below", &[])
                 .unwrap()
         );
         set_state(&rt, v, "insert");
@@ -1396,7 +1470,8 @@ mod tests {
     #[tokio::test]
     async fn select_all_matches_then_delete_clears_every_occurrence() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "x.x.x").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "x.x.x")
+            .unwrap();
         runtime_define(
             &rt,
             r#"iota.command.define("zap", function(ctx)
@@ -1404,7 +1479,10 @@ mod tests {
                  iota.op.apply_selection(ctx, "delete")
                end)"#,
         );
-        assert!(r.feed_command(rt.lua(), &mut d, v, "zap", &[]).unwrap());
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "zap", &[])
+                .unwrap()
+        );
         assert_eq!(view_text(&rt, v), "..");
     }
 
@@ -1413,7 +1491,8 @@ mod tests {
         // `e` is inclusive; visual extend must grow the head past its last char
         // so the selection covers it (regression: parens dropped `inclusive`).
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "foo bar").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo bar")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "v"); // select "f"
@@ -1427,7 +1506,7 @@ mod tests {
         // An out-of-bounds offset from Lua must raise and leave the view intact
         // (atomic restore) — not empty it and panic the next op.
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "hi").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "hi").unwrap();
         runtime_define(
             &rt,
             r#"iota.command.define("bad_sel", function(ctx)
@@ -1437,7 +1516,10 @@ mod tests {
                  AFTER_COUNT = ctx.view:cursor_count()
                end)"#,
         );
-        assert!(r.feed_command(rt.lua(), &mut d, v, "bad_sel", &[]).unwrap());
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "bad_sel", &[])
+                .unwrap()
+        );
         assert!(rt.eval::<bool>("BAD_RAISED").unwrap());
         assert_eq!(rt.eval::<usize>("AFTER_COUNT").unwrap(), 1);
         // The view still works (would panic if the cursor set were emptied).
@@ -1450,7 +1532,8 @@ mod tests {
         // Neutrality: the core verb path must not impose a resting state. An
         // operator with no `after` leaves the view's state as-is.
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "foobar").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foobar")
+            .unwrap();
         set_state(&rt, v, "custom");
         runtime_define(
             &rt,
@@ -1466,7 +1549,7 @@ mod tests {
             "#,
         );
         assert!(
-            r.feed_command(rt.lua(), &mut d, v, "del_keep", &[])
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "del_keep", &[])
                 .unwrap()
         );
         assert_eq!(view_text(&rt, v), "bar");
@@ -1478,7 +1561,8 @@ mod tests {
         // The target column may land mid-codepoint; add_vertical must snap to a
         // boundary rather than raise NotCharBoundary.
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "xa\né").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "xa\né")
+            .unwrap();
         runtime_define(
             &rt,
             r#"iota.command.define("mb_add", function(ctx)
@@ -1487,14 +1571,18 @@ mod tests {
                  MB_N = ctx.view:cursor_count()
                end)"#,
         );
-        assert!(r.feed_command(rt.lua(), &mut d, v, "mb_add", &[]).unwrap());
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "mb_add", &[])
+                .unwrap()
+        );
         assert_eq!(rt.eval::<usize>("MB_N").unwrap(), 2);
     }
 
     #[tokio::test]
     async fn multi_cursor_delete_is_one_undo_node() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abcd").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcd")
+            .unwrap();
         set_state(&rt, v, "normal");
         // Two cursors at columns 0 and 2.
         {
@@ -1517,7 +1605,7 @@ mod tests {
     #[tokio::test]
     async fn dot_repeats_a_word_delete() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "alpha beta gamma")
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "alpha beta gamma")
             .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
@@ -1531,7 +1619,8 @@ mod tests {
     #[tokio::test]
     async fn dot_repeats_again() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "a b c d").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "a b c d")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "d");
@@ -1544,7 +1633,8 @@ mod tests {
     #[tokio::test]
     async fn dot_repeats_x() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abcdef").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcdef")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "x"); // "bcdef"
@@ -1555,12 +1645,13 @@ mod tests {
     #[tokio::test]
     async fn dot_repeats_an_insert_session() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "ab").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "ab").unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "i"); // insert at 0
         key(&mut r, &rt, &mut d, v, "X"); // "Xab", caret 1
-        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap(); // record "X"
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap(); // record "X"
         key(&mut r, &rt, &mut d, v, "."); // insert "X" at caret → "XXab"
         assert_eq!(view_text(&rt, v), "XXab");
     }
@@ -1568,13 +1659,15 @@ mod tests {
     #[tokio::test]
     async fn dot_repeats_a_change_with_its_inserted_text() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "foo bar").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo bar")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "c");
         key(&mut r, &rt, &mut d, v, "w"); // change "foo " → insert
         key(&mut r, &rt, &mut d, v, "X"); // "Xbar"
-        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
         assert_eq!(view_text(&rt, v), "Xbar");
         // caret now on "b"; `.` changes "bar" → "X".
         key(&mut r, &rt, &mut d, v, "."); // "XX"
@@ -1584,7 +1677,8 @@ mod tests {
     #[tokio::test]
     async fn yank_does_not_become_the_dot_record() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "aa bb cc dd").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "aa bb cc dd")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "d");
@@ -1598,7 +1692,8 @@ mod tests {
     #[tokio::test]
     async fn dot_repeat_fans_out_to_every_cursor() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abcd").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcd")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "x"); // record `x`; "bcd"
@@ -1617,12 +1712,15 @@ mod tests {
         // `i <right> <esc>` typed nothing; `.` must not re-insert pre-existing
         // buffer text (the slice-capture defect the review caught).
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "hello").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "hello")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "i"); // open insert session
-        r.feed_key(rt.lua(), &mut d, v, "<right>", None).unwrap(); // motion → dirty
-        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<right>", None)
+            .unwrap(); // motion → dirty
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
         key(&mut r, &rt, &mut d, v, "."); // nothing to repeat
         assert_eq!(view_text(&rt, v), "hello");
     }
@@ -1630,16 +1728,18 @@ mod tests {
     #[tokio::test]
     async fn dot_repeat_captures_backspace_corrected_insert() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "Z").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "Z").unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "i");
         key(&mut r, &rt, &mut d, v, "a");
         key(&mut r, &rt, &mut d, v, "b");
         key(&mut r, &rt, &mut d, v, "c");
-        r.feed_key(rt.lua(), &mut d, v, "<bs>", None).unwrap(); // drop 'c'
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<bs>", None)
+            .unwrap(); // drop 'c'
         key(&mut r, &rt, &mut d, v, "d"); // typed run is "abd"
-        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
         assert_eq!(view_text(&rt, v), "abdZ");
         key(&mut r, &rt, &mut d, v, "."); // re-insert "abd"
         assert_eq!(view_text(&rt, v), "abdabdZ");
@@ -1650,7 +1750,7 @@ mod tests {
         // A sibling cursor before the primary shifts the primary's content; the
         // record must capture the *typed* text, not a buffer slice (review #2).
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "ab").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "ab").unwrap();
         set_state(&rt, v, "normal");
         runtime_define(
             &rt,
@@ -1658,10 +1758,14 @@ mod tests {
                  ctx.view:set_selections({ { anchor = 0, head = 0 }, { anchor = 1, head = 1 } }, 2)
                end)"#,
         );
-        assert!(r.feed_command(rt.lua(), &mut d, v, "twocur", &[]).unwrap());
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "twocur", &[])
+                .unwrap()
+        );
         key(&mut r, &rt, &mut d, v, "i");
         key(&mut r, &rt, &mut d, v, "X"); // insert at both carets
-        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
         key(&mut r, &rt, &mut d, v, "."); // re-insert the typed text
         let text = view_text(&rt, v);
         assert_eq!(text.replace('X', ""), "ab", "stale capture: {text}");
@@ -1676,7 +1780,8 @@ mod tests {
     #[tokio::test]
     async fn named_register_survives_a_later_unnamed_yank() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "alpha beta").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "alpha beta")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         for t in ["\"", "a", "y", "w"] {
@@ -1695,7 +1800,8 @@ mod tests {
     #[tokio::test]
     async fn named_yank_mirrors_into_the_unnamed_register() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "alpha beta").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "alpha beta")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         for t in ["\"", "a", "y", "w"] {
@@ -1710,7 +1816,8 @@ mod tests {
         // `"adw`: the register arrives with `d`, the region with `w` — the
         // pending-operator record must carry the selection across.
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "alpha beta").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "alpha beta")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         for t in ["\"", "a", "d", "w"] {
@@ -1726,7 +1833,8 @@ mod tests {
     #[tokio::test]
     async fn count_survives_the_register_prefix() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "a b c d e f g").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "a b c d e f g")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         for t in ["2", "\"", "a", "d", "w"] {
@@ -1740,7 +1848,8 @@ mod tests {
         // The awaiting-register check runs before count accumulation, so `"2`
         // selects register "2" rather than starting a count.
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "alpha beta").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "alpha beta")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         for t in ["\"", "2", "y", "w", "\"", "2", "P"] {
@@ -1752,12 +1861,14 @@ mod tests {
     #[tokio::test]
     async fn escape_aborts_the_register_prefix_and_its_count() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abcd").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcd")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "3");
         key(&mut r, &rt, &mut d, v, "\"");
-        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
         // The whole pending state died with the abort: bare `x`, not `3x`.
         key(&mut r, &rt, &mut d, v, "x");
         assert_eq!(view_text(&rt, v), "bcd");
@@ -1766,7 +1877,8 @@ mod tests {
     #[tokio::test]
     async fn register_prefix_works_in_visual_mode() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "alpha beta").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "alpha beta")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "v");
@@ -1780,7 +1892,8 @@ mod tests {
     #[tokio::test]
     async fn dot_repeat_uses_the_recorded_register() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "aa bb cc").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "aa bb cc")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         for t in ["\"", "a", "d", "w"] {
@@ -1797,7 +1910,8 @@ mod tests {
     #[tokio::test]
     async fn visual_delete_dot_repeats_the_extent() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abcdef").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcdef")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "v");
@@ -1812,7 +1926,8 @@ mod tests {
     #[tokio::test]
     async fn visual_change_dot_repeats_with_its_inserted_text() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "aaa bbb").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "aaa bbb")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "v");
@@ -1820,7 +1935,8 @@ mod tests {
         key(&mut r, &rt, &mut d, v, "l"); // selection "aaa"
         key(&mut r, &rt, &mut d, v, "c"); // change → insert
         key(&mut r, &rt, &mut d, v, "X");
-        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
         assert_eq!(view_text(&rt, v), "X bbb");
         key(&mut r, &rt, &mut d, v, "w"); // caret to "bbb"
         key(&mut r, &rt, &mut d, v, ".");
@@ -1830,7 +1946,8 @@ mod tests {
     #[tokio::test]
     async fn visual_yank_still_does_not_record_for_dot() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "aa bb").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "aa bb")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "x"); // the dot record → "a bb"
@@ -1858,7 +1975,7 @@ mod tests {
     #[tokio::test]
     async fn block_delete_removes_the_rectangle() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abcd\nefgh\nijkl")
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcd\nefgh\nijkl")
             .unwrap();
         set_state(&rt, v, "normal");
         for t in ["k", "k", "0", "C-v", "l", "j", "j"] {
@@ -1876,7 +1993,8 @@ mod tests {
     #[tokio::test]
     async fn block_yank_then_paste_rebuilds_the_rectangle() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abcd\nefgh").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcd\nefgh")
+            .unwrap();
         set_state(&rt, v, "normal");
         for t in ["k", "0", "C-v", "l", "j", "y"] {
             key(&mut r, &rt, &mut d, v, t); // yank block "ab" / "ef"
@@ -1890,7 +2008,8 @@ mod tests {
     #[tokio::test]
     async fn block_change_live_inserts_on_every_row_and_collapses_on_escape() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abc\ndef").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abc\ndef")
+            .unwrap();
         set_state(&rt, v, "normal");
         for t in ["k", "0", "C-v", "j", "c"] {
             key(&mut r, &rt, &mut d, v, t); // change col 0 on both rows
@@ -1898,14 +2017,16 @@ mod tests {
         key(&mut r, &rt, &mut d, v, "X");
         // Live multi-row insert: every row already shows the typed text.
         assert_eq!(view_text(&rt, v), "Xbc\nXef");
-        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
         assert_eq!(cursor_count(&rt, v), 1);
     }
 
     #[tokio::test]
     async fn block_short_rows_contribute_a_zero_width_caret() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abcd\nx\nijkl").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcd\nx\nijkl")
+            .unwrap();
         set_state(&rt, v, "normal");
         for t in ["k", "k", "0", "l", "l", "C-v", "l", "j", "j"] {
             key(&mut r, &rt, &mut d, v, t); // cols 2-3; row "x" is shorter
@@ -1917,7 +2038,8 @@ mod tests {
     #[tokio::test]
     async fn block_paste_slots_stay_row_aligned_over_short_rows() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abcd\nx\nijkl").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcd\nx\nijkl")
+            .unwrap();
         set_state(&rt, v, "normal");
         for t in ["k", "k", "0", "l", "l", "C-v", "l", "j", "j", "y"] {
             key(&mut r, &rt, &mut d, v, t); // slots "cd" / "" / "kl"
@@ -1930,7 +2052,8 @@ mod tests {
     #[tokio::test]
     async fn block_paste_appends_rows_past_end_of_buffer() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "ab\ncd").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "ab\ncd")
+            .unwrap();
         set_state(&rt, v, "normal");
         for t in ["k", "0", "C-v", "l", "j", "y"] {
             key(&mut r, &rt, &mut d, v, t); // yank block "ab" / "cd"
@@ -1943,7 +2066,7 @@ mod tests {
     #[tokio::test]
     async fn block_delete_dot_repeats_at_the_caret() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abcd\nefgh\nijkl\nmnop")
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcd\nefgh\nijkl\nmnop")
             .unwrap();
         set_state(&rt, v, "normal");
         for t in ["k", "k", "k", "0", "C-v", "l", "j", "d"] {
@@ -1959,13 +2082,15 @@ mod tests {
     #[tokio::test]
     async fn block_change_dot_repeats_the_block_insert() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "ab\ncd\nef\ngh").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "ab\ncd\nef\ngh")
+            .unwrap();
         set_state(&rt, v, "normal");
         for t in ["k", "k", "k", "0", "C-v", "j", "c"] {
             key(&mut r, &rt, &mut d, v, t);
         }
         key(&mut r, &rt, &mut d, v, "X");
-        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
         assert_eq!(view_text(&rt, v), "Xb\nXd\nef\ngh");
         for t in ["j", "j", "0"] {
             key(&mut r, &rt, &mut d, v, t); // caret to row 2, col 0
@@ -1977,7 +2102,7 @@ mod tests {
     #[tokio::test]
     async fn block_dollar_extends_to_the_head_rows_end() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abcdef\nabc\nabcdef")
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcdef\nabc\nabcdef")
             .unwrap();
         set_state(&rt, v, "normal");
         for t in ["k", "k", "0", "l", "C-v", "j", "j", "$"] {
@@ -1991,7 +2116,8 @@ mod tests {
     #[tokio::test]
     async fn block_register_prefix_selects_a_named_register() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "ab\ncd").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "ab\ncd")
+            .unwrap();
         set_state(&rt, v, "normal");
         for t in ["k", "0", "C-v", "j", "\"", "a", "y"] {
             key(&mut r, &rt, &mut d, v, t); // register a = block "a" / "c"
@@ -2006,13 +2132,15 @@ mod tests {
     #[tokio::test]
     async fn block_escape_collapses_to_one_cursor() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "ab\ncd").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "ab\ncd")
+            .unwrap();
         set_state(&rt, v, "normal");
         for t in ["k", "0", "C-v", "j", "l"] {
             key(&mut r, &rt, &mut d, v, t);
         }
         assert_eq!(cursor_count(&rt, v), 2);
-        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
         assert_eq!(cursor_count(&rt, v), 1);
         // Normal mode works after exit (caret rests on the head row).
         key(&mut r, &rt, &mut d, v, "0");
@@ -2023,7 +2151,8 @@ mod tests {
     #[tokio::test]
     async fn block_selections_never_split_multibyte_chars() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "αβ\nγδ").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "αβ\nγδ")
+            .unwrap();
         set_state(&rt, v, "normal");
         for t in ["k", "0", "C-v", "l", "j"] {
             key(&mut r, &rt, &mut d, v, t); // both 2-byte cols on both rows
@@ -2037,7 +2166,7 @@ mod tests {
     #[tokio::test]
     async fn syntax_node_at_reports_structure_through_lua() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "fn main() { let x = 1; }")
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "fn main() { let x = 1; }")
             .unwrap();
         runtime_define(
             &rt,
@@ -2049,7 +2178,10 @@ mod tests {
                  PROBE_ROOT = chain[#chain].kind
                end)"#,
         );
-        assert!(r.feed_command(rt.lua(), &mut d, v, "probe", &[]).unwrap());
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe", &[])
+                .unwrap()
+        );
         assert_eq!(rt.eval::<String>("PROBE_LANG").unwrap(), "rust");
         assert_eq!(rt.eval::<String>("PROBE_KIND").unwrap(), "identifier");
         assert_eq!(rt.eval::<String>("PROBE_ROOT").unwrap(), "source_file");
@@ -2058,7 +2190,8 @@ mod tests {
     #[tokio::test]
     async fn syntax_tree_follows_edits_through_the_editing_pipeline() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "fn main() {  }").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "fn main() {  }")
+            .unwrap();
         runtime_define(
             &rt,
             r#"iota.command.define("attach", function(ctx) ctx.buffer:set_language("rust") end)
@@ -2067,7 +2200,10 @@ mod tests {
                  PROBE_KIND = n and n.kind or "?"
                end)"#,
         );
-        assert!(r.feed_command(rt.lua(), &mut d, v, "attach", &[]).unwrap());
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "attach", &[])
+                .unwrap()
+        );
 
         // Type a let-binding into the braces via the normal editing pipeline,
         // then undo it; the tree must track both directions incrementally.
@@ -2077,22 +2213,31 @@ mod tests {
         key(&mut r, &rt, &mut d, v, "2");
         key(&mut r, &rt, &mut d, v, "l"); // 12l: caret between the braces' spaces
         key(&mut r, &rt, &mut d, v, "i");
-        r.feed_text(rt.lua(), &mut d, v, "let y = 2;").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "let y = 2;")
+            .unwrap();
         assert_eq!(view_text(&rt, v), "fn main() { let y = 2; }");
-        assert!(r.feed_command(rt.lua(), &mut d, v, "probe", &[]).unwrap());
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe", &[])
+                .unwrap()
+        );
         assert_eq!(rt.eval::<String>("PROBE_KIND").unwrap(), "let_declaration");
 
-        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
         key(&mut r, &rt, &mut d, v, "u");
         assert_eq!(view_text(&rt, v), "fn main() {  }");
-        assert!(r.feed_command(rt.lua(), &mut d, v, "probe", &[]).unwrap());
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe", &[])
+                .unwrap()
+        );
         assert_ne!(rt.eval::<String>("PROBE_KIND").unwrap(), "let_declaration");
     }
 
     #[tokio::test]
     async fn syntax_detach_and_no_language_return_nil() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "fn main() {}").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "fn main() {}")
+            .unwrap();
         runtime_define(
             &rt,
             r#"iota.command.define("probe", function(ctx)
@@ -2107,7 +2252,10 @@ mod tests {
                  end)
                end)"#,
         );
-        assert!(r.feed_command(rt.lua(), &mut d, v, "probe", &[]).unwrap());
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe", &[])
+                .unwrap()
+        );
         assert!(rt.eval::<bool>("NO_LANG").unwrap());
         assert!(rt.eval::<bool>("ATTACHED").unwrap());
         assert!(rt.eval::<bool>("DETACHED").unwrap());
@@ -2117,7 +2265,7 @@ mod tests {
     #[tokio::test]
     async fn describe_node_reports_the_chain_on_the_status_line() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "fn main() { let x = 1; }")
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "fn main() { let x = 1; }")
             .unwrap();
         set_state(&rt, v, "normal");
         // Caret to `x` (offset 16): line start, then 16 rights.
@@ -2126,11 +2274,18 @@ mod tests {
             key(&mut r, &rt, &mut d, v, "l");
         }
         assert!(
-            r.feed_command(rt.lua(), &mut d, v, "set-language", &["rust".into()])
-                .unwrap()
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "set-language",
+                &["rust".into()]
+            )
+            .unwrap()
         );
         assert!(
-            r.feed_command(rt.lua(), &mut d, v, "describe-node", &[])
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "describe-node", &[])
                 .unwrap()
         );
         let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
@@ -2151,7 +2306,7 @@ mod tests {
     #[tokio::test]
     async fn syntax_captures_returns_bulk_spans_with_known_offsets() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "fn main() { let x = 1; }")
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "fn main() { let x = 1; }")
             .unwrap();
         runtime_define(
             &rt,
@@ -2178,7 +2333,10 @@ mod tests {
                  NARROW_OK = #narrow >= 1 and #narrow < TOTAL
                end)"#,
         );
-        assert!(r.feed_command(rt.lua(), &mut d, v, "probe", &[]).unwrap());
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe", &[])
+                .unwrap()
+        );
         assert!(rt.eval::<usize>("TOTAL").unwrap() >= 5);
         assert!(rt.eval::<bool>("FN_KEYWORD").unwrap());
         assert!(rt.eval::<bool>("MAIN_FN").unwrap());
@@ -2189,7 +2347,8 @@ mod tests {
     #[tokio::test]
     async fn syntax_captures_without_language_is_nil_and_bad_query_raises() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "fn main() {}").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "fn main() {}")
+            .unwrap();
         runtime_define(
             &rt,
             r#"iota.command.define("probe", function(ctx)
@@ -2201,7 +2360,10 @@ mod tests {
                  GOOD_AFTER_BAD = #ctx.buffer:syntax_captures("(identifier) @id") > 0
                end)"#,
         );
-        assert!(r.feed_command(rt.lua(), &mut d, v, "probe", &[]).unwrap());
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe", &[])
+                .unwrap()
+        );
         assert!(rt.eval::<bool>("NO_LANG").unwrap());
         assert!(rt.eval::<bool>("BAD_RAISES").unwrap());
         // The failed compile must not have dropped the syntax state.
@@ -2246,7 +2408,7 @@ mod tests {
     #[tokio::test]
     async fn syntax_node_handles_navigate_structure() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "fn main() { let x = 1; }")
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "fn main() { let x = 1; }")
             .unwrap();
         runtime_define(
             &rt,
@@ -2276,7 +2438,10 @@ mod tests {
                  AROUND_OK = around.from == 0 and around.to == 24
                end)"#,
         );
-        assert!(r.feed_command(rt.lua(), &mut d, v, "probe", &[]).unwrap());
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe", &[])
+                .unwrap()
+        );
         assert_eq!(rt.eval::<String>("KIND").unwrap(), "identifier");
         assert!(rt.eval::<bool>("RANGE_OK").unwrap());
         assert!(rt.eval::<bool>("FOUND_LET").unwrap());
@@ -2294,7 +2459,8 @@ mod tests {
     #[tokio::test]
     async fn stale_node_handles_raise_e_stale() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "fn main() {}").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "fn main() {}")
+            .unwrap();
         runtime_define(
             &rt,
             r#"iota.command.define("mk", function(ctx)
@@ -2321,17 +2487,20 @@ mod tests {
                  EPOCH_STALE = not ok2 and tostring(err2):find("E_STALE") ~= nil
                end)"#,
         );
-        assert!(r.feed_command(rt.lua(), &mut d, v, "mk", &[]).unwrap());
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "mk", &[])
+                .unwrap()
+        );
         assert!(rt.eval::<bool>("NO_LANG").unwrap());
         assert_eq!(rt.eval::<String>("LIVE_KIND").unwrap(), "identifier");
         assert!(
-            r.feed_command(rt.lua(), &mut d, v, "edit_then_use", &[])
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "edit_then_use", &[])
                 .unwrap()
         );
         assert!(rt.eval::<bool>("EDIT_STALE").unwrap());
         assert_eq!(rt.eval::<String>("REFRESH_KIND").unwrap(), "identifier");
         assert!(
-            r.feed_command(rt.lua(), &mut d, v, "reattach_then_use", &[])
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "reattach_then_use", &[])
                 .unwrap()
         );
         assert!(rt.eval::<bool>("DETACH_STALE").unwrap());
@@ -2341,11 +2510,24 @@ mod tests {
     #[tokio::test]
     async fn bracket_f_jumps_between_functions() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "fn a() {}\nfn b() {}\nfn c() {}")
-            .unwrap();
+        r.feed_text(
+            rt.lua(),
+            &mut d,
+            TEST_CLIENT,
+            v,
+            "fn a() {}\nfn b() {}\nfn c() {}",
+        )
+        .unwrap();
         assert!(
-            r.feed_command(rt.lua(), &mut d, v, "set-language", &["rust".into()])
-                .unwrap()
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "set-language",
+                &["rust".into()]
+            )
+            .unwrap()
         );
         set_state(&rt, v, "normal");
         for t in ["k", "k", "0"] {
@@ -2377,11 +2559,18 @@ mod tests {
     #[tokio::test]
     async fn function_text_objects_drive_operators() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "fn main() { let x = 1; }")
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "fn main() { let x = 1; }")
             .unwrap();
         assert!(
-            r.feed_command(rt.lua(), &mut d, v, "set-language", &["rust".into()])
-                .unwrap()
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "set-language",
+                &["rust".into()]
+            )
+            .unwrap()
         );
         set_state(&rt, v, "normal");
         // Caret onto `x` (offset 16).
@@ -2407,11 +2596,18 @@ mod tests {
     #[tokio::test]
     async fn visual_bracket_f_extends_the_selection() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "fn a() {}\nfn b() {}")
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "fn a() {}\nfn b() {}")
             .unwrap();
         assert!(
-            r.feed_command(rt.lua(), &mut d, v, "set-language", &["rust".into()])
-                .unwrap()
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "set-language",
+                &["rust".into()]
+            )
+            .unwrap()
         );
         set_state(&rt, v, "normal");
         for t in ["k", "0", "v", "]", "f", "d"] {
@@ -2423,17 +2619,24 @@ mod tests {
     #[tokio::test]
     async fn describe_captures_reports_groups_on_the_status_line() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "fn main() { let x = 1; }")
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "fn main() { let x = 1; }")
             .unwrap();
         set_state(&rt, v, "normal");
         // Caret to offset 0 (`fn` — a keyword capture).
         key(&mut r, &rt, &mut d, v, "0");
         assert!(
-            r.feed_command(rt.lua(), &mut d, v, "set-language", &["rust".into()])
-                .unwrap()
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "set-language",
+                &["rust".into()]
+            )
+            .unwrap()
         );
         assert!(
-            r.feed_command(rt.lua(), &mut d, v, "describe-captures", &[])
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "describe-captures", &[])
                 .unwrap()
         );
         let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
@@ -2478,12 +2681,16 @@ mod tests {
         r.feed_text(
             rt.lua(),
             &mut d,
+            TEST_CLIENT,
             v,
             "fn main() {\nif x {\na();\n} else {\nb();\n}\n}",
         )
         .unwrap();
         probe_and_reindent(&rt, "rust");
-        assert!(r.feed_command(rt.lua(), &mut d, v, "probe", &[]).unwrap());
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe", &[])
+                .unwrap()
+        );
         assert_eq!(
             rt.eval::<Vec<i64>>("LEVELS").unwrap(),
             vec![0, 1, 2, 1, 2, 1, 0],
@@ -2500,12 +2707,16 @@ mod tests {
         r.feed_text(
             rt.lua(),
             &mut d,
+            TEST_CLIENT,
             v,
             "local function f()\nif x then\na()\nelse\nb()\nend\nend",
         )
         .unwrap();
         probe_and_reindent(&rt, "lua");
-        assert!(r.feed_command(rt.lua(), &mut d, v, "probe", &[]).unwrap());
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe", &[])
+                .unwrap()
+        );
         assert_eq!(
             rt.eval::<Vec<i64>>("LEVELS").unwrap(),
             vec![0, 1, 2, 1, 2, 1, 0],
@@ -2523,10 +2734,19 @@ mod tests {
         // Line 2 sits inside a multi-line string literal: reindenting it
         // would change the string's contents, so indent_at must return nil
         // and reindent must leave it untouched.
-        r.feed_text(rt.lua(), &mut d, v, "fn main() {\nlet s = \"a\nb\";\n}")
-            .unwrap();
+        r.feed_text(
+            rt.lua(),
+            &mut d,
+            TEST_CLIENT,
+            v,
+            "fn main() {\nlet s = \"a\nb\";\n}",
+        )
+        .unwrap();
         probe_and_reindent(&rt, "rust");
-        assert!(r.feed_command(rt.lua(), &mut d, v, "probe", &[]).unwrap());
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe", &[])
+                .unwrap()
+        );
         assert_eq!(rt.eval::<Vec<i64>>("LEVELS").unwrap(), vec![0, 1, -1, 0]);
         assert_eq!(view_text(&rt, v), "fn main() {\n    let s = \"a\nb\";\n}");
     }
@@ -2534,26 +2754,43 @@ mod tests {
     #[tokio::test]
     async fn cr_auto_indents_the_new_line() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "fn main() {\n}").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "fn main() {\n}")
+            .unwrap();
         assert!(
-            r.feed_command(rt.lua(), &mut d, v, "set-language", &["rust".into()])
-                .unwrap()
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "set-language",
+                &["rust".into()]
+            )
+            .unwrap()
         );
         // Caret to the end of line 0 (after `{`), then open a line and type.
         key(&mut r, &rt, &mut d, v, "<up>");
         key(&mut r, &rt, &mut d, v, "<end>");
         key(&mut r, &rt, &mut d, v, "<cr>");
-        r.feed_text(rt.lua(), &mut d, v, "let x = 1;").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "let x = 1;")
+            .unwrap();
         assert_eq!(view_text(&rt, v), "fn main() {\n    let x = 1;\n}");
     }
 
     #[tokio::test]
     async fn cr_between_braces_leaves_the_closer_dedented() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "fn main() {}").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "fn main() {}")
+            .unwrap();
         assert!(
-            r.feed_command(rt.lua(), &mut d, v, "set-language", &["rust".into()])
-                .unwrap()
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "set-language",
+                &["rust".into()]
+            )
+            .unwrap()
         );
         // Caret between the braces; the `}` becomes the new line's first
         // token, so the branch rule keeps it at level 0 (IN-6).
@@ -2565,23 +2802,32 @@ mod tests {
     #[tokio::test]
     async fn cr_after_an_unclosed_brace_indents_while_typing() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "fn main() {").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "fn main() {")
+            .unwrap();
         assert!(
-            r.feed_command(rt.lua(), &mut d, v, "set-language", &["rust".into()])
-                .unwrap()
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "set-language",
+                &["rust".into()]
+            )
+            .unwrap()
         );
         // The unclosed `{` parses as a flat ERROR that ends before the fresh
         // blank line, so this exercises both IN-7 recoveries: the blank-line
         // probe at the `{` line's end, then the ERROR begin while typing.
         key(&mut r, &rt, &mut d, v, "<cr>");
-        r.feed_text(rt.lua(), &mut d, v, "let x = 1;").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "let x = 1;")
+            .unwrap();
         assert_eq!(view_text(&rt, v), "fn main() {\n    let x = 1;");
         key(&mut r, &rt, &mut d, v, "<cr>");
-        r.feed_text(rt.lua(), &mut d, v, "}").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "}").unwrap();
         assert_eq!(view_text(&rt, v), "fn main() {\n    let x = 1;\n    }");
         // Balanced now: the branch rule snaps the closer back to level 0.
         assert!(
-            r.feed_command(rt.lua(), &mut d, v, "indent-line", &[])
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "indent-line", &[])
                 .unwrap()
         );
         assert_eq!(view_text(&rt, v), "fn main() {\n    let x = 1;\n}");
@@ -2590,25 +2836,40 @@ mod tests {
     #[tokio::test]
     async fn cr_without_language_is_a_plain_newline() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "hello").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "hello")
+            .unwrap();
         key(&mut r, &rt, &mut d, v, "<cr>");
-        r.feed_text(rt.lua(), &mut d, v, "world").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "world")
+            .unwrap();
         assert_eq!(view_text(&rt, v), "hello\nworld");
     }
 
     #[tokio::test]
     async fn indent_line_command_fixes_the_caret_line() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "fn main() {\n        let x = 1;\n}")
-            .unwrap();
+        r.feed_text(
+            rt.lua(),
+            &mut d,
+            TEST_CLIENT,
+            v,
+            "fn main() {\n        let x = 1;\n}",
+        )
+        .unwrap();
         assert!(
-            r.feed_command(rt.lua(), &mut d, v, "set-language", &["rust".into()])
-                .unwrap()
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "set-language",
+                &["rust".into()]
+            )
+            .unwrap()
         );
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "k"); // caret onto the over-indented line
         assert!(
-            r.feed_command(rt.lua(), &mut d, v, "indent-line", &[])
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "indent-line", &[])
                 .unwrap()
         );
         assert_eq!(view_text(&rt, v), "fn main() {\n    let x = 1;\n}");
@@ -2617,16 +2878,29 @@ mod tests {
     #[tokio::test]
     async fn describe_indent_reports_the_level_on_the_status_line() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "fn main() {\nlet x = 1;\n}")
-            .unwrap();
+        r.feed_text(
+            rt.lua(),
+            &mut d,
+            TEST_CLIENT,
+            v,
+            "fn main() {\nlet x = 1;\n}",
+        )
+        .unwrap();
         assert!(
-            r.feed_command(rt.lua(), &mut d, v, "set-language", &["rust".into()])
-                .unwrap()
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "set-language",
+                &["rust".into()]
+            )
+            .unwrap()
         );
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "k"); // caret onto the body line
         assert!(
-            r.feed_command(rt.lua(), &mut d, v, "describe-indent", &[])
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "describe-indent", &[])
                 .unwrap()
         );
         let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
@@ -2656,7 +2930,7 @@ mod tests {
         // `3"a2dd` = 6 lines into register a (vim multiplies the counts on
         // either side of the prefix; §9.4). The engine fix lives in the router.
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "a\nb\nc\nd\ne\nf\ng")
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "a\nb\nc\nd\ne\nf\ng")
             .unwrap();
         set_state(&rt, v, "normal");
         for _ in 0..6 {
@@ -2675,7 +2949,8 @@ mod tests {
     #[tokio::test]
     async fn black_hole_register_discards_and_preserves_the_unnamed() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "alpha beta").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "alpha beta")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "y");
@@ -2692,7 +2967,8 @@ mod tests {
     #[tokio::test]
     async fn deletes_shift_the_numbered_ring() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "one\ntwo\nthree").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "one\ntwo\nthree")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "k");
         key(&mut r, &rt, &mut d, v, "k"); // caret to line 0
@@ -2708,7 +2984,8 @@ mod tests {
     #[tokio::test]
     async fn small_delete_uses_the_dash_register_not_the_ring() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "hello world").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "hello world")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "d");
@@ -2721,7 +2998,8 @@ mod tests {
     #[tokio::test]
     async fn yank_fills_register_zero_and_survives_a_later_delete() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "alpha beta").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "alpha beta")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "y");
@@ -2735,7 +3013,7 @@ mod tests {
     #[tokio::test]
     async fn uppercase_register_appends() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "alpha beta gamma")
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "alpha beta gamma")
             .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
@@ -2752,7 +3030,8 @@ mod tests {
     #[tokio::test]
     async fn x_fills_the_register_so_xp_transposes() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abc")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "x"); // delete 'a' into the register
@@ -2769,7 +3048,8 @@ mod tests {
         key(&mut r, &rt, &mut d, v, "i"); // open an insert session
         key(&mut r, &rt, &mut d, v, "h");
         key(&mut r, &rt, &mut d, v, "i");
-        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
         assert_eq!(reg(&rt, "."), "hi");
     }
 
@@ -2805,7 +3085,8 @@ mod tests {
     #[tokio::test]
     async fn mark_set_then_jump_returns_to_it() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "one\ntwo\nthree").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "one\ntwo\nthree")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "k");
         key(&mut r, &rt, &mut d, v, "k");
@@ -2822,7 +3103,7 @@ mod tests {
     #[tokio::test]
     async fn line_mark_jumps_to_first_non_blank() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "one\n    indented")
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "one\n    indented")
             .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0"); // on the indented line, at its start (byte 4)
@@ -2837,7 +3118,8 @@ mod tests {
     #[tokio::test]
     async fn double_backtick_toggles_between_two_positions() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abcdefgh").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcdefgh")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         for _ in 0..3 {
@@ -2862,7 +3144,8 @@ mod tests {
         // The whole point of building marks on the core MarkStore: an edit
         // before a mark shifts it, and the jump still lands on the same text.
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "hello").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "hello")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         for _ in 0..4 {
@@ -2875,7 +3158,8 @@ mod tests {
         for t in ["X", "Y", "Z"] {
             key(&mut r, &rt, &mut d, v, t);
         }
-        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
         assert_eq!(view_text(&rt, v), "XYZhello");
         key(&mut r, &rt, &mut d, v, "`");
         key(&mut r, &rt, &mut d, v, "a"); // still lands on 'o', now at byte 7
@@ -2885,7 +3169,8 @@ mod tests {
     #[tokio::test]
     async fn resetting_a_mark_moves_where_it_points() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abcdef").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcdef")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "m");
@@ -2904,11 +3189,13 @@ mod tests {
     #[tokio::test]
     async fn escape_aborts_a_pending_mark_key() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abc")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         key(&mut r, &rt, &mut d, v, "m"); // await the mark name
-        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap(); // abort
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap(); // abort
         assert!(!r.has_pending(v));
         key(&mut r, &rt, &mut d, v, "x"); // a plain command, not swallowed by `m`
         assert_eq!(view_text(&rt, v), "bc");
@@ -2919,7 +3206,7 @@ mod tests {
     /// Feed a find command: the operator (if any), the `f`/`t`/`F`/`T` key, then
     /// the target char (captured as `ctx.arg` via §6.1).
     fn to_start(rt: &LuaRuntime, d: &mut Dispatcher, r: &mut InputRouter, v: ViewId, text: &str) {
-        r.feed_text(rt.lua(), d, v, text).unwrap();
+        r.feed_text(rt.lua(), d, TEST_CLIENT, v, text).unwrap();
         set_state(rt, v, "normal");
         key(r, rt, d, v, "0");
     }
@@ -2990,7 +3277,8 @@ mod tests {
     #[tokio::test]
     async fn find_is_line_bounded() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "ab\ncd").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "ab\ncd")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "k"); // up to line 0 (feed_text leaves the caret on line 1)
         key(&mut r, &rt, &mut d, v, "0");
@@ -3029,7 +3317,8 @@ mod tests {
         key(&mut r, &rt, &mut d, v, "c"); // cfc removes "abc" and enters insert
         assert_eq!(view_state(rt.lua(), v).unwrap(), "insert");
         key(&mut r, &rt, &mut d, v, "X");
-        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
         assert_eq!(view_text(&rt, v), "Xabc");
     }
 
@@ -3134,7 +3423,8 @@ mod tests {
         for ch in ["f", "l", "a", "g", "c", "m", "d"] {
             key(&mut r, &rt, &mut d, v, ch);
         }
-        r.feed_key(rt.lua(), &mut d, v, "<cr>", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<cr>", None)
+            .unwrap();
         assert_eq!(view_text(&rt, v), "Z");
         assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
     }
@@ -3152,7 +3442,8 @@ mod tests {
         for ch in ["r", "e", "c", " ", "a", " ", "b"] {
             key(&mut r, &rt, &mut d, v, ch);
         }
-        r.feed_key(rt.lua(), &mut d, v, "<cr>", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<cr>", None)
+            .unwrap();
         assert_eq!(rt.eval::<String>("RARGS").unwrap(), "a,b");
     }
 
@@ -3169,7 +3460,8 @@ mod tests {
         for ch in ["b", "o", "o", "m"] {
             key(&mut r, &rt, &mut d, v, ch);
         }
-        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
         assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
         assert_eq!(view_text(&rt, v), ""); // command never ran
     }
@@ -3186,8 +3478,10 @@ mod tests {
         for ch in ["g", "o", "x"] {
             key(&mut r, &rt, &mut d, v, ch);
         }
-        r.feed_key(rt.lua(), &mut d, v, "<bs>", None).unwrap(); // drop the typo 'x'
-        r.feed_key(rt.lua(), &mut d, v, "<cr>", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<bs>", None)
+            .unwrap(); // drop the typo 'x'
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<cr>", None)
+            .unwrap();
         // Without the correction the line would be "gox" (unknown) and nothing runs.
         assert_eq!(view_text(&rt, v), "Z");
         assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
@@ -3199,7 +3493,8 @@ mod tests {
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, ":");
         assert_eq!(view_state(rt.lua(), v).unwrap(), "command-line");
-        r.feed_key(rt.lua(), &mut d, v, "<bs>", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<bs>", None)
+            .unwrap();
         assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
     }
 
@@ -3211,7 +3506,8 @@ mod tests {
         for ch in ["n", "o", "p", "e"] {
             key(&mut r, &rt, &mut d, v, ch);
         }
-        r.feed_key(rt.lua(), &mut d, v, "<cr>", None).unwrap(); // no panic, no raise
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<cr>", None)
+            .unwrap(); // no panic, no raise
         assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
         let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
         let msg = effects
@@ -3236,9 +3532,11 @@ mod tests {
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, ":");
         // A committed batch (with a space) accumulates into the line, not the buffer.
-        r.feed_text(rt.lua(), &mut d, v, "cap one two").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cap one two")
+            .unwrap();
         assert_eq!(view_text(&rt, v), "");
-        r.feed_key(rt.lua(), &mut d, v, "<cr>", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<cr>", None)
+            .unwrap();
         assert_eq!(rt.eval::<String>("CAPARGS").unwrap(), "one,two");
     }
 
@@ -3258,7 +3556,7 @@ mod tests {
             iota.command.define("to-probe", function(ctx) ctx.view:set_state("probe") end)
         "#,
         );
-        r.feed_command(rt.lua(), &mut d, v, "to-probe", &[])
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "to-probe", &[])
             .unwrap();
         assert_eq!(
             rt.eval::<String>("table.concat(HOOK_LOG, ',')").unwrap(),
@@ -3279,9 +3577,10 @@ mod tests {
             iota.command.define("leave", function(ctx) ctx.view:set_state("normal") end)
         "#,
         );
-        r.feed_command(rt.lua(), &mut d, v, "to-probe", &[])
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "to-probe", &[])
             .unwrap();
-        r.feed_command(rt.lua(), &mut d, v, "leave", &[]).unwrap();
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "leave", &[])
+            .unwrap();
         assert_eq!(
             rt.eval::<String>("table.concat(HOOK_LOG, ',')").unwrap(),
             "exit"
@@ -3301,8 +3600,10 @@ mod tests {
             iota.command.define("to-b", function(ctx) ctx.view:set_state("b") end)
         "#,
         );
-        r.feed_command(rt.lua(), &mut d, v, "to-a", &[]).unwrap();
-        r.feed_command(rt.lua(), &mut d, v, "to-b", &[]).unwrap();
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "to-a", &[])
+            .unwrap();
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "to-b", &[])
+            .unwrap();
         assert_eq!(
             rt.eval::<String>("table.concat(HOOK_LOG, ',')").unwrap(),
             "exit-a,enter-b"
@@ -3320,10 +3621,10 @@ mod tests {
             iota.command.define("to-probe", function(ctx) ctx.view:set_state("probe") end)
         "#,
         );
-        r.feed_command(rt.lua(), &mut d, v, "to-probe", &[])
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "to-probe", &[])
             .unwrap();
         // Already in `probe`: `set_state("probe")` records no transition.
-        r.feed_command(rt.lua(), &mut d, v, "to-probe", &[])
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "to-probe", &[])
             .unwrap();
         assert_eq!(rt.eval::<i64>("HOOK_COUNT").unwrap(), 1);
     }
@@ -3344,7 +3645,8 @@ mod tests {
             iota.command.define("go", function(ctx) ctx.view:set_state("mid") end)
         "#,
         );
-        r.feed_command(rt.lua(), &mut d, v, "go", &[]).unwrap();
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "go", &[])
+            .unwrap();
         assert_eq!(
             rt.eval::<String>("table.concat(HOOK_LOG, ',')").unwrap(),
             "mid,final"
@@ -3357,7 +3659,7 @@ mod tests {
         // The first user-facing use: entering insert shows `-- INSERT --`,
         // exiting clears it — via the insert state's on_enter/on_exit.
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "x").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "x").unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "i");
         let shown = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
@@ -3367,7 +3669,8 @@ mod tests {
                 .any(|e| matches!(e, ui::UiEffect::Status(s) if s == "-- INSERT --")),
             "entering insert should show the indicator: {shown:?}"
         );
-        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
         let cleared = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
         assert!(
             cleared
@@ -3386,7 +3689,7 @@ mod tests {
         let path = format!("{}/open_me.txt", dir.path().display());
         fs_err::write(&path, "line one\nline two").unwrap();
 
-        r.feed_command(rt.lua(), &mut d, v, "edit", &[path])
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "edit", &[path])
             .unwrap();
         assert_eq!(view_text(&rt, v), "line one\nline two");
         assert_eq!(head(&rt, v), 0); // the caret returns to the top
@@ -3395,12 +3698,14 @@ mod tests {
     #[tokio::test]
     async fn edit_missing_file_reports_and_keeps_the_buffer() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "keep me").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "keep me")
+            .unwrap();
         set_state(&rt, v, "normal");
 
         r.feed_command(
             rt.lua(),
             &mut d,
+            TEST_CLIENT,
             v,
             "edit",
             &["/no/such/iota/file".to_owned()],
@@ -3426,9 +3731,10 @@ mod tests {
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, ":");
         // The path (with its space after `e`) accumulates into the command line.
-        r.feed_text(rt.lua(), &mut d, v, &format!("e {path}"))
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, &format!("e {path}"))
             .unwrap();
-        r.feed_key(rt.lua(), &mut d, v, "<cr>", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<cr>", None)
+            .unwrap();
         assert_eq!(view_text(&rt, v), "from :e");
     }
 
@@ -3439,14 +3745,23 @@ mod tests {
         let path = format!("{}/roundtrip.txt", dir.path().display());
         fs_err::write(&path, "original").unwrap();
 
-        r.feed_command(rt.lua(), &mut d, v, "edit", std::slice::from_ref(&path))
-            .unwrap();
+        r.feed_command(
+            rt.lua(),
+            &mut d,
+            TEST_CLIENT,
+            v,
+            "edit",
+            std::slice::from_ref(&path),
+        )
+        .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "i"); // insert at the top
-        r.feed_text(rt.lua(), &mut d, v, "X").unwrap();
-        r.feed_key(rt.lua(), &mut d, v, "<esc>", None).unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "X").unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
         // `:w` with no path writes back to the opened file.
-        r.feed_command(rt.lua(), &mut d, v, "save", &[]).unwrap();
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "save", &[])
+            .unwrap();
 
         assert_eq!(fs_err::read_to_string(&path).unwrap(), "Xoriginal");
     }
@@ -3575,8 +3890,15 @@ mod tests {
             iota.hook.add("buffer-open", function(p) OPENED_PATH = p.path end)
         "#,
         );
-        r.feed_command(rt.lua(), &mut d, v, "edit", std::slice::from_ref(&path))
-            .unwrap();
+        r.feed_command(
+            rt.lua(),
+            &mut d,
+            TEST_CLIENT,
+            v,
+            "edit",
+            std::slice::from_ref(&path),
+        )
+        .unwrap();
         assert_eq!(rt.eval::<String>("OPENED_PATH").unwrap(), path);
     }
 
@@ -3603,6 +3925,7 @@ mod tests {
         r.feed_command(
             rt.lua(),
             d,
+            TEST_CLIENT,
             v,
             "edit",
             std::slice::from_ref(&path.to_string()),
@@ -3619,7 +3942,7 @@ mod tests {
         let path = format!("{}/main.rs", dir.path().display());
         runtime_define(&rt, PROBE_MODE);
         edit(&mut r, &rt, &mut d, v, &path, "fn main() {}\n");
-        r.feed_command(rt.lua(), &mut d, v, "probe_mode", &[])
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe_mode", &[])
             .unwrap();
         assert_eq!(rt.eval::<String>("LANG").unwrap(), "rust");
         assert_eq!(rt.eval::<String>("ACTIVE").unwrap(), "rust");
@@ -3640,7 +3963,7 @@ mod tests {
             &path,
             "#!/usr/bin/env lua\nprint(1)\n",
         );
-        r.feed_command(rt.lua(), &mut d, v, "probe_mode", &[])
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe_mode", &[])
             .unwrap();
         assert_eq!(rt.eval::<String>("LANG").unwrap(), "lua");
         assert_eq!(rt.eval::<String>("ACTIVE").unwrap(), "lua");
@@ -3657,7 +3980,7 @@ mod tests {
         runtime_define(&rt, PROBE_MODE);
         edit(&mut r, &rt, &mut d, v, &rs, "fn f() {}\n");
         edit(&mut r, &rt, &mut d, v, &lua, "print(1)\n");
-        r.feed_command(rt.lua(), &mut d, v, "probe_mode", &[])
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe_mode", &[])
             .unwrap();
         assert_eq!(rt.eval::<String>("LANG").unwrap(), "lua");
         assert_eq!(rt.eval::<String>("ACTIVE").unwrap(), "lua");
@@ -3827,11 +4150,12 @@ mod tests {
         "#,
         );
         edit(&mut r, &rt, &mut d, v, &path, "hi\n");
-        r.feed_command(rt.lua(), &mut d, v, "probe_pw", &[])
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe_pw", &[])
             .unwrap();
         assert_eq!(rt.eval::<i64>("RESOLVED").unwrap(), 9);
-        r.feed_command(rt.lua(), &mut d, v, "set_pw3", &[]).unwrap();
-        r.feed_command(rt.lua(), &mut d, v, "probe_pw", &[])
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "set_pw3", &[])
+            .unwrap();
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe_pw", &[])
             .unwrap();
         assert_eq!(rt.eval::<i64>("RESOLVED").unwrap(), 3);
     }
@@ -3854,18 +4178,19 @@ mod tests {
         "#,
         );
         edit(&mut r, &rt, &mut d, v, &path, "fn f() {}\n");
-        r.feed_command(rt.lua(), &mut d, v, "probe_unit", &[])
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe_unit", &[])
             .unwrap();
         assert_eq!(rt.eval::<String>("UNIT").unwrap(), "    ");
         r.feed_command(
             rt.lua(),
             &mut d,
+            TEST_CLIENT,
             v,
             "set-option",
             &["indent_width".into(), "2".into()],
         )
         .unwrap();
-        r.feed_command(rt.lua(), &mut d, v, "probe_unit", &[])
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe_unit", &[])
             .unwrap();
         assert_eq!(rt.eval::<String>("UNIT").unwrap(), "  ");
         assert_eq!(rt.eval::<i64>("WIDTH").unwrap(), 2);
@@ -3889,7 +4214,7 @@ mod tests {
         "#,
         );
         edit(&mut r, &rt, &mut d, v, &path, "# title\n");
-        r.feed_command(rt.lua(), &mut d, v, "probe_md", &[])
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe_md", &[])
             .unwrap();
         assert_eq!(rt.eval::<String>("ACTIVE").unwrap(), "markdown");
         assert_eq!(rt.eval::<i64>("WIDTH").unwrap(), 2);
@@ -3957,7 +4282,8 @@ mod tests {
     #[tokio::test]
     async fn vim_clipboard_paste_reads_then_pastes_linewise() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abc")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         for t in ["\"", "+", "p"] {
@@ -3982,7 +4308,8 @@ mod tests {
     #[tokio::test]
     async fn vim_clipboard_paste_declined_leaves_buffer_and_messages() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abc")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         for t in ["\"", "+", "p"] {
@@ -4010,7 +4337,8 @@ mod tests {
     #[tokio::test]
     async fn vim_clipboard_yank_writes_without_parking() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abc")
+            .unwrap();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "0");
         for t in ["\"", "+", "y", "y"] {
@@ -4035,7 +4363,10 @@ mod tests {
     async fn edit_without_path_prompts() {
         let (rt, mut d, mut r, v) = setup();
         // Bare `:e` (no args) prompts for the path (P4-23), demoting the command.
-        assert!(r.feed_command(rt.lua(), &mut d, v, "edit", &[]).unwrap());
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "edit", &[])
+                .unwrap()
+        );
         assert_eq!(d.parked_count(), 1);
         assert!(
             matches!(
@@ -4095,7 +4426,8 @@ mod tests {
     #[tokio::test]
     async fn vim_ctrl_f_pages_the_caret_down_by_the_viewport_height() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, &hundred_lines()).unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, &hundred_lines())
+            .unwrap();
         set_state(&rt, v, "normal");
         move_to_start(&rt, v);
         key(&mut r, &rt, &mut d, v, "C-f");
@@ -4105,7 +4437,8 @@ mod tests {
     #[tokio::test]
     async fn vim_counted_ctrl_f_pages_by_multiple_heights() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, &hundred_lines()).unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, &hundred_lines())
+            .unwrap();
         set_state(&rt, v, "normal");
         move_to_start(&rt, v);
         // 3 C-f: count = pages (G1-3), so three page-heights down.
@@ -4117,7 +4450,8 @@ mod tests {
     #[tokio::test]
     async fn vim_ctrl_d_pages_the_caret_by_half_the_viewport_height() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, &hundred_lines()).unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, &hundred_lines())
+            .unwrap();
         set_state(&rt, v, "normal");
         move_to_start(&rt, v);
         key(&mut r, &rt, &mut d, v, "C-d");
@@ -4127,7 +4461,8 @@ mod tests {
     #[tokio::test]
     async fn vim_ctrl_b_and_ctrl_u_page_the_caret_back_up() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, &hundred_lines()).unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, &hundred_lines())
+            .unwrap();
         set_state(&rt, v, "normal");
         move_to_start(&rt, v);
         key(&mut r, &rt, &mut d, v, "C-f"); // line 24
@@ -4144,7 +4479,8 @@ mod tests {
         // operator composes with them for free through the existing
         // operator-pending seam — no page-specific plumbing.
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, &hundred_lines()).unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, &hundred_lines())
+            .unwrap();
         set_state(&rt, v, "normal");
         move_to_start(&rt, v);
         key(&mut r, &rt, &mut d, v, "d");
@@ -4159,7 +4495,8 @@ mod tests {
     #[tokio::test]
     async fn base_pagedown_and_pageup_move_the_caret_by_the_viewport_height() {
         let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, v, &hundred_lines()).unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, &hundred_lines())
+            .unwrap();
         set_state(&rt, v, "normal");
         move_to_start(&rt, v);
         key(&mut r, &rt, &mut d, v, "<pagedown>");
@@ -4209,7 +4546,8 @@ mod tests {
     #[tokio::test]
     async fn cua_shift_arrows_grow_a_selection_and_typing_replaces_in_one_undo() {
         let (rt, mut d, mut r, v) = setup_cua();
-        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abc")
+            .unwrap();
         move_to_start(&rt, v);
         // S-<right> twice anchors at the caret and grows the selection to "ab".
         key(&mut r, &rt, &mut d, v, "S-<right>");
@@ -4226,7 +4564,8 @@ mod tests {
     #[tokio::test]
     async fn cua_backspace_deletes_a_selection() {
         let (rt, mut d, mut r, v) = setup_cua();
-        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abc")
+            .unwrap();
         move_to_start(&rt, v);
         key(&mut r, &rt, &mut d, v, "S-<right>");
         key(&mut r, &rt, &mut d, v, "S-<right>");
@@ -4237,7 +4576,8 @@ mod tests {
     #[tokio::test]
     async fn cua_plain_arrow_collapses_the_selection() {
         let (rt, mut d, mut r, v) = setup_cua();
-        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abc")
+            .unwrap();
         move_to_start(&rt, v);
         key(&mut r, &rt, &mut d, v, "S-<right>");
         key(&mut r, &rt, &mut d, v, "S-<right>");
@@ -4250,7 +4590,8 @@ mod tests {
     #[tokio::test]
     async fn cua_ctrl_a_selects_the_whole_buffer() {
         let (rt, mut d, mut r, v) = setup_cua();
-        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abc")
+            .unwrap();
         key(&mut r, &rt, &mut d, v, "C-a");
         assert_eq!(primary_selection(&rt, v), (0, 3)); // anchor 0, head len
     }
@@ -4258,7 +4599,8 @@ mod tests {
     #[tokio::test]
     async fn cua_ctrl_right_hops_by_a_word() {
         let (rt, mut d, mut r, v) = setup_cua();
-        r.feed_text(rt.lua(), &mut d, v, "foo bar").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo bar")
+            .unwrap();
         move_to_start(&rt, v);
         // Word-forward skips "foo" then the space, landing at the start of "bar".
         key(&mut r, &rt, &mut d, v, "C-<right>");
@@ -4268,7 +4610,8 @@ mod tests {
     #[tokio::test]
     async fn cua_copy_paste_round_trips_through_the_clipboard_queue() {
         let (rt, mut d, mut r, v) = setup_cua();
-        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abc")
+            .unwrap();
         move_to_start(&rt, v);
         // Select "a", then C-c: writes the system clipboard (fire-and-forget)
         // and the unnamed register.
@@ -4303,7 +4646,8 @@ mod tests {
     #[tokio::test]
     async fn cua_declined_paste_falls_back_to_the_internal_register() {
         let (rt, mut d, mut r, v) = setup_cua();
-        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abc")
+            .unwrap();
         move_to_start(&rt, v);
         // C-c fills the unnamed register with "a".
         key(&mut r, &rt, &mut d, v, "S-<right>");
@@ -4326,7 +4670,8 @@ mod tests {
     #[tokio::test]
     async fn cua_cut_removes_the_selection_and_writes_it_out() {
         let (rt, mut d, mut r, v) = setup_cua();
-        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abc")
+            .unwrap();
         move_to_start(&rt, v);
         key(&mut r, &rt, &mut d, v, "S-<right>"); // select "a"
         key(&mut r, &rt, &mut d, v, "C-x");
@@ -4351,7 +4696,8 @@ mod tests {
     #[tokio::test]
     async fn cua_copy_with_no_selection_takes_the_line_linewise() {
         let (rt, mut d, mut r, v) = setup_cua();
-        r.feed_text(rt.lua(), &mut d, v, "abc\ndef").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abc\ndef")
+            .unwrap();
         move_to_start(&rt, v); // caret on line 0, no selection
         key(&mut r, &rt, &mut d, v, "C-c");
         // The whole line, linewise: the clipboard carries the trailing-"\n"
@@ -4367,5 +4713,259 @@ mod tests {
             .eval::<bool>(r#"local _, lw = iota.register.get('"'); return lw"#)
             .unwrap();
         assert!(linewise, "no-selection copy is linewise");
+    }
+
+    // ── Slice G-3: splits & windows ─────────────────────────────────────
+
+    /// Drain the effect queue, keeping only the `Layout` effects as
+    /// `(client, focused, windows)`.
+    fn drain_layouts(rt: &LuaRuntime) -> Vec<(u64, ViewId, Vec<ui::LayoutWindow>)> {
+        rt.lua()
+            .app_data_ref::<ui::UiEffects>()
+            .unwrap()
+            .drain()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                ui::UiEffect::Layout {
+                    client,
+                    focused,
+                    windows,
+                } => Some((client, focused, windows)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The most recent layout effect, panicking if none was emitted.
+    fn last_layout(rt: &LuaRuntime) -> (u64, ViewId, Vec<ui::LayoutWindow>) {
+        drain_layouts(rt).pop().unwrap()
+    }
+
+    fn same_buffer(rt: &LuaRuntime, a: ViewId, b: ViewId) -> bool {
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        editor.view(a).unwrap().buffer_id() == editor.view(b).unwrap().buffer_id()
+    }
+
+    #[tokio::test]
+    async fn split_yields_two_windows_on_the_same_buffer() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "hello")
+            .unwrap();
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "split", &[])
+                .unwrap()
+        );
+        let (client, focused, windows) = last_layout(&rt);
+        assert_eq!(client, TEST_CLIENT);
+        assert_eq!(windows.len(), 2);
+        // The new focused window is a fresh view on the original's buffer.
+        assert_ne!(focused, v);
+        assert!(same_buffer(&rt, focused, v));
+        // Two full-width halves that tile the whole area.
+        let area: f64 = windows.iter().map(|w| w.fw * w.fh).sum();
+        assert!(
+            (area - 1.0).abs() < 1e-9,
+            "areas must tile the area: {area}"
+        );
+        for w in &windows {
+            assert!(
+                (w.fw - 1.0).abs() < 1e-9,
+                "a stacked split keeps full width"
+            );
+            assert!((w.fh - 0.5).abs() < 1e-9, "a stacked split halves height");
+        }
+        let views: Vec<ViewId> = windows.iter().map(|w| w.view).collect();
+        assert!(views.contains(&v) && views.contains(&focused));
+    }
+
+    /// A vim split from `normal` must not open an insert-state window: the
+    /// fresh view inherits the splitting view's state, not the core default
+    /// (paradigm-neutral: cua splits stay `insert` by the same rule).
+    #[tokio::test]
+    async fn split_inherits_the_splitting_views_state() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "windowtest");
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "split", &[])
+                .unwrap()
+        );
+        let (_client, focused, _windows) = last_layout(&rt);
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        assert_eq!(editor.view(focused).unwrap().state(), "windowtest");
+    }
+
+    #[tokio::test]
+    async fn vsplit_halves_the_width() {
+        let (rt, mut d, mut r, v) = setup();
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "vsplit", &[])
+                .unwrap()
+        );
+        let (_client, _focused, windows) = last_layout(&rt);
+        assert_eq!(windows.len(), 2);
+        for w in &windows {
+            assert!(
+                (w.fw - 0.5).abs() < 1e-9,
+                "a side-by-side split halves width"
+            );
+            assert!(
+                (w.fh - 1.0).abs() < 1e-9,
+                "a side-by-side split keeps height"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn focus_next_cycles_the_windows() {
+        let (rt, mut d, mut r, v) = setup();
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "split", &[])
+                .unwrap()
+        );
+        let (_c, first, _w) = last_layout(&rt); // a split focuses the new window
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "focus-next", &[])
+                .unwrap()
+        );
+        let (_c, second, _w) = last_layout(&rt);
+        assert_ne!(second, first);
+        assert_eq!(second, v, "the other window is the original view");
+        // Cycling again wraps back to where it started.
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "focus-next", &[])
+                .unwrap()
+        );
+        let (_c, third, _w) = last_layout(&rt);
+        assert_eq!(third, first);
+    }
+
+    #[tokio::test]
+    async fn close_window_drops_back_to_one_window() {
+        let (rt, mut d, mut r, v) = setup();
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "split", &[])
+                .unwrap()
+        );
+        let (_c, new_view, _w) = last_layout(&rt); // focus = the new window
+        assert_ne!(new_view, v);
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "close-window", &[])
+                .unwrap()
+        );
+        let (_c, focused, windows) = last_layout(&rt);
+        assert_eq!(windows.len(), 1);
+        // The closed (focused) view is gone from the layout; the neighbour remains
+        // and is focused. View *closing* is the server's job (G3-4) — assert only
+        // the layout.
+        assert_eq!(windows[0].view, v);
+        assert_eq!(focused, v);
+        assert!(!windows.iter().any(|w| w.view == new_view));
+        // A lone window declines to close: a no-op that emits no layout.
+        rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "close-window", &[])
+                .unwrap()
+        );
+        assert!(
+            drain_layouts(&rt).is_empty(),
+            "closing the last window emits no layout"
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_split_produces_sane_fractions() {
+        let (rt, mut d, mut r, v) = setup();
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "split", &[])
+                .unwrap()
+        ); // two stacked windows
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "vsplit", &[])
+                .unwrap()
+        ); // split the focused pane the other way
+        let (_c, _f, windows) = last_layout(&rt);
+        assert_eq!(windows.len(), 3);
+        let area: f64 = windows.iter().map(|w| w.fw * w.fh).sum();
+        assert!((area - 1.0).abs() < 1e-9, "nested areas still tile: {area}");
+        for w in &windows {
+            assert!((0.0..=1.0).contains(&w.fx) && (0.0..=1.0).contains(&w.fy));
+            assert!(w.fw > 0.0 && w.fw <= 1.0 && w.fh > 0.0 && w.fh <= 1.0);
+            assert!(w.fx + w.fw <= 1.0 + 1e-9 && w.fy + w.fh <= 1.0 + 1e-9);
+        }
+    }
+
+    #[tokio::test]
+    async fn window_trees_are_per_client() {
+        let (rt, mut d, mut r, v) = setup();
+        // Client 0 builds a three-window tree.
+        assert!(
+            r.feed_command(rt.lua(), &mut d, 0, v, "split", &[])
+                .unwrap()
+        );
+        assert!(
+            r.feed_command(rt.lua(), &mut d, 0, v, "split", &[])
+                .unwrap()
+        );
+        let (_c, _f, c0) = last_layout(&rt);
+        assert_eq!(c0.len(), 3);
+        // Client 7 has no tree: its first split seeds fresh from ctx.view for two
+        // windows, independent of client 0.
+        assert!(
+            r.feed_command(rt.lua(), &mut d, 7, v, "split", &[])
+                .unwrap()
+        );
+        let (client, _f, c7) = last_layout(&rt);
+        assert_eq!(client, 7);
+        assert_eq!(c7.len(), 2);
+        // Client 0's tree is untouched: another split grows it to four.
+        assert!(
+            r.feed_command(rt.lua(), &mut d, 0, v, "split", &[])
+                .unwrap()
+        );
+        let (client, _f, c0b) = last_layout(&rt);
+        assert_eq!(client, 0);
+        assert_eq!(c0b.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn vim_ctrl_w_s_chord_splits() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        // The multi-token `C-w s` chord (Slice B trie) fires the split.
+        key(&mut r, &rt, &mut d, v, "C-w");
+        key(&mut r, &rt, &mut d, v, "s");
+        let (client, focused, windows) = last_layout(&rt);
+        assert_eq!(client, TEST_CLIENT);
+        assert_eq!(windows.len(), 2);
+        assert_ne!(focused, v);
+        assert!(same_buffer(&rt, focused, v));
+    }
+
+    #[tokio::test]
+    async fn timeout_dispatch_carries_the_pending_client() {
+        let (rt, mut d, mut r, v) = setup();
+        // `g` both runs (recording `ctx.client`) and prefixes `gg`, so a bare `g`
+        // arms the ambiguity timeout; firing it must dispatch with the client that
+        // armed the sequence (G3-2), not a default.
+        runtime_define(
+            &rt,
+            r#"iota.state.define("navc", {
+                 fallback = function(_ctx) end,
+                 keymaps = {
+                   ["g"] = {
+                     run = function(ctx) SEEN_CLIENT = ctx.client end,
+                     ["g"] = { run = function() end },
+                   },
+                 },
+               })"#,
+        );
+        set_state(&rt, v, "navc");
+        r.feed_key(rt.lua(), &mut d, 42, v, "g", None).unwrap();
+        let deadline = r.next_deadline().unwrap();
+        assert!(
+            r.fire_due(rt.lua(), &mut d, deadline + Duration::from_millis(1))
+                .unwrap()
+        );
+        assert_eq!(rt.eval::<u64>("SEEN_CLIENT").unwrap(), 42);
     }
 }
