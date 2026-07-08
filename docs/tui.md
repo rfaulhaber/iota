@@ -30,13 +30,18 @@ and gives both packages page motions.
 
 ### Decisions
 
-- **G1-1 (follow-caret is a server-side render clamp).** Scroll is view
-  state (shared by mirrors, F-3), so following the caret is server
-  mechanism, not client behavior: at render time, if the primary caret's
-  line lies outside `[top_line, top_line + height)`, `scroll_top` is moved
-  the minimal distance to bring it inside (above → caret line at the top;
-  below → caret line at the bottom row). Paradigm-neutral, package-free.
-  A `scrolloff` margin is policy and waits for a settings read on the render
+- **G1-1 (follow-caret is a server-side render clamp, gated on caret
+  movement).** Scroll is view state (shared by mirrors, F-3), so following
+  the caret is server mechanism, not client behavior: at render time, if
+  the primary caret **moved since this connection's last render**
+  (`RenderState` gains the last-rendered caret position) *and* its line
+  lies outside `[top_line, top_line + height)`, `scroll_top` is moved the
+  minimal distance to bring it inside (above → caret line at the top;
+  below → caret line at the bottom row). The caret-moved gate is what lets
+  a wheel peek (G1-4) survive: an unconditional clamp would snap the
+  viewport back on the very next render — including the mirror broadcast —
+  before the user saw anything. Paradigm-neutral, package-free. A
+  `scrolloff` margin is policy and waits for a settings read on the render
   path (deferred, noted); margin 0 for now.
 
 - **G1-2 (the view carries its viewport height).** Page motions and the
@@ -62,10 +67,11 @@ and gives both packages page motions.
   mouse capture and translates wheel events into `ViewportMoved`
   (±3 lines, clamped) — the one client-driven scroll path, already in the
   protocol and server. The caret does **not** move: a wheel scroll is a
-  peek, and because the G1-1 clamp runs on every render, the next caret
-  motion snaps the viewport back to the caret (vscode-style; vim's
-  drag-the-caret-along is package policy, later). Click-to-caret stays in
-  G-4 (`Mouse` events remain server-ignored for now).
+  peek — the caret-moved gate in G1-1 leaves the peeked viewport alone —
+  and the next caret motion trips the clamp, snapping the viewport back to
+  the caret (vscode-style; vim's drag-the-caret-along is package policy,
+  later). Click-to-caret stays in G-4 (`Mouse` events remain
+  server-ignored for now).
 
 - **G1-5 (the TUI reports its size).** On startup and on every
   `Event::Resize`, the TUI sends `Resize { width, height: rows - 1 }` (the
