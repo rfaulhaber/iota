@@ -650,14 +650,47 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     gaps: =DetachView= ignored (mirror lasts until disconnect); only the single
     primary is mirrorable (multiple named shared views need view enumeration);
     clients don't drive scroll yet.
-37. NEXT: *Slice F-4* — connection lifecycle: a *persistent* daemon (survives
-    zero clients, so =iota --daemon= stays up to reconnect to), detach/reconnect,
-    =DetachView= (mirror → back to own view), and shutdown-on-drop for clean
-    local teardown (the F-1 reader-thread leak). Then F-5 (complete the message
-    catalog — =StatusUpdate=/=ModeChanged=/=LayoutUpdate=/=Prompt=/clipboard — +
+37. [DONE 2026-07-08] connection lifecycle (Slice F-4; design:
+    =docs/protocol.md= §F-4, decisions P4-15..P4-20). The daemon became a place
+    a session *lives*. *Persistence is a property of having a listener*
+    (P4-15): the no-listener walking skeleton still exits when its client
+    leaves; a daemon idles at zero clients and stops only on the new
+    =shutdown=; the binary removes the socket file after =serve= returns (the
+    blocked accept thread's Drop never runs — a latent stale-socket gap since
+    F-2). *Teardown* (P4-16): every session-removal path routes through one
+    =remove_session= that closes the departed connection's views via a pure,
+    unit-tested =views_to_close= — sparing the session primary, the durable
+    tmux-style seat a reconnecting =--mirror= resumes. *=DetachView=* (P4-17,
+    previously ignored): fire-and-forget return to the connection's own view —
+    no round-trip needed, since the own view's cached state is provably
+    current and the P4-10 version gate re-syncs it otherwise; debug client
+    grew =:mirror=/=:detach=. *Shutdown-on-drop* (P4-18): =SocketEnd= stashes
+    the raw fd pre-=split()= and =Drop= does =shutdown(2)= + bounded join —
+    unblocking its own reader *and* signalling the peer; the F-2 forwarder
+    reaps itself off the closed channel. *Lifecycle verbs* (P4-19):
+    =iota.quit()=/=iota.shutdown()= ride the UI-effect queue as flow control;
+    neutral =quit=/=shutdown= commands; vim =:q= ex-alias (closing the D-8
+    gap); the Rust =ExecuteCommand("quit")= special case deleted — one path
+    through Lua. *Version hardening* (P4-20): =HelloResult= now honours its
+    min-minor contract; duplicate =Hello= and pre-=Hello= =AttachView=
+    rejected (the latter previously skipped negotiation entirely). The
+    serve-loop state moved into a =ServeLoop= struct (retiring the 8-arg
+    clippy warning). 12 new tests (533 total); boundary/clippy/fmt clean.
+    Live smoke: daemon thread count *flat at 26 across three
+    connect/type/quit churn cycles* (each cycle formerly stranded two
+    threads); reconnect saw the persisted buffer; =--mirror= resumed the
+    persisted seat with its caret remapped 5→8 by other clients' edits;
+    =:detach= returned to an independent view; =:cmd shutdown= exited 0 and
+    removed the socket. v1 gaps: effect attribution for demoted commands
+    (inherited from D-7); listener accept thread lingers until process exit;
+    non-Unix teardown keeps the detached-thread status quo; only the single
+    primary is mirrorable (unchanged).
+38. NEXT: *Slice F-5* — complete the message catalog
+    (=StatusUpdate=/=ModeChanged=/=LayoutUpdate=/=Prompt=/clipboard requests) +
     the protocol test suite: sync, reconnection, version negotiation, golden
-    expansion). Deferred as before: clipboard registers (=\"+=/=\"*=, ride the
-    Phase 4 request plumbing) and tree-sitter injections.
+    expansion. Deferred as before: clipboard registers (=\"+=/=\"*=, ride the
+    Phase 4 request plumbing), view enumeration (arbitrary named shared
+    views), and tree-sitter injections.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

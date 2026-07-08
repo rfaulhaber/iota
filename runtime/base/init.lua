@@ -21,6 +21,12 @@ iota.command.define("save", function(ctx)
   iota.status(ctx.view:save(path))
 end)
 
+-- Session lifecycle (P4-19). `quit` leaves this client (the server shuts its
+-- session down); `shutdown` stops the whole server. Both enqueue a session
+-- effect the server turns into flow control after the command runs.
+iota.command.define("quit", function() iota.quit() end)
+iota.command.define("shutdown", function() iota.shutdown() end)
+
 -- Load a file into the current view, replacing its content. On success the
 -- caret returns to the top (like every editor's open); a failure (missing file,
 -- bad path) reports via the message area and leaves the buffer and caret alone.

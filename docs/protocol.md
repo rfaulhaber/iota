@@ -168,13 +168,48 @@ reconnect resumes the caret; `:detach` returns to an independent view;
 thread count is flat across repeated connect/disconnect cycles (the P4-18
 reap, observed).
 
+### As-built (2026-07-08)
+
+Shipped as designed. The serve-loop state moved into `ServeLoop` (methods over
+destructured field borrows; the 8-argument `handle_client_message` is now
+`(&mut self, id, message) -> bool`, where `true` means "stop the server").
+`SocketEnd` stashes the raw fd before `split()` — verified against
+`interprocess` 2.4.2 source: the `Stream` enum does not forward `AsFd`, but
+its (Unix-only) `UdSocket` variant's payload does, so an exhaustive one-arm
+match extracts it — and `Drop` does `shutdown(2)` + a bounded join.
+`UiEffect` gained `Quit`/`Shutdown` + `iota.quit()`/`iota.shutdown()`;
+neutral `quit`/`shutdown` commands in base; vim aliases `:q`. Teardown routes
+through one `remove_session` (views closed per the pure `views_to_close`
+helper). 12 new tests (9 server, 1 protocol, 1 client, 1 debug client);
+533 total, boundary/clippy/fmt clean.
+
+**Two deviations, both recorded.** (1) The vim `:q` test prepends `<esc>`: a
+fresh view opens in the core `insert` baseline, and vim binds `:` in
+`normal` — a setup keystroke, not a behavior change. (2) A no-op detach is
+not strictly silent: like any no-op input it emits a cursor-only delta —
+which usefully re-announces the own view as the client's focus; the design's
+"stays silent" applied only to the buffer-content case, which the version
+gate handles as stated.
+
+Live smoke (one daemon, six connections over its life): the daemon survived
+every client leaving; `/proc/<pid>/status` held **flat at 26 threads across
+three connect/type/quit churn cycles** (pre-F-4 each cycle stranded a reader
++ forwarder thread); a reconnect saw the persisted buffer; `--mirror` resumed
+the persisted primary seat with its caret *remapped* by the churn clients'
+edits (col 5 → 8 — the mark layer working across sessions); `:detach`
+returned to an independent view; `:cmd shutdown` printed "server shut down",
+exited the daemon with code 0, and removed the socket file.
+
 ### Deferred
 
 Arbitrary named shared views for attach/detach (view enumeration, F-5 or
 later); grace-period view GC with cursor snapshots (Phase 11 session
 persistence, DESIGN §2); heartbeat/hung-client reclaim (a local trusted socket
-behind a `0o700` dir does not need it yet); listener shutdown-on-drop;
-Windows named-pipe teardown; auth.
+behind a `0o700` dir does not need it yet); listener shutdown-on-drop (the
+blocked accept thread lingers until the next accept or process exit; the
+binary removes the socket file itself); Windows named-pipe teardown; auth;
+effect attribution for demoted commands (inherited from D-7, resolved by the
+async server loop).
 
 ## Slice F-3: shared-view mirroring
 

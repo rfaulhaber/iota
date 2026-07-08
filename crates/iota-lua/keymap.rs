@@ -2118,7 +2118,7 @@ mod tests {
             .rev()
             .find_map(|e| match e {
                 ui::UiEffect::Status(s) => Some(s.clone()),
-                ui::UiEffect::Message(_) => None,
+                _ => None,
             })
             .unwrap();
         assert!(status.starts_with("identifier"), "got: {status}");
@@ -2421,7 +2421,7 @@ mod tests {
             .rev()
             .find_map(|e| match e {
                 ui::UiEffect::Status(s) => Some(s.clone()),
-                ui::UiEffect::Message(_) => None,
+                _ => None,
             })
             .unwrap();
         assert!(status.contains("@keyword → keyword"), "got: {status}");
@@ -2614,7 +2614,7 @@ mod tests {
             .rev()
             .find_map(|e| match e {
                 ui::UiEffect::Status(s) => Some(s.clone()),
-                ui::UiEffect::Message(_) => None,
+                _ => None,
             })
             .unwrap();
         assert!(status.contains("level 1"), "got: {status}");
@@ -3198,7 +3198,7 @@ mod tests {
             .rev()
             .find_map(|e| match e {
                 ui::UiEffect::Message(m) => Some(m.clone()),
-                ui::UiEffect::Status(_) => None,
+                _ => None,
             })
             .unwrap();
         assert!(msg.contains("unknown command"), "got: {msg}");

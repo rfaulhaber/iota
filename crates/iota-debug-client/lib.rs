@@ -94,6 +94,27 @@ pub fn run<R: BufRead, W: Write>(
                     break;
                 }
             }
+            Action::Mirror => {
+                // `mirror` blocks for its own render, so handle it like
+                // `Keys`: print here and skip the shared tick+render below.
+                match client.mirror() {
+                    Ok(_) => render(client, &mut output)?,
+                    Err(err) => writeln!(output, "mirror failed: {err}")?,
+                }
+                continue;
+            }
+            Action::Detach => {
+                // Fire-and-forget (P4-17): no reply to tick for, so drain
+                // whatever the server already pushed and reprint directly.
+                if client.detach().is_err() {
+                    break;
+                }
+                if client.drain().is_err() {
+                    break;
+                }
+                render(client, &mut output)?;
+                continue;
+            }
         }
 
         // Everything above this point that reached the server is answered with
@@ -131,6 +152,10 @@ enum Action {
         command: String,
         args: Vec<String>,
     },
+    /// `:mirror` — attach to the session's shared primary view (F-3).
+    Mirror,
+    /// `:detach` — release a mirror and return to this client's own view (F-4, P4-17).
+    Detach,
     Unknown(String),
 }
 
@@ -174,6 +199,8 @@ fn interpret(line: &str) -> Action {
             },
             None => Action::Unknown("cmd (needs a command name)".to_owned()),
         },
+        "mirror" => Action::Mirror,
+        "detach" => Action::Detach,
         // `:ctrl v` — a ctrl-modified character (the server tokenizes it as
         // `C-v`), since `:key` has no modifier syntax.
         "ctrl" => match parts.next().and_then(|arg| {
@@ -310,6 +337,14 @@ fn write_help<W: Write>(output: &mut W) -> io::Result<()> {
         output,
         "  :cmd <name> [args…]  run a server command (e.g. :cmd describe-node)"
     )?;
+    writeln!(
+        output,
+        "  :mirror         attach to the session's shared view"
+    )?;
+    writeln!(
+        output,
+        "  :detach         release a mirror, return to your own view"
+    )?;
     Ok(())
 }
 
@@ -355,5 +390,11 @@ mod tests {
             }
             other => panic!("expected Keys, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mirror_and_detach_commands_parse() {
+        assert!(matches!(interpret(":mirror"), Action::Mirror));
+        assert!(matches!(interpret(":detach"), Action::Detach));
     }
 }

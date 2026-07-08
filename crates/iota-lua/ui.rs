@@ -1,11 +1,14 @@
-//! UI effects produced by commands, drained by the server.
+//! UI and session effects produced by commands, drained by the server.
 //!
 //! A command is pure Lua and cannot reach the protocol; yet it must be able to
 //! report a status line ("wrote /tmp/x") or a transient message ("unknown
-//! command"). This is the minimal surface for that: Lua calls `iota.status(s)`
-//! / `iota.message(s)`, the effect is queued in [`UiEffects`] (stored in the
-//! Lua VM's `app_data`), and the server [`drain`](UiEffects::drain)s the queue
-//! after each input, translating effects into protocol notifications.
+//! command"), and to drive session lifecycle (leave, stop the server). This is
+//! the minimal surface for that: Lua calls `iota.status(s)` / `iota.message(s)`
+//! / `iota.quit()` / `iota.shutdown()`, the effect is queued in [`UiEffects`]
+//! (stored in the Lua VM's `app_data`), and the server
+//! [`drain`](UiEffects::drain)s the queue after each input, translating status
+//! and message effects into protocol notifications and the lifecycle verbs into
+//! flow control (P4-19).
 //!
 //! This is deliberately small. The general "commands emit effects" system
 //! (keymap design §8) will subsume it; until then it keeps the server free of
@@ -14,13 +17,19 @@
 use mlua::Lua;
 use parking_lot::Mutex;
 
-/// A user-facing effect a command asked the editor to perform.
+/// A user-facing or session effect a command asked the editor to perform.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiEffect {
     /// Persistent status line text (e.g. save result).
     Status(String),
     /// Transient message-area text (e.g. an error).
     Message(String),
+    /// This client asked to leave (P4-19): the server sends it `Shutdown` and
+    /// removes its session; other clients keep editing.
+    Quit,
+    /// The editor was asked to stop (P4-19): every session is shut down and the
+    /// serve loop returns.
+    Shutdown,
 }
 
 /// A FIFO of pending [`UiEffect`]s, shared between Lua (producer) and the
@@ -55,6 +64,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     iota.set(
         "message",
         lua.create_function(|lua, text: String| push(lua, UiEffect::Message(text)))?,
+    )?;
+    iota.set(
+        "quit",
+        lua.create_function(|lua, ()| push(lua, UiEffect::Quit))?,
+    )?;
+    iota.set(
+        "shutdown",
+        lua.create_function(|lua, ()| push(lua, UiEffect::Shutdown))?,
     )?;
 
     Ok(())

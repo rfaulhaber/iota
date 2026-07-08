@@ -1003,11 +1003,11 @@ iota.state.define("normal", {
   },
 })
 
--- Ex-command aliases over existing commands (§9.7). `:q`/quit is deferred —
--- there is no server-side lifecycle command yet (a documented v1 gap).
+-- Ex-command aliases over existing commands (§9.7).
 iota.command.__defs.w = iota.command.__defs.save
 iota.command.__defs.write = iota.command.__defs.save
 iota.command.__defs.e = iota.command.__defs.edit
+iota.command.__defs.q = iota.command.__defs.quit
 
 -- Visual (char-wise selection) mode: motions *extend* the selection; an operator
 -- applies to the selection (object→verb). This is vim's own selection-first

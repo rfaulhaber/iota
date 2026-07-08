@@ -33,6 +33,8 @@ pub fn run(client: &mut Client) -> io::Result<()> {
     let mut terminal = setup()?;
     let outcome = event_loop(&mut terminal, client);
     let restored = restore(&mut terminal);
+    // Best-effort: lets the server reclaim this session immediately (P4-19)
+    // instead of waiting on socket EOF to notice the process exited.
     let _ = client.goodbye();
     // Surface the loop's error first, then any restore error.
     outcome.and(restored)

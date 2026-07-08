@@ -10,6 +10,14 @@
 //! reduce to channel operations — identical to the in-process transport, and the
 //! keymap ambiguity timeout (`recv_deadline`) works over sockets for free
 //! (P4-2). Writes go straight to a locked send half.
+//!
+//! Dropping a [`SocketEnd`] tears down its reader thread instead of leaking it
+//! (P4-18): on Unix, `Drop` `shutdown(2)`s the fd shared by both split
+//! halves, which unblocks the reader's `read(2)` with EOF *and* signals the
+//! peer — whose own reader sees EOF and reports `Disconnected` to its
+//! consumers — then joins the now-bounded reader thread. Non-Unix targets
+//! keep the pre-P4-18 status quo: the reader thread cannot be interrupted, so
+//! it is simply detached rather than joined.
 
 use std::io::{self, Read, Write};
 use std::thread::{self, JoinHandle};
@@ -32,11 +40,19 @@ const MAX_FRAME: u32 = 64 * 1024 * 1024;
 
 /// One end of a framed socket connection: a locked send half for writes and a
 /// reader-thread-fed channel of decoded `In` messages for reads. The reader
-/// thread's `JoinHandle` is held so it lives as long as the connection.
+/// thread's `JoinHandle` is held so `Drop` can reap it (P4-18) instead of
+/// leaking it.
 pub struct SocketEnd<In> {
     send: Mutex<SendHalf>,
     rx: Receiver<In>,
-    _reader: JoinHandle<()>,
+    reader: Option<JoinHandle<()>>,
+    /// The stream's raw fd, captured before `split()`. Both split halves
+    /// share one underlying fd and keep it open until they both drop, so this
+    /// stays valid for the lifetime of `self`. `Drop` uses it to
+    /// `shutdown(2)` the socket directly, since neither split half exposes a
+    /// way to interrupt a peer's in-flight `read(2)`.
+    #[cfg(unix)]
+    fd: std::os::unix::io::RawFd,
 }
 
 /// The write half of a split [`Stream`]. Named once here so [`SocketEnd`] does
@@ -47,13 +63,26 @@ impl<In: DeserializeOwned + Send + 'static> SocketEnd<In> {
     /// Split `stream`, spawn the reader thread over the recv half, and keep the
     /// send half for framed writes.
     fn new(stream: Stream) -> Self {
+        // Captured before `split()` consumes `stream`: both halves are backed
+        // by the same fd (see the `fd` field doc), so grabbing it now is the
+        // only chance to do so without an extra `AsRawFd` seam on the split
+        // halves themselves.
+        #[cfg(unix)]
+        let fd = {
+            use std::os::unix::io::{AsFd, AsRawFd};
+            match &stream {
+                Stream::UdSocket(inner) => inner.as_fd().as_raw_fd(),
+            }
+        };
         let (recv, send) = stream.split();
         let (tx, rx) = unbounded();
         let reader = thread::spawn(move || read_loop(recv, &tx));
         Self {
             send: Mutex::new(send),
             rx,
-            _reader: reader,
+            reader: Some(reader),
+            #[cfg(unix)]
+            fd,
         }
     }
 
@@ -96,6 +125,32 @@ impl<In: DeserializeOwned + Send + 'static> SocketEnd<In> {
     /// clone and the original observe the same closed/empty state.
     pub(crate) fn receiver_clone(&self) -> Receiver<In> {
         self.rx.clone()
+    }
+}
+
+impl<In> Drop for SocketEnd<In> {
+    /// Reaps the reader thread instead of leaking it (P4-18). On Unix,
+    /// `shutdown(2)` on the shared fd unblocks the reader's in-flight
+    /// `read(2)` with EOF — the thread then exits on its next syscall, so the
+    /// join below is bounded — and simultaneously signals the peer, whose own
+    /// reader sees EOF and reports `Disconnected` to its consumers. Non-Unix
+    /// has no equivalent way to interrupt the blocked read, so the thread is
+    /// left detached (the pre-P4-18 status quo, documented in the module
+    /// doc).
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            // SAFETY: `self.fd` was captured from the live `Stream` before
+            // `split()`, and the send half held by `self.send` keeps the
+            // underlying fd open until this struct drops — so it is still a
+            // valid, open socket fd here. The return value is ignored:
+            // `shutdown` only fails if the fd is already unconnected, which
+            // just means there is nothing left to unblock.
+            unsafe { libc::shutdown(self.fd, libc::SHUT_RDWR) };
+            if let Some(handle) = self.reader.take() {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
@@ -432,6 +487,33 @@ mod tests {
         let peer = handle.join().unwrap();
 
         drop(peer);
+        assert_eq!(server.recv(), Err(Disconnected));
+    }
+
+    #[test]
+    fn dropping_a_split_end_disconnects_the_peer() {
+        // Unlike `peer_close_disconnects_the_transport`, both ends here are
+        // real split `SocketEnd`s (server via `accept`, client via `connect`)
+        // — the case F-1 could not cover locally and P4-18 exists for.
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/run/s.sock", dir.path().display());
+        let listener = listen(&path).unwrap();
+
+        // Drop the server's end; the client's reader thread must observe EOF
+        // via the shared-fd shutdown and report `Disconnected`.
+        let client_path = path.clone();
+        let handle = std::thread::spawn(move || connect(&client_path).unwrap());
+        let server = listener.accept().unwrap();
+        let client = handle.join().unwrap();
+        drop(server);
+        assert_eq!(client.recv(), Err(Disconnected));
+
+        // And the reverse: drop the client's end, server observes EOF.
+        let client_path = path.clone();
+        let handle = std::thread::spawn(move || connect(&client_path).unwrap());
+        let server = listener.accept().unwrap();
+        let client = handle.join().unwrap();
+        drop(client);
         assert_eq!(server.recv(), Err(Disconnected));
     }
 }

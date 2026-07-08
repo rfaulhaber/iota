@@ -221,6 +221,28 @@ impl Client {
         Ok(attached)
     }
 
+    /// Detach from a mirrored view (F-3) and return focus to this connection's
+    /// own view — the one its `Hello` opened (P4-17).
+    ///
+    /// Fire-and-forget: no reply is awaited. No round trip is needed because
+    /// the client's cached state for its own view is provably current —
+    /// nobody drove that view while this client mirrored elsewhere, so its
+    /// cursors/scroll are exactly as cached, and if the *buffer* changed
+    /// underneath, the server's ordinary version-gated render (P4-10) sends
+    /// the snapshot/delta unprompted. The client flips its focus locally
+    /// rather than waiting for the server to confirm.
+    pub fn detach(&mut self) -> Result<(), ClientError> {
+        // `view` is advisory (like AttachView's, F-3): detach always means
+        // "back to own view," so the server doesn't need it to resolve the
+        // target. Send the currently focused view for symmetry with mirror.
+        let view = self.primary_view().map(|(id, _)| id).unwrap_or(ViewId(0));
+        self.notify(ClientNotification::DetachView { view })?;
+        // The first view ever announced is this connection's own (from
+        // Hello); subsequent views (e.g. a mirrored one) were appended after.
+        self.focused = self.view_order.first().copied();
+        Ok(())
+    }
+
     /// Tell the server this client is leaving.
     pub fn goodbye(&self) -> Result<(), ClientError> {
         self.notify(ClientNotification::Goodbye)
@@ -373,7 +395,7 @@ impl Client {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use iota_protocol::{LineUpdate, StyleId, in_process};
+    use iota_protocol::{HelloResult, LineUpdate, StyleId, in_process};
 
     #[test]
     fn delta_patches_cached_lines() {
@@ -460,5 +482,84 @@ mod tests {
         drop(server_t);
         let err = Client::connect(client_t, "test").unwrap_err();
         assert!(matches!(err, ClientError::Disconnected));
+    }
+
+    fn snapshot_for(view: ViewId) -> ServerNotification {
+        ServerNotification::ViewSnapshot(ViewSnapshot {
+            view,
+            version: 1,
+            top_line: 0,
+            lines: vec![],
+            cursors: vec![],
+        })
+    }
+
+    #[test]
+    fn detach_flips_focus_back_to_own_view() {
+        let (client_t, server_t) = in_process();
+        // A fake server driving just enough of the handshake/mirror/detach
+        // sequence to exercise `Client::detach` end to end within this crate
+        // (a real detach round trip through `iota-server` is out of scope here).
+        let fake_server = std::thread::spawn(move || {
+            let FromClient::Request {
+                id,
+                request: ClientRequest::Hello { .. },
+            } = server_t.recv().unwrap()
+            else {
+                unreachable!("expected Hello");
+            };
+            server_t
+                .send(FromServer::Response {
+                    id,
+                    result: Ok(ServerResponse::Hello(HelloResult {
+                        server_name: "test".to_owned(),
+                        version: PROTOCOL_VERSION,
+                    })),
+                })
+                .unwrap();
+            server_t
+                .send(FromServer::Notification(snapshot_for(ViewId(1))))
+                .unwrap();
+
+            let FromClient::Request {
+                id,
+                request: ClientRequest::AttachView { .. },
+            } = server_t.recv().unwrap()
+            else {
+                unreachable!("expected AttachView");
+            };
+            server_t
+                .send(FromServer::Response {
+                    id,
+                    result: Ok(ServerResponse::AttachView { view: ViewId(2) }),
+                })
+                .unwrap();
+            server_t
+                .send(FromServer::Notification(snapshot_for(ViewId(2))))
+                .unwrap();
+
+            // Detach is fire-and-forget (P4-17): only a notification arrives,
+            // no response is expected or sent.
+            let FromClient::Notification(ClientNotification::DetachView { view }) =
+                server_t.recv().unwrap()
+            else {
+                unreachable!("expected DetachView");
+            };
+            view
+        });
+
+        let mut client = Client::connect(client_t, "test").unwrap();
+        assert_eq!(client.primary_view().unwrap().0, ViewId(1));
+
+        client.mirror().unwrap();
+        assert_eq!(client.primary_view().unwrap().0, ViewId(2));
+
+        client.detach().unwrap();
+        // No round trip: focus flips immediately, before the server ever sees
+        // the notification the assertion below waits on.
+        assert_eq!(client.primary_view().unwrap().0, ViewId(1));
+
+        // The advisory `view` field names the view being left (the mirror).
+        assert_eq!(fake_server.join().unwrap(), ViewId(2));
     }
 }

@@ -87,11 +87,15 @@ fn run_daemon() {
         return;
     };
     log::info!("iota daemon listening on {socket}");
-    // Serve every client that connects, sharing buffer state (F-2); returns when
-    // the last client leaves.
+    // Serve every client until an explicit shutdown (P4-15): a persistent
+    // daemon idles on `recv` rather than exiting when the session set empties.
     if let Err(err) = server.serve_socket(listener) {
         log::error!("server stopped: {err}");
     }
+    // The accept thread owns the `SocketListener` and is blocked in `accept()`
+    // when shutdown arrives, so its Drop (which normally removes the socket
+    // file) never runs; remove it here instead (P4-15).
+    let _ = fs_err::remove_file(&socket);
 }
 
 /// `--connect`: run the client half against a daemon over the socket. With
