@@ -36,7 +36,7 @@ catalog** + protocol test suite.
 | **F-1 (this doc's focus)** | Socket transport (framed MessagePack over `interprocess`) + `iota --daemon` / `iota --connect`, **single client**. The transport swap, proven end-to-end across two processes. |
 | **F-2** | Multi-client server: an accept loop + connection multiplexing onto the single Lua thread; per-client `Connection`; shared editor state. Two `--connect` terminals see shared buffers. |
 | **F-3** | Shared-view attachment (mirroring) + per-client views (DESIGN §3.2): `AttachView` request; independent views by default, mirrored on request. |
-| **F-4** | Connection lifecycle: detach/reconnect, `Goodbye`, stale-session reclaim, version-negotiation hardening. |
+| **F-4** | Connection lifecycle: **persistent daemon** (survives zero clients), detach/reconnect, `DetachView` (mirror → own view), Lua-visible `quit`/`shutdown`, **shutdown-on-drop** transport teardown (the F-1 reader-thread leak), version-negotiation hardening. |
 | **F-5** | Complete the message catalog (DESIGN §6.2: `StatusUpdate`, `ModeChanged`, `LayoutUpdate`, `Prompt`, clipboard requests, …) + protocol test suite (sync, reconnection, version negotiation) and golden-corpus expansion. |
 
 Multi-client (F-2) is the deep one: the Lua runtime is single-threaded (one Lua
@@ -45,6 +45,136 @@ Lua. The intended model is **per-connection reader threads feeding one merged,
 connection-tagged inbound channel** that the single loop drains — an extension
 of F-1's reader-thread transport. F-1 deliberately lands the transport first so
 F-2 is "add an accept loop + a connection tag," not a rewrite.
+
+## Slice F-4: connection lifecycle
+
+The daemon becomes a *place your editing session lives*: it survives zero
+clients (detach a terminal, reconnect later, state intact), tears connections
+down cleanly (no leaked threads, no stale socket files), and gains the
+lifecycle commands (`quit`, `shutdown`) that make leaving vs. stopping
+first-class. This also closes the D-8 v1 gap ("`:q` — no server-side lifecycle
+command yet") and retires the F-1 reader-thread leak, which a persistent daemon
+upgrades from cosmetic to unbounded (two stranded threads per departed client,
+forever).
+
+### Decisions
+
+- **P4-15 (persistence is a property of having a listener).** `serve`'s
+  exit-when-empty rule (P4-11) applies only to the no-listener (in-process)
+  path — the walking skeleton still exits when its one client leaves. With a
+  listener, the loop runs until an explicit **shutdown**; an empty session set
+  just means the daemon idles on `recv`. No daemonization (fork/setsid) — the
+  user runs `iota --daemon` in a terminal or under a service manager. Because
+  the accept thread owns the `SocketListener` and is blocked in `accept()` when
+  shutdown arrives (so its `Drop` never runs), `run_daemon` removes the socket
+  file itself after `serve` returns, preserving P4-5's no-stale-path invariant.
+
+- **P4-16 (session teardown; the primary view is the durable seat).** When a
+  session ends (`Goodbye`, disconnect, send failure), the server closes the
+  connection's core views (`Editor::close_view`) **except** (a) the session
+  primary and (b) any view another live session still references (today that
+  is only the primary, via mirroring; the rule is written for the general
+  case). The surviving primary — cursors, scroll — is what a reconnecting
+  `--connect --mirror` resumes, tmux-style: buffers persist because the daemon
+  persists, and the primary view persists so the *seat* does too. The
+  which-views-to-close computation is a pure helper over the session map, unit
+  tested without the loop. DESIGN §2's eventual model (grace-period GC with
+  cursor snapshots into session persistence) is Phase 11; immediate-close-
+  except-primary is the documented interim rule.
+
+- **P4-17 (detach is fire-and-forget; the version gate makes it sync-free).**
+  `DetachView` (previously ignored) re-points the connection's focus back to
+  its **own view** — the one its `Hello` opened, now recorded on the
+  connection — and unregisters the mirror's wire id. It stays a
+  *notification* (no response), because no round-trip is needed: the client's
+  cached state for its own view is provably current-or-refreshed — nobody
+  drove that view while it was mirroring, so its cursors/scroll are exactly as
+  cached, and if the *buffer* changed underneath, the server's ordinary
+  version-gated render (P4-10) sends the snapshot/delta unprompted. The client
+  flips its focus locally when it sends the notification. Detaching while not
+  mirroring is a no-op; the message's `view` field stays advisory (like
+  AttachView's, F-3) — detach always means "back to own view" until view
+  enumeration exists. The debug client grows `:mirror` / `:detach` so
+  attach/detach are exercisable interactively, not only via `--mirror`.
+
+- **P4-18 (shutdown-on-drop: `shutdown(2)` the shared fd, then join).** A
+  dropped `SocketEnd` must reap its reader thread, which is blocked in
+  `read(2)` — something `Drop` alone cannot interrupt. The stream's raw fd is
+  stashed **before** `split()` (the halves share one underlying fd, so it
+  remains valid while either half lives); `Drop` calls
+  `libc::shutdown(fd, SHUT_RDWR)` — which unblocks the reader with EOF *and*
+  signals the peer's reader, so the other end promptly sees `Disconnected` —
+  then joins the reader (bounded: the thread only reads and sends to an
+  unbounded channel, so post-shutdown it exits on its next syscall). Teardown
+  cascades: reader exits → its channel closes → the F-2 forwarder thread's
+  `recv` fails → forwarder exits. Non-Unix keeps the status-quo leak
+  (documented; Windows named pipes are untested since F-1). The
+  `SocketListener`'s blocked accept thread gets no such treatment — it
+  self-terminates on the next failed event send (P4-15 covers the socket
+  file).
+
+- **P4-19 (quit/shutdown ride the Lua effect channel).** Two lifecycle verbs,
+  Lua-visible so keymaps and the `:`-command line can bind them: `iota.quit()`
+  (this client leaves; the server sends it `Shutdown` and removes its session)
+  and `iota.shutdown()` (the server stops: every session gets `Shutdown`, the
+  loop returns). They enqueue new `UiEffect::Quit` / `UiEffect::Shutdown`
+  variants on the existing effect queue — the one Lua→server channel — and the
+  server maps them to flow control when it drains effects after a command.
+  Neutral `quit` / `shutdown` commands live in `runtime/base`; vim adds the
+  `:q` ex-alias. The Rust `ExecuteCommand("quit")` special-case is deleted —
+  one path through Lua (`Goodbye` keeps its direct protocol arm). The TUI's
+  `C-q` now sends `Goodbye` best-effort before teardown. Known gap, inherited
+  not new: effects drained on a later acting path (a *demoted* command
+  resuming) attribute to the wrong session — true for `Status`/`Message`
+  since D-7, resolved by the async server loop, not here.
+
+- **P4-20 (version-negotiation hardening).** `HelloResult.version` now honors
+  its documented contract ("the version the server agreed to speak") by
+  returning `min(server_minor, client_minor)` under the shared major, instead
+  of unconditionally echoing the server's version. A **second `Hello`** on a
+  connection is rejected (`BadRequest`) rather than silently opening another
+  view; a **non-`Hello` request before `Hello`** is rejected too — previously
+  `AttachView` could skip version negotiation entirely and drive the primary
+  view unversioned. Pre-`Hello` notifications were already ignored (no focused
+  view) and stay that way.
+
+### Where code lives
+
+`iota-protocol/socket.rs`: P4-18 (fd stash, `Drop`, the peer-disconnect test
+F-1 explicitly could not have). `iota-server/lib.rs`: the serve-loop state
+(sessions, primary view, shared buffer) moves into a `ServeLoop` struct whose
+methods replace today's free functions — the lifecycle logic gets a home and
+the 8-argument `handle_client_message` goes away. `iota-lua/ui.rs` + `runtime/
+base` + `runtime/vim`: P4-19's effects, commands, and the `:q` alias.
+`iota-client`: `Client::detach`. `iota-debug-client`: `:mirror` / `:detach`.
+`iota-tui`: Goodbye on quit. The binary: socket-file removal after `serve`
+returns. No new flags; no wire-format changes beyond honoring `HelloResult`'s
+existing contract.
+
+### Tests
+
+Protocol: dropping a *split* `SocketEnd` disconnects the peer (the exact case
+F-1's `peer_close_disconnects_the_transport` modeled around). Server: the
+daemon survives zero clients and serves a reconnect (state intact over a real
+socket); `shutdown` notifies every session and stops the loop; `quit` via the
+Lua path (vim `:q<cr>` end-to-end) shuts down one session only; mirror →
+detach returns to the own view with its own cursors; a mirror still works
+after the primary's owner disconnected (the seat survives); the teardown
+helper closes exactly the departed connection's unshared views; `Hello`
+negotiates the min minor; a duplicate `Hello` and a pre-`Hello` `AttachView`
+are rejected. Live smoke: type → `:q` → reconnect (text intact); `--mirror`
+reconnect resumes the caret; `:detach` returns to an independent view;
+`shutdown` stops the daemon and removes the socket file; `/proc/<pid>/status`
+thread count is flat across repeated connect/disconnect cycles (the P4-18
+reap, observed).
+
+### Deferred
+
+Arbitrary named shared views for attach/detach (view enumeration, F-5 or
+later); grace-period view GC with cursor snapshots (Phase 11 session
+persistence, DESIGN §2); heartbeat/hung-client reclaim (a local trusted socket
+behind a `0o700` dir does not need it yet); listener shutdown-on-drop;
+Windows named-pipe teardown; auth.
 
 ## Slice F-3: shared-view mirroring
 
