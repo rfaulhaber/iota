@@ -97,6 +97,14 @@ pub fn install_vim(lua: &Lua) -> mlua::Result<()> {
     lua.load(VIM).exec()
 }
 
+/// Load the opt-in cua package: the release-default modeless CUA/nano/vscode
+/// model (decision #33, G-2). Like [`install_vim`] it redefines the `insert`
+/// state — but selection-replacing — and carries a shift-arrow/clipboard chord
+/// set entirely in that state's keymap. A sibling package, loaded the same way.
+pub fn install_cua(lua: &Lua) -> mlua::Result<()> {
+    lua.load(CUA).exec()
+}
+
 /// Register the compiled-in packages as `require`-able modules
 /// (`package.preload`), so a user's `init.lua` chooses paradigms with
 /// `require("vim")` (E-4, C-2). The loader runs the same source `install_vim`
@@ -105,6 +113,7 @@ pub fn install_vim(lua: &Lua) -> mlua::Result<()> {
 pub fn register_packages(lua: &Lua) -> mlua::Result<()> {
     let preload: Table = lua.globals().get::<Table>("package")?.get("preload")?;
     preload.set("vim", lua.create_function(|lua, ()| lua.load(VIM).exec())?)?;
+    preload.set("cua", lua.create_function(|lua, ()| lua.load(CUA).exec())?)?;
     Ok(())
 }
 
@@ -677,6 +686,7 @@ const CORE_SYNTAX: &str = include_str!("../../runtime/core/syntax.lua");
 const BASE: &str = include_str!("../../runtime/base/init.lua");
 const BASE_MODES: &str = include_str!("../../runtime/base/modes.lua");
 const VIM: &str = include_str!("../../runtime/vim/init.lua");
+const CUA: &str = include_str!("../../runtime/cua/init.lua");
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -4156,5 +4166,206 @@ mod tests {
         assert_eq!(caret_line(&rt, v), 24);
         key(&mut r, &rt, &mut d, v, "<pageup>");
         assert_eq!(caret_line(&rt, v), 0);
+    }
+
+    // ── The cua package (Slice G-2) ───────────────────────────────────
+
+    /// Like [`setup`], but loads the opt-in cua package instead of vim. cua
+    /// stays in the modeless `insert` state, so tests never switch state.
+    fn setup_cua() -> (LuaRuntime, Dispatcher, InputRouter, ViewId) {
+        let mut editor = Editor::new();
+        let buffer = editor.create_buffer_from_text("");
+        let view = editor.open_view(buffer).unwrap();
+
+        let runtime = LuaRuntime::new(editor).unwrap();
+        ui::install(runtime.lua()).unwrap();
+        crate::register::install(runtime.lua()).unwrap();
+        let scheduler = Arc::new(Scheduler::new(Handle::current()));
+        let dispatcher = Dispatcher::new(scheduler);
+        dispatcher.install(runtime.lua()).unwrap();
+        install(runtime.lua()).unwrap();
+        install_cua(runtime.lua()).unwrap();
+
+        (runtime, dispatcher, InputRouter::new(), view)
+    }
+
+    /// The primary cursor's `(anchor, head)` byte offsets, read from the editor
+    /// directly so the assertion doesn't route through the seam under test.
+    fn primary_selection(rt: &LuaRuntime, v: ViewId) -> (usize, usize) {
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let view = editor.view(v).unwrap();
+        let buffer = editor.buffer(view.buffer_id()).unwrap();
+        let cur = view.primary();
+        (
+            cur.anchor_offset(buffer).unwrap(),
+            cur.head_offset(buffer).unwrap(),
+        )
+    }
+
+    fn primary_head(rt: &LuaRuntime, v: ViewId) -> usize {
+        primary_selection(rt, v).1
+    }
+
+    #[tokio::test]
+    async fn cua_shift_arrows_grow_a_selection_and_typing_replaces_in_one_undo() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        move_to_start(&rt, v);
+        // S-<right> twice anchors at the caret and grows the selection to "ab".
+        key(&mut r, &rt, &mut d, v, "S-<right>");
+        key(&mut r, &rt, &mut d, v, "S-<right>");
+        assert_eq!(primary_selection(&rt, v), (0, 2));
+
+        // Typing over the selection replaces it in ONE undo node (G2-2).
+        key(&mut r, &rt, &mut d, v, "X");
+        assert_eq!(view_text(&rt, v), "Xc");
+        assert!(undo(&rt, v));
+        assert_eq!(view_text(&rt, v), "abc"); // restores the replaced "ab"
+    }
+
+    #[tokio::test]
+    async fn cua_backspace_deletes_a_selection() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "S-<right>");
+        key(&mut r, &rt, &mut d, v, "S-<right>");
+        key(&mut r, &rt, &mut d, v, "<bs>");
+        assert_eq!(view_text(&rt, v), "c");
+    }
+
+    #[tokio::test]
+    async fn cua_plain_arrow_collapses_the_selection() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "S-<right>");
+        key(&mut r, &rt, &mut d, v, "S-<right>");
+        assert_eq!(primary_selection(&rt, v), (0, 2));
+        // A plain arrow collapses then moves one unit (G2-3): [0,2] → [3,3].
+        key(&mut r, &rt, &mut d, v, "<right>");
+        assert_eq!(primary_selection(&rt, v), (3, 3));
+    }
+
+    #[tokio::test]
+    async fn cua_ctrl_a_selects_the_whole_buffer() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        key(&mut r, &rt, &mut d, v, "C-a");
+        assert_eq!(primary_selection(&rt, v), (0, 3)); // anchor 0, head len
+    }
+
+    #[tokio::test]
+    async fn cua_ctrl_right_hops_by_a_word() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        r.feed_text(rt.lua(), &mut d, v, "foo bar").unwrap();
+        move_to_start(&rt, v);
+        // Word-forward skips "foo" then the space, landing at the start of "bar".
+        key(&mut r, &rt, &mut d, v, "C-<right>");
+        assert_eq!(primary_head(&rt, v), 4);
+    }
+
+    #[tokio::test]
+    async fn cua_copy_paste_round_trips_through_the_clipboard_queue() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        move_to_start(&rt, v);
+        // Select "a", then C-c: writes the system clipboard (fire-and-forget)
+        // and the unnamed register.
+        key(&mut r, &rt, &mut d, v, "S-<right>");
+        key(&mut r, &rt, &mut d, v, "C-c");
+        assert_eq!(
+            client_requests(&rt),
+            vec![crate::client_request::ClientRequestEffect::ClipboardWrite {
+                register: None,
+                text: "a".to_owned(),
+            }]
+        );
+
+        // Move to the buffer end, then C-v: the read yields, so the paste
+        // demotes and parks awaiting the client's clipboard.
+        key(&mut r, &rt, &mut d, v, "C-<end>");
+        key(&mut r, &rt, &mut d, v, "C-v");
+        assert_eq!(d.parked_count(), 1);
+        let id = match client_requests(&rt).as_slice() {
+            [crate::client_request::ClientRequestEffect::ClipboardRead { register, command }] => {
+                assert_eq!(register.as_deref(), None);
+                *command
+            }
+            other => unreachable!("expected one ClipboardRead, got {other:?}"),
+        };
+        d.resolve(id, Some("a".to_owned()));
+        d.pump(rt.lua()).unwrap();
+        assert_eq!(d.parked_count(), 0);
+        assert_eq!(view_text(&rt, v), "abca");
+    }
+
+    #[tokio::test]
+    async fn cua_declined_paste_falls_back_to_the_internal_register() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        move_to_start(&rt, v);
+        // C-c fills the unnamed register with "a".
+        key(&mut r, &rt, &mut d, v, "S-<right>");
+        key(&mut r, &rt, &mut d, v, "C-c");
+        let _ = client_requests(&rt); // drain the ClipboardWrite
+
+        key(&mut r, &rt, &mut d, v, "C-<end>");
+        key(&mut r, &rt, &mut d, v, "C-v");
+        let id = match client_requests(&rt).as_slice() {
+            [crate::client_request::ClientRequestEffect::ClipboardRead { command, .. }] => *command,
+            other => unreachable!("expected one ClipboardRead, got {other:?}"),
+        };
+        // The client declines (nil); the paste falls back to the register the
+        // earlier C-c wrote, so copy→paste still round-trips (G2-4).
+        d.resolve(id, None);
+        d.pump(rt.lua()).unwrap();
+        assert_eq!(view_text(&rt, v), "abca");
+    }
+
+    #[tokio::test]
+    async fn cua_cut_removes_the_selection_and_writes_it_out() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        r.feed_text(rt.lua(), &mut d, v, "abc").unwrap();
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "S-<right>"); // select "a"
+        key(&mut r, &rt, &mut d, v, "C-x");
+        assert_eq!(view_text(&rt, v), "bc"); // text gone
+        assert_eq!(
+            client_requests(&rt),
+            vec![crate::client_request::ClientRequestEffect::ClipboardWrite {
+                register: None,
+                text: "a".to_owned(),
+            }]
+        );
+        // The unnamed register also holds it: a fallback paste round-trips.
+        assert_eq!(
+            rt.eval::<String>(r#"local s = iota.register.get('"'); return s[1]"#)
+                .unwrap(),
+            "a"
+        );
+        assert!(undo(&rt, v)); // cut is one undo node
+        assert_eq!(view_text(&rt, v), "abc");
+    }
+
+    #[tokio::test]
+    async fn cua_copy_with_no_selection_takes_the_line_linewise() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        r.feed_text(rt.lua(), &mut d, v, "abc\ndef").unwrap();
+        move_to_start(&rt, v); // caret on line 0, no selection
+        key(&mut r, &rt, &mut d, v, "C-c");
+        // The whole line, linewise: the clipboard carries the trailing-"\n"
+        // sentinel (G2-4 vscode "copy line" affordance).
+        assert_eq!(
+            client_requests(&rt),
+            vec![crate::client_request::ClientRequestEffect::ClipboardWrite {
+                register: None,
+                text: "abc\n".to_owned(),
+            }]
+        );
+        let linewise = rt
+            .eval::<bool>(r#"local _, lw = iota.register.get('"'); return lw"#)
+            .unwrap();
+        assert!(linewise, "no-selection copy is linewise");
     }
 }

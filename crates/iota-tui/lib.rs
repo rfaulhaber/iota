@@ -18,9 +18,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crossterm::cursor::SetCursorStyle;
-use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers,
-};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -74,13 +72,9 @@ fn event_loop(terminal: &mut Term, client: &mut Client) -> io::Result<()> {
         if event::poll(POLL)? {
             match event::read()? {
                 Event::Key(event) => {
-                    // Ctrl-Q is the TUI-local quit: there is no server-side quit
-                    // command yet, so it is intercepted, not forwarded (tui.md).
-                    if event.code == KeyCode::Char('q')
-                        && event.modifiers.contains(KeyModifiers::CONTROL)
-                    {
-                        break;
-                    }
+                    // Quit is a server command like everything else (G2-5): C-q
+                    // reaches the package keymap, the server replies `Shutdown`,
+                    // and `is_running()` ends the loop below. No local intercept.
                     if let Some(protocol_key) = key::to_protocol(event) {
                         // The server answers each input with exactly one render;
                         // block for it so the next paint reflects the keystroke.

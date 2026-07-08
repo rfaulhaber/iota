@@ -125,8 +125,9 @@ fn run_connect(debug: bool, mirror: bool, file: Option<String>) {
 }
 
 /// Build the server and apply the config policy (E-4): load the user's init.lua
-/// if present, else fall back to the vim package (the demo binary's zero-config
-/// default). `None` if the runtime failed to initialize.
+/// if present, else fall back to the cua package — the neutral release default
+/// (keymap design §14, decision #33); vim is one `require("vim")` away in
+/// init.lua. `None` if the runtime failed to initialize.
 fn build_server() -> Option<Server> {
     let config_dir = iota_server::resolve_config_dir(
         std::env::var("IOTA_CONFIG").ok().as_deref(),
@@ -147,8 +148,8 @@ fn build_server() -> Option<Server> {
         }),
         None => false,
     };
-    if !loaded && let Err(err) = server.enable_vim_bindings() {
-        log::error!("failed to load vim bindings: {err}");
+    if !loaded && let Err(err) = server.enable_cua_bindings() {
+        log::error!("failed to load cua bindings: {err}");
     }
     Some(server)
 }

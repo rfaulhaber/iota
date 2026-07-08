@@ -977,10 +977,10 @@ runtime/
   `base/init.lua` (all neutral); `keymap::install_vim` loads `vim/init.lua`.
 - The **library default is now provably neutral** — `baseline_default_is_neutral`
   asserts the default defines `insert` but neither `normal` nor any operator.
-- The **demo binary** (`Server::enable_vim_bindings`, called from `main.rs`)
-  opts into vim so normal-mode editing is reachable; that is a product choice of
-  the binary, not the library. An emacs/kakoune package is a sibling
-  `runtime/<name>/` loaded the same way.
+- The **binary**'s zero-config default is the cua package (§14, decision #33 —
+  `Server::enable_cua_bindings` from `main.rs`); vim is `require("vim")` in a
+  user's init.lua. Both are product choices of the binary, not the library. An
+  emacs/kakoune package is a sibling `runtime/<name>/` loaded the same way.
 
 ## 14. The cua package — the release default (Slice G-2)
 
@@ -1068,3 +1068,26 @@ wire shuts the session down; the neutrality test still passes (the *library*
 default remains bare base). Live smoke: `iota` with no config in a pty —
 type, shift-select, `C-x`, `C-v`, `C-s`, `C-q`; verify vim is really gone
 (no `<esc>` normal mode) and `require("vim")` in a config restores it.
+
+### As-built (2026-07-08)
+
+Shipped as designed. `runtime/cua/init.lua` redefines the modeless `insert`
+state (selection-replacing `fallback`/`commit`, one state-scoped keymap;
+nothing in `iota.keymap.base`); extends ride `iota.op.extend` with
+package-local motion *closures* (nothing registered in the shared motion
+registry, so nothing leaks into sibling packages). Selection-replace wraps
+delete+insert in the D-2 undo-group holds — one undo restores the replaced
+text. Copy/cut fan out to the clipboard *and* the `"` register; a declined
+paste falls back (G2-4), pinned by a test. Cut with no selection cuts the
+whole line, mirroring the linewise copy affordance. One token-form
+correction against the design prose: the canonical modifier order is
+ctrl-before-shift, so the word extends are `C-S-<left>`/`C-S-<right>`.
+The TUI's local `C-q` intercept is gone (G2-5) — `cua_ctrl_q_quits_the_session`
+pins the server-driven flow end to end. `main.rs` falls back to
+`enable_cua_bindings`; `enable_vim_bindings` remains for tests/configs.
+10 new tests (619 total); boundary/clippy/fmt clean. Live smoke in a pty:
+the no-config default showed the discoverability hint, shift-selected and
+cut "world", pasted it back through the internal-register fallback (the TUI
+declines clipboard reads), self-inserted `x` after `<esc>` (vim provably
+absent), and `C-q` quit through the server with clean teardown; a
+`require("vim")` config restored `-- INSERT --` and `:q`.

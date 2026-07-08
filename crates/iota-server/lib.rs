@@ -163,6 +163,13 @@ impl Server {
         keymap::install_vim(self.runtime.lua()).map_err(ServerError::from)
     }
 
+    /// Load the cua package — the modeless CUA/nano-style release default
+    /// (keymap design §14, decision #33). Like vim, an opt-in over the neutral
+    /// baseline; the binary applies it when no user config loads.
+    pub fn enable_cua_bindings(&self) -> Result<(), ServerError> {
+        keymap::install_cua(self.runtime.lua()).map_err(ServerError::from)
+    }
+
     /// Serve a single in-process connection until it leaves — the default binary
     /// and tests. Equivalent to [`serve`](Self::serve) with no listener and one
     /// initial transport.
@@ -2142,6 +2149,37 @@ mod tests {
                 .send(FromClient::Notification(ClientNotification::Key(key)))
                 .unwrap();
         }
+
+        assert!(recv_until_shutdown(&client));
+        handle.join().unwrap().unwrap();
+    }
+
+    /// cua's `C-q` (G2-5) is a server quit end to end: the chord resolves in the
+    /// package keymap, the `quit` command's effect shuts the session down, and
+    /// the client is told — the flow the TUI relies on now that its local
+    /// intercept is gone.
+    #[test]
+    fn cua_ctrl_q_quits_the_session() {
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.enable_cua_bindings().unwrap();
+            srv.run(server)
+        });
+
+        hello(&client);
+
+        client
+            .send(FromClient::Notification(ClientNotification::Key(
+                KeyEvent::new(
+                    KeyCode::Char('q'),
+                    Modifiers {
+                        ctrl: true,
+                        ..Modifiers::NONE
+                    },
+                ),
+            )))
+            .unwrap();
 
         assert!(recv_until_shutdown(&client));
         handle.join().unwrap().unwrap();

@@ -747,16 +747,41 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     v1 gaps: =scrolloff= setting, vim wheel-drags-caret policy, the
     =ViewDelta.scroll= reveal optimization (G-5 profiling), horizontal
     scroll.
-40. NEXT: *Slice G-2 — the release default keymap* (decision #33): a
-    neutral, modeless CUA/nano/vscode-style base package — =C-s= save,
-    =C-c=/=C-x=/=C-v= through the system clipboard (F-5), shift-arrow
-    selections (C-3a), =C-o= open via prompt (F-5), =C-q= quit (F-4),
-    =C-z=/=C-y= undo/redo — made the no-config default, with vim demoted to
-    =require("vim")= (kept as a first-class package, not the fallback).
-    Then G-3 splits/windows (needs its own design section), G-4 input/render
-    polish, G-5 dogfooding + the protocol freeze. The async server loop
-    (background parsing, effect attribution) remains the standing
-    cross-cutting refactor.
+40. [DONE 2026-07-08] the release default keymap (Slice G-2; design:
+    =docs/keymap-state-mode.md= §14, decisions G2-1..G2-7). *Decision #33
+    lands*: the no-config default is now =runtime/cua= — a neutral, modeless
+    CUA/nano/vscode-style *sibling package* (G2-1: not base enrichment,
+    which would leak =C-v= paste and shift-selections into vim's insert
+    state through the fallthrough chain). cua redefines the =insert= state
+    with *selection-replacing* input (one undo node via the D-2 group
+    holds); shift-arrows/=C-S-<left/right>= extend through the neutral
+    =iota.op.extend= seam with package-local motion closures (nothing leaks
+    into the shared registry); =C-c=/=C-x=/=C-v= fan out to the system
+    clipboard *and* the ="= register, with paste falling back to the
+    register when the client declines clipboard reads (G2-4 — the flagship
+    default must never have a paste that cannot work; the TUI has no read
+    handler until G-4/OSC-52-read). Copy/cut with no selection take the
+    whole line, linewise. =C-q= is a *server* quit and the TUI's D-10-era
+    local intercept is *removed* (G2-5, pinned end-to-end); =C-o= opens via
+    the F-5 prompt; a one-time status hint (=C-s save · C-o open · C-q
+    quit=) nods at discoverability. =main.rs= falls back to
+    =enable_cua_bindings=; =enable_vim_bindings= stays for tests/configs;
+    vim is demoted to =require("vim")=. 10 new tests (619 total);
+    boundary/clippy/fmt clean. Live smoke in a pty: the default showed the
+    hint, shift-selected + cut + pasted through the register fallback,
+    proved vim absent (=<esc>= then =x= self-inserts), and =C-q= quit
+    through the server; a one-line =require("vim")= config restored
+    =-- INSERT --= and =:q=. v1 gaps (G2-7): TUI prompt for =C-o= (G-4), no
+    =C-f= find (Phase 7), word-step duplicated from vim, no shift-page
+    extends or multi-cursor chords.
+41. NEXT: *Slice G-3 — splits & windows* (needs its own design section in
+    =docs/tui.md= before code): Lua window-management policy
+    (split/close/focus/navigate), a real multi-window =Layout=, per-window
+    renders + delta routing (the render path currently renders only the
+    focused view), TUI multi-window painting with focus indication. Then
+    G-4 input/render polish, G-5 dogfooding + the protocol freeze. The
+    async server loop (background parsing, effect attribution) remains the
+    standing cross-cutting refactor.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
