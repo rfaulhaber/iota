@@ -19,7 +19,98 @@ freeze. Sliced so each lands with the usual gauntlet:
 | **G-4** | Input/render polish: bracketed paste → `TextInput`, wide-grapheme cursor columns, the TUI modal prompt (F-5 deferral), mouse click-to-caret, line numbers + `~` past-EOF markers, timed message clear. |
 | **G-5** | Dogfooding fixes + the freeze checkpoint: keyrepeat latency vs the §6.5 budget (dispatch contingencies decision), arm the golden corpus, declare protocol 1.0-beta, decide the debug client's fate (likely kept as the scriptable protocol harness). |
 
-## Slice G-1: viewport & scrolling
+## Slice G-3: splits & windows
+
+The single-window editor grows real splits: multiple windows per client, each
+showing a view, arranged by Lua policy, delivered as the F-5 `Layout` message
+the TUI finally paints for real. The established mechanism/policy split
+applies: *how windows arrange* (tree shapes, ratios, navigation, what a new
+split shows) is paradigm policy and lives in Lua; *which views exist, how
+rects reach the client, where input routes, what renders* is mechanism and
+lives in Rust.
+
+### Decisions
+
+- **G3-1 (the split tree is Lua policy; geometry is fractional).** A new
+  neutral `iota.window` module owns a per-client split tree (leaves are
+  views; even splits in v1) and the focus-cycling policy. It emits its state
+  as a **fractional layout** — windows as `(view, fx, fy, fw, fh)` in
+  `0..1` — plus the focused view. Fractions mean Lua never needs the
+  client's pixel/cell size, and a terminal `Resize` needs **no Lua round
+  trip**: the server re-multiplies the cached fractions and re-emits cell
+  rects. Rect *cells* are mechanism.
+
+- **G3-2 (the dispatch context learns the acting client).** Window trees are
+  per-client (independent windows by default, DESIGN §3.2), so window
+  commands must know which client acted: the dispatch `ctx` gains
+  `ctx.client` (an opaque integer), threaded from the server's `ConnId`
+  through `InputRouter::feed_*`; the ambiguity-timeout pending state records
+  it like the view. The one genuinely new engine surface besides
+  `iota.open_view(buffer)` (a Lua way to create a view — splits need one;
+  `Editor::open_view` exists, only tests could reach it).
+
+- **G3-3 (the layout effect contract).** `UiEffect::Layout { client,
+  focused: CoreViewId, windows: Vec<(CoreViewId, f64, f64, f64, f64)> }`.
+  On drain the server, for that connection: registers wire ids for views it
+  has not seen, re-points `focused`, caches the fractional layout on the
+  `Connection`, computes cell rects (window height × width over the client's
+  drawable area), stamps each view's `viewport_height = rect.height - 1`
+  (one row per window is its status bar, G3-6), emits `LayoutUpdate` —
+  which **gains a `focused: ViewId` field** (protocol change, pre-freeze;
+  golden pin regenerated) so a multi-window client knows where the hardware
+  cursor belongs — and renders newly-visible views (snapshots; the client
+  has no state for them). `Resize` re-multiplies the cached fractions,
+  restamps heights, re-emits.
+
+- **G3-4 (view lifecycle by visibility diff).** Lua never closes views; it
+  just stops including them in the layout. After a layout drain the server
+  diffs previously-visible against now-visible and closes (via the F-4
+  teardown rule: spare the session primary and anything another connection
+  still shows) views no window references. One lifecycle owner, no
+  double-close, `:q`-style window close is just "emit a smaller layout".
+
+- **G3-5 (render generalizes from focused to visible).** The after-input
+  render becomes: the acting view's delta first (drains damage), then every
+  *other visible* window of every connection re-synced by the existing
+  version gate (snapshot when stale — same rule that already serves
+  cross-session observers; two windows on one buffer in one client is the
+  same problem and gets the same answer). The G1-1 caret clamp keys on each
+  view's own `RenderState`, so per-window follow-caret needs nothing new.
+
+- **G3-6 (TUI paints the layout; one window status row each).** The TUI
+  renders each `Layout` window into its rect: text rows plus a bottom
+  **window status row** (buffer name/`[scratch]`, reversed video on the
+  focused window — the classic vim affordance). The global message/command
+  row stays the terminal's last line, outside the layout area (the reported
+  drawable height already excludes it). The hardware cursor goes to the
+  focused window's caret only. Wheel scroll keeps targeting the focused
+  view (hover-routing is G-4 mouse work).
+
+- **G3-7 (bindings: vim chords + neutral commands).** Neutral commands
+  `split` / `vsplit` / `close-window` / `focus-next` over `iota.window`;
+  vim binds the classic `C-w s` / `C-w v` / `C-w w` / `C-w q` chords (the
+  trie handles multi-token chords since Slice B) and `:sp`/`:vs` aliases.
+  cua stays unbound in v1 (its users reach commands once it grows a command
+  line — noted gap). v1 gaps: even splits only (no ratios, no interactive
+  resize), no `:split <file>`, no mouse focus-follows-click, no emacs
+  `C-x 2` (no emacs package yet).
+
+### Tests
+
+iota-lua: split produces a two-window fractional layout + a fresh view on
+the same buffer; focus-next cycles; close drops back to one window; the
+effect carries the acting `ctx.client`. iota-server: `:cmd split` yields a
+`LayoutUpdate` with two half-height windows + a snapshot for the new view;
+input after `focus-next` edits the other window's view (independent caret,
+shared buffer); an edit renders the acting window's delta *and* the sibling
+window's snapshot (same buffer, both visible); `close-window` closes the
+orphaned view (not the primary); `Resize` reflows without Lua (fractions
+re-multiplied); the golden `layout_update_notification` pin carries
+`focused`. TUI: a `TestBackend` draw of a two-window layout shows both
+texts, the separator/status rows, and reversed video on the focused status.
+Live smoke: real TUI — `:sp` (vim), type in the top window, watch the
+bottom window mirror the buffer; `C-w w` to switch; independent scrolling
+(page down in one, the other holds); `C-w q` back to one window.
 
 Today the viewport never moves: `View::scroll_top` exists but nothing writes
 it except `ViewportMoved` (which no client sends), the server renders every
