@@ -981,3 +981,90 @@ runtime/
   opts into vim so normal-mode editing is reachable; that is a product choice of
   the binary, not the library. An emacs/kakoune package is a sibling
   `runtime/<name>/` loaded the same way.
+
+## 14. The cua package — the release default (Slice G-2)
+
+Decision #33 lands here: the no-config default becomes a neutral, modeless,
+discoverable CUA/nano/vscode-style **package**, and vim is demoted from "dev
+fallback" to an ordinary `require("vim")`. Everything below is package policy
+over seams that already exist — the C-3a selection API, the F-5 clipboard
+requests, the F-4 lifecycle commands, the E-4 preload mechanism. No engine
+changes.
+
+### Decisions
+
+- **G2-1 (a sibling package, not base enrichment).** Base stays the minimal
+  neutral seed every package builds on (§13). CUA behavior — selections that
+  type-over, clipboard chords, `C-q` quit — is a *paradigm*, and putting it
+  in base would leak it through the fallthrough chain into every other
+  package's insert state (vim insert would suddenly paste on `C-v` and grow
+  CUA selections on shift-arrows). `runtime/cua/init.lua` is a sibling of
+  `runtime/vim`, preloaded as `"cua"`, loaded by `keymap::install_cua` /
+  `Server::enable_cua_bindings`.
+
+- **G2-2 (modeless: cua redefines the `insert` state).** Like vim, cua calls
+  `iota.state.define("insert", …)` — but stays there. Its `fallback` and
+  `commit` are **selection-replacing**: with a non-collapsed selection,
+  typed/committed text deletes the selection first (one undo node, via the
+  D-2 group holds), then self-inserts. Its state-scoped keymap carries every
+  chord below, so nothing pollutes `iota.keymap.base`.
+
+- **G2-3 (CUA selection semantics over the C-3a API).** `S-<left/right/up/
+  down/home/end>` extend (anchoring at the caret if no selection), driven
+  through the neutral `iota.op.extend` seam with package-local motions —
+  exactly vim-visual's mechanism, different policy. `S-C-<left/right>`
+  extend by word; `C-<left/right>` move by word (package-local
+  whitespace-class word step; sharing it with vim's `w`/`b` is a noted
+  cleanup, not a blocker). Plain arrows collapse the selection before
+  moving; `<esc>` collapses; `<bs>`/`<del>` delete a non-collapsed selection
+  instead of a character; `C-a` selects the whole buffer; `C-<home>`/
+  `C-<end>` jump to buffer start/end.
+
+- **G2-4 (clipboard with an internal-register fallback).** `C-c` copies the
+  selection, `C-x` cuts it (one undo node), `C-v` pastes replacing the
+  selection. Copy/cut write **through** to both the system clipboard
+  (`iota.clipboard.write`, fire-and-forget P4-22) *and* the neutral unnamed
+  register `"` — because a client may decline clipboard reads (the TUI has
+  no read handler until OSC-52-read/arboard lands), and the flagship default
+  must not have a paste that never works. `C-v` reads the clipboard (yields,
+  P4-21); a `nil` answer falls back to the `"` register, so copy→paste
+  always round-trips within a session, and external clipboard content wins
+  whenever the client can actually provide it. Copy with no selection takes
+  the whole current line, linewise (the vscode affordance — cheap and
+  loved).
+
+- **G2-5 (`C-q` is a server quit; the TUI intercept goes).** cua binds
+  `C-q` → the F-4 `quit` command. The TUI's D-10-era local `C-q` intercept
+  is **removed** — quit flows server → `Shutdown` → `is_running() == false`
+  → clean teardown, same as every other client-visible behavior. Accepted
+  risk: no client-local escape hatch if the server wedges (local transports,
+  trusted server; kill the terminal). The debug client's client-side `:q`
+  stays (it is the scriptable harness, not the product).
+
+- **G2-6 (the no-config default swaps to cua).** `register_packages`
+  preloads `"cua"` beside `"vim"`; the binary's zero-config fallback calls
+  `enable_cua_bindings()` instead of vim. `enable_vim_bindings` stays (tests
+  and dev muscle memory use it; `IOTA_CONFIG` pointing at a one-line
+  `require("vim")` restores the old behavior). On load, cua sets a one-time
+  status hint (`C-s save · C-o open · C-q quit`) — the nano-style
+  discoverability nod until a real help surface exists.
+
+- **G2-7 (known v1 gaps, accepted).** `C-o` (open via the F-5 prompt) works
+  in prompt-capable clients but the TUI declines prompts until its modal
+  prompt lands (G-4) — `iota <file>` remains the TUI's open path until then.
+  No `C-f` find (search is Phase 7). Word-step logic duplicated from vim
+  rather than shared. No `S-<pageup/pagedown>` extends, no multi-cursor
+  chords (the API supports them; policy later).
+
+### Tests
+
+iota-lua (cua installed): shift-arrows grow a selection and typing replaces
+it in one undo node; `<bs>` deletes a selection; plain arrow collapses;
+`C-a` selects all; `C-left`/`C-right` word-hop; `C-c`+`C-v` round-trips via
+the clipboard queue (write entry, read parks, resolve pastes); a declined
+`C-v` falls back to the internal register; `C-x` cuts; copy-with-no-selection
+takes the line. iota-server: `enable_cua_bindings` loads it; `C-q` over the
+wire shuts the session down; the neutrality test still passes (the *library*
+default remains bare base). Live smoke: `iota` with no config in a pty —
+type, shift-select, `C-x`, `C-v`, `C-s`, `C-q`; verify vim is really gone
+(no `<esc>` normal mode) and `require("vim")` in a config restores it.
