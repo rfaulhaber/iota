@@ -1,9 +1,93 @@
-# TUI Client — Design (Slice D-10, a Phase 5 pull-forward)
+# TUI Client — Design (D-10 + Phase 5)
 
-Status: drafted 2026-07-07. The first *real* client: an interactive terminal
-editor over the existing protocol, so iota is something you can actually sit in
-and use. Pulled forward from Phase 5 (the plan's socket/split Phase 4 is
-deliberately *not* a prerequisite — see below).
+Status: drafted 2026-07-07 (D-10); extended 2026-07-08 with the Phase 5 slice
+plan. The first *real* client: an interactive terminal editor over the
+existing protocol, so iota is something you can actually sit in and use.
+D-10 was pulled forward from Phase 5; this document now also governs Phase 5
+proper — the G-slices below.
+
+## Phase 5 slice plan (G-series)
+
+Phase 5 turns the minimal TUI into a daily driver and ends at the protocol
+freeze. Sliced so each lands with the usual gauntlet:
+
+| Slice | Delivers |
+|-------|----------|
+| **G-1 (this doc's §below)** | Viewport & scrolling: server-side follow-caret, view height, page motions (vim `C-d`/`C-u`/`C-f`/`C-b`, base `PageUp`/`PageDown`), TUI `Resize` reporting (fixes the always-24-rows bug) + mouse-wheel `ViewportMoved`. Long files become editable. |
+| **G-2** | The release default keymap (decision #33): a neutral, modeless CUA/nano/vscode-style base package — `C-s` save, `C-c`/`C-x`/`C-v` via the system clipboard (F-5), shift-arrow selections (C-3a), `C-o` open via prompt (F-5), `C-q` quit (F-4) — as the no-config default; vim demoted to `require("vim")`. |
+| **G-3** | Splits & windows: Lua window-management policy, a real multi-window `Layout`, per-window renders + delta routing, TUI multi-window painting, focus navigation. Needs its own design section before code. |
+| **G-4** | Input/render polish: bracketed paste → `TextInput`, wide-grapheme cursor columns, the TUI modal prompt (F-5 deferral), mouse click-to-caret, line numbers + `~` past-EOF markers, timed message clear. |
+| **G-5** | Dogfooding fixes + the freeze checkpoint: keyrepeat latency vs the §6.5 budget (dispatch contingencies decision), arm the golden corpus, declare protocol 1.0-beta, decide the debug client's fate (likely kept as the scriptable protocol harness). |
+
+## Slice G-1: viewport & scrolling
+
+Today the viewport never moves: `View::scroll_top` exists but nothing writes
+it except `ViewportMoved` (which no client sends), the server renders every
+view at the default height of 24 because the TUI never reports `Resize`
+(a live bug on any taller terminal, not just a gap), and a caret moved past
+the window edge simply disappears. G-1 makes the viewport *follow the caret*
+and gives both packages page motions.
+
+### Decisions
+
+- **G1-1 (follow-caret is a server-side render clamp).** Scroll is view
+  state (shared by mirrors, F-3), so following the caret is server
+  mechanism, not client behavior: at render time, if the primary caret's
+  line lies outside `[top_line, top_line + height)`, `scroll_top` is moved
+  the minimal distance to bring it inside (above → caret line at the top;
+  below → caret line at the bottom row). Paradigm-neutral, package-free.
+  A `scrolloff` margin is policy and waits for a settings read on the render
+  path (deferred, noted); margin 0 for now.
+
+- **G1-2 (the view carries its viewport height).** Page motions and the
+  clamp need a height, and the view is the shared unit (mirrors at
+  different terminal sizes: last `Resize` wins — the same rule scroll
+  already follows). `View` gains `viewport_height` (default 24), written by
+  the server on `Resize` and on `Hello`/`AttachView` focus, read by the
+  render in place of the per-connection height. Lua reads
+  `view:viewport()` → `{ top_line, height }` — enough for any package to
+  build paging policy; no Lua setter (scroll intent flows through motions
+  or `ViewportMoved`).
+
+- **G1-3 (page motions are package policy over the motion-closure seam).**
+  vim: `C-f`/`C-b` move the caret a full page (count = pages), `C-d`/`C-u`
+  a half page (count ignored in v1 — vim's "count sets the scroll size"
+  statefulness is deferred); base: `PageUp`/`PageDown` full pages. All are
+  ordinary motions (closures over `view:viewport().height`, the D-7 seam),
+  so they compose with selections and operators for free; the G1-1 clamp
+  does the actual scrolling. Caret targets the same column when possible
+  (byte-clamped v1, like existing vertical motions).
+
+- **G1-4 (wheel scroll peeks; the caret snaps it back).** The TUI enables
+  mouse capture and translates wheel events into `ViewportMoved`
+  (±3 lines, clamped) — the one client-driven scroll path, already in the
+  protocol and server. The caret does **not** move: a wheel scroll is a
+  peek, and because the G1-1 clamp runs on every render, the next caret
+  motion snaps the viewport back to the caret (vscode-style; vim's
+  drag-the-caret-along is package policy, later). Click-to-caret stays in
+  G-4 (`Mouse` events remain server-ignored for now).
+
+- **G1-5 (the TUI reports its size).** On startup and on every
+  `Event::Resize`, the TUI sends `Resize { width, height: rows - 1 }` (the
+  status line is client chrome, so the server sees only text rows). The
+  existing server path (`Connection.height`/`width` + snapshot-on-resize +
+  F-5 `LayoutUpdate`) needs only the `View::viewport_height` write added.
+  Renders keep using a snapshot on any viewport jump — the `ViewDelta.scroll`
+  reveal-only-new-lines optimization stays deferred until profiling says
+  otherwise (G-5).
+
+### Tests
+
+Server: a caret moved below the window scrolls the view (snapshot with the
+new `top_line`); typing at the bottom row scrolls by one; `ViewportMoved`
+scrolls without moving the caret and the next caret motion snaps back;
+`Resize` updates the view height and re-renders; a mirror shares the scroll.
+iota-lua: `view:viewport()` shape; vim `C-f`/`C-d` and base `PageDown` move
+the caret by the view's height (keymap tests with a tall buffer). TUI:
+wheel→`ViewportMoved` translation unit test; startup/resize notification
+unit-testable seam. Live smoke: open a 200-line file in the real TUI at a
+real terminal size — type at the bottom and watch it follow, `C-f` through
+the file, wheel-peek up and press `l` to snap back.
 
 ## Why now, and why not Phase 4 first
 

@@ -754,6 +754,8 @@ anyway — design accretion is currently the project's largest risk.
   module/naming/error-convention spec
 - [ ] *Name decision*: keep "iota" (accepting the gchp/iota collision and
   searchability cost) or rename. Must be final before the repo is public.
+  *(Deferred 2026-07-08: decide at the very end, immediately before
+  publication — no earlier work depends on it.)*
 - [ ] Delete =iota.txt= and =iota-features.txt= from the project folder
 
 * Core Phases

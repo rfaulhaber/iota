@@ -31,6 +31,11 @@ pub struct View {
     /// Byte offset of the start of the topmost visible line. A simple scroll
     /// model for now; it can become a mark-backed anchor later.
     scroll_top: usize,
+    /// Visible text rows (G1-2). View-scoped because scroll is view-scoped:
+    /// mirrors at different terminal sizes share one viewport, so the last
+    /// reported size wins — the same rule scroll already follows. Written from
+    /// the client's `Resize`; read by the render clamp and Lua page motions.
+    viewport_height: usize,
     /// The editing state this view is in (`"insert"`, `"normal"`, …). Core
     /// stores it as an opaque per-view label and never interprets it; its
     /// meaning — keymaps, fallback, cursor shape — lives in Lua (keymap design
@@ -41,6 +46,10 @@ pub struct View {
 
 /// The state a freshly opened view starts in: a modeless self-insert baseline.
 const DEFAULT_STATE: &str = "insert";
+
+/// Viewport height before any client reports a size — the classic 24-row
+/// terminal, matching the server's pre-`Resize` connection default.
+const DEFAULT_VIEWPORT_HEIGHT: usize = 24;
 
 impl View {
     /// Create a view on `buffer_id`, with a single collapsed cursor at offset 0.
@@ -54,6 +63,7 @@ impl View {
             cursors: vec![cursor],
             primary: 0,
             scroll_top: 0,
+            viewport_height: DEFAULT_VIEWPORT_HEIGHT,
             state: DEFAULT_STATE.to_owned(),
         })
     }
@@ -269,6 +279,16 @@ impl View {
 
     pub fn set_scroll_top(&mut self, offset: usize) {
         self.scroll_top = offset;
+    }
+
+    /// Visible text rows (G1-2): the last size a client reported, 24 until one
+    /// does. Read by the render's follow-caret clamp and Lua page motions.
+    pub fn viewport_height(&self) -> usize {
+        self.viewport_height
+    }
+
+    pub fn set_viewport_height(&mut self, rows: usize) {
+        self.viewport_height = rows.max(1);
     }
 }
 
