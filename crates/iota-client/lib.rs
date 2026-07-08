@@ -245,6 +245,22 @@ impl Client {
         })
     }
 
+    /// Report the client's drawable area, in cells (G1-5). The server pins
+    /// `View::viewport_height` (and the F-5 layout window) to whatever size
+    /// was last reported here, so a client must send its real size at least
+    /// once — the server's own default otherwise stands.
+    pub fn resize(&self, width: u32, height: u32) -> Result<(), ClientError> {
+        self.notify(ClientNotification::Resize { width, height })
+    }
+
+    /// Client-driven scroll (G1-4): move `view`'s viewport to `top_line`
+    /// without touching its caret — a wheel peek, not a motion. The next
+    /// caret-moving command re-clamps the viewport back to the caret,
+    /// server-side (G1-1).
+    pub fn viewport_moved(&self, view: ViewId, top_line: u64) -> Result<(), ClientError> {
+        self.notify(ClientNotification::ViewportMoved { view, top_line })
+    }
+
     /// Mirror the session's primary shared view (F-3, DESIGN §3.2): the client's
     /// focus re-points to the shared view, so it then sees the same cursors and
     /// scroll as the client that owns it (tmux-style). Blocks for the attach
@@ -686,6 +702,52 @@ mod tests {
 
         // The advisory `view` field names the view being left (the mirror).
         assert_eq!(fake_server.join().unwrap(), ViewId(2));
+    }
+
+    #[test]
+    fn resize_and_viewport_moved_emit_expected_notifications() {
+        let (client_t, server_t) = in_process();
+        let fake_server = std::thread::spawn(move || {
+            let FromClient::Request {
+                id,
+                request: ClientRequest::Hello { .. },
+            } = server_t.recv().unwrap()
+            else {
+                unreachable!("expected Hello");
+            };
+            server_t
+                .send(FromServer::Response {
+                    id,
+                    result: Ok(ServerResponse::Hello(HelloResult {
+                        server_name: "test".to_owned(),
+                        version: PROTOCOL_VERSION,
+                    })),
+                })
+                .unwrap();
+            server_t
+                .send(FromServer::Notification(snapshot_for(ViewId(1))))
+                .unwrap();
+
+            let FromClient::Notification(ClientNotification::Resize { width, height }) =
+                server_t.recv().unwrap()
+            else {
+                unreachable!("expected Resize");
+            };
+            assert_eq!((width, height), (80, 23));
+
+            let FromClient::Notification(ClientNotification::ViewportMoved { view, top_line }) =
+                server_t.recv().unwrap()
+            else {
+                unreachable!("expected ViewportMoved");
+            };
+            assert_eq!((view, top_line), (ViewId(1), 5));
+        });
+
+        let client = Client::connect(client_t, "test").unwrap();
+        client.resize(80, 23).unwrap();
+        client.viewport_moved(ViewId(1), 5).unwrap();
+
+        fake_server.join().unwrap();
     }
 
     /// Handshakes a fake server that then issues one `ServerRequest::Prompt`

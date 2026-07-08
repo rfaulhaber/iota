@@ -722,16 +722,41 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     v1 gaps: TUI modal prompt + real layouts (Phase 5); OSC 52 read;
     request timeouts; the demoted-command attribution gap (async server
     loop owns it).
-39. NEXT: *Phase 5 — terminal client depth.* The minimal TUI (D-10) becomes
-    the daily driver: client-driven viewport/scrolling, splits + real
-    =LayoutUpdate= (window management policy in Lua), bracketed paste, the
-    TUI modal prompt, wide-grapheme cursor columns — and the *release
-    default keymap* (step 33: the neutral CUA/nano/vscode-style base package,
-    replacing the vim dev fallback as the no-config default). Phase 5 ends at
-    the *protocol freeze* risk checkpoint (golden corpus is now
-    full-catalog, ready to arm). The async server loop (background-domain
-    parsing, effect attribution) remains the standing cross-cutting refactor
-    to schedule against Phase 5/6 needs.
+39. [DONE 2026-07-08] viewport & scrolling (Slice G-1, first Phase 5 slice;
+    design: =docs/tui.md= — which now carries the full *Phase 5 G-series
+    slice plan* — decisions G1-1..G1-5). Long files became editable.
+    *Follow-caret is a server-side render clamp gated on caret movement*
+    (G1-1): =RenderState= remembers the last-rendered caret; the clamp fires
+    only when the caret moved *and* left the window, which is exactly what
+    lets a mouse-wheel *peek* (G1-4: TUI wheel → =ViewportMoved=, ±3 lines)
+    survive its own render and every mirror broadcast, while the next caret
+    motion snaps the viewport back — no notification-kind plumbing, correct
+    on every render path by construction. *The view carries its viewport
+    height* (G1-2: =View::viewport_height=, last-writer-wins from
+    =Resize=/=Hello=/=AttachView= — the F-3 shared-scroll rule extended to
+    the height that scroll math uses; Lua reads =view:viewport()=). *Page
+    motions are package policy over the D-7 closure-motion seam* (G1-3):
+    vim =C-f=/=C-b= (count × page) and =C-d=/=C-u= (half page), base
+    =PageUp=/=PageDown= — and =d C-f= composes with operators for free,
+    pinned by a test. *The TUI reports its size* (G1-5), fixing the live
+    always-24-rows bug (it had never sent =Resize=; every terminal rendered
+    24 rows). 18 new tests (609 total); boundary/clippy/fmt clean. Live
+    smoke in a 40×100 pty: first paint filled 39 rows; three =C-f= landed
+    the caret at line 117 with 118 at the bottom edge; injected SGR wheel
+    events peeked in 3-line steps and one =l= snapped back; clean teardown.
+    v1 gaps: =scrolloff= setting, vim wheel-drags-caret policy, the
+    =ViewDelta.scroll= reveal optimization (G-5 profiling), horizontal
+    scroll.
+40. NEXT: *Slice G-2 — the release default keymap* (decision #33): a
+    neutral, modeless CUA/nano/vscode-style base package — =C-s= save,
+    =C-c=/=C-x=/=C-v= through the system clipboard (F-5), shift-arrow
+    selections (C-3a), =C-o= open via prompt (F-5), =C-q= quit (F-4),
+    =C-z=/=C-y= undo/redo — made the no-config default, with vim demoted to
+    =require("vim")= (kept as a first-class package, not the fallback).
+    Then G-3 splits/windows (needs its own design section), G-4 input/render
+    polish, G-5 dogfooding + the protocol freeze. The async server loop
+    (background parsing, effect attribution) remains the standing
+    cross-cutting refactor.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

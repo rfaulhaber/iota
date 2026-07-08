@@ -95,6 +95,40 @@ unit-testable seam. Live smoke: open a 200-line file in the real TUI at a
 real terminal size — type at the bottom and watch it follow, `C-f` through
 the file, wheel-peek up and press `l` to snap back.
 
+### As-built (2026-07-08)
+
+Shipped as designed. `RenderState` carries the last-rendered primary caret
+(`Option<(line, column)>`); the clamp sits between the viewport read and the
+snapshot decision in `render()`, so a clamped render is a snapshot by
+construction. `render()`/`snapshot()` dropped their height parameter for
+`view.viewport_height()`, stamped from `Resize`/`Hello`/`AttachView`
+(last-writer-wins). The vim page motions reused the D-7 closure-motion seam
+exactly (`page_motion(view, down, half)` closing over `ctx.view`), and the
+composition bet paid off measurably: `d C-f` deletes a full page with zero
+engine changes, pinned by a test. Base `PageUp`/`PageDown` loop the existing
+single-line move — base has no operators to compose with, so the closure
+machinery would be dead weight there. The TUI gained `report_resize`
+(startup + `Event::Resize`, height−1 for the status row, and no paired
+`tick()` when the guard skips the send — blocking for a render the server
+was never asked for would hang the loop) and a `mouse.rs` twin of `key.rs`
+for wheel translation. `Client` gained `resize`/`viewport_moved` helpers.
+18 new tests (609 total); boundary/clippy/fmt clean.
+
+Live smoke in a real 40×100 pty: the first paint filled 39 text rows (the
+pre-G-1 code stopped at 24 on any terminal — the always-24-rows bug, fixed);
+three `C-f` presses landed the caret at line 117 with line 118 painted at
+the bottom edge; two injected SGR wheel events peeked the viewport in
+3-line steps (row 1 showing line 4, then 7 — ratatui cell-diffing repainted
+exactly one digit per row per step); a single `l` snapped the viewport back
+to line 1; teardown disabled all five mouse modes and exited 0.
+
+### Deferred (G-1 gaps)
+
+`scrolloff` as a real setting read on the render path; vim's
+drag-the-caret-along wheel semantics (package policy over `ViewportMoved`);
+the `ViewDelta.scroll` reveal-only-new-lines optimization (G-5 profiling);
+horizontal scroll; count-driven `C-d`/`C-u` scroll-size statefulness.
+
 ## Why now, and why not Phase 4 first
 
 Everything between the walking skeleton and a usable editor is the *client*. The

@@ -13,7 +13,7 @@
 //! layer keeps its own app-data state beside the editor's, so borrows are
 //! scoped per phase instead of held across the whole render.
 
-use iota_core::buffer::Buffer;
+use iota_core::buffer::{Buffer, BufferId};
 use iota_core::editor::Editor;
 use iota_core::view::{View, ViewId as CoreViewId};
 use iota_lua::highlight::{self, LineSpan, StyleDef};
@@ -32,6 +32,11 @@ pub(crate) struct RenderState {
     pub(crate) top_line: u64,
     pub(crate) height: u64,
     pub(crate) version: u64,
+    /// The primary caret (line, column) this view last rendered. The G1-1
+    /// follow-caret clamp fires only when the caret *moved* since then, so a
+    /// wheel peek (G1-4) that leaves the caret alone is not snapped back on the
+    /// next render. `None` when no caret could be resolved.
+    pub(crate) caret: Option<(u64, u64)>,
 }
 
 /// One render message: a full snapshot or a damaged-line delta.
@@ -48,22 +53,48 @@ pub(crate) fn render(
     lua: &Lua,
     core_view: CoreViewId,
     wire_view: WireViewId,
-    height: u64,
     last: Option<RenderState>,
 ) -> Option<(Render, RenderState)> {
-    let (buffer_id, top_line, version, mut damage) = {
+    let (buffer_id, mut top_line, height, version, caret, mut damage) = {
         let mut editor = lua.app_data_mut::<Editor>()?;
         let view = editor.view(core_view)?;
         let buffer_id = view.buffer_id();
+        // G1-2/G1-5: the view carries its own height (last focuser/resizer
+        // wins), read here in place of the per-connection height.
+        let height = view.viewport_height() as u64;
         let scroll_top = view.scroll_top();
-        let top_line = editor
-            .buffer(buffer_id)?
-            .byte_to_line(scroll_top)
-            .unwrap_or(0) as u64;
-        let version = editor.buffer(buffer_id)?.version();
+        let (top_line, version, caret) = {
+            let buffer = editor.buffer(buffer_id)?;
+            (
+                buffer.byte_to_line(scroll_top).unwrap_or(0) as u64,
+                buffer.version(),
+                primary_caret(view, buffer),
+            )
+        };
         let damage = editor.buffer_mut(buffer_id)?.take_damage();
-        (buffer_id, top_line, version, damage)
+        (buffer_id, top_line, height, version, caret, damage)
     };
+
+    // G1-1: follow the caret. When the primary caret *moved* since this view's
+    // last render and now lies outside `[top_line, top_line + height)`, scroll
+    // the minimal distance to reveal it (above → caret at the top row; below →
+    // at the bottom row) and render from the corrected top. The caret-moved
+    // gate is the crux: an unconditional clamp would snap a wheel peek (G1-4)
+    // back on the very next render — the mirror broadcast included — before it
+    // was ever seen. This runs before the viewport-changed test below, so a
+    // clamped render naturally re-snapshots.
+    if let (Some(prev), Some((caret_line, _))) = (last, caret)
+        && prev.caret != caret
+        && (caret_line < top_line || caret_line >= top_line + height)
+    {
+        top_line = if caret_line < top_line {
+            caret_line
+        } else {
+            caret_line - (height - 1)
+        };
+        set_scroll_line(lua, core_view, buffer_id, top_line);
+    }
+
     // Sync the syntax tree and fold in lines whose highlighting changed
     // without a text edit (attach repaint, cross-line reparse effects).
     damage.merge(&highlight::refresh(lua, buffer_id, &damage));
@@ -72,6 +103,7 @@ pub(crate) fn render(
         top_line,
         height,
         version,
+        caret,
     };
     // Snapshot on a viewport change (resize / scroll) or — the multi-client
     // observer case (P4-10) — when the buffer advanced but a sibling view already
@@ -80,7 +112,7 @@ pub(crate) fn render(
     let stale_without_damage = damage.is_empty() && last.is_some_and(|l| l.version != version);
     if viewport_changed || stale_without_damage {
         return Some((
-            Render::Snapshot(snapshot(lua, core_view, wire_view, height)?),
+            Render::Snapshot(snapshot(lua, core_view, wire_view)?),
             state,
         ));
     }
@@ -156,15 +188,16 @@ pub(crate) fn snapshot(
     lua: &Lua,
     core_view: CoreViewId,
     wire_view: WireViewId,
-    height: u64,
 ) -> Option<ViewSnapshot> {
     let (buffer_id, top_line, indices, version) = {
         let editor = lua.app_data_ref::<Editor>()?;
         let view = editor.view(core_view)?;
         let buffer_id = view.buffer_id();
+        // G1-2: the viewport spans the view's own height from its scroll top.
+        let height = view.viewport_height();
         let buffer = editor.buffer(buffer_id)?;
         let top_line = buffer.byte_to_line(view.scroll_top()).unwrap_or(0);
-        let end = (top_line + height as usize).min(buffer.len_lines());
+        let end = (top_line + height).min(buffer.len_lines());
         let indices: Vec<usize> = (top_line..end).collect();
         (buffer_id, top_line, indices, buffer.version())
     };
@@ -255,6 +288,34 @@ fn try_styled_spans(text: &str, spans: &[LineSpan]) -> Option<Vec<StyledSpan>> {
     }
     push(at..text.len(), 0)?;
     Some(out)
+}
+
+/// The primary caret's (line, column) for the G1-1 move gate, derived the same
+/// way [`cursor_markers`] builds a [`CursorMarker`] — column as a scalar count
+/// for now. `None` when the cursor cannot be resolved against the buffer.
+fn primary_caret(view: &View, buffer: &Buffer) -> Option<(u64, u64)> {
+    let head = view.primary().head_offset(buffer)?;
+    let (line, _) = buffer.byte_to_line_col(head).ok()?;
+    let line_start = buffer.line_to_byte(line).ok()?;
+    let column = buffer.slice(line_start, head).ok()?.chars().count() as u64;
+    Some((line as u64, column))
+}
+
+/// Move `core`'s scroll top to the byte offset of `line` (the G1-1 clamp),
+/// using the same line→byte conversion `ViewportMoved` performs.
+fn set_scroll_line(lua: &Lua, core: CoreViewId, buffer_id: BufferId, line: u64) {
+    let Some(mut editor) = lua.app_data_mut::<Editor>() else {
+        return;
+    };
+    let Some(offset) = editor
+        .buffer(buffer_id)
+        .and_then(|buffer| buffer.line_to_byte(line as usize).ok())
+    else {
+        return;
+    };
+    if let Some(view) = editor.view_mut(core) {
+        view.set_scroll_top(offset);
+    }
 }
 
 fn cursor_markers(view: &View, buffer: &Buffer) -> Vec<CursorMarker> {

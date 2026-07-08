@@ -8,6 +8,7 @@
 
 mod cursor_style;
 mod key;
+mod mouse;
 mod osc52;
 mod render;
 
@@ -17,7 +18,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crossterm::cursor::SetCursorStyle;
-use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -55,6 +58,14 @@ fn event_loop(terminal: &mut Term, client: &mut Client) -> io::Result<()> {
     // disabled by terminals, and the modal prompt UI is a Phase 5 gap — both
     // fall through to `Client`'s decline default.
 
+    // G1-5: the server renders at a default 24-row height until told
+    // otherwise, so a taller/shorter terminal is clipped or wasted from the
+    // very first paint unless the real size is reported before it.
+    let (width, height) = crossterm::terminal::size()?;
+    if !report_resize(client, width, height) {
+        return Ok(());
+    }
+
     let mut applied_cursor_style: Option<CursorStyle> = None;
 
     loop {
@@ -78,8 +89,31 @@ fn event_loop(terminal: &mut Term, client: &mut Client) -> io::Result<()> {
                         }
                     }
                 }
-                // The next draw re-reads the terminal size; nothing else to do.
-                Event::Resize(_, _) => {}
+                // G1-5: mirror the new size to the server so `View::viewport_height`
+                // (and the F-5 layout window) tracks the terminal instead of
+                // staying pinned at whatever was last reported.
+                Event::Resize(width, height) => {
+                    if !report_resize(client, width, height) {
+                        break;
+                    }
+                }
+                Event::Mouse(mouse) => {
+                    if let Some(direction) = mouse::wheel_direction(mouse.kind) {
+                        // G1-4: a wheel scroll is a peek, not a caret motion —
+                        // move the focused view's viewport only; the server's
+                        // caret-moved gate (G1-1) leaves it alone until the
+                        // next caret motion snaps it back.
+                        let target = client.primary_view().map(|(view, state)| {
+                            (view, mouse::wheel_target(state.top_line, direction))
+                        });
+                        if let Some((view, top_line)) = target
+                            && (client.viewport_moved(view, top_line).is_err()
+                                || client.tick().is_err())
+                        {
+                            break;
+                        }
+                    }
+                }
                 _ => {}
             }
         } else if client.drain().is_err() {
@@ -103,6 +137,25 @@ fn event_loop(terminal: &mut Term, client: &mut Client) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Forward the client's drawable area and block for the resulting render
+/// (G1-5). `height` drops one row for the status line — client chrome the
+/// server never lays buffer text into. Guarded at `height >= 2` so a
+/// terminal too short for a text row plus a status row sends nothing rather
+/// than an underflowed size; in that case there is no notification and thus
+/// no render coming, so the paired `tick()` is skipped too (it would
+/// otherwise block forever). Returns `false` on a transport failure, the
+/// caller's signal to stop the loop.
+fn report_resize(client: &mut Client, width: u16, height: u16) -> bool {
+    if height < 2 {
+        return true;
+    }
+    let text_height = height - 1;
+    client
+        .resize(u32::from(width), u32::from(text_height))
+        .is_ok()
+        && client.tick().is_ok()
 }
 
 /// Register the OSC 52 clipboard-write handler (P4-23). The write goes
@@ -144,12 +197,15 @@ fn apply_cursor_style(
 fn setup() -> io::Result<Term> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    // EnableMouseCapture (G1-4) turns on wheel reporting; it must be undone on
+    // every exit path or the shell inherits a terminal still sending mouse
+    // escape sequences.
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
 
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
         default_hook(info);
     }));
 
@@ -160,10 +216,12 @@ fn restore(terminal: &mut Term) -> io::Result<()> {
     disable_raw_mode()?;
     // Restore the terminal's own cursor shape (P4-25) alongside the rest of
     // the teardown — otherwise a session left in `bar` (e.g. mid-insert)
-    // would leak that shape into the shell prompt after exit.
+    // would leak that shape into the shell prompt after exit. Undoing mouse
+    // capture (G1-4) belongs here too, mirroring the panic-hook path.
     execute!(
         terminal.backend_mut(),
         SetCursorStyle::DefaultUserShape,
+        DisableMouseCapture,
         LeaveAlternateScreen
     )?;
     terminal.show_cursor()

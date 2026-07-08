@@ -426,6 +426,24 @@ impl UserData for ViewHandle {
             },
         );
 
+        // The viewport shape (G1-2): 0-based top line (derived from
+        // `scroll_top`, the same conversion the render path uses) and the
+        // view's row count. Page motions and any package's paging policy are
+        // built from this. No setter — scroll intent flows through motions
+        // (the G1-1 follow-caret clamp moves `scroll_top` at render time) or
+        // `ViewportMoved`, never a direct Lua write.
+        methods.add_method("viewport", |lua, this, ()| {
+            Self::with_editor(lua, |editor| {
+                let view = editor.view(this.id).ok_or_else(view_closed)?;
+                let buffer = editor.buffer(view.buffer_id()).ok_or_else(view_closed)?;
+                let top_line = buffer.byte_to_line(view.scroll_top()).unwrap_or(0);
+                let out = lua.create_table()?;
+                out.set("top_line", top_line)?;
+                out.set("height", view.viewport_height())?;
+                Ok(out)
+            })
+        });
+
         methods.add_method("move", |lua, this, direction: String| {
             let motion = Motion::parse(&direction)
                 .ok_or_else(|| mlua::Error::external(format!("unknown motion: {direction}")))?;

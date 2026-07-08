@@ -1044,6 +1044,9 @@ fn handle_request(
             let wire_view = conn.register_view(core_view);
             conn.focused = Some(wire_view);
             conn.own_view = Some(wire_view);
+            // G1-2: the focuser stamps its size on the view (last writer wins);
+            // before any `Resize`, this is the default height.
+            set_view_height(runtime, core_view, conn.height);
 
             transport.send(FromServer::Response {
                 id,
@@ -1083,6 +1086,9 @@ fn handle_request(
             };
             let wire_view = conn.register_view(core_view);
             conn.focused = Some(wire_view);
+            // G1-2: the mirroring client sizes the shared view too (last writer
+            // wins — mirrors at different terminal sizes resolve to the latest).
+            set_view_height(runtime, core_view, conn.height);
             transport.send(FromServer::Response {
                 id,
                 result: Ok(ServerResponse::AttachView { view: wire_view }),
@@ -1168,6 +1174,9 @@ fn handle_notification(
         ClientNotification::Resize { width, height } => {
             conn.height = u64::from(height).max(1);
             conn.width = u64::from(width).max(1);
+            // G1-2/G1-5: the resize sizes the focused view (the clamp and page
+            // motions read the view's height), last writer wins.
+            set_view_height(runtime, core_view, conn.height);
             // P4-26: the drawable area changed, so the layout does — emit it
             // before the after-input render (which stays the sync point).
             if let Some(layout) = layout_notification(conn) {
@@ -1232,6 +1241,18 @@ fn execute_command(
     Ok(())
 }
 
+/// Stamp `height` onto `core`'s viewport height (G1-2): the render clamp and
+/// page motions read the view's own height, and whoever last focuses or resizes
+/// it wins (mirrors at different terminal sizes: last `Resize` wins, the rule
+/// scroll already follows).
+fn set_view_height(runtime: &LuaRuntime, core: CoreViewId, height: u64) {
+    if let Some(mut editor) = runtime.lua().app_data_mut::<Editor>()
+        && let Some(view) = editor.view_mut(core)
+    {
+        view.set_viewport_height(height as usize);
+    }
+}
+
 fn set_scroll(runtime: &LuaRuntime, core: CoreViewId, top_line: u64) {
     let Some(mut editor) = runtime.lua().app_data_mut::<Editor>() else {
         return;
@@ -1262,7 +1283,6 @@ fn render_focused(
         runtime.lua(),
         core_view,
         wire_view,
-        conn.height,
         conn.last_render.get(&wire_view).copied(),
     );
     let Some((message, state)) = rendered else {
@@ -2891,6 +2911,255 @@ mod tests {
         assert_eq!(
             text_a, text_b,
             "both clients converge on the same buffer text"
+        );
+
+        drop(client_a);
+        drop(client_b);
+        handle.join().unwrap().unwrap();
+    }
+
+    // ── Slice G-1: viewport & scrolling ───────────────────────────────────
+
+    /// One arrow-`Down` key notification (base moves the caret down a line).
+    fn down_key() -> FromClient {
+        FromClient::Notification(ClientNotification::Key(KeyEvent::new(
+            KeyCode::Down,
+            Modifiers::NONE,
+        )))
+    }
+
+    /// One arrow-`Up` key notification.
+    fn up_key() -> FromClient {
+        FromClient::Notification(ClientNotification::Key(KeyEvent::new(
+            KeyCode::Up,
+            Modifiers::NONE,
+        )))
+    }
+
+    /// One `Enter` key notification (base inserts a newline).
+    fn cr_key() -> FromClient {
+        FromClient::Notification(ClientNotification::Key(KeyEvent::new(
+            KeyCode::Enter,
+            Modifiers::NONE,
+        )))
+    }
+
+    /// Block until the next render (snapshot or delta), discarding any other
+    /// notifications in between; every input yields exactly one render.
+    fn recv_render(client: &iota_protocol::ClientTransport) -> FromServer {
+        loop {
+            let msg = client.recv().unwrap();
+            if render_parts(&msg).is_some() {
+                return msg;
+            }
+        }
+    }
+
+    /// The `top_line` of a render message when it is a snapshot; `None` for a
+    /// delta or anything else (only snapshots carry the viewport origin).
+    fn snapshot_top_line(message: &FromServer) -> Option<u64> {
+        match message {
+            FromServer::Notification(ServerNotification::ViewSnapshot(snap)) => Some(snap.top_line),
+            _ => None,
+        }
+    }
+
+    /// Load `n` numbered lines into the focused view and return the caret to the
+    /// top (line 0, top_line 0), draining every render the process emits.
+    fn load_and_top(client: &iota_protocol::ClientTransport, n: usize) {
+        let text = (0..n)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        client
+            .send(FromClient::Notification(ClientNotification::TextInput {
+                text,
+            }))
+            .unwrap();
+        recv_render(client);
+        // The load parks the caret on the last line (past the window, so it
+        // scrolled); walk it back to line 0 with existing arrow motions.
+        for _ in 0..(n + 5) {
+            client.send(up_key()).unwrap();
+            recv_render(client);
+        }
+    }
+
+    #[test]
+    fn caret_past_bottom_scrolls_the_view() {
+        // G1-1: driving the caret below the last visible row scrolls the view so
+        // it reappears at the bottom row — a snapshot with the corrected top.
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+        load_and_top(&client, 40);
+
+        // From line 0, 30 downs reach line 30; the default 24-row window then
+        // shows lines 7..=30, so the clamp settles top_line at 30 - 23 = 7.
+        let mut last = None;
+        for _ in 0..30 {
+            client.send(down_key()).unwrap();
+            last = Some(recv_render(&client));
+        }
+        assert_eq!(
+            snapshot_top_line(&last.unwrap()),
+            Some(7),
+            "the caret past the bottom scrolls to reveal it at the last row",
+        );
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn typing_at_the_bottom_row_scrolls_by_one() {
+        // G1-1: a caret sitting on the last visible row, pushed one line past it,
+        // advances the viewport by exactly one line.
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+
+        // 23 newlines put the caret on line 23 — the last visible row of the
+        // default 24-row window — with top_line still 0.
+        client
+            .send(FromClient::Notification(ClientNotification::TextInput {
+                text: "\n".repeat(23),
+            }))
+            .unwrap();
+        recv_render(&client);
+
+        // A newline at the bottom moves the caret to line 24, one past the
+        // window, so the view scrolls from top_line 0 to 1.
+        client.send(cr_key()).unwrap();
+        assert_eq!(
+            snapshot_top_line(&recv_render(&client)),
+            Some(1),
+            "typing past the bottom row advances the viewport by one",
+        );
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn wheel_peek_survives_and_caret_snaps_back() {
+        // G1-4: a `ViewportMoved` (wheel) peek leaves the caret alone, so the
+        // caret-moved gate (G1-1) does not snap it back — the peeked top holds.
+        // The next caret motion then trips the clamp and pulls the view back.
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+        load_and_top(&client, 40);
+
+        // Peek to line 10 with the caret still at line 0: the render honors the
+        // peeked top (no snap-back), because the caret did not move.
+        client
+            .send(FromClient::Notification(
+                ClientNotification::ViewportMoved {
+                    view: iota_protocol::ViewId(0),
+                    top_line: 10,
+                },
+            ))
+            .unwrap();
+        assert_eq!(
+            snapshot_top_line(&recv_render(&client)),
+            Some(10),
+            "a wheel peek with an unmoved caret is not snapped back",
+        );
+
+        // One caret move now trips the clamp: the caret (line 1) is above the
+        // peeked window, so the view snaps to put it at the top.
+        client.send(down_key()).unwrap();
+        assert_eq!(
+            snapshot_top_line(&recv_render(&client)),
+            Some(1),
+            "the next caret motion snaps the viewport back to the caret",
+        );
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn resize_updates_the_view_height() {
+        // G1-2/G1-5: a `Resize` restamps the view height, and the clamp math then
+        // uses the new height — a 10-row window puts a caret on line 15 at the
+        // bottom, so top_line = 15 - 9 = 6.
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+        load_and_top(&client, 30);
+
+        client
+            .send(FromClient::Notification(ClientNotification::Resize {
+                width: 80,
+                height: 10,
+            }))
+            .unwrap();
+        recv_render(&client); // the resize's forced snapshot (top_line still 0)
+
+        let mut last = None;
+        for _ in 0..15 {
+            client.send(down_key()).unwrap();
+            last = Some(recv_render(&client));
+        }
+        assert_eq!(
+            snapshot_top_line(&last.unwrap()),
+            Some(6),
+            "the clamp uses the resized 10-row height (15 - 9 = 6)",
+        );
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn mirror_shares_the_scroll() {
+        // G1-1 + F-3: scroll is shared view state, so a client that mirrors A's
+        // view sees A's scroll — B's attach snapshot carries the top A scrolled
+        // to. A scrolls first (before B connects) to keep the sequence tight.
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            Server::new().unwrap().serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        load_and_top(&client_a, 40);
+
+        // A drives its caret past the bottom; the shared view scrolls to top 7.
+        for _ in 0..30 {
+            client_a.send(down_key()).unwrap();
+            recv_render(&client_a);
+        }
+
+        // B connects and mirrors A's primary view; its first render of the
+        // shared view must carry the same scroll top.
+        hello(&client_b);
+        client_b
+            .send(FromClient::Request {
+                id: RequestId(1),
+                request: ClientRequest::AttachView {
+                    view: iota_protocol::ViewId(0),
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            snapshot_top_line(&recv_render(&client_b)),
+            Some(7),
+            "the mirror shares the scrolled view's top_line",
         );
 
         drop(client_a);

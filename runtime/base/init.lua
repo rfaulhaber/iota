@@ -71,6 +71,17 @@ iota.keymap.base["<up>"]    = { run = function(ctx) ctx.view:move("up") end }
 iota.keymap.base["<down>"]  = { run = function(ctx) ctx.view:move("down") end }
 iota.keymap.base["<home>"]  = { run = function(ctx) ctx.view:move("line_start") end }
 iota.keymap.base["<end>"]   = { run = function(ctx) ctx.view:move("line_end") end }
+-- Page motions (G1-3): a full page is the view's row count, applied through
+-- the same single-line `view:move` primitive as the arrow keys (repeated,
+-- like a counted `<down>`) rather than a new engine seam — base has no
+-- operator/motion framework to compose with, so there is nothing to gain
+-- from the closure-motion seam the vim package's C-f/C-b/C-d/C-u use.
+iota.keymap.base["<pagedown>"] = { run = function(ctx)
+  for _ = 1, ctx.view:viewport().height do ctx.view:move("down") end
+end }
+iota.keymap.base["<pageup>"] = { run = function(ctx)
+  for _ = 1, ctx.view:viewport().height do ctx.view:move("up") end
+end }
 iota.keymap.base["C-s"]     = { run = "save" }
 -- CUA-style undo/redo: paradigm-neutral defaults a package may rebind.
 iota.keymap.base["C-z"]     = { run = function(ctx) ctx.view:undo() end }

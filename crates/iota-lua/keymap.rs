@@ -4039,4 +4039,122 @@ mod tests {
             "expected a File: prompt"
         );
     }
+
+    // ── Viewport & scrolling (Slice G-1) ──────────────────────────────
+
+    /// "l1\nl2\n...\nl100" — 100 lines, no trailing newline.
+    fn hundred_lines() -> String {
+        (1..=100)
+            .map(|n| format!("l{n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The primary cursor's 0-based line, via the buffer directly (not
+    /// through Lua) so the assertion doesn't depend on the seam under test.
+    fn caret_line(rt: &LuaRuntime, v: ViewId) -> usize {
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let view = editor.view(v).unwrap();
+        let buffer = editor.buffer(view.buffer_id()).unwrap();
+        let head = view.primary().head_offset(buffer).unwrap();
+        buffer.byte_to_line(head).unwrap()
+    }
+
+    /// Collapse the primary (only) cursor to byte offset 0, bypassing the
+    /// keymap so tests start from a known caret position without depending
+    /// on a `gg`-equivalent motion this slice doesn't add.
+    fn move_to_start(rt: &LuaRuntime, v: ViewId) {
+        let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+        let (view, buffer) = editor.view_and_buffer_mut(v).unwrap();
+        view.primary().move_to(buffer, 0).unwrap();
+    }
+
+    #[tokio::test]
+    async fn view_viewport_reports_top_line_and_height_on_a_fresh_view() {
+        let (rt, _d, _r, v) = setup();
+        rt.lua()
+            .globals()
+            .set("TEST_VIEW", crate::view::ViewHandle::new(v))
+            .unwrap();
+        let (top_line, height) = rt
+            .eval::<(u64, u64)>("local vp = TEST_VIEW:viewport(); return vp.top_line, vp.height")
+            .unwrap();
+        assert_eq!((top_line, height), (0, 24));
+    }
+
+    #[tokio::test]
+    async fn vim_ctrl_f_pages_the_caret_down_by_the_viewport_height() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, &hundred_lines()).unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "C-f");
+        assert_eq!(caret_line(&rt, v), 24);
+    }
+
+    #[tokio::test]
+    async fn vim_counted_ctrl_f_pages_by_multiple_heights() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, &hundred_lines()).unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        // 3 C-f: count = pages (G1-3), so three page-heights down.
+        key(&mut r, &rt, &mut d, v, "3");
+        key(&mut r, &rt, &mut d, v, "C-f");
+        assert_eq!(caret_line(&rt, v), 72);
+    }
+
+    #[tokio::test]
+    async fn vim_ctrl_d_pages_the_caret_by_half_the_viewport_height() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, &hundred_lines()).unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "C-d");
+        assert_eq!(caret_line(&rt, v), 12);
+    }
+
+    #[tokio::test]
+    async fn vim_ctrl_b_and_ctrl_u_page_the_caret_back_up() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, &hundred_lines()).unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "C-f"); // line 24
+        key(&mut r, &rt, &mut d, v, "C-b"); // full page back up
+        assert_eq!(caret_line(&rt, v), 0);
+        key(&mut r, &rt, &mut d, v, "C-d"); // line 12
+        key(&mut r, &rt, &mut d, v, "C-u"); // half page back up
+        assert_eq!(caret_line(&rt, v), 0);
+    }
+
+    #[tokio::test]
+    async fn vim_d_ctrl_f_deletes_a_full_pages_span() {
+        // Page motions are plain motion closures over the view (G1-3), so an
+        // operator composes with them for free through the existing
+        // operator-pending seam — no page-specific plumbing.
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, &hundred_lines()).unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "C-f");
+        let expected = (25..=100)
+            .map(|n| format!("l{n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(view_text(&rt, v), expected);
+    }
+
+    #[tokio::test]
+    async fn base_pagedown_and_pageup_move_the_caret_by_the_viewport_height() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, v, &hundred_lines()).unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "<pagedown>");
+        assert_eq!(caret_line(&rt, v), 24);
+        key(&mut r, &rt, &mut d, v, "<pageup>");
+        assert_eq!(caret_line(&rt, v), 0);
+    }
 }

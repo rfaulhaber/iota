@@ -276,6 +276,36 @@ local function row_pos(buf, line, col)
   return pos
 end
 
+-- ── Page motions (G1-2/G1-3) ─────────────────────────────────────────────
+-- `C-f`/`C-b`/`C-d`/`C-u` scroll by the view's height, which motions can't see
+-- on their own signature (`buf, head, count`) — so these close over `ctx.view`
+-- at bind time (the D-7 find-char seam) to read `view:viewport().height`.
+-- That makes them ordinary motion closures, so they compose with operators
+-- and visual selections through the neutral machinery above with no
+-- find-specific (or page-specific) plumbing. Byte-column clamped like the
+-- Rust vertical motions (`view.rs`'s `vertical`), reusing `row_pos`.
+
+-- Step `lines` rows up/down from `head`, holding the byte column steady;
+-- clamps to the first/last line rather than erroring off either end.
+local function vertical_n(buf, head, lines, down)
+  local line, col = buf:byte_to_line_col(head)
+  local last = buf:len_lines() - 1
+  local target = down and math.min(line + lines, last) or math.max(line - lines, 0)
+  return row_pos(buf, target, col)
+end
+
+-- A page-motion closure for one of the four keys. Full pages (`half = false`)
+-- scale with `count` (vim: count = number of pages, e.g. `3 C-f`); half pages
+-- ignore it — vim's "count sets the scroll size" statefulness is deferred
+-- past v1 (G1-3).
+local function page_motion(view, down, half)
+  return function(buf, head, count)
+    local height = view:viewport().height
+    local lines = half and math.max(height // 2, 1) or height * count
+    return vertical_n(buf, head, lines, down), false
+  end
+end
+
 -- Paste a block-shaped register (keymap §9.3): slot j lands at (caret line +
 -- j, the caret's byte column clamped to that row) — each caret spawns the
 -- whole rectangle. Rows past end-of-buffer are appended as one newline-joined
@@ -1013,6 +1043,11 @@ iota.state.define("normal", {
     ["e"] = { run = function(ctx) iota.op.move(ctx, "e") end },
     ["]"] = { ["f"] = { run = function(ctx) iota.op.move(ctx, "]f") end } },
     ["["] = { ["f"] = { run = function(ctx) iota.op.move(ctx, "[f") end } },
+    -- Page motions (G1-3): full page / half page, up/down.
+    ["C-f"] = { run = function(ctx) iota.op.move(ctx, page_motion(ctx.view, true, false)) end },
+    ["C-b"] = { run = function(ctx) iota.op.move(ctx, page_motion(ctx.view, false, false)) end },
+    ["C-d"] = { run = function(ctx) iota.op.move(ctx, page_motion(ctx.view, true, true)) end },
+    ["C-u"] = { run = function(ctx) iota.op.move(ctx, page_motion(ctx.view, false, true)) end },
     ["v"] = { run = function(ctx)
       -- Vim's visual is inclusive of the char under the cursor: grow each head
       -- one boundary forward so a bare `vd` deletes that char. Selections stay
@@ -1059,6 +1094,11 @@ iota.state.define("visual", {
     ["e"] = { run = function(ctx) iota.op.extend(ctx, "e") end },
     ["]"] = { ["f"] = { run = function(ctx) iota.op.extend(ctx, "]f") end } },
     ["["] = { ["f"] = { run = function(ctx) iota.op.extend(ctx, "[f") end } },
+    -- Page motions (G1-3): grow the selection a full/half page up/down.
+    ["C-f"] = { run = function(ctx) iota.op.extend(ctx, page_motion(ctx.view, true, false)) end },
+    ["C-b"] = { run = function(ctx) iota.op.extend(ctx, page_motion(ctx.view, false, false)) end },
+    ["C-d"] = { run = function(ctx) iota.op.extend(ctx, page_motion(ctx.view, true, true)) end },
+    ["C-u"] = { run = function(ctx) iota.op.extend(ctx, page_motion(ctx.view, false, true)) end },
     ["d"] = { run = function(ctx) rec_visual(ctx, "delete") end },
     ["c"] = { run = function(ctx) rec_visual(ctx, "change") end },
     ["y"] = { run = function(ctx) rec_visual(ctx, "yank") end },
@@ -1112,6 +1152,12 @@ iota.state.define("operator-pending", {
     ["y"] = { run = function(ctx) rec_linewise(ctx) end },
     ["]"] = { ["f"] = { run = function(ctx) rec_motion(ctx, "]f") end } },
     ["["] = { ["f"] = { run = function(ctx) rec_motion(ctx, "[f") end } },
+    -- Page motions (G1-3): fall out of the same motion seam, so `d C-f` etc.
+    -- compose for free — no page-specific operator plumbing.
+    ["C-f"] = { run = function(ctx) rec_motion(ctx, page_motion(ctx.view, true, false)) end },
+    ["C-b"] = { run = function(ctx) rec_motion(ctx, page_motion(ctx.view, false, false)) end },
+    ["C-d"] = { run = function(ctx) rec_motion(ctx, page_motion(ctx.view, true, true)) end },
+    ["C-u"] = { run = function(ctx) rec_motion(ctx, page_motion(ctx.view, false, true)) end },
     ["i"] = {
       ["w"] = { run = function(ctx) rec_textobject(ctx, "iw") end },
       ["f"] = { run = function(ctx) rec_textobject(ctx, "if") end },
