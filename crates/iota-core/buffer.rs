@@ -417,6 +417,33 @@ impl Buffer {
         Ok(byte)
     }
 
+    /// Convert a (line, col) pair to a byte offset, clamping instead of
+    /// failing on out-of-range input.
+    ///
+    /// `line` clamps to the last line and `col` (a char-scalar column, unlike
+    /// `line_col_to_byte`'s byte column) clamps to the line's content length
+    /// (excluding its line ending). Always returns a valid char boundary.
+    ///
+    /// Unlike `line_col_to_byte`, this never fails: it exists for gestures
+    /// like a mouse click, which name a position the user aimed at rather
+    /// than one a caller computed and should be trusted. `line_col_to_byte`
+    /// stays strict because an out-of-range position there is a programmer
+    /// error worth surfacing, not a UI event to accommodate.
+    pub fn position_to_offset(&self, line: usize, col: usize) -> usize {
+        let line_count = self.store.len_lines();
+        let line = line.min(line_count.saturating_sub(1));
+        let line_start = self.store.line_to_byte(line);
+        let content_len = self.store.line_content_len_bytes(line);
+        let text = self.store.line_text(line);
+        let content = &text[..content_len];
+        let consumed: usize = content
+            .char_indices()
+            .take(col)
+            .last()
+            .map_or(0, |(i, ch)| i + ch.len_utf8());
+        line_start + consumed
+    }
+
     /// Return the byte offset of the start of the given line.
     pub fn line_to_byte(&self, line_idx: usize) -> Result<usize> {
         let count = self.store.len_lines();
@@ -1181,6 +1208,53 @@ mod tests {
         let buf = Buffer::from("hello");
         let (line, col) = buf.byte_to_line_col(5).ok().unwrap(); // end of buffer
         assert_eq!(buf.line_col_to_byte(line, col).ok(), Some(5));
+    }
+
+    #[test]
+    fn position_to_offset_basic() {
+        let buf = Buffer::from("hello\nworld");
+        assert_eq!(buf.position_to_offset(0, 0), 0);
+        assert_eq!(buf.position_to_offset(0, 5), 5); // end of "hello"
+        assert_eq!(buf.position_to_offset(1, 0), 6);
+        assert_eq!(buf.position_to_offset(1, 5), 11); // end of "world"
+    }
+
+    #[test]
+    fn position_to_offset_clamps_line_past_eof() {
+        let buf = Buffer::from("hello\nworld");
+        // Line 100 doesn't exist; clamp to the last line (1, "world").
+        assert_eq!(buf.position_to_offset(100, 0), 6);
+        assert_eq!(buf.position_to_offset(100, 0), buf.position_to_offset(1, 0));
+    }
+
+    #[test]
+    fn position_to_offset_clamps_col_past_line_end() {
+        let buf = Buffer::from("hello\nworld");
+        // Col 100 on line 0 clamps to end-of-content (before the newline),
+        // not into the next line.
+        assert_eq!(buf.position_to_offset(0, 100), 5);
+    }
+
+    #[test]
+    fn position_to_offset_multibyte_lands_on_char_boundary() {
+        let buf = Buffer::from("h\u{e9}llo\n\u{65e5}\u{672c}\u{8a9e}");
+        // "héllo": h, é, l, l, o — col 2 is after 'é', a 2-byte codepoint.
+        assert_eq!(buf.position_to_offset(0, 2), 3);
+        // "日本語": each char is 3 bytes — col 2 is after the first two.
+        assert_eq!(
+            buf.position_to_offset(1, 2),
+            buf.line_to_byte(1).unwrap() + 6
+        );
+        // Every returned offset is a valid char boundary.
+        assert!(buf.char_at(buf.position_to_offset(0, 2)).is_ok());
+        assert!(buf.char_at(buf.position_to_offset(1, 2)).is_ok());
+    }
+
+    #[test]
+    fn position_to_offset_empty_buffer() {
+        let buf = Buffer::new();
+        assert_eq!(buf.position_to_offset(0, 0), 0);
+        assert_eq!(buf.position_to_offset(5, 5), 0);
     }
 
     // ── Position Conversion: edge cases ──────────────────────────────

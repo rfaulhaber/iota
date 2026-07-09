@@ -175,13 +175,67 @@ prompt; click in the other split window (focus + caret follow); wheel
 over the unfocused window scrolls it; line numbers and `~` visible;
 a `:cmd` error message clears after ~5 s.
 
+### As-built (2026-07-09)
+
+Shipped as designed; the eight decisions held without structural change.
+`MouseEvent` gained its `view` field (golden pin regenerated — the byte
+diff verified as exactly the one inserted field); `mouse-click` landed in
+`window.lua` beside the focus policy it shares; `position_to_offset`
+clamps in core with the char-walk arithmetic; the TUI grew `width.rs`
+(the display↔char column pair), the gutter in `render_text` +
+`cursor_position` over one shared `gutter_width`, `prompt.rs`
+(`PromptLine` + the crossterm modal loop), and the hover/click routing in
+`mouse.rs`. Crossterm 0.28 ships `bracketed-paste` in its default
+features, so paste needed no manifest change beyond `unicode-width`.
+The design's `observe() -> bool` message-timer sketch grew a `fired`
+latch (without it, polling past expiry re-fires before the caller's
+clear lands — pinned by test).
+
+Two defects caught after the chunks landed, both pinned:
+
+1. **The prompt's bare `Char` arm let chorded chars self-insert** —
+   `C-u`/`C-g` had guards but `C-a`/`M-x` fell through to "type the
+   letter". Caught in orchestrator integration review; the arm now
+   requires no CONTROL/ALT.
+2. **`viewport_rows` subtracted the window status row unconditionally — a
+   latent G-3 seam bug.** The G-3 correction taught the TUI that
+   one-window layouts draw no status row, but the server-side stamp kept
+   `height − 1` for every Lua-emitted layout, so a *collapsed* split
+   rendered one row short forever (never-split connections take a
+   different path and were unaffected). Invisible until G-4's `~` markers
+   painted the phantom row — the smoke caught it live. Both stamp sites
+   now key on the emitted window count, the same rule the TUI paints by.
+
+Also discovered live, deferred as dogfooding items (G-5): **vim sessions
+start in the core-default `insert` state** — the package defines `normal`
+but never overrides the first view's initial state, so `:sp` self-inserts
+until an `Esc`; a default-state override mechanism is the right fix. And
+the base `edit` command errors on nonexistent paths instead of opening an
+empty buffer, which makes the `C-o` prompt's most natural use (a new
+file) fail politely.
+
+52 new tests (690 total); boundary/clippy/fmt clean (plus `allow-invalid`
+on the tokio `clippy.toml` entries — a newer clippy warns when a
+disallowed type isn't reachable from a tokio-less crate). Live smoke
+(40×100 pty, both configs): cua — gutter + `~` on first paint, a CRLF
+paste landing as three clean lines in one frame, `C-o` echoing into the
+`File:` modal and its answer reaching the edit command, `C-q` teardown
+with paste/mouse modes disabled; vim — `ll` over `日本語` stepping the
+hardware cursor two cells per char, `:sp`, a click into the unfocused
+window swapping the reversed status label and parking the caret at the
+clicked cell, a wheel over the unfocused window scrolling it three lines
+while focus and caret held, `unknown command: zzz` erased after ~5 s of
+idle frames, `C-w q` collapsing to the full drawable height, `:q` exit 0.
+
 ### Deferred (G-4 gaps)
 
 Drag selections and ctrl-click cursor addition; middle-click paste;
 status-row clicks (focus or resize); a line-number toggle/relative
 numbers (wants settings on the wire); tab-width handling in display
 columns (tabs render as ratatui gives them, pre-existing); grapheme-exact
-columns in core (scalar approximation stands); prompt history/completion.
+columns in core (scalar approximation stands); prompt history/completion;
+vim's initial-state gap and `edit`-creates-new-files (both discovered in
+the G-4 smoke, queued for G-5 dogfooding — see as-built).
 
 ## Slice G-3: splits & windows
 
@@ -515,11 +569,19 @@ check (no `iota-core` dep). Playing with it is `cargo run` in a terminal.
 
 ## Deferred (v1 gaps)
 
-- Wide/zero-width graphemes in cursor-column math (assumes one cell per column).
-- Scrolling is whatever the server sends; no client-driven viewport, no
-  horizontal scroll, no line numbers / `~` past-EOF markers.
-- No splits/windows (single primary view), no mouse, no bracketed paste
-  (`send_text`), no `:q` (quit is TUI-local Ctrl-Q until a server lifecycle
-  command exists).
-- Stale `message` persists on the status line until the next status write (no
-  timed clear).
+The original D-10 gap list, since closed by the G-slices — kept as a map
+from gap to fix:
+
+- Wide/zero-width graphemes in cursor-column math → **closed, G4-2**
+  (client-side display columns over `unicode-width`).
+- No client-driven viewport / scrolling → **closed, G-1** (follow-caret
+  clamp, page motions, wheel peek); line numbers / `~` past-EOF markers →
+  **closed, G4-3**. Horizontal scroll remains open.
+- No splits/windows → **closed, G-3**; no mouse → **closed, G4-4/G4-6**
+  (click-to-caret, hover wheel); no bracketed paste → **closed, G4-1**;
+  no `:q` → **closed, F-4/G-2** (lifecycle commands; quit is a server
+  command in both packages).
+- Stale `message` persists → **closed, G4-8** (5 s client-side clear).
+
+Still open after G-4: horizontal scroll, plus the per-slice deferred
+lists above (§G-1, §G-3, §G-4 gaps).

@@ -15,13 +15,17 @@ path = "generational_box::GenerationalRefMut"
 reason = "Write should not be held over an await point"
 
 # Async locks - use message passing instead
+# allow-invalid: these paths are unreachable from crates that don't depend on
+# tokio (e.g. iota-protocol), and clippy warns on unresolvable entries.
 [[disallowed-types]]
 path = "tokio::sync::Mutex"
 reason = "async locks are forbidden - use channels/message passing instead"
+allow-invalid = true
 
 [[disallowed-types]]
 path = "tokio::sync::RwLock"
 reason = "async locks are forbidden - use channels/message passing instead"
+allow-invalid = true
 
 # Standard library sync types - use parking_lot instead
 [[disallowed-types]]

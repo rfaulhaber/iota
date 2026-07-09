@@ -12,6 +12,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
+use crate::width;
+
 /// Draw the client's current state. The status line shows `message` when set
 /// (errors), else `status` (mode indicator / `:` command line / command result).
 ///
@@ -175,7 +177,15 @@ pub fn draw_view(
 }
 
 /// Paint `view`'s buffer text into `text_area`, one row per screen line
-/// starting at `view.top_line`. Shared by the single-view fallback
+/// starting at `view.top_line`, behind a line-number gutter (G4-3). A row
+/// whose line is present in the cache gets its 1-based number, right-aligned
+/// and dimmed, plus one trailing pad column; a row absent from the cache is
+/// past the buffer's end — the server's snapshot sends a `LineUpdate` for
+/// every existing line in the viewport, including empty ones, so within the
+/// rendered viewport an absent row can only mean past-EOF — and gets a dim
+/// `~` at the gutter's left edge instead, with no text after it. A window too
+/// narrow for the gutter plus one text cell drops the gutter entirely rather
+/// than squeezing text into nothing. Shared by the single-view fallback
 /// (`draw_view`) and per-window painting (`draw_window`, G3-6) so both stay
 /// pixel-identical over the same inputs.
 fn render_text(
@@ -184,36 +194,107 @@ fn render_text(
     view: &ViewState,
     style_of: impl Fn(StyleId) -> ProtoStyle,
 ) {
+    let full_gutter = gutter_width(view, text_area.height);
+    let gutter = if text_area.width > full_gutter {
+        full_gutter
+    } else {
+        0
+    };
+
     let mut lines: Vec<Line> = Vec::with_capacity(text_area.height as usize);
     for row in 0..u64::from(text_area.height) {
         let index = view.top_line + row;
-        let spans = view
-            .lines
-            .get(&index)
-            .map(|spans| {
-                spans
+        let present = view.lines.get(&index);
+        let mut spans: Vec<Span> = Vec::new();
+        if gutter > 0 {
+            spans.push(gutter_span(index, present.is_some(), gutter));
+        }
+        if let Some(line_spans) = present {
+            spans.extend(
+                line_spans
                     .iter()
-                    .map(|span| Span::styled(span.text.clone(), to_ratatui(style_of(span.style))))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+                    .map(|span| Span::styled(span.text.clone(), to_ratatui(style_of(span.style)))),
+            );
+        }
         lines.push(Line::from(spans));
     }
     frame.render_widget(Paragraph::new(lines), text_area);
 }
 
-/// The screen position of the primary caret within `text_area`, or `None` when
-/// it is scrolled out of the vertical viewport. The column is clamped to the
-/// last cell so an over-long line cannot push the caret off-screen (v1 treats a
-/// grapheme-column as a display column — wide graphemes are a known gap).
+/// The gutter's width in cells (G4-3): a right-aligned 1-based line number
+/// plus one trailing pad column, floored at 4 (vim's `numberwidth=4` look).
+/// Widens only when the largest line number actually visible in
+/// `[top_line, top_line + text_height)` needs more digits than the floor
+/// allows; an empty range (nothing present, or zero height) keeps the floor.
+/// The one function both `render_text` and `cursor_position` call, so the
+/// gutter painted and the gutter the caret is offset by can never disagree
+/// (contract 5).
+pub(crate) fn gutter_width(view: &ViewState, text_height: u16) -> u16 {
+    let end = view.top_line.saturating_add(u64::from(text_height));
+    let last_present = view
+        .lines
+        .range(view.top_line..end)
+        .next_back()
+        .map(|(&line, _)| line);
+    match last_present {
+        Some(line) => (digit_count(line + 1) + 1).max(4),
+        None => 4,
+    }
+}
+
+/// The number of decimal digits in `n` (`n >= 1`: line numbers are 1-based).
+fn digit_count(mut n: u64) -> u16 {
+    let mut digits = 1u16;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+/// One gutter cell (G4-3): the 1-based line number right-aligned into
+/// `width - 1` columns plus a trailing space when `present`, else a `~` at
+/// the left edge padded out to `width` — vim's past-EOF marker. Both forms
+/// paint dim, matching the gutter's fixed v1 style.
+fn gutter_span(index: u64, present: bool, width: u16) -> Span<'static> {
+    let text = if present {
+        format!(
+            "{:>pad$} ",
+            index + 1,
+            pad = usize::from(width.saturating_sub(1))
+        )
+    } else {
+        format!("{:<pad$}", "~", pad = usize::from(width))
+    };
+    Span::styled(text, Style::default().fg(Color::DarkGray))
+}
+
+/// The screen position of the primary caret within `text_area`, or `None`
+/// when it is scrolled out of the vertical viewport. The column converts the
+/// wire's char-scalar cursor column to an actual display column (G4-2) over
+/// the caret line's cached text, then offsets by the gutter (contract 5) —
+/// `gutter_width` is the same function `render_text` painted with, so the
+/// two can never disagree. Clamped to the text area's right edge so an
+/// over-long line cannot push the caret off-screen.
 fn cursor_position(view: &ViewState, text_area: Rect) -> Option<Position> {
     let cursor = view.primary_cursor()?;
     let row = cursor.line.checked_sub(view.top_line)?;
     if row >= u64::from(text_area.height) {
         return None;
     }
-    let max_col = u64::from(text_area.right().saturating_sub(1));
-    let x = u64::from(text_area.x) + cursor.column.min(max_col);
+
+    let full_gutter = gutter_width(view, text_area.height);
+    let gutter = if text_area.width > full_gutter {
+        full_gutter
+    } else {
+        0
+    };
+
+    let line_text = view.line_text(cursor.line);
+    let column = width::display_column(&line_text, cursor.column);
+    let max_col = text_area.width.saturating_sub(gutter).saturating_sub(1);
+
+    let x = u64::from(text_area.x) + u64::from(gutter) + u64::from(column.min(max_col));
     let y = u64::from(text_area.y) + row;
     Some(Position::new(x as u16, y as u16))
 }
@@ -274,6 +355,36 @@ mod tests {
         }
     }
 
+    /// Like `view`, but with consecutive present lines starting at `top_line`
+    /// — for gutter tests (G4-3) that need more than one row of cache.
+    fn multi_line_view(
+        texts: &[&str],
+        top_line: u64,
+        cursor_line: u64,
+        cursor_col: u64,
+    ) -> ViewState {
+        let mut lines = BTreeMap::new();
+        for (offset, text) in texts.iter().enumerate() {
+            lines.insert(
+                top_line + offset as u64,
+                vec![StyledSpan {
+                    text: (*text).to_owned(),
+                    style: StyleId(0),
+                }],
+            );
+        }
+        ViewState {
+            top_line,
+            lines,
+            cursors: vec![CursorMarker {
+                line: cursor_line,
+                column: cursor_col,
+                primary: true,
+            }],
+            ..Default::default()
+        }
+    }
+
     fn row_text(backend: &TestBackend, y: u16, width: u16) -> String {
         let buffer = backend.buffer();
         (0..width).map(|x| buffer[(x, y)].symbol()).collect()
@@ -294,8 +405,9 @@ mod tests {
                 )
             })
             .unwrap();
-        // Text rows fill all but the last; the buffer line lands on row 0.
-        assert_eq!(row_text(terminal.backend(), 0, 12).trim_end(), "abc");
+        // Text rows fill all but the last; the buffer line lands on row 0,
+        // behind a 4-wide gutter ("  1 ") since only line 0 is present (G4-3).
+        assert_eq!(row_text(terminal.backend(), 0, 12).trim_end(), "  1 abc");
         // The last row is the status line.
         assert_eq!(
             row_text(terminal.backend(), 2, 12).trim_end(),
@@ -306,9 +418,10 @@ mod tests {
     #[test]
     fn cursor_lands_at_the_caret_column() {
         // 12x3 area → text_area height 2. Caret at (line 0, col 2), top_line 0.
+        // Gutter width 4 (only line 0 present); display column of "ab" is 2.
         let text_area = Rect::new(0, 0, 12, 2);
         let pos = cursor_position(&view("abc", 0, 2), text_area).unwrap();
-        assert_eq!(pos, Position::new(2, 0));
+        assert_eq!(pos, Position::new(6, 0));
     }
 
     #[test]
@@ -325,9 +438,10 @@ mod tests {
 
     #[test]
     fn cursor_column_is_clamped_into_the_area() {
-        // A caret past the right edge clamps to the last cell rather than
-        // rendering off-screen.
-        let pos = cursor_position(&view("abc", 0, 999), Rect::new(0, 0, 12, 2)).unwrap();
+        // A line long enough that its display width outruns the area (12
+        // wide, minus a 4-wide gutter leaves 8 text cells) clamps the caret
+        // to the last cell rather than rendering off-screen.
+        let pos = cursor_position(&view("abcdefghij", 0, 999), Rect::new(0, 0, 12, 2)).unwrap();
         assert_eq!(pos, Position::new(11, 0));
     }
 
@@ -443,10 +557,11 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 25)).unwrap();
         terminal.draw(|frame| draw(frame, &client)).unwrap();
 
+        // Each window's single present line gets a 4-wide gutter ("  1 ").
         let backend = terminal.backend();
-        assert_eq!(row_text(backend, 0, 80).trim_end(), "top window");
+        assert_eq!(row_text(backend, 0, 80).trim_end(), "  1 top window");
         assert_eq!(row_text(backend, 11, 80).trim_end(), "[view 1]");
-        assert_eq!(row_text(backend, 12, 80).trim_end(), "bottom window");
+        assert_eq!(row_text(backend, 12, 80).trim_end(), "  1 bottom window");
         assert_eq!(row_text(backend, 23, 80).trim_end(), "[view 2]");
 
         // Only the focused (second) window's status row is reversed.
@@ -455,10 +570,11 @@ mod tests {
         assert!(buffer[(0, 23)].modifier.contains(Modifier::REVERSED));
 
         // The hardware cursor lands in the second window's text area: its
-        // first text row (y=12) at column 3.
+        // first text row (y=12) at column 3, offset by that window's own
+        // 4-wide gutter.
         assert_eq!(
             terminal.get_cursor_position().unwrap(),
-            Position::new(3, 12)
+            Position::new(7, 12)
         );
     }
 
@@ -486,9 +602,13 @@ mod tests {
         terminal.draw(|frame| draw(frame, &client)).unwrap();
 
         // Text occupies every row of the rect, including the last, which a
-        // split layout would have spent on the window status row.
+        // split layout would have spent on the window status row. All 5
+        // lines are present, so every row gets a 4-wide numbered gutter.
         let backend = terminal.backend();
-        for (y, expected) in ["one", "two", "three", "four", "five"].iter().enumerate() {
+        for (y, expected) in ["  1 one", "  2 two", "  3 three", "  4 four", "  5 five"]
+            .iter()
+            .enumerate()
+        {
             assert_eq!(row_text(backend, y as u16, 20).trim_end(), *expected);
         }
 
@@ -500,7 +620,8 @@ mod tests {
             assert!(!buffer[(0, y)].modifier.contains(Modifier::REVERSED));
         }
 
-        assert_eq!(terminal.get_cursor_position().unwrap(), Position::new(2, 0));
+        // Caret at (line 0, col 2) offset by the 4-wide gutter.
+        assert_eq!(terminal.get_cursor_position().unwrap(), Position::new(6, 0));
     }
 
     #[test]
@@ -513,8 +634,9 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(12, 3)).unwrap();
         terminal.draw(|frame| draw(frame, &client)).unwrap();
 
-        assert_eq!(row_text(terminal.backend(), 0, 12).trim_end(), "solo");
-        assert_eq!(terminal.get_cursor_position().unwrap(), Position::new(2, 0));
+        // Gutter width 4 (only line 0 present); caret at col 2 offsets by it.
+        assert_eq!(row_text(terminal.backend(), 0, 12).trim_end(), "  1 solo");
+        assert_eq!(terminal.get_cursor_position().unwrap(), Position::new(6, 0));
     }
 
     #[test]
@@ -543,6 +665,92 @@ mod tests {
         // the second lies entirely outside it.
         terminal.draw(|frame| draw(frame, &client)).unwrap();
 
-        assert_eq!(row_text(terminal.backend(), 0, 20).trim_end(), "clamped");
+        assert_eq!(
+            row_text(terminal.backend(), 0, 20).trim_end(),
+            "  1 clamped"
+        );
+    }
+
+    // ── Line-number gutter and past-EOF markers (G4-3) ─────────────────
+
+    #[test]
+    fn numbered_gutter_prefixes_present_lines_and_is_dim() {
+        let view = multi_line_view(&["one", "two", "three"], 0, 0, 0);
+        // Area height 4 → text_area height 3, one row per buffer line.
+        let mut terminal = Terminal::new(TestBackend::new(20, 4)).unwrap();
+        terminal
+            .draw(|frame| draw_view(frame, frame.area(), &view, |_| ProtoStyle::default(), ""))
+            .unwrap();
+
+        let backend = terminal.backend();
+        assert_eq!(row_text(backend, 0, 20).trim_end(), "  1 one");
+        assert_eq!(row_text(backend, 1, 20).trim_end(), "  2 two");
+        assert_eq!(row_text(backend, 2, 20).trim_end(), "  3 three");
+
+        // The gutter cells paint dim (DarkGray), distinct from the default
+        // (unstyled) text cells.
+        let buffer = backend.buffer();
+        assert_eq!(buffer[(0, 0)].fg, Color::DarkGray);
+        assert_eq!(buffer[(3, 0)].fg, Color::DarkGray);
+        assert_eq!(buffer[(4, 0)].fg, Color::Reset);
+    }
+
+    #[test]
+    fn rows_past_eof_paint_tilde_and_nothing_else() {
+        // A single-line buffer in a 3-text-row area: row 0 is present, rows
+        // 1 and 2 are past EOF — an absent row within the rendered viewport
+        // can only mean past-EOF (the server snapshots every existing line,
+        // including empty ones).
+        let view = multi_line_view(&["only"], 0, 0, 0);
+        let mut terminal = Terminal::new(TestBackend::new(20, 4)).unwrap();
+        terminal
+            .draw(|frame| draw_view(frame, frame.area(), &view, |_| ProtoStyle::default(), ""))
+            .unwrap();
+
+        let backend = terminal.backend();
+        assert_eq!(row_text(backend, 0, 20).trim_end(), "  1 only");
+        assert_eq!(row_text(backend, 1, 20).trim_end(), "~");
+        assert_eq!(row_text(backend, 2, 20).trim_end(), "~");
+    }
+
+    #[test]
+    fn wide_grapheme_cursor_lands_on_the_doubled_display_column() {
+        // "日本" — each char is 2 cells wide. Cursor at char-column 1 (after
+        // the first char) must land at display column 2, not 1.
+        let view = multi_line_view(&["日本"], 0, 0, 1);
+        let mut terminal = Terminal::new(TestBackend::new(20, 3)).unwrap();
+        terminal
+            .draw(|frame| draw_view(frame, frame.area(), &view, |_| ProtoStyle::default(), ""))
+            .unwrap();
+
+        // Gutter width 4 (only line 0 present) + display column 2.
+        assert_eq!(terminal.get_cursor_position().unwrap(), Position::new(6, 0));
+    }
+
+    #[test]
+    fn gutter_width_grows_with_large_line_numbers() {
+        // Baseline: a low line number stays at the vim numberwidth=4 floor.
+        let low = multi_line_view(&["x"], 0, 0, 0);
+        assert_eq!(gutter_width(&low, 1), 4);
+
+        // Line number 1000 (4 digits) needs one more column than the floor.
+        let high = multi_line_view(&["x"], 999, 0, 0);
+        assert_eq!(gutter_width(&high, 1), 5);
+    }
+
+    #[test]
+    fn narrow_window_drops_the_gutter() {
+        // Gutter width would be 4; an area only 4 cells wide leaves no room
+        // for the gutter plus at least one text cell, so the gutter is
+        // dropped entirely rather than squeezed to nothing (G4-3).
+        let view = multi_line_view(&["abcdef"], 0, 0, 0);
+        let mut terminal = Terminal::new(TestBackend::new(4, 3)).unwrap();
+        terminal
+            .draw(|frame| draw_view(frame, frame.area(), &view, |_| ProtoStyle::default(), ""))
+            .unwrap();
+
+        // No gutter: the text paints from the area's left edge, as before
+        // G4-3, clipped to the 4-cell-wide area.
+        assert_eq!(row_text(terminal.backend(), 0, 4).trim_end(), "abcd");
     }
 }

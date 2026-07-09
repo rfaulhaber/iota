@@ -564,6 +564,7 @@ dependencies = [
  "iota-client",
  "iota-protocol",
  "ratatui",
+ "unicode-width 0.2.0",
 ]
 
 [[package]]

@@ -7,6 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::ids::ViewId;
+
 /// Keyboard modifier state accompanying a key or mouse event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct Modifiers {
@@ -86,13 +88,19 @@ pub enum MouseKind {
     ScrollDown,
 }
 
-/// A mouse event at a client viewport cell.
+/// A mouse event at a window cell.
 ///
-/// `row`/`col` are 0-based and relative to the client's viewport, in the same
-/// logical-line / grapheme-column model as render coordinates (DESIGN §6.3).
+/// `row` is 0-based, relative to the top of `view`'s window's text area (not
+/// the client's whole viewport — a window may be one of several in a split
+/// layout). `col` is a char-scalar column, the same units as render-coordinate
+/// [`crate::render::CursorMarker::column`] — not a display cell; wide
+/// graphemes are client math (G4-2). `view` names which layout window the
+/// event landed in, so the server knows which core view to act on without
+/// guessing from focus (G4-4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MouseEvent {
     pub kind: MouseKind,
+    pub view: ViewId,
     pub row: u32,
     pub col: u32,
     pub modifiers: Modifiers,

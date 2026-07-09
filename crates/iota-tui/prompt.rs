@@ -1,0 +1,246 @@
+//! The modal prompt (G4-7): a blocking line editor drawn on the terminal's
+//! last row, closing the F-5/G-2 `C-o` gap (a real UI for
+//! `ServerRequest::Prompt`).
+
+use std::io::{self, Write};
+
+use crossterm::cursor::MoveTo;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::execute;
+use crossterm::style::Print;
+use crossterm::terminal::{self, Clear, ClearType};
+
+/// The result of feeding one key event to a [`PromptLine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PromptOutcome {
+    Pending,
+    Accept(String),
+    Cancel,
+}
+
+/// The pure line-editing state machine behind the modal prompt: separated
+/// from [`modal_prompt`]'s blocking I/O loop so editing behavior is
+/// unit-testable without a terminal. Constructed with the request's
+/// `default` prefilled (F-5: the server may supply one).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PromptLine {
+    text: String,
+}
+
+impl PromptLine {
+    pub(crate) fn new(default: Option<&str>) -> Self {
+        PromptLine {
+            text: default.unwrap_or_default().to_owned(),
+        }
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Feed one key event. Only `Press`/`Repeat` kinds are handled —
+    /// `Release` is ignored, mirroring `key.rs`'s `to_protocol`, which some
+    /// platforms report and would otherwise double every keystroke.
+    fn apply(&mut self, key: KeyEvent) -> PromptOutcome {
+        if key.kind == KeyEventKind::Release {
+            return PromptOutcome::Pending;
+        }
+        match key.code {
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.text.clear();
+            }
+            KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return PromptOutcome::Cancel;
+            }
+            // Only plain/shifted chars self-insert; any other chorded char
+            // (C-a, M-x, …) is an unbound prompt command, not text — without
+            // this guard, pressing one would type its letter.
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.text.push(c)
+            }
+            KeyCode::Backspace => {
+                self.text.pop();
+            }
+            KeyCode::Enter => return PromptOutcome::Accept(self.text.clone()),
+            KeyCode::Esc => return PromptOutcome::Cancel,
+            _ => {}
+        }
+        PromptOutcome::Pending
+    }
+
+    /// Insert pasted text: newlines stripped — a prompt line is one line,
+    /// however many the terminal's bracketed paste (G4-1) delivered.
+    fn paste(&mut self, text: &str) {
+        self.text
+            .extend(text.chars().filter(|&c| c != '\n' && c != '\r'));
+    }
+}
+
+/// Run the modal prompt: draw `message` + the growing input line on the
+/// terminal's last row and block on `event::read()` until the user accepts
+/// (`Enter`, `Ok(Some(_))`) or cancels (`Esc`/`Ctrl-g`, `Ok(None)`).
+///
+/// Writes straight to `io::stdout()` with direct crossterm commands — the
+/// same bypass-ratatui's-frame-buffer pattern as the OSC 52 clipboard write
+/// (`osc52.rs`) — since the prompt borrows the terminal's last row without
+/// going through a `ratatui::Frame`. Terminal size is read fresh on every
+/// draw, so a resize mid-prompt just works. Blocking the UI loop is the
+/// point: this *is* modal, and server pushes simply queue in the transport
+/// meanwhile. An `Err` here is a genuine I/O failure; the caller (`lib.rs`)
+/// maps that to a cancelled prompt.
+pub(crate) fn modal_prompt(message: &str, default: Option<&str>) -> io::Result<Option<String>> {
+    let mut line = PromptLine::new(default);
+    loop {
+        draw(message, line.text())?;
+        match event::read()? {
+            Event::Key(key) => match line.apply(key) {
+                PromptOutcome::Pending => {}
+                PromptOutcome::Accept(text) => return Ok(Some(text)),
+                PromptOutcome::Cancel => return Ok(None),
+            },
+            Event::Paste(text) => line.paste(&text),
+            // Resize needs no handling of its own: the next loop iteration
+            // redraws against the terminal's current size regardless.
+            _ => {}
+        }
+    }
+}
+
+fn draw(message: &str, input: &str) -> io::Result<()> {
+    let (width, height) = terminal::size()?;
+    let row = height.saturating_sub(1);
+    let full = format!("{message}{input}");
+    let visible = tail(&full, width);
+    let mut stdout = io::stdout();
+    execute!(
+        stdout,
+        MoveTo(0, row),
+        Clear(ClearType::UntilNewLine),
+        Print(visible)
+    )?;
+    stdout.flush()
+}
+
+/// Keep the tail of `text` that fits in `width` cells: once `message` +
+/// input overflow the terminal's width, the end of what's being typed
+/// matters more than the start of the prompt text. Char-count rather than
+/// display-width (G4-2's `unicode-width` conversion) — prompt text is short
+/// and ASCII-heavy in v1 (paths, commands).
+fn tail(text: &str, width: u16) -> String {
+    let width = usize::from(width);
+    let overflow = text.chars().count().saturating_sub(width);
+    text.chars().skip(overflow).collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn key(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, mods)
+    }
+
+    fn char_key(c: char) -> KeyEvent {
+        key(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn types_and_accepts() {
+        let mut line = PromptLine::new(None);
+        for c in "abc".chars() {
+            assert_eq!(line.apply(char_key(c)), PromptOutcome::Pending);
+        }
+        assert_eq!(
+            line.apply(key(KeyCode::Enter, KeyModifiers::NONE)),
+            PromptOutcome::Accept("abc".to_owned())
+        );
+    }
+
+    #[test]
+    fn default_is_prefilled_then_editable() {
+        let mut line = PromptLine::new(Some("hello"));
+        assert_eq!(line.text(), "hello");
+        line.apply(char_key('!'));
+        assert_eq!(line.text(), "hello!");
+    }
+
+    #[test]
+    fn backspace_pops_the_last_char() {
+        let mut line = PromptLine::new(Some("abc"));
+        line.apply(key(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(line.text(), "ab");
+    }
+
+    #[test]
+    fn backspace_on_empty_line_is_a_no_op() {
+        let mut line = PromptLine::new(None);
+        line.apply(key(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(line.text(), "");
+    }
+
+    #[test]
+    fn ctrl_u_clears() {
+        let mut line = PromptLine::new(Some("delete me"));
+        line.apply(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(line.text(), "");
+    }
+
+    #[test]
+    fn esc_cancels() {
+        let mut line = PromptLine::new(Some("abc"));
+        assert_eq!(
+            line.apply(key(KeyCode::Esc, KeyModifiers::NONE)),
+            PromptOutcome::Cancel
+        );
+    }
+
+    #[test]
+    fn ctrl_g_cancels() {
+        let mut line = PromptLine::new(Some("abc"));
+        assert_eq!(
+            line.apply(key(KeyCode::Char('g'), KeyModifiers::CONTROL)),
+            PromptOutcome::Cancel
+        );
+    }
+
+    #[test]
+    fn chorded_chars_do_not_self_insert() {
+        let mut line = PromptLine::new(None);
+        assert_eq!(
+            line.apply(key(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+            PromptOutcome::Pending
+        );
+        assert_eq!(
+            line.apply(key(KeyCode::Char('x'), KeyModifiers::ALT)),
+            PromptOutcome::Pending
+        );
+        assert_eq!(line.text(), "");
+    }
+
+    #[test]
+    fn release_kinds_are_ignored() {
+        let mut line = PromptLine::new(None);
+        let mut release = char_key('x');
+        release.kind = KeyEventKind::Release;
+        assert_eq!(line.apply(release), PromptOutcome::Pending);
+        assert_eq!(line.text(), "");
+    }
+
+    #[test]
+    fn paste_strips_newlines() {
+        let mut line = PromptLine::new(None);
+        line.paste("one\r\ntwo\nthree\r");
+        assert_eq!(line.text(), "onetwothree");
+    }
+
+    #[test]
+    fn tail_keeps_the_end_when_overflowing() {
+        assert_eq!(tail("hello world", 5), "world");
+        assert_eq!(tail("short", 20), "short");
+    }
+}

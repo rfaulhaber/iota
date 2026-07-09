@@ -803,13 +803,48 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     (recovered by resuming the agent; delegation rules tightened). v1 gaps:
     ratios/resize, =:split <file>=, mouse focus, buffer names in status
     labels, cua/emacs window bindings.
-42. NEXT: *Slice G-4 — input/render polish*: bracketed paste →
-    =TextInput=, wide-grapheme cursor columns, the TUI modal prompt (the
-    F-5/G-2 =C-o= gap), mouse click-to-caret + hover wheel routing, line
-    numbers + =~= past-EOF markers, timed message clear. Then G-5
-    dogfooding + the protocol freeze. The async server loop (background
-    parsing, effect attribution) remains the standing cross-cutting
-    refactor.
+42. [DONE 2026-07-09] input & render polish (Slice G-4; design:
+    =docs/tui.md= §G-4, decisions G4-1..G4-8). The TUI stops feeling like a
+    demo: *bracketed paste* arrives as one normalized =TextInput= (G4-1 —
+    server-side everything existed: =commit_text= coalesces one undo node,
+    the command-line state intercepts pastes into the prompt); *display
+    columns become client math over =unicode-width=* (G4-2 — the wire's
+    char-scalar contract unchanged; CJK carets land on the right cell,
+    verified live at =[1;7H=/=[1;9H= over =日本語=); *line-number gutter +
+    =~= past-EOF markers* (G4-3 — absence from the sparse cache within the
+    viewport ⇔ past EOF, since snapshots send every existing line);
+    *click-to-caret routes through the command seam* as neutral
+    =mouse-click= (G4-4 — =MouseEvent= gained a =view= field, pre-freeze,
+    golden pin regenerated; focus-follows-click stays =window.lua= policy,
+    emitting a layout only on actual focus change; debug-client scriptable);
+    the clamping =buffer:position_to_offset= (G4-5); *hover wheel routing*
+    (G4-6 — pure client policy over the cached layout); the *modal prompt*
+    (G4-7 — crossterm-drawn client chrome on the last row, OSC-52-style
+    frame-buffer bypass; =PromptLine= state machine unit-tested; closes the
+    F-5/G-2 =C-o= gap); *timed message clear* (G4-8 — 5 s client policy,
+    =Client::clear_message=). Two defects caught in orchestrator review +
+    smoke, both pinned: the prompt's bare =Char= arm let chorded chars
+    (=C-a=) self-insert; and =viewport_rows= subtracted the status row
+    unconditionally — a *latent G-3 seam bug* (a collapsed split rendered
+    one row short forever) made visible by the new =~= markers. Discovered
+    en route, deferred: *vim sessions start in the core-default =insert=
+    state* (the package never overrides it for the first view — needs a
+    default-state mechanism; smoke works around with an initial =Esc=), and
+    the base =edit= command errors on nonexistent paths instead of opening
+    an empty buffer. 52 new tests (690 total); boundary/clippy/fmt clean.
+    Live smoke (40×100 pty, both configs): cua — paste/prompt/gutter;
+    vim — wide-caret =ll=, =:sp=, click swapping the reversed status label
+    and parking the caret at the clicked cell, wheel scrolling the
+    unfocused window, =unknown command= clearing after ~5 s idle, clean
+    collapse + =:q=.
+43. NEXT: *Slice G-5 — dogfooding + the freeze checkpoint*: keyrepeat
+    latency vs the §6.5 budget (dispatch contingencies decision), arm the
+    golden corpus, declare protocol 1.0-beta, decide the debug client's
+    fate. Candidate dogfooding fixes queued by G-4: vim's initial-state
+    gap (default-state override mechanism), =edit= opening new files as
+    empty buffers, buffer names in window status labels. The async server
+    loop (background parsing, effect attribution) remains the standing
+    cross-cutting refactor.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

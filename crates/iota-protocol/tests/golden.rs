@@ -462,11 +462,12 @@ fn mouse_notification() {
     assert_golden(
         &FromClient::Notification(ClientNotification::Mouse(MouseEvent {
             kind: MouseKind::Press(MouseButton::Left),
+            view: ViewId(5),
             row: 2,
             col: 5,
             modifiers: Modifiers::NONE,
         })),
-        "81ac4e6f74696669636174696f6e81a54d6f7573659481a55072657373a44c656674020594c2c2c2c2",
+        "81ac4e6f74696669636174696f6e81a54d6f7573659581a55072657373a44c65667405020594c2c2c2c2",
     );
 }
 

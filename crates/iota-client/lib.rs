@@ -12,9 +12,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use iota_protocol::{
     ClientNotification, ClientRequest, ClientResponse, ClientTransport, CursorMarker, CursorStyle,
-    Disconnected, FromClient, FromServer, KeyEvent, Layout, PROTOCOL_VERSION, ProtocolError,
-    ProtocolVersion, RequestId, ServerNotification, ServerRequest, ServerResponse, Style, StyleId,
-    StyledSpan, ViewDelta, ViewId, ViewSnapshot,
+    Disconnected, FromClient, FromServer, KeyEvent, Layout, Modifiers, MouseButton, MouseEvent,
+    MouseKind, PROTOCOL_VERSION, ProtocolError, ProtocolVersion, RequestId, ServerNotification,
+    ServerRequest, ServerResponse, Style, StyleId, StyledSpan, ViewDelta, ViewId, ViewSnapshot,
 };
 
 /// Answers a [`ServerRequest::Prompt`]: the question and an optional default,
@@ -261,6 +261,21 @@ impl Client {
         self.notify(ClientNotification::ViewportMoved { view, top_line })
     }
 
+    /// Click-to-caret (G4-4): report a left mouse press at `(row, col)` in
+    /// `view`'s window — `row` relative to the window's text-area top, `col`
+    /// a char-scalar column. The server resolves focus and caret placement
+    /// through the ordinary `mouse-click` command; release/drag/middle/right
+    /// stay client-dropped in v1.
+    pub fn click(&self, view: ViewId, row: u32, col: u32) -> Result<(), ClientError> {
+        self.notify(ClientNotification::Mouse(MouseEvent {
+            kind: MouseKind::Press(MouseButton::Left),
+            view,
+            row,
+            col,
+            modifiers: Modifiers::NONE,
+        }))
+    }
+
     /// Mirror the session's primary shared view (F-3, DESIGN §3.2): the client's
     /// focus re-points to the shared view, so it then sees the same cursors and
     /// scroll as the client that owns it (tmux-style). Blocks for the attach
@@ -489,6 +504,13 @@ impl Client {
 
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// Clear the cached message locally (G4-8). A timed clear is client
+    /// policy — no wire traffic — and any later `MessageArea` overwrites
+    /// this regardless, so there is nothing to reconcile with the server.
+    pub fn clear_message(&mut self) {
+        self.message.clear();
     }
 
     /// Whether the server is still up (cleared by a `Shutdown` notification).
@@ -914,6 +936,92 @@ mod tests {
         );
         assert_eq!(client.layout().unwrap().windows.len(), 1);
         assert_eq!(client.layout().unwrap().windows[0].view, ViewId(1));
+
+        fake_server.join().unwrap();
+    }
+
+    #[test]
+    fn click_emits_expected_mouse_notification() {
+        let (client_t, server_t) = in_process();
+        let fake_server = std::thread::spawn(move || {
+            let FromClient::Request {
+                id,
+                request: ClientRequest::Hello { .. },
+            } = server_t.recv().unwrap()
+            else {
+                unreachable!("expected Hello");
+            };
+            server_t
+                .send(FromServer::Response {
+                    id,
+                    result: Ok(ServerResponse::Hello(HelloResult {
+                        server_name: "test".to_owned(),
+                        version: PROTOCOL_VERSION,
+                    })),
+                })
+                .unwrap();
+            server_t
+                .send(FromServer::Notification(snapshot_for(ViewId(1))))
+                .unwrap();
+
+            let FromClient::Notification(ClientNotification::Mouse(mouse)) =
+                server_t.recv().unwrap()
+            else {
+                unreachable!("expected Mouse");
+            };
+            assert_eq!(mouse.kind, MouseKind::Press(MouseButton::Left));
+            assert_eq!(mouse.view, ViewId(1));
+            assert_eq!((mouse.row, mouse.col), (3, 7));
+            assert_eq!(mouse.modifiers, Modifiers::NONE);
+        });
+
+        let client = Client::connect(client_t, "test").unwrap();
+        client.click(ViewId(1), 3, 7).unwrap();
+
+        fake_server.join().unwrap();
+    }
+
+    #[test]
+    fn clear_message_empties_cache() {
+        let (client_t, server_t) = in_process();
+        let fake_server = std::thread::spawn(move || {
+            let FromClient::Request {
+                id,
+                request: ClientRequest::Hello { .. },
+            } = server_t.recv().unwrap()
+            else {
+                unreachable!("expected Hello");
+            };
+            server_t
+                .send(FromServer::Response {
+                    id,
+                    result: Ok(ServerResponse::Hello(HelloResult {
+                        server_name: "test".to_owned(),
+                        version: PROTOCOL_VERSION,
+                    })),
+                })
+                .unwrap();
+            server_t
+                .send(FromServer::Notification(snapshot_for(ViewId(1))))
+                .unwrap();
+            server_t
+                .send(FromServer::Notification(ServerNotification::MessageArea {
+                    text: "saved".to_owned(),
+                }))
+                .unwrap();
+            // Terminal render so the caller's `tick()` returns.
+            server_t
+                .send(FromServer::Notification(snapshot_for(ViewId(1))))
+                .unwrap();
+        });
+
+        let mut client = Client::connect(client_t, "test").unwrap();
+        client.tick().unwrap();
+        assert_eq!(client.message(), "saved");
+
+        // No wire traffic (G4-8): a local cache reset only.
+        client.clear_message();
+        assert_eq!(client.message(), "");
 
         fake_server.join().unwrap();
     }

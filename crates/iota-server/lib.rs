@@ -37,9 +37,9 @@ use iota_lua::ui::{self, LayoutWindow, UiEffect, UiEffects};
 use iota_lua::{keymap, register};
 use iota_protocol::{
     ClientNotification, ClientRequest, ClientResponse, CursorShape, CursorStyle, Disconnected,
-    FromClient, FromServer, HelloResult, KeyCode, KeyEvent, Layout, Modifiers, PROTOCOL_VERSION,
-    ProtocolError, ProtocolVersion, RequestId, ServerNotification, ServerRequest, ServerResponse,
-    ServerTransport, ViewId as WireViewId, Window, WindowId,
+    FromClient, FromServer, HelloResult, KeyCode, KeyEvent, Layout, Modifiers, MouseButton,
+    MouseKind, PROTOCOL_VERSION, ProtocolError, ProtocolVersion, RequestId, ServerNotification,
+    ServerRequest, ServerResponse, ServerTransport, ViewId as WireViewId, Window, WindowId,
 };
 
 /// A failure setting up the server before its loop runs.
@@ -901,8 +901,9 @@ impl ServeLoop {
                     .iter()
                     .map(|window| (window.view, window.fx, window.fy, window.fw, window.fh)),
             );
+            let split = cells.len() >= 2;
             for (core, window) in &cells {
-                set_view_height(runtime, *core, viewport_rows(window.height));
+                set_view_height(runtime, *core, viewport_rows(window.height, split));
             }
             match conn.focused {
                 Some(focused_wire) => session
@@ -1322,10 +1323,18 @@ fn frac_to_cell(frac: f64, extent: u64) -> u32 {
 }
 
 /// The viewport (text) rows a window `height` cells tall gives its view (G3-6):
-/// one row is the window's status bar. At least one row, so a degenerate window
-/// still renders a line.
-fn viewport_rows(window_height: u32) -> u64 {
-    u64::from(window_height.saturating_sub(1).max(1))
+/// in a real split (two or more emitted windows) one row is the window's status
+/// bar, but a one-window layout draws no status row at all (vim `laststatus=1`,
+/// the G-3 as-built rule the TUI paints by) — a collapsed split must get its
+/// full height back or its last text row goes permanently unrendered. At least
+/// one row, so a degenerate window still renders a line.
+fn viewport_rows(window_height: u32, split: bool) -> u64 {
+    let rows = if split {
+        window_height.saturating_sub(1)
+    } else {
+        window_height
+    };
+    u64::from(rows.max(1))
 }
 
 /// Multiply a connection's fractional windows by its `width`×`height` cell area
@@ -1373,8 +1382,9 @@ fn reflow(
         return Ok(());
     };
     let cells = compute_cells(conn, conn.width, conn.height, layout.into_iter());
+    let split = cells.len() >= 2;
     for (core, window) in &cells {
-        set_view_height(runtime, *core, viewport_rows(window.height));
+        set_view_height(runtime, *core, viewport_rows(window.height, split));
     }
     let Some(focused) = conn.focused else {
         return Ok(());
@@ -1507,7 +1517,31 @@ fn handle_notification(
             }
         }
         ClientNotification::Goodbye => return Ok(Flow::Quit),
-        ClientNotification::Mouse(_) => {}
+        // G4-4: only left-press is meaningful in v1 (the client sends nothing
+        // else); route it through the ordinary command seam as `mouse-click`
+        // so it gets a fresh coroutine, an undo boundary, and the standard
+        // after-input render like any other command. The acting view is the
+        // *clicked* one, named by the event's own `view` field — not the
+        // `core_view` resolved above, which is this connection's focus and
+        // may be a different window in a split. An unresolvable view (a wire
+        // id this connection never registered) is ignored, not an error: a
+        // click can race a layout change that already dropped the window.
+        ClientNotification::Mouse(mouse) => {
+            if let MouseKind::Press(MouseButton::Left) = mouse.kind
+                && let Some(&clicked_core_view) = conn.views.get(&mouse.view)
+            {
+                execute_command(
+                    runtime,
+                    dispatcher,
+                    input,
+                    client,
+                    clicked_core_view,
+                    transport,
+                    "mouse-click",
+                    &[mouse.row.to_string(), mouse.col.to_string()],
+                )?;
+            }
+        }
     }
     Ok(Flow::Continue)
 }
@@ -3833,6 +3867,61 @@ mod tests {
     }
 
     #[test]
+    fn a_collapsed_split_regains_its_full_viewport_height() {
+        // `viewport_rows` spends a row on the window status bar only in a real
+        // split (G3-6): a one-window layout draws no status row (the G-3
+        // `laststatus=1` rule the TUI paints by), so the survivor of a collapse
+        // must be restamped at the full drawable height. One row short and its
+        // last text row goes permanently unrendered — caught live in the G-4
+        // smoke when the `~` past-EOF markers made the missing row visible.
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+        resize(&client, 80, 24);
+
+        // More buffer lines than the viewport, so line count measures height.
+        let text = (1..=30).fold(String::new(), |acc, i| acc + &format!("line {i}\n"));
+        client.send(text_input(&text)).unwrap();
+        recv_render(&client);
+
+        client.send(execute("split")).unwrap();
+        recv_layout(&client);
+        recv_render(&client);
+        recv_render(&client);
+
+        client.send(execute("close-window")).unwrap();
+        let layout = recv_layout(&client);
+        let survivor = layout.windows[0].view;
+        recv_render(&client); // the survivor's post-collapse re-sync
+
+        // Scroll to the top: the resulting snapshot spans exactly the stamped
+        // viewport height, making an off-by-one directly observable.
+        client
+            .send(FromClient::Notification(
+                ClientNotification::ViewportMoved {
+                    view: survivor,
+                    top_line: 0,
+                },
+            ))
+            .unwrap();
+        let render = recv_render(&client);
+        let FromServer::Notification(ServerNotification::ViewSnapshot(snapshot)) = render else {
+            panic!("expected the scrolled survivor's snapshot, got {render:?}");
+        };
+        assert_eq!(
+            snapshot.lines.len(),
+            24,
+            "the collapsed window renders its full drawable height again",
+        );
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
     fn resize_reflows_a_split_layout_without_lua() {
         // A split connection reflows on `Resize` by re-multiplying its cached
         // fractions — no Lua round trip (G3-3).
@@ -3898,6 +3987,128 @@ mod tests {
             Some(10),
             "the clamp uses the 11-row window height, not the full terminal",
         );
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    // ── Slice G-4: mouse click-to-caret ────────────────────────────────────
+
+    /// A left-press `Mouse` notification at `(row, col)` in `view`'s window (G4-4).
+    fn mouse_click(view: WireViewId, row: u32, col: u32) -> FromClient {
+        FromClient::Notification(ClientNotification::Mouse(iota_protocol::MouseEvent {
+            kind: MouseKind::Press(MouseButton::Left),
+            view,
+            row,
+            col,
+            modifiers: Modifiers::NONE,
+        }))
+    }
+
+    /// The wire view id and primary caret (line, column) of a render message
+    /// (snapshot or delta); `None` for anything else. Contrast `render_parts`,
+    /// which only needs the column.
+    fn render_cursor(message: &FromServer) -> Option<(WireViewId, u64, u64)> {
+        let (view, cursors) = match message {
+            FromServer::Notification(ServerNotification::ViewSnapshot(s)) => (s.view, &s.cursors),
+            FromServer::Notification(ServerNotification::ViewDelta(d)) => (d.view, &d.cursors),
+            _ => return None,
+        };
+        let cursor = cursors
+            .iter()
+            .find(|c| c.primary)
+            .or_else(|| cursors.first())?;
+        Some((view, cursor.line, cursor.column))
+    }
+
+    #[test]
+    fn mouse_click_moves_the_caret() {
+        // G4-4: a left-press notification routes through the ordinary command
+        // seam as `mouse-click` and answers with exactly the one render every
+        // command produces (never split, so there is no sibling to re-sync).
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+        resize(&client, 80, 24);
+
+        client.send(text_input("hello\nworld")).unwrap();
+        let (view, _, _) = render_parts(&recv_render(&client)).unwrap();
+
+        client.send(mouse_click(view, 0, 2)).unwrap();
+        let (clicked_view, line, column) = render_cursor(&recv_render(&client)).unwrap();
+        assert_eq!(clicked_view, view);
+        assert_eq!(line, 0);
+        assert_eq!(column, 2, "the caret lands at the clicked column");
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn mouse_click_on_the_other_window_focuses_it_and_routes_input() {
+        // A click naming the unfocused window's view re-points `LayoutUpdate.focused`
+        // (G4-4) exactly like `focus-next` does, and subsequent input follows it.
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+        resize(&client, 80, 24);
+
+        client.send(text_input("hello")).unwrap();
+        let (orig_view, _, _) = render_parts(&recv_render(&client)).unwrap();
+
+        client.send(execute("split")).unwrap();
+        recv_layout(&client); // the new window takes focus
+        recv_render(&client); // new window snapshot
+        recv_render(&client); // sibling re-sync
+
+        client.send(mouse_click(orig_view, 0, 0)).unwrap();
+        assert_eq!(
+            recv_layout(&client).focused,
+            orig_view,
+            "the click re-points focus to the clicked window",
+        );
+        // The clicked window's caret placement. Its sibling needs no resync (no
+        // buffer edit, no rect change), so this is the only render (G3-5).
+        recv_render(&client);
+
+        client.send(text_input("X")).unwrap();
+        let (delta_view, delta_text, _) = render_parts(&recv_render(&client)).unwrap();
+        assert_eq!(delta_view, orig_view, "input routes to the clicked window");
+        assert_eq!(
+            delta_text, "Xhello",
+            "the click placed the caret at the start"
+        );
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn mouse_click_past_eof_lands_on_the_last_line() {
+        // `position_to_offset` (G4-5) clamps a row past the buffer's end to the
+        // last line rather than raising — a click is a gesture at wherever the
+        // user aimed.
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+        resize(&client, 80, 24);
+
+        client.send(text_input("one\ntwo\nthree")).unwrap();
+        let (view, _, _) = render_parts(&recv_render(&client)).unwrap();
+
+        client.send(mouse_click(view, 500, 0)).unwrap();
+        let (clicked_view, line, _) = render_cursor(&recv_render(&client)).unwrap();
+        assert_eq!(clicked_view, view);
+        assert_eq!(line, 2, "the caret clamps to the last line");
 
         client
             .send(FromClient::Notification(ClientNotification::Goodbye))

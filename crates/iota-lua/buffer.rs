@@ -288,6 +288,20 @@ impl UserData for BufferHandle {
             })
         });
 
+        // The clamping counterpart to `line_col_to_byte` (G4-5): a click
+        // names wherever the user aimed, so out-of-range input is clamped
+        // rather than rejected. Infallible, so there is nothing to bless
+        // beyond the leading staleness check.
+        methods.add_method(
+            "position_to_offset",
+            |lua, this, (line, col): (usize, usize)| {
+                this.with_buffer(lua, |buf| {
+                    stale::check(lua, this.id, buf.version())?;
+                    Ok(buf.position_to_offset(line, col))
+                })
+            },
+        );
+
         // The staleness escape hatches and the mark surface (DESIGN §4.2-4.3).
         methods.add_method("version", |lua, this, ()| {
             this.with_buffer(lua, |buf| Ok(buf.version()))

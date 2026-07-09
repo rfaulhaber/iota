@@ -4968,4 +4968,115 @@ mod tests {
         );
         assert_eq!(rt.eval::<u64>("SEEN_CLIENT").unwrap(), 42);
     }
+
+    // ── Slice G-4: mouse click-to-caret ───────────────────────────────
+
+    #[tokio::test]
+    async fn mouse_click_places_a_collapsed_caret_at_the_clicked_position() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "one\ntwo\nthree")
+            .unwrap();
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "mouse-click",
+                &["1".to_owned(), "2".to_owned()],
+            )
+            .unwrap()
+        );
+        // Row 1, col 2 of "one\ntwo\nthree" is two chars into "two" (byte 6).
+        assert_eq!(head(&rt, v), 6);
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let view = editor.view(v).unwrap();
+        let buffer = editor.buffer(view.buffer_id()).unwrap();
+        let cursors = view.resolved_cursors(buffer);
+        assert_eq!(cursors.len(), 1, "a click collapses to a single caret");
+        assert_eq!(
+            cursors[0].anchor, cursors[0].head,
+            "the caret is collapsed (anchor == head)"
+        );
+    }
+
+    #[tokio::test]
+    async fn mouse_click_on_an_unfocused_window_refocuses_it() {
+        let (rt, mut d, mut r, v) = setup();
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "split", &[])
+                .unwrap()
+        );
+        let (_c, new_focus, _w) = last_layout(&rt); // split focuses the new window
+        assert_ne!(new_focus, v);
+        // Click in the other window — the original, now unfocused.
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "mouse-click",
+                &["0".to_owned(), "0".to_owned()],
+            )
+            .unwrap()
+        );
+        let (_c, focused, _w) = last_layout(&rt);
+        assert_eq!(
+            focused, v,
+            "the click re-points tree focus to the clicked window"
+        );
+    }
+
+    #[tokio::test]
+    async fn mouse_click_on_the_focused_window_emits_no_layout() {
+        let (rt, mut d, mut r, v) = setup();
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "split", &[])
+                .unwrap()
+        );
+        let (_c, new_focus, _w) = last_layout(&rt); // drains the split's own layout
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                new_focus,
+                "mouse-click",
+                &["0".to_owned(), "0".to_owned()],
+            )
+            .unwrap()
+        );
+        assert!(
+            drain_layouts(&rt).is_empty(),
+            "a click in the already-focused window emits no layout"
+        );
+    }
+
+    #[tokio::test]
+    async fn mouse_click_between_two_inserts_breaks_undo_coalescing() {
+        let (rt, mut d, mut r, v) = setup();
+        key(&mut r, &rt, &mut d, v, "a");
+        key(&mut r, &rt, &mut d, v, "b");
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "mouse-click",
+                &["0".to_owned(), "0".to_owned()],
+            )
+            .unwrap()
+        );
+        key(&mut r, &rt, &mut d, v, "c");
+        assert_eq!(view_text(&rt, v), "cab");
+        // Two undo steps, not one: the click's `set_selections` is a motion
+        // and breaks the insert-coalescing group (decision 16) like any
+        // other caret move.
+        assert!(undo(&rt, v));
+        assert_eq!(view_text(&rt, v), "ab");
+        assert!(undo(&rt, v));
+        assert_eq!(view_text(&rt, v), "");
+    }
 }

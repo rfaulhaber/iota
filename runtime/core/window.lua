@@ -160,9 +160,47 @@ function iota.window.focus_next(ctx)
   emit(ctx, t)
 end
 
--- Neutral window commands (G3-7). Packages bind keys to these (or call the
--- functions directly); `:sp`/`:vs` etc. are package aliases over them.
+-- Click-to-caret (G4-4). The server resolves the wire `view` from the mouse
+-- event and feeds this through the ordinary command seam, so `ctx.view` IS
+-- the clicked view (not necessarily the tree's current focus) and the usual
+-- fresh-coroutine/undo-boundary/render machinery applies for free.
+--
+-- Focus follows the click, but only when it actually changes a window: a
+-- click in the already-focused window must not emit a layout (no layout
+-- traffic for the common case of clicking where you're already typing). A
+-- clicked view outside the tree entirely (e.g. a mirrored view no window
+-- here shows) skips the focus step but still places the caret.
+function iota.window.mouse_click(ctx)
+  local row, col = tonumber(ctx.args and ctx.args[1]) or 0, tonumber(ctx.args and ctx.args[2]) or 0
+
+  local t = tree_for(ctx)
+  local clicked
+  for _, leaf in ipairs(collect_leaves(t.root)) do
+    -- Leaf views and ctx.view are separate userdata instances over the same
+    -- core view, so identity must compare ids, not the handles themselves.
+    if leaf.view:id() == ctx.view:id() then
+      clicked = leaf
+      break
+    end
+  end
+  if clicked and clicked ~= t.focus then
+    t.focus = clicked
+    emit(ctx, t)
+  end
+
+  -- The viewport's top_line is the server-authoritative scroll (G1-2), not a
+  -- client-cached guess — row is relative to it. position_to_offset (G4-5)
+  -- clamps rather than raising, since a click is a gesture at wherever the
+  -- user aimed. set_selections both breaks undo coalescing and normalizes.
+  local vp = ctx.view:viewport()
+  local off = ctx.buffer:position_to_offset(vp.top_line + row, col)
+  ctx.view:set_selections({ { anchor = off, head = off } })
+end
+
+-- Neutral window commands (G3-7, G4-4). Packages bind keys to these (or call
+-- the functions directly); `:sp`/`:vs` etc. are package aliases over them.
 iota.command.define("split", function(ctx) iota.window.split(ctx, "h") end)
 iota.command.define("vsplit", function(ctx) iota.window.split(ctx, "v") end)
 iota.command.define("close-window", function(ctx) iota.window.close(ctx) end)
 iota.command.define("focus-next", function(ctx) iota.window.focus_next(ctx) end)
+iota.command.define("mouse-click", iota.window.mouse_click)
