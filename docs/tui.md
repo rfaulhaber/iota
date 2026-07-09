@@ -19,6 +19,170 @@ freeze. Sliced so each lands with the usual gauntlet:
 | **G-4** | Input/render polish: bracketed paste → `TextInput`, wide-grapheme cursor columns, the TUI modal prompt (F-5 deferral), mouse click-to-caret, line numbers + `~` past-EOF markers, timed message clear. |
 | **G-5** | Dogfooding fixes + the freeze checkpoint: keyrepeat latency vs the §6.5 budget (dispatch contingencies decision), arm the golden corpus, declare protocol 1.0-beta, decide the debug client's fate (likely kept as the scriptable protocol harness). |
 
+## Slice G-4: input & render polish
+
+The TUI grows the affordances that separate an editor from a demo: paste
+that arrives as text instead of replayed keystrokes, a caret that lands on
+the right cell in CJK/emoji text, the modal prompt that closes the F-5/G-2
+`C-o` gap, a mouse that places the caret and focuses windows, line numbers
+with `~` past-EOF markers, and messages that clear themselves.
+
+### Decisions
+
+- **G4-1 (bracketed paste is `TextInput`).** The TUI enables bracketed
+  paste alongside mouse capture (undone on every exit path, including the
+  panic hook), normalizes terminal newline conventions in the pasted text
+  (`\r\n` and lone `\r` → `\n` — terminals commonly deliver CR), and sends
+  the whole paste as **one** `TextInput` notification. Server-side nothing
+  changes: `commit_text` already self-inserts a committed batch as a single
+  coalesced edit (one undo node, decision 16), and the `command-line`
+  state's `commit` intercept already routes pasted text into the prompt
+  line instead of the document — pasting a path into `:e ` works by
+  construction.
+
+- **G4-2 (display columns are client math; the wire stays scalar).**
+  `CursorMarker.column` is a char-scalar count — the documented
+  render-coordinate approximation of grapheme columns. What G-4 fixes is
+  the TUI *equating* that count with a screen cell. A new `width` module
+  (over `unicode-width`) converts a cached line's char-column prefix to a
+  display width for caret placement — combining marks 0 cells, CJK/emoji
+  2 — and back (`char_column_at(text, display_x)`) for click mapping.
+  Both conversions are client-side because display width is terminal
+  knowledge; the protocol contract is untouched. (True grapheme columns
+  end-to-end remain a noted core approximation, out of this slice's
+  scope.)
+
+- **G4-3 (line numbers and `~` markers).** Each window's text area gains a
+  gutter: 1-based absolute line numbers, right-aligned, one trailing pad
+  column, `gutter_width = max(4, digits(last present line) + 1)` (vim's
+  `numberwidth=4` look). Rows past EOF paint `~` at the window's left edge
+  with no number (vim semantics). "Past EOF" is *absence from the sparse
+  line cache*: the server's snapshot sends a `LineUpdate` for every
+  existing line in the viewport — including empty ones — so within the
+  rendered viewport, an absent row can only be beyond the buffer's end.
+  The gutter is client chrome (like the status rows), always on in v1, in
+  a fixed dim style; a toggle awaits settings-on-the-wire. Cursor math and
+  click mapping both offset by the same `gutter_width` function. A window
+  too narrow for the gutter plus one text cell drops the gutter entirely.
+
+- **G4-4 (click-to-caret routes through the command seam as a neutral
+  command).** `MouseEvent` gains a `view: ViewId` field (protocol change,
+  pre-freeze; the golden mouse pin is regenerated), and its `row`/`col`
+  contract is sharpened: row relative to the named window's text-area top,
+  col a char-scalar column (render-coordinate units). The TUI resolves the
+  clicked window from its cached layout, translates cells → (view, row,
+  col) using the gutter and `width` inverses over the cached line text,
+  and sends a left-press `Mouse` only (release/drag/middle/right stay
+  client-dropped in v1). The server's `Mouse` arm resolves the wire view
+  to its core view and feeds the neutral command **`mouse-click`** with
+  `args = {row, col}` through the ordinary `feed_command` seam — fresh
+  coroutine, undo boundary, effect drain, and one paired after-input
+  render all inherited, and the whole path is debug-client scriptable
+  (`:cmd mouse-click 3 7`). The Lua handler (in `window.lua`, since focus
+  policy lives there) does two things: **focus follows click** — find the
+  leaf whose view id matches `ctx.view`, re-point `t.focus`, and emit the
+  layout only when focus actually changed (a click in the focused window
+  emits nothing) — then **place the caret**:
+  `line = ctx.view:viewport().top_line + row` (the server's authoritative
+  scroll, not the client cache), byte offset via G4-5, and a collapsed
+  `set_selections` (which already breaks undo coalescing on motion and
+  normalizes). A clicked view absent from the tree (e.g. a mirror) skips
+  the focus step but still moves the caret. Click = collapse to a single
+  caret; ctrl-click-adds-a-cursor and drag selections are deferred.
+
+- **G4-5 (`buffer:position_to_offset(line, col)` — the clamping
+  conversion).** The existing `line_col_to_byte` takes a *byte* column and
+  raises on out-of-bounds — right for programmer errors, wrong for a
+  click, which is a gesture at wherever the user aimed. New core
+  mechanism: `Buffer::position_to_offset(line, col)` takes a char-scalar
+  column, clamps `line` to the last buffer line and `col` to the line's
+  content length, and returns a valid byte offset (never fails, always a
+  char boundary). Exposed on `BufferHandle`; the click handler is its
+  first consumer, vim's `G`-style clamping motions a likely second.
+
+- **G4-6 (hover wheel routing is pure client policy).** The wheel scrolls
+  the window *under the pointer*, not the focused one: crossterm wheel
+  events carry cell coordinates, the TUI finds the containing layout
+  window (`window_at`), and sends `ViewportMoved` for that window's view
+  using its own cached `top_line`. Focus does not change (hover ≠ click).
+  Outside any window — or before a layout exists — the focused view stays
+  the target, as today. No protocol or server change: G1-4's peek
+  semantics and the caret-moved clamp gate already do the rest per view.
+
+- **G4-7 (the modal prompt is client chrome drawn behind ratatui's
+  back).** The F-5 `Prompt` request finally gets a real UI. The TUI
+  registers `on_prompt`; the handler runs a small modal loop that draws
+  the question + input line over the terminal's last row (the global
+  status row) with direct crossterm commands — the same
+  bypass-the-frame-buffer pattern as the OSC 52 write — and blocks on
+  `event::read()` until Enter (accept) or `Esc`/`C-g` (cancel → `None`).
+  Editing v1: chars append, `Backspace` deletes, `C-u` clears, `Paste`
+  inserts with newlines stripped, the `default` prefills the line. The
+  pure line-editing state machine (`PromptLine`) is its own unit-tested
+  type; the drawing wrapper stays thin. Blocking the UI loop is the point
+  (it *is* modal); server pushes simply queue in the transport meanwhile.
+  On completion the shared overlay-dirty flag forces a full repaint, so
+  the borrowed status row is repainted by the next frame. Server-side the
+  demoted command resumes via the existing `Dispatcher::resolve` path —
+  no changes.
+
+- **G4-8 (timed message clear is client policy).** A message is transient
+  chrome; five seconds after the TUI last saw `client.message()` change to
+  a non-empty value, it calls the new `Client::clear_message()` (a local
+  cache reset — no wire traffic, and any later `MessageArea` simply
+  overwrites). The 100 ms poll loop is the timer; no threads. The debug
+  client keeps printing messages as lines (nothing to clear).
+
+### Cross-chunk contracts
+
+Pinned before implementation because three chunks meet here:
+
+1. `MouseEvent { kind, view: ViewId, row: u32, col: u32, modifiers }`,
+   row/col per G4-4; the client sends left-press only.
+2. `Client::click(view, row, col)` (constructs the left-press event) and
+   `Client::clear_message()`.
+3. Neutral command `mouse-click` with string args `{row, col}`; `ctx.view`
+   is the *clicked* view (the server feeds the resolved core view).
+4. `buffer:position_to_offset(line, col)` clamps; never raises on
+   out-of-range positions (stale-guard errors still apply).
+5. The TUI render chunk exposes `gutter_width(view: &ViewState,
+   text_height: u16) -> u16` and `width::{display_column, char_column_at}`
+   for the input chunk's click translation; both chunks use the same
+   functions so paint and click mapping cannot disagree.
+6. Message timeout: 5 s, a TUI constant.
+
+### Tests
+
+iota-core: `position_to_offset` clamps line past EOF to the last line, col
+past line end to line end, mid-multibyte cols can't occur (char columns),
+empty buffer → 0. iota-lua: the binding round-trips; `mouse-click` places
+the caret (collapsed selection at the position) and breaks insert
+coalescing; a click on a view in an unfocused leaf re-points tree focus
+and emits a layout; a click on the focused leaf emits nothing. iota-server:
+a `Mouse` left-press moves the caret and answers with one render (delta
+with the new cursor); a press in the *other* window of a split changes
+`LayoutUpdate.focused` and routes subsequent keys there; a click below EOF
+lands on the last line; the golden mouse pin carries `view`. iota-client:
+`click` emits the expected notification; `clear_message` empties the
+cache. TUI: `TestBackend` — numbered gutter rows, `~` on past-EOF rows, a
+CJK line places the hardware cursor at the doubled display column, gutter
+offsets both; `PromptLine` accept/cancel/backspace/`C-u`/default/paste;
+`window_at` picks the right window and rejects status-row/global-row
+cells; wheel-over-unfocused-window targets that window's view. Live
+smoke (pty): paste a multi-line block in insert mode (arrives as one
+undo unit — a single `u` removes it all); `:e` + type a path in the modal
+prompt; click in the other split window (focus + caret follow); wheel
+over the unfocused window scrolls it; line numbers and `~` visible;
+a `:cmd` error message clears after ~5 s.
+
+### Deferred (G-4 gaps)
+
+Drag selections and ctrl-click cursor addition; middle-click paste;
+status-row clicks (focus or resize); a line-number toggle/relative
+numbers (wants settings on the wire); tab-width handling in display
+columns (tabs render as ratatui gives them, pre-existing); grapheme-exact
+columns in core (scalar approximation stands); prompt history/completion.
+
 ## Slice G-3: splits & windows
 
 The single-window editor grows real splits: multiple windows per client, each
@@ -156,6 +320,8 @@ Ratios and interactive window resizing; `:split <file>`; mouse
 focus-follows-click (G-4); buffer names on the wire for window status
 labels; cua window bindings (needs its command-line story); the emacs
 `C-x 2` family (no emacs package yet).
+
+## Slice G-1: viewport & scrolling
 
 Today the viewport never moves: `View::scroll_top` exists but nothing writes
 it except `ViewportMoved` (which no client sends), the server renders every
