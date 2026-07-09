@@ -19,6 +19,164 @@ freeze. Sliced so each lands with the usual gauntlet:
 | **G-4** | Input/render polish: bracketed paste → `TextInput`, wide-grapheme cursor columns, the TUI modal prompt (F-5 deferral), mouse click-to-caret, line numbers + `~` past-EOF markers, timed message clear. |
 | **G-5** | Dogfooding fixes + the freeze checkpoint: keyrepeat latency vs the §6.5 budget (dispatch contingencies decision), arm the golden corpus, declare protocol 1.0-beta, decide the debug client's fate (likely kept as the scriptable protocol harness). |
 
+## Slice G-5: dogfooding + the freeze checkpoint
+
+Phase 5's closing slice. Three dogfooding fixes queued by the G-4 smoke —
+vim sessions that start in the wrong state, `:e newfile` failing politely
+instead of opening a new file, window status rows labelled `[view 3]` — and
+then the checkpoint itself: measure the keystroke path against the §6.5
+budget, arm the golden corpus so post-freeze wire changes cost a deliberate
+act, stamp the protocol 1.0-beta, and settle the debug client's fate.
+
+**Ordering is load-bearing:** the buffer-name fix (G5-3) is a protocol
+change and must be the *last* one — the version bump regenerates the three
+pins that carry version bytes, and the digest (G5-5) is computed over the
+final pins. G5-1..G5-4 land first, then G5-5/G5-6 arm and stamp.
+
+### Decisions
+
+- **G5-1 (default view state is engine mechanism).** The core default
+  (`View::DEFAULT_STATE = "insert"`) is right for base/cua and wrong for
+  vim, and no hook fires early enough to fix the *first* view of a session
+  (the G-3 split fix copies the splitting view's state, but the first view
+  has nothing to copy from). Mechanism: `Editor` carries
+  `default_view_state` (an opaque label, default `"insert"` — core stays
+  state-uninterpreting), stamped onto every view `Editor::open_view`
+  creates. Lua surface: `iota.state.set_default(name)` — the
+  `runtime/core/keymap.lua` wrapper asserts the state is defined
+  (programmer-error convention), then calls the Rust-registered raw
+  binding. vim calls it once after defining its states; base/cua leave the
+  default alone. Paradigm-neutral: any package may claim the default; the
+  G-3 split-inheritance rule still overrides it (explicit `set_state`
+  after open), so splits behave exactly as before. Not retroactive —
+  config loads before the first connection, so no view exists to migrate.
+
+- **G5-2 (`edit` on a missing path opens a new empty buffer).** vim/emacs
+  semantics: `:e newfile.txt` binds an empty buffer to the path; the first
+  save creates the file. In the `fn edit` helper (`iota-lua/view.rs`),
+  `ErrorKind::NotFound` stops being an error: the buffer is replaced with
+  empty content, the path is bound, and the status reads
+  `"<path>" [new file]`. Every other I/O failure (permission denied,
+  is-a-directory) still returns `(nil, "open failed: …")` and leaves the
+  buffer alone. The `buffer-open` hook fires on the new-file path too, so
+  language modes attach by extension before the file exists. Save needs
+  nothing: the existing write path creates files. This makes the `C-o`
+  prompt's most natural use — a new file — actually work.
+
+- **G5-3 (buffer identity rides the render path: `ViewInfo`).** Window
+  status labels need buffer names, and no protocol message carries one.
+  New notification `ServerNotification::ViewInfo { view: ViewId, path:
+  Option<String> }` — the buffer's full path (`None` for scratch); how to
+  display it is client policy (the TUI paints the basename, a GUI could
+  use the full path in a title bar). Emission is a per-connection diff on
+  the established `RenderState` pattern: the render state remembers the
+  last-sent path, and before any render message (delta or snapshot) for a
+  (connection, view) whose current path differs — including the first
+  render, when the state is fresh — a `ViewInfo` goes out first. One
+  rule, every path covered by construction: Hello, split registration,
+  attach, resync, and a mid-session `:e` (which changes the shared
+  buffer's path and re-labels *both* windows of a split on the next
+  render). No re-emission on ordinary edits. The TUI caches `path` on
+  `ViewState`, and `window_status_label` becomes basename-or-`[scratch]`.
+  Golden pin added. Pre-freeze wire change — the last one.
+
+- **G5-4 (latency is measured at the client's sync point; the debug
+  client is the harness).** `Client::tick()` blocks for the one render
+  the server emits per input — so `send_key` → `tick` *is* the end-to-end
+  keystroke measurement (dispatch + Lua command + edit + encode + render
+  message), over the real protocol, minus terminal paint. No new
+  instrumentation, no criterion dependency: the debug client gains
+  `:bench <n> [key]` — n round trips, default key `x` (the self-insert
+  hot path), or a chord token (`C-f` exercises the page-motion/snapshot
+  path, the data the deferred `ViewDelta.scroll` optimization needs).
+  Reports min/p50/p90/p99/max in microseconds. Run against the release
+  binary. The checkpoint compares against §6.5: ≤1ms server-side per
+  keystroke, ≤16ms end-to-end, keyrepeat at 30–50Hz needs sustained
+  ≤20–33ms. The pre-authorized dispatch contingencies (compiled keychord
+  tries, inlined hot commands, dual dispatch) are invoked only if the
+  numbers bust the budget; the expectation is they stay deferred, with
+  the numbers recorded here as the evidence. The `ViewDelta.scroll`
+  reveal optimization gets the same treatment from the `C-f` numbers.
+
+- **G5-5 (the corpus arms via a digest pinned beside the version).**
+  Today an intentional pre-freeze pin edit and an accidental post-freeze
+  wire break look identical to `cargo test`. Arming makes the second
+  cost a deliberate act: `version.rs` gains `GOLDEN_CORPUS_DIGEST: u64`
+  — FNV-1a 64 over every pinned hex literal in `golden.rs`, in file
+  order — and a new golden test self-scans its own source
+  (`include_str!`) for hex-only string literals (even length ≥ 16; test
+  names and message strings all contain non-hex characters) and asserts
+  the digest. Any pin edit now fails two tests, and fixing the digest
+  means editing `version.rs` — the file whose header states the freeze
+  policy and whose `PROTOCOL_VERSION` the change must justify. No CI
+  machinery, works locally, no new dependency. Alongside: the one
+  coverage gap closes — an iota-server test drives `Hello` with a
+  mismatched major and asserts the `IncompatibleVersion` rejection
+  end-to-end (only the error's wire format is pinned today).
+
+- **G5-6 (protocol 1.0-beta).** `PROTOCOL_VERSION` becomes `(1, 0)`.
+  Rule 5 says the protocol freezes after Phase 5, and G-5 is Phase 5's
+  end: from here, additive changes bump minor, breaking changes bump
+  major. The *beta* qualifier is the compatibility-window waiver: until
+  the first public release, a breaking change needs a major bump and
+  regenerated pins (the deliberate act G5-5 enforces) but no
+  interoperability window — both clients are in-tree and update
+  atomically. `docs/protocol.md` gains a Versioning & Freeze section
+  recording all of this; DESIGN §6.4 gets the freeze date. The bump
+  itself regenerates the three version-carrying pins (`hello_request`,
+  `hello_response`, `incompatible_version_error_response`); the digest
+  is computed after.
+
+- **G5-7 (the debug client is kept: the protocol's REPL).** Rule 4
+  called it throwaway; it has earned permanence instead. It is the
+  scriptable protocol harness (line-oriented, stdin-drivable,
+  deterministic via `tick`), the latency-bench host (G5-4), and the
+  reference implementation for optional client handlers (F-5 prompts,
+  the `:clip` clipboard). It stays exempt from polish and subject to
+  Rules 1–3, permanently. CLAUDE.md's Rule 4 wording is amended to
+  match.
+
+### Cross-chunk contracts
+
+1. `ServerNotification::ViewInfo(ViewInfo)` with `struct ViewInfo
+   { view: ViewId, path: Option<String> }` — full path or `None`;
+   emitted before the render message whenever the last-sent path
+   differs; golden-pinned.
+2. `iota.state.set_default(name)` asserts the state is defined, then
+   stores the label on the `Editor`; `Editor::open_view` stamps it.
+3. `view:edit(path)`: `NotFound` → empty buffer bound to `path`, status
+   `"<path>" [new file]`; other errors unchanged.
+4. `:bench <n> [key]` in the debug client; key defaults to `x`, accepts
+   the server's chord-token syntax (`C-f`); stats printed as one line.
+5. `GOLDEN_CORPUS_DIGEST: u64` (FNV-1a 64) lives in `version.rs`;
+   `PROTOCOL_VERSION = (1, 0)` after G5-3 lands.
+
+### Tests
+
+iota-core: `open_view` stamps the editor's default state; the default is
+settable and `"insert"` when unset. iota-lua: `iota.state.set_default`
+raises on an undefined state; with the vim runtime loaded the first view
+starts in `normal` (no initial `Esc`); the split-inheritance pin still
+holds; `edit` to a nonexistent path yields an empty buffer with the path
+bound and a `[new file]` status; `edit` to a directory still errors and
+leaves the buffer alone. iota-protocol: `view_info_notification` golden
+pin; the corpus-digest test; version-constant tests updated for `(1, 0)`.
+iota-server: the first render after Hello carries `ViewInfo { path: None }`
+(scratch); `:cmd edit <path>` emits `ViewInfo` with the path before the
+render; a split's new view gets its own `ViewInfo`; an ordinary edit
+re-emits nothing (the diff holds); a `Hello` with a mismatched major is
+rejected with `IncompatibleVersion` end-to-end. iota-client: `ViewInfo`
+updates `ViewState.path`. iota-tui: `window_status_label` renders
+basename and `[scratch]`; the two-window `TestBackend` draw shows the
+labels. iota-debug-client: `:bench` argument parsing and the stats
+summary (pure function). Live smoke (pty, vim config): the session starts
+in `normal` (`x` does not self-insert; `i` enters insert); `:sp` shows
+`[scratch]` on both window status rows; `:e /tmp/<new path>` opens
+`[new file]`, re-labels both windows with the basename, typed text +
+`:w` creates the file on disk; separately, `:bench 2000` and
+`:bench 500 C-f` numbers from the release debug client recorded in the
+as-built against the §6.5 budget.
+
 ## Slice G-4: input & render polish
 
 The TUI grows the affordances that separate an editor from a demo: paste
