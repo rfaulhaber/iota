@@ -16,8 +16,8 @@ use iota_protocol::{
     FromClient, FromServer, HelloResult, KeyCode, KeyEvent, Layout, LineUpdate, Modifiers,
     MouseButton, MouseEvent, MouseKind, PROTOCOL_VERSION, ProtocolError, ProtocolVersion,
     RequestId, Rgb, ServerNotification, ServerRequest, ServerResponse, Style, StyleId,
-    StyleTableUpdate, StyledSpan, ViewDelta, ViewId, ViewSnapshot, Window, WindowId, decode,
-    encode,
+    StyleTableUpdate, StyledSpan, ViewDelta, ViewId, ViewInfo, ViewSnapshot, Window, WindowId,
+    decode, encode,
 };
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -57,7 +57,7 @@ fn hello_request() {
                 version: PROTOCOL_VERSION,
             },
         },
-        "81a752657175657374920181a548656c6c6f92a6676f6c64656e920001",
+        "81a752657175657374920181a548656c6c6f92a6676f6c64656e920100",
     );
 }
 
@@ -95,7 +95,7 @@ fn hello_response() {
                 version: PROTOCOL_VERSION,
             })),
         },
-        "81a8526573706f6e7365920181a24f6b81a548656c6c6f92a4696f7461920001",
+        "81a8526573706f6e7365920181a24f6b81a548656c6c6f92a4696f7461920100",
     );
 }
 
@@ -278,6 +278,17 @@ fn layout_update_notification() {
             focused: ViewId(0),
         })),
         "81ac4e6f74696669636174696f6e81ac4c61796f757455706461746592919600000000501800",
+    );
+}
+
+#[test]
+fn view_info_notification() {
+    assert_golden(
+        &FromServer::Notification(ServerNotification::ViewInfo(ViewInfo {
+            view: ViewId(1),
+            path: Some("/tmp/example.txt".to_owned()),
+        })),
+        "81ac4e6f74696669636174696f6e81a856696577496e666f9201b02f746d702f6578616d706c652e747874",
     );
 }
 
@@ -494,6 +505,65 @@ fn incompatible_version_error_response() {
                 client: ProtocolVersion::new(1, 0),
             }),
         },
-        "81a8526573706f6e7365920181a345727281b3496e636f6d70617469626c6556657273696f6e92920001920100",
+        "81a8526573706f6e7365920181a345727281b3496e636f6d70617469626c6556657273696f6e92920100920100",
+    );
+}
+
+// ── Corpus digest (G5-5) ─────────────────────────────────────────────
+
+/// Self-scans this file for the pinned hex literals and checks their FNV-1a
+/// 64 digest against [`iota_protocol::GOLDEN_CORPUS_DIGEST`].
+///
+/// This is what arms the corpus: without it, an edited pin and a broken
+/// codec both just look like a failing `cargo test`, indistinguishable from
+/// each other and from an intentional pre-freeze update. With it, any pin
+/// edit — deliberate or accidental — also fails *this* test, and the only
+/// way to make it pass again is to update `GOLDEN_CORPUS_DIGEST` in
+/// `version.rs`, the file that states the freeze policy and whose
+/// `PROTOCOL_VERSION` the change must justify.
+#[test]
+fn corpus_digest_is_pinned_beside_the_version() {
+    const SOURCE: &str = include_str!("golden.rs");
+
+    // Pins are the only string literals here that are hex-only, even length,
+    // and at least 16 characters — test names and message strings all fail
+    // one of those tests. Splitting on '"' works because no pin (or any
+    // other string literal in this file) contains an escaped quote.
+    let pins: Vec<&str> = SOURCE
+        .split('"')
+        .enumerate()
+        .filter_map(|(i, segment)| (i % 2 == 1).then_some(segment))
+        .filter(|segment| {
+            segment.len() >= 16
+                && segment.len() % 2 == 0
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+        .collect();
+
+    assert!(
+        pins.len() > 30,
+        "expected to find the golden corpus's pins (>30), found {} — the \
+         extraction filter is broken",
+        pins.len()
+    );
+
+    let mut digest: u64 = 0xcbf29ce484222325;
+    for pin in &pins {
+        for byte in pin.bytes() {
+            digest ^= u64::from(byte);
+            digest = digest.wrapping_mul(0x100000001b3);
+        }
+        digest ^= u64::from(b'\n');
+        digest = digest.wrapping_mul(0x100000001b3);
+    }
+
+    assert_eq!(
+        digest,
+        iota_protocol::version::GOLDEN_CORPUS_DIGEST,
+        "golden corpus changed (actual digest: 0x{digest:016x}) — if this is \
+         an intentional wire change, bump PROTOCOL_VERSION and update \
+         GOLDEN_CORPUS_DIGEST in version.rs",
     );
 }

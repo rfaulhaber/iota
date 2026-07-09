@@ -15,6 +15,7 @@
 use std::cell::RefCell;
 use std::io::{self, BufRead, Write};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use iota_client::Client;
 use iota_protocol::{CursorShape, KeyCode, KeyEvent, Modifiers, Style, StyledSpan};
@@ -140,6 +141,42 @@ pub fn run<R: BufRead + 'static, W: Write + 'static>(
                 render(client, &mut *output.borrow_mut())?;
                 continue;
             }
+            Action::Bench { n, key, label } => {
+                // Each iteration's timer spans exactly the round trip G5-4
+                // measures: dispatch + Lua command + edit + encode + render
+                // message, over the real protocol (the same pair `:key`
+                // uses), minus terminal paint.
+                let mut durations = Vec::with_capacity(n);
+                let mut failed = false;
+                for _ in 0..n {
+                    let start = Instant::now();
+                    if client.send_key(key).is_err() || client.tick().is_err() {
+                        failed = true;
+                        break;
+                    }
+                    durations.push(start.elapsed());
+                }
+                if failed {
+                    break;
+                }
+                if !client.is_running() {
+                    writeln!(output.borrow_mut(), "server shut down")?;
+                    break;
+                }
+                match bench_stats(&durations) {
+                    Some(stats) => writeln!(
+                        output.borrow_mut(),
+                        "bench: n={n} key={label} min={} p50={} p90={} p99={} max={}",
+                        format_duration(stats.min),
+                        format_duration(stats.p50),
+                        format_duration(stats.p90),
+                        format_duration(stats.p99),
+                        format_duration(stats.max),
+                    )?,
+                    None => writeln!(output.borrow_mut(), "bench: n=0 key={label} (no samples)")?,
+                }
+                continue;
+            }
         }
 
         // Everything above this point that reached the server is answered with
@@ -229,6 +266,15 @@ enum Action {
     Detach,
     /// `:clip` — show the fake clipboard's current contents (P4-23).
     Clip,
+    /// `:bench <n> [key]` — round-trip `n` `send_key`+`tick` pairs and report
+    /// latency percentiles (G5-4). `key` is a chord token (`x`, `C-f`,
+    /// `PageDown`); `label` is the token as typed (or the default `x`), kept
+    /// for the summary line.
+    Bench {
+        n: usize,
+        key: KeyEvent,
+        label: String,
+    },
     Unknown(String),
 }
 
@@ -275,6 +321,23 @@ fn interpret(line: &str) -> Action {
         "mirror" => Action::Mirror,
         "detach" => Action::Detach,
         "clip" => Action::Clip,
+        "bench" => match parts.next() {
+            None => Action::Unknown("bench (needs an iteration count)".to_owned()),
+            Some(n_str) => match n_str.parse::<usize>() {
+                Ok(0) | Err(_) => Action::Unknown(format!("bench (bad iteration count: {n_str})")),
+                Ok(n) => {
+                    let token = parts.next().unwrap_or("x");
+                    match parse_key_token(token) {
+                        Ok(key) => Action::Bench {
+                            n,
+                            key,
+                            label: token.to_owned(),
+                        },
+                        Err(_) => Action::Unknown(format!("bench (bad key token: {token})")),
+                    }
+                }
+            },
+        },
         // `:ctrl v` — a ctrl-modified character (the server tokenizes it as
         // `C-v`), since `:key` has no modifier syntax.
         "ctrl" => match parts.next().and_then(|arg| {
@@ -299,6 +362,113 @@ fn interpret(line: &str) -> Action {
 
 fn key(code: KeyCode) -> Action {
     Action::Key(KeyEvent::new(code, Modifiers::NONE))
+}
+
+/// Parse a single chord token the way `:bench` accepts them: a bare
+/// printable char (`x`), a `C-<char>` / `M-<char>` modified char, or one of
+/// the named keys below (`PageDown`, `Enter`, …). This mirrors the modifier
+/// spelling the server's `key_token` uses (`iota-server`'s `char_mods`) so a
+/// token typed here names the same chord a real keypress would — it does not
+/// reuse that function, which is private to the server crate.
+fn parse_key_token(token: &str) -> Result<KeyEvent, String> {
+    let (modifiers, rest) = if let Some(rest) = token.strip_prefix("C-") {
+        (
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::NONE
+            },
+            rest,
+        )
+    } else if let Some(rest) = token.strip_prefix("M-") {
+        (
+            Modifiers {
+                alt: true,
+                ..Modifiers::NONE
+            },
+            rest,
+        )
+    } else {
+        (Modifiers::NONE, token)
+    };
+
+    if rest.is_empty() {
+        return Err(format!("empty key after modifier in {token:?}"));
+    }
+    if let Some(code) = named_key(rest) {
+        return Ok(KeyEvent::new(code, modifiers));
+    }
+    let mut chars = rest.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Ok(KeyEvent::new(KeyCode::Char(c), modifiers)),
+        _ => Err(format!("unrecognized key token {token:?}")),
+    }
+}
+
+/// The named keys `:bench` accepts, spelled as the protocol's `KeyCode`
+/// variants (`Esc` for `KeyCode::Escape` is the one departure, matching the
+/// short word players actually type).
+fn named_key(word: &str) -> Option<KeyCode> {
+    Some(match word {
+        "Enter" => KeyCode::Enter,
+        "Tab" => KeyCode::Tab,
+        "Esc" => KeyCode::Escape,
+        "PageUp" => KeyCode::PageUp,
+        "PageDown" => KeyCode::PageDown,
+        "Up" => KeyCode::Up,
+        "Down" => KeyCode::Down,
+        "Left" => KeyCode::Left,
+        "Right" => KeyCode::Right,
+        "Home" => KeyCode::Home,
+        "End" => KeyCode::End,
+        "Backspace" => KeyCode::Backspace,
+        "Delete" => KeyCode::Delete,
+        _ => return None,
+    })
+}
+
+/// Latency percentile summary over a batch of `:bench` round-trip durations
+/// (G5-4).
+struct BenchStats {
+    min: Duration,
+    p50: Duration,
+    p90: Duration,
+    p99: Duration,
+    max: Duration,
+}
+
+/// Compute [`BenchStats`] over `durations`, or `None` for an empty batch
+/// (never panics on empty input). Percentiles use the nearest-rank method:
+/// `rank = ceil(p/100 * n)`, 1-based, clamped into range.
+fn bench_stats(durations: &[Duration]) -> Option<BenchStats> {
+    if durations.is_empty() {
+        return None;
+    }
+    let mut sorted = durations.to_vec();
+    sorted.sort_unstable();
+    let n = sorted.len();
+    let rank = |p: f64| {
+        let r = ((p / 100.0) * n as f64).ceil() as usize;
+        sorted[r.clamp(1, n) - 1]
+    };
+    Some(BenchStats {
+        min: sorted[0],
+        p50: rank(50.0),
+        p90: rank(90.0),
+        p99: rank(99.0),
+        max: sorted[n - 1],
+    })
+}
+
+/// Human-friendly duration formatting for the `:bench` summary line:
+/// microseconds below 1ms (matches the keystroke-path budget's own units,
+/// DESIGN §6.5), milliseconds with one decimal at and above it.
+fn format_duration(d: Duration) -> String {
+    let micros = d.as_micros();
+    if micros < 1000 {
+        format!("{micros}µs")
+    } else {
+        format!("{:.1}ms", d.as_secs_f64() * 1000.0)
+    }
 }
 
 fn render<W: Write>(client: &Client, output: &mut W) -> io::Result<()> {
@@ -442,6 +612,11 @@ fn write_help<W: Write>(output: &mut W) -> io::Result<()> {
         output,
         "  :clip           show the fake clipboard's contents"
     )?;
+    writeln!(
+        output,
+        "  :bench <n> [key]  n round trips (send_key+tick); key defaults to x, \
+         accepts C-<char>/M-<char> and named keys (e.g. PageDown)"
+    )?;
     Ok(())
 }
 
@@ -498,6 +673,108 @@ mod tests {
     #[test]
     fn clip_command_parses() {
         assert!(matches!(interpret(":clip"), Action::Clip));
+    }
+
+    #[test]
+    fn bench_command_defaults_to_key_x() {
+        match interpret(":bench 3") {
+            Action::Bench { n, key, label } => {
+                assert_eq!(n, 3);
+                assert_eq!(key, KeyEvent::new(KeyCode::Char('x'), Modifiers::NONE));
+                assert_eq!(label, "x");
+            }
+            other => panic!("expected Bench, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bench_command_parses_an_explicit_chord_token() {
+        match interpret(":bench 10 C-f") {
+            Action::Bench { n, key, label } => {
+                assert_eq!(n, 10);
+                assert_eq!(
+                    key,
+                    KeyEvent::new(
+                        KeyCode::Char('f'),
+                        Modifiers {
+                            ctrl: true,
+                            ..Modifiers::NONE
+                        }
+                    )
+                );
+                assert_eq!(label, "C-f");
+            }
+            other => panic!("expected Bench, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bench_command_rejects_bad_input() {
+        assert!(matches!(interpret(":bench"), Action::Unknown(_)));
+        assert!(matches!(interpret(":bench 0"), Action::Unknown(_)));
+        assert!(matches!(interpret(":bench abc"), Action::Unknown(_)));
+        assert!(matches!(interpret(":bench 3 Q-bogus"), Action::Unknown(_)));
+    }
+
+    #[test]
+    fn parse_key_token_accepts_a_bare_char() {
+        assert_eq!(
+            parse_key_token("x"),
+            Ok(KeyEvent::new(KeyCode::Char('x'), Modifiers::NONE))
+        );
+    }
+
+    #[test]
+    fn parse_key_token_accepts_a_ctrl_modifier() {
+        assert_eq!(
+            parse_key_token("C-f"),
+            Ok(KeyEvent::new(
+                KeyCode::Char('f'),
+                Modifiers {
+                    ctrl: true,
+                    ..Modifiers::NONE
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn parse_key_token_accepts_a_named_key() {
+        assert_eq!(
+            parse_key_token("PageDown"),
+            Ok(KeyEvent::new(KeyCode::PageDown, Modifiers::NONE))
+        );
+    }
+
+    #[test]
+    fn parse_key_token_rejects_garbage() {
+        assert!(parse_key_token("NotAKey").is_err());
+        assert!(parse_key_token("Q-x").is_err());
+        assert!(parse_key_token("").is_err());
+    }
+
+    #[test]
+    fn bench_stats_of_empty_input_is_none() {
+        assert!(bench_stats(&[]).is_none());
+    }
+
+    #[test]
+    fn bench_stats_computes_nearest_rank_percentiles() {
+        let durations: Vec<Duration> = (1..=100u64).map(Duration::from_millis).collect();
+        let Some(stats) = bench_stats(&durations) else {
+            panic!("expected Some(stats) for non-empty input");
+        };
+        assert_eq!(stats.min, Duration::from_millis(1));
+        assert_eq!(stats.p50, Duration::from_millis(50));
+        assert_eq!(stats.p90, Duration::from_millis(90));
+        assert_eq!(stats.p99, Duration::from_millis(99));
+        assert_eq!(stats.max, Duration::from_millis(100));
+    }
+
+    #[test]
+    fn format_duration_switches_units_at_one_millisecond() {
+        assert_eq!(format_duration(Duration::from_micros(999)), "999µs");
+        assert_eq!(format_duration(Duration::from_micros(1500)), "1.5ms");
     }
 
     /// A `Write` sink over a shared buffer so a test can read back what `run`
@@ -617,6 +894,89 @@ mod tests {
 
         let printed = String::from_utf8(out_buf.borrow().clone()).unwrap();
         assert!(printed.contains("path?"));
+
+        fake_server.join().unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn bench_command_prints_a_summary_line() {
+        use iota_client::Client;
+        use iota_protocol::{
+            ClientNotification, ClientRequest, FromClient, FromServer, HelloResult,
+            PROTOCOL_VERSION, ServerNotification, ServerResponse, ViewDelta, ViewId, ViewSnapshot,
+            in_process,
+        };
+
+        let (client_t, server_t) = in_process();
+        let fake_server = std::thread::spawn(move || {
+            let FromClient::Request {
+                id,
+                request: ClientRequest::Hello { .. },
+            } = server_t.recv().unwrap()
+            else {
+                unreachable!("expected Hello");
+            };
+            server_t
+                .send(FromServer::Response {
+                    id,
+                    result: Ok(ServerResponse::Hello(HelloResult {
+                        server_name: "test".to_owned(),
+                        version: PROTOCOL_VERSION,
+                    })),
+                })
+                .unwrap();
+            server_t
+                .send(FromServer::Notification(ServerNotification::ViewSnapshot(
+                    ViewSnapshot {
+                        view: ViewId(1),
+                        version: 1,
+                        top_line: 0,
+                        lines: vec![],
+                        cursors: vec![],
+                    },
+                )))
+                .unwrap();
+
+            // `:bench 3` sends three Key notifications, each answered by its
+            // own terminal render so `tick()` completes each iteration.
+            for i in 0..3u64 {
+                let FromClient::Notification(ClientNotification::Key(k)) = server_t.recv().unwrap()
+                else {
+                    unreachable!("expected a Key notification from :bench");
+                };
+                assert_eq!(k, KeyEvent::new(KeyCode::Char('x'), Modifiers::NONE));
+                server_t
+                    .send(FromServer::Notification(ServerNotification::ViewDelta(
+                        ViewDelta {
+                            view: ViewId(1),
+                            version: 2 + i,
+                            scroll: None,
+                            truncate: None,
+                            lines: vec![],
+                            cursors: vec![],
+                        },
+                    )))
+                    .unwrap();
+            }
+
+            let FromClient::Notification(ClientNotification::Goodbye) = server_t.recv().unwrap()
+            else {
+                unreachable!("expected Goodbye");
+            };
+        });
+
+        let mut client = Client::connect(client_t, "test").unwrap();
+        let input = io::Cursor::new(b":bench 3\n:q\n".to_vec());
+        let out_buf = Rc::new(RefCell::new(Vec::new()));
+        let output = SharedBuf(Rc::clone(&out_buf));
+
+        run(&mut client, input, output).unwrap();
+
+        let printed = String::from_utf8(out_buf.borrow().clone()).unwrap();
+        assert!(printed.contains("bench: n=3 key=x"));
+        assert!(printed.contains("min="));
+        assert!(printed.contains("max="));
 
         fake_server.join().unwrap();
     }

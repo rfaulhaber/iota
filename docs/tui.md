@@ -177,6 +177,81 @@ in `normal` (`x` does not self-insert; `i` enters insert); `:sp` shows
 `:bench 500 C-f` numbers from the release debug client recorded in the
 as-built against the §6.5 budget.
 
+### As-built (2026-07-09)
+
+Shipped as designed; the seven decisions held. The load-bearing ordering
+held too: `ViewInfo` landed as the final wire change, the three
+version-carrying pins regenerated once for `(1, 0)`, and the digest was
+computed over the finished 33-pin corpus.
+
+**The checkpoint numbers.** Release build, in-process transport, measured
+at `send_key` → `tick` (the full pipeline minus terminal paint):
+
+| Scenario | n | min | p50 | p90 | p99 | max |
+|----------|---|-----|-----|-----|-----|-----|
+| cua self-insert `x` | 2000 | 29µs | 39µs | 71µs | 160µs | 2.2ms |
+| vim `l` (dispatch floor) | 2000 | 17µs | 28µs | 33µs | 57µs | 165µs |
+| vim `C-f` (page = full snapshot, 30k-line file) | 500 | 57µs | 62µs | 68µs | 179µs | 217µs |
+
+Median ~25× under the §6.5 1ms server-side budget; worst single
+observation (2.2ms, 1 of 2000) still ~7× inside the 16ms end-to-end
+budget — keyrepeat at 30–50Hz cannot stutter. **Decision: every dispatch
+contingency stays unbuilt** (compiled keychord tries, inlined hot
+commands, dual dispatch), and the `ViewDelta.scroll` reveal optimization
+stays deferred — a `C-f` that re-encodes a full 24-row snapshot per press
+costs 62µs at median. Both now have evidence instead of hope. The
+unprofiled axis remains many-cursor editing; the contingencies stay
+pre-authorized for whenever a real multi-cursor workload exists to
+measure.
+
+Mechanism notes, where the as-built differs from or sharpens the design:
+`render_view` was already the sole function sending a
+`ViewSnapshot`/`ViewDelta` to a connection, so the `ViewInfo` diff
+landed exactly once (`RenderState` grew the last-sent path and dropped
+`Copy`); an absent render-state entry and a changed path are one
+comparison (`Option` equality), so fresh Hello / reattach / new split
+window / mid-session `:e` all emit through the same line. The
+new-file `edit` path flows through the same adoption code as a
+successful read (path bound, `modified` false, `buffer-open` fired —
+language modes attach by extension before the file exists). The version
+bump itself surfaced one wart: with `minor = 0`,
+`PROTOCOL_VERSION.minor.min(version.minor)` trips clippy's
+`unnecessary_min_or_max`; the min *is* the P4-20 negotiation rule, not
+dead code, so it carries a scoped allow.
+
+One genuine cross-chunk interaction, caught mid-slice: making vim
+sessions start in `normal` turned a server test's initial `Esc` (there
+to *reach* normal) into a no-op — no `ModeChanged` ever fired and the
+test's blocking receive hung forever. The test lost its redundant `Esc`.
+Exactly the class of seam defect the orchestrated-integration pass
+exists to catch; the G-4 `viewport_rows` bug was the same shape.
+
+Corpus arming verified independently: the digest
+(`0x7bf913b12cdcfb04`, FNV-1a 64, 33 pins, `\n`-separated, file order)
+was recomputed outside the test harness and matched; the self-scan
+carries a `count > 30` guard so a broken extraction trips loudly rather
+than passing on an empty set. The end-to-end major-mismatch rejection
+test closed the one negotiation-coverage gap.
+
+22 new tests (712 total); boundary/clippy/fmt clean. Live smoke (40×100
+pty, vim config, screen-reconstructed assertions): the session started
+in `normal` (`ihello` produced `hello` + `-- INSERT --`, not a literal
+`ihello`); `:sp` labelled both window status rows `[scratch]`; `:e` to a
+nonexistent path answered `[new file]` and re-labelled *both* windows
+with the basename on the next render (the shared buffer's path change
+riding one diff); typed text + `:w` created the file on disk; `:q` `:q`
+exited 0. Bench on the final binary: `protocol 1.0` banner, self-insert
+p50 41µs.
+
+### Deferred (G-5 gaps)
+
+Many-cursor latency profiling (the remaining contingency trigger); a
+modified-dirty marker in window labels (`ViewInfo` carries only the
+path; the flag is a natural minor-version addition); `:bench` scenarios
+beyond single keys (no scripted mixed workloads); the async server
+loop / background-parse attribution refactor (standing, cross-cutting,
+now the top of the post-freeze list).
+
 ## Slice G-4: input & render polish
 
 The TUI grows the affordances that separate an editor from a demo: paste

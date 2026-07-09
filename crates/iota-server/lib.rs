@@ -39,7 +39,8 @@ use iota_protocol::{
     ClientNotification, ClientRequest, ClientResponse, CursorShape, CursorStyle, Disconnected,
     FromClient, FromServer, HelloResult, KeyCode, KeyEvent, Layout, Modifiers, MouseButton,
     MouseKind, PROTOCOL_VERSION, ProtocolError, ProtocolVersion, RequestId, ServerNotification,
-    ServerRequest, ServerResponse, ServerTransport, ViewId as WireViewId, Window, WindowId,
+    ServerRequest, ServerResponse, ServerTransport, ViewId as WireViewId, ViewInfo, Window,
+    WindowId,
 };
 
 /// A failure setting up the server before its loop runs.
@@ -1243,7 +1244,10 @@ fn handle_request(
                 result: Ok(ServerResponse::Hello(HelloResult {
                     server_name: "iota".to_owned(),
                     // P4-20: agree to the lower minor under the shared major, the
-                    // version the server actually speaks to this client.
+                    // version the server actually speaks to this client. The
+                    // lint fires while our minor is 0 (1.0-beta), but the min
+                    // is the negotiation rule itself, not dead code.
+                    #[allow(clippy::unnecessary_min_or_max)]
                     version: ProtocolVersion::new(
                         PROTOCOL_VERSION.major,
                         PROTOCOL_VERSION.minor.min(version.minor),
@@ -1619,6 +1623,12 @@ fn render_focused(
 /// (snapshot vs delta, DESIGN §6.3), updating that view's `last_render`. The
 /// per-window generalization of the focused render (G3-5): `render_focused`
 /// picks the focused pair, the visible-set passes render the rest.
+///
+/// This is the sole chokepoint that sends a `ViewSnapshot`/`ViewDelta` to a
+/// connection (G5-3): every render path — Hello, split registration, attach,
+/// resize/resync, and the ordinary after-input render — funnels through here,
+/// so the buffer-identity diff below runs exactly once per render message
+/// rather than being duplicated at each call site.
 fn render_view(
     runtime: &LuaRuntime,
     conn: &mut Connection,
@@ -1626,15 +1636,26 @@ fn render_view(
     wire_view: WireViewId,
     core_view: CoreViewId,
 ) -> Result<(), Disconnected> {
-    let rendered = render::render(
-        runtime.lua(),
-        core_view,
-        wire_view,
-        conn.last_render.get(&wire_view).copied(),
-    );
+    let previous = conn.last_render.get(&wire_view).cloned();
+    let rendered = render::render(runtime.lua(), core_view, wire_view, previous.clone());
     let Some((message, state)) = rendered else {
         return Ok(());
     };
+
+    // G5-3: a view's buffer identity rides ahead of its render message. An
+    // absent map entry (never rendered for this connection) and a present one
+    // whose cached path differs both count as "changed" — a fresh `Hello`,
+    // reattach, or a mid-session `:e` all clear or mutate the entry, so this
+    // one comparison covers every case named in the design without the emit
+    // needing to be duplicated at each render call site.
+    if previous.map(|last| last.path) != Some(state.path.clone()) {
+        transport.send(FromServer::Notification(ServerNotification::ViewInfo(
+            ViewInfo {
+                view: wire_view,
+                path: state.path.clone(),
+            },
+        )))?;
+    }
     conn.last_render.insert(wire_view, state);
     // Any styles the render interned must reach the client before the spans
     // that reference them (docs/treesitter.md §6, HL-4).
@@ -1832,6 +1853,15 @@ mod tests {
                 assert_eq!(layout.windows[0].view, WireViewId(0));
             }
             other => panic!("expected layout, got {other:?}"),
+        }
+        // G5-3: the first render for any (connection, view) is always preceded
+        // by a `ViewInfo` — here a scratch buffer, so its path is `None`.
+        match client.recv().unwrap() {
+            FromServer::Notification(ServerNotification::ViewInfo(info)) => {
+                assert_eq!(info.view, WireViewId(0));
+                assert_eq!(info.path, None);
+            }
+            other => panic!("expected view info, got {other:?}"),
         }
         match client.recv().unwrap() {
             FromServer::Notification(ServerNotification::ViewSnapshot(snap)) => {
@@ -2158,8 +2188,10 @@ mod tests {
         handle.join().unwrap().unwrap();
     }
 
-    /// Handshake + drain the Hello response, style table, layout, and initial
-    /// snapshot (F-5 P4-26 added the layout ahead of the snapshot).
+    /// Handshake + drain the Hello response, style table, layout, the scratch
+    /// `ViewInfo` (G5-3: the first render for any view always precedes with
+    /// one), and the initial snapshot (F-5 P4-26 added the layout ahead of
+    /// the snapshot).
     fn hello(client: &iota_protocol::ClientTransport) {
         client
             .send(FromClient::Request {
@@ -2170,7 +2202,7 @@ mod tests {
                 },
             })
             .unwrap();
-        for _ in 0..4 {
+        for _ in 0..5 {
             client.recv().unwrap();
         }
     }
@@ -2643,6 +2675,12 @@ mod tests {
             c2.recv().unwrap(),
             FromServer::Notification(ServerNotification::LayoutUpdate(_))
         ));
+        // G5-3: the first render for c2's fresh view is preceded by a ViewInfo
+        // (scratch, no `:e` ran).
+        assert!(matches!(
+            c2.recv().unwrap(),
+            FromServer::Notification(ServerNotification::ViewInfo(_))
+        ));
         let snap = c2.recv().unwrap();
         assert_eq!(
             render_parts(&snap).map(|(_, text, _)| text).as_deref(),
@@ -2797,6 +2835,46 @@ mod tests {
             } => assert!(msg.contains("hello"), "got: {msg}"),
             other => panic!("expected BadRequest, got {other:?}"),
         }
+
+        drop(client); // never fully connected; the loop ends when it leaves.
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn hello_with_a_mismatched_major_is_rejected() {
+        // A client speaking a different major cannot be made compatible by
+        // minor-negotiation; the connection is rejected before any view opens.
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        let client_version = ProtocolVersion::new(PROTOCOL_VERSION.major + 1, 0);
+        client
+            .send(FromClient::Request {
+                id: RequestId(0),
+                request: ClientRequest::Hello {
+                    client_name: "future".to_owned(),
+                    version: client_version,
+                },
+            })
+            .unwrap();
+        match client.recv().unwrap() {
+            FromServer::Response {
+                id: RequestId(0),
+                result:
+                    Err(ProtocolError::IncompatibleVersion {
+                        server: server_version,
+                        client: reported_client_version,
+                    }),
+            } => {
+                assert_eq!(server_version, PROTOCOL_VERSION);
+                assert_eq!(reported_client_version, client_version);
+            }
+            other => panic!("expected IncompatibleVersion, got {other:?}"),
+        }
+
+        // No session was ever established, so nothing else — no view, layout,
+        // or render notification — follows the rejection.
+        assert_eq!(client.try_recv().unwrap(), None);
 
         drop(client); // never fully connected; the loop ends when it leaves.
         handle.join().unwrap().unwrap();
@@ -3214,17 +3292,9 @@ mod tests {
         hello(&client_b);
         mirror(&client_b); // B shares A's caret, so it shares its mode/shape.
 
-        // Reach vim normal first (the fresh view opens in the modeless baseline).
-        client_a.send(esc_key()).unwrap();
-        assert_eq!(
-            recv_mode_and_style(&client_a),
-            ("normal".to_owned(), CursorShape::Block)
-        );
-        assert_eq!(
-            recv_mode_and_style(&client_b),
-            ("normal".to_owned(), CursorShape::Block)
-        );
-
+        // The fresh vim view already opens in `normal` (G5-1: the vim package
+        // claims the engine's default view state), so no initial `Esc` is
+        // needed to reach it before exercising the insert/normal round trip.
         client_a.send(char_key('i')).unwrap();
         assert_eq!(
             recv_mode_and_style(&client_a),
@@ -3280,6 +3350,11 @@ mod tests {
             }
             other => panic!("expected layout, got {other:?}"),
         }
+        // G5-3: the scratch view's first render is preceded by a ViewInfo.
+        assert!(matches!(
+            client.recv().unwrap(),
+            FromServer::Notification(ServerNotification::ViewInfo(_))
+        ));
         assert!(matches!(
             client.recv().unwrap(),
             FromServer::Notification(ServerNotification::ViewSnapshot(_))
@@ -4109,6 +4184,148 @@ mod tests {
         let (clicked_view, line, _) = render_cursor(&recv_render(&client)).unwrap();
         assert_eq!(clicked_view, view);
         assert_eq!(line, 2, "the caret clamps to the last line");
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    // ── Slice G-5: buffer identity on the wire (ViewInfo, G5-3) ────────────
+
+    /// An `ExecuteCommand` notification for `edit` with a single path argument.
+    fn edit_command(path: &str) -> FromClient {
+        FromClient::Notification(ClientNotification::ExecuteCommand {
+            command: "edit".to_owned(),
+            args: vec![path.to_owned()],
+        })
+    }
+
+    /// A real file in a fresh temp directory, containing `contents`. Returns
+    /// the guard (dropping it deletes the directory) and the file's path.
+    fn temp_file(name: &str, contents: &str) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(name);
+        fs_err::write(&file, contents).unwrap();
+        let path = camino::Utf8Path::from_path(&file).unwrap().to_string();
+        (dir, path)
+    }
+
+    #[test]
+    fn edit_command_emits_view_info_with_the_bound_path_before_the_render() {
+        // `:cmd edit <path>` (G5-2) binds a real path to the buffer; the next
+        // render for that view must be preceded by a ViewInfo carrying it
+        // (G5-3) — the status update `edit` emits comes first, then the
+        // identity notification, then the render.
+        let (_dir, path) = temp_file("note.txt", "hi");
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+        client.send(edit_command(&path)).unwrap();
+
+        assert!(matches!(
+            client.recv().unwrap(),
+            FromServer::Notification(ServerNotification::StatusUpdate { .. })
+        ));
+        match client.recv().unwrap() {
+            FromServer::Notification(ServerNotification::ViewInfo(info)) => {
+                assert_eq!(info.view, WireViewId(0));
+                assert_eq!(info.path.as_deref(), Some(path.as_str()));
+            }
+            other => panic!("expected view info, got {other:?}"),
+        }
+        let (_, text, _) = render_parts(&recv_render(&client)).unwrap();
+        assert_eq!(text, "hi", "the render carries the loaded file's content");
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn ordinary_edit_after_a_bound_path_emits_no_view_info() {
+        // Once a path is bound and its ViewInfo sent, an ordinary content
+        // edit must not re-emit it (G5-3): the diff holds because the path
+        // itself did not change.
+        let (_dir, path) = temp_file("note.txt", "hi");
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+        client.send(edit_command(&path)).unwrap();
+        client.recv().unwrap(); // StatusUpdate
+        client.recv().unwrap(); // ViewInfo
+        recv_render(&client); // the edit's own render
+
+        // An ordinary keystroke edits the buffer without touching its path.
+        client.send(text_input("!")).unwrap();
+        let next = client.recv().unwrap();
+        assert!(
+            !matches!(
+                next,
+                FromServer::Notification(ServerNotification::ViewInfo(_))
+            ),
+            "an ordinary edit must not re-emit ViewInfo: {next:?}"
+        );
+        assert!(
+            render_parts(&next).is_some(),
+            "expected the edit's render, got {next:?}"
+        );
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn split_emits_view_info_for_the_new_windows_own_view() {
+        // A split (G3-3) opens a new View on the same buffer under a fresh
+        // wire id; this connection never rendered that wire id before, so its
+        // first render is preceded by its own ViewInfo (G5-3) carrying the
+        // buffer's already-bound path — even though that path's ViewInfo was
+        // already sent once, for the original window.
+        let (_dir, path) = temp_file("note.txt", "hello");
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+        resize(&client, 80, 24);
+
+        client.send(edit_command(&path)).unwrap();
+        client.recv().unwrap(); // StatusUpdate
+        client.recv().unwrap(); // ViewInfo for the original window
+        recv_render(&client); // the edit's own render
+
+        client.send(execute("split")).unwrap();
+        let layout = recv_layout(&client);
+        let new_view = layout.focused;
+
+        match client.recv().unwrap() {
+            FromServer::Notification(ServerNotification::ViewInfo(info)) => {
+                assert_eq!(info.view, new_view);
+                assert_eq!(info.path.as_deref(), Some(path.as_str()));
+            }
+            other => panic!("expected the new window's view info, got {other:?}"),
+        }
+        recv_render(&client); // the new window's snapshot
+
+        // The sibling (original) window re-syncs (its rect shrank) but its
+        // path is unchanged, so it gets no ViewInfo of its own.
+        let sibling = client.recv().unwrap();
+        assert!(
+            !matches!(
+                sibling,
+                FromServer::Notification(ServerNotification::ViewInfo(_))
+            ),
+            "the unchanged sibling should not get a ViewInfo: {sibling:?}"
+        );
+        assert!(
+            render_parts(&sibling).is_some(),
+            "expected the sibling's re-sync render, got {sibling:?}"
+        );
 
         client
             .send(FromClient::Notification(ClientNotification::Goodbye))

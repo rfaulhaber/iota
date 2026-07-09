@@ -27,7 +27,7 @@ use mlua::Lua;
 /// compares against it (snapshot on viewport change, delta otherwise). The
 /// `version` is the buffer version last shown — a view whose buffer advanced but
 /// whose damage another view already drained re-syncs with a snapshot (P4-10).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RenderState {
     pub(crate) top_line: u64,
     pub(crate) height: u64,
@@ -37,6 +37,12 @@ pub(crate) struct RenderState {
     /// wheel peek (G1-4) that leaves the caret alone is not snapped back on the
     /// next render. `None` when no caret could be resolved.
     pub(crate) caret: Option<(u64, u64)>,
+    /// The buffer's path as of this render (`None` for scratch) — the G5-3
+    /// chokepoint (`render_view`, iota-server/lib.rs) diffs this against what
+    /// was last sent to decide whether a `ViewInfo` precedes the render
+    /// message. A fresh (absent) map entry counts as "never sent," so the
+    /// first render for any (connection, view) always emits one.
+    pub(crate) path: Option<String>,
 }
 
 /// One render message: a full snapshot or a damaged-line delta.
@@ -55,7 +61,7 @@ pub(crate) fn render(
     wire_view: WireViewId,
     last: Option<RenderState>,
 ) -> Option<(Render, RenderState)> {
-    let (buffer_id, mut top_line, height, version, caret, mut damage) = {
+    let (buffer_id, mut top_line, height, version, caret, path, mut damage) = {
         let mut editor = lua.app_data_mut::<Editor>()?;
         let view = editor.view(core_view)?;
         let buffer_id = view.buffer_id();
@@ -63,16 +69,17 @@ pub(crate) fn render(
         // wins), read here in place of the per-connection height.
         let height = view.viewport_height() as u64;
         let scroll_top = view.scroll_top();
-        let (top_line, version, caret) = {
+        let (top_line, version, caret, path) = {
             let buffer = editor.buffer(buffer_id)?;
             (
                 buffer.byte_to_line(scroll_top).unwrap_or(0) as u64,
                 buffer.version(),
                 primary_caret(view, buffer),
+                buffer.file_path().map(|p| p.to_string()),
             )
         };
         let damage = editor.buffer_mut(buffer_id)?.take_damage();
-        (buffer_id, top_line, height, version, caret, damage)
+        (buffer_id, top_line, height, version, caret, path, damage)
     };
 
     // G1-1: follow the caret. When the primary caret *moved* since this view's
@@ -83,7 +90,7 @@ pub(crate) fn render(
     // back on the very next render — the mirror broadcast included — before it
     // was ever seen. This runs before the viewport-changed test below, so a
     // clamped render naturally re-snapshots.
-    if let (Some(prev), Some((caret_line, _))) = (last, caret)
+    if let (Some(prev), Some((caret_line, _))) = (last.as_ref(), caret)
         && prev.caret != caret
         && (caret_line < top_line || caret_line >= top_line + height)
     {
@@ -104,12 +111,16 @@ pub(crate) fn render(
         height,
         version,
         caret,
+        path,
     };
     // Snapshot on a viewport change (resize / scroll) or — the multi-client
     // observer case (P4-10) — when the buffer advanced but a sibling view already
     // drained the damage, leaving no damaged lines to send as a delta.
-    let viewport_changed = last.is_none_or(|l| l.top_line != top_line || l.height != height);
-    let stale_without_damage = damage.is_empty() && last.is_some_and(|l| l.version != version);
+    let viewport_changed = last
+        .as_ref()
+        .is_none_or(|l| l.top_line != top_line || l.height != height);
+    let stale_without_damage =
+        damage.is_empty() && last.as_ref().is_some_and(|l| l.version != version);
     if viewport_changed || stale_without_damage {
         return Some((
             Render::Snapshot(snapshot(lua, core_view, wire_view)?),

@@ -343,8 +343,9 @@ the existing `Scheduler`.
 - [ ] Property-based tests (buffer/undo/marks) and the `#[ignore]`d
       two-workspace settings test are absent (Phase 1). ~~Golden-message
       corpus~~ — landed 2026-07-03 (`iota-protocol/tests/golden.rs`, hex-pinned
-      encode+decode for seven representative messages; pins update
-      deliberately pre-freeze, become a compatibility contract after Phase 5).
+      encode+decode; grew to 33 pins by the freeze). **The contract is live**:
+      Phase 5 closed 2026-07-09 (Slice G-5), protocol 1.0-beta, corpus armed
+      via `GOLDEN_CORPUS_DIGEST` in `version.rs`.
 - [ ] Consider making the workspace **virtual** (no root package). Deferred:
       `flake.nix` derives `pname`/`version` from the root `Cargo.toml`
       `[package]`, so this requires a coordinated flake change.

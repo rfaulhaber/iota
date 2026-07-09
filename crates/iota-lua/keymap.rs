@@ -827,6 +827,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn state_set_default_raises_on_undefined_state() {
+        let runtime = LuaRuntime::new(Editor::new()).unwrap();
+        ui::install(runtime.lua()).unwrap();
+        let dispatcher = Dispatcher::new(Arc::new(Scheduler::new(Handle::current())));
+        dispatcher.install(runtime.lua()).unwrap();
+        install(runtime.lua()).unwrap();
+
+        let err = runtime
+            .exec(r#"iota.state.set_default("no-such-state")"#)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown state"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// G5-1: vim claims the engine's default view state after defining its
+    /// own states, so a session's *first* view — with no prior split to
+    /// inherit from (the G-3 split fix only copies state between an existing
+    /// view and its new sibling) — starts in `normal`, not the core `insert`
+    /// baseline. The view opens only after the runtime (incl. vim) is fully
+    /// installed, mirroring the real startup order: config loads before any
+    /// client's `Hello` opens a view.
+    #[tokio::test]
+    async fn vim_runtime_makes_normal_the_default_view_state() {
+        let mut editor = Editor::new();
+        let buffer = editor.create_buffer_from_text("");
+
+        let runtime = LuaRuntime::new(editor).unwrap();
+        ui::install(runtime.lua()).unwrap();
+        crate::register::install(runtime.lua()).unwrap();
+        let dispatcher = Dispatcher::new(Arc::new(Scheduler::new(Handle::current())));
+        dispatcher.install(runtime.lua()).unwrap();
+        install(runtime.lua()).unwrap();
+        install_vim(runtime.lua()).unwrap();
+
+        let view = {
+            let mut ed = runtime.lua().app_data_mut::<Editor>().unwrap();
+            ed.open_view(buffer).unwrap()
+        };
+        let ed = runtime.lua().app_data_ref::<Editor>().unwrap();
+        assert_eq!(ed.view(view).unwrap().state(), "normal");
+    }
+
+    #[tokio::test]
     async fn printable_key_self_inserts() {
         let (rt, mut d, mut r, v) = setup();
         key(&mut r, &rt, &mut d, v, "a");
@@ -3696,32 +3741,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn edit_missing_file_reports_and_keeps_the_buffer() {
-        let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "keep me")
-            .unwrap();
-        set_state(&rt, v, "normal");
-
-        r.feed_command(
-            rt.lua(),
-            &mut d,
-            TEST_CLIENT,
-            v,
-            "edit",
-            &["/no/such/iota/file".to_owned()],
-        )
-        .unwrap();
-        assert_eq!(view_text(&rt, v), "keep me"); // buffer untouched
-        let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
-        assert!(
-            effects
-                .iter()
-                .any(|e| matches!(e, ui::UiEffect::Message(m) if m.contains("open failed"))),
-            "a failed open should report to the message area: {effects:?}"
-        );
-    }
-
-    #[tokio::test]
     async fn colon_e_loads_a_file_through_the_command_line() {
         let (rt, mut d, mut r, v) = setup();
         let dir = tempfile::tempdir().unwrap();
@@ -3764,6 +3783,76 @@ mod tests {
             .unwrap();
 
         assert_eq!(fs_err::read_to_string(&path).unwrap(), "Xoriginal");
+    }
+
+    /// G5-2: `:e` on a path with nothing there yet opens an empty buffer bound
+    /// to the path, instead of erroring — vim/emacs `:e newfile` semantics.
+    #[tokio::test]
+    async fn edit_missing_path_opens_a_new_empty_buffer() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/does_not_exist.txt", dir.path().display());
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "stale content")
+            .unwrap();
+
+        r.feed_command(
+            rt.lua(),
+            &mut d,
+            TEST_CLIENT,
+            v,
+            "edit",
+            std::slice::from_ref(&path),
+        )
+        .unwrap();
+
+        assert_eq!(view_text(&rt, v), "");
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let bid = editor.view(v).unwrap().buffer_id();
+        assert_eq!(
+            editor.buffer(bid).unwrap().file_path().map(|p| p.as_str()),
+            Some(path.as_str())
+        );
+        drop(editor);
+        let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
+        let status = effects
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                ui::UiEffect::Status(s) => Some(s.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(status.contains("[new file]"), "got: {status}");
+        assert!(status.contains(&path), "got: {status}");
+    }
+
+    /// A directory is a real I/O failure, not a missing-file new-buffer case:
+    /// it must keep erroring and leave the buffer untouched.
+    #[tokio::test]
+    async fn edit_a_directory_still_errors() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "keep me")
+            .unwrap();
+        set_state(&rt, v, "normal");
+
+        r.feed_command(
+            rt.lua(),
+            &mut d,
+            TEST_CLIENT,
+            v,
+            "edit",
+            &[dir.path().display().to_string()],
+        )
+        .unwrap();
+        assert_eq!(view_text(&rt, v), "keep me"); // buffer untouched
+        let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, ui::UiEffect::Message(m) if m.contains("open failed"))),
+            "a directory open should report to the message area: {effects:?}"
+        );
     }
 
     // ── Typed hook system (Slice E-1) ────────────────────────────────

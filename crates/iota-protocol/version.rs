@@ -29,7 +29,30 @@ impl ProtocolVersion {
 }
 
 /// The protocol version this build speaks.
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(0, 1);
+///
+/// Frozen 2026-07-09 at **1.0-beta** (Slice G-5, CLAUDE.md Protocol
+/// Discipline Rule 5): the TUI has now been built against the protocol and
+/// survived contact with real rendering, so this is no longer a design
+/// surface that moves for free. From here, additive changes bump `minor`;
+/// breaking changes bump `major`, regenerate the golden pins
+/// (`iota-protocol/tests/golden.rs`), and update [`GOLDEN_CORPUS_DIGEST`].
+/// The *beta* qualifier is a compatibility-window waiver, not a stability
+/// waiver: until the first public release both clients are in-tree and
+/// update atomically with the server, so a major bump needs no
+/// interoperability period — but it still needs the deliberate act above.
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 0);
+
+/// FNV-1a 64 digest of every golden-corpus pin (`iota-protocol/tests/golden.rs`),
+/// in file order.
+///
+/// Changing any pin — intentionally, for a wire-format change, or by
+/// accident — fails the corpus-digest test (`golden.rs`,
+/// `corpus_digest_is_pinned_beside_the_version`) until this constant is
+/// updated. Updating it here, next to [`PROTOCOL_VERSION`], is the
+/// deliberate act the freeze requires: a post-freeze wire change must bump
+/// `PROTOCOL_VERSION`, regenerate the affected pins, and recompute this
+/// digest from the new corpus. There is no other way to make the test pass.
+pub const GOLDEN_CORPUS_DIGEST: u64 = 0x7bf913b12cdcfb04;
 
 #[cfg(test)]
 mod tests {

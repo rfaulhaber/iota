@@ -5,7 +5,7 @@
 //! inputs so a `TestBackend` can assert the result.
 
 use iota_client::{Client, ViewState};
-use iota_protocol::{Layout, Rgb, Style as ProtoStyle, StyleId, ViewId, Window};
+use iota_protocol::{Layout, Rgb, Style as ProtoStyle, StyleId, Window};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -66,15 +66,7 @@ fn draw_layout(frame: &mut Frame, area: Rect, client: &Client, layout: &Layout, 
             continue;
         };
         let focused = window.view == layout.focused;
-        let cursor = draw_window(
-            frame,
-            rect,
-            window.view,
-            view,
-            |id| client.style(id),
-            focused,
-            split,
-        );
+        let cursor = draw_window(frame, rect, view, |id| client.style(id), focused, split);
         if focused {
             focused_cursor = cursor;
         }
@@ -118,7 +110,6 @@ fn clamp_to_frame(window: &Window, frame_area: Rect) -> Option<Rect> {
 fn draw_window(
     frame: &mut Frame,
     rect: Rect,
-    view_id: ViewId,
     view: &ViewState,
     style_of: impl Fn(StyleId) -> ProtoStyle,
     focused: bool,
@@ -140,7 +131,7 @@ fn draw_window(
             status_style = status_style.add_modifier(Modifier::REVERSED);
         }
         frame.render_widget(
-            Paragraph::new(window_status_label(view_id)).style(status_style),
+            Paragraph::new(window_status_label(view.path.as_deref())).style(status_style),
             status_area,
         );
     }
@@ -148,11 +139,16 @@ fn draw_window(
     cursor_position(view, text_area)
 }
 
-/// The label painted on a window's status row (G3-6). v1 has no buffer names
-/// on the wire yet, so it's just the view id; kept in its own function so
-/// that growing it later (buffer name, modified marker) touches only this.
-fn window_status_label(view: ViewId) -> String {
-    format!("[view {}]", view.0)
+/// The label painted on a window's status row (G3-6): the buffer's basename —
+/// its final `/`-separated path component (G5-3) — or `[scratch]` when the
+/// view has no path. `path` is the view's cached [`ViewState::path`], a read
+/// model over `ServerNotification::ViewInfo`; how to display buffer identity
+/// is client policy (a GUI could show the full path in a title bar instead).
+fn window_status_label(path: Option<&str>) -> String {
+    let basename = path
+        .and_then(|p| p.rsplit('/').next())
+        .filter(|name| !name.is_empty());
+    basename.unwrap_or("[scratch]").to_owned()
 }
 
 /// Render `view` into `area`: text in all rows but the last, `status` on the
@@ -328,8 +324,8 @@ mod tests {
     use super::*;
     use iota_protocol::{
         ClientRequest, CursorMarker, FromClient, FromServer, HelloResult, LineUpdate,
-        PROTOCOL_VERSION, ServerNotification, ServerResponse, StyledSpan, ViewSnapshot, WindowId,
-        in_process,
+        PROTOCOL_VERSION, ServerNotification, ServerResponse, StyledSpan, ViewId, ViewInfo,
+        ViewSnapshot, WindowId, in_process,
     };
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -548,6 +544,10 @@ mod tests {
             vec![
                 snapshot(ViewId(1), "top window", 0),
                 snapshot(ViewId(2), "bottom window", 3),
+                ServerNotification::ViewInfo(ViewInfo {
+                    view: ViewId(1),
+                    path: Some("/tmp/top.txt".to_owned()),
+                }),
             ],
             Some(layout),
         );
@@ -558,11 +558,13 @@ mod tests {
         terminal.draw(|frame| draw(frame, &client)).unwrap();
 
         // Each window's single present line gets a 4-wide gutter ("  1 ").
+        // The top window's label is its path's basename (G5-3); the bottom
+        // window never got a `ViewInfo`, so it falls back to `[scratch]`.
         let backend = terminal.backend();
         assert_eq!(row_text(backend, 0, 80).trim_end(), "  1 top window");
-        assert_eq!(row_text(backend, 11, 80).trim_end(), "[view 1]");
+        assert_eq!(row_text(backend, 11, 80).trim_end(), "top.txt");
         assert_eq!(row_text(backend, 12, 80).trim_end(), "  1 bottom window");
-        assert_eq!(row_text(backend, 23, 80).trim_end(), "[view 2]");
+        assert_eq!(row_text(backend, 23, 80).trim_end(), "[scratch]");
 
         // Only the focused (second) window's status row is reversed.
         let buffer = backend.buffer();
@@ -669,6 +671,16 @@ mod tests {
             row_text(terminal.backend(), 0, 20).trim_end(),
             "  1 clamped"
         );
+    }
+
+    // ── Window status labels (G5-3) ─────────────────────────────────────
+
+    #[test]
+    fn window_status_label_is_the_path_basename_or_scratch() {
+        assert_eq!(window_status_label(Some("/tmp/example.txt")), "example.txt");
+        assert_eq!(window_status_label(Some("relative/name.lua")), "name.lua");
+        assert_eq!(window_status_label(Some("no_slashes.rs")), "no_slashes.rs");
+        assert_eq!(window_status_label(None), "[scratch]");
     }
 
     // ── Line-number gutter and past-EOF markers (G4-3) ─────────────────

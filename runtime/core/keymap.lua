@@ -12,6 +12,17 @@ function iota.state.define(name, def)
   iota.state.__defs[name] = def
 end
 
+-- The state every freshly opened view starts in (G5-1). The core baseline is
+-- "insert" (right for base/cua); a modal package calls this once, after
+-- defining its own states, to claim the default instead — e.g. vim wants
+-- "normal" so the session's first view doesn't start in insert mode with no
+-- prior split to inherit from.
+function iota.state.set_default(name)
+  assert(type(name) == "string", "state name must be a string")
+  assert(iota.state.__defs[name], "unknown state: " .. tostring(name))
+  iota.__set_default_state(name)
+end
+
 iota.keymap = iota.keymap or {}
 iota.keymap.base = iota.keymap.base or {}
 

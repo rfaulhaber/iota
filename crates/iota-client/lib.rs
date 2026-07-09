@@ -14,7 +14,8 @@ use iota_protocol::{
     ClientNotification, ClientRequest, ClientResponse, ClientTransport, CursorMarker, CursorStyle,
     Disconnected, FromClient, FromServer, KeyEvent, Layout, Modifiers, MouseButton, MouseEvent,
     MouseKind, PROTOCOL_VERSION, ProtocolError, ProtocolVersion, RequestId, ServerNotification,
-    ServerRequest, ServerResponse, Style, StyleId, StyledSpan, ViewDelta, ViewId, ViewSnapshot,
+    ServerRequest, ServerResponse, Style, StyleId, StyledSpan, ViewDelta, ViewId, ViewInfo,
+    ViewSnapshot,
 };
 
 /// Answers a [`ServerRequest::Prompt`]: the question and an optional default,
@@ -56,6 +57,10 @@ pub struct ViewState {
     pub lines: BTreeMap<u64, Vec<StyledSpan>>,
     /// The view's cursor set as of the last render.
     pub cursors: Vec<CursorMarker>,
+    /// The buffer's full path, `None` for scratch — a read model over
+    /// `ViewInfo` (G5-3), which the server sends ahead of the render message
+    /// whenever it changes. How to display it is client policy.
+    pub path: Option<String>,
 }
 
 impl ViewState {
@@ -446,6 +451,11 @@ impl Client {
             ServerNotification::LayoutUpdate(layout) => {
                 self.focused = Some(layout.focused);
                 self.layout = Some(layout);
+            }
+            // G5-3: arrives before the render message it precedes, so
+            // `tick()` (which pumps until a render) always picks up both.
+            ServerNotification::ViewInfo(ViewInfo { view, path }) => {
+                self.view_state_mut(view).path = path;
             }
         }
     }
@@ -863,7 +873,7 @@ mod tests {
     }
 
     #[test]
-    fn mode_cursor_style_and_layout_notifications_populate_caches() {
+    fn mode_cursor_style_layout_and_view_info_notifications_populate_caches() {
         let (client_t, server_t) = in_process();
         let fake_server = std::thread::spawn(move || {
             let FromClient::Request {
@@ -916,6 +926,14 @@ mod tests {
                     },
                 )))
                 .unwrap();
+            server_t
+                .send(FromServer::Notification(ServerNotification::ViewInfo(
+                    ViewInfo {
+                        view: ViewId(1),
+                        path: Some("/tmp/example.txt".to_owned()),
+                    },
+                )))
+                .unwrap();
 
             // Terminal render so the caller's `tick()` returns.
             server_t
@@ -936,6 +954,11 @@ mod tests {
         );
         assert_eq!(client.layout().unwrap().windows.len(), 1);
         assert_eq!(client.layout().unwrap().windows[0].view, ViewId(1));
+        assert_eq!(
+            client.view(ViewId(1)).unwrap().path.as_deref(),
+            Some("/tmp/example.txt"),
+            "ViewInfo populates the view's cached path"
+        );
 
         fake_server.join().unwrap();
     }

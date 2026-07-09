@@ -33,11 +33,22 @@ pub struct Editor {
     undo_holds: HashMap<BufferId, ViewId>,
     /// The single implicit workspace (decision #9; UI exposes one until Phase 11).
     default_workspace: WorkspaceId,
+    /// The state label every freshly opened view starts in (G5-1). Opaque to
+    /// core, like [`View`]'s own state field; meaning lives in Lua. The
+    /// core (`View::new`) baseline of `"insert"` is right for a modeless
+    /// package (base/cua) and wrong for a modal one — `iota.state.set_default`
+    /// lets a package (vim) claim it once, at config load, before any view
+    /// exists to migrate.
+    default_view_state: String,
 }
 
 /// The decision-16 default for how long a coalesced insert group may sit idle
 /// before the next edit starts a new undo node.
 pub const DEFAULT_COALESCE_IDLE: Duration = Duration::from_secs(2);
+
+/// The engine default for [`Editor::default_view_state`] until a package
+/// overrides it — matches [`View`]'s own modeless baseline.
+const DEFAULT_VIEW_STATE: &str = "insert";
 
 impl Default for Editor {
     fn default() -> Self {
@@ -56,6 +67,7 @@ impl Editor {
             buffer_views: HashMap::new(),
             undo_holds: HashMap::new(),
             default_workspace,
+            default_view_state: DEFAULT_VIEW_STATE.to_owned(),
         }
     }
 
@@ -110,13 +122,22 @@ impl Editor {
             .buffers
             .get_mut(buffer_id)
             .ok_or(Error::BufferNotFound)?;
-        let view = View::new(buffer_id, buffer)?;
+        let mut view = View::new(buffer_id, buffer)?;
+        view.set_state(self.default_view_state.as_str());
         let view_id = self.views.insert(view);
         self.buffer_views
             .entry(buffer_id)
             .or_default()
             .insert(view_id);
         Ok(view_id)
+    }
+
+    /// Set the state label every subsequently opened view starts in (G5-1).
+    /// Does not affect views already open. Core stores the label opaquely
+    /// and never interprets it — `iota.state.set_default` (keymap.lua)
+    /// validates the name is a defined state before calling through.
+    pub fn set_default_view_state(&mut self, name: &str) {
+        self.default_view_state = name.to_owned();
     }
 
     /// Close a view, freeing its cursor marks from the buffer. A hold the view
@@ -450,6 +471,23 @@ mod tests {
         let b = ed.create_buffer_from_text("hi");
         let v = ed.open_view(b).unwrap();
         assert_eq!(ed.views_of(b).collect::<Vec<_>>(), vec![v]);
+    }
+
+    #[test]
+    fn open_view_stamps_the_default_state() {
+        let mut ed = Editor::new();
+        let b = ed.create_buffer_from_text("hi");
+
+        // Unset: the engine's "insert" baseline.
+        let v1 = ed.open_view(b).unwrap();
+        assert_eq!(ed.view(v1).unwrap().state(), "insert");
+
+        // Set: subsequent views pick up the new default; the earlier view is
+        // untouched.
+        ed.set_default_view_state("normal");
+        let v2 = ed.open_view(b).unwrap();
+        assert_eq!(ed.view(v2).unwrap().state(), "normal");
+        assert_eq!(ed.view(v1).unwrap().state(), "insert");
     }
 
     #[test]

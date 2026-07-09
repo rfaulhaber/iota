@@ -650,12 +650,18 @@ fn save(editor: &mut Editor, view: ViewId, path: Option<&str>) -> String {
 /// Load `path` into `view`'s buffer, replacing its content in one transaction
 /// and adopting the file (path, encoding, lossy flag). `(Some(status), None)` on
 /// success; `(None, Some(error))` on failure so the caller keeps the caret put.
+///
+/// A missing file is not a failure (G5-2): vim/emacs `:e newfile` binds an
+/// empty buffer to the path so the first save creates it. Every other I/O
+/// failure (permission denied, is-a-directory, …) still errors and leaves the
+/// buffer untouched.
 fn edit(editor: &mut Editor, view: ViewId, path: Option<&str>) -> (Option<String>, Option<String>) {
     let Some(path) = path else {
         return (None, Some("no file path (use :e <path>)".to_owned()));
     };
-    let bytes = match fs_err::read(path) {
-        Ok(bytes) => bytes,
+    let (bytes, new_file) = match fs_err::read(path) {
+        Ok(bytes) => (bytes, false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Vec::new(), true),
         Err(err) => return (None, Some(format!("open failed: {err}"))),
     };
     let encoding = encoding::detect(&bytes);
@@ -693,7 +699,12 @@ fn edit(editor: &mut Editor, view: ViewId, path: Option<&str>) -> (Option<String
         buffer.set_lossy_load(lossy);
         buffer.set_modified(false);
     }
-    (Some(format!("opened {path}")), None)
+    let status = if new_file {
+        format!("\"{path}\" [new file]")
+    } else {
+        format!("opened {path}")
+    };
+    (Some(status), None)
 }
 
 fn target_offset(editor: &Editor, view: ViewId, motion: Motion) -> Option<usize> {

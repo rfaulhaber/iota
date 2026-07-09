@@ -1187,6 +1187,13 @@ install_find_keys(iota.state.__defs.normal.keymaps, find_move)
 install_find_keys(iota.state.__defs.visual.keymaps, find_extend)
 install_find_keys(iota.state.__defs["operator-pending"].keymaps, find_operate, iota.op.cancel)
 
+-- Claim the engine's default view state (G5-1): the core baseline is
+-- "insert", right for base/cua but wrong for vim — a freshly opened session
+-- has no prior view to inherit from (the G-3 split fix only copies state
+-- between an existing view and its new sibling), so nothing else fixes the
+-- *first* view without this.
+iota.state.set_default("normal")
+
 -- Enter normal from anywhere; `i` returns to insert. Leaving insert finalizes an
 -- in-progress `.`-repeat insert record and releases the session's undo group
 -- (`<esc>` is unbound in the insert state, so this base binding handles it;

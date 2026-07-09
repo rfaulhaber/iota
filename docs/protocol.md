@@ -3,8 +3,31 @@
 > Status: drafted 2026-07-07. Expands `DESIGN.md` §6. Governs the Phase 4 work —
 > promoting the in-process transport to real IPC, multi-client sessions, and
 > connection lifecycle. Grounded in the code that exists (`iota-protocol`,
-> `iota-server`, `iota-client`). The protocol does **not** freeze in Phase 4
-> (freeze is after Phase 5, DESIGN §6.4).
+> `iota-server`, `iota-client`). The protocol did **not** freeze in Phase 4;
+> it froze at the end of Phase 5 — see "Versioning & freeze" below.
+
+## Versioning & freeze (1.0-beta, declared 2026-07-09)
+
+The protocol froze at the close of Phase 5 (Slice G-5, per Rule 5 and
+DESIGN §6.4). `PROTOCOL_VERSION` is **(1, 0)**.
+
+- **Additive changes bump minor.** Same-major connections negotiate down to
+  the lower minor (P4-20): the server's `HelloResult` answers
+  `min(server.minor, client.minor)`.
+- **Breaking changes bump major** and require regenerating the golden pins
+  *and* updating `GOLDEN_CORPUS_DIGEST` in `version.rs` — the corpus is
+  armed: a digest test in `tests/golden.rs` self-scans the pinned hex
+  literals (FNV-1a 64, currently 33 pins), so an accidental wire-format
+  change fails two tests and cannot be "fixed" without deliberately
+  touching the file that states this policy.
+- **Beta waiver:** until the first public release, a breaking change needs
+  the major bump and the pin/digest regeneration but no compatibility
+  window — both clients are in-tree and update atomically. 1.0-final (at
+  publication) removes the waiver; from then on a major bump needs a real
+  migration story.
+- A `Hello` with a mismatched major is rejected with
+  `ProtocolError::IncompatibleVersion { server, client }` — pinned in the
+  corpus and tested end-to-end.
 
 ## Current state (start of Phase 4)
 

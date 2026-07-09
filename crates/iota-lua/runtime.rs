@@ -102,6 +102,20 @@ impl LuaRuntime {
             })?,
         )?;
 
+        // Raw setter behind `iota.state.set_default` (runtime/core/keymap.lua,
+        // G5-1): that wrapper validates the state is defined before calling
+        // through, so this trusts its argument and just stamps the `Editor`.
+        iota.set(
+            "__set_default_state",
+            lua.create_function(|lua, name: String| {
+                let mut editor = lua
+                    .app_data_mut::<Editor>()
+                    .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+                editor.set_default_view_state(&name);
+                Ok(())
+            })?,
+        )?;
+
         lua.globals().set("iota", iota)?;
 
         Ok(())

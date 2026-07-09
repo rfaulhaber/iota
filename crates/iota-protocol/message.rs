@@ -96,6 +96,10 @@ pub enum ServerNotification {
     CursorStyle { view: ViewId, style: CursorStyle },
     /// The window layout changed.
     LayoutUpdate(Layout),
+    /// A view's buffer identity (G5-3): emitted immediately before the next
+    /// render message whenever it differs from what this connection was last
+    /// told for that view — including the very first render.
+    ViewInfo(ViewInfo),
     /// The server is shutting the session down.
     Shutdown,
 }
@@ -157,6 +161,15 @@ pub struct Window {
     pub y: u32,
     pub width: u32,
     pub height: u32,
+}
+
+/// A view's buffer identity (G5-3): the buffer's full path, or `None` for a
+/// scratch buffer. How to display it (basename, full path, a title bar, …)
+/// is client policy — the wire only carries the fact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewInfo {
+    pub view: ViewId,
+    pub path: Option<String>,
 }
 
 // ── Envelopes ────────────────────────────────────────────────────

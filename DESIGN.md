@@ -305,11 +305,15 @@ corpus).
 ### 6.4 Versioning and Freeze
 
 `Hello` negotiates `(protocol_major, protocol_minor)`. Until the end of
-Phase 5 the protocol is unstable and breaking changes are expected — the
-debug client and TUI are in-tree and updated atomically. After Phase 5 the
-protocol freezes: additive changes bump minor; breaking changes require major
-+ a compatibility window. The golden-message corpus in `tests/` pins the wire
-format from the freeze onward.
+Phase 5 the protocol was unstable and breaking changes were expected — the
+debug client and TUI are in-tree and updated atomically. **The freeze
+happened 2026-07-09 at the close of Phase 5 (Slice G-5): the protocol is
+1.0-beta.** Additive changes bump minor; breaking changes require major + a
+compatibility window (waived until the first public release — the beta
+qualifier; see `docs/protocol.md` "Versioning & freeze"). The golden-message
+corpus (`crates/iota-protocol/tests/golden.rs`) pins the wire format, armed
+by a corpus digest in `version.rs` that makes post-freeze pin edits a
+deliberate two-file act.
 
 ### 6.5 Latency Accounting
 

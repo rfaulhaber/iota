@@ -189,8 +189,9 @@ in-memory channel instead of a socket.
 debug client (line-oriented or minimal raw-mode rendering, no scrolling
 polish, no splits) connects over the in-process transport from the first
 phase. Its purpose is to force the protocol to exist and to make the editor
-*visibly usable* early. It is throwaway code and exempt from polish, but not
-from Rules 1–3.
+*visibly usable* early. It is exempt from polish, but not from Rules 1–3.
+*(Amended 2026-07-09, G5-7: originally "throwaway code" — it is kept
+permanently as the scriptable protocol harness and latency-bench host.)*
 
 **Rule 5: The protocol freezes after Phase 5, not Phase 4.** The protocol
 becomes a stability contract only once the first real client (the TUI) has
@@ -537,7 +538,7 @@ the API changed incompatibly with the plan.
 | Undo boundary | **Per-command + insert coalescing** (2026-06) | Industry-converged default; configurable via Lua |
 | IPC serialization | MessagePack-RPC | Compact, fast, Neovim precedent |
 | Protocol shape | **Hybrid: requests + notifications** (2026-06) | MessagePack-RPC already defines both; no correlation-id reinvention |
-| Protocol freeze point | **After Phase 5** (2026-06) | Freezing before the first real client exists guarantees post-freeze breakage; Neovim's UI-protocol history is the cautionary tale |
+| Protocol freeze point | **After Phase 5** (2026-06); **frozen 2026-07-09 at 1.0-beta** (G5-6) | Freezing before the first real client exists guarantees post-freeze breakage; Neovim's UI-protocol history is the cautionary tale |
 | Debug client | **From Phase 1** (2026-06) | Exercises the protocol continuously; provides early dogfooding; walking skeleton over horizontal layering |
 | Configuration | Pure Lua | One language for everything |
 | Default keybindings | Minimal base set | Usable out of box; vim/emacs opt-in |
@@ -545,5 +546,5 @@ the API changed incompatibly with the plan.
 | Encoding | UTF-8 internal, lossy-load flag | No silent lossy round-trips |
 | Error handling | Catch at dispatch boundary | No Lua error crashes the editor |
 | Protocol discipline | Crate-level enforcement | Clients cannot depend on core; Phase 4 is a transport swap |
-| Boundary cost | Profile Phase 5; contingencies pre-authorized | Compiled tries, inlined hot commands, dual dispatch |
+| Boundary cost | Profile Phase 5; contingencies pre-authorized. **Measured 2026-07-09 (G5-4): keystroke p50 ~40µs, ~25× under budget — all contingencies stay unbuilt**; many-cursor remains unprofiled | Compiled tries, inlined hot commands, dual dispatch |
 | Pre-code docs | **Timeboxed to 4 weeks** (2026-06) | Design accretion is the project's current top risk; documents are corrected by code, not perfected before it |

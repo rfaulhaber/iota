@@ -31,7 +31,7 @@ pub use ids::{BufferId, RequestId, ViewId, WindowId};
 pub use input::{KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseKind};
 pub use message::{
     ClientNotification, ClientRequest, ClientResponse, FromClient, FromServer, HelloResult, Layout,
-    ProtocolError, ServerNotification, ServerRequest, ServerResponse, Window,
+    ProtocolError, ServerNotification, ServerRequest, ServerResponse, ViewInfo, Window,
 };
 pub use render::{
     CursorMarker, CursorShape, CursorStyle, LineUpdate, Rgb, Style, StyleId, StyleTableUpdate,
