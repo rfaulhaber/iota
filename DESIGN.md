@@ -490,6 +490,16 @@ path renders the latest available spans (stale highlights for ≤1 frame are
 acceptable, stale text is not). Structural navigation and text objects
 consume a Rust-backed tree cursor exposed as userdata.
 
+*Amended by measurement (2026-07-10, `docs/treesitter.md` §6.5):* the
+background-highlighting sentence above targeted the wrong phase. Span
+queries measure 31 µs/keystroke and ~7 µs/line for bulk repaints — moving
+them off-thread would add latency and flicker to save microseconds. The
+term that scales with buffer size is the incremental reparse (409 µs at
+200 KiB), which stays interactive inside the §4.1 budget; the expensive
+*first* parse is the piece that went background (Slice AL-1). Keystroke
+highlighting is interactive by decision, with the deferred-`changed_ranges`
+contingency named in §6.5.
+
 *As-built (Slice TS-1, 2026-07-06, pulled forward):* the edit stream is a
 bounded per-buffer `SyntaxEdit` log recorded next to damage tracking and
 drained by the syntax layer (`docs/treesitter.md` §3); sync is lazy and

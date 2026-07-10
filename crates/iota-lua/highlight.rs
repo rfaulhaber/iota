@@ -613,4 +613,110 @@ mod tests {
         assert_eq!(a, 1, "interned ids start after the default id 0");
         assert_eq!(registry.pending.len(), 1);
     }
+
+    /// Manual measurement hook (the `:bench` of the highlight path):
+    /// decomposes the large-buffer render path into sync / invalidation /
+    /// span-query phases. Grounds the background-highlighting decision
+    /// (`docs/treesitter.md` §6.5) and re-verifies layer costs when
+    /// injections land (TS-7). Run:
+    /// `cargo test -p iota-lua --release measure_highlight_phases -- --ignored --nocapture`
+    #[allow(clippy::print_stdout)]
+    #[tokio::test]
+    #[ignore]
+    async fn measure_highlight_phases() {
+        let unit = r#"
+/// Frobnicates the widget registry against the damage plan.
+pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span>, Error> {
+    let mut spans = Vec::with_capacity(plan.len());
+    for (line, entry) in plan.iter().enumerate() {
+        match entry.kind {
+            Kind::Insert { at, ref text } => {
+                registry.apply(at, text)?;
+                spans.push(Span { line, from: at, to: at + text.len() });
+            }
+            Kind::Delete { range } => registry.remove(range.clone()),
+        }
+    }
+    Ok(spans)
+}
+"#;
+        let mut source = String::new();
+        while source.len() < 200 * 1024 {
+            source.push_str(unit);
+        }
+        let (runtime, id) = setup(&source);
+        runtime.exec(r#"buf:set_language("rust")"#).unwrap();
+        let damage = take_buffer_damage(&runtime, id);
+        refresh(runtime.lua(), id, &damage);
+        let _ = line_spans(runtime.lua(), id, &(0..40).collect::<Vec<_>>());
+
+        let offset = source.len() / 2;
+        let mut sync_us = Vec::new();
+        let mut refresh_us = Vec::new();
+        let mut spans_us = Vec::new();
+        for i in 0..200u32 {
+            let edited_line = {
+                let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+                let buffer = editor.buffer_mut(id).unwrap();
+                if i % 2 == 0 {
+                    buffer.insert(offset, "x").unwrap();
+                } else {
+                    buffer.delete(offset, offset + 1).unwrap();
+                }
+                buffer.byte_to_line(offset).unwrap()
+            };
+            let damage = take_buffer_damage(&runtime, id);
+
+            let t = std::time::Instant::now();
+            {
+                let mut syn = crate::syntax::take(runtime.lua(), id).unwrap();
+                let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+                syn.sync(editor.buffer_mut(id).unwrap()).unwrap();
+                drop(editor);
+                crate::syntax::put(runtime.lua(), id, syn);
+            }
+            sync_us.push(t.elapsed().as_micros());
+
+            let t = std::time::Instant::now();
+            let extra = refresh(runtime.lua(), id, &damage);
+            refresh_us.push(t.elapsed().as_micros());
+
+            let mut lines: Vec<usize> = damage.lines.iter().copied().collect();
+            lines.push(edited_line);
+            lines.extend(extra.lines.iter().copied());
+            lines.sort_unstable();
+            lines.dedup();
+            let t = std::time::Instant::now();
+            let _ = line_spans(runtime.lua(), id, &lines);
+            spans_us.push(t.elapsed().as_micros());
+        }
+
+        let mut bulk_us = Vec::new();
+        for _ in 0..50 {
+            runtime.exec(r#"buf:set_language(nil)"#).unwrap();
+            runtime.exec(r#"buf:set_language("rust")"#).unwrap();
+            let damage = take_buffer_damage(&runtime, id);
+            refresh(runtime.lua(), id, &damage);
+            let viewport: Vec<usize> = (0..40).collect();
+            let t = std::time::Instant::now();
+            let _ = line_spans(runtime.lua(), id, &viewport);
+            bulk_us.push(t.elapsed().as_micros());
+        }
+
+        let p50 = |v: &mut Vec<u128>| {
+            v.sort_unstable();
+            v[v.len() / 2]
+        };
+        println!(
+            "keystroke phases on {} KiB rust: sync p50={}us  refresh p50={}us  line_spans p50={}us",
+            source.len() / 1024,
+            p50(&mut sync_us),
+            p50(&mut refresh_us),
+            p50(&mut spans_us),
+        );
+        println!(
+            "bulk 40-line viewport spans after full invalidation: p50={}us",
+            p50(&mut bulk_us),
+        );
+    }
 }

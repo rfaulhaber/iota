@@ -547,5 +547,5 @@ the API changed incompatibly with the plan.
 | Encoding | UTF-8 internal, lossy-load flag | No silent lossy round-trips |
 | Error handling | Catch at dispatch boundary | No Lua error crashes the editor |
 | Protocol discipline | Crate-level enforcement | Clients cannot depend on core; Phase 4 is a transport swap |
-| Boundary cost | Profile Phase 5; contingencies pre-authorized. **Measured 2026-07-09 (G5-4): keystroke p50 ~40µs, ~25× under budget — all contingencies stay unbuilt**; many-cursor remains unprofiled. **2026-07-10 (AL-1): 205 KB syntax-attached buffer p50 666µs — inside budget with ~⅓ headroom; the number to watch as grammars/features grow** | Compiled tries, inlined hot commands, dual dispatch |
+| Boundary cost | Profile Phase 5; contingencies pre-authorized. **Measured 2026-07-09 (G5-4): keystroke p50 ~40µs, ~25× under budget — all contingencies stay unbuilt**; many-cursor remains unprofiled. **2026-07-10 (AL-1): 205 KB syntax-attached buffer p50 666µs — inside budget with ~⅓ headroom; decomposed (treesitter.md §6.5): reparse 409µs, span queries 31µs — background highlighting measured and declined** | Compiled tries, inlined hot commands, dual dispatch |
 | Pre-code docs | **Timeboxed to 4 weeks** (2026-06) | Design accretion is the project's current top risk; documents are corrected by code, not perfected before it |

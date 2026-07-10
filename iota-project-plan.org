@@ -946,13 +946,23 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     =README.md= paint through detection → mode → grammar over the AL-2
     async read. "Language modes" from the Phase 6 list needed nothing —
     the E-slices' framework already detects and attaches.
-47. NEXT: the rest of the *Phase 6 remainder* — (a) the
-    background-highlighting decision: measure the span-query share of
-    the large-buffer render path; either move bulk span work onto the
-    AL-1 machinery or amend DESIGN §12 with the measured hybrid rule
-    (the G5-4 contingency precedent); (b) *TS-7 injections* — markdown
-    fenced code + inline grammar as a layer forest inside =Syntax=.
-    Then Phase 7 (search & replace).
+47. [DONE 2026-07-10] *background highlighting: measured and declined*
+    (=docs/treesitter.md= §6.5, DESIGN §12 amended). The §12 sentence
+    targeted the wrong phase: span queries measure 31 µs/keystroke and
+    ~7 µs/line bulk (289 µs per 40-line repaint), while the term that
+    scales with buffer size is the *incremental reparse* (409 µs at
+    200 KiB) — which cannot leave the render path without per-keystroke
+    stale-text flicker and fits the budget with headroom. Backgrounding
+    spans would add a job + doorbell + unstyled-then-styled double
+    render to save under 5 % of budget. Keystroke highlighting stays
+    interactive; the named contingency is deferring =changed_ranges=
+    accumulation off the hot frame. =measure_highlight_phases= stays as
+    a permanent =#[ignore]='d harness (re-measure when TS-7 multiplies
+    per-line query work). Docs-only + measurement; no behavior change.
+48. NEXT: *TS-7 injections* — markdown fenced code + the inline grammar
+    as a layer forest inside =Syntax= (=set_included_ranges=, depth-2
+    cap, later-paint-wins merge in =line_spans=). Then Phase 7 (search
+    & replace).
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

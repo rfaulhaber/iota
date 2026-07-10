@@ -242,6 +242,35 @@ way they override `capture_groups`.
   borrows per phase, since highlight state lives in sibling app-data
   entries.
 
+### 6.5 Background highlighting: measured and declined (2026-07-10)
+
+`DESIGN.md` §12 prescribed highlighting as "a background-domain task
+producing per-line span tables." With the async loop landed (AL-1) the
+move was finally possible, so it was measured first — and the measurement
+says no (the G5-4 contingency precedent):
+
+On a 200 KiB rust buffer (release, `measure_highlight_phases`, a
+permanent `#[ignore]`d harness in `highlight.rs`): per keystroke, the
+**incremental reparse costs 409 µs**, invalidation ~0, and the **span
+queries 31 µs**; a full 40-line viewport recompute after total
+invalidation (attach install, `changed_all`) is **289 µs**, once per
+event, ~7 µs/line. The §12 sentence targeted the wrong phase: the span
+work it would move is under 5 % of the keystroke budget, while the cost
+that actually scales with buffer size — the reparse — cannot leave the
+render path without per-keystroke stale-text flicker, and at 409 µs it
+fits the ≤1 ms budget with headroom (measured end-to-end: 666 µs p50).
+Backgrounding the spans would *add* latency (job + doorbell + an
+unstyled-then-styled double render per keystroke) to save microseconds.
+
+Decision: keystroke highlighting stays interactive. The named
+contingency if the reparse term ever blows the budget on huge buffers is
+deferring `changed_ranges` accumulation off the hot frame (edit damage
+alone renders the immediate frame; the cross-line invalidation catches up
+a frame late) — not moving the span queries. Re-measure via the harness
+when injections (TS-7) multiply the per-line query work, and at larger
+viewport heights (~7 µs/line puts a 200-line repaint at ~1.4 ms — an
+event cost, not a keystroke cost, but worth watching).
+
 ## 7. Retained node handles and structural objects (TS-4)
 
 TS-4 gives Lua a *retained* handle onto one tree node — the navigation
