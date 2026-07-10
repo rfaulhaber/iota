@@ -22,9 +22,10 @@ use iota_core::edit::EditOp;
 use iota_core::editor::{DEFAULT_COALESCE_IDLE, Editor};
 use iota_core::encoding;
 use iota_core::view::{View, ViewId};
-use mlua::{Table, UserData};
+use mlua::{IntoLuaMulti, MultiValue, Table, UserData, Value};
 use slotmap::Key;
 
+use crate::io_effects;
 use crate::stale;
 
 /// A handle to one view, scoped to the editor in `lua.app_data`.
@@ -463,24 +464,163 @@ impl UserData for ViewHandle {
             })
         });
 
-        // Synchronous, non-atomic write returning a human-readable status. The
-        // async atomic path (BufferHandle:save / iota_core::io) is used once the
-        // server loop goes async (Phase 4/5); this matches the skeleton's prior
-        // crude behaviour so save stays usable on the synchronous loop.
-        methods.add_method("save", |lua, this, path: Option<String>| {
-            Self::with_editor_mut(lua, |editor| Ok(save(editor, this.id, path.as_deref())))
+        // ── File IO primitives (async-loop.md §8) ────────────────────
+        // Granular, synchronous, main-thread halves of the save/open effects.
+        // Lua's `iota.io.*` shims stage here, yield the `io` effect, and apply
+        // here on resume; the atomic write / read runs in between, off-thread.
+
+        // Stage a save (AL2-3): adopt an explicit `path`, refuse a lossy-loaded
+        // or pathless buffer and a path already being written, encode the text,
+        // record the buffer version, and register the write. Returns the token,
+        // or `nil, { code, message }` on refusal.
+        methods.add_method("stage_save", |lua, this, path: Option<String>| {
+            let prepared = Self::with_editor_mut(lua, |editor| {
+                let buffer_id = editor
+                    .view(this.id)
+                    .map(|v| v.buffer_id())
+                    .ok_or_else(view_closed)?;
+                if let Some(path) = path.as_deref()
+                    && let Some(buffer) = editor.buffer_mut(buffer_id)
+                {
+                    buffer.set_file_path(Some(Utf8PathBuf::from(path)));
+                }
+                let buffer = editor.buffer(buffer_id).ok_or_else(view_closed)?;
+                if buffer.is_lossy_load() {
+                    return Ok(Err((
+                        "lossy_load",
+                        "refusing to save a lossy-loaded buffer".to_owned(),
+                    )));
+                }
+                let Some(save_path) = buffer.file_path().map(|p| p.to_owned()) else {
+                    return Ok(Err(("no_path", "no file path (use :w <path>)".to_owned())));
+                };
+                let bytes = encoding::encode(&buffer.text(), buffer.encoding());
+                let version = buffer.version();
+                Ok(Ok((buffer_id, save_path, version, bytes)))
+            })?;
+            match prepared {
+                Err((code, message)) => io_refusal(lua, code, message),
+                Ok((buffer_id, save_path, version, bytes)) => {
+                    match io_effects::stage_write(lua, buffer_id, save_path, version, bytes)? {
+                        Some(token) => token.into_lua_multi(lua),
+                        None => io_refusal(
+                            lua,
+                            "save_in_flight",
+                            "a save to this path is already in progress".to_owned(),
+                        ),
+                    }
+                }
+            }
         });
 
-        // Load `path` into the current view's buffer, replacing its content and
-        // adopting the file as the save target. Returns `(status)` on success or
-        // `(nil, error)` on an environmental failure (Lua convention, DESIGN §9),
-        // so the caller repositions the caret only when the load took. Reads
-        // synchronously via `fs_err` like `save` — the async atomic path
-        // (`iota_core::io`) waits for the async server loop.
-        methods.add_method("edit", |lua, this, path: Option<String>| {
-            Self::with_editor_mut(lua, |editor| Ok(edit(editor, this.id, path.as_deref())))
+        // Commit a completed save (AL2-3): clear `modified` only if the buffer
+        // is byte-identical to what was written — an edit landing mid-write
+        // leaves disk holding the older content, so the buffer stays dirty.
+        // `_this` is unused: the token names its own buffer.
+        methods.add_method("commit_save", |lua, _this, token: u64| {
+            let Some(staged) = io_effects::consume_write(lua, token) else {
+                return io_refusal(
+                    lua,
+                    "stale_token",
+                    "no staged write for this token".to_owned(),
+                );
+            };
+            let outcome = Self::with_editor_mut(lua, |editor| {
+                let Some(buffer) = editor.buffer_mut(staged.buffer) else {
+                    return Ok(Err(("no_buffer", "buffer closed".to_owned())));
+                };
+                if buffer.version() == staged.version {
+                    buffer.set_modified(false);
+                }
+                Ok(Ok(format!("wrote {}", staged.path)))
+            })?;
+            match outcome {
+                Ok(status) => status.into_lua_multi(lua),
+                Err((code, message)) => io_refusal(lua, code, message),
+            }
+        });
+
+        // Register intent to open `path` (AL2-4). The only failure a closed view.
+        methods.add_method("stage_read", |lua, this, path: String| {
+            Self::with_editor(lua, |editor| {
+                editor.view(this.id).map(|_| ()).ok_or_else(view_closed)
+            })?;
+            io_effects::stage_read(lua, Utf8PathBuf::from(path))
+        });
+
+        // Apply a completed open (AL2-4): replace the buffer content in one undo
+        // node, adopt path/encoding/lossy, clear `modified`, and return the open
+        // status. Mirrors the old synchronous `edit` free fn's tail verbatim.
+        methods.add_method("apply_load", |lua, this, token: u64| {
+            let Some(loaded) = io_effects::consume_loaded(lua, token) else {
+                return io_refusal(
+                    lua,
+                    "stale_token",
+                    "no loaded file for this token".to_owned(),
+                );
+            };
+            let io_effects::LoadedFile {
+                path,
+                text,
+                encoding: file_encoding,
+                lossy,
+                new_file,
+            } = loaded;
+            let outcome = Self::with_editor_mut(lua, |editor| {
+                let Some(buffer_id) = editor.view(this.id).map(|v| v.buffer_id()) else {
+                    return Ok(Err(("no_view", "no view to edit".to_owned())));
+                };
+                // Replace the whole buffer content as one undo node.
+                let replaced = editor.transact(this.id, |view, buffer| {
+                    let len = buffer.len_bytes();
+                    let mut ops = Vec::new();
+                    if len > 0 {
+                        ops.push(EditOp::Delete { range: 0..len });
+                    }
+                    if !text.is_empty() {
+                        ops.push(EditOp::Insert {
+                            at: 0,
+                            text: text.clone(),
+                        });
+                    }
+                    buffer.apply(&ops)?;
+                    view.normalize(buffer);
+                    Ok(())
+                });
+                if let Err(err) = replaced {
+                    return Ok(Err(("io_apply", format!("open failed: {err}"))));
+                }
+                // Metadata (not undoable): the file becomes the save target, and
+                // a freshly loaded buffer is unmodified. A missing file loaded
+                // empty still adopts its path so the first save creates it (G5-2).
+                if let Some(buffer) = editor.buffer_mut(buffer_id) {
+                    buffer.set_file_path(Some(path.clone()));
+                    buffer.set_encoding(file_encoding);
+                    buffer.set_lossy_load(lossy);
+                    buffer.set_modified(false);
+                }
+                let status = if new_file {
+                    format!("\"{path}\" [new file]")
+                } else {
+                    format!("opened {path}")
+                };
+                Ok(Ok(status))
+            })?;
+            match outcome {
+                Ok(status) => status.into_lua_multi(lua),
+                Err((code, message)) => io_refusal(lua, code, message),
+            }
         });
     }
+}
+
+/// Build the `nil, { code, message }` environmental-failure return (DESIGN §9)
+/// shared by the file-IO primitives.
+fn io_refusal(lua: &mlua::Lua, code: &str, message: String) -> mlua::Result<MultiValue> {
+    let table = lua.create_table()?;
+    table.set("code", code)?;
+    table.set("message", message)?;
+    (Value::Nil, table).into_lua_multi(lua)
 }
 
 fn view_closed() -> mlua::Error {
@@ -615,96 +755,6 @@ impl Motion {
             _ => return None,
         })
     }
-}
-
-fn save(editor: &mut Editor, view: ViewId, path: Option<&str>) -> String {
-    let Some(buffer_id) = editor.view(view).map(|v| v.buffer_id()) else {
-        return "no view to save".to_owned();
-    };
-    if let Some(path) = path
-        && let Some(buffer) = editor.buffer_mut(buffer_id)
-    {
-        buffer.set_file_path(Some(Utf8PathBuf::from(path)));
-    }
-    let Some(buffer) = editor.buffer(buffer_id) else {
-        return "no buffer to save".to_owned();
-    };
-    if buffer.is_lossy_load() {
-        return "refusing to save a lossy-loaded buffer".to_owned();
-    }
-    let Some(path) = buffer.file_path().map(|p| p.to_owned()) else {
-        return "no file path (use :w <path>)".to_owned();
-    };
-    let bytes = encoding::encode(&buffer.text(), buffer.encoding());
-    match fs_err::write(&path, bytes) {
-        Ok(()) => {
-            if let Some(buffer) = editor.buffer_mut(buffer_id) {
-                buffer.set_modified(false);
-            }
-            format!("wrote {path}")
-        }
-        Err(err) => format!("save failed: {err}"),
-    }
-}
-
-/// Load `path` into `view`'s buffer, replacing its content in one transaction
-/// and adopting the file (path, encoding, lossy flag). `(Some(status), None)` on
-/// success; `(None, Some(error))` on failure so the caller keeps the caret put.
-///
-/// A missing file is not a failure (G5-2): vim/emacs `:e newfile` binds an
-/// empty buffer to the path so the first save creates it. Every other I/O
-/// failure (permission denied, is-a-directory, …) still errors and leaves the
-/// buffer untouched.
-fn edit(editor: &mut Editor, view: ViewId, path: Option<&str>) -> (Option<String>, Option<String>) {
-    let Some(path) = path else {
-        return (None, Some("no file path (use :e <path>)".to_owned()));
-    };
-    let (bytes, new_file) = match fs_err::read(path) {
-        Ok(bytes) => (bytes, false),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Vec::new(), true),
-        Err(err) => return (None, Some(format!("open failed: {err}"))),
-    };
-    let encoding = encoding::detect(&bytes);
-    let (text, lossy) = encoding::decode(&bytes, encoding);
-    let Some(buffer_id) = editor.view(view).map(|v| v.buffer_id()) else {
-        return (None, Some("no view to edit".to_owned()));
-    };
-
-    // Replace the whole buffer content as one undo node.
-    let replaced = editor.transact(view, |view, buffer| {
-        let len = buffer.len_bytes();
-        let mut ops = Vec::new();
-        if len > 0 {
-            ops.push(EditOp::Delete { range: 0..len });
-        }
-        if !text.is_empty() {
-            ops.push(EditOp::Insert {
-                at: 0,
-                text: text.clone(),
-            });
-        }
-        buffer.apply(&ops)?;
-        view.normalize(buffer);
-        Ok(())
-    });
-    if let Err(err) = replaced {
-        return (None, Some(format!("open failed: {err}")));
-    }
-
-    // Metadata (not undoable): the file becomes the save target, and a freshly
-    // loaded buffer is unmodified.
-    if let Some(buffer) = editor.buffer_mut(buffer_id) {
-        buffer.set_file_path(Some(Utf8PathBuf::from(path)));
-        buffer.set_encoding(encoding);
-        buffer.set_lossy_load(lossy);
-        buffer.set_modified(false);
-    }
-    let status = if new_file {
-        format!("\"{path}\" [new file]")
-    } else {
-        format!("opened {path}")
-    };
-    (Some(status), None)
 }
 
 fn target_offset(editor: &Editor, view: ViewId, motion: Motion) -> Option<usize> {

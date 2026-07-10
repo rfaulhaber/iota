@@ -907,11 +907,37 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     mlua-async), non-blocking socket sends (a stalled client's OS buffer
     can block the loop — flagged in scouting), backgrounding the
     overflow reparse, C-g wiring clearing =command_owners=.
-45. NEXT: either *AL-2* (file-IO yield effects: async atomic save +
-    =load_buffer= migration onto the dispatcher's effect vocabulary —
-    small, closes the last D7 warts) or the *Phase 6 remainder*
-    (background-domain highlighting, injections, more grammars, language
-    modes — now unblocked). Then Phase 7 (search & replace).
+45. [DONE 2026-07-10] *file-IO effects* (Slice AL-2, design:
+    =docs/async-loop.md= §8, decisions AL2-1..AL2-7) — file IO joined the
+    dispatcher's yield-effect vocabulary; after this slice Lua suspends
+    exactly one way. *Staged effects* (AL2-1): =IoStaging= app-data holds
+    payloads; Lua sees tokens — a save's bytes move into the job at
+    spawn, a read's decoded text stages back for a main-thread
+    =apply_load=. =ResumeValue::Outcome= + multi-value resumption carry
+    the §9 =nil, err= convention across the park boundary (AL2-2). *Save*
+    (AL2-3): =stage_save= (path adoption, lossy/pathless refusal, encode,
+    version capture) → =write_atomic= on the scheduler → =commit_save=
+    clearing =modified= *iff the version is unchanged* — a mid-write edit
+    keeps the buffer dirty; one in-flight write per path (refusal beats
+    racing renames). *Edit* (AL2-4): staged read + wholesale main-thread
+    apply; the G5-2 NotFound→new-file rule survives; bare =:e= now parks
+    twice (prompt, then read). *Durability* (AL2-5): every serve-loop
+    exit funnels through a bounded (5 s) in-flight-write drain — proven
+    end-to-end by save-then-immediate-quit tests and live smoke. *Wart
+    deletion* (AL2-6): =iota.load_buffer=, =BufferHandle:save=, their
+    =exec_async= tests, and mlua's =async= feature are gone; =error.rs=
+    shed the orphaned =LuaOutcomeExt=. Ordering fallout absorbed: the
+    G5-3 ViewInfo tests and the walking-skeleton save test now assert on
+    the resumed segment (the invariant itself unchanged). 751 workspace
+    tests (+12), clippy/fmt/boundary clean, corpus untouched; smoke 8/8
+    (=:w= prompt-return ~3 ms, byte-exact file, =:w=+=:q= back-to-back
+    still lands the file, scratch p50 38 µs). Deferred: C-g sweep now
+    covers =io_effects::clear= beside =command_owners= (standing note);
+    save-in-flight refusal has no retry queue (deliberate).
+46. NEXT: the *Phase 6 remainder* — background-domain highlighting over
+    the AL-1 machinery, injections, more grammars, language modes (needs
+    Phase 3 hooks for detection policy; a minimal extension map shipped
+    with =buffer-open=). Then Phase 7 (search & replace).
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

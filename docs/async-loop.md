@@ -335,3 +335,40 @@ synchronous, main-thread only.
   lands the file on disk (the AL2-5 guarantee, end-to-end).
 - Regression: no wire change; golden corpus untouched; scratch `:bench`
   p50 unchanged.
+
+### 8.4 As-built (2026-07-10)
+
+Landed as designed. Deviations and notes:
+
+- **The read job reuses `iota_core::io::load_buffer`** (constructing and
+  discarding a throwaway `Buffer`) rather than a raw read + detect +
+  decode: `iota-lua` carries fs-err's tokio feature only as a
+  dev-dependency, and the core pipeline is the already-tested code. A
+  spare rope per open is noise against the disk read.
+- **`io_effects::install` rides `keymap::install`** beside
+  `client_request::install` — the bootstrap the server already runs; no
+  separate server wiring. `drain_writes` is called from one place: a
+  `run`/`run_inner` split puts every serve-loop exit through the drain.
+- **`error.rs` shed `LuaOutcomeExt`** — deleting the mlua-async paths
+  orphaned its only consumers; the io primitives build their
+  `{code, message}` tables inline (lowercase codes per this design).
+- **Two G5-3 ordering tests and the walking-skeleton save test updated**:
+  a demoted `edit`/`save` splits its traffic into the input segment's
+  render followed by the resumed segment's status → `ViewInfo` → content
+  render. The G5-3 invariant (identity precedes the render that needs it)
+  is unchanged; the tests now assert it on the resumed path, and one of
+  them additionally pins that no `ViewInfo` leaks before the resume. The
+  skeleton test ticks twice.
+- **The mlua `async` feature is gone**; `send`/`lua54`/`serialize`/
+  `vendored` remain. Exactly one suspension mechanism exists.
+- **Known bounded leak** (AL2-7 refined): a command cancelled after its
+  write completed but before `commit_save` leaves an orphan metadata
+  entry (no bytes) that `clear` deliberately retains (it keeps in-flight
+  writes); the eventual C-g sweep owns it.
+- **Verified**: 751 workspace tests (+12 net: io-effect unit + drain +
+  three server integration tests), clippy/fmt/boundary clean, golden
+  corpus untouched at 33 pins. Live smoke 8/8: `:w` returns the prompt in
+  ~3 ms with the write in flight, "wrote" arrives on the wake, the file
+  is byte-exact; `:w` + immediate `:q` in one pipe write still lands the
+  file (the drain, not luck); async `:e` renders the loaded content;
+  scratch keystroke p50 38 µs.

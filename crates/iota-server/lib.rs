@@ -337,6 +337,26 @@ impl ServeLoop {
         events_rx: &crossbeam_channel::Receiver<ServerEvent>,
         initial: Vec<ServerTransport>,
     ) -> Result<(), Disconnected> {
+        let result = self.run_inner(events_rx, initial);
+        // AL2-5: an in-flight atomic write survives the loop's return only if
+        // we wait for it — dropping the runtime aborts its task at the next
+        // await point, which is not corruption (temp + rename) but *is* a
+        // silently lost save. Every exit path funnels through here; `quit`
+        // (one client leaving a live server) never reaches it.
+        if !iota_lua::io_effects::drain_writes(
+            self.runtime.lua(),
+            std::time::Duration::from_secs(5),
+        ) {
+            log::warn!("stopping with file writes still in flight after 5s");
+        }
+        result
+    }
+
+    fn run_inner(
+        &mut self,
+        events_rx: &crossbeam_channel::Receiver<ServerEvent>,
+        initial: Vec<ServerTransport>,
+    ) -> Result<(), Disconnected> {
         let mut ever_connected = false;
         for transport in initial {
             self.register_session(transport);
@@ -4405,8 +4425,10 @@ mod tests {
     fn edit_command_emits_view_info_with_the_bound_path_before_the_render() {
         // `:cmd edit <path>` (G5-2) binds a real path to the buffer; the next
         // render for that view must be preceded by a ViewInfo carrying it
-        // (G5-3) — the status update `edit` emits comes first, then the
-        // identity notification, then the render.
+        // (G5-3). The read demotes the command (AL2-4), so the input segment
+        // renders first (path still unbound — no ViewInfo yet); the resumed
+        // segment then emits the status, the identity notification, and the
+        // content render, strictly in that order.
         let (_dir, path) = temp_file("note.txt", "hi");
         let (client, server) = in_process();
         let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
@@ -4414,10 +4436,17 @@ mod tests {
         hello(&client);
         client.send(edit_command(&path)).unwrap();
 
-        assert!(matches!(
-            client.recv().unwrap(),
-            FromServer::Notification(ServerNotification::StatusUpdate { .. })
-        ));
+        // Skip the input segment's traffic; nothing before the status may
+        // carry the bound path's identity.
+        loop {
+            match client.recv().unwrap() {
+                FromServer::Notification(ServerNotification::StatusUpdate { .. }) => break,
+                FromServer::Notification(ServerNotification::ViewInfo(info)) => {
+                    panic!("ViewInfo before the resumed edit's status: {info:?}")
+                }
+                _ => continue,
+            }
+        }
         match client.recv().unwrap() {
             FromServer::Notification(ServerNotification::ViewInfo(info)) => {
                 assert_eq!(info.view, WireViewId(0));
@@ -4445,9 +4474,9 @@ mod tests {
 
         hello(&client);
         client.send(edit_command(&path)).unwrap();
-        client.recv().unwrap(); // StatusUpdate
-        client.recv().unwrap(); // ViewInfo
-        recv_render(&client); // the edit's own render
+        // The demoted edit's resumed segment ends with the content render
+        // (AL2-4); everything up to it, ViewInfo included, is consumed here.
+        collect_until_render_containing(&client, "hi");
 
         // An ordinary keystroke edits the buffer without touching its path.
         client.send(text_input("!")).unwrap();
@@ -4485,9 +4514,9 @@ mod tests {
         resize(&client, 80, 24);
 
         client.send(edit_command(&path)).unwrap();
-        client.recv().unwrap(); // StatusUpdate
-        client.recv().unwrap(); // ViewInfo for the original window
-        recv_render(&client); // the edit's own render
+        // Consume the demoted edit's traffic through its content render
+        // (AL2-4) — the original window's ViewInfo rides inside it.
+        collect_until_render_containing(&client, "hello");
 
         client.send(execute("split")).unwrap();
         let layout = recv_layout(&client);
@@ -4985,6 +5014,108 @@ mod tests {
                 .iter()
                 .all(|span| style_entries.iter().any(|(id, _)| *id == span.style)),
             "every styled span references a style announced in the table first",
+        );
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    /// An `ExecuteCommand` notification carrying arguments.
+    fn execute_with(command: &str, args: &[&str]) -> FromClient {
+        FromClient::Notification(ClientNotification::ExecuteCommand {
+            command: command.to_owned(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+        })
+    }
+
+    /// The `save` command demotes at the write effect (AL2-3) and resumes via
+    /// the doorbell: its status arrives with no further input, and the file
+    /// lands atomically.
+    #[test]
+    fn async_save_delivers_status_via_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.txt");
+        let path_str = path.to_str().unwrap();
+
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+        hello(&client);
+
+        client
+            .send(FromClient::Notification(ClientNotification::TextInput {
+                text: "hello, disk".to_owned(),
+            }))
+            .unwrap();
+        client.send(execute_with("save", &[path_str])).unwrap();
+
+        // Nothing further is sent: the write ran on the scheduler and the
+        // resumed segment's status crossed on the wake path alone.
+        assert_eq!(recv_status(&client), format!("wrote {path_str}"));
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "hello, disk");
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    /// AL2-5 end to end: a client that saves and immediately leaves still gets
+    /// its file — every serve-loop exit drains in-flight writes before the
+    /// runtime (and its write task) is dropped.
+    #[test]
+    fn save_then_immediate_quit_lands_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("durable.txt");
+        let path_str = path.to_str().unwrap();
+
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+        hello(&client);
+
+        client
+            .send(FromClient::Notification(ClientNotification::TextInput {
+                text: "durable".to_owned(),
+            }))
+            .unwrap();
+        // The stage + job spawn happen inside the save command's own segment,
+        // so by the time the Goodbye is processed the write is registered as
+        // in flight — the drain must wait for it even though the loop exits
+        // before the command ever resumes.
+        client.send(execute_with("save", &[path_str])).unwrap();
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+
+        handle.join().unwrap().unwrap();
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "durable");
+    }
+
+    /// The `edit` command's read runs on the scheduler (AL2-4): the loaded
+    /// content renders via the doorbell with no further input, and the status
+    /// names the file.
+    #[test]
+    fn async_edit_loads_via_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("novel.txt");
+        fs_err::write(&path, "call me ishmael").unwrap();
+        let path_str = path.to_str().unwrap();
+
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+        hello(&client);
+
+        client.send(execute_with("edit", &[path_str])).unwrap();
+
+        let backlog = collect_until_render_containing(&client, "call me ishmael");
+        assert!(
+            backlog.iter().any(|message| matches!(
+                message,
+                FromServer::Notification(ServerNotification::StatusUpdate { text })
+                    if text == &format!("opened {path_str}")
+            )),
+            "the resumed edit's status precedes or accompanies its render",
         );
 
         client

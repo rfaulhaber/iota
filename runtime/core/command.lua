@@ -53,3 +53,40 @@ iota.clipboard = iota.clipboard or {}
 function iota.clipboard.read(register)
   return coroutine.yield({ __effect = "clipboard_read", register = register })
 end
+
+-- File IO as a yield effect (async-loop.md §8). Both shims follow the
+-- gather-sync → yield → apply-sync shape: a synchronous primitive stages the
+-- operation (returning an opaque token), the command demotes on the yield while
+-- the atomic write / read runs in the background domain, and a synchronous
+-- primitive applies the result on resume. Bytes never cross into Lua (AL2-1);
+-- the yield resumes multi-value (`true` / `nil, message`, AL2-2).
+iota.io = iota.io or {}
+
+-- Save `view`'s buffer, optionally adopting `path` first. Returns the status on
+-- success or `nil, { code, message }` on refusal (lossy/no-path/in-flight) or a
+-- write failure. Refusals surface before the yield, so a doomed save never
+-- demotes.
+function iota.io.save(view, path)
+  local token, err = view:stage_save(path)
+  if not token then
+    return nil, err
+  end
+  local ok, why = coroutine.yield({ __effect = "io", token = token })
+  if not ok then
+    return nil, { code = "io_write", message = why }
+  end
+  return view:commit_save(token)
+end
+
+-- Load `path` into `view`'s buffer wholesale. `path` must be resolved by the
+-- caller (the `edit` command owns the bare-`:e` prompt fallback, not this shim).
+-- Returns the open status or `nil, { code, message }` on a read failure.
+function iota.io.edit(view, path)
+  assert(type(path) == "string", "iota.io.edit: path must be a string")
+  local token = view:stage_read(path)
+  local ok, why = coroutine.yield({ __effect = "io", token = token })
+  if not ok then
+    return nil, { code = "io_read", message = why }
+  end
+  return view:apply_load(token)
+end

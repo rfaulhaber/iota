@@ -727,7 +727,9 @@ implementation needed:
   `runtime/base/*.lua` until config-file loading exists.
 - **`save` stays synchronous** on `ViewHandle:save` (crude `fs_err::write`),
   matching the old skeleton; the async atomic path returns when the server loop
-  goes async (Phase 4/5).
+  goes async (Phase 4/5). *(Settled 2026-07-10, Slice AL-2: `save` now
+  demotes at an `io` yield effect and writes atomically on the scheduler —
+  `docs/async-loop.md` §8.)*
 
 **As-built notes (Slice B).** One substantive deviation from §7:
 

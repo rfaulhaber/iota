@@ -1,15 +1,12 @@
 use iota_core::{
     buffer::BufferId,
     editor::Editor,
-    encoding,
-    error::Error as CoreError,
-    io,
     mark::{Bias, MarkId},
 };
 use mlua::UserData;
 use slotmap::Key;
 
-use super::error::{LuaOutcomeExt, LuaResultExt};
+use super::error::LuaResultExt;
 use super::stale;
 use super::syntax;
 
@@ -558,52 +555,5 @@ impl UserData for BufferHandle {
                 Ok(mlua::Value::Table(list))
             },
         );
-
-        // Environmental failures (lossy guard, missing path, I/O) return
-        // `nil, { code, message }` per DESIGN §9; a closed handle or
-        // uninitialized editor is a programmer error and raises.
-        methods.add_async_method("save", |lua, this, ()| {
-            let id = this.id();
-            async move {
-                // Phase 1: read path + encoded bytes, releasing the borrow
-                // before the await.
-                let prepared: Result<(camino::Utf8PathBuf, Vec<u8>), CoreError> = {
-                    let state = lua
-                        .app_data_ref::<Editor>()
-                        .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
-                    let buf = state
-                        .buffer(id)
-                        .ok_or_else(|| mlua::Error::external("buffer closed"))?;
-                    if buf.is_lossy_load() {
-                        Err(CoreError::LossyLoadNotAcknowledged)
-                    } else {
-                        match buf.file_path() {
-                            Some(path) => Ok((
-                                path.to_owned(),
-                                encoding::encode(&buf.text(), buf.encoding()),
-                            )),
-                            None => Err(CoreError::NoFilePath),
-                        }
-                    }
-                };
-                let (path, bytes) = match prepared {
-                    Ok(value) => value,
-                    Err(err) => return Err::<bool, _>(err).into_outcome(&lua),
-                };
-
-                // Phase 2: write atomically (background domain).
-                if let Err(err) = io::write_atomic(&path, bytes).await {
-                    return Err::<bool, _>(err).into_outcome(&lua);
-                }
-
-                // Phase 3: clear the modified flag.
-                if let Some(mut state) = lua.app_data_mut::<Editor>()
-                    && let Some(buf) = state.buffer_mut(id)
-                {
-                    buf.set_modified(false);
-                }
-                Ok::<bool, CoreError>(true).into_outcome(&lua)
-            }
-        });
     }
 }

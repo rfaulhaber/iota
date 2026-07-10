@@ -1,9 +1,7 @@
-use camino::Utf8PathBuf;
-use iota_core::{buffer::Buffer, editor::Editor, error::Error as CoreError, io};
+use iota_core::{buffer::Buffer, editor::Editor};
 use mlua::{FromLuaMulti, Lua};
 
 use crate::buffer::BufferHandle;
-use crate::error::LuaOutcomeExt;
 use crate::view::ViewHandle;
 
 /// Wraps a [`Lua`] VM with the editor's shared state and registered API.
@@ -61,27 +59,6 @@ impl LuaRuntime {
                 };
 
                 Ok(BufferHandle::new(id))
-            })?,
-        )?;
-
-        iota.set(
-            // A missing/unreadable file is environmental: returns `nil, err`
-            // (e.g. `err.code == "ENOENT"`) per DESIGN §9.
-            "load_buffer",
-            lua.create_async_function(|lua, path: String| async move {
-                let path = Utf8PathBuf::from(path);
-                match io::load_buffer(&path).await {
-                    Ok(buffer) => {
-                        let id = {
-                            let mut state = lua
-                                .app_data_mut::<Editor>()
-                                .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
-                            state.create_buffer(buffer)
-                        };
-                        Ok::<_, CoreError>(BufferHandle::new(id)).into_outcome(&lua)
-                    }
-                    Err(err) => Err::<BufferHandle, _>(err).into_outcome(&lua),
-                }
             })?,
         )?;
 
@@ -358,162 +335,20 @@ mod tests {
         )
     }
 
-    fn tempdir() -> tempfile::TempDir {
-        tempfile::tempdir().unwrap()
-    }
-
-    fn path_in(dir: &tempfile::TempDir, name: &str) -> Utf8PathBuf {
-        Utf8PathBuf::from_path_buf(dir.path().join(name)).unwrap()
-    }
-
-    #[tokio::test]
-    async fn lua_load_buffer_reads_file() -> mlua::Result<()> {
-        let dir = tempdir();
-        let path = path_in(&dir, "hello.txt");
-        fs_err::tokio::write(&path, b"hello from disk")
-            .await
-            .map_err(mlua::Error::external)?;
-
-        let rt = runtime();
-        rt.lua().globals().set("test_path", path.as_str())?;
-
-        rt.lua()
-            .load(
-                r#"
-                local buf = iota.load_buffer(test_path)
-                assert(buf:text() == "hello from disk")
-                assert(not buf:is_modified())
-                assert(not buf:is_lossy_load())
-                assert(buf:file_path() == test_path)
-            "#,
-            )
-            .exec_async()
-            .await
-    }
-
-    #[tokio::test]
-    async fn lua_save_writes_file() -> mlua::Result<()> {
-        let dir = tempdir();
-        let path = path_in(&dir, "out.txt");
-
-        let rt = runtime();
-        rt.lua().globals().set("test_path", path.as_str())?;
-
-        rt.lua()
-            .load(
-                r#"
-                local buf = iota.create_buffer("first line\n")
-                buf:set_file_path(test_path)
-                buf:save()
-                assert(not buf:is_modified())
-            "#,
-            )
-            .exec_async()
-            .await?;
-
-        let on_disk = fs_err::tokio::read(&path)
-            .await
-            .map_err(mlua::Error::external)?;
-        assert_eq!(on_disk, b"first line\n");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn lua_save_without_path_returns_err_table() -> mlua::Result<()> {
-        // Environmental failure: returns `nil, { code, message }` (§9), not a raise.
-        let rt = runtime();
-        rt.lua()
-            .load(
-                r#"
-                local buf = iota.create_buffer("data")
-                local ok, err = buf:save()
-                assert(ok == nil, "expected save without path to fail")
-                assert(type(err) == "table", "err should be a table")
-                assert(err.code == "NO_FILE_PATH",
-                    "expected NO_FILE_PATH, got " .. tostring(err.code))
-                assert(string.find(err.message, "file path"),
-                    "message should mention the path: " .. tostring(err.message))
-            "#,
-            )
-            .exec_async()
-            .await
-    }
-
-    #[tokio::test]
-    async fn lua_load_then_save_round_trip() -> mlua::Result<()> {
-        let dir = tempdir();
-        let path = path_in(&dir, "round.txt");
-        fs_err::tokio::write(&path, b"original")
-            .await
-            .map_err(mlua::Error::external)?;
-
-        let rt = runtime();
-        rt.lua().globals().set("test_path", path.as_str())?;
-
-        rt.lua()
-            .load(
-                r#"
-                local buf = iota.load_buffer(test_path)
-                buf:insert(buf:len_bytes(), " + edit")
-                assert(buf:is_modified())
-                buf:save()
-                assert(not buf:is_modified())
-            "#,
-            )
-            .exec_async()
-            .await?;
-
-        let on_disk = fs_err::tokio::read(&path)
-            .await
-            .map_err(mlua::Error::external)?;
-        assert_eq!(on_disk, b"original + edit");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn lua_save_refuses_lossy_load_until_acknowledged() -> mlua::Result<()> {
-        let dir = tempdir();
-        let path = path_in(&dir, "lossy.txt");
-        fs_err::tokio::write(&path, b"abc\xFFdef")
-            .await
-            .map_err(mlua::Error::external)?;
-
-        let rt = runtime();
-        rt.lua().globals().set("test_path", path.as_str())?;
-
-        rt.lua()
-            .load(
-                r#"
-                local buf = iota.load_buffer(test_path)
-                assert(buf:is_lossy_load())
-                local ok, err = buf:save()
-                assert(ok == nil, "expected save to refuse lossy load")
-                assert(err.code == "LOSSY_LOAD",
-                    "expected LOSSY_LOAD, got " .. tostring(err.code))
-
-                buf:acknowledge_lossy_load()
-                assert(not buf:is_lossy_load())
-                assert(buf:save() == true, "save should succeed after acknowledging")
-            "#,
-            )
-            .exec_async()
-            .await
-    }
-
-    #[tokio::test]
-    async fn lua_load_missing_file_returns_err_table() -> mlua::Result<()> {
-        let rt = runtime();
-        rt.lua()
-            .load(
-                r#"
-                local buf, err = iota.load_buffer("/no/such/iota/file.txt")
-                assert(buf == nil, "expected load of missing file to fail")
-                assert(type(err) == "table", "err should be a table")
-                assert(err.code == "ENOENT",
-                    "expected ENOENT, got " .. tostring(err.code))
-            "#,
-            )
-            .exec_async()
-            .await
-    }
+    // The former `iota.load_buffer` / `buf:save()` exec_async tests were retired
+    // with the mlua-async mechanism (AL2-6). Their proofs moved:
+    //
+    // - utf8/BOM/lossy *load* and atomic *save* round-trips are covered directly
+    //   by `iota_core::io::tests` (`load_utf8_clean`, `load_utf8_with_bom`,
+    //   `load_invalid_bytes_marks_lossy`, `save_writes_bytes_and_clears_modified`,
+    //   `save_round_trips_utf8_bom`, `save_refuses_lossy_load`,
+    //   `save_without_path_errors`), which still exercise the same job bodies.
+    // - the Lua-facing effect flow (stage → yield → apply, refusals, new-file,
+    //   read errors) is covered by the dispatch+pump tests in `command.rs`
+    //   (`save_writes_file_through_dispatch`, `stage_save_refuses_lossy_and_pathless`,
+    //   `edit_loads_file_through_effect_path`, `edit_missing_file_opens_new_file`,
+    //   `edit_of_a_directory_errors_and_leaves_buffer`, …).
+    // - the old `load_missing_file → ENOENT` proof is intentionally *not*
+    //   preserved: the effect path applies the G5-2 new-file rule instead of
+    //   erroring, verified by `edit_missing_file_opens_new_file`.
 }

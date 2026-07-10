@@ -1,0 +1,420 @@
+//! File-IO effects for the dispatcher's yield vocabulary (`docs/async-loop.md`
+//! §8).
+//!
+//! A save or open is *staged* here so Lua only ever sees an opaque token, never
+//! the bytes (AL2-1): a save's encoded content moves *into* the background job
+//! at spawn, and an open's decoded text is stashed *back* by the job for an
+//! apply primitive to consume on the main thread. The resumption channel stays a
+//! control channel — payloads cross the thread boundary once, inside Rust.
+//!
+//! The map lives in the Lua VM's `app_data` as [`IoStaging`]; its inner state is
+//! behind an [`Arc`]`<`[`Mutex`]`>` so a spawned job can update it off-thread
+//! through a cheap clone. A [`Condvar`] lets [`drain_writes`] block a shutting-
+//! down serve loop until every in-flight atomic write has landed (AL2-5).
+//!
+//! Concurrency contract: the staging map is *read and mutated on the main
+//! thread* by the staging/consume primitives, and *mutated off-thread* only by
+//! the job-side [`finish_write`] / [`stash_loaded`] / [`drop_entry`] helpers.
+//! Only writes are tracked for in-flight draining; reads are droppable on
+//! shutdown.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use camino::{Utf8Path, Utf8PathBuf};
+use iota_core::buffer::BufferId;
+use iota_core::encoding::Encoding;
+use mlua::Lua;
+use parking_lot::{Condvar, Mutex};
+
+/// One staged file operation, keyed by token in [`Inner::entries`].
+enum Staged {
+    /// A pending or in-flight save. `bytes` is `Some` until the job takes them
+    /// at spawn; the entry itself outlives the write so `commit_save` can read
+    /// `buffer`/`version`/`path` on the resumed segment.
+    Write {
+        buffer: BufferId,
+        path: Utf8PathBuf,
+        version: u64,
+        bytes: Option<Vec<u8>>,
+    },
+    /// An open whose read has not completed: the job reads `path`, then replaces
+    /// this with [`Staged::Loaded`].
+    PendingRead { path: Utf8PathBuf },
+    /// A completed open, ready for `apply_load` to install on the main thread.
+    Loaded(LoadedFile),
+}
+
+/// The decoded result of an open, staged back by the read job (AL2-4).
+pub(crate) struct LoadedFile {
+    pub path: Utf8PathBuf,
+    pub text: String,
+    pub encoding: Encoding,
+    pub lossy: bool,
+    /// The file did not exist; the buffer binds to `path` empty so the first
+    /// save creates it (the G5-2 rule).
+    pub new_file: bool,
+}
+
+/// What `commit_save` needs off the consumed [`Staged::Write`] entry.
+pub(crate) struct StagedWrite {
+    pub buffer: BufferId,
+    pub path: Utf8PathBuf,
+    pub version: u64,
+}
+
+/// The job to spawn for a yielded `io` effect, resolved from its token.
+pub(crate) enum IoJobStart {
+    /// Run `write_atomic(path, bytes)`; `bytes` were taken from the entry.
+    Write { path: Utf8PathBuf, bytes: Vec<u8> },
+    /// Read and decode `path`, staging the result back.
+    Read { path: Utf8PathBuf },
+    /// No live entry for the token (a stale or double-spawned effect); the
+    /// caller resumes the command with an error rather than spawning.
+    Unknown,
+}
+
+#[derive(Default)]
+struct Inner {
+    next_token: u64,
+    entries: HashMap<u64, Staged>,
+    /// Paths with a write in flight — one writer per path (AL2-3), and the set
+    /// [`drain_writes`] waits to empty on shutdown.
+    writes_in_flight: HashSet<Utf8PathBuf>,
+}
+
+/// The staging map plus the drain condvar, stored in `app_data` and cloned
+/// (cheaply, both fields are [`Arc`]) into each background job.
+#[derive(Clone)]
+pub(crate) struct IoStaging {
+    inner: Arc<Mutex<Inner>>,
+    /// Notified when [`Inner::writes_in_flight`] becomes empty.
+    drained: Arc<Condvar>,
+}
+
+impl Default for IoStaging {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Inner::default())),
+            drained: Arc::new(Condvar::new()),
+        }
+    }
+}
+
+/// Install the staging map into `lua`. The server calls this once at startup
+/// (beside `ui::install` / `client_request::install`); without it the
+/// `stage_*` primitives raise, since no dispatched save/open can stage.
+pub fn install(lua: &Lua) {
+    lua.set_app_data(IoStaging::default());
+}
+
+fn not_installed() -> mlua::Error {
+    mlua::Error::external("io staging not installed (call io_effects::install)")
+}
+
+/// Clone the staging handle for a job to carry across the thread boundary.
+pub(crate) fn handle(lua: &Lua) -> mlua::Result<IoStaging> {
+    match lua.app_data_ref::<IoStaging>() {
+        Some(staging) => Ok((*staging).clone()),
+        None => Err(not_installed()),
+    }
+}
+
+/// Register a save: record the encoded `bytes`, the buffer `version` at encode
+/// time, and mark `path` in flight. Returns the token, or `None` if a write to
+/// `path` is already pending — one writer per path (AL2-3).
+pub(crate) fn stage_write(
+    lua: &Lua,
+    buffer: BufferId,
+    path: Utf8PathBuf,
+    version: u64,
+    bytes: Vec<u8>,
+) -> mlua::Result<Option<u64>> {
+    let staging = lua.app_data_ref::<IoStaging>().ok_or_else(not_installed)?;
+    let mut inner = staging.inner.lock();
+    if inner.writes_in_flight.contains(&path) {
+        return Ok(None);
+    }
+    let token = inner.next_token;
+    inner.next_token += 1;
+    inner.writes_in_flight.insert(path.clone());
+    inner.entries.insert(
+        token,
+        Staged::Write {
+            buffer,
+            path,
+            version,
+            bytes: Some(bytes),
+        },
+    );
+    Ok(Some(token))
+}
+
+/// Register intent to open `path`. The read runs later, off-thread.
+pub(crate) fn stage_read(lua: &Lua, path: Utf8PathBuf) -> mlua::Result<u64> {
+    let staging = lua.app_data_ref::<IoStaging>().ok_or_else(not_installed)?;
+    let mut inner = staging.inner.lock();
+    let token = inner.next_token;
+    inner.next_token += 1;
+    inner.entries.insert(token, Staged::PendingRead { path });
+    Ok(token)
+}
+
+/// Resolve a yielded token into the job to spawn (AL2-1). A write's bytes are
+/// *taken* (the entry stays for `commit_save`); a read yields its path.
+pub(crate) fn begin_job(lua: &Lua, token: u64) -> IoJobStart {
+    let Some(staging) = lua.app_data_ref::<IoStaging>() else {
+        return IoJobStart::Unknown;
+    };
+    let mut inner = staging.inner.lock();
+    match inner.entries.get_mut(&token) {
+        Some(Staged::Write { path, bytes, .. }) => match bytes.take() {
+            Some(bytes) => IoJobStart::Write {
+                path: path.clone(),
+                bytes,
+            },
+            // Bytes already taken: a token spawned twice. Defensive only.
+            None => IoJobStart::Unknown,
+        },
+        Some(Staged::PendingRead { path }) => IoJobStart::Read { path: path.clone() },
+        Some(Staged::Loaded(_)) | None => IoJobStart::Unknown,
+    }
+}
+
+/// Consume a completed write on the resumed segment. `None` when the token
+/// names no write entry (stale token, or already committed).
+pub(crate) fn consume_write(lua: &Lua, token: u64) -> Option<StagedWrite> {
+    let staging = lua.app_data_ref::<IoStaging>()?;
+    let mut inner = staging.inner.lock();
+    match inner.entries.remove(&token) {
+        Some(Staged::Write {
+            buffer,
+            path,
+            version,
+            ..
+        }) => Some(StagedWrite {
+            buffer,
+            path,
+            version,
+        }),
+        // Not a write — restore it so a mis-token never drops a pending read.
+        Some(other) => {
+            inner.entries.insert(token, other);
+            None
+        }
+        None => None,
+    }
+}
+
+/// Consume a loaded file on the resumed segment. `None` when the token names no
+/// loaded entry (stale token, or the read failed).
+pub(crate) fn consume_loaded(lua: &Lua, token: u64) -> Option<LoadedFile> {
+    let staging = lua.app_data_ref::<IoStaging>()?;
+    let mut inner = staging.inner.lock();
+    match inner.entries.remove(&token) {
+        Some(Staged::Loaded(loaded)) => Some(loaded),
+        Some(other) => {
+            inner.entries.insert(token, other);
+            None
+        }
+        None => None,
+    }
+}
+
+/// Job side: record a write's completion. On error the entry is removed (no
+/// `commit_save` will run); either way the in-flight marker clears and, if that
+/// empties the set, drainers are woken (AL2-5). Off-thread: takes an owned
+/// handle, never `lua`.
+pub(crate) fn finish_write(staging: &IoStaging, token: u64, path: &Utf8Path, had_error: bool) {
+    let drained = {
+        let mut inner = staging.inner.lock();
+        if had_error {
+            inner.entries.remove(&token);
+        }
+        inner.writes_in_flight.remove(path);
+        inner.writes_in_flight.is_empty()
+    };
+    // Notify after releasing the lock: the state change that the waiter's
+    // predicate observes already happened under the lock, so no wakeup is lost.
+    if drained {
+        staging.drained.notify_all();
+    }
+}
+
+/// Job side: stash a read's decoded result. If the placeholder is gone (a C-g
+/// sweep cleared it, AL2-7), the result is dropped. Off-thread.
+pub(crate) fn stash_loaded(staging: &IoStaging, token: u64, loaded: LoadedFile) {
+    let mut inner = staging.inner.lock();
+    if matches!(inner.entries.get(&token), Some(Staged::PendingRead { .. })) {
+        inner.entries.insert(token, Staged::Loaded(loaded));
+    }
+}
+
+/// Job side: drop a token's entry (a failed read stages nothing). Off-thread.
+pub(crate) fn drop_entry(staging: &IoStaging, token: u64) {
+    staging.inner.lock().entries.remove(&token);
+}
+
+/// Number of writes currently in flight — for tests and shutdown accounting.
+pub fn pending_writes(lua: &Lua) -> usize {
+    match lua.app_data_ref::<IoStaging>() {
+        Some(staging) => staging.inner.lock().writes_in_flight.len(),
+        None => 0,
+    }
+}
+
+/// Block until every in-flight write has landed, or `timeout` elapses (AL2-5).
+/// `true` if drained, `false` on timeout. The serve loop calls this at every
+/// return point so a `quit`/`shutdown` cannot silently drop a save that a
+/// runtime shutdown would otherwise abort mid-rename. No [`IoStaging`] installed
+/// (headless embeddings) drains trivially.
+pub fn drain_writes(lua: &Lua, timeout: Duration) -> bool {
+    let staging = match lua.app_data_ref::<IoStaging>() {
+        Some(staging) => (*staging).clone(),
+        None => return true,
+    };
+    let deadline = Instant::now() + timeout;
+    let mut inner = staging.inner.lock();
+    while !inner.writes_in_flight.is_empty() {
+        if staging.drained.wait_until(&mut inner, deadline).timed_out() {
+            return inner.writes_in_flight.is_empty();
+        }
+    }
+    true
+}
+
+/// Drop every staged *read* (`docs/async-loop.md` AL2-7): a command cancelled
+/// while parked on a read leaks its staged [`LoadedFile`] until this sweep runs.
+/// In-flight writes are left untouched — their payload already moved into the
+/// running job, which completes and clears its own in-flight marker regardless,
+/// so a shutdown [`drain_writes`] still accounts for them. Unused until C-g
+/// cancellation is wired; exercised by a test.
+pub fn clear(lua: &Lua) {
+    if let Some(staging) = lua.app_data_ref::<IoStaging>() {
+        staging
+            .inner
+            .lock()
+            .entries
+            .retain(|_, staged| matches!(staged, Staged::Write { .. }));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn lua_with_staging() -> Lua {
+        let lua = Lua::new();
+        install(&lua);
+        lua
+    }
+
+    #[test]
+    fn drain_returns_immediately_when_idle() {
+        let lua = lua_with_staging();
+        assert!(drain_writes(&lua, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn drain_of_uninstalled_lua_is_trivially_true() {
+        let lua = Lua::new();
+        assert!(drain_writes(&lua, Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn drain_times_out_when_a_write_never_clears() {
+        let lua = lua_with_staging();
+        handle(&lua)
+            .unwrap()
+            .inner
+            .lock()
+            .writes_in_flight
+            .insert(Utf8PathBuf::from("/stuck"));
+        // The condvar wait itself does the timed sleep; no runtime blocking.
+        assert!(!drain_writes(&lua, Duration::from_millis(20)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drain_waits_for_a_straggler_then_returns_true() {
+        let lua = lua_with_staging();
+        let staging = handle(&lua).unwrap();
+        staging
+            .inner
+            .lock()
+            .writes_in_flight
+            .insert(Utf8PathBuf::from("/pending"));
+
+        // Clear the marker from another worker after a real delay, so `drain`
+        // must actually park on the condvar and be woken.
+        let background = staging.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            finish_write(&background, 0, Utf8Path::new("/pending"), false);
+        });
+
+        // `drain_writes` blocks this worker; the spawned task runs on the other.
+        assert!(drain_writes(&lua, Duration::from_secs(2)));
+        assert_eq!(pending_writes(&lua), 0);
+    }
+
+    #[test]
+    fn clear_sweeps_pending_reads_but_keeps_in_flight_writes() {
+        let lua = lua_with_staging();
+        let read_token = stage_read(&lua, Utf8PathBuf::from("/r")).unwrap();
+        let write_token = stage_write(
+            &lua,
+            BufferId::default(),
+            Utf8PathBuf::from("/w"),
+            0,
+            vec![1, 2, 3],
+        )
+        .unwrap()
+        .unwrap();
+
+        clear(&lua);
+
+        // The read is swept; the write and its in-flight marker survive so a
+        // shutdown drain still waits for it.
+        assert!(consume_loaded(&lua, read_token).is_none());
+        assert_eq!(pending_writes(&lua), 1);
+        assert!(consume_write(&lua, write_token).is_some());
+    }
+
+    #[test]
+    fn second_write_to_the_same_path_is_refused() {
+        let lua = lua_with_staging();
+        let first = stage_write(
+            &lua,
+            BufferId::default(),
+            Utf8PathBuf::from("/w"),
+            0,
+            vec![],
+        )
+        .unwrap();
+        assert!(first.is_some());
+        let second = stage_write(
+            &lua,
+            BufferId::default(),
+            Utf8PathBuf::from("/w"),
+            0,
+            vec![],
+        )
+        .unwrap();
+        assert!(second.is_none(), "one writer per path");
+
+        // After the first write completes, the path is free to stage again.
+        let staging = handle(&lua).unwrap();
+        finish_write(&staging, first.unwrap(), Utf8Path::new("/w"), false);
+        let third = stage_write(
+            &lua,
+            BufferId::default(),
+            Utf8PathBuf::from("/w"),
+            0,
+            vec![],
+        )
+        .unwrap();
+        assert!(third.is_some(), "path reusable once the write lands");
+    }
+}

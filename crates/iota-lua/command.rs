@@ -29,10 +29,12 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use iota_core::buffer::BufferId;
-use mlua::{Function, Lua, MultiValue, Table, Thread, ThreadStatus, Value};
+use iota_core::{encoding, io};
+use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table, Thread, ThreadStatus, Value};
 use parking_lot::Mutex;
 
 use crate::client_request::{self, ClientRequestEffect};
+use crate::io_effects::{self, IoJobStart};
 use crate::scheduler::{JobId, Scheduler};
 use crate::stale::{self, StaleGuard};
 use crate::task::JobError;
@@ -77,18 +79,31 @@ pub struct Pumped {
 const SETUP_LUA: &str = include_str!("../../runtime/core/command.lua");
 
 /// A value handed back to a parked coroutine when its effect completes.
+///
+/// Resumption is *multi-value*: [`into_multi`](ResumeValue::into_multi) yields
+/// what the coroutine receives from `coroutine.yield`. [`Outcome`] carries the
+/// §9 environmental-failure convention across the park/resume boundary (AL2-2) —
+/// `Ok` resumes as `true`, `Err(m)` as `nil, m` — the shape every `iota.*`
+/// environmental API already returns.
+///
+/// [`Outcome`]: ResumeValue::Outcome
 enum ResumeValue {
     /// Resume with `nil` (e.g. after a sleep).
     Unit,
     /// Resume with a string (e.g. the result of a fetch).
     Text(String),
+    /// Resume with an environmental outcome: `Ok(())` → `true`; `Err(message)`
+    /// → `nil, message`. Used by the file-IO effects (AL2-2).
+    Outcome(Result<(), String>),
 }
 
 impl ResumeValue {
-    fn into_lua_value(self, lua: &Lua) -> mlua::Result<Value> {
+    fn into_multi(self, lua: &Lua) -> mlua::Result<MultiValue> {
         match self {
-            ResumeValue::Unit => Ok(Value::Nil),
-            ResumeValue::Text(text) => Ok(Value::String(lua.create_string(&text)?)),
+            ResumeValue::Unit => Value::Nil.into_lua_multi(lua),
+            ResumeValue::Text(text) => Value::String(lua.create_string(&text)?).into_lua_multi(lua),
+            ResumeValue::Outcome(Ok(())) => true.into_lua_multi(lua),
+            ResumeValue::Outcome(Err(message)) => (Value::Nil, message).into_lua_multi(lua),
         }
     }
 }
@@ -329,12 +344,14 @@ impl Dispatcher {
     }
 
     /// Resume `thread` once with `resume_value`; park it again if it yields.
+    /// `resume_value` is `IntoLuaMulti` so both the single initial argument and
+    /// a multi-value resume ([`ResumeValue::Outcome`], AL2-2) drive alike.
     fn drive(
         &mut self,
         lua: &Lua,
         id: CommandId,
         thread: Thread,
-        resume_value: Value,
+        resume_value: impl IntoLuaMulti,
     ) -> mlua::Result<Dispatch> {
         let yielded: MultiValue = thread.resume(resume_value)?;
         match thread.status() {
@@ -386,7 +403,7 @@ impl Dispatcher {
             // Already cancelled; drop the stale result.
             return Ok(None);
         };
-        let value = resumption.value.into_lua_value(lua)?;
+        let value = resumption.value.into_multi(lua)?;
         // The staleness guard is active for exactly this resumed segment;
         // installing/removing app_data requires no outstanding borrows, which
         // holds here (between keystrokes, outside any editor borrow).
@@ -482,6 +499,91 @@ impl Dispatcher {
                 )?;
                 None
             }
+            // File IO (AL2-1): the payload was staged on the main thread; the
+            // job carries only a handle to the staging map, moving bytes across
+            // the boundary exactly once inside Rust.
+            "io" => {
+                let token: u64 = table.get("token")?;
+                let staging = io_effects::handle(lua)?;
+                match io_effects::begin_job(lua, token) {
+                    IoJobStart::Write { path, bytes } => {
+                        Some(self.scheduler.spawn(move |_cancel| async move {
+                            // An atomic write must run to completion: its
+                            // temp+rename lands wholly or not at all, and a
+                            // resumed `commit_save` depends on the completion
+                            // signal — so the job ignores its cancel handle.
+                            let result: Result<(), String> = io::write_atomic(&path, bytes)
+                                .await
+                                .map_err(|e| e.to_string());
+                            io_effects::finish_write(&staging, token, &path, result.is_err());
+                            gate.send(Resumption {
+                                id,
+                                value: ResumeValue::Outcome(result),
+                            });
+                            Ok::<(), JobError>(())
+                        }))
+                    }
+                    IoJobStart::Read { path } => {
+                        Some(self.scheduler.spawn(move |_cancel| async move {
+                            // Reuse the core load pipeline (read + BOM detect +
+                            // decode); we keep only the decoded text/flags, not
+                            // its Buffer — `apply_load` mutates the real one.
+                            let outcome: Result<(), String> = match io::load_buffer(&path).await {
+                                Ok(buffer) => {
+                                    io_effects::stash_loaded(
+                                        &staging,
+                                        token,
+                                        io_effects::LoadedFile {
+                                            path: path.clone(),
+                                            text: buffer.text(),
+                                            encoding: buffer.encoding(),
+                                            lossy: buffer.is_lossy_load(),
+                                            new_file: false,
+                                        },
+                                    );
+                                    Ok(())
+                                }
+                                // A missing file is a new-file open, not a
+                                // failure (the G5-2 rule): stage an empty buffer.
+                                Err(iota_core::error::Error::Io(io_err))
+                                    if io_err.kind() == std::io::ErrorKind::NotFound =>
+                                {
+                                    io_effects::stash_loaded(
+                                        &staging,
+                                        token,
+                                        io_effects::LoadedFile {
+                                            path: path.clone(),
+                                            text: String::new(),
+                                            encoding: encoding::Encoding::default(),
+                                            lossy: false,
+                                            new_file: true,
+                                        },
+                                    );
+                                    Ok(())
+                                }
+                                Err(err) => {
+                                    io_effects::drop_entry(&staging, token);
+                                    Err(format!("open failed: {err}"))
+                                }
+                            };
+                            gate.send(Resumption {
+                                id,
+                                value: ResumeValue::Outcome(outcome),
+                            });
+                            Ok::<(), JobError>(())
+                        }))
+                    }
+                    // Defensive: a token with no live entry (should not happen).
+                    // Resume the command so it does not hang.
+                    IoJobStart::Unknown => {
+                        gate.send(Resumption {
+                            id,
+                            value: ResumeValue::Outcome(Err("stale io token".to_owned())),
+                        });
+                        None
+                    }
+                }
+            }
             other => {
                 return Err(mlua::Error::external(format!(
                     "unknown async effect: {other}"
@@ -526,6 +628,9 @@ mod tests {
         // in `keymap::install`; the command tests exercise the dispatcher alone,
         // so install it directly for the prompt/clipboard effects (P4-21/P4-22).
         crate::client_request::install(runtime.lua()).unwrap();
+        // Likewise the io-effect staging map (normally installed by the server):
+        // the save/open effects stage through it.
+        crate::io_effects::install(runtime.lua());
         runtime
             .exec(r#"TEST_BUFFER = iota.create_buffer("")"#)
             .unwrap();
@@ -1232,5 +1337,315 @@ mod tests {
 
         pump_to_completion(&runtime, &mut dispatcher);
         assert_eq!(runtime.eval::<String>("RESULT").unwrap(), "fresh");
+    }
+
+    // ── AL-2: file-IO effects (docs/async-loop.md §8) ────────────────
+
+    fn io_tempdir() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    fn io_path(dir: &tempfile::TempDir, name: &str) -> camino::Utf8PathBuf {
+        camino::Utf8PathBuf::from_path_buf(dir.path().join(name)).unwrap()
+    }
+
+    /// A command that saves `TEST_VIEW` to `TEST_PATH`, recording the shim's
+    /// `(status, err)` into globals for inspection.
+    fn define_save_command(runtime: &Rt) {
+        runtime
+            .exec(
+                r#"iota.command.define("io_save", function()
+                       SAVE_STATUS, SAVE_ERR = iota.io.save(TEST_VIEW, TEST_PATH)
+                   end)"#,
+            )
+            .unwrap();
+    }
+
+    /// Likewise for an open.
+    fn define_edit_command(runtime: &Rt) {
+        runtime
+            .exec(
+                r#"iota.command.define("io_edit", function()
+                       EDIT_STATUS, EDIT_ERR = iota.io.edit(TEST_VIEW, TEST_PATH)
+                   end)"#,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn save_writes_file_through_dispatch() {
+        let (runtime, mut dispatcher) = setup();
+        open_test_view(&runtime);
+        let dir = io_tempdir();
+        let path = io_path(&dir, "out.txt");
+        runtime
+            .lua()
+            .globals()
+            .set("TEST_PATH", path.as_str())
+            .unwrap();
+        runtime.exec(r#"TEST_BUFFER:insert(0, "hello\n")"#).unwrap();
+        assert!(runtime.eval::<bool>("TEST_BUFFER:is_modified()").unwrap());
+        define_save_command(&runtime);
+
+        let outcome = dispatcher.dispatch(runtime.lua(), "io_save").unwrap();
+        assert!(
+            matches!(outcome, Dispatch::Demoted(_)),
+            "save yields at the io effect"
+        );
+        pump_to_completion(&runtime, &mut dispatcher);
+
+        // The file exists with exact content, modified clears, status reports it.
+        assert_eq!(fs_err::read(&path).unwrap(), b"hello\n");
+        assert!(!runtime.eval::<bool>("TEST_BUFFER:is_modified()").unwrap());
+        let status = runtime.eval::<String>("SAVE_STATUS").unwrap();
+        assert!(status.starts_with("wrote "), "unexpected status: {status}");
+        assert!(runtime.eval::<bool>("SAVE_ERR == nil").unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn commit_is_version_gated() {
+        let (runtime, mut dispatcher) = setup();
+        open_test_view(&runtime);
+        let dir = io_tempdir();
+        let path = io_path(&dir, "gated.txt");
+        runtime
+            .lua()
+            .globals()
+            .set("TEST_PATH", path.as_str())
+            .unwrap();
+        runtime
+            .exec(r#"TEST_BUFFER:insert(0, "original\n")"#)
+            .unwrap();
+        define_save_command(&runtime);
+
+        let outcome = dispatcher.dispatch(runtime.lua(), "io_save").unwrap();
+        assert!(matches!(outcome, Dispatch::Demoted(_)));
+        // An edit lands between stage (version recorded) and commit (on resume).
+        runtime.exec(r#"TEST_BUFFER:insert(0, "X")"#).unwrap();
+        pump_to_completion(&runtime, &mut dispatcher);
+
+        // Disk holds the pre-edit bytes, so the buffer stays dirty.
+        assert!(
+            runtime.eval::<bool>("TEST_BUFFER:is_modified()").unwrap(),
+            "a mid-write edit must leave the buffer modified"
+        );
+        assert!(
+            runtime
+                .eval::<String>("SAVE_STATUS")
+                .unwrap()
+                .starts_with("wrote ")
+        );
+        assert_eq!(fs_err::read(&path).unwrap(), b"original\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn save_in_flight_refuses_then_succeeds_after_completion() {
+        let (runtime, mut dispatcher) = setup();
+        open_test_view(&runtime);
+        let dir = io_tempdir();
+        let path = io_path(&dir, "busy.txt");
+        runtime
+            .lua()
+            .globals()
+            .set("TEST_PATH", path.as_str())
+            .unwrap();
+        runtime.exec(r#"TEST_BUFFER:insert(0, "data\n")"#).unwrap();
+        define_save_command(&runtime);
+
+        let outcome = dispatcher.dispatch(runtime.lua(), "io_save").unwrap();
+        assert!(matches!(outcome, Dispatch::Demoted(_)));
+        // A second stage on the same path, while the write is in flight, refuses.
+        let code = runtime
+            .eval::<String>(
+                r#"(function()
+                       local t, e = TEST_VIEW:stage_save(TEST_PATH)
+                       if t == nil then return e.code else return "ok" end
+                   end)()"#,
+            )
+            .unwrap();
+        assert_eq!(code, "save_in_flight");
+
+        pump_to_completion(&runtime, &mut dispatcher);
+
+        // Once the write lands, the path is stageable again.
+        let ty = runtime
+            .eval::<String>(r#"type(TEST_VIEW:stage_save(TEST_PATH))"#)
+            .unwrap();
+        assert_eq!(ty, "number");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn save_write_failure_cleans_up_and_allows_restage() {
+        let (runtime, mut dispatcher) = setup();
+        open_test_view(&runtime);
+        // A target inside a directory that does not exist: write_atomic fails.
+        runtime
+            .lua()
+            .globals()
+            .set("TEST_PATH", "/no/such/iota/dir/out.txt")
+            .unwrap();
+        runtime.exec(r#"TEST_BUFFER:insert(0, "data\n")"#).unwrap();
+        define_save_command(&runtime);
+
+        let outcome = dispatcher.dispatch(runtime.lua(), "io_save").unwrap();
+        assert!(matches!(outcome, Dispatch::Demoted(_)));
+        pump_to_completion(&runtime, &mut dispatcher);
+
+        // The shim reports a write failure and no status.
+        assert_eq!(runtime.eval::<String>("SAVE_ERR.code").unwrap(), "io_write");
+        assert!(runtime.eval::<bool>("SAVE_STATUS == nil").unwrap());
+        // The staging entry and in-flight marker were cleaned on failure, so the
+        // path is stageable again.
+        assert_eq!(crate::io_effects::pending_writes(runtime.lua()), 0);
+        let ty = runtime
+            .eval::<String>(r#"type(TEST_VIEW:stage_save(TEST_PATH))"#)
+            .unwrap();
+        assert_eq!(ty, "number", "a failed write frees the path");
+    }
+
+    #[tokio::test]
+    async fn stage_save_refuses_lossy_and_pathless() {
+        let (runtime, _dispatcher) = setup();
+        open_test_view(&runtime);
+        // No file path yet: refuse with no_path.
+        let code = runtime
+            .eval::<String>(
+                r#"(function() local t, e = TEST_VIEW:stage_save(nil)
+                       return (t == nil) and e.code or "ok" end)()"#,
+            )
+            .unwrap();
+        assert_eq!(code, "no_path");
+
+        // A lossy-loaded buffer refuses even with a path.
+        {
+            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+            let id = editor.buffer_ids().next().unwrap();
+            let buffer = editor.buffer_mut(id).unwrap();
+            buffer.set_file_path(Some(camino::Utf8PathBuf::from("/tmp/whatever")));
+            buffer.set_lossy_load(true);
+        }
+        let code = runtime
+            .eval::<String>(
+                r#"(function() local t, e = TEST_VIEW:stage_save(nil)
+                       return (t == nil) and e.code or "ok" end)()"#,
+            )
+            .unwrap();
+        assert_eq!(code, "lossy_load");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn edit_loads_file_through_effect_path() {
+        let (runtime, mut dispatcher) = setup();
+        open_test_view(&runtime);
+        let dir = io_tempdir();
+        let path = io_path(&dir, "read.txt");
+        fs_err::write(&path, b"line one\nline two\n").unwrap();
+        runtime
+            .lua()
+            .globals()
+            .set("TEST_PATH", path.as_str())
+            .unwrap();
+        define_edit_command(&runtime);
+
+        let outcome = dispatcher.dispatch(runtime.lua(), "io_edit").unwrap();
+        assert!(
+            matches!(outcome, Dispatch::Demoted(_)),
+            "edit yields at the read"
+        );
+        pump_to_completion(&runtime, &mut dispatcher);
+
+        assert!(runtime.eval::<bool>("EDIT_ERR == nil").unwrap());
+        let status = runtime.eval::<String>("EDIT_STATUS").unwrap();
+        assert!(status.starts_with("opened "), "unexpected status: {status}");
+        assert_eq!(buffer_text(&runtime), "line one\nline two\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn edit_missing_file_opens_new_file() {
+        let (runtime, mut dispatcher) = setup();
+        open_test_view(&runtime);
+        let dir = io_tempdir();
+        let path = io_path(&dir, "brand-new.txt");
+        runtime
+            .lua()
+            .globals()
+            .set("TEST_PATH", path.as_str())
+            .unwrap();
+        runtime.exec(r#"TEST_BUFFER:insert(0, "junk")"#).unwrap();
+        define_edit_command(&runtime);
+
+        let outcome = dispatcher.dispatch(runtime.lua(), "io_edit").unwrap();
+        assert!(matches!(outcome, Dispatch::Demoted(_)));
+        pump_to_completion(&runtime, &mut dispatcher);
+
+        let status = runtime.eval::<String>("EDIT_STATUS").unwrap();
+        assert!(status.contains("[new file]"), "unexpected status: {status}");
+        assert_eq!(buffer_text(&runtime), "", "the buffer is emptied");
+        // The path is adopted so the first save creates the file.
+        assert_eq!(
+            runtime.eval::<String>("TEST_BUFFER:file_path()").unwrap(),
+            path.as_str()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn edit_of_a_directory_errors_and_leaves_buffer() {
+        let (runtime, mut dispatcher) = setup();
+        open_test_view(&runtime);
+        let dir = io_tempdir();
+        runtime
+            .lua()
+            .globals()
+            .set("TEST_PATH", dir.path().to_str().unwrap())
+            .unwrap();
+        runtime.exec(r#"TEST_BUFFER:insert(0, "keep me")"#).unwrap();
+        define_edit_command(&runtime);
+
+        let outcome = dispatcher.dispatch(runtime.lua(), "io_edit").unwrap();
+        assert!(matches!(outcome, Dispatch::Demoted(_)));
+        pump_to_completion(&runtime, &mut dispatcher);
+
+        assert_eq!(runtime.eval::<String>("EDIT_ERR.code").unwrap(), "io_read");
+        assert!(runtime.eval::<bool>("EDIT_STATUS == nil").unwrap());
+        // The read failed before any apply: the buffer is untouched.
+        assert_eq!(buffer_text(&runtime), "keep me");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn edit_prompt_then_read_double_parks() {
+        let (runtime, mut dispatcher) = setup();
+        open_test_view(&runtime);
+        let dir = io_tempdir();
+        let path = io_path(&dir, "prompted.txt");
+        fs_err::write(&path, b"prompted content\n").unwrap();
+        // The real `edit` command's shape: prompt for the path, then read it.
+        runtime
+            .exec(
+                r#"iota.command.define("io_edit_prompt", function()
+                       local p = iota.prompt("File?")
+                       EDIT_STATUS, EDIT_ERR = iota.io.edit(TEST_VIEW, p)
+                   end)"#,
+            )
+            .unwrap();
+
+        let id = demoted(
+            dispatcher
+                .dispatch(runtime.lua(), "io_edit_prompt")
+                .unwrap(),
+        );
+        // First park: at the prompt.
+        assert_eq!(dispatcher.parked_count(), 1);
+        assert!(matches!(
+            client_requests(&runtime).as_slice(),
+            [ClientRequestEffect::Prompt { .. }]
+        ));
+
+        // Answering resumes the command, which reaches the read and parks again;
+        // pump_to_completion drives both parks through to the load.
+        dispatcher.resolve(id, Some(path.as_str().to_owned()));
+        pump_to_completion(&runtime, &mut dispatcher);
+
+        assert!(runtime.eval::<bool>("EDIT_ERR == nil").unwrap());
+        assert_eq!(buffer_text(&runtime), "prompted content\n");
     }
 }

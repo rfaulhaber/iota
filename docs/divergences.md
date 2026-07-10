@@ -206,7 +206,11 @@ the existing `Scheduler`.
       drain-triggering "acting" connection — wrong for scheduler resumes,
       absent entirely on the timeout branch). `load_buffer`'s mlua-async wart
       and the synchronous `ViewHandle:save` stopgap remain, queued as the
-      AL-2 file-IO-effect candidate in the project plan.
+      AL-2 file-IO-effect candidate in the project plan. *(Both closed
+      2026-07-10, Slice AL-2, `docs/async-loop.md` §8: file IO is an `io`
+      yield effect — staged payloads, version-gated save commit, bounded
+      write-drain on server stop — and the mlua-async mechanism is deleted,
+      its feature flag included. One suspension mechanism remains.)*
 - [x] `buffer:transact(fn)` (yield-forbidden apply segment): runs `fn` in a
       child coroutine and rejects a yield as an error. Tested with the
       *gather async, apply sync* idiom (`iota.async.echo` then `transact`).

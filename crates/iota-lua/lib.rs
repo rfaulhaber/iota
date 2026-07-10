@@ -3,6 +3,7 @@ pub mod client_request;
 pub mod command;
 pub mod error;
 pub mod highlight;
+pub mod io_effects;
 pub mod keymap;
 pub mod node;
 pub mod register;

@@ -38,6 +38,10 @@ fn save_writes_the_buffer_to_disk() {
     client.send_text("persisted").unwrap();
     client.tick().unwrap();
     client.execute_command("save", vec![path_str]).unwrap();
+    // Two renders: the input segment's (the save demotes at the write,
+    // AL2-3), then the resumed segment's, whose preceding StatusUpdate
+    // carries the result over the doorbell.
+    client.tick().unwrap();
     client.tick().unwrap();
 
     assert!(

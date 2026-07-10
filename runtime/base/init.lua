@@ -16,9 +16,17 @@ iota.state.define("insert", {
   end,
 })
 
+-- Save via the async atomic effect path (async-loop.md §8): the command demotes
+-- while the write runs and resumes to report. A refusal or write failure carries
+-- its message, which we still surface as a status (today's `:w` UX).
 iota.command.define("save", function(ctx)
   local path = ctx.args and ctx.args[1]
-  iota.status(ctx.view:save(path))
+  local status, err = iota.io.save(ctx.view, path)
+  if err then
+    iota.status(err.message)
+  else
+    iota.status(status)
+  end
 end)
 
 -- Session lifecycle (P4-19). `quit` leaves this client (the server shuts its
@@ -42,14 +50,17 @@ iota.command.define("edit", function(ctx)
       return
     end
   end
-  local status, err = ctx.view:edit(path)
+  -- The load runs through the async read effect (async-loop.md §8): with a bare
+  -- `:e`, the command has already parked once at the prompt above and now parks
+  -- again at the read — the carried-forward double-park D7 observations cover.
+  local status, err = iota.io.edit(ctx.view, path)
   if err then
-    iota.message(err)
+    iota.message(err.message)
     return
   end
-  -- The load replaced the buffer wholesale. On the demoted (prompt) path a
-  -- staleness guard is active, so accept the new version before the positional
-  -- caret reset below (a no-op on the synchronous `:e <path>` path).
+  -- The load replaced the buffer wholesale. A staleness guard is active on the
+  -- demoted (read, and possibly prompt) path, so accept the new version before
+  -- the positional caret reset below.
   ctx.buffer:sync()
   ctx.view:collapse_cursors()
   ctx.view:apply_operator({}, { 0 })

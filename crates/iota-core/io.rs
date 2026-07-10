@@ -1,8 +1,10 @@
 //! Async file I/O primitives for buffers.
 //!
 //! These run in the background domain (tokio worker threads). The interactive
-//! path never calls them directly; instead, Lua coroutines await the
-//! returned futures, and mlua resumes the coroutine when the future resolves.
+//! path never calls them directly; they are the job bodies behind the
+//! dispatcher's `io` yield effect (`docs/async-loop.md` §8) — a command
+//! parks at the yield, the scheduler runs the future, and the completion
+//! resumes the coroutine on the main thread.
 //!
 //! The functions are intentionally narrow: load constructs a `Buffer`, save
 //! transcribes one to disk atomically. Higher-level concerns (where to save,

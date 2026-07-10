@@ -61,6 +61,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // `iota.clipboard.read`/`iota.prompt` come from command.lua (Dispatcher::install,
     // which the server and tests run before this); the install is order-safe.
     crate::client_request::install(lua)?;
+    // The file-IO staging map backing `iota.io.save`/`iota.io.edit` (the `save`/
+    // `edit` commands' async effect path, async-loop.md §8). Beside the other
+    // per-runtime queues so the server and tests get it from one bootstrap.
+    crate::io_effects::install(lua);
     // `iota.syntax` (engine accessors) must exist before core/syntax.lua
     // layers its policy onto it.
     crate::syntax::install(lua)?;
@@ -3741,6 +3745,7 @@ mod tests {
 
         r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "edit", &[path])
             .unwrap();
+        drive_io(&rt, &mut d).await; // the read effect resumes the command
         assert_eq!(view_text(&rt, v), "line one\nline two");
         assert_eq!(head(&rt, v), 0); // the caret returns to the top
     }
@@ -3759,6 +3764,7 @@ mod tests {
             .unwrap();
         r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<cr>", None)
             .unwrap();
+        drive_io(&rt, &mut d).await; // `:e` runs the demoting edit command
         assert_eq!(view_text(&rt, v), "from :e");
     }
 
@@ -3778,6 +3784,7 @@ mod tests {
             std::slice::from_ref(&path),
         )
         .unwrap();
+        drive_io(&rt, &mut d).await; // finish loading before we edit + save
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "i"); // insert at the top
         r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "X").unwrap();
@@ -3786,6 +3793,7 @@ mod tests {
         // `:w` with no path writes back to the opened file.
         r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "save", &[])
             .unwrap();
+        drive_io(&rt, &mut d).await; // the write effect resumes commit_save
 
         assert_eq!(fs_err::read_to_string(&path).unwrap(), "Xoriginal");
     }
@@ -3809,6 +3817,7 @@ mod tests {
             std::slice::from_ref(&path),
         )
         .unwrap();
+        drive_io(&rt, &mut d).await; // the read effect resumes the new-file open
 
         assert_eq!(view_text(&rt, v), "");
         let editor = rt.lua().app_data_ref::<Editor>().unwrap();
@@ -3850,6 +3859,7 @@ mod tests {
             &[dir.path().display().to_string()],
         )
         .unwrap();
+        drive_io(&rt, &mut d).await; // the read effect resumes and reports failure
         assert_eq!(view_text(&rt, v), "keep me"); // buffer untouched
         let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
         assert!(
@@ -3993,6 +4003,7 @@ mod tests {
             std::slice::from_ref(&path),
         )
         .unwrap();
+        drive_io(&rt, &mut d).await; // buffer-open fires from the resumed command
         assert_eq!(rt.eval::<String>("OPENED_PATH").unwrap(), path);
     }
 
@@ -4007,7 +4018,26 @@ mod tests {
         end)
     "#;
 
-    fn edit(
+    /// Drive any command demoted on a file-IO effect (AL-2) to completion.
+    /// `save`/`edit` now run background jobs, so the loop lets the runtime make
+    /// progress between pumps — it works on the default current-thread test
+    /// runtime, where `pump_blocking` would deadlock.
+    async fn drive_io(rt: &LuaRuntime, d: &mut Dispatcher) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while d.parked_count() > 0 {
+            d.pump(rt.lua()).unwrap();
+            if d.parked_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert!(
+                std::time::Instant::now() < deadline,
+                "io command never completed"
+            );
+        }
+    }
+
+    async fn edit(
         r: &mut InputRouter,
         rt: &LuaRuntime,
         d: &mut Dispatcher,
@@ -4025,6 +4055,7 @@ mod tests {
             std::slice::from_ref(&path.to_string()),
         )
         .unwrap();
+        drive_io(rt, d).await;
     }
 
     #[tokio::test]
@@ -4035,7 +4066,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = format!("{}/main.rs", dir.path().display());
         runtime_define(&rt, PROBE_MODE);
-        edit(&mut r, &rt, &mut d, v, &path, "fn main() {}\n");
+        edit(&mut r, &rt, &mut d, v, &path, "fn main() {}\n").await;
         r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe_mode", &[])
             .unwrap();
         assert_eq!(rt.eval::<String>("LANG").unwrap(), "rust");
@@ -4056,7 +4087,8 @@ mod tests {
             v,
             &path,
             "#!/usr/bin/env lua\nprint(1)\n",
-        );
+        )
+        .await;
         r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe_mode", &[])
             .unwrap();
         assert_eq!(rt.eval::<String>("LANG").unwrap(), "lua");
@@ -4072,8 +4104,8 @@ mod tests {
         let rs = format!("{}/a.rs", dir.path().display());
         let lua = format!("{}/b.lua", dir.path().display());
         runtime_define(&rt, PROBE_MODE);
-        edit(&mut r, &rt, &mut d, v, &rs, "fn f() {}\n");
-        edit(&mut r, &rt, &mut d, v, &lua, "print(1)\n");
+        edit(&mut r, &rt, &mut d, v, &rs, "fn f() {}\n").await;
+        edit(&mut r, &rt, &mut d, v, &lua, "print(1)\n").await;
         r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe_mode", &[])
             .unwrap();
         assert_eq!(rt.eval::<String>("LANG").unwrap(), "lua");
@@ -4097,7 +4129,7 @@ mod tests {
             })
         "#,
         );
-        edit(&mut r, &rt, &mut d, v, &path, "hello\n");
+        edit(&mut r, &rt, &mut d, v, &path, "hello\n").await;
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "Q");
         assert!(rt.eval::<bool>("PROBE_RAN").unwrap());
@@ -4126,7 +4158,7 @@ mod tests {
             })
         "#,
         );
-        edit(&mut r, &rt, &mut d, v, &path, "hello\n");
+        edit(&mut r, &rt, &mut d, v, &path, "hello\n").await;
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "Q");
         assert_eq!(rt.eval::<String>("WON").unwrap(), "ui");
@@ -4148,8 +4180,8 @@ mod tests {
             iota.hook.add("mode-exit",  function(p) EVENTS[#EVENTS+1] = "exit:"  .. p.mode end)
         "#,
         );
-        edit(&mut r, &rt, &mut d, v, &rs, "fn f() {}\n");
-        edit(&mut r, &rt, &mut d, v, &txt, "plain text\n");
+        edit(&mut r, &rt, &mut d, v, &rs, "fn f() {}\n").await;
+        edit(&mut r, &rt, &mut d, v, &txt, "plain text\n").await;
         assert_eq!(
             rt.eval::<String>("table.concat(EVENTS, ',')").unwrap(),
             "enter:rust,exit:rust"
@@ -4177,7 +4209,7 @@ mod tests {
             })
         "#,
         );
-        edit(&mut r, &rt, &mut d, v, &path, "data\n");
+        edit(&mut r, &rt, &mut d, v, &path, "data\n").await;
         assert!(rt.eval::<bool>("GOOD_RAN").unwrap());
     }
 
@@ -4243,7 +4275,7 @@ mod tests {
             end)
         "#,
         );
-        edit(&mut r, &rt, &mut d, v, &path, "hi\n");
+        edit(&mut r, &rt, &mut d, v, &path, "hi\n").await;
         r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe_pw", &[])
             .unwrap();
         assert_eq!(rt.eval::<i64>("RESOLVED").unwrap(), 9);
@@ -4271,7 +4303,7 @@ mod tests {
             end)
         "#,
         );
-        edit(&mut r, &rt, &mut d, v, &path, "fn f() {}\n");
+        edit(&mut r, &rt, &mut d, v, &path, "fn f() {}\n").await;
         r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe_unit", &[])
             .unwrap();
         assert_eq!(rt.eval::<String>("UNIT").unwrap(), "    ");
@@ -4307,7 +4339,7 @@ mod tests {
             end)
         "#,
         );
-        edit(&mut r, &rt, &mut d, v, &path, "# title\n");
+        edit(&mut r, &rt, &mut d, v, &path, "# title\n").await;
         r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe_md", &[])
             .unwrap();
         assert_eq!(rt.eval::<String>("ACTIVE").unwrap(), "markdown");
