@@ -1,0 +1,192 @@
+# The Async Server Loop — Design
+
+> Expands `DESIGN.md` §4 (two-domain execution) and §5 (command pipeline)
+> the way `docs/keymap-state-mode.md` expands §8 and `docs/treesitter.md`
+> expands §12. Drafted 2026-07-10 for Slice AL-1 (project plan item 44):
+> the standing cross-cutting refactor named by every deferred-attribution
+> note since D-7, and the enabler for background-domain parsing.
+
+## 1. What "async" means here
+
+Every earlier document predicted this refactor as "a `tokio::select!` over
+the transport and a sleep" (`docs/keymap-state-mode.md` Slice B as-built,
+`docs/treesitter.md` §4). That prediction assumed the loop blocked on a
+single transport. The as-built loop (P4-8) evolved past the assumption: it
+already drains **one merged crossbeam channel** (`ServerEvent`) fed by
+per-connection forwarder threads and the accept thread, blocking with
+`recv_deadline` on the keychord-ambiguity deadline.
+
+So the refactor is not "make the loop async-await." It is: **make every
+background completion a first-class wake source of the merged channel, and
+make every Lua excursion an attributed segment.** The loop stays a
+synchronous, single-threaded drain; Lua never runs off the main thread
+(`DESIGN.md` §4.2's "resumed on the main thread between keystrokes" is
+satisfied literally); transports are untouched. The merged channel *is*
+the select.
+
+Three defects define the slice, all located precisely during scouting:
+
+1. **No wake.** The `Dispatcher`'s resumption channel (`resume_tx`/
+   `resume_rx`, `command.rs`) is invisible to the serve loop's blocking
+   point. `pump()` runs only inside `after_input` and the keychord-timeout
+   branch, so a completed background job (`iota.async.sleep`) resumes only
+   when *some other client event* happens to arrive. A sleeping command on
+   an idle server sleeps forever.
+2. **Misattribution.** `emit_ui_effects(acting)` drains the global
+   `UiEffects` queue once per input and routes `Status`/`Message` — and
+   the `Quit`/`Shutdown` verbs — to whichever connection triggered the
+   drain. Correct for prompt-resumes (the response's connection is
+   verified), wrong for scheduler-resumes: client A's slept command
+   resumed under client B's keystroke sends A's status (or worse, A's
+   `iota.quit()`) to B. The same rule leaves `relay_client_requests`
+   addressing a resumed command's prompt to the wrong client (the P4-21
+   known gap).
+3. **The timeout branch drops effects.** The keychord-ambiguity branch
+   calls `pump()` but never drains effects at all: anything a
+   timeout-resumed command emits sits queued until unrelated future input
+   drains (and misattributes) it.
+
+## 2. Decisions
+
+| # | Decision | Rationale |
+|---|----------|-----------|
+| AL1-1 | **The merged event channel is the select.** New wake sources are producers into the existing `events_tx`; the loop stays a synchronous single-threaded `recv_deadline` drain. No async transports, no `tokio::select!`, no Lua off-thread. | The `select!` prediction predates the P4-8 merged channel, which already multiplexes N connections + accept + deadline. Crossbeam senders are callable from tokio tasks (non-blocking, unbounded); converting transports to async I/O would churn `iota-protocol`/`iota-client` for zero semantic gain. §4.2's threading contract holds by construction. |
+| AL1-2 | **A doorbell, not a data channel.** The `Dispatcher` gains a waker (`Arc<dyn Fn() + Send + Sync>`, default no-op) rung after every `Resumption` send — from job completions and `resolve()` alike. The server's waker enqueues `ServerEvent::Wake`; resumption *values* stay on the dispatcher's internal channel. | Keeps `iota-lua` free of server event types. Spurious wakes are harmless (`pump` on an empty channel is a no-op); N completions coalesce naturally (each wake drains what is ready). One mechanism serves commands and parse results (AL1-6). |
+| AL1-3 | **`pump` moves out of `after_input` and into its own loop branch.** The input path handles only the acting segment; ready resumptions are processed by `Wake` iterations, one command per segment. `handle_response` no longer calls `after_input` — `resolve()` rings the doorbell and the resume happens as the next event. | With a doorbell there is no reason to piggyback resumption on unrelated input — that piggybacking *is* the attribution bug. Same-thread FIFO keeps response-resumes effectively immediate (one extra loop spin). Interleaving an earlier-queued keystroke before a resume is exactly the §4.2-permitted reordering that `E_STALE` already guards. |
+| AL1-4 | **Every Lua excursion is an attributed segment.** After each segment — initial dispatch, one pumped resume, one timeout firing — the server drains `UiEffects` + `ClientRequests` and routes them to the segment's **owner**: the acting connection for input segments, the command's recorded owner for resumes, the pending keychord's arming connection for timeout firings. `Quit` tears down the owner; `Shutdown` stays global; `relay_client_requests` addresses the owner. | Attribution by drain-time identity is the root defect; attribution by owner closes it for status, message, quit, shutdown, prompts, and clipboard in one rule. Draining per segment (not per input) also fixes the same-tick cross-command mixing edge recorded in `docs/protocol.md` (P4-19 as-built). |
+| AL1-5 | **Owners live in the server; the dispatcher reports demotions.** `iota-lua` stays connection-free. The `Dispatcher` records newly parked `CommandId`s (first park only, not re-parks) in a `take_newly_demoted()` queue; after each segment the server drains it and maps each id to the segment's owner in a `command_owners: HashMap<CommandId, ConnId>`. Entries drop on completion, cancel, and `cancel_all`. Owner disconnect does **not** cancel the command: it keeps running; its owner-targeted effects drop; its client requests resolve `nil` immediately. | `ConnId` is a serve-loop concept; teaching the dispatcher about connections would invert the dependency. First-park-only reporting is what makes ownership survive arbitrarily many park/resume cycles. Keep-running-on-disconnect matches F-4 daemon semantics (a save must not die because a terminal detached); resolve-`nil` mirrors the existing `remove_session` rule for pending requests. |
+| AL1-6 | **Background parse for expensive parses only, over a store snapshot.** `TextStore` gains `clone_box()` (`RopeyStore`: structural `Rope` clone, cheap). `buffer:set_language(name)` on a buffer larger than `SYNC_PARSE_MAX` bytes drains-and-discards the edit log, snapshots the store, and spawns a scheduler job that parses the snapshot and sends `{buffer, generation, tree, parsed_version}` on a parse channel + rings the doorbell. Smaller buffers parse inline exactly as today. Incremental keystroke `sync()` stays inline (measured sub-ms). | `docs/treesitter.md` §4 names the attach parse of a large file as the one budget-blowing cost; backgrounding it moves `sync` off the hot path without changing its callers, as that design promised. `Tree`/`Parser` are `Send + Sync` in tree-sitter 0.25 and `Tree::clone` is a refcounted C-side copy — only the store snapshot was missing. The threshold keeps small-file attach (every test, most real files) synchronous and API-identical. |
+| AL1-7 | **Pending-attach behaves as detached; install catches up on the main thread.** While a parse is in flight the `SyntaxStore` holds a generation-stamped pending marker: syntax queries return their detached results (`nil`), highlighting renders unstyled — the existing `line_spans` version guard already enforces exactly this. On `Wake` the server installs ready results: generation mismatch (detach/re-attach raced the parse) discards the tree; otherwise `Syntax` is assembled from the parsed tree, the edit log accumulated since the snapshot is drained and replayed (`Tree::edit` + one incremental parse), highlight policy resolves (the Lua crossing stays on the main thread), and a full repaint renders. An overflowed catch-up log respawns the background parse from a fresh snapshot. | "No styling yet" is already the only staleness the render path tolerates (`highlight.rs:293`); pending-attach reuses that discipline instead of inventing stale-tree rendering. Generation (a fresh counter per attach request) rather than epoch alone, because the racing detach must invalidate a parse that *hasn't produced an epoch yet*. Catch-up is cheap by construction: it replays only keystrokes typed during the parse. |
+| AL1-8 | **Spawn directly from the `set_language` call site via app-data `SyntaxJobs`, not an effect queue.** A small struct (scheduler handle clone + parse sender + waker) installed beside the `SyntaxStore`; `set_language` over the threshold snapshots and spawns inline. | The effect-queue pattern exists to defer work the Lua segment cannot do; spawning is non-blocking and needs no deferral. A queue would add a drain phase and an ordering question for zero benefit. |
+
+## 3. The loop, after
+
+```
+events_rx ◀── forwarder threads (per connection: FromClient / Disconnected)
+          ◀── accept thread (Accepted)
+          ◀── doorbell: job completions, resolve(), parse completions (Wake)
+
+loop:
+  recv_deadline(input.next_deadline())      ── unchanged blocking point
+  ├─ Accepted(t)        → register_session
+  ├─ Client(id, msg)    → feed → [input segment, owner = id]
+  │                        drain effects/requests → owner; render
+  ├─ Client(id, gone)   → remove_session
+  ├─ Wake               → loop pump_one():
+  │                          [resume segment, owner = command_owners[id]]
+  │                          drain effects/requests → owner; render
+  │                        install ready parse results → repaint → render
+  └─ deadline elapsed   → per due pending: fire →
+                           [timeout segment, owner = arming connection]
+                           drain effects/requests → owner; render
+```
+
+Every segment ends with the same tail, factored from today's
+`after_input`: drain `UiEffects` (routing `Status`/`Message`/`Quit` to the
+owner, `CursorStyle`/`Layout` by their own ids as today), honor
+`Shutdown`, relay `ClientRequests` to the owner (recording
+`pending_requests[req] = (owner, command)`), drain `take_newly_demoted()`
+into `command_owners`, emit mode changes, render. The input segment keeps
+its extra step — `render_acting` last as the client's sync point (G5-4
+latency contract) — and `broadcast_to_observers` fans out exactly as
+today. `render_view` remains the single emission chokepoint (G5-3).
+
+Owner-gone at drain time: `Status`/`Message`/`Quit` drop (the session map
+lookup simply misses), `Shutdown` still stops the server, prompts and
+clipboard reads resolve `nil` without a wire send.
+
+The keychord deadline model (`recv_deadline` + re-walk, Slice B as-built)
+carries over unchanged — the prediction that it would survive the async
+migration held; only the branch's missing effect drain is fixed. To
+attribute timeout firings, the router's per-view `Pending` records the
+arming client as an opaque `u64` (the `Layout` effect precedent), and
+`fire_due` yields per-firing results so each firing drains as its own
+segment.
+
+## 4. Background parse data flow
+
+```
+set_language(name)                              [main thread, in-segment]
+  registry check (raises on unknown — stays synchronous)
+  len ≤ SYNC_PARSE_MAX → Syntax::new inline (today's path, unchanged)
+  len > SYNC_PARSE_MAX →
+    take_syntax_edits() discarded            ── history before the snapshot
+    store.clone_box()                        ── O(1) rope snapshot
+    SyntaxStore: PendingParse{generation}    ── queries now "detached"
+    scheduler.spawn(parse snapshot)          ── cancellable, off-thread
+
+parse job                                        [tokio worker]
+  Parser::new + set_language + parse(snapshot chunks)
+  parse_tx.send(ParseDone{buffer, generation, tree, parsed_version})
+  waker()                                     ── ServerEvent::Wake
+
+install (on Wake)                               [main thread]
+  generation stale?          → drop tree (detach/re-attach won the race)
+  buffer gone?               → drop
+  Syntax::from_background(name, tree, parsed_version)
+  drain edit log → Tree::edit replay + one incremental parse   ── catch-up
+    (Overflowed → respawn from a fresh snapshot instead)
+  SyntaxStore install; highlight attach (Lua policy crossing, main thread)
+  full-repaint flag → render sessions viewing the buffer
+```
+
+`buffer:set_language(nil)` and a second `set_language` bump the
+generation and cancel the in-flight job (best effort — a completed job's
+result is discarded by the generation check regardless).
+`buffer:language()` keeps reporting the requested language (the intent);
+`syntax_node_at`/`syntax_root`/`syntax_captures` return their detached
+shapes until install. The four synchronous Lua `sync()` call sites are
+deliberately unchanged: a command that explicitly asks for syntax pays
+for the tree it demands (interactive-budget accounting charges the
+command, not the render path). Backgrounding the *overflow* full reparse
+rides the same machinery and is deferred until it is observed to matter.
+
+## 5. What this slice does not do
+
+- **Async transports / non-blocking socket sends.** Scouting flagged that
+  `SocketEnd::write_frame` blocks the loop thread on a stalled client's
+  socket buffer. Real, transport-specific, and orthogonal to the wake and
+  attribution work; local trusted clients drain promptly. Deferred with
+  the remote-client non-goal (`CLAUDE.md`).
+- **Async save / file-IO yield effects.** Production `:w` still blocks on
+  `fs_err::write` (the acknowledged view.rs stopgap), and `iota.load_buffer`
+  still uses the mlua-async path flagged in D7. Fixing both means adding
+  an `__effect = "io"` vocabulary to the dispatcher — a coherent follow-up
+  (AL-2 candidate) that this slice's wake/attribution machinery makes
+  straightforward, but item 44 names parsing and attribution, and the
+  slice is large enough.
+- **Background highlighting / span computation.** Phase 6 remainder;
+  unblocked by AL1-6/7 (the parse is off-thread and the render path
+  tolerates absence), not implemented here.
+- **Per-consumer edit-log cursors.** The `SyntaxLog` stays single-consumer;
+  the background parse never reads it off-thread (drain-discard at spawn,
+  drain-replay at install — both main-thread). The multi-consumer question
+  stays parked with the damage log's identical caveat.
+
+## 6. Tests
+
+- **Wake:** a dispatched `iota.async.sleep(short)` + `iota.status` resumes
+  and delivers the status with **no further client input** (fails as a
+  hang today). Same via a prompt `resolve` (response-resume works without
+  the after_input pump).
+- **Attribution:** two clients; A's command sleeps then statuses — B types
+  during the sleep; the status reaches A only. A's slept `iota.quit()`
+  removes A's session, not B's. A's sleep-then-prompt request arrives at
+  A (closes the P4-21 known gap). A timeout-fired binding's status is
+  delivered immediately (fails-as-swallowed today).
+- **Owner lifecycle:** `command_owners` is empty after completion, C-g
+  `cancel_all`, and owner disconnect (no leak); a job completing after its
+  owner left drops its effects and resolves its prompt `nil` without
+  panicking.
+- **Snapshot:** `clone_box` isolation (mutate original after cloning; the
+  clone is unchanged) as a property test beside the existing store suite.
+- **Background parse:** an over-threshold buffer's `set_language` returns
+  fast, queries report detached until install, a convergence-render then
+  shows styled spans, and post-install queries see the *current* buffer
+  version after typing-during-parse (catch-up). Generation guard:
+  detach-before-install stays detached; re-attach to another language
+  installs only the second parse. Overflow-during-parse respawns and
+  eventually converges.
+- **Regression:** full workspace suite; golden corpus untouched (no wire
+  change — the protocol freeze is not exercised by this slice); `:bench`
+  keystroke p50 unchanged (the doorbell adds nothing to the input path).
