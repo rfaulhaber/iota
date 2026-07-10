@@ -403,6 +403,7 @@ closes, same as TS-3's highlight gap.
 | **TS-4** ✓ | Retained node handles (epoch+version-checked, §7); neutral structural-object toolbox; vim `]f`/`[f` motions + `af`/`if` text objects. | E_STALE on stale/detached/re-attached handle use; motion/text-object integration tests through the key pipeline; live `]f` + `dif` smoke. |
 | **TS-5** ✓ | Indent engine (§8): bundled indents queries; Lua `indent_at`/`reindent_line`; `indent-line` / `newline-and-indent` / `describe-indent`; base `<cr>` auto-indent. | Indent tests per language through the key pipeline; `<cr>` auto-indent + no-language fallback; unbalanced-tree typing flow; live smoke. |
 | **TS-6** | Grammar growth: markdown (block), toml, json — registry + highlights + capture-map/theme coverage; the grammarless markdown mode gains its grammar; toml/json language modes. | Registry/query-compile tests iterate every bundled language; per-grammar capture→group smoke; detection tests; live smoke on this repo's own `Cargo.toml`/`README.md`. |
+| **TS-7** | Injections (§11): the layer forest inside `Syntax` — injection-query discovery, `set_included_ranges` layers, sync fan-out, per-layer style resolution, `line_spans` merge; markdown inline grammar + fenced code + toml front-matter. | Fence/emphasis/front-matter span tests at exact offsets; edit-driven range updates; unknown-language degradation; layer-version property under random edits; the §6.5 harness re-measured on markdown; live smoke on a fenced README. |
 
 ### 9.1 TS-6 design: grammar growth (2026-07-10)
 
@@ -460,3 +461,38 @@ recorded so a grammar upgrade has a baseline:
   `Cargo.lock`; a mismatch between grammar and bundled queries is a build
   error, not a runtime condition. Revisit with dynamic loading.
 - **`describe-node` output shape** is debug-grade, not a stability surface.
+
+## 11. Injections (TS-7)
+
+Multiple trees per buffer, realized as the "small forest keyed by
+injection range" §10 promised — living **inside** `Syntax`, so the
+buffer-side seam (`SyntaxStore: BufferId → Syntax`, `sync(buffer)`,
+`take_changed_lines`) does not change shape. Driver: markdown — fenced
+code blocks in the fence's language, the `markdown_inline` grammar over
+paragraph interiors (tree-sitter-md splits block/inline for exactly
+this), and toml front-matter (`plus_metadata`) riding TS-6's grammar.
+
+### 11.1 Decisions
+
+| # | Decision | Rationale |
+|---|----------|-----------|
+| TS7-1 | **Layers live inside `Syntax`**: `layers: Vec<Layer>` where a `Layer` is `{ language, parser, tree, ranges }` — one layer per injected **language**, all its regions sharing one tree via `Parser::set_included_ranges` (buffer-global offsets). The root tree is unchanged. | One-layer-per-language is the standard shape (all rust fences share a tree); layer count stays O(distinct languages), not O(fences). Keeping the forest inside `Syntax` honors the §10 seam promise — consumers still see one handle. |
+| TS7-2 | **Discovery is the root grammar's injections query, engine-side.** After a root reparse, the query runs over the whole root tree; per match the language resolves from the static `#set! injection.language` value or the `@injection.language` node's text (fence info strings), lowercased, against the registry. **Unknown language → the region is skipped silently** (```brainfuck stays unstyled; html/yaml/latex injections vanish until such grammars exist). | The query vocabulary is tree-sitter's own; resolving info strings dynamically is what makes fences work. Registry-gated skipping is the same degradation rule as unmapped captures (TS-3): absence of support never errors. A Lua policy hook over which injections activate is future work, not v1. |
+| TS7-3 | **Depth bounds itself through the registry**: layers spawn only from languages with a registered injections query — v1 registers them for `markdown` (block) and `markdown_inline` only. The effective forest is root → {fence languages, inline} → (nothing: rust/lua/toml/json have no injections query). | No artificial depth counter to maintain; the bound is a fact of the registry. When rust doc-comment injections are wanted someday, registering rust's query *is* the opt-in, and this decision gets revisited with a real cap. |
+| TS7-4 | **Sync fan-out**: the root drains the edit log once and keeps the batch. If the root reparsed, injections are re-discovered; per language: vanished → drop layer; new → create (fresh parse over its ranges); surviving → splice the kept edit batch into the old layer tree, `set_included_ranges(new_ranges)`, and reparse with the old tree as seed (the nvim-proven shape; if it misbehaves for some grammar the fallback is a fresh parse — layers are bounded by injected content, not buffer size). A reparsed layer folds its whole range set into the changed-lines accumulator (over-invalidation; fences are small). | Edits are buffer-global `InputEdit`s, valid against every layer's tree since included ranges are buffer offsets. Draining once and reusing the batch keeps the single-consumer edit log intact. |
+| TS7-5 | **Style resolution stays cold-path Lua, now lazy per language**: the buffer's `Highlighter` grows per-layer-language style maps, resolved through the existing `iota.syntax.styles_for` policy the first time a layer language appears in `refresh` (where `&Lua` is in hand). Layer queries compile through the existing `QueryCache`. | The engine cannot call Lua from `sync` (iota-treesitter is Lua-free); `refresh` is the established seam where policy crossings happen. Lazy-per-language keeps attach cost flat for buffers that never inject. |
+| TS7-6 | **`line_spans` merges layers after the root**, per line: root captures first, then each layer whose ranges intersect the line, in discovery order — HL-6's later-paint-wins makes layer spans override the root's `@none` fence interiors with zero new paint machinery. | The merge rule already existed; injections just feed it more spans in the right order. |
+| TS7-7 | **v1 non-goals, stated**: structural navigation / text objects / indentation read the root tree only; layers always parse inline during sync (bounded by injected content — a background-parsed root's install catch-up spawns its layers synchronously; noted for re-measurement); the inline grammar is registry-internal (`markdown_inline` — no extension, no mode, reachable by `set-language` but pointless). | Drilling navigation into layers is real design work with real payoff (fence-aware text objects) that deserves its own slice once highlighting proves the forest. |
+
+### 11.2 Tests
+
+Fence e2e (a ```rust fence's `fn` renders the keyword style at exact
+offsets); inline emphasis through the `markdown_inline` layer; toml
+front-matter keys styled via `plus_metadata` → toml; unknown fence
+language stays unstyled with no error; typing inside a fence updates its
+spans (and only its lines invalidate); adding/deleting a fence
+creates/removes coverage; a random-edit property run keeps every layer's
+tree consistent with the buffer (spans never reference out-of-range
+bytes); the §6.5 harness re-measured on a fence-heavy markdown buffer
+(the per-line query work now multiplies by intersecting layers); live
+smoke: this repo's README with a fenced example, fence interior painted.
