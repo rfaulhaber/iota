@@ -934,10 +934,25 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     still lands the file, scratch p50 38 µs). Deferred: C-g sweep now
     covers =io_effects::clear= beside =command_owners= (standing note);
     save-in-flight refusal has no retry queue (deliberate).
-46. NEXT: the *Phase 6 remainder* — background-domain highlighting over
-    the AL-1 machinery, injections, more grammars, language modes (needs
-    Phase 3 hooks for detection policy; a minimal extension map shipped
-    with =buffer-open=). Then Phase 7 (search & replace).
+46. [DONE 2026-07-10] *grammar growth* (Slice TS-6, design:
+    =docs/treesitter.md= §9.1, TS6-1..TS6-5): markdown (block grammar —
+    the inline grammar is TS-7's injection layer), toml, json. Curated
+    capture coverage via an enumerating coverage-guard test (a grammar
+    upgrade that renames captures fails loudly); new =heading=/=link=/
+    =raw= theme groups; =string.special.key → property= override; the
+    E-3 grammarless markdown mode gained its grammar keeping its
+    settings/keybinding payload; toml/json =language_mode= entries.
+    757 workspace tests; live smoke: this repo's own =Cargo.toml= and
+    =README.md= paint through detection → mode → grammar over the AL-2
+    async read. "Language modes" from the Phase 6 list needed nothing —
+    the E-slices' framework already detects and attaches.
+47. NEXT: the rest of the *Phase 6 remainder* — (a) the
+    background-highlighting decision: measure the span-query share of
+    the large-buffer render path; either move bulk span work onto the
+    AL-1 machinery or amend DESIGN §12 with the measured hybrid rule
+    (the G5-4 contingency precedent); (b) *TS-7 injections* — markdown
+    fenced code + inline grammar as a layer forest inside =Syntax=.
+    Then Phase 7 (search & replace).
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

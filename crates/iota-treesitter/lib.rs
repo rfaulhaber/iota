@@ -41,6 +41,12 @@ pub fn language(name: &str) -> Option<Language> {
     match name {
         "rust" => Some(tree_sitter_rust::LANGUAGE.into()),
         "lua" => Some(tree_sitter_lua::LANGUAGE.into()),
+        // tree-sitter-md splits block and inline grammars; the block grammar
+        // is the one that stands alone. The inline grammar is an injection
+        // layer (code-fence interiors, emphasis) and waits for TS-7.
+        "markdown" => Some(tree_sitter_md::LANGUAGE.into()),
+        "toml" => Some(tree_sitter_toml_ng::LANGUAGE.into()),
+        "json" => Some(tree_sitter_json::LANGUAGE.into()),
         _ => None,
     }
 }
@@ -54,6 +60,11 @@ pub fn highlights_query(name: &str) -> Option<&'static str> {
     match name {
         "rust" => Some(tree_sitter_rust::HIGHLIGHTS_QUERY),
         "lua" => Some(tree_sitter_lua::HIGHLIGHTS_QUERY),
+        // Block grammar only (see `language`): the block highlights query
+        // covers headings, fences, and lists; inline emphasis is TS-7.
+        "markdown" => Some(tree_sitter_md::HIGHLIGHT_QUERY_BLOCK),
+        "toml" => Some(tree_sitter_toml_ng::HIGHLIGHTS_QUERY),
+        "json" => Some(tree_sitter_json::HIGHLIGHTS_QUERY),
         _ => None,
     }
 }
@@ -683,6 +694,10 @@ pub fn parse_snapshot(name: &str, store: &dyn TextStore) -> Result<(Parser, Tree
 mod tests {
     use super::*;
 
+    /// Every compiled-in grammar. The registry-iterating tests share this so
+    /// adding a language is a one-line edit here, not a hunt through tests.
+    const BUNDLED_LANGUAGES: [&str; 5] = ["rust", "lua", "markdown", "toml", "json"];
+
     fn rust_buffer(text: &str) -> (Buffer, Syntax) {
         let mut buf = Buffer::from(text);
         let syntax = Syntax::new("rust", &mut buf).unwrap();
@@ -854,12 +869,155 @@ mod tests {
     }
 
     #[test]
+    fn every_bundled_language_is_registered() {
+        for lang in BUNDLED_LANGUAGES {
+            assert!(language(lang).is_some(), "{lang} missing from registry");
+        }
+        assert!(language("cobol").is_none());
+    }
+
+    #[test]
     fn bundled_highlights_queries_exist_and_compile() {
-        for lang in ["rust", "lua"] {
+        for lang in BUNDLED_LANGUAGES {
             let source = highlights_query(lang).unwrap();
             CompiledQuery::new(lang, source).unwrap();
         }
         assert!(highlights_query("cobol").is_none());
+    }
+
+    /// A grammar-crate upgrade that renamed these captures would silently
+    /// unstyle the tokens `runtime/core/syntax.lua`'s `capture_groups` maps —
+    /// the failure would be invisible in this crate. Pin the vocabulary the
+    /// Lua policy targets so drift fails a test here instead (TS6-3).
+    #[test]
+    fn bundled_highlights_expose_the_captures_policy_targets() {
+        let expected: &[(&str, &[&str])] = &[
+            ("rust", &["keyword", "function", "string", "comment"]),
+            ("lua", &["keyword", "string", "comment", "constant"]),
+            (
+                "markdown",
+                &["text.title", "text.literal", "punctuation.special"],
+            ),
+            (
+                "toml",
+                &["type", "property", "string", "number", "boolean", "comment"],
+            ),
+            (
+                "json",
+                &[
+                    "string.special.key",
+                    "string",
+                    "number",
+                    "constant.builtin",
+                    "comment",
+                ],
+            ),
+        ];
+        for &(lang, wanted) in expected {
+            let source = highlights_query(lang).unwrap();
+            let query = CompiledQuery::new(lang, source).unwrap();
+            let names = query.capture_names();
+            for &want in wanted {
+                assert!(
+                    names.contains(&want),
+                    "{lang}: query no longer captures @{want}; names = {names:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_highlights_capture_heading_fence_and_marker() {
+        let doc = "# Title\n\n```\nlet x = 1;\n```\n\n- item\n";
+        let mut buf = Buffer::from(doc);
+        let syntax = Syntax::new("markdown", &mut buf).unwrap();
+        let query = CompiledQuery::new("markdown", highlights_query("markdown").unwrap()).unwrap();
+        let caps = syntax.captures(&query, &buf, None).unwrap();
+
+        // The heading text lands exactly on `Title` (past the `# ` marker).
+        assert!(
+            caps.iter()
+                .any(|c| c.name == "text.title" && (c.start, c.end) == (2, 7)),
+            "missing heading capture: {caps:?}"
+        );
+        assert!(
+            caps.iter().any(|c| c.name == "text.literal"),
+            "missing fenced-code-block capture: {caps:?}"
+        );
+        // Heading markers, list markers, and thematic breaks share this.
+        assert!(
+            caps.iter().any(|c| c.name == "punctuation.special"),
+            "missing marker capture: {caps:?}"
+        );
+    }
+
+    #[test]
+    fn toml_highlights_capture_table_key_and_value() {
+        let mut buf = Buffer::from("[table]\nkey = \"value\"\nn = 42\n");
+        let syntax = Syntax::new("toml", &mut buf).unwrap();
+        let query = CompiledQuery::new("toml", highlights_query("toml").unwrap()).unwrap();
+        let caps = syntax.captures(&query, &buf, None).unwrap();
+        let texts = capture_texts(&buf, &caps);
+
+        assert!(
+            texts.contains(&("type".into(), "table".into())),
+            "missing table-header key: {texts:?}"
+        );
+        assert!(
+            caps.iter().any(|c| c.name == "property"),
+            "missing property capture: {caps:?}"
+        );
+        assert!(
+            texts.contains(&("string".into(), "\"value\"".into())),
+            "missing string value: {texts:?}"
+        );
+        assert!(
+            texts.contains(&("number".into(), "42".into())),
+            "missing number: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn json_highlights_distinguish_key_string_and_number() {
+        let mut buf = Buffer::from("{\n  \"name\": \"iota\",\n  \"n\": 3,\n  \"ok\": true\n}\n");
+        let syntax = Syntax::new("json", &mut buf).unwrap();
+        let query = CompiledQuery::new("json", highlights_query("json").unwrap()).unwrap();
+        let caps = syntax.captures(&query, &buf, None).unwrap();
+        let texts = capture_texts(&buf, &caps);
+
+        // Keys carry their own capture so policy can style them apart from
+        // string values (TS6-3 maps `string.special.key` → property).
+        assert!(
+            texts.contains(&("string.special.key".into(), "\"name\"".into())),
+            "missing object key capture: {texts:?}"
+        );
+        assert!(
+            texts.contains(&("string".into(), "\"iota\"".into())),
+            "missing string value: {texts:?}"
+        );
+        assert!(
+            texts.contains(&("number".into(), "3".into())),
+            "missing number: {texts:?}"
+        );
+        assert!(
+            texts.contains(&("constant.builtin".into(), "true".into())),
+            "missing boolean literal: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn new_grammars_attach_and_parse_to_sensible_roots() {
+        let mut md = Buffer::from("# Title\n");
+        let md_syntax = Syntax::new("markdown", &mut md).unwrap();
+        assert_eq!(md_syntax.node_at_path(&[]).unwrap().kind, "document");
+
+        let mut tm = Buffer::from("key = 1\n");
+        let tm_syntax = Syntax::new("toml", &mut tm).unwrap();
+        assert_eq!(tm_syntax.node_at_path(&[]).unwrap().kind, "document");
+
+        let mut js = Buffer::from("{ \"a\": 1 }\n");
+        let js_syntax = Syntax::new("json", &mut js).unwrap();
+        assert_eq!(js_syntax.node_at_path(&[]).unwrap().kind, "document");
     }
 
     #[test]
@@ -982,7 +1140,12 @@ mod tests {
             let source = indents_query(lang).unwrap();
             CompiledQuery::new(lang, source).unwrap();
         }
-        assert!(indents_query("cobol").is_none());
+        // The TS-6 grammars ship no indents query (TS6-5): markdown/json
+        // indentation flows through the no-language fallback, and the Option
+        // registry already models the absence.
+        for lang in ["markdown", "toml", "json", "cobol"] {
+            assert!(indents_query(lang).is_none());
+        }
     }
 
     #[test]

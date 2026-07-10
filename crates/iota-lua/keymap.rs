@@ -4324,9 +4324,10 @@ mod tests {
 
     #[tokio::test]
     async fn markdown_mode_carries_settings_and_a_keybinding() {
-        // The Phase 3 milestone: a grammar-less markdown mode activates on
-        // `.md`, contributes a buffer-local setting, and binds `<tab>` to a
-        // soft-tab that reads that setting.
+        // The Phase 3 milestone mode: markdown activates on `.md`,
+        // contributes a buffer-local setting, and binds `<tab>` to a
+        // soft-tab that reads that setting (since TS-6 it also attaches
+        // the markdown grammar — the multi-feature payload is the point).
         let (rt, mut d, mut r, v) = setup();
         let dir = tempfile::tempdir().unwrap();
         let path = format!("{}/notes.md", dir.path().display());

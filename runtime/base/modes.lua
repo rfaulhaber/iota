@@ -9,8 +9,9 @@
 -- A language mode's `enter` attaches the grammar and its `exit` detaches it, so
 -- switching a buffer's file type (`:e other.lua`) leaves no stale grammar
 -- (M-6). Only languages with a bundled grammar belong here (set_language raises
--- on an unknown one) — markdown waits for E-3, where it demonstrates settings
--- and keybindings that need no grammar.
+-- on an unknown one). The markdown mode still attaches its grammar (TS-6 added
+-- one) but hand-rolls its hooks rather than using the helper, because it also
+-- demonstrates a buffer-local setting and a keybinding.
 
 local function language_mode(name, extensions, shebang)
   iota.mode.define(name, {
@@ -25,12 +26,16 @@ end
 
 language_mode("rust", { "rs" })
 language_mode("lua", { "lua" }, "lua")
+language_mode("toml", { "toml" })
+language_mode("json", { "json" })
 
--- Markdown: the Phase 3 milestone mode (E-3). No bundled grammar, so it
--- exercises the framework rather than tree-sitter — it carries a buffer-local
--- setting (`indent_width = 2`), a `<tab>` soft-tab keybinding that reads that
--- setting, and enter/exit hooks (a filetype indicator). Together with the
--- language modes' enter/exit above, the bundled modes cover every mode feature.
+-- Markdown: the Phase 3 milestone mode (E-3), the bundled example of a
+-- multi-feature mode. It attaches its grammar like every language mode (TS-6
+-- added the block grammar) and, on top of that, carries a buffer-local setting
+-- (`indent_width = 2`), a `<tab>` soft-tab keybinding that reads that setting,
+-- and a filetype indicator — so its hooks fold the grammar attach/detach in by
+-- hand rather than delegating to `language_mode`. Together with the plain
+-- language modes above, the bundled modes cover every mode feature.
 iota.mode.define("markdown", {
   category = "language",
   activate = { extensions = { "md", "markdown" } },
@@ -42,7 +47,13 @@ iota.mode.define("markdown", {
     end },
   },
   hooks = {
-    enter = function() iota.status("-- markdown --") end,
-    exit = function() iota.status("") end,
+    enter = function(payload)
+      payload.buffer:set_language("markdown")
+      iota.status("-- markdown --")
+    end,
+    exit = function(payload)
+      payload.buffer:set_language(nil)
+      iota.status("")
+    end,
   },
 })

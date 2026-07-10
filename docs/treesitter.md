@@ -385,6 +385,32 @@ closes, same as TS-3's highlight gap.
 | TS6-4 | The E-3 **markdown mode gains its grammar**: enter/exit become `set_language("markdown")`/`(nil)` like every `language_mode`, and its settings + `<tab>` keybinding payload stay — it remains the bundled example of a multi-feature mode. `toml`/`json` become plain `language_mode` entries (`.toml`; `.json`). | The mode was written grammarless because no grammar existed ("markdown waits" — that wait ends). Keeping its extra payload preserves the framework demonstration the E-slices built it for. |
 | TS6-5 | No indents queries for the new three (the `Option` registry already models that); markdown/json indentation flows through the no-language fallback. | Indents queries are hand-written (IN-4) and none of these languages has block-indent conventions worth the authoring cost today; a toml/json `indents.scm` is a welcome follow-up if editing them ever chafes. |
 
+**As-built (TS-6, 2026-07-10).** Landed as designed; the curation facts,
+recorded so a grammar upgrade has a baseline:
+
+- Registry symbols: `tree_sitter_md::LANGUAGE` + `HIGHLIGHT_QUERY_BLOCK`
+  (note the crate's non-standard singular-`HIGHLIGHT` `_BLOCK` name — the
+  inline grammar and its query stay unused until TS-7);
+  `tree_sitter_toml_ng`/`tree_sitter_json` follow the usual
+  `LANGUAGE`/`HIGHLIGHTS_QUERY` shape.
+- Enumerated captures (pinned by the coverage-guard test so a crate
+  upgrade that renames captures fails loudly): markdown-block
+  `text.title/.literal/.uri/.reference`, `punctuation.special/.delimiter`,
+  `string.escape`, `none`; toml `type property string boolean comment
+  number string.special operator punctuation.*`; json `string.special.key
+  string number constant.builtin escape comment`.
+- New groups + theme: `heading` (bold red), `link` (cyan underline),
+  `raw` (green); `string.special.key → property` is a deliberate override
+  of the dotted fallback so JSON keys read distinct from string values.
+  Markdown's `@none` (fence interiors) is deliberately unmapped — that is
+  TS-7's injection surface.
+- Footprint: ~1 MB aggregate debug-rlib growth, dominated by markdown;
+  json near-trivial as intended.
+- Live smoke over the async read path (AL2-4): this repo's `Cargo.toml`
+  renders 21 styled lines via detection → mode → toml grammar;
+  `README.md` activates the markdown mode and paints `# iota` as a bold
+  heading with the marker in punctuation gray.
+
 ## 10. Open decisions / deferred
 
 - **Language modes / detection** (extension → language, automatic attach):

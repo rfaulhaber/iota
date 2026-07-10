@@ -39,6 +39,20 @@ iota.syntax.capture_groups = {
   punctuation = "punctuation",
   ["repeat"] = "keyword",
   string = "string",
+  -- json object keys (`{"k": …}`) carry their own capture so they can read as
+  -- keys, not string values; without this override the dotted fallback would
+  -- resolve `string.special.key` to `string`.
+  ["string.special.key"] = "property",
+  -- markdown block vocabulary (nvim naming). The dotted fallback already
+  -- covers `punctuation.special`/`punctuation.delimiter` (list/heading markers)
+  -- → the themed `punctuation` group and `string.escape` → `string`; the
+  -- `text.*` captures below resolve to no themed group without an entry.
+  -- `@none` (code-fence interiors) is deliberately left unmapped so it renders
+  -- unstyled until injections light it up (TS-7).
+  ["text.literal"] = "raw",
+  ["text.reference"] = "link",
+  ["text.title"] = "heading",
+  ["text.uri"] = "link",
   type = "type",
   variable = "variable",
 }
@@ -68,12 +82,15 @@ iota.syntax.theme = {
   comment     = { fg = "#5c6370", italic = true },
   constant    = { fg = "#d19a66" },
   ["function"]= { fg = "#61afef" },
+  heading     = { fg = "#e06c75", bold = true },
   keyword     = { fg = "#c678dd" },
   label       = { fg = "#e06c75" },
+  link        = { fg = "#56b6c2", underline = true },
   number      = { fg = "#d19a66" },
   operator    = { fg = "#56b6c2" },
   property    = { fg = "#e06c75" },
   punctuation = { fg = "#848b98" },
+  raw         = { fg = "#98c379" },
   string      = { fg = "#98c379" },
   type        = { fg = "#e5c07b" },
   variable    = { fg = "#e06c75" },

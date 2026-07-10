@@ -12,6 +12,9 @@ thiserror.workspace = true
 tree-sitter.workspace = true
 tree-sitter-rust.workspace = true
 tree-sitter-lua.workspace = true
+tree-sitter-md.workspace = true
+tree-sitter-toml-ng.workspace = true
+tree-sitter-json.workspace = true
 
 [lints]
 workspace = true
