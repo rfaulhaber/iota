@@ -959,10 +959,34 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     accumulation off the hot frame. =measure_highlight_phases= stays as
     a permanent =#[ignore]='d harness (re-measure when TS-7 multiplies
     per-line query work). Docs-only + measurement; no behavior change.
-48. NEXT: *TS-7 injections* — markdown fenced code + the inline grammar
-    as a layer forest inside =Syntax= (=set_included_ranges=, depth-2
-    cap, later-paint-wins merge in =line_spans=). Then Phase 7 (search
-    & replace).
+48. [DONE 2026-07-10] *injections* (Slice TS-7, design:
+    =docs/treesitter.md= §11, TS7-1..TS7-7; as-built §11.3): markdown
+    fenced code, the =markdown_inline= grammar over paragraphs, and toml
+    front-matter, as a layer forest inside =Syntax= — the §10 buffer-side
+    seam held. Registry-gated silent skipping (unknown fence languages
+    degrade like unmapped captures); depth bounds itself through which
+    grammars register injection queries; =line_spans= merges layers
+    after the root under the existing later-paint-wins rule (=@none=
+    gained clear-paint semantics — the block grammar double-captures
+    fences). *The slice's headline is the §6.5 harness catching the
+    design being wrong by 100×*: the faithful one-tree-per-language
+    implementation measured 144 ms/keystroke on 200 KiB fenced markdown
+    — tree-sitter's incremental reuse fails entirely for multi-range
+    single-tree layers (a pure-shift reparse costs the same as a full
+    one). Amended in-slice to per-REGION trees (29 µs unseeded parses),
+    changed-window-scoped discovery, and arithmetic range shifting for
+    untouched regions; reconcile is now 326 µs and the residual ~1.3 ms
+    is tree-sitter-md's own root reparse (a TS-6-born grammar property,
+    linear in size, in budget at realistic doc sizes; §6.5 contingency
+    named). 772 workspace tests (a reparse-counter regression test pins
+    a prose edit reparsing zero fence regions); live smoke: root, inline
+    layer, and rust fence layer all painting in one screen. Deferred:
+    fence-aware navigation/text objects (root-only per TS7-7), a Lua
+    policy hook over which injections activate.
+49. NEXT: *Phase 7 — search & replace* (DESIGN §14: regex via the
+    query-builder pattern, viewport-interactive incremental search,
+    whole-buffer/project scope demoting to background over the AL-1
+    machinery, replace-all as one normalized batch/undo node).
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use iota_core::buffer::{Buffer, BufferId};
 use iota_core::damage::Damage;
 use iota_core::editor::Editor;
-use iota_treesitter::{ChangedLines, CompiledQuery, Syntax};
+use iota_treesitter::{Capture, ChangedLines, CompiledQuery, Syntax};
 use mlua::{Function, Lua, Table};
 
 use crate::syntax;
@@ -67,11 +67,22 @@ impl StyleRegistry {
     }
 }
 
-/// Per-buffer highlight state.
-struct Highlighter {
+/// Compiled query + resolved style map for one language — the root's
+/// highlight state and, per injected language, each layer's (TS7-5).
+struct LangHighlight {
     query: Arc<CompiledQuery>,
     /// Capture name → interned style id; unmapped captures render default.
     styles: HashMap<String, u32>,
+}
+
+/// Per-buffer highlight state.
+struct Highlighter {
+    root: LangHighlight,
+    /// Highlight state per injected-language layer, resolved lazily the first
+    /// time a layer of that language is seen in [`refresh`] (TS7-5 — `&Lua` is
+    /// in hand there, not in [`line_spans`]). `None` marks a language whose
+    /// grammar ships no highlights query: its layer renders root-styled.
+    layers: HashMap<String, Option<LangHighlight>>,
     /// Line → spans, valid only for the buffer version stamped below.
     cache: HashMap<usize, Vec<LineSpan>>,
     version: Option<u64>,
@@ -114,8 +125,8 @@ pub(crate) fn attach(lua: &Lua, id: BufferId, language: &str) -> mlua::Result<()
         store.map.insert(
             id,
             Highlighter {
-                query,
-                styles,
+                root: LangHighlight { query, styles },
+                layers: HashMap::new(),
                 cache: HashMap::new(),
                 version: None,
             },
@@ -160,6 +171,17 @@ fn resolve_styles(lua: &Lua, query: &CompiledQuery) -> mlua::Result<HashMap<Stri
     }
     lua.set_app_data(registry);
     Ok(out)
+}
+
+/// Resolve highlight state for an injected-language layer (TS7-5), the cold
+/// path taken once per language on first sight. `None` when the language ships
+/// no highlights query, or when policy resolution fails — the layer then
+/// renders root-styled rather than aborting a render (`refresh` cannot raise).
+fn resolve_layer(lua: &Lua, language: &str) -> Option<LangHighlight> {
+    let source = iota_treesitter::highlights_query(language)?;
+    let query = syntax::cached_query(lua, language, source).ok()?;
+    let styles = resolve_styles(lua, &query).ok()?;
+    Some(LangHighlight { query, styles })
 }
 
 fn policy_styles_for(lua: &Lua) -> Option<Function> {
@@ -262,6 +284,20 @@ pub fn refresh(lua: &Lua, id: BufferId, damage: &Damage) -> Damage {
         }
     }
 
+    // Resolve highlight state for any newly-seen injected language (TS7-5).
+    // `sync` reconciled the forest above, so `syn.layers()` is current; this
+    // is where `&Lua` is available for the policy crossing, not `line_spans`.
+    let layer_langs: Vec<String> = syn
+        .layers()
+        .iter()
+        .map(|layer| layer.language().to_owned())
+        .filter(|lang| !hl.layers.contains_key(lang))
+        .collect();
+    for lang in layer_langs {
+        let resolved = resolve_layer(lua, &lang);
+        hl.layers.insert(lang, resolved);
+    }
+
     syntax::put(lua, id, syn);
     with_store(lua, |store| store.map.insert(id, hl));
     extra
@@ -293,7 +329,8 @@ pub fn line_spans(
             && hl.version == Some(buffer.version())
             && syn.version() == buffer.version()
         {
-            for (line, spans) in compute_lines(&syn, &hl.query, &hl.styles, buffer, &missing) {
+            let computed = compute_lines(&syn, &hl, buffer, &missing);
+            for (line, spans) in computed {
                 hl.cache.insert(line, spans);
             }
         }
@@ -318,13 +355,14 @@ pub fn take_new_styles(lua: &Lua) -> Vec<(u32, StyleDef)> {
     }
 }
 
-/// One query run over the missing lines' covering byte range; captures are
-/// clamped per intersecting line and painted in result order, later paint
-/// winning (HL-6).
+/// Spans for the missing lines: the root's captures first, then each injected
+/// layer's over its intersecting lines (TS7-6). One query run per source over
+/// the lines' covering byte range; captures are clamped per intersecting line
+/// and painted in result order, later paint winning (HL-6) — so layer spans
+/// override the root's `@none` fence interiors with no new paint machinery.
 fn compute_lines(
     syn: &Syntax,
-    query: &CompiledQuery,
-    styles: &HashMap<String, u32>,
+    hl: &Highlighter,
     buffer: &Buffer,
     lines: &[usize],
 ) -> HashMap<usize, Vec<LineSpan>> {
@@ -348,34 +386,80 @@ fn compute_lines(
         return out;
     };
     let hi = ranges.iter().map(|&(.., end)| end).max().unwrap_or(lo);
-    let Ok(captures) = syn.captures(query, buffer, Some((lo, hi))) else {
-        return out;
-    };
 
-    for capture in &captures {
-        let Some(&style) = styles.get(capture.name) else {
+    if let Ok(captures) = syn.captures(&hl.root.query, buffer, Some((lo, hi))) {
+        paint_captures(&mut out, &ranges, &captures, &hl.root.styles);
+    }
+
+    // Layers after the root, discovery order: later paint wins (HL-6), so a
+    // fenced-code / inline layer overrides the root's fence-interior `@none`.
+    for layer in syn.layers() {
+        if !layer
+            .ranges()
+            .iter()
+            .any(|range| range.start_byte < hi && range.end_byte > lo)
+        {
+            continue;
+        }
+        let Some(Some(state)) = hl.layers.get(layer.language()) else {
             continue;
         };
-        for &(line, start, end) in &ranges {
-            if capture.start < end
-                && capture.end > start
-                && let Some(spans) = out.get_mut(&line)
-            {
-                paint(
-                    spans,
-                    LineSpan {
-                        start: capture.start.max(start) - start,
-                        end: capture.end.min(end) - start,
-                        style,
-                    },
-                );
-            }
+        if let Ok(captures) = layer.captures(&state.query, buffer, Some((lo, hi))) {
+            paint_captures(&mut out, &ranges, &captures, &state.styles);
         }
     }
+
     for spans in out.values_mut() {
         coalesce(spans);
     }
     out
+}
+
+/// Clamp each capture to every line it intersects and paint it (later paint
+/// wins). Shared by the root and each layer so the merge is one code path.
+fn paint_captures(
+    out: &mut HashMap<usize, Vec<LineSpan>>,
+    ranges: &[(usize, usize, usize)],
+    captures: &[Capture<'_>],
+    styles: &HashMap<String, u32>,
+) {
+    for capture in captures {
+        // `@none` is nvim's "explicitly no highlight": clear any paint under
+        // it rather than skip. Markdown captures `(fenced_code_block)
+        // @text.literal` over the whole block *and* `(code_fence_content)
+        // @none` over the interior; without honoring @none the outer literal
+        // leaks onto the interior, so it would never be bare for a layer to
+        // repaint (TS7-6) — and an unknown-language fence would render literal
+        // rather than plain.
+        let style = if capture.name == "none" {
+            None
+        } else {
+            match styles.get(capture.name) {
+                Some(&style) => Some(style),
+                None => continue,
+            }
+        };
+        for &(line, start, end) in ranges {
+            if capture.start < end
+                && capture.end > start
+                && let Some(spans) = out.get_mut(&line)
+            {
+                let clamped_start = capture.start.max(start) - start;
+                let clamped_end = capture.end.min(end) - start;
+                match style {
+                    Some(style) => paint(
+                        spans,
+                        LineSpan {
+                            start: clamped_start,
+                            end: clamped_end,
+                            style,
+                        },
+                    ),
+                    None => clear(spans, clamped_start, clamped_end),
+                }
+            }
+        }
+    }
 }
 
 /// Overlay `new` on `spans`: overlapped stretches of existing spans are
@@ -404,6 +488,29 @@ fn paint(spans: &mut Vec<LineSpan>, new: LineSpan) {
         }
     }
     result.push(new);
+    *spans = result;
+}
+
+/// Remove the `[from, to)` stretch from `spans`, trimming or splitting any
+/// overlapping run — `paint` without laying down a new span. Backs an `@none`
+/// capture, which clears highlight under it (nvim semantics).
+fn clear(spans: &mut Vec<LineSpan>, from: usize, to: usize) {
+    if from >= to {
+        return;
+    }
+    let mut result = Vec::with_capacity(spans.len());
+    for &span in spans.iter() {
+        if span.end <= from || span.start >= to {
+            result.push(span);
+            continue;
+        }
+        if span.start < from {
+            result.push(LineSpan { end: from, ..span });
+        }
+        if span.end > to {
+            result.push(LineSpan { start: to, ..span });
+        }
+    }
     *spans = result;
 }
 
@@ -575,6 +682,142 @@ mod tests {
         assert!(take_new_styles(runtime.lua()).is_empty());
     }
 
+    // ── TS-7: injection layer highlighting ───────────────────────────────
+
+    /// Attach `language` to a fresh buffer in the same VM and return its
+    /// line-0 spans — used to read a reference style (e.g. rust's keyword id)
+    /// the interner shares VM-wide with an injected layer of the same language.
+    fn attach_and_spans(
+        runtime: &LuaRuntime,
+        text: &str,
+        language: &str,
+        line: usize,
+    ) -> Vec<LineSpan> {
+        let id = {
+            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+            editor.create_buffer_from_text(text)
+        };
+        runtime
+            .lua()
+            .globals()
+            .set("ref_buf", BufferHandle::new(id))
+            .unwrap();
+        runtime
+            .exec(&format!(r#"ref_buf:set_language({language:?})"#))
+            .unwrap();
+        let damage = take_buffer_damage(runtime, id);
+        refresh(runtime.lua(), id, &damage);
+        line_spans(runtime.lua(), id, &[line]).unwrap()[&line].clone()
+    }
+
+    #[tokio::test]
+    async fn a_fenced_code_layer_paints_the_keyword_style() {
+        // Line 0: ```rust   Line 1: fn main() {}   Line 2: ```
+        let (runtime, id) = setup("```rust\nfn main() {}\n```\n");
+        runtime.exec(r#"buf:set_language("markdown")"#).unwrap();
+        let damage = take_buffer_damage(&runtime, id);
+        refresh(runtime.lua(), id, &damage);
+
+        let spans = line_spans(runtime.lua(), id, &[1]).unwrap();
+        let line1 = &spans[&1];
+        assert!(
+            !line1.is_empty(),
+            "the fence interior must carry layer spans over the root's @none: {line1:?}"
+        );
+        let fn_kw = line1
+            .iter()
+            .find(|s| s.start == 0 && s.end == 2)
+            .expect("`fn` keyword span at bytes 0..2 inside the fence");
+        let name = line1
+            .iter()
+            .find(|s| s.start == 3 && s.end == 7)
+            .expect("`main` span at bytes 3..7 inside the fence");
+        assert_ne!(fn_kw.style, name.style, "keyword and function differ");
+
+        // The layer's `fn` shares the VM-wide keyword style with a real rust
+        // buffer — proof the injected layer resolves the same theme policy.
+        let rust = attach_and_spans(&runtime, "fn other() {}\n", "rust", 0);
+        let rust_kw = rust
+            .iter()
+            .find(|s| s.start == 0 && s.end == 2)
+            .expect("rust `fn` keyword span");
+        assert_eq!(
+            fn_kw.style, rust_kw.style,
+            "fenced rust must paint the same keyword style as a rust buffer"
+        );
+    }
+
+    #[tokio::test]
+    async fn inline_emphasis_gets_the_italic_style() {
+        // `*word*` is bytes 5..11; the word itself is 6..10.
+        let (runtime, id) = setup("text *word* end\n");
+        runtime.exec(r#"buf:set_language("markdown")"#).unwrap();
+        let damage = take_buffer_damage(&runtime, id);
+        refresh(runtime.lua(), id, &damage);
+        let spans = line_spans(runtime.lua(), id, &[0]).unwrap();
+
+        let italic: HashSet<u32> = take_new_styles(runtime.lua())
+            .iter()
+            .filter(|(_, def)| def.italic)
+            .map(|(sid, _)| *sid)
+            .collect();
+        assert!(
+            !italic.is_empty(),
+            "the theme should intern an italic style"
+        );
+        assert!(
+            spans[&0]
+                .iter()
+                .any(|s| s.start < 10 && s.end > 6 && italic.contains(&s.style)),
+            "the emphasized word should be italic via the inline layer: {:?}",
+            spans[&0]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_fence_language_leaves_its_interior_unstyled() {
+        // Line 1 `+[-]` sits in a ```brainfuck fence with no grammar: no layer
+        // spawns and the root captures the content as @none, so it stays bare.
+        let (runtime, id) = setup("```brainfuck\n+[-]\n```\n");
+        runtime.exec(r#"buf:set_language("markdown")"#).unwrap();
+        let damage = take_buffer_damage(&runtime, id);
+        refresh(runtime.lua(), id, &damage);
+        let spans = line_spans(runtime.lua(), id, &[1]).unwrap();
+        assert!(
+            spans[&1].is_empty(),
+            "unknown-language fence interior must stay unstyled: {:?}",
+            spans[&1]
+        );
+    }
+
+    #[tokio::test]
+    async fn typing_inside_a_fence_restyles_that_line() {
+        let (runtime, id) = setup("```rust\nfn main() {}\n```\n");
+        runtime.exec(r#"buf:set_language("markdown")"#).unwrap();
+        let damage = take_buffer_damage(&runtime, id);
+        refresh(runtime.lua(), id, &damage);
+        let before = line_spans(runtime.lua(), id, &[1]).unwrap()[&1].clone();
+        assert!(!before.iter().any(|s| s.start == 0 && s.end == 3));
+
+        // Prepend `pub ` inside the fence: `fn` shifts right and a new `pub`
+        // keyword span appears once the layer reparses and the line recomputes.
+        let at = {
+            let editor = runtime.lua().app_data_ref::<Editor>().unwrap();
+            editor.buffer(id).unwrap().text().find("fn main").unwrap()
+        };
+        runtime
+            .exec(&format!(r#"buf:insert({at}, "pub ")"#))
+            .unwrap();
+        let damage = take_buffer_damage(&runtime, id);
+        refresh(runtime.lua(), id, &damage);
+        let after = line_spans(runtime.lua(), id, &[1]).unwrap();
+        assert!(
+            after[&1].iter().any(|s| s.start == 0 && s.end == 3),
+            "the `pub` keyword should be styled after typing inside the fence: {:?}",
+            after[&1]
+        );
+    }
+
     #[test]
     fn paint_splits_overlapped_spans_and_later_wins() {
         let mut spans = vec![span(0, 10, 1)];
@@ -614,38 +857,15 @@ mod tests {
         assert_eq!(registry.pending.len(), 1);
     }
 
-    /// Manual measurement hook (the `:bench` of the highlight path):
-    /// decomposes the large-buffer render path into sync / invalidation /
-    /// span-query phases. Grounds the background-highlighting decision
-    /// (`docs/treesitter.md` §6.5) and re-verifies layer costs when
-    /// injections land (TS-7). Run:
-    /// `cargo test -p iota-lua --release measure_highlight_phases -- --ignored --nocapture`
+    /// One measurement pass for [`measure_highlight_phases`]: per-keystroke
+    /// sync / invalidation / span-query p50s plus the bulk 40-line repaint,
+    /// on `source` attached as `language`.
     #[allow(clippy::print_stdout)]
-    #[tokio::test]
-    #[ignore]
-    async fn measure_highlight_phases() {
-        let unit = r#"
-/// Frobnicates the widget registry against the damage plan.
-pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span>, Error> {
-    let mut spans = Vec::with_capacity(plan.len());
-    for (line, entry) in plan.iter().enumerate() {
-        match entry.kind {
-            Kind::Insert { at, ref text } => {
-                registry.apply(at, text)?;
-                spans.push(Span { line, from: at, to: at + text.len() });
-            }
-            Kind::Delete { range } => registry.remove(range.clone()),
-        }
-    }
-    Ok(spans)
-}
-"#;
-        let mut source = String::new();
-        while source.len() < 200 * 1024 {
-            source.push_str(unit);
-        }
-        let (runtime, id) = setup(&source);
-        runtime.exec(r#"buf:set_language("rust")"#).unwrap();
+    async fn measure_source(label: &str, language: &str, source: &str) {
+        let (runtime, id) = setup(source);
+        runtime
+            .exec(&format!(r#"buf:set_language("{language}")"#))
+            .unwrap();
         let damage = take_buffer_damage(&runtime, id);
         refresh(runtime.lua(), id, &damage);
         let _ = line_spans(runtime.lua(), id, &(0..40).collect::<Vec<_>>());
@@ -694,7 +914,9 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         let mut bulk_us = Vec::new();
         for _ in 0..50 {
             runtime.exec(r#"buf:set_language(nil)"#).unwrap();
-            runtime.exec(r#"buf:set_language("rust")"#).unwrap();
+            runtime
+                .exec(&format!(r#"buf:set_language("{language}")"#))
+                .unwrap();
             let damage = take_buffer_damage(&runtime, id);
             refresh(runtime.lua(), id, &damage);
             let viewport: Vec<usize> = (0..40).collect();
@@ -708,15 +930,67 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
             v[v.len() / 2]
         };
         println!(
-            "keystroke phases on {} KiB rust: sync p50={}us  refresh p50={}us  line_spans p50={}us",
+            "keystroke phases on {} KiB {label}: sync p50={}us  refresh p50={}us  line_spans p50={}us",
             source.len() / 1024,
             p50(&mut sync_us),
             p50(&mut refresh_us),
             p50(&mut spans_us),
         );
         println!(
-            "bulk 40-line viewport spans after full invalidation: p50={}us",
+            "bulk 40-line viewport spans after full invalidation ({label}): p50={}us",
             p50(&mut bulk_us),
         );
+    }
+
+    /// Manual measurement hook (the `:bench` of the highlight path):
+    /// decomposes the large-buffer render path into sync / invalidation /
+    /// span-query phases, on plain rust and on fence-heavy markdown (the
+    /// TS-7 layer costs — inline layer over every paragraph, a rust layer
+    /// over the fences, whole-tree injection discovery per reparse). Grounds
+    /// the background-highlighting decision (`docs/treesitter.md` §6.5). Run:
+    /// `cargo test -p iota-lua --release measure_highlight_phases -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn measure_highlight_phases() {
+        let rust_unit = r#"
+/// Frobnicates the widget registry against the damage plan.
+pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span>, Error> {
+    let mut spans = Vec::with_capacity(plan.len());
+    for (line, entry) in plan.iter().enumerate() {
+        match entry.kind {
+            Kind::Insert { at, ref text } => {
+                registry.apply(at, text)?;
+                spans.push(Span { line, from: at, to: at + text.len() });
+            }
+            Kind::Delete { range } => registry.remove(range.clone()),
+        }
+    }
+    Ok(spans)
+}
+"#;
+        let md_unit = "\
+## Frobnication, *explained* with `care`
+
+The widget registry applies each **damage plan** entry in order; see the
+[reference](https://example.invalid/frob) for the full contract.
+
+```rust
+pub fn frobnicate(registry: &mut Registry) -> Result<(), Error> {
+    registry.apply()?;
+    Ok(())
+}
+```
+
+";
+        let mut rust_source = String::new();
+        while rust_source.len() < 200 * 1024 {
+            rust_source.push_str(rust_unit);
+        }
+        let mut md_source = String::new();
+        while md_source.len() < 200 * 1024 {
+            md_source.push_str(md_unit);
+        }
+        measure_source("rust", "rust", &rust_source).await;
+        measure_source("fenced markdown", "markdown", &md_source).await;
     }
 }

@@ -496,3 +496,60 @@ tree consistent with the buffer (spans never reference out-of-range
 bytes); the §6.5 harness re-measured on a fence-heavy markdown buffer
 (the per-line query work now multiplies by intersecting layers); live
 smoke: this repo's README with a fenced example, fence interior painted.
+
+### 11.3 As-built (TS-7, 2026-07-10)
+
+Landed — after the §6.5 harness caught the design's performance model being
+wrong by two orders of magnitude, in-slice. The record, because the *how*
+matters more than the *what* here:
+
+- **First implementation (faithful to TS7-1/2/4)**: one tree per injected
+  language over `set_included_ranges`, whole-tree discovery per reparse.
+  Functionally green — every span test passed — and the harness measured
+  **144 ms per keystroke** on 200 KiB of fenced markdown. The decomposition:
+  the `markdown_inline` layer's seeded reparse over its 1384 included
+  ranges cost 116 ms, whole-tree discovery 24 ms. The decisive experiment:
+  a *pure-shift* reparse (correctly spliced seed tree, arithmetically
+  shifted ranges, content untouched) cost the same ~103 ms — **tree-sitter's
+  incremental reuse fails entirely for multi-range single-tree layers**,
+  so the one-tree-per-language economy is intrinsically O(document) per
+  keystroke. A fresh parse of one region measures 29 µs.
+- **TS7-1 amended — per-region trees**: a `Layer` now holds
+  `regions: Vec<Region>` (one small unseeded tree per injected region;
+  29 µs parses, seeds can't survive membership changes anyway). The public
+  surface is unchanged (`ranges()` mirrors, `captures` merges per
+  intersecting region in start-byte order).
+- **TS7-2 amended — discovery scoped to the changed window** on the
+  keystroke path (`QueryCursor::set_byte_range` over root changed_ranges ∪
+  edit spans); whole-tree discovery only at attach/overflow/catch-up.
+- **TS7-4 amended — incremental region maintenance**: edit-touched regions
+  drop and rebuild from in-window discovery; untouched regions get
+  `Tree::edit` splices plus pure-arithmetic range shifting (no rope
+  queries — those alone cost 800 µs/keystroke). Guards the tests forced:
+  window-discovered ranges supersede overlapping stale kept regions (an
+  out-of-window edit can reshape a fence's extent), boundary duplicates
+  dedupe, untouched in-window regions not re-found are retained (never
+  unstyle live text). A `#[cfg(test)]` reparse counter pins the shape: a
+  prose edit reparses zero fence regions.
+- **Result**: reconcile is **326 µs** (under the plain-rust sync p50). The
+  fenced-markdown keystroke sync p50 is **~2 ms**, of which ~1.3 ms is the
+  **root markdown block grammar's own incremental reparse** — a cost that
+  arrived with TS-6's grammar, exists without any injections, is a
+  property of tree-sitter-md's external scanner, and scales linearly
+  (≈0.3 ms at a realistic 30 KiB doc — in budget; the 200 KiB stress case
+  exceeds it ~2×). The §6.5 deferred-`changed_ranges` contingency is the
+  named lever if large-markdown editing ever matters; the injections
+  machinery is no longer the term that scales.
+- `@none` gained nvim-style clear-paint semantics (a necessary render fix:
+  the block grammar double-captures fences as `@text.literal` + `@none`,
+  so without clearing, the outer literal leaked onto fence interiors and
+  unknown-language fences rendered green instead of plain).
+- Inline-layer vocabulary curated like TS-6: `text.emphasis → emphasis`
+  (italic), `text.strong → strong` (bold), the rest riding existing groups;
+  pinned in the coverage-guard test.
+- Live smoke: heading bold-red with italic emphasis, `raw`/strong inline
+  styles, fence markers gray with the info string styled, and `pub fn`
+  inside a rust fence painted in keyword purple by the fence layer —
+  root, inline layer, and fence layer all painting in one screen.
+- 772 workspace tests (15 new across the slice); the harness now runs both
+  sources permanently.

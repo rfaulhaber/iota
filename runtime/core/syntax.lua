@@ -53,6 +53,12 @@ iota.syntax.capture_groups = {
   ["text.reference"] = "link",
   ["text.title"] = "heading",
   ["text.uri"] = "link",
+  -- markdown_inline vocabulary (TS-7): the injected inline layer captures
+  -- emphasis/strong over paragraph interiors. `text.literal` (code spans),
+  -- `text.uri`/`text.reference` (links) reuse the block entries above, and the
+  -- inline `punctuation.delimiter`/`string.escape` ride the dotted fallback.
+  ["text.emphasis"] = "emphasis",
+  ["text.strong"] = "strong",
   type = "type",
   variable = "variable",
 }
@@ -81,6 +87,7 @@ iota.syntax.theme = {
   attribute   = { fg = "#d19a66" },
   comment     = { fg = "#5c6370", italic = true },
   constant    = { fg = "#d19a66" },
+  emphasis    = { italic = true },
   ["function"]= { fg = "#61afef" },
   heading     = { fg = "#e06c75", bold = true },
   keyword     = { fg = "#c678dd" },
@@ -92,6 +99,7 @@ iota.syntax.theme = {
   punctuation = { fg = "#848b98" },
   raw         = { fg = "#98c379" },
   string      = { fg = "#98c379" },
+  strong      = { bold = true },
   type        = { fg = "#e5c07b" },
   variable    = { fg = "#e06c75" },
 }
