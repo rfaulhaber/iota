@@ -7,6 +7,9 @@ edition = "2024"
 name = "iota"
 path = "main.rs"
 
+[lib]
+path = "lib.rs"
+
 [workspace]
 members = [
     "crates/*",
@@ -24,6 +27,8 @@ iota-tui = { path = "crates/iota-tui" }
 env_logger.workspace = true
 fs-err.workspace = true
 log.workspace = true
+clap = { version = "4.6.1", features = ["derive"] }
+camino.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

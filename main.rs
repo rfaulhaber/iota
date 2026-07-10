@@ -16,33 +16,27 @@
 use std::io;
 use std::thread;
 
+use camino::Utf8PathBuf;
+use clap::Parser;
+
 use iota_client::Client;
 use iota_protocol::in_process;
 use iota_server::Server;
 
-enum Mode {
-    InProcess,
-    Daemon,
-    Connect,
-}
+use iota::{Args, Mode};
 
 fn main() {
     env_logger::init();
 
-    let mut mode = Mode::InProcess;
-    let mut debug = false;
-    let mut mirror = false;
-    let mut file: Option<String> = None;
-    for arg in std::env::args().skip(1) {
-        match arg.as_str() {
-            "--debug" => debug = true,
-            "--daemon" => mode = Mode::Daemon,
-            "--connect" => mode = Mode::Connect,
-            "--mirror" => mirror = true,
-            other if !other.starts_with('-') && file.is_none() => file = Some(other.to_owned()),
-            _ => {}
-        }
-    }
+    let args = Args::parse();
+
+    let Args {
+        debug,
+        mode,
+        file,
+        mirror,
+        ..
+    } = args;
 
     match mode {
         Mode::InProcess => run_in_process(debug, file),
@@ -52,7 +46,7 @@ fn main() {
 }
 
 /// The default: server and client in one process over the in-process transport.
-fn run_in_process(debug: bool, file: Option<String>) {
+fn run_in_process(debug: bool, file: Option<Utf8PathBuf>) {
     let (client_transport, server_transport) = in_process();
 
     let server = thread::spawn(move || {
@@ -101,7 +95,7 @@ fn run_daemon() {
 /// `--connect`: run the client half against a daemon over the socket. With
 /// `--mirror`, attach to the session's shared primary view (F-3) instead of
 /// opening an independent one.
-fn run_connect(debug: bool, mirror: bool, file: Option<String>) {
+fn run_connect(debug: bool, mirror: bool, file: Option<Utf8PathBuf>) {
     let socket = socket_path();
     let transport = match iota_protocol::connect(&socket) {
         Ok(transport) => transport,
@@ -155,12 +149,12 @@ fn build_server() -> Option<Server> {
 }
 
 /// Open the requested file, then run the chosen client to completion.
-fn run_client(mut client: Client, debug: bool, file: Option<String>) {
+fn run_client(mut client: Client, debug: bool, file: Option<Utf8PathBuf>) {
     // Open the requested file before the first paint (one render per input, so
     // tick to fold the load into the cache). A load error surfaces in the
     // message area; the editor still opens on an empty buffer.
     if let Some(file) = file {
-        let _ = client.execute_command("edit", vec![file]);
+        let _ = client.execute_command("edit", vec![file.to_string()]);
         let _ = client.tick();
     }
 
