@@ -373,16 +373,31 @@ closes, same as TS-3's highlight gap.
 | **TS-3** ✓ | Per-line span tables versioned by buffer version; damage-driven recompute; protocol styled-span extension; debug client ANSI render. | Span table matches damage; golden-message additions; visible highlighting. |
 | **TS-4** ✓ | Retained node handles (epoch+version-checked, §7); neutral structural-object toolbox; vim `]f`/`[f` motions + `af`/`if` text objects. | E_STALE on stale/detached/re-attached handle use; motion/text-object integration tests through the key pipeline; live `]f` + `dif` smoke. |
 | **TS-5** ✓ | Indent engine (§8): bundled indents queries; Lua `indent_at`/`reindent_line`; `indent-line` / `newline-and-indent` / `describe-indent`; base `<cr>` auto-indent. | Indent tests per language through the key pipeline; `<cr>` auto-indent + no-language fallback; unbalanced-tree typing flow; live smoke. |
+| **TS-6** | Grammar growth: markdown (block), toml, json — registry + highlights + capture-map/theme coverage; the grammarless markdown mode gains its grammar; toml/json language modes. | Registry/query-compile tests iterate every bundled language; per-grammar capture→group smoke; detection tests; live smoke on this repo's own `Cargo.toml`/`README.md`. |
+
+### 9.1 TS-6 design: grammar growth (2026-07-10)
+
+| # | Decision | Rationale |
+|---|----------|-----------|
+| TS6-1 | Grammars added: **markdown** (`tree-sitter-md` 0.5, **block grammar only**), **toml** (`tree-sitter-toml-ng` 0.7), **json** (`tree-sitter-json` 0.24). Python and friends wait for demand. | Dogfood-driven: this repo is .rs/.lua/.md/.toml. `tree-sitter-md` splits block/inline by design — the inline grammar *is* an injection layer and waits for TS-7, so markdown highlights headings, fences, lists, and block structure now, and code-fence interiors light up when injections land. json is a near-trivial grammar that keeps the registry's smallest-case honest. All three resolve against tree-sitter 0.25 (verified by dry-run). |
+| TS6-2 | The registry stays a match statement (5 entries). | A table/macro pays for itself around ten languages; revisit then, with dynamic loading (§10). |
+| TS6-3 | Capture coverage is curated per grammar: each bundled highlights query's actual capture names are enumerated (a test does this — coverage is checked, not guessed), and `runtime/core/syntax.lua`'s `capture_groups` + `theme` gain the missing groups (markdown's `markup.*`/`punctuation.special` vocabulary in particular). `group_for`'s dotted-segment fallback stays the safety net; an unthemed capture still degrades to default styling, never errors (TS-3 rule). | The two shipped grammars already exposed vocabulary drift (upstream vs nvim naming); three more grammars triple it. Enumerate-and-cover beats discovering gaps one unstyled token at a time. |
+| TS6-4 | The E-3 **markdown mode gains its grammar**: enter/exit become `set_language("markdown")`/`(nil)` like every `language_mode`, and its settings + `<tab>` keybinding payload stay — it remains the bundled example of a multi-feature mode. `toml`/`json` become plain `language_mode` entries (`.toml`; `.json`). | The mode was written grammarless because no grammar existed ("markdown waits" — that wait ends). Keeping its extra payload preserves the framework demonstration the E-slices built it for. |
+| TS6-5 | No indents queries for the new three (the `Option` registry already models that); markdown/json indentation flows through the no-language fallback. | Indents queries are hand-written (IN-4) and none of these languages has block-indent conventions worth the authoring cost today; a toml/json `indents.scm` is a welcome follow-up if editing them ever chafes. |
 
 ## 10. Open decisions / deferred
 
 - **Language modes / detection** (extension → language, automatic attach):
   needs the Phase 3 hook layer; until then attachment stays explicit via
   `set-language`. This is the deferred half of the original TS-5 line item.
+  *(Landed via the E-slices: the mode framework (`runtime/core/mode.lua`)
+  detects by extension/shebang on `buffer-open` and the bundled language
+  modes attach grammars — see `docs/hooks-modes-settings.md`.)*
 - **Injections** (markdown → code fences, etc.): tree-sitter's injection
   queries imply multiple trees per buffer. Deferred to TS-5+; the
   `Syntax`-per-buffer model generalizes to a small forest keyed by injection
-  range without changing the buffer-side seam.
+  range without changing the buffer-side seam. *(Next up as TS-7 once TS-6
+  ships the markdown grammar whose block/inline split is built for it.)*
 - **Parse cancellation/budget**: irrelevant while sync is synchronous;
   becomes the progress-callback + cancellation-token pattern (CLAUDE.md
   handoff rules) when parsing moves to the background domain.
