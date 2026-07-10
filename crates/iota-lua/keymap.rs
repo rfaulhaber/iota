@@ -144,8 +144,10 @@ struct Pending {
     /// Set when the sequence is an incomplete prefix awaiting disambiguation.
     deadline: Option<Instant>,
     /// The connection that armed this sequence (G3-2). Recorded alongside the
-    /// deadline so a command dispatched by [`fire_due`](InputRouter::fire_due) on
-    /// timeout carries the same `ctx.client` the live keystroke would have.
+    /// deadline so a command dispatched by
+    /// [`fire_next_due`](InputRouter::fire_next_due) on timeout carries the same
+    /// `ctx.client` the live keystroke would have, and so the server can drain
+    /// that firing's effects as this connection's segment (AL1-4).
     client: u64,
 }
 
@@ -434,25 +436,28 @@ impl InputRouter {
         self.pending.values().filter_map(|p| p.deadline).min()
     }
 
-    /// Resolve every pending sequence whose timeout has passed as of `now`.
-    /// Returns `true` if anything fired (so the caller can re-render).
-    pub fn fire_due(
+    /// Fire the single earliest-due pending sequence as of `now`, returning the
+    /// connection that armed it. `None` when nothing is due. Firing exactly one
+    /// per call lets the server drain that firing's effects as its own attributed
+    /// segment (AL1-4) before firing the next; the caller loops until it gets
+    /// `None`, draining between calls.
+    pub fn fire_next_due(
         &mut self,
         lua: &Lua,
         dispatcher: &mut Dispatcher,
         now: Instant,
-    ) -> mlua::Result<bool> {
-        let due: Vec<ViewId> = self
+    ) -> mlua::Result<Option<u64>> {
+        let next = self
             .pending
             .iter()
             .filter(|(_, p)| p.deadline.is_some_and(|d| d <= now))
-            .map(|(&view, _)| view)
-            .collect();
-        let fired = !due.is_empty();
-        for view in due {
-            self.resolve_on_timeout(lua, dispatcher, view)?;
-        }
-        Ok(fired)
+            .min_by_key(|(_, p)| p.deadline)
+            .map(|(&view, p)| (view, p.client));
+        let Some((view, client)) = next else {
+            return Ok(None);
+        };
+        self.resolve_on_timeout(lua, dispatcher, view)?;
+        Ok(Some(client))
     }
 
     /// On timeout, re-walk the pending sequence as final: dispatch the complete
@@ -1282,9 +1287,9 @@ mod tests {
 
         // Fire the timeout: `g` alone resolves to nothing (flush to no-op).
         let fired = r
-            .fire_due(rt.lua(), &mut d, deadline + Duration::from_millis(1))
+            .fire_next_due(rt.lua(), &mut d, deadline + Duration::from_millis(1))
             .unwrap();
-        assert!(fired);
+        assert!(fired.is_some());
         assert!(!r.has_pending(v));
         assert!(rt.eval::<Option<String>>("FIRED").unwrap().is_none());
     }
@@ -1335,7 +1340,7 @@ mod tests {
         set_state(&rt, v, "op");
         key(&mut r, &rt, &mut d, v, "d");
         let deadline = r.next_deadline().unwrap();
-        r.fire_due(rt.lua(), &mut d, deadline + Duration::from_millis(1))
+        r.fire_next_due(rt.lua(), &mut d, deadline + Duration::from_millis(1))
             .unwrap();
         assert_eq!(rt.eval::<String>("FIRED").unwrap(), "d");
         assert!(!r.has_pending(v));
@@ -5051,11 +5056,63 @@ mod tests {
         set_state(&rt, v, "navc");
         r.feed_key(rt.lua(), &mut d, 42, v, "g", None).unwrap();
         let deadline = r.next_deadline().unwrap();
-        assert!(
-            r.fire_due(rt.lua(), &mut d, deadline + Duration::from_millis(1))
-                .unwrap()
+        assert_eq!(
+            r.fire_next_due(rt.lua(), &mut d, deadline + Duration::from_millis(1))
+                .unwrap(),
+            Some(42),
         );
         assert_eq!(rt.eval::<u64>("SEEN_CLIENT").unwrap(), 42);
+    }
+
+    #[tokio::test]
+    async fn fire_next_due_fires_one_pending_and_reports_its_client() {
+        let (rt, mut d, mut r, v1) = setup();
+        let v2 = {
+            let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+            let buffer = editor.view(v1).unwrap().buffer_id();
+            editor.open_view(buffer).unwrap()
+        };
+        // `g` both runs and prefixes `gg`, so a bare `g` arms the ambiguity
+        // timeout on each view under a distinct arming client.
+        runtime_define(
+            &rt,
+            r#"iota.state.define("navc", {
+                 fallback = function(_ctx) end,
+                 keymaps = {
+                   ["g"] = {
+                     run = function(ctx) SEEN = (SEEN or 0) + 1 end,
+                     ["g"] = { run = function() end },
+                   },
+                 },
+               })"#,
+        );
+        set_state(&rt, v1, "navc");
+        set_state(&rt, v2, "navc");
+        r.feed_key(rt.lua(), &mut d, 1, v1, "g", None).unwrap();
+        r.feed_key(rt.lua(), &mut d, 2, v2, "g", None).unwrap();
+
+        // Nothing is due until the deadline passes.
+        assert!(
+            r.fire_next_due(rt.lua(), &mut d, Instant::now())
+                .unwrap()
+                .is_none()
+        );
+
+        // Both are due; each call fires exactly one, earliest deadline first.
+        let now = r.next_deadline().unwrap() + Duration::from_millis(50);
+        assert_eq!(
+            r.fire_next_due(rt.lua(), &mut d, now).unwrap(),
+            Some(1),
+            "the earlier-armed view fires first, under its own client"
+        );
+        assert_eq!(
+            u8::from(r.has_pending(v1)) + u8::from(r.has_pending(v2)),
+            1,
+            "exactly one pending fired"
+        );
+        assert_eq!(r.fire_next_due(rt.lua(), &mut d, now).unwrap(), Some(2));
+        assert!(r.fire_next_due(rt.lua(), &mut d, now).unwrap().is_none());
+        assert_eq!(rt.eval::<u32>("SEEN").unwrap(), 2);
     }
 
     // ── Slice G-4: mouse click-to-caret ───────────────────────────────

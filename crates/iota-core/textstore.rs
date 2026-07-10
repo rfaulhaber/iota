@@ -61,6 +61,14 @@ pub trait TextStore: Debug + Send + Sync {
     /// own chunk granularity (a rope returns its leaves); consumers must only
     /// assume chunks tile the text in order.
     fn chunk_at_byte(&self, byte: usize) -> (&str, usize);
+
+    /// A cheap snapshot of the store's current contents: a structural clone,
+    /// not a byte copy. This is the primitive background parsing hands to
+    /// another thread (`docs/async-loop.md` AL1-6) — the snapshot and the
+    /// live store diverge independently from the moment this returns, and a
+    /// future CRDT-backed store must satisfy that cheaply too (§2.2,
+    /// decision #10).
+    fn clone_box(&self) -> Box<dyn TextStore>;
 }
 
 /// A [`TextStore`] backed by a [`ropey::Rope`].
@@ -137,6 +145,10 @@ impl TextStore for RopeyStore {
         let (chunk, start, _, _) = self.rope.chunk_at_byte(byte);
         (chunk, start)
     }
+
+    fn clone_box(&self) -> Box<dyn TextStore> {
+        Box::new(self.clone())
+    }
 }
 
 /// Byte length of a line slice excluding a trailing `\n` or `\r\n`.
@@ -150,4 +162,22 @@ fn strip_line_ending_byte_len(line: RopeSlice<'_>) -> usize {
         }
     }
     len
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clone_box_is_isolated_from_later_mutation_of_the_original() {
+        let mut store: Box<dyn TextStore> = Box::new(RopeyStore::from_text("hello world"));
+        let snapshot = store.clone_box();
+
+        store.insert(5, ", there");
+        store.remove(0..2);
+
+        assert_eq!(snapshot.slice(0..snapshot.len_bytes()), "hello world");
+        assert_eq!(store.slice(0..store.len_bytes()), "llo, there world");
+    }
 }

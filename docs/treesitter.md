@@ -99,6 +99,22 @@ off-thread changes its call site, not its callers.
 Highlighting (TS-3) adds the one consumer where stale-but-fast beats
 current-but-blocking; that is where the last-good-tree render rule lands.
 
+**As-built (2026-07-10, Slice AL-1 — `docs/async-loop.md` AL1-6/7):** the
+expensive case moved to the background exactly along this seam. An attach on
+a buffer over `SYNC_PARSE_MAX` (64 KiB — the rust grammar measures ~4–5
+MB/s, so this is ~15 ms inline, the tolerable ceiling for an explicit
+command) snapshots the store (`TextStore::clone_box`), parses on the
+scheduler (`parse_snapshot`), and installs on the main thread via
+generation-stamped `Syntax::from_background` + `catch_up` over the edit log
+accumulated since the snapshot; a `catch_up` overflow respawns from a fresh
+snapshot. While pending, the buffer reads as detached — queries return their
+detached shapes, highlighting renders unstyled (the `line_spans` version
+guard, unchanged, is the "last good tree" rule in its degenerate no-tree
+form). Under-threshold attaches, incremental keystroke `sync`, and the
+overflow full reparse stay inline as this section describes; the four Lua
+query methods still sync-on-access — a command that demands syntax pays for
+the tree it asks for.
+
 ## 5. Lua surface
 
 Per the boundary conventions (DESIGN §9): opaque handles, bulk results,

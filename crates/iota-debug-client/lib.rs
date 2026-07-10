@@ -64,6 +64,13 @@ pub fn run<R: BufRead + 'static, W: Write + 'static>(
                 continue;
             }
             Action::Refresh => {
+                // The server pushes unsolicited state while the REPL idles at
+                // its prompt (a demoted command resuming, a background parse
+                // installing — docs/async-loop.md AL1-2): apply whatever has
+                // arrived so the reprint shows the present, not the past.
+                if client.drain().is_err() {
+                    break;
+                }
                 render(client, &mut *output.borrow_mut())?;
                 continue;
             }
@@ -181,7 +188,11 @@ pub fn run<R: BufRead + 'static, W: Write + 'static>(
 
         // Everything above this point that reached the server is answered with
         // at least a re-render; block for it so the screen reflects the result.
-        if client.tick().is_err() {
+        // Then settle: background completions may have pushed renders while
+        // the REPL idled (docs/async-loop.md AL1-2), and `tick` returns on the
+        // *first* render in the queue — drain the rest so the print below is
+        // the latest state, not a stale intermediate.
+        if client.tick().is_err() || client.drain().is_err() {
             break;
         }
         if !client.is_running() {

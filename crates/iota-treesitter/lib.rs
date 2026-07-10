@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use iota_core::buffer::Buffer;
 use iota_core::syntax::{EditPoint, SyntaxDrain, SyntaxEdit};
+use iota_core::textstore::TextStore;
 use thiserror::Error;
 use tree_sitter::{
     InputEdit, Language, Parser, Point, Query, QueryCursor, StreamingIterator as _, TextProvider,
@@ -188,6 +189,18 @@ static NEXT_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// it with [`Syntax::epoch`] and the buffer version to enforce that.
 pub type NodePath = Vec<usize>;
 
+/// The result of [`Syntax::catch_up`] (`docs/async-loop.md` AL1-7's install
+/// step).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatchUp {
+    /// The tree now reflects the buffer's current version.
+    Done,
+    /// The edit log accumulated since the snapshot overflowed; the tree and
+    /// version are left untouched (stale). The caller must respawn a
+    /// background parse from a fresh snapshot rather than catch up in place.
+    Overflowed,
+}
+
 /// Per-buffer syntax state: parser, current tree, and the buffer version the
 /// tree reflects. Consumers reach a current tree only through
 /// [`sync`](Syntax::sync), so a tree never answers questions about text that
@@ -232,6 +245,23 @@ impl Syntax {
         })
     }
 
+    /// Assemble a [`Syntax`] from a completed background parse
+    /// (`docs/async-loop.md` AL1-6/7): a fresh epoch, and `changed_all =
+    /// true` since the consumer full-repaints on attach regardless — there
+    /// is no prior render to compute incremental damage against, so
+    /// per-range bookkeeping here would be pointless.
+    pub fn from_background(name: &str, parser: Parser, tree: Tree, version: u64) -> Syntax {
+        Syntax {
+            name: name.to_owned(),
+            parser,
+            tree,
+            version,
+            epoch: NEXT_EPOCH.fetch_add(1, Ordering::Relaxed),
+            changed: Vec::new(),
+            changed_all: true,
+        }
+    }
+
     /// Bring the tree up to the buffer's current version: drain the edit log,
     /// splice the edits into the old tree, and reparse incrementally (or from
     /// scratch when the log overflowed). No-op when already current.
@@ -268,6 +298,48 @@ impl Syntax {
         }
         self.version = buffer.version();
         Ok(())
+    }
+
+    /// Bring a background-assembled tree (`docs/async-loop.md` AL1-7's
+    /// install step) up to the buffer's current version by replaying the
+    /// edit log accumulated since the snapshot was taken. The log must
+    /// contain *exactly* the edits applied since the snapshot — draining and
+    /// discarding any earlier history at snapshot time is the caller's job
+    /// (the background analogue of [`new`](Self::new)'s discard-then-parse
+    /// ordering).
+    ///
+    /// A no-op returning `Done` when the tree is already current — unlike
+    /// [`sync`](Self::sync), this does *not* drain the log in that case:
+    /// nothing here consumed it, so a version-equal caller has nothing to
+    /// reconcile and the log stays intact for whoever drains it next.
+    /// Otherwise: on [`SyntaxDrain::Edits`], replay each edit into the tree
+    /// and reparse incrementally once (same as [`sync`](Self::sync)'s edits
+    /// branch), always setting `changed_all` instead of computing changed
+    /// ranges — install always full-repaints, so per-range bookkeeping is
+    /// skipped — then stamp the version and return `Done`. On
+    /// [`SyntaxDrain::Overflowed`] (or the practically-unreachable case
+    /// where the reparse itself fails), the tree and version are left
+    /// untouched — stale — and [`CatchUp::Overflowed`] is returned; the
+    /// caller respawns a background parse from a fresh snapshot rather than
+    /// catching up in place.
+    pub fn catch_up(&mut self, buffer: &mut Buffer) -> CatchUp {
+        if self.version == buffer.version() {
+            return CatchUp::Done;
+        }
+        let SyntaxDrain::Edits(edits) = buffer.take_syntax_edits() else {
+            return CatchUp::Overflowed;
+        };
+        for edit in &edits {
+            self.tree.edit(&input_edit(edit));
+        }
+        let Ok(new) = parse(&mut self.parser, buffer, Some(&self.tree)) else {
+            return CatchUp::Overflowed;
+        };
+        self.tree = new;
+        self.changed.clear();
+        self.changed_all = true;
+        self.version = buffer.version();
+        CatchUp::Done
     }
 
     /// Drain the lines whose syntactic structure changed since the last
@@ -551,19 +623,59 @@ fn input_edit(e: &SyntaxEdit) -> InputEdit {
     }
 }
 
-/// Parse `buffer` (incrementally when `old` is given), streaming text through
-/// the store's chunks — no full-text materialization.
-fn parse(parser: &mut Parser, buffer: &Buffer, old: Option<&Tree>) -> Result<Tree, Error> {
+/// A source the incremental parser can stream chunks from: either a
+/// [`Buffer`] (interactive [`sync`](Syntax::sync)) or a bare [`TextStore`]
+/// snapshot (background parsing, `docs/async-loop.md` AL1-6) — one streaming
+/// implementation serves both.
+trait ChunkSource {
+    fn chunk_at_byte(&self, byte: usize) -> (&str, usize);
+}
+
+impl ChunkSource for Buffer {
+    fn chunk_at_byte(&self, byte: usize) -> (&str, usize) {
+        Buffer::chunk_at_byte(self, byte)
+    }
+}
+
+// Written over `dyn TextStore + 'a` rather than bare `dyn TextStore`: an
+// `impl` item's trait-object bound defaults to `'static`, which would make
+// this apply only to a `'static` store and force every caller's borrow to
+// outlive the function — exactly the borrow a snapshot is meant to avoid.
+impl<'a> ChunkSource for dyn TextStore + 'a {
+    fn chunk_at_byte(&self, byte: usize) -> (&str, usize) {
+        TextStore::chunk_at_byte(self, byte)
+    }
+}
+
+/// Parse `source` (incrementally when `old` is given), streaming text through
+/// its chunks — no full-text materialization.
+fn parse<S: ChunkSource + ?Sized>(
+    parser: &mut Parser,
+    source: &S,
+    old: Option<&Tree>,
+) -> Result<Tree, Error> {
     parser
         .parse_with_options(
             &mut |byte, _point| {
-                let (chunk, start) = buffer.chunk_at_byte(byte);
+                let (chunk, start) = source.chunk_at_byte(byte);
                 &chunk.as_bytes()[byte - start..]
             },
             old,
             None,
         )
         .ok_or(Error::ParseFailed)
+}
+
+/// Full non-incremental parse of a store snapshot: the function a background
+/// scheduler task calls (`docs/async-loop.md` AL1-6). Touches no [`Buffer`],
+/// no Lua, and no global mutable state — [`Syntax::from_background`] reads
+/// the epoch counter at install time, not here.
+pub fn parse_snapshot(name: &str, store: &dyn TextStore) -> Result<(Parser, Tree), Error> {
+    let lang = language(name).ok_or_else(|| Error::UnknownLanguage(name.to_owned()))?;
+    let mut parser = Parser::new();
+    parser.set_language(&lang)?;
+    let tree = parse(&mut parser, store, None)?;
+    Ok((parser, tree))
 }
 
 #[cfg(test)]
@@ -1004,5 +1116,71 @@ mod tests {
         assert_eq!(kinds.first().copied(), Some("identifier"));
         assert_eq!(kinds.last().copied(), Some("source_file"));
         assert!(kinds.contains(&"let_declaration"));
+    }
+
+    // ── Background parse (docs/async-loop.md AL1-6/7) ────────────────────
+
+    #[test]
+    fn parse_snapshot_matches_an_inline_attach_parse() {
+        let mut buf = Buffer::from("fn main() { let x = 1; }\n");
+        let snapshot = buf.snapshot_store();
+        let (_parser, tree) = parse_snapshot("rust", snapshot.as_ref()).unwrap();
+        let syntax = Syntax::new("rust", &mut buf).unwrap();
+        assert_eq!(tree.root_node().to_sexp(), syntax.root_sexp());
+    }
+
+    #[test]
+    fn parse_snapshot_unknown_language_is_an_error() {
+        let buf = Buffer::from("");
+        let snapshot = buf.snapshot_store();
+        assert!(matches!(
+            parse_snapshot("cobol", snapshot.as_ref()),
+            Err(Error::UnknownLanguage(_))
+        ));
+    }
+
+    #[test]
+    fn from_background_then_catch_up_matches_a_fresh_parse_after_edits() {
+        let mut buf = Buffer::from("fn main() {}\n");
+        let snapshot = buf.snapshot_store();
+        let (parser, tree) = parse_snapshot("rust", snapshot.as_ref()).unwrap();
+        let mut syntax = Syntax::from_background("rust", parser, tree, buf.version());
+
+        buf.insert(11, "let x = 1;").unwrap();
+        assert_eq!(syntax.catch_up(&mut buf), CatchUp::Done);
+        assert_eq!(syntax.version(), buf.version());
+        assert_matches_fresh(&buf, &syntax);
+    }
+
+    #[test]
+    fn catch_up_when_versions_match_does_not_drain_the_log() {
+        let mut buf = Buffer::from("fn main() {}\n");
+        buf.insert(11, "//x").unwrap();
+        let snapshot = buf.snapshot_store();
+        let (parser, tree) = parse_snapshot("rust", snapshot.as_ref()).unwrap();
+        // Stamped to the buffer's current version without ever draining the
+        // log: a version-equal catch_up must leave it for the next drain.
+        let mut syntax = Syntax::from_background("rust", parser, tree, buf.version());
+
+        assert_eq!(syntax.catch_up(&mut buf), CatchUp::Done);
+        assert!(matches!(
+            buf.take_syntax_edits(),
+            SyntaxDrain::Edits(edits) if edits.len() == 1
+        ));
+    }
+
+    #[test]
+    fn catch_up_overflow_leaves_the_tree_and_version_stale() {
+        let mut buf = Buffer::from("fn main() {}\n");
+        let snapshot = buf.snapshot_store();
+        let (parser, tree) = parse_snapshot("rust", snapshot.as_ref()).unwrap();
+        let mut syntax = Syntax::from_background("rust", parser, tree, buf.version());
+        let stale_version = syntax.version();
+
+        for _ in 0..600 {
+            buf.insert(0, "//c\n").unwrap();
+        }
+        assert_eq!(syntax.catch_up(&mut buf), CatchUp::Overflowed);
+        assert_eq!(syntax.version(), stale_version);
     }
 }

@@ -33,6 +33,7 @@ use iota_lua::keymap::InputRouter;
 use iota_lua::runtime::LuaRuntime;
 use iota_lua::scheduler::Scheduler;
 use iota_lua::state::ModeChanges;
+use iota_lua::syntax_jobs;
 use iota_lua::ui::{self, LayoutWindow, UiEffect, UiEffects};
 use iota_lua::{keymap, register};
 use iota_protocol::{
@@ -108,8 +109,11 @@ impl Server {
         register::install(runtime.lua())?;
 
         let scheduler = Arc::new(Scheduler::new(background.handle().clone()));
-        let dispatcher = Dispatcher::new(scheduler);
+        let dispatcher = Dispatcher::new(Arc::clone(&scheduler));
         dispatcher.install(runtime.lua())?;
+        // AL1-8: the syntax layer spawns its background parses on the same
+        // scheduler; absent this install, `set_language` always parses inline.
+        syntax_jobs::install(runtime.lua(), scheduler);
         keymap::install(runtime.lua())?;
         // Make the shipped packages `require`-able so a user's `init.lua` can
         // `require("vim")` (E-4, C-2); this does not load them.
@@ -204,6 +208,19 @@ impl Server {
         } = self;
         let (events_tx, events_rx) = crossbeam_channel::unbounded::<ServerEvent>();
 
+        // AL1-2: background completions wake the loop through the merged
+        // channel — the doorbell that makes demoted commands and finished
+        // parses first-class wake sources rather than passengers on the next
+        // unrelated input.
+        let waker: Arc<dyn Fn() + Send + Sync> = {
+            let tx = events_tx.clone();
+            Arc::new(move || {
+                let _ = tx.send(ServerEvent::Wake);
+            })
+        };
+        dispatcher.set_waker(Arc::clone(&waker));
+        syntax_jobs::set_waker(runtime.lua(), waker);
+
         // P4-15: persistence is a property of *having a listener*, captured
         // before the listener moves into the accept thread below.
         let persistent = listener.is_some();
@@ -241,6 +258,7 @@ impl Server {
             events_tx,
             next_request: 0,
             pending_requests: HashMap::new(),
+            command_owners: HashMap::new(),
         }
         .run(&events_rx, initial)
     }
@@ -255,11 +273,17 @@ struct Session {
     conn: Connection,
 }
 
-/// The merged event stream the single loop drains (P4-8): accepted connections
-/// and every client's forwarded input, tagged by connection.
+/// The merged event stream the single loop drains (P4-8): accepted connections,
+/// every client's forwarded input tagged by connection, and the background
+/// doorbell.
 enum ServerEvent {
     Accepted(ServerTransport),
     Client(ConnId, ClientEvent),
+    /// The doorbell (AL1-2): a background completion — a demoted command's job,
+    /// a [`Dispatcher::resolve`], a finished parse — queued work for the main
+    /// thread. Payload-free: values travel on their own channels; this only
+    /// wakes the loop. Spurious wakes are harmless; N completions coalesce.
+    Wake,
 }
 
 enum ClientEvent {
@@ -299,6 +323,12 @@ struct ServeLoop {
     /// sent to and the parked [`CommandId`] to resume (`None` for a
     /// fire-and-forget clipboard write, whose `Ack` resolves nothing).
     pending_requests: HashMap<RequestId, (ConnId, Option<CommandId>)>,
+    /// Which connection owns each demoted command (AL1-5): assigned at first
+    /// park from the spawning segment's owner, dropped when the command
+    /// retires. An owner's disconnect leaves the entry — the command keeps
+    /// running; its owner-targeted effects simply find no session. C-g
+    /// cancellation, once wired, must clear the cancelled ids here too.
+    command_owners: HashMap<CommandId, ConnId>,
 }
 
 impl ServeLoop {
@@ -327,24 +357,14 @@ impl ServeLoop {
             };
 
             match event {
-                // Keymap ambiguity timeout: fire due prefixes, then re-render all.
+                // Keymap ambiguity timeout: fire due prefixes — each firing is
+                // its own attributed segment of the connection that armed the
+                // pending sequence (AL1-4) — then re-render all.
                 None => {
-                    {
-                        let Self {
-                            runtime,
-                            dispatcher,
-                            input,
-                            ..
-                        } = &mut *self;
-                        if let Err(err) = input.fire_due(runtime.lua(), dispatcher, Instant::now())
-                        {
-                            log::warn!("keymap timeout failed: {err}");
-                        }
-                        pump(runtime, dispatcher);
+                    if self.fire_due_segments() {
+                        self.shutdown_all();
+                        return Ok(());
                     }
-                    // P4-24: a timed-out prefix may transition state; route the
-                    // mode changes by view (no acting session needed), then render.
-                    self.emit_mode_changes();
                     self.render_all();
                 }
                 Some(ServerEvent::Accepted(transport)) => {
@@ -361,6 +381,14 @@ impl ServeLoop {
                         return Ok(());
                     }
                 }
+                // The doorbell (AL1-2/3): resume ready commands and install
+                // finished parses, each resume its own attributed segment.
+                Some(ServerEvent::Wake) => {
+                    if self.drain_background() {
+                        self.shutdown_all();
+                        return Ok(());
+                    }
+                }
             }
 
             // P4-15: only the walking-skeleton (no-listener) path exits on empty;
@@ -368,6 +396,193 @@ impl ServeLoop {
             if !self.persistent && ever_connected && self.sessions.is_empty() {
                 return Ok(());
             }
+        }
+    }
+
+    /// Fire every due pending keychord sequence, one attributed segment per
+    /// firing (AL1-4): the segment's owner is the connection that armed the
+    /// sequence, so a timed-out binding's effects reach the client that typed
+    /// the prefix — this branch used to drain no effects at all. Returns
+    /// whether a firing asked the server to stop. A firing error aborts the
+    /// sweep (the remaining due sequences re-fire on the next deadline, the
+    /// pre-AL behaviour); its segment still drains so nothing bleeds forward.
+    fn fire_due_segments(&mut self) -> bool {
+        loop {
+            let fired = {
+                let Self {
+                    runtime,
+                    dispatcher,
+                    input,
+                    ..
+                } = &mut *self;
+                input.fire_next_due(runtime.lua(), dispatcher, Instant::now())
+            };
+            let (owner, failed) = match fired {
+                Ok(Some(client)) => (Some(client as ConnId), false),
+                Ok(None) => return false,
+                Err(err) => {
+                    log::warn!("keymap timeout failed: {err}");
+                    (None, true)
+                }
+            };
+            let flags = self.after_segment(owner);
+            if flags.shutdown {
+                return true;
+            }
+            if flags.gone
+                && let Some(owner) = owner
+            {
+                self.remove_session(owner);
+            }
+            if failed {
+                return false;
+            }
+        }
+    }
+
+    /// One wake's worth of background completions (AL1-3): resume every ready
+    /// command — each resume its own attributed segment of the command's
+    /// recorded owner, rendered with the input path's fan-out — then install
+    /// finished background parses, rendering exactly the windows that show
+    /// them. Returns whether a resumed command asked the server to stop. A
+    /// resumed command's Lua error is logged and retires the command, the
+    /// dispatch-boundary rule (decision #12); its segment still drains.
+    fn drain_background(&mut self) -> bool {
+        loop {
+            let pumped = {
+                let Self {
+                    runtime,
+                    dispatcher,
+                    ..
+                } = &mut *self;
+                match dispatcher.pump_one(runtime.lua()) {
+                    Ok(pumped) => pumped,
+                    Err(err) => {
+                        log::warn!("command pump failed: {err}");
+                        None
+                    }
+                }
+            };
+            let Some(pumped) = pumped else { break };
+            if let Some(error) = &pumped.error {
+                log::warn!("resumed command failed: {error}");
+            }
+            let owner = if pumped.terminal {
+                self.command_owners.remove(&pumped.id)
+            } else {
+                self.command_owners.get(&pumped.id).copied()
+            };
+            let flags = self.after_segment(owner);
+            if flags.shutdown {
+                return true;
+            }
+            // The input path's render fan-out, keyed to the owner: its windows
+            // render unconditionally (the resumed command may have moved a
+            // cursor without an edit), observers re-sync through the version
+            // gate — a segment that changed nothing sends nothing, so the
+            // lockstep debug client is not flooded with no-op deltas. An
+            // owner-less segment still broadcasts: its edits reach every
+            // session through that same gate.
+            let owner_core = owner
+                .and_then(|id| self.sessions.get(&id))
+                .and_then(|session| session.conn.focused_core())
+                .map(|(_, core)| core);
+            let mut gone = flags.gone;
+            if let Some(owner) = owner {
+                if !gone {
+                    gone = self.render_acting(owner);
+                }
+                if gone {
+                    self.remove_session(owner);
+                }
+            }
+            self.broadcast_to_observers(owner, owner_core);
+        }
+        let installed = {
+            let Self { runtime, .. } = &mut *self;
+            syntax_jobs::install_ready(runtime.lua())
+        };
+        for buffer in installed {
+            self.render_buffer_windows(buffer);
+        }
+        false
+    }
+
+    /// Render every visible window of every session that shows `buffer` — the
+    /// AL1-7 install render. An attach is not an edit (no version bump, no
+    /// damage), so the version-gated observer broadcast would skip it; the
+    /// highlight repaint flag set at install makes each window's refresh
+    /// regenerate its styled lines. Sessions that fail to send are torn down.
+    fn render_buffer_windows(&mut self, buffer: BufferId) {
+        let mut disconnected = Vec::new();
+        {
+            let Self {
+                runtime, sessions, ..
+            } = &mut *self;
+            for (&id, session) in sessions.iter_mut() {
+                for (wire, core) in visible_views(&session.conn) {
+                    let shows_buffer = runtime
+                        .lua()
+                        .app_data_ref::<Editor>()
+                        .and_then(|editor| editor.view(core).map(|view| view.buffer_id()))
+                        == Some(buffer);
+                    if shows_buffer
+                        && render_view(runtime, &mut session.conn, &session.transport, wire, core)
+                            .is_err()
+                    {
+                        disconnected.push(id);
+                        break;
+                    }
+                }
+            }
+        }
+        for id in disconnected {
+            self.remove_session(id);
+        }
+    }
+
+    /// The attributed drain that ends every Lua segment (AL1-4): record
+    /// ownership for commands that parked in it, route its UI effects and
+    /// client requests to `owner`, and emit mode changes. `owner` is `None`
+    /// when the segment has no live owner (its connection already left, or
+    /// the origin is unknowable): owner-targeted effects drop, prompts and
+    /// clipboard reads resolve `nil`, global verbs still apply. In the
+    /// returned flags, `gone` means the owner's session must be removed by
+    /// the caller — a send failed, or the segment asked to quit.
+    fn after_segment(&mut self, owner: Option<ConnId>) -> AfterInput {
+        for id in self.dispatcher.take_newly_demoted() {
+            if let Some(owner) = owner {
+                self.command_owners.insert(id, owner);
+            }
+        }
+        let (outcome, mut gone) = self.emit_ui_effects(owner);
+        if outcome.shutdown {
+            return AfterInput {
+                gone,
+                shutdown: true,
+            };
+        }
+        if outcome.quit {
+            // The command asked its owner to leave (P4-19): tell it, then the
+            // caller drops it.
+            if let Some(session) = owner.and_then(|id| self.sessions.get(&id)) {
+                let _ = session
+                    .transport
+                    .send(FromServer::Notification(ServerNotification::Shutdown));
+            }
+            gone = true;
+        }
+        // Requests queued by a quitting/vanished owner drain as owner-gone —
+        // resolved `nil` — rather than sitting queued to bleed into the next
+        // segment (the pre-AL same-tick edge recorded in docs/protocol.md).
+        let relay_owner = if gone { None } else { owner };
+        if self.relay_client_requests(relay_owner) {
+            gone = true;
+        }
+        self.emit_mode_changes();
+        AfterInput {
+            gone,
+            shutdown: false,
         }
     }
 
@@ -500,48 +715,23 @@ impl ServeLoop {
         if gone {
             self.remove_session(id);
         }
-        self.broadcast_to_observers(id, acting_core);
+        self.broadcast_to_observers(Some(id), acting_core);
         false
     }
 
-    /// The after-input step for the acting session `id` (P4-21/24/25): resume
-    /// demoted commands, drain UI effects (status/message to the actor, cursor
-    /// styles to every mirror), relay newly-queued client requests to the actor,
-    /// emit mode changes, and render the actor's focused view. The render stays
-    /// last — it is the client's sync point. `gone` reports whether a send to the
-    /// actor failed; `shutdown` whether a command asked the server to stop.
+    /// The after-input step for the acting session `id` (P4-21/24/25): drain
+    /// the input segment attributed to the actor (AL1-4), then render the
+    /// actor's visible windows. The render stays last — it is the client's
+    /// sync point. Demoted commands are *not* resumed here: their completions
+    /// arrive as [`ServerEvent::Wake`] and run as their owners' own segments
+    /// (AL1-3). `gone` reports whether the actor must be removed; `shutdown`
+    /// whether a command asked the server to stop.
     fn after_input(&mut self, id: ConnId) -> AfterInput {
-        {
-            let Self {
-                runtime,
-                dispatcher,
-                ..
-            } = &mut *self;
-            pump(runtime, dispatcher);
+        let flags = self.after_segment(Some(id));
+        if flags.shutdown {
+            return flags;
         }
-        let (outcome, mut gone) = self.emit_ui_effects(id);
-        if outcome.shutdown {
-            return AfterInput {
-                gone: false,
-                shutdown: true,
-            };
-        }
-        if outcome.quit {
-            // The command asked this client to leave (P4-19): tell it, then drop it.
-            if let Some(session) = self.sessions.get(&id) {
-                let _ = session
-                    .transport
-                    .send(FromServer::Notification(ServerNotification::Shutdown));
-            }
-            return AfterInput {
-                gone: true,
-                shutdown: false,
-            };
-        }
-        if !gone {
-            gone = self.relay_client_requests(id);
-        }
-        self.emit_mode_changes();
+        let mut gone = flags.gone;
         if !gone {
             gone = self.render_acting(id);
         }
@@ -554,9 +744,11 @@ impl ServeLoop {
     /// Handle a client's response to a server-initiated request (P4-21). The
     /// response is honored only from the connection the request was sent to;
     /// anything else (unknown id, wrong connection) is ignored. A matched entry
-    /// carrying a [`CommandId`] resumes that command with the answer, then runs
-    /// the full after-input step — the resumed command may edit or prompt again.
-    /// An entry with no command (a fire-and-forget write's `Ack`) is just dropped.
+    /// carrying a [`CommandId`] resolves that command with the answer; the
+    /// resolve rings the doorbell, so the resume runs as the next event's own
+    /// attributed segment (AL1-3) — same-thread FIFO keeps it effectively
+    /// immediate. An entry with no command (a fire-and-forget write's `Ack`)
+    /// is just dropped.
     fn handle_response(
         &mut self,
         id: ConnId,
@@ -586,16 +778,17 @@ impl ServeLoop {
             ClientResponse::Ack => None,
         };
         self.dispatcher.resolve(command, value);
-        self.after_input(id)
+        quiet
     }
 
-    /// Drain the UI-effect queue after a command (P4-19/25). Status/message
-    /// effects go to the acting session only; a [`UiEffect::CursorStyle`] goes to
+    /// Drain the UI-effect queue after a Lua segment (P4-19/25, AL1-4).
+    /// Status/message effects go to the segment's owner only — `None` (the
+    /// owner already left) drops them; a [`UiEffect::CursorStyle`] goes to
     /// every session focused on the tagged view — mirrors included, since a shared
     /// caret shares its shape — translated to each session's own wire id. `quit`
     /// / `shutdown` verbs are reported via [`EffectOutcome`]. Returns whether a
-    /// send to the acting session failed; other sessions that fail are torn down.
-    fn emit_ui_effects(&mut self, acting: ConnId) -> (EffectOutcome, bool) {
+    /// send to the owner failed; other sessions that fail are torn down.
+    fn emit_ui_effects(&mut self, owner: Option<ConnId>) -> (EffectOutcome, bool) {
         let effects = match self.runtime.lua().app_data_ref::<UiEffects>() {
             Some(queue) => queue.drain(),
             None => return (EffectOutcome::default(), false),
@@ -606,7 +799,7 @@ impl ServeLoop {
         for effect in effects {
             match effect {
                 UiEffect::Status(text) => {
-                    if let Some(session) = self.sessions.get(&acting)
+                    if let Some(session) = owner.and_then(|id| self.sessions.get(&id))
                         && session
                             .transport
                             .send(FromServer::Notification(ServerNotification::StatusUpdate {
@@ -618,7 +811,7 @@ impl ServeLoop {
                     }
                 }
                 UiEffect::Message(text) => {
-                    if let Some(session) = self.sessions.get(&acting)
+                    if let Some(session) = owner.and_then(|id| self.sessions.get(&id))
                         && session
                             .transport
                             .send(FromServer::Notification(ServerNotification::MessageArea {
@@ -652,7 +845,7 @@ impl ServeLoop {
                             }))
                             .is_err()
                         {
-                            if sid == acting {
+                            if Some(sid) == owner {
                                 acting_gone = true;
                             } else {
                                 failed.push(sid);
@@ -669,7 +862,7 @@ impl ServeLoop {
                     windows,
                 } => {
                     if self.apply_layout(client, focused, windows) {
-                        if client as ConnId == acting {
+                        if Some(client as ConnId) == owner {
                             acting_gone = true;
                         } else {
                             failed.push(client as ConnId);
@@ -684,13 +877,15 @@ impl ServeLoop {
         (outcome, acting_gone)
     }
 
-    /// Relay the client requests a command queued this turn to the acting session
-    /// (P4-21/22), recording each in the pending map keyed by a fresh server→client
+    /// Relay the client requests a segment queued to its owner (P4-21/22,
+    /// AL1-4), recording each in the pending map keyed by a fresh server→client
     /// request id. A `Prompt`/`ClipboardRead` keeps its parked [`CommandId`] so the
     /// eventual response resumes it; a `ClipboardWrite` is fire-and-forget (`None`).
-    /// If the actor is already gone, the parked command is resolved with `nil` so
-    /// it never waits forever. Returns whether a send to the actor failed.
-    fn relay_client_requests(&mut self, acting: ConnId) -> bool {
+    /// If the owner is already gone (`None`, or its session vanished), the parked
+    /// command is resolved with `nil` so it never waits forever — a slept command
+    /// prompting after its client left gets a declined prompt, not a hang.
+    /// Returns whether a send to the owner failed.
+    fn relay_client_requests(&mut self, owner: Option<ConnId>) -> bool {
         let requests = match self.runtime.lua().app_data_ref::<ClientRequests>() {
             Some(queue) => queue.drain(),
             None => return false,
@@ -712,18 +907,19 @@ impl ServeLoop {
             };
             let request_id = RequestId(self.next_request);
             self.next_request += 1;
-            let sent = match self.sessions.get(&acting) {
-                Some(session) => session
-                    .transport
-                    .send(FromServer::Request {
-                        id: request_id,
-                        request: wire_request,
-                    })
-                    .is_ok(),
-                None => false,
-            };
-            if sent {
-                self.pending_requests.insert(request_id, (acting, command));
+            let sent = owner
+                .and_then(|id| self.sessions.get(&id))
+                .is_some_and(|session| {
+                    session
+                        .transport
+                        .send(FromServer::Request {
+                            id: request_id,
+                            request: wire_request,
+                        })
+                        .is_ok()
+                });
+            if sent && let Some(owner) = owner {
+                self.pending_requests.insert(request_id, (owner, command));
             } else {
                 acting_gone = true;
                 if let Some(command) = command {
@@ -790,15 +986,16 @@ impl ServeLoop {
     /// same buffer whose version advanced (P4-10, it re-syncs with a snapshot
     /// since the acting delta drained the damage). Only stale windows render, so
     /// no unchanged sibling emits an empty delta. A send failure tears down that
-    /// session.
-    fn broadcast_to_observers(&mut self, acting: ConnId, acting_core: Option<CoreViewId>) {
+    /// session. `acting` is `None` for an owner-less wake segment (AL1-5):
+    /// nobody is skipped, and everything stays behind the staleness gate.
+    fn broadcast_to_observers(&mut self, acting: Option<ConnId>, acting_core: Option<CoreViewId>) {
         let mut disconnected = Vec::new();
         {
             let Self {
                 runtime, sessions, ..
             } = &mut *self;
             for (&id, session) in sessions.iter_mut() {
-                if id == acting {
+                if Some(id) == acting {
                     continue;
                 }
                 for (wire, core) in visible_views(&session.conn) {
@@ -1045,13 +1242,6 @@ fn view_buffer_version(runtime: &LuaRuntime, core: CoreViewId) -> u64 {
     editor
         .buffer(buffer_id)
         .map_or(0, |buffer| buffer.version())
-}
-
-/// Resume any demoted commands. A pump failure is logged, never fatal.
-fn pump(runtime: &LuaRuntime, dispatcher: &mut Dispatcher) {
-    if let Err(err) = dispatcher.pump(runtime.lua()) {
-        log::warn!("command pump failed: {err}");
-    }
 }
 
 /// One window of a connection's cached fractional layout (G3-3): a core view and
@@ -4325,6 +4515,476 @@ mod tests {
         assert!(
             render_parts(&sibling).is_some(),
             "expected the sibling's re-sync render, got {sibling:?}"
+        );
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    // ── Slice AL-1: the async loop (wake, attribution, owners, bg parse) ──
+
+    /// Block until a `StatusUpdate`, returning its text; renders and other
+    /// notifications are skipped. A slept command's status arrives behind its
+    /// owner's observer renders (AL1-4), so a matcher — not a fixed message
+    /// count — is the robust way to reach it.
+    fn recv_status(client: &iota_protocol::ClientTransport) -> String {
+        loop {
+            if let FromServer::Notification(ServerNotification::StatusUpdate { text }) =
+                client.recv().unwrap()
+            {
+                return text;
+            }
+        }
+    }
+
+    /// Blocking-drain until a render whose text contains `needle`, returning every
+    /// message seen up to and including it. A negative — "B never received X" —
+    /// cannot be proven by a blocking recv, so a test drives its *own* edit to a
+    /// known render and inspects this backlog: a misrouted owner-only effect
+    /// (AL1-4) would sit here ahead of the render, sent during the earlier resume
+    /// segment the FIFO transport ordered before this input.
+    fn collect_until_render_containing(
+        client: &iota_protocol::ClientTransport,
+        needle: &str,
+    ) -> Vec<FromServer> {
+        let mut seen = Vec::new();
+        loop {
+            let message = client.recv().unwrap();
+            let hit = render_parts(&message).is_some_and(|(_, text, _)| text.contains(needle));
+            seen.push(message);
+            if hit {
+                return seen;
+            }
+        }
+    }
+
+    /// Everything `client` has queued right now, without blocking — the trailing
+    /// backlog after a synchronizing round-trip, for the same negative assertions.
+    fn drain_pending(client: &iota_protocol::ClientTransport) -> Vec<FromServer> {
+        let mut seen = Vec::new();
+        while let Ok(Some(message)) = client.try_recv() {
+            seen.push(message);
+        }
+        seen
+    }
+
+    #[test]
+    fn slept_command_resumes_with_no_further_input() {
+        // The headline AL-1 fix (AL1-2/3): a demoted `iota.async.sleep` completes
+        // on the scheduler and rings the doorbell, so the loop resumes the command
+        // and delivers its status with *no* subsequent client event. Pre-AL the
+        // resumption channel was invisible to the blocking point, so an idle
+        // server left the command parked forever and this hung.
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(
+                r#"iota.command.define("nap", function()
+                     iota.async.sleep(20)
+                     iota.status("woke")
+                   end)"#,
+            )
+            .unwrap();
+            srv.run(server)
+        });
+
+        hello(&client);
+        client
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "nap".to_owned(),
+                    args: vec![],
+                },
+            ))
+            .unwrap();
+
+        // Nothing else is sent: the resume must arrive on the doorbell alone.
+        assert_eq!(recv_status(&client), "woke");
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn slept_status_reaches_its_owner_not_the_actor() {
+        // Attribution (AL1-4): A's slept command resumes under the doorbell and its
+        // status routes to A — the command's recorded owner — even though B's
+        // keystroke was the traffic in flight when the sleep elapsed. Pre-AL the
+        // effect went to whoever next pumped, so B (the actor) would have received
+        // A's status.
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(
+                r#"iota.command.define("nap", function()
+                     iota.async.sleep(30)
+                     iota.status("woke-a")
+                   end)"#,
+            )
+            .unwrap();
+            srv.serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        hello(&client_b);
+
+        client_a
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "nap".to_owned(),
+                    args: vec![],
+                },
+            ))
+            .unwrap();
+        // B types while A sleeps; its edit is serviced (proving B's input flows
+        // during the sleep) before A's resume fires.
+        client_b.send(char_key('x')).unwrap();
+        recv_render_containing(&client_b, "x");
+
+        // A's status reaches A, and only after the sleep — the doorbell resume.
+        assert_eq!(recv_status(&client_a), "woke-a");
+
+        // B round-trips its own edit so the loop has run everything through A's
+        // resume segment; B's whole backlog must then carry no StatusUpdate.
+        client_b.send(char_key('z')).unwrap();
+        let mut backlog = collect_until_render_containing(&client_b, "z");
+        backlog.extend(drain_pending(&client_b));
+        assert!(
+            backlog.iter().all(|message| !matches!(
+                message,
+                FromServer::Notification(ServerNotification::StatusUpdate { .. })
+            )),
+            "B (the actor, not the owner) must never receive A's slept status: {backlog:?}",
+        );
+
+        drop(client_a);
+        drop(client_b);
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn slept_quit_removes_owner_not_actor() {
+        // Attribution of the `quit` verb (AL1-4): A's slept command calls
+        // iota.quit() on resume; the teardown targets A (the owner), not whoever's
+        // keystroke was in flight. B keeps editing and the server survives.
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(
+                r#"iota.command.define("nap_quit", function()
+                     iota.async.sleep(20)
+                     iota.quit()
+                   end)"#,
+            )
+            .unwrap();
+            srv.serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        hello(&client_b);
+
+        client_a
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "nap_quit".to_owned(),
+                    args: vec![],
+                },
+            ))
+            .unwrap();
+        client_b.send(char_key('x')).unwrap();
+        recv_render_containing(&client_b, "x"); // B edits during A's sleep
+
+        // A's resumed quit shuts A's session down — A is told, B is not.
+        assert!(recv_until_shutdown(&client_a));
+
+        // B is unaffected and keeps editing the shared buffer.
+        client_b.send(char_key('z')).unwrap();
+        recv_render_containing(&client_b, "xz");
+
+        drop(client_a);
+        drop(client_b);
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn slept_prompt_asks_its_owner() {
+        // The P4-21 known gap, closed by AL1-4: a prompt from a *resumed* command
+        // used to be addressed by drain-time identity, so a post-sleep
+        // `iota.prompt` reached whoever pumped. It now reaches the command's owner
+        // (A), whose answer resumes it; B, the actor during the sleep, gets no
+        // request at all.
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(
+                r#"iota.command.define("nap_ask", function()
+                     iota.async.sleep(20)
+                     local answer = iota.prompt("Q?")
+                     iota.status("got " .. tostring(answer))
+                   end)"#,
+            )
+            .unwrap();
+            srv.serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        hello(&client_b);
+
+        client_a
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "nap_ask".to_owned(),
+                    args: vec![],
+                },
+            ))
+            .unwrap();
+        client_b.send(char_key('x')).unwrap();
+        recv_render_containing(&client_b, "x"); // B types during A's sleep
+
+        // The prompt from the resumed command is relayed to A, its owner.
+        let (id, request) = recv_request(&client_a);
+        assert!(
+            matches!(request, ServerRequest::Prompt { ref message, .. } if message == "Q?"),
+            "the resumed prompt must reach the owner A, got {request:?}",
+        );
+
+        client_a
+            .send(FromClient::Response {
+                id,
+                response: ClientResponse::Prompt {
+                    answer: Some("yep".to_owned()),
+                },
+            })
+            .unwrap();
+        assert_eq!(recv_status(&client_a), "got yep");
+
+        // B, the actor during the sleep, must never have seen the request.
+        client_b.send(char_key('z')).unwrap();
+        let mut backlog = collect_until_render_containing(&client_b, "z");
+        backlog.extend(drain_pending(&client_b));
+        assert!(
+            backlog
+                .iter()
+                .all(|message| !matches!(message, FromServer::Request { .. })),
+            "B must not receive the owner's prompt request: {backlog:?}",
+        );
+
+        drop(client_a);
+        drop(client_b);
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn timeout_fired_binding_delivers_its_effects() {
+        // The keychord-ambiguity branch is an attributed segment now (AL1-4): a
+        // binding that is both complete and a prefix fires the shorter binding on
+        // the timeout, and *its* effects drain to the arming client. Pre-AL the
+        // timeout branch pumped but drained no effects, so the status sat queued
+        // until unrelated later input flushed (and misattributed) it.
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(
+                r#"
+                iota.command.define("timed_cmd", function() iota.status("timed") end)
+                -- `g` is a complete binding and a prefix of `gx`, so a lone `g`
+                -- is ambiguous and arms the timeout in the default insert state.
+                iota.keymap.base["g"] = {
+                  run = "timed_cmd",
+                  ["x"] = { run = function() end },
+                }
+                "#,
+            )
+            .unwrap();
+            srv.run(server)
+        });
+
+        hello(&client);
+        client
+            .send(FromClient::Notification(ClientNotification::Key(
+                KeyEvent::new(KeyCode::Char('g'), Modifiers::NONE),
+            )))
+            .unwrap();
+
+        // No second key: after the ~500ms ambiguity deadline the short binding
+        // fires and its status arrives with nothing else sent.
+        assert_eq!(recv_status(&client), "timed");
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn owner_disconnect_drops_slept_effects_without_killing_the_server() {
+        // AL1-5: a command outlives its owner's disconnect — it is not cancelled.
+        // When it resumes, its owner-targeted status finds no session and drops,
+        // and the loop neither panics nor misroutes. B keeps working throughout,
+        // and the serve thread returns cleanly.
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(
+                r#"
+                iota.command.define("nap_mark", function()
+                  iota.async.sleep(30)
+                  RESUMED = true          -- observable proof the resume body ran
+                  iota.status("woke")     -- routed to A, whose session has left
+                end)
+                iota.command.define("check_resumed", function()
+                  iota.status(RESUMED and "resumed=yes" or "resumed=no")
+                end)
+                "#,
+            )
+            .unwrap();
+            srv.serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        hello(&client_b);
+
+        client_a
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "nap_mark".to_owned(),
+                    args: vec![],
+                },
+            ))
+            .unwrap();
+        drop(client_a); // A leaves immediately, mid-sleep.
+
+        // B polls until the orphaned command has resumed (its Lua ran). This is a
+        // deterministic wait — no fixed test-side sleep — that also proves B keeps
+        // being serviced while A's command completes owner-less.
+        let mut resumed = false;
+        for _ in 0..100_000 {
+            client_b
+                .send(FromClient::Notification(
+                    ClientNotification::ExecuteCommand {
+                        command: "check_resumed".to_owned(),
+                        args: vec![],
+                    },
+                ))
+                .unwrap();
+            if recv_status(&client_b) == "resumed=yes" {
+                resumed = true;
+                break;
+            }
+        }
+        assert!(
+            resumed,
+            "the owner-less command must still resume (AL1-5); its effects merely drop",
+        );
+
+        // B still edits and renders; then it leaves and the loop returns Ok.
+        client_b.send(char_key('z')).unwrap();
+        recv_render_containing(&client_b, "z");
+
+        drop(client_b);
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn background_parse_installs_and_restyles_with_no_further_input() {
+        // AL1-6/7: attaching a language to an over-threshold buffer parses on the
+        // scheduler; the install and its styled repaint arrive via the doorbell,
+        // with no further client input. The parse ran off the interactive thread,
+        // and its result caught up and rendered as its own wake iteration.
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+
+        // A rust buffer comfortably past SYNC_PARSE_MAX (64 KiB), so `set-language`
+        // takes the background path instead of parsing inline.
+        let source = "fn f() { let x = 1; }\n".repeat(3200);
+        assert!(
+            source.len() > 64 * 1024,
+            "fixture must exceed the background threshold, got {} bytes",
+            source.len(),
+        );
+        client.send(text_input(&source)).unwrap();
+        recv_render(&client); // the insert's (unstyled) render
+
+        client
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "set-language".to_owned(),
+                    args: vec!["rust".to_owned()],
+                },
+            ))
+            .unwrap();
+
+        // No further input. The immediate status and the still-unstyled pending
+        // render precede the background install, which interns the theme styles
+        // and pushes them ahead of the repaint (docs/treesitter.md §6, HL-4).
+        let mut style_entries = Vec::new();
+        loop {
+            match client.recv().unwrap() {
+                FromServer::Notification(ServerNotification::StyleTable(update)) => {
+                    style_entries.extend(update.entries);
+                    break;
+                }
+                FromServer::Notification(_) => {}
+                other => panic!("unexpected message before the style table: {other:?}"),
+            }
+        }
+        assert!(
+            style_entries
+                .iter()
+                .any(|(id, style)| id.0 > 0 && *style != Style::default()),
+            "the background install must intern non-default styles: {style_entries:?}",
+        );
+
+        // The convergence render follows, its spans referencing the new styles —
+        // arriving on the doorbell alone, with nothing else sent.
+        let lines = loop {
+            let (lines, styled) = match client.recv().unwrap() {
+                FromServer::Notification(ServerNotification::ViewDelta(delta)) => {
+                    let styled = delta
+                        .lines
+                        .iter()
+                        .any(|line| line.spans.iter().any(|span| span.style.0 > 0));
+                    (delta.lines, styled)
+                }
+                FromServer::Notification(ServerNotification::ViewSnapshot(snap)) => {
+                    let styled = snap
+                        .lines
+                        .iter()
+                        .any(|line| line.spans.iter().any(|span| span.style.0 > 0));
+                    (snap.lines, styled)
+                }
+                FromServer::Notification(_) => continue,
+                other => panic!("unexpected message before the styled render: {other:?}"),
+            };
+            if styled {
+                break lines;
+            }
+        };
+
+        let styled_spans: Vec<_> = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .filter(|span| span.style.0 > 0)
+            .collect();
+        assert!(
+            !styled_spans.is_empty(),
+            "the repaint must carry spans with interned styles",
+        );
+        assert!(
+            styled_spans
+                .iter()
+                .all(|span| style_entries.iter().any(|(id, _)| *id == span.style)),
+            "every styled span references a style announced in the table first",
         );
 
         client

@@ -108,7 +108,9 @@ existed since D-3/F-1; F-5 makes them real.
   `C-g` is the escape hatch). Known inherited gap: the drain attributes
   requests to the acting session, so a command that slept *then* prompted may
   ask the wrong client — same attribution rule as `UiEffects`, resolved by
-  the async server loop, not here.
+  the async server loop, not here. *(Resolved 2026-07-10, Slice AL-1:
+  requests now relay to the parked command's owner — `docs/async-loop.md`
+  AL1-4.)*
 
 - **P4-22 (clipboard write is fire-and-forget).** `iota.clipboard.write(text[,
   register])` enqueues a `ClipboardWrite` entry **without yielding** — a yank
@@ -257,7 +259,9 @@ session-map access: `CursorStyle` routes to every session focused on the
 tagged view (mirrors share the caret's shape); status/message stay
 actor-only. Known edge inside the documented attribution gap: a quit and a
 prompt queued in the same tick by *different* commands leaves the prompt in
-the VM queue until the next input relays it.
+the VM queue until the next input relays it. *(Closed 2026-07-10, Slice
+AL-1: drains are per-segment, so two commands' effects can no longer share a
+tick — `docs/async-loop.md` AL1-4.)*
 
 Live smoke over a real daemon socket: `"+yy` landed the line (with its
 linewise trailing newline) in the client's fake clipboard (`:clip` showed
@@ -275,7 +279,8 @@ TUI modal prompt UI and real split layouts (Phase 5); OSC 52 clipboard
 *read* (terminal support is scarce and off by default); a system-clipboard
 crate (arboard) behind a feature if OSC 52 proves insufficient; request
 timeouts (local clients; `C-g` cancels); effect/request attribution for
-demoted commands (the async-server-loop rewrite owns it).
+demoted commands (the async-server-loop rewrite owns it; *landed 2026-07-10,
+Slice AL-1*).
 
 ## Slice F-4: connection lifecycle
 
@@ -357,7 +362,9 @@ forever).
   `C-q` now sends `Goodbye` best-effort before teardown. Known gap, inherited
   not new: effects drained on a later acting path (a *demoted* command
   resuming) attribute to the wrong session — true for `Status`/`Message`
-  since D-7, resolved by the async server loop, not here.
+  since D-7, resolved by the async server loop, not here. *(Resolved
+  2026-07-10, Slice AL-1: every Lua segment drains to its owner —
+  `docs/async-loop.md` AL1-4.)*
 
 - **P4-20 (version-negotiation hardening).** `HelloResult.version` now honors
   its documented contract ("the version the server agreed to speak") by
@@ -440,7 +447,7 @@ behind a `0o700` dir does not need it yet); listener shutdown-on-drop (the
 blocked accept thread lingers until the next accept or process exit; the
 binary removes the socket file itself); Windows named-pipe teardown; auth;
 effect attribution for demoted commands (inherited from D-7, resolved by the
-async server loop).
+async server loop; *landed 2026-07-10, Slice AL-1*).
 
 ## Slice F-3: shared-view mirroring
 

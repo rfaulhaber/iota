@@ -742,6 +742,11 @@ implementation needed:
   existed to solve — there are no stray signals — so that mechanism is dropped.
   When the server loop becomes async (Phase 4/5) this is a `tokio::select!` over
   the transport and a `sleep`; the deadline model carries over unchanged.
+  *(Settled 2026-07-10, Slice AL-1: the loop went async as a merged-channel
+  event loop, not a `tokio::select!` — `docs/async-loop.md` AL1-1 — and the
+  deadline model did carry over unchanged. `fire_due` became `fire_next_due`:
+  one firing per call, each drained as its arming connection's own attributed
+  segment, AL1-4.)*
 - **The walk returns facts, not a decision.** `iota.keymap.walk(ctx, tokens)`
   returns `{ run, more, fallback }`; the Rust router owns the dispatch / wait /
   flush policy (the "Rust owns the cross-keystroke machine" half of §6). `step`

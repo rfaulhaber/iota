@@ -190,3 +190,78 @@ rides the same machinery and is deferred until it is observed to matter.
 - **Regression:** full workspace suite; golden corpus untouched (no wire
   change — the protocol freeze is not exercised by this slice); `:bench`
   keystroke p50 unchanged (the doorbell adds nothing to the input path).
+
+## 7. As-built (2026-07-10)
+
+Landed as designed, with these deviations and measurements:
+
+- **`SYNC_PARSE_MAX` = 64 KiB, measured.** The bundled rust grammar parses
+  at ~4–5 MB/s (release; 64 KiB ≈ 17 ms, 256 KiB ≈ 73 ms, 1 MiB ≈ 219 ms),
+  an order slower than assumed when the design said "provisional 256 KiB" —
+  the measurement, not the guess, set the constant. Conveniently iota's two
+  largest sources (~150–180 KB) dogfood the background path.
+- **Wake segments render with the input path's fan-out, not `render_all`.**
+  The first live smoke exposed why the design's "render once at the end"
+  was wrong: `render()` emits a delta even for a no-change view, so a
+  `render_all` per wake pushed unsolicited no-op renders that put the
+  lockstep debug client one render behind per background event. As built:
+  a resumed command renders its owner unconditionally (cursor may move
+  without an edit) plus the version-gated observer broadcast — a segment
+  that changed nothing sends nothing; a parse install renders exactly the
+  windows showing the installed buffer (`render_buffer_windows`), forced
+  because an attach bumps no version for the gate to see. The keychord
+  timeout branch keeps its historical `render_all`.
+- **The debug client settles instead of assuming lockstep.** As the
+  permanent protocol harness (G5-7) it now lives under a server that
+  pushes: the shared input tail is `tick` (the sync point, unchanged — so
+  `:bench` still measures the G5-4 round trip) followed by a non-blocking
+  `drain`, and the empty-line reprint drains first — the display converges
+  on pushed state instead of trailing it by one render per wake.
+- **`Pending.client` already existed** (G3-2 threaded the arming client for
+  `ctx.client`); the router change reduced to recording per-firing results:
+  `fire_due` became `fire_next_due` returning the arming client, one firing
+  per call. `pump_one` reports a resumed command's Lua error *inside*
+  `Pumped` (id + terminal preserved for ownership cleanup) rather than as
+  `Err`; `dispatch_function` alone feeds `take_newly_demoted`, so re-parks
+  through `resume_one` never re-report. The doorbell is a `ResumeGate`
+  (channel + waker bundled; ring strictly after send) so no future effect
+  arm can deliver a resumption without waking the loop.
+- **A quit segment drains its client requests as owner-gone** (prompts
+  resolve `nil`, writes drop) instead of returning early — the design's
+  AL1-4 rule, which also closed the P4-19 same-tick quit+prompt edge.
+- **`iota-lua` gained a direct `tree-sitter` dependency**: `ParseDone`
+  carries `Parser`/`Tree` across the channel so `Syntax::from_background`
+  can mint the epoch at install time on the main thread; `iota-treesitter`
+  does not re-export those types. The alternative — assembling `Syntax` on
+  the worker — was rejected to keep epoch allocation at install.
+- **`edit`'s `buffer-open` hook already auto-attaches by extension**, so
+  opening a large file starts the background parse before any explicit
+  `set-language`; a subsequent explicit attach simply bumps the generation
+  and the first parse's result is discarded. Observed live, works as the
+  generation rules require.
+- **Measured**: scratch-buffer keystroke p50 44 µs (G-5 baseline ~39 µs —
+  the doorbell and per-segment drains add nothing measurable); on a 205 KB
+  rust buffer with syntax attached, keystroke p50 666 µs (incremental sync
+  + highlight refresh; inside the ≤1 ms budget with ~⅓ headroom — the first
+  real datum for the boundary-cost watch on large highlighted files);
+  `set-language` on that buffer returns in ~17 ms (walk + spawn + snapshot)
+  vs ~50–70 ms inline. 739 workspace tests (27 new: 6 core/treesitter, 14
+  iota-lua, 7 server integration), clippy/fmt/boundary clean, golden corpus
+  untouched at 33 pins. Live smoke 9/9 over the release debug client.
+
+### Deferred (AL-1 gaps)
+
+- File-IO yield effects (async atomic save, `load_buffer` migration) — the
+  AL-2 candidate; `ViewHandle:save` still blocks the loop on `fs_err::write`.
+- Non-blocking socket sends (a stalled client's OS buffer can block the
+  loop thread; local trusted clients drain promptly).
+- Backgrounding the overflow full reparse (`Syntax::sync`'s
+  `SyntaxDrain::Overflowed` arm still parses inline; the machinery to move
+  it now exists).
+- C-g cancellation wiring must clear `command_owners` when it lands (noted
+  on the field).
+- The parse job occupies a runtime worker for the parse's duration;
+  `spawn_blocking` is the refinement if it ever contends.
+- Multi-window repaint after install shares the TS-3 single-consumer damage
+  caveat: the first window's refresh drains the repaint; a second window on
+  the same buffer restyles on its next edit-driven render.

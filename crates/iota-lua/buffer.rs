@@ -364,12 +364,43 @@ impl UserData for BufferHandle {
                 crate::highlight::detach(lua, this.id);
                 return Ok(());
             };
-            let built = this.with_buffer_mut(lua, |buf| {
-                iota_treesitter::Syntax::new(&name, buf).map_err(mlua::Error::external)
-            })?;
-            syntax::put(lua, this.id, built);
-            crate::highlight::attach(lua, this.id, &name)?;
-            Ok(())
+            // The registry check stays synchronous and raising: an unknown
+            // grammar must fail the call, never a silent background job
+            // (docs/async-loop.md §4). Checked before the path split so the
+            // raise cannot move off-thread.
+            if iota_treesitter::language(&name).is_none() {
+                return Err(mlua::Error::external(
+                    iota_treesitter::Error::UnknownLanguage(name),
+                ));
+            }
+            let byte_len = this.with_buffer(lua, |buf| Ok(buf.len_bytes()))?;
+            match crate::syntax_jobs::background_threshold(lua) {
+                // Expensive attach with the background machinery installed:
+                // snapshot and parse off-thread (docs/async-loop.md AL1-6). The
+                // call returns immediately; the buffer reads detached until
+                // install_ready lands the tree.
+                Some(threshold) if byte_len > threshold => {
+                    let (store, version) = this.with_buffer_mut(lua, |buf| {
+                        // Discard history predating the snapshot — the
+                        // background analogue of Syntax::new's edit-log discard.
+                        let _ = buf.take_syntax_edits();
+                        Ok((buf.snapshot_store(), buf.version()))
+                    })?;
+                    let generation = syntax::begin_pending(lua, this.id, &name);
+                    crate::syntax_jobs::spawn(lua, this.id, name, generation, store, version);
+                    Ok(())
+                }
+                // Cheap attach, or no background machinery (headless, tests):
+                // the original inline full parse, unchanged.
+                _ => {
+                    let built = this.with_buffer_mut(lua, |buf| {
+                        iota_treesitter::Syntax::new(&name, buf).map_err(mlua::Error::external)
+                    })?;
+                    syntax::put(lua, this.id, built);
+                    crate::highlight::attach(lua, this.id, &name)?;
+                    Ok(())
+                }
+            }
         });
 
         methods.add_method("language", |lua, this, ()| {

@@ -11,6 +11,7 @@ pub mod scheduler;
 pub(crate) mod stale;
 pub mod state;
 pub(crate) mod syntax;
+pub mod syntax_jobs;
 pub mod task;
 pub mod ui;
 pub mod view;

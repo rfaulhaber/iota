@@ -875,11 +875,43 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     → =[new file]= + both windows re-labelled with the basename, =:w=
     created the file, clean exit; =protocol 1.0= banner over the debug
     client.
-44. NEXT: *the async server loop* (background parsing, effect
-    attribution) — the standing cross-cutting refactor, now at the top of
-    the post-freeze list; it unblocks background-domain highlighting
-    (Phase 6 remainder: injections, more grammars, language modes) and
-    the demoted-command attribution gap. Then Phase 7 (search & replace).
+44. [DONE 2026-07-10] *the async server loop* (Slice AL-1, design:
+    =docs/async-loop.md=, decisions AL1-1..AL1-8) — the standing
+    cross-cutting refactor since D-7. The as-built loop needed no
+    =tokio::select!=: the P4-8 merged event channel *is* the select
+    (AL1-1); background completions ring a doorbell waker that enqueues
+    =ServerEvent::Wake= (AL1-2), so a slept command resumes with *no
+    further input* — previously invisible to the loop until someone
+    typed. =pump= left =after_input= entirely (AL1-3): every Lua
+    excursion is now an *attributed segment* (initial dispatch, one
+    =pump_one= resume, one =fire_next_due= timeout firing) whose
+    =UiEffects=/=ClientRequests= drain to the segment's *owner* — the
+    server-side =command_owners= map is fed by the dispatcher's
+    =take_newly_demoted()= (first park only, so ownership survives
+    re-parks). Closes: scheduler-resume misattribution, the
+    timeout-branch effect swallow, the P4-21 slept-then-prompted gap,
+    and the same-tick quit+prompt edge (quit segments drain their
+    requests as owner-gone). Owner disconnect leaves commands running;
+    their effects drop, prompts resolve =nil=. *Background parsing*
+    (AL1-6/7/8): =TextStore::clone_box= (the D2 abstraction's first
+    snapshot primitive), =parse_snapshot= on the scheduler for attaches
+    over =SYNC_PARSE_MAX= (64 KiB — measured: rust grammar ~4–5 MB/s, so
+    ~15 ms inline ceiling; iota's two largest sources dogfood the
+    background path), generation-stamped install with =catch_up= edit-log
+    replay (overflow → respawn from a fresh snapshot); pending reads as
+    detached, so highlighting degrades to unstyled via the existing
+    =line_spans= version guard — no highlight.rs change needed. No wire
+    changes; the frozen corpus is untouched. Deferred, named: async
+    save / file-IO yield effects (*AL-2 candidate*: =__effect="io"=
+    vocabulary; =ViewHandle:save= still blocks, =load_buffer= still
+    mlua-async), non-blocking socket sends (a stalled client's OS buffer
+    can block the loop — flagged in scouting), backgrounding the
+    overflow reparse, C-g wiring clearing =command_owners=.
+45. NEXT: either *AL-2* (file-IO yield effects: async atomic save +
+    =load_buffer= migration onto the dispatcher's effect vocabulary —
+    small, closes the last D7 warts) or the *Phase 6 remainder*
+    (background-domain highlighting, injections, more grammars, language
+    modes — now unblocked). Then Phase 7 (search & replace).
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
@@ -1094,8 +1126,10 @@ grammars, node introspection surface) was pulled forward and landed
 TS-4 (retained node handles + structural motions/text objects), and TS-5
 (indentation) — see steps 18–22 in the Phase 1 status list. Remaining here:
 injections, additional grammars, language modes (needs Phase 3 hooks), and
-moving parse/highlight work to the background domain once the server loop is
-async.
+moving *highlight* work to the background domain — the parse half landed
+2026-07-10 (Slice AL-1, item 44: background attach parse over a store
+snapshot; the loop is now async in the merged-event-channel sense, so the
+highlighting move is unblocked).
 
 ** Phase 7: Search and Replace
 :PROPERTIES:

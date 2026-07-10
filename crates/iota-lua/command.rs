@@ -30,6 +30,7 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use iota_core::buffer::BufferId;
 use mlua::{Function, Lua, MultiValue, Table, Thread, ThreadStatus, Value};
+use parking_lot::Mutex;
 
 use crate::client_request::{self, ClientRequestEffect};
 use crate::scheduler::{JobId, Scheduler};
@@ -47,6 +48,26 @@ pub enum Dispatch {
     Completed,
     /// Yielded and was demoted to the background domain; resumes later.
     Demoted(CommandId),
+}
+
+/// The outcome of one [`pump_one`](Dispatcher::pump_one): which command resumed
+/// and how that segment ended. Deliberately not `Err`-shaped for a resumed Lua
+/// error — the caller must learn `id` and `terminal` even then, so the error
+/// rides here instead of losing that context to `?`.
+#[derive(Debug)]
+pub struct Pumped {
+    /// The command that was resumed.
+    pub id: CommandId,
+    /// `true` if the command is no longer parked: it either finished this segment
+    /// (its coroutine returned) or raised. `false` if it yielded again and
+    /// re-parked.
+    pub terminal: bool,
+    /// The error a resumed command raised, if any. The command is [`terminal`]
+    /// and its `id` is known regardless; [`pump`](Dispatcher::pump) turns this
+    /// back into the `Err` its historical callers expect.
+    ///
+    /// [`terminal`]: Pumped::terminal
+    pub error: Option<mlua::Error>,
 }
 
 /// The Lua setup installed into the `iota` global: the command registry and the
@@ -78,6 +99,38 @@ struct Resumption {
     value: ResumeValue,
 }
 
+/// The doorbell the server installs (AL1-2): a completed background job (or a
+/// [`resolve`](Dispatcher::resolve)) rings it so the resume becomes a wake source
+/// of the serve loop's blocking point. Default-absent — tests and simple drivers
+/// pump directly, so no wake is needed.
+type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// The resumption channel paired with the doorbell current when it was taken.
+/// Every path that queues a [`Resumption`] does so through [`send`](ResumeGate::send),
+/// so no effect arm can deliver a resumption without ringing — the wake and the
+/// value cannot drift apart.
+///
+/// Contract: **ring after the send, never before.** A wake that raced ahead of
+/// its value would find [`pump`](Dispatcher::pump) an empty channel and the value
+/// would then sit unwaked until the next unrelated ring. In the enforced order a
+/// spurious ring is harmless (pumping an empty channel is a no-op) and N sends
+/// coalesce into as few wakes as the loop needs — each wake drains whatever is
+/// ready.
+#[derive(Clone)]
+struct ResumeGate {
+    tx: Sender<Resumption>,
+    waker: Option<Waker>,
+}
+
+impl ResumeGate {
+    fn send(&self, resumption: Resumption) {
+        let _ = self.tx.send(resumption);
+        if let Some(waker) = &self.waker {
+            waker();
+        }
+    }
+}
+
 /// A parked command: its coroutine, the background job feeding it (if any), and
 /// the buffer versions it had acknowledged when it parked (DESIGN §4.2 — these
 /// become the [`StaleGuard`] for its next resumed segment).
@@ -98,6 +151,14 @@ pub struct Dispatcher {
     next_id: u64,
     resume_tx: Sender<Resumption>,
     resume_rx: Receiver<Resumption>,
+    /// Rung after every resumption is queued (AL1-2). Behind a lock so the server
+    /// can install it after construction and a spawned job can clone the current
+    /// one at spawn time.
+    waker: Mutex<Option<Waker>>,
+    /// Commands that parked *for the first time* since the last drain (AL1-5).
+    /// The server maps each to the segment's owner; re-parks never appear here,
+    /// so ownership assigned at first park survives arbitrarily many resumes.
+    newly_demoted: Mutex<Vec<CommandId>>,
 }
 
 impl Dispatcher {
@@ -110,7 +171,24 @@ impl Dispatcher {
             next_id: 0,
             resume_tx,
             resume_rx,
+            waker: Mutex::new(None),
+            newly_demoted: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Install the doorbell rung after each resumption is queued (AL1-2). The
+    /// server passes a closure that enqueues a wake on its event loop; without one
+    /// (tests, the blocking debug-client pump) resumptions still queue and
+    /// [`pump`](Dispatcher::pump) still drains them — only the automatic wake is
+    /// absent. A job captures the waker current when it was spawned.
+    pub fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
+        *self.waker.lock() = Some(waker);
+    }
+
+    /// Drain the ids of commands that parked for the first time since the last
+    /// call (AL1-5). The server maps each to the segment that spawned it.
+    pub fn take_newly_demoted(&self) -> Vec<CommandId> {
+        std::mem::take(&mut self.newly_demoted.lock())
     }
 
     /// Install the `iota.command` / `iota.async` Lua surface. Call once, after
@@ -138,27 +216,60 @@ impl Dispatcher {
     ) -> mlua::Result<Dispatch> {
         let thread = lua.create_thread(function)?;
         let id = self.alloc_id();
-        self.drive(lua, id, thread, arg)
+        let dispatch = self.drive(lua, id, thread, arg)?;
+        if let Dispatch::Demoted(id) = dispatch {
+            // First park only: re-parks resume through `pump_one`, which drives
+            // the coroutine directly and never reaches this seam (AL1-5).
+            self.newly_demoted.lock().push(id);
+        }
+        Ok(dispatch)
     }
 
     /// Resume every command whose effect has completed since the last call,
-    /// without blocking. Call on the main thread between keystrokes.
+    /// without blocking. Call on the main thread between keystrokes. Stops and
+    /// surfaces the first resumed command that raised, leaving any still-queued
+    /// resumptions for the next call — the historical behaviour its callers rely
+    /// on.
     pub fn pump(&mut self, lua: &Lua) -> mlua::Result<()> {
-        while let Ok(resumption) = self.resume_rx.try_recv() {
-            self.resume(lua, resumption)?;
+        while let Some(pumped) = self.pump_one(lua)? {
+            if let Some(error) = pumped.error {
+                return Err(error);
+            }
         }
         Ok(())
     }
 
+    /// Resume at most one ready command and report what happened, without
+    /// blocking. `Ok(None)` when nothing is ready. Resumptions for cancelled
+    /// commands are discarded transparently — they are not a resumed segment — so
+    /// a returned [`Pumped`] always names a command that actually ran. Unlike
+    /// [`pump`](Dispatcher::pump), a resumed command's Lua error is reported *in*
+    /// the [`Pumped`] (its `error` field) rather than as `Err`, so the caller
+    /// still learns the id and that the command is terminal; only genuine
+    /// infrastructure failures surface as `Err`.
+    pub fn pump_one(&mut self, lua: &Lua) -> mlua::Result<Option<Pumped>> {
+        loop {
+            let Ok(resumption) = self.resume_rx.try_recv() else {
+                return Ok(None);
+            };
+            if let Some(pumped) = self.resume_one(lua, resumption)? {
+                return Ok(Some(pumped));
+            }
+        }
+    }
+
     /// Block up to `timeout` for one effect to complete and resume its command.
     /// Returns `true` if one was processed. Intended for tests and simple
-    /// drivers; production code uses [`pump`](Dispatcher::pump).
+    /// drivers; production code uses [`pump`](Dispatcher::pump). A resumed
+    /// command's Lua error propagates as `Err`, as it always has here.
     pub fn pump_blocking(&mut self, lua: &Lua, timeout: Duration) -> mlua::Result<bool> {
         match self.resume_rx.recv_timeout(timeout) {
-            Ok(resumption) => {
-                self.resume(lua, resumption)?;
-                Ok(true)
-            }
+            Ok(resumption) => match self.resume_one(lua, resumption)? {
+                Some(Pumped {
+                    error: Some(error), ..
+                }) => Err(error),
+                _ => Ok(true),
+            },
             Err(_) => Ok(false),
         }
     }
@@ -194,18 +305,19 @@ impl Dispatcher {
     }
 
     /// Resolve a command parked on a server-initiated request (P4-21): feed the
-    /// client's answer back over the resumption channel so the next
-    /// [`pump`](Dispatcher::pump) resumes it. `None` resumes the command with
-    /// `nil` (a declined prompt or absent clipboard); `Some(text)` with the
-    /// string. A resolve for a cancelled id sends harmlessly — [`resume`] drops
-    /// it under the existing stale-resumption rule. The send failing (channel
-    /// gone) is ignored, matching the background-effect path.
+    /// client's answer back over the resumption channel and ring the doorbell so
+    /// the resume happens as the next wake iteration (AL1-3). `None` resumes the
+    /// command with `nil` (a declined prompt or absent clipboard); `Some(text)`
+    /// with the string. A resolve for a cancelled id sends harmlessly —
+    /// [`pump_one`](Dispatcher::pump_one) discards it under the stale-resumption
+    /// rule. The send failing (channel gone) is ignored, matching the
+    /// background-effect path.
     pub fn resolve(&self, id: CommandId, value: Option<String>) {
         let value = match value {
             None => ResumeValue::Unit,
             Some(text) => ResumeValue::Text(text),
         };
-        let _ = self.resume_tx.send(Resumption { id, value });
+        self.resume_gate().send(Resumption { id, value });
     }
 
     // ── Internals ────────────────────────────────────────────────────
@@ -251,19 +363,56 @@ impl Dispatcher {
         }
     }
 
-    fn resume(&mut self, lua: &Lua, resumption: Resumption) -> mlua::Result<()> {
-        let Some(parked) = self.parked.remove(&resumption.id) else {
+    /// The resumption channel bundled with the doorbell current at this instant.
+    /// Reading the waker here (not at construction) is what lets the server
+    /// install it after the fact and each job capture the one in force when it
+    /// spawned.
+    fn resume_gate(&self) -> ResumeGate {
+        ResumeGate {
+            tx: self.resume_tx.clone(),
+            waker: self.waker.lock().clone(),
+        }
+    }
+
+    /// The single resume path (AL1-3): drive `resumption`'s command one segment
+    /// and classify the outcome. `Ok(None)` means the command was already
+    /// cancelled and the resumption is discarded; otherwise the returned
+    /// [`Pumped`] names the command, says whether it is now terminal, and carries
+    /// any Lua error it raised. Only an infrastructure failure (materializing the
+    /// resume value) surfaces as `Err`.
+    fn resume_one(&mut self, lua: &Lua, resumption: Resumption) -> mlua::Result<Option<Pumped>> {
+        let id = resumption.id;
+        let Some(parked) = self.parked.remove(&id) else {
             // Already cancelled; drop the stale result.
-            return Ok(());
+            return Ok(None);
         };
         let value = resumption.value.into_lua_value(lua)?;
         // The staleness guard is active for exactly this resumed segment;
         // installing/removing app_data requires no outstanding borrows, which
         // holds here (between keystrokes, outside any editor borrow).
         lua.set_app_data(StaleGuard::new(parked.observed));
-        let driven = self.drive(lua, resumption.id, parked.thread, value);
+        let driven = self.drive(lua, id, parked.thread, value);
         lua.remove_app_data::<StaleGuard>();
-        driven.map(|_| ())
+        // A re-park is not terminal; a clean finish or a raise both retire the
+        // command — an erroring resume must count as terminal so the server can
+        // release its ownership.
+        Ok(Some(match driven {
+            Ok(Dispatch::Demoted(_)) => Pumped {
+                id,
+                terminal: false,
+                error: None,
+            },
+            Ok(Dispatch::Completed) => Pumped {
+                id,
+                terminal: true,
+                error: None,
+            },
+            Err(error) => Pumped {
+                id,
+                terminal: true,
+                error: Some(error),
+            },
+        }))
     }
 
     /// Interpret a yielded effect table. A background effect (`sleep`, `echo`)
@@ -282,7 +431,9 @@ impl Dispatcher {
             .as_table()
             .ok_or_else(|| mlua::Error::external("async effect must be a table"))?;
         let kind: String = table.get("__effect")?;
-        let tx = self.resume_tx.clone();
+        // Capture the doorbell current at spawn time alongside the channel, so
+        // the job's completion both delivers its value and wakes the loop.
+        let gate = self.resume_gate();
 
         let job = match kind.as_str() {
             "sleep" => {
@@ -291,7 +442,7 @@ impl Dispatcher {
                     tokio::select! {
                         () = cancel.cancelled() => {}
                         () = tokio::time::sleep(Duration::from_millis(ms)) => {
-                            let _ = tx.send(Resumption { id, value: ResumeValue::Unit });
+                            gate.send(Resumption { id, value: ResumeValue::Unit });
                         }
                     }
                     Ok::<(), JobError>(())
@@ -300,7 +451,7 @@ impl Dispatcher {
             "echo" => {
                 let text: String = table.get("text")?;
                 Some(self.scheduler.spawn(move |_cancel| async move {
-                    let _ = tx.send(Resumption {
+                    gate.send(Resumption {
                         id,
                         value: ResumeValue::Text(text),
                     });
@@ -649,6 +800,165 @@ mod tests {
         dispatcher.pump(runtime.lua()).unwrap();
         assert_eq!(dispatcher.parked_count(), 0);
         assert!(runtime.eval::<Option<bool>>("RESUMED").unwrap().is_none());
+    }
+
+    // ── AL-1: doorbell, pump_one, demotion reporting ─────────────────
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn waker_rings_when_a_job_completes() {
+        let (runtime, mut dispatcher) = setup();
+        runtime
+            .exec(r#"iota.command.define("job", function() iota.async.echo("x") end)"#)
+            .unwrap();
+
+        let (tx, rx) = crossbeam_channel::unbounded::<()>();
+        dispatcher.set_waker(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+
+        let id = demoted(dispatcher.dispatch(runtime.lua(), "job").unwrap());
+        // No further input: the doorbell alone must announce the ready resumption.
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let pumped = dispatcher.pump_one(runtime.lua()).unwrap().unwrap();
+        assert_eq!(pumped.id, id);
+        assert!(pumped.terminal);
+        assert_eq!(dispatcher.parked_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn waker_rings_on_resolve() {
+        let (runtime, mut dispatcher) = setup();
+        runtime
+            .exec(r#"iota.command.define("ask", function() iota.prompt("Q?") end)"#)
+            .unwrap();
+
+        let (tx, rx) = crossbeam_channel::unbounded::<()>();
+        dispatcher.set_waker(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+
+        let id = demoted(dispatcher.dispatch(runtime.lua(), "ask").unwrap());
+        dispatcher.resolve(id, Some("a".to_owned()));
+        // A wire `Response` resolving a prompt rings the same doorbell a job does.
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pump_one_processes_ready_resumptions_in_fifo_order() {
+        let (runtime, mut dispatcher) = setup();
+        runtime
+            .exec(r#"iota.command.define("ask", function() iota.prompt("Q?") end)"#)
+            .unwrap();
+
+        let id_a = demoted(dispatcher.dispatch(runtime.lua(), "ask").unwrap());
+        let id_b = demoted(dispatcher.dispatch(runtime.lua(), "ask").unwrap());
+        dispatcher.resolve(id_a, Some("a".to_owned()));
+        dispatcher.resolve(id_b, Some("b".to_owned()));
+
+        assert_eq!(
+            dispatcher.pump_one(runtime.lua()).unwrap().unwrap().id,
+            id_a
+        );
+        assert_eq!(
+            dispatcher.pump_one(runtime.lua()).unwrap().unwrap().id,
+            id_b
+        );
+        assert!(dispatcher.pump_one(runtime.lua()).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn pump_one_terminal_flag_tracks_reparks_and_completion() {
+        let (runtime, mut dispatcher) = setup();
+        runtime
+            .exec(
+                r#"iota.command.define("ask2", function()
+                       iota.prompt("Q1")
+                       iota.prompt("Q2")
+                   end)"#,
+            )
+            .unwrap();
+
+        let id = demoted(dispatcher.dispatch(runtime.lua(), "ask2").unwrap());
+        dispatcher.resolve(id, Some("a".to_owned()));
+        let first = dispatcher.pump_one(runtime.lua()).unwrap().unwrap();
+        assert_eq!(first.id, id);
+        assert!(!first.terminal, "still parked on the second prompt");
+        assert!(first.error.is_none());
+
+        dispatcher.resolve(id, Some("b".to_owned()));
+        let second = dispatcher.pump_one(runtime.lua()).unwrap().unwrap();
+        assert_eq!(second.id, id);
+        assert!(second.terminal);
+        assert!(second.error.is_none());
+        assert_eq!(dispatcher.parked_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn pump_one_surfaces_a_resumed_lua_error() {
+        let (runtime, mut dispatcher) = setup();
+        runtime
+            .exec(
+                r#"iota.command.define("ask_boom", function()
+                       iota.prompt("Q?")
+                       error("kaboom")
+                   end)"#,
+            )
+            .unwrap();
+
+        let id = demoted(dispatcher.dispatch(runtime.lua(), "ask_boom").unwrap());
+        dispatcher.resolve(id, Some("x".to_owned()));
+        let pumped = dispatcher.pump_one(runtime.lua()).unwrap().unwrap();
+        assert_eq!(pumped.id, id, "the caller still learns the id on error");
+        assert!(pumped.terminal, "a raising resume retires the command");
+        let err = pumped.error.unwrap();
+        assert!(
+            err.to_string().contains("kaboom"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(dispatcher.parked_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn take_newly_demoted_reports_first_park_only() {
+        let (runtime, mut dispatcher) = setup();
+
+        // A command that completes without yielding never appears.
+        runtime
+            .exec(r#"iota.command.define("sync_cmd", function() TEST_BUFFER:insert(0, "x") end)"#)
+            .unwrap();
+        assert_eq!(
+            dispatcher.dispatch(runtime.lua(), "sync_cmd").unwrap(),
+            Dispatch::Completed
+        );
+        assert!(dispatcher.take_newly_demoted().is_empty());
+
+        // A command that yields twice appears exactly once, at its first park.
+        runtime
+            .exec(
+                r#"iota.command.define("ask2", function()
+                       iota.prompt("Q1")
+                       iota.prompt("Q2")
+                   end)"#,
+            )
+            .unwrap();
+        let id = demoted(dispatcher.dispatch(runtime.lua(), "ask2").unwrap());
+        assert_eq!(dispatcher.take_newly_demoted(), vec![id]);
+        assert!(
+            dispatcher.take_newly_demoted().is_empty(),
+            "already drained; nothing new"
+        );
+
+        dispatcher.resolve(id, Some("a".to_owned()));
+        let first = dispatcher.pump_one(runtime.lua()).unwrap().unwrap();
+        assert!(!first.terminal);
+        assert!(
+            dispatcher.take_newly_demoted().is_empty(),
+            "a re-park must not re-report ownership"
+        );
+
+        dispatcher.resolve(id, Some("b".to_owned()));
+        dispatcher.pump_one(runtime.lua()).unwrap().unwrap();
+        assert!(dispatcher.take_newly_demoted().is_empty());
     }
 
     // ── E_STALE (DESIGN §4.2 staleness rules, invariant #6) ──────────

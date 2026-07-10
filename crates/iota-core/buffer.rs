@@ -493,6 +493,15 @@ impl Buffer {
         self.store.chunk_at_byte(byte)
     }
 
+    /// A cheap snapshot of the store for a background consumer (background
+    /// parsing, `docs/async-loop.md` AL1-6). Edits applied to this buffer
+    /// after the snapshot is taken are invisible to it; pair with
+    /// [`take_syntax_edits`](Buffer::take_syntax_edits) draining at snapshot
+    /// time and replaying against it later to catch up.
+    pub fn snapshot_store(&self) -> Box<dyn TextStore> {
+        self.store.clone_box()
+    }
+
     // ── Undo ─────────────────────────────────────────────────────────
 
     /// Finalize the edits recorded since the last commit as a single undo step,

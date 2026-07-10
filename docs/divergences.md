@@ -67,6 +67,10 @@ so a CRDT backend can replace `ropey` without touching the Lua API.
       the only impl; `Buffer` holds `Box<dyn TextStore>`. Normalization,
       versioning, and overlap resolution live in `Buffer`, not the store, so
       they are written once rather than per backend.
+- [x] The trait grew its first snapshot primitive 2026-07-10 (Slice AL-1,
+      `docs/async-loop.md` AL1-6): `clone_box` — a cheap structural clone
+      backing background parsing (`Buffer::snapshot_store`). A future CRDT
+      store must satisfy it cheaply too; the contract is on the trait doc.
 
 ### D3 — Batch apply, `AppliedEdits`, version counter (RESOLVED 2026-06-28)
 
@@ -173,7 +177,7 @@ split landed 2026-07-03 (see the last checkbox).
       sessions, change-operator+insert, counted `x`, and `.`-replay in
       groups, splits on arrow-in-insert, and binds `u`/`C-r`.
 
-### D7 — Yield-demotion command model (LARGELY RESOLVED 2026-06-30; E_STALE landed 2026-07-02; keymap layer in progress)
+### D7 — Yield-demotion command model (RESOLVED 2026-07-10; E_STALE landed 2026-07-02; attribution + wake closed by Slice AL-1)
 
 `DESIGN.md` §4.2: every command runs in a fresh Lua coroutine; completing
 without yielding = interactive; yielding = demoted to background, resumed on
@@ -194,6 +198,15 @@ the existing `Scheduler`.
       and the *main thread* resumes the coroutine. Lua never runs off-thread;
       only inert data crosses. (The previous `mlua`-async-on-tokio path in
       `runtime.rs::load_buffer` remains for now and should migrate to an effect.)
+- [x] The two structural gaps this model carried since D7 closed 2026-07-10
+      (Slice AL-1, `docs/async-loop.md`): completions now *wake* the serve
+      loop (a doorbell into the merged event channel — previously a resumed
+      command waited for the next unrelated input), and every Lua segment
+      drains its effects/requests to the segment's *owner* (previously the
+      drain-triggering "acting" connection — wrong for scheduler resumes,
+      absent entirely on the timeout branch). `load_buffer`'s mlua-async wart
+      and the synchronous `ViewHandle:save` stopgap remain, queued as the
+      AL-2 file-IO-effect candidate in the project plan.
 - [x] `buffer:transact(fn)` (yield-forbidden apply segment): runs `fn` in a
       child coroutine and rejects a yield as an error. Tested with the
       *gather async, apply sync* idiom (`iota.async.echo` then `transact`).

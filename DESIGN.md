@@ -497,6 +497,14 @@ synchronous on access, version-stamped for the background migration (§4);
 grammars (rust, lua) are compiled in; the TS-1 Lua surface is
 `buffer:set_language` / `:language` / `:syntax_node_at`.
 
+*As-built (Slice AL-1, 2026-07-10):* the background migration landed for
+the expensive case — an attach over 64 KiB parses against a store snapshot
+on the scheduler and installs on the main thread with a generation-stamped
+edit-log catch-up (`docs/async-loop.md` AL1-6/7). Pending buffers read as
+detached; highlighting renders unstyled until install. Incremental
+keystroke sync stays inline. Background *highlighting* (this section's
+first paragraph) remains the Phase 6 remainder, now unblocked.
+
 ## 13. LSP (Phase 9 sketch)
 
 `iota-lsp` manages server lifecycles and JSON-RPC; document sync is driven by
