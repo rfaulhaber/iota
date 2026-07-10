@@ -265,3 +265,73 @@ Landed as designed, with these deviations and measurements:
 - Multi-window repaint after install shares the TS-3 single-consumer damage
   caveat: the first window's refresh drains the repaint; a second window on
   the same buffer restyles on its next edit-driven render.
+
+## 8. Slice AL-2: file-IO effects
+
+The AL-1 follow-up named in the plan (item 45): file IO joins the
+dispatcher's yield-effect vocabulary, retiring the two acknowledged
+stopgaps — production `:w` blocking the loop thread on `fs_err::write`
+(`view.rs`, "matches the skeleton's prior crude behaviour"), and `:e`'s
+blocking read — plus the D7 wart, the mlua-async second mechanism
+(`runtime.rs::load_buffer` `create_async_function`, `BufferHandle:save`
+`add_async_method`) that no dispatched command could ever reach. After
+AL-2 there is exactly **one** way Lua suspends: yield an effect table.
+
+The job bodies already exist: `iota_core::io::write_atomic` (temp + fsync
++ rename) and the load/detect/decode pipeline. AL-2 is plumbing them into
+the coroutine protocol, with the gather-sync → yield → apply-sync shape
+`DESIGN.md` §4.2 prescribes.
+
+### 8.1 Decisions
+
+| # | Decision | Rationale |
+|---|----------|-----------|
+| AL2-1 | **Staged effects: Lua sees tokens, never bytes.** An `IoStaging` app-data map (`Arc<parking_lot::Mutex<…>>`, shared with jobs) holds each operation's payload; the shims yield `{__effect = "io", token}`. Outbound bytes (a save's encoded content) move *into* the job at spawn; inbound results (a read's decoded text) are staged *back* by the job and consumed by an apply primitive on the main thread. | A 200 KB save pushed through a Lua string is a pointless allocation; a 1 GB read surfacing as a Lua value would be a disaster. The resumption channel stays a control channel — payloads cross the thread boundary exactly once, inside Rust. |
+| AL2-2 | **`ResumeValue` grows `Outcome(Result<(), String>)`, and resumption becomes multi-value**: `Ok` resumes the coroutine as `true`, `Err(m)` as `nil, m` — the §9 environmental-failure convention crossing the park/resume boundary. `Unit`/`Text` resume exactly as before. | The shims need ok-vs-error without sentinel strings; two Lua return values is the convention every `iota.*` environmental API already follows. |
+| AL2-3 | **Save = stage → write → commit, version-gated.** `view:stage_save(path?)` runs synchronously in the segment: adopts an explicit path, refuses lossy-loaded buffers and pathless saves (`nil, {code, message}`), encodes (UTF-8 → the buffer's encoding — a memcpy-class transcode, fine inline), records the buffer version, registers the in-flight path. The job runs `write_atomic`. `view:commit_save(token)` on the resumed segment clears `modified` **iff the version is unchanged** — a buffer edited mid-write stays dirty, because the disk now holds the older content — and returns `"wrote {path}"`. **One in-flight write per path**: a second `stage_save` while one is pending returns `nil, {code = "save_in_flight", …}`. | The modified flag must mean "differs from disk"; an unconditional clear (the old `BufferHandle:save` behaviour) lies after a mid-write edit. Serializing writers per path is the cheap, honest answer to the alternative — two concurrent `write_atomic`s to one path whose *renames* race, letting an older save land last while the flag says otherwise. Refusal, not queueing: the user typed `:w` twice within one write's latency; telling them beats a hidden queue. Paths are compared as given (no canonicalization) — good enough for the editor's own save loop. |
+| AL2-4 | **Edit = stage read → load job → apply.** The job reads, encoding-detects, decodes, and stages a `LoadedFile{text, encoding, lossy, new_file}`; NotFound stages an empty new-file payload (the G5-2 rule survives verbatim); any other error resumes `nil, message` with nothing staged. `view:apply_load(token)` on the resumed segment does today's wholesale replace — one transaction, one undo node, adopts path/encoding/lossy, clears modified — and returns the `"opened {path}"` / `"\"{path}\" [new file]"` status. | Moving only the *read* off-thread keeps the buffer mutation on the main thread where every mutation lives (invariant #3). The window where another command edits the buffer mid-load ends in the same place it does today: the load wins wholesale — now stated rather than accidental. |
+| AL2-5 | **Server-stop paths drain in-flight writes, bounded.** `IoStaging` counts in-flight writes under a `parking_lot::Condvar`; every serve-loop return point waits for zero with a 5 s ceiling (log and go on timeout). Reads are droppable; `quit` (one client leaving) never waits. | Dropping the tokio runtime aborts tasks at their next await point; an aborted atomic write is not corruption (temp + rename) but it *is* a silently lost save — the one data-loss window this slice opens, closed at the only place it can be. A condvar because `std::thread::sleep` polling is workspace-banned and blocking the loop thread during shutdown is precisely fine. |
+| AL2-6 | **The mlua-async mechanism is deleted.** `runtime.rs::load_buffer`, `BufferHandle:save`, their `exec_async` tests (migrated to the effect path), and — nothing else needing it — mlua's `async` feature flag. | One suspension mechanism (D7's yield-as-effect) instead of two; the second was unreachable from dispatched commands and existed only for tests. A smaller mlua surface is a bonus. |
+| AL2-7 | **Cancel leaves a staged read until swept.** A command cancelled while parked on a read leaks its staged result (bounded: one file) until `IoStaging::clear` runs; the standing C-g wiring note (AL-1) now covers `command_owners` *and* staging. Writes leak nothing — their payload moved into the job, which runs to completion regardless. | Cancellation is unwired today; building sweep plumbing for it now would be speculation. The leak is bounded, observable, and documented at the field. |
+
+### 8.2 Surfaces
+
+`runtime/core/command.lua` gains the shims (beside `iota.async.*` /
+`iota.prompt`):
+
+```lua
+iota.io.save(view, path?)  -- → status | nil, {code, message}
+iota.io.edit(view, path)   -- → status | nil, {code, message}
+```
+
+`runtime/base/init.lua`'s `save` and `edit` commands call them (the
+`edit` command keeps its prompt fallback and `buffer-open` hook tail —
+it may now park twice, prompt then read, which D7's carried-forward
+observations already handle; the `buffer:sync()` bless before the caret
+reset stays). The vim package inherits through the shared commands. The
+old synchronous `view:save` / `view:edit` methods are **deleted**; their
+tests migrate. `ViewHandle` gains the granular primitives
+(`stage_save` / `commit_save` / `stage_read` / `apply_load`) — Rust,
+synchronous, main-thread only.
+
+### 8.3 Tests
+
+- Save: happy path through dispatch + pump (file written atomically,
+  modified cleared, `"wrote …"`); version-gated commit (edit between
+  stage and commit → modified stays true); in-flight refusal (second
+  stage on the same path → `save_in_flight`, and staging succeeds again
+  after the write lands); write failure (unwritable target) → `nil, err`
+  with the staging entry cleaned; lossy-load and no-path refusals
+  unchanged.
+- Edit: content loads through the effect path (query after pump sees the
+  file); NotFound → empty buffer + `[new file]` + path adopted;
+  read-of-a-directory → `nil, err`, buffer untouched; prompt-then-read
+  double park works.
+- Drain: returns immediately when idle; blocks until a straggler clears
+  (driven by hand on `IoStaging`, no real slow disk needed); times out
+  rather than hanging.
+- Server integration: `save` via `ExecuteCommand` delivers its status
+  through the wake path with no further input; save-then-immediate-quit
+  lands the file on disk (the AL2-5 guarantee, end-to-end).
+- Regression: no wire change; golden corpus untouched; scratch `:bench`
+  p50 unchanged.
