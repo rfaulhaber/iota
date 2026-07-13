@@ -12,6 +12,11 @@
 //! `--debug` selects the crude line-oriented [`iota_debug_client`] REPL instead
 //! of the interactive [`iota_tui`]; a non-flag argument (`iota <file>`) is opened
 //! via the `edit` command once connected (default / `--connect`).
+//!
+//! `-c/--config <file>` loads that Lua file as the config, overriding the
+//! `IOTA_CONFIG`/XDG directory resolution — the quick way to test an init
+//! file without arranging a config directory (default / `--daemon`; the
+//! server owns config, so `--connect` has nothing to load).
 
 use std::io;
 use std::thread;
@@ -35,22 +40,23 @@ fn main() {
         mode,
         file,
         mirror,
+        config,
         ..
     } = args;
 
     match mode {
-        Mode::InProcess => run_in_process(debug, file),
-        Mode::Daemon => run_daemon(),
+        Mode::InProcess => run_in_process(debug, file, config),
+        Mode::Daemon => run_daemon(config),
         Mode::Connect => run_connect(debug, mirror, file),
     }
 }
 
 /// The default: server and client in one process over the in-process transport.
-fn run_in_process(debug: bool, file: Option<Utf8PathBuf>) {
+fn run_in_process(debug: bool, file: Option<Utf8PathBuf>, config: Option<Utf8PathBuf>) {
     let (client_transport, server_transport) = in_process();
 
     let server = thread::spawn(move || {
-        if let Some(server) = build_server()
+        if let Some(server) = build_server(config)
             && let Err(err) = server.run(server_transport)
         {
             log::error!("server stopped: {err}");
@@ -67,7 +73,7 @@ fn run_in_process(debug: bool, file: Option<Utf8PathBuf>) {
 
 /// `--daemon`: bind the socket and serve a single connection (F-1). The listener
 /// removes its socket file on drop, so a clean exit leaves no stale path.
-fn run_daemon() {
+fn run_daemon(config: Option<Utf8PathBuf>) {
     let socket = socket_path();
     // `listen` secures the containing directory (per-user, 0o700, owner-verified).
     let listener = match iota_protocol::listen(&socket) {
@@ -77,7 +83,7 @@ fn run_daemon() {
             return;
         }
     };
-    let Some(server) = build_server() else {
+    let Some(server) = build_server(config) else {
         return;
     };
     log::info!("iota daemon listening on {socket}");
@@ -118,16 +124,14 @@ fn run_connect(debug: bool, mirror: bool, file: Option<Utf8PathBuf>) {
     run_client(client, debug, file);
 }
 
-/// Build the server and apply the config policy (E-4): load the user's init.lua
-/// if present, else fall back to the cua package — the neutral release default
-/// (keymap design §14, decision #33); vim is one `require("vim")` away in
-/// init.lua. `None` if the runtime failed to initialize.
-fn build_server() -> Option<Server> {
-    let config_dir = iota_server::resolve_config_dir(
-        std::env::var("IOTA_CONFIG").ok().as_deref(),
-        std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
-        std::env::var("HOME").ok().as_deref(),
-    );
+/// Build the server and apply the config policy (E-4): load the config file
+/// named by `--config` if given (overriding the environment resolution
+/// entirely), else the resolved directory's init.lua if present, else fall
+/// back to the cua package — the neutral release default (keymap design §14,
+/// decision #33); vim is one `require("vim")` away in init.lua. `None` if the
+/// runtime failed to initialize. A config that fails to load logs and boots
+/// the cua fallback rather than aborting, for the flag and directory alike.
+fn build_server(config_file: Option<Utf8PathBuf>) -> Option<Server> {
     let server = match Server::new() {
         Ok(server) => server,
         Err(err) => {
@@ -135,12 +139,28 @@ fn build_server() -> Option<Server> {
             return None;
         }
     };
-    let loaded = match &config_dir {
-        Some(dir) => server.load_user_config(dir).unwrap_or_else(|err| {
-            log::error!("failed to load config from {dir}: {err}");
-            false
-        }),
-        None => false,
+    let loaded = match &config_file {
+        Some(file) => server
+            .load_user_config_file(file)
+            .map(|()| true)
+            .unwrap_or_else(|err| {
+                log::error!("failed to load config from {file}: {err}");
+                false
+            }),
+        None => {
+            let config_dir = iota_server::resolve_config_dir(
+                std::env::var("IOTA_CONFIG").ok().as_deref(),
+                std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
+                std::env::var("HOME").ok().as_deref(),
+            );
+            match &config_dir {
+                Some(dir) => server.load_user_config(dir).unwrap_or_else(|err| {
+                    log::error!("failed to load config from {dir}: {err}");
+                    false
+                }),
+                None => false,
+            }
+        }
     };
     if !loaded && let Err(err) = server.enable_cua_bindings() {
         log::error!("failed to load cua bindings: {err}");

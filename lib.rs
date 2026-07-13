@@ -13,7 +13,9 @@ pub struct Args {
     #[arg(long)]
     pub mirror: bool,
 
-    #[arg(short, long)]
+    /// Load this Lua file as the config, overriding IOTA_CONFIG/XDG
+    /// directory resolution
+    #[arg(short, long, value_name = "FILE")]
     pub config: Option<Utf8PathBuf>,
 
     #[arg(short, long)]

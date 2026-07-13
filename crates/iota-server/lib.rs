@@ -151,6 +151,25 @@ impl Server {
         }
     }
 
+    /// Load one explicitly named config file (the `--config` flag), bypassing
+    /// the directory convention. The file's directory joins the require path
+    /// (C-3) so it can `require` siblings, exactly like a directory config's
+    /// init.lua. Unlike [`load_user_config`](Server::load_user_config), a
+    /// missing file is an error, not a fallback: the user named it, so
+    /// silently booting the zero-config default would mask a typo.
+    pub fn load_user_config_file(&self, file: &camino::Utf8Path) -> Result<(), ServerError> {
+        // A bare filename's parent is `Some("")`, which must not become a
+        // rooted `/?.lua` require entry — it means the current directory.
+        let dir = match file.parent() {
+            Some(dir) if !dir.as_str().is_empty() => dir,
+            _ => camino::Utf8Path::new("."),
+        };
+        self.extend_package_path(dir)?;
+        let code = fs_err::read_to_string(file.as_std_path()).map_err(ServerError::Config)?;
+        self.runtime.exec(&code)?;
+        Ok(())
+    }
+
     /// Prepend `dir/?.lua` and `dir/?/init.lua` to Lua's `package.path`, so a
     /// config's `require("name")` resolves against the config directory first.
     fn extend_package_path(&self, dir: &camino::Utf8Path) -> Result<(), ServerError> {
@@ -2518,6 +2537,34 @@ mod tests {
         let cfg = camino::Utf8Path::from_path(dir.path()).unwrap();
         let srv = Server::new().unwrap();
         assert!(!srv.load_user_config(cfg).unwrap());
+    }
+
+    #[test]
+    fn load_user_config_file_runs_the_named_file() {
+        // The `--config` override: any filename works (not just init.lua),
+        // and siblings resolve via the require path like a directory config.
+        let dir = tempfile::tempdir().unwrap();
+        fs_err::write(dir.path().join("helper.lua"), "return { value = 9 }").unwrap();
+        fs_err::write(
+            dir.path().join("scratch.lua"),
+            "FILE_MARK = require('helper').value",
+        )
+        .unwrap();
+        let file = camino::Utf8PathBuf::from_path_buf(dir.path().join("scratch.lua")).unwrap();
+
+        let srv = Server::new().unwrap();
+        srv.load_user_config_file(&file).unwrap();
+        assert_eq!(srv.runtime.eval::<i64>("return FILE_MARK").unwrap(), 9);
+    }
+
+    #[test]
+    fn load_user_config_file_missing_is_an_error() {
+        // Unlike the directory probe, an explicitly named file must not
+        // silently fall through to the zero-config default.
+        let dir = tempfile::tempdir().unwrap();
+        let file = camino::Utf8PathBuf::from_path_buf(dir.path().join("nope.lua")).unwrap();
+        let srv = Server::new().unwrap();
+        assert!(srv.load_user_config_file(&file).is_err());
     }
 
     #[test]
