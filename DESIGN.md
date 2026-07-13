@@ -525,14 +525,17 @@ the primary cursor; `rename` operates over all cursors with disambiguation;
 `format` ignores cursors. Multiple servers per buffer are routed by
 capability, with a deterministic precedence list per buffer.
 
-## 14. Search (Phase 7 sketch)
+## 14. Search (Phase 7; detailed design in `docs/search.md`)
 
 Rust `regex` exposed via the query-builder pattern (§ boundary patterns,
 `CLAUDE.md`). Incremental search is interactive-domain for the
 current-viewport case and demotes to background for whole-buffer/project
 scope, streaming matches back via snapshot hand-off. Project search returns a
 Rust-backed result cursor; replacements apply as normalized batches with one
-undo node per "replace all."
+undo node per "replace all." Match highlighting is the editor's first
+view-scoped overlay store, painted server-side into the existing styled-span
+output (no protocol change). Full design, decisions S-1..S-12, and slice plan
+SR-1..SR-6: `docs/search.md`.
 
 ## 15. Cross-Cutting Invariants (test these)
 

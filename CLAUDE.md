@@ -21,6 +21,7 @@
 | `docs/keymap-state-mode.md`         | Design for the §8 keymap/state/mode resolution layer: data model, pipeline, dispatch integration, phased plan.  |
 | `docs/treesitter.md`                | Tree-sitter integration design: edit stream, sync model, Lua surface, slice plan (expands `DESIGN.md` §12).     |
 | `docs/async-loop.md`                | The async server loop: unified wake sources, per-segment effect attribution, background parsing (expands `DESIGN.md` §4–5). |
+| `docs/search.md`                    | Search & replace design: engine, view-scoped overlays, incremental search state, replace, project search, slice plan (expands `DESIGN.md` §14). |
 | `docs/divergences.md`               | Living tracker of code↔DESIGN divergences (D1–D8) and their resolutions.                                        |
 
 ## What Is Iota?

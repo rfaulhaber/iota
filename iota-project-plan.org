@@ -983,10 +983,16 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     layer, and rust fence layer all painting in one screen. Deferred:
     fence-aware navigation/text objects (root-only per TS7-7), a Lua
     policy hook over which injections activate.
-49. NEXT: *Phase 7 — search & replace* (DESIGN §14: regex via the
-    query-builder pattern, viewport-interactive incremental search,
-    whole-buffer/project scope demoting to background over the AL-1
-    machinery, replace-all as one normalized batch/undo node).
+49. NEXT: *Phase 7 — search & replace* (design closed 2026-07-13:
+    =docs/search.md=, decisions S-1..S-12, slices SR-1..SR-6). Regex
+    engine over materialized store slices (contingencies named, harness
+    decides); the editor's *first view-scoped overlay store* for match
+    highlighting, painted into the existing styled-span bake (no
+    protocol change); incremental search as a command-line-shaped
+    keymap state; replace-all as one normalized batch/undo node;
+    whole-buffer scope over the AL-1 snapshot/generation machinery;
+    streaming project search via a re-parking =search_wait= effect.
+    Next slice: SR-1 (engine).
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
@@ -1212,9 +1218,13 @@ highlighting move is unblocked).
 :CUMULATIVE: ~20 months
 :END:
 
-Per =DESIGN.md= §14: incremental search, regex/case/word toggles, single /
-all / interactive replace, viewport match highlighting, history, query
-builder for extensions, streaming project-wide search.
+Per =DESIGN.md= §14, expanded in =docs/search.md= (design closed
+2026-07-13): incremental search, regex/case/word toggles, single / all /
+interactive replace, viewport match highlighting, history, query builder
+for extensions, streaming project-wide search. Slices SR-1 (engine) →
+SR-2 (overlays) → SR-3 (incremental search UI) deliver the visible
+feature; SR-4 (replace UX), SR-5 (background scope), SR-6 (project
+search) complete the phase.
 
 *** Release: ALPHA
 Usable editor with syntax highlighting, structural navigation, and search.
