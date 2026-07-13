@@ -173,6 +173,41 @@ fn resolve_styles(lua: &Lua, query: &CompiledQuery) -> mlua::Result<HashMap<Stri
     Ok(out)
 }
 
+/// Resolve one theme group name to an interned style id through Lua policy
+/// (`iota.syntax.style_for_group`) — the non-capture resolution path overlays
+/// ride (docs/search.md §5): same registry, same style-table push, no query
+/// vocabulary. `None` when policy or the group is absent — the span then
+/// degrades to unpainted, like an unmapped capture.
+pub fn style_for_group(lua: &Lua, group: &str) -> mlua::Result<Option<u32>> {
+    let Some(func) = policy_style_for_group(lua) else {
+        return Ok(None);
+    };
+    let spec: Option<Table> = func.call(group)?;
+    let Some(spec) = spec else {
+        return Ok(None);
+    };
+    let def = parse_spec(&spec)?;
+    Ok(Some(intern(lua, def)))
+}
+
+fn policy_style_for_group(lua: &Lua) -> Option<Function> {
+    let iota: Table = lua.globals().get("iota").ok()?;
+    let syntax_table: Table = iota.get("syntax").ok()?;
+    syntax_table.get::<Function>("style_for_group").ok()
+}
+
+/// Intern one style through the VM-wide registry, creating it on first use
+/// (the same lazy-init dance `resolve_styles` performs for its batch).
+fn intern(lua: &Lua, def: StyleDef) -> u32 {
+    if let Some(mut registry) = lua.app_data_mut::<StyleRegistry>() {
+        return registry.intern(def);
+    }
+    let mut registry = StyleRegistry::default();
+    let id = registry.intern(def);
+    lua.set_app_data(registry);
+    id
+}
+
 /// Resolve highlight state for an injected-language layer (TS7-5), the cold
 /// path taken once per language on first sight. `None` when the language ships
 /// no highlights query, or when policy resolution fails — the layer then
@@ -463,8 +498,10 @@ fn paint_captures(
 }
 
 /// Overlay `new` on `spans`: overlapped stretches of existing spans are
-/// trimmed away, so the latest paint wins.
-fn paint(spans: &mut Vec<LineSpan>, new: LineSpan) {
+/// trimmed away, so the latest paint wins. The HL-6 merge primitive — shared
+/// by capture painting (root, then injection layers) and the server's
+/// view-overlay pass (docs/search.md §5), so the merge stays one code path.
+pub fn paint(spans: &mut Vec<LineSpan>, new: LineSpan) {
     if new.start >= new.end {
         return;
     }

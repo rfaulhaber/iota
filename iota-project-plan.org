@@ -1012,10 +1012,30 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     find/replace/builder/nil-err at config load. Deferred per design:
     =in_syntax_node= raises loudly; query compile caching (S-1
     contingency, unneeded at measured cost).
-51. NEXT: *match overlays* (Slice SR-2, =docs/search.md= §5): the
-    view-scoped overlay store on =View=, =style_for_group= resolution
-    through the =StyleRegistry=, the render.rs paint pass after the
-    HL-6 merge, =view:set_overlay/clear_overlay=, version gating.
+51. [DONE 2026-07-13] *match overlays* (Slice SR-2, design:
+    =docs/search.md= §5; as-built §16). The editor's first view-scoped
+    overlay store: =View.overlays= (namespace → version-stamped byte
+    ranges + opaque style ids) plus an *overlay epoch* — bumped on
+    set/clear/stale-drop, compared per connection in =RenderState=, so
+    overlay changes (which damage no lines) force a snapshot and
+    view-sharing mirrors each catch up. Stale overlays drop wholesale
+    on the first render after an edit (honest blank, no remap; S-4).
+    =merge_overlays= (render.rs) paints after syntax+injection spans
+    through the now-=pub= =highlight::paint= — the third client of the
+    HL-6 later-paint-wins merge; namespaces in name order, two-pointer
+    O(lines+spans). Groups resolve by *name* via
+    =iota.syntax.style_for_group= → same =StyleRegistry= / style-table
+    push (zero protocol change; corpus untouched); =search.match= /
+    =search.current= theme entries. Lua:
+    =view:set_overlay/clear_overlay= (validated offsets, unknown groups
+    degrade like unmapped captures). 813 workspace tests (+10);
+    clippy/fmt clean; live smoke: debug client shows =cat= matches
+    painted bg #3e4452 via a config command and cleared again.
+52. NEXT: *incremental search UI* (Slice SR-3, =docs/search.md= §6):
+    the =search= keymap state + per-view session, live overlay + count
+    echo, accept/cancel/restore, =search_next/prev=, toggles,
+    =search_select_all=, the =iota.history= ring (search + command
+    line), cua =C-f=/=F3=, vim =/ ? n N * #=.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

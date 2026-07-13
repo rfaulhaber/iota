@@ -102,7 +102,20 @@ iota.syntax.theme = {
   strong      = { bold = true },
   type        = { fg = "#e5c07b" },
   variable    = { fg = "#e06c75" },
+  -- Overlay groups (docs/search.md §5): resolved by name through
+  -- `style_for_group`, never through captures. The current match inverts
+  -- (dark text on the accent) so it reads apart from its siblings.
+  ["search.match"]   = { bg = "#3e4452" },
+  ["search.current"] = { fg = "#282c34", bg = "#e5c07b" },
 }
+
+-- Resolve one theme group *name* to its spec — the overlay path
+-- (docs/search.md §5): `view:set_overlay` spans name groups directly, so no
+-- capture vocabulary or `group_for` stripping applies. `nil` (unknown group)
+-- degrades the span to unpainted, mirroring unmapped captures.
+function iota.syntax.style_for_group(group)
+  return iota.syntax.theme[group]
+end
 
 -- Resolve query capture names to theme specs in bulk — the engine calls this
 -- once per language attach (one boundary crossing, HL-3) and interns the

@@ -43,6 +43,11 @@ pub(crate) struct RenderState {
     /// message. A fresh (absent) map entry counts as "never sent," so the
     /// first render for any (connection, view) always emits one.
     pub(crate) path: Option<String>,
+    /// The view's overlay epoch as of this render (docs/search.md §5).
+    /// Overlay changes bump no buffer version, so this is what tells a
+    /// connection its painted lines are behind — including view-sharing
+    /// mirrors, which each compare their own last-seen epoch.
+    pub(crate) overlay_epoch: u64,
 }
 
 /// One render message: a full snapshot or a damaged-line delta.
@@ -61,7 +66,7 @@ pub(crate) fn render(
     wire_view: WireViewId,
     last: Option<RenderState>,
 ) -> Option<(Render, RenderState)> {
-    let (buffer_id, mut top_line, height, version, caret, path, mut damage) = {
+    let (buffer_id, mut top_line, height, version, caret, path, mut damage, overlay_epoch) = {
         let mut editor = lua.app_data_mut::<Editor>()?;
         let view = editor.view(core_view)?;
         let buffer_id = view.buffer_id();
@@ -79,7 +84,24 @@ pub(crate) fn render(
             )
         };
         let damage = editor.buffer_mut(buffer_id)?.take_damage();
-        (buffer_id, top_line, height, version, caret, path, damage)
+        // Overlays outlived by an edit are dropped here, once, on the first
+        // render after the buffer moved (docs/search.md §5): dropping bumps
+        // the epoch, so previously painted lines repaint clean below.
+        let overlay_epoch = {
+            let view = editor.view_mut(core_view)?;
+            view.drop_stale_overlays(version);
+            view.overlay_epoch()
+        };
+        (
+            buffer_id,
+            top_line,
+            height,
+            version,
+            caret,
+            path,
+            damage,
+            overlay_epoch,
+        )
     };
 
     // G1-1: follow the caret. When the primary caret *moved* since this view's
@@ -112,16 +134,21 @@ pub(crate) fn render(
         version,
         caret,
         path,
+        overlay_epoch,
     };
-    // Snapshot on a viewport change (resize / scroll) or — the multi-client
-    // observer case (P4-10) — when the buffer advanced but a sibling view already
-    // drained the damage, leaving no damaged lines to send as a delta.
+    // Snapshot on a viewport change (resize / scroll), on — the multi-client
+    // observer case (P4-10) — a buffer that advanced while a sibling view
+    // already drained the damage, or on an overlay change (set/clear/stale
+    // drop), which damages no lines but restyles any it covered.
     let viewport_changed = last
         .as_ref()
         .is_none_or(|l| l.top_line != top_line || l.height != height);
     let stale_without_damage =
         damage.is_empty() && last.as_ref().is_some_and(|l| l.version != version);
-    if viewport_changed || stale_without_damage {
+    let overlay_changed = last
+        .as_ref()
+        .is_some_and(|l| l.overlay_epoch != overlay_epoch);
+    if viewport_changed || stale_without_damage || overlay_changed {
         return Some((
             Render::Snapshot(snapshot(lua, core_view, wire_view)?),
             state,
@@ -143,6 +170,7 @@ pub(crate) fn render(
     let editor = lua.app_data_ref::<Editor>()?;
     let view = editor.view(core_view)?;
     let buffer = editor.buffer(buffer_id)?;
+    let spans = merge_overlays(view, buffer, spans, &indices);
     let lines = indices
         .iter()
         .map(|&index| line_update(buffer, index, spans_for(&spans, index)))
@@ -217,6 +245,7 @@ pub(crate) fn snapshot(
     let editor = lua.app_data_ref::<Editor>()?;
     let view = editor.view(core_view)?;
     let buffer = editor.buffer(buffer_id)?;
+    let spans = merge_overlays(view, buffer, spans, &indices);
     let lines = indices
         .iter()
         .map(|&index| line_update(buffer, index, spans_for(&spans, index)))
@@ -239,6 +268,82 @@ fn spans_for(
         .as_ref()
         .and_then(|map| map.get(&index))
         .map(Vec::as_slice)
+}
+
+/// Merge the view's overlays into the syntax span map for `indices` — the
+/// third client of the later-paint-wins merge (HL-6), after the root and
+/// injection layers (docs/search.md §5). Namespaces paint in name order
+/// (deterministic across the HashMap); span order within a namespace is
+/// preserved by the stable sort at set time, so a later same-range span
+/// (`search.current` over its `search.match` twin) wins. Overlays not
+/// stamped with the buffer's current version are skipped — `render` drops
+/// those, but `snapshot` can be reached directly.
+fn merge_overlays(
+    view: &View,
+    buffer: &Buffer,
+    spans: Option<std::collections::HashMap<usize, Vec<LineSpan>>>,
+    indices: &[usize],
+) -> Option<std::collections::HashMap<usize, Vec<LineSpan>>> {
+    let mut names: Vec<&str> = view
+        .overlays()
+        .iter()
+        .filter(|(_, overlay)| overlay.version == buffer.version() && !overlay.spans.is_empty())
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if names.is_empty() {
+        return spans;
+    }
+    names.sort_unstable();
+
+    // Line extents once; `indices` ascend at both call sites, which the
+    // two-pointer walk below relies on.
+    let mut lines: Vec<(usize, usize, usize)> = Vec::with_capacity(indices.len());
+    for &line in indices {
+        let Ok(start) = buffer.line_to_byte(line) else {
+            continue;
+        };
+        let content = buffer
+            .line(line)
+            .map(|text| text.trim_end_matches(['\n', '\r']).len())
+            .unwrap_or(0);
+        lines.push((line, start, start + content));
+    }
+
+    let mut map = spans.unwrap_or_default();
+    for name in names {
+        let overlay = &view.overlays()[name];
+        // Spans sorted by start + ascending lines: `base` only ever moves
+        // forward, so the walk is O(lines + spans) per namespace.
+        let mut base = 0;
+        for &(line, start, end) in &lines {
+            while base < overlay.spans.len() && overlay.spans[base].0.end <= start {
+                base += 1;
+            }
+            for (range, style) in &overlay.spans[base..] {
+                if range.start >= end {
+                    break;
+                }
+                if range.end <= start {
+                    continue;
+                }
+                let spans = map.entry(line).or_default();
+                highlight::paint(
+                    spans,
+                    LineSpan {
+                        start: range.start.max(start) - start,
+                        end: range.end.min(end) - start,
+                        style: *style,
+                    },
+                );
+            }
+        }
+    }
+    // `paint` appends the winning span; downstream baking expects start
+    // order (the highlight path restores it via its own coalesce pass).
+    for spans in map.values_mut() {
+        spans.sort_by_key(|span| span.start);
+    }
+    Some(map)
 }
 
 /// The full styled content of one logical line: highlight spans over the
@@ -426,6 +531,110 @@ mod tests {
         assert_eq!(
             texts(&styled_spans("λx", Some(&spans))),
             vec![("λx".to_owned(), 0)]
+        );
+    }
+
+    // ── Overlay merge (docs/search.md §5) ────────────────────────────
+
+    use iota_core::buffer::BufferId;
+    use iota_core::view::Overlay;
+
+    /// A view on `buffer` with a "search" overlay of `spans`, stamped with
+    /// the buffer's current version.
+    fn view_with_overlay(buffer: &mut Buffer, spans: Vec<(std::ops::Range<usize>, u32)>) -> View {
+        let version = buffer.version();
+        let mut view = View::new(BufferId::default(), buffer).unwrap();
+        view.set_overlay("search", Overlay { version, spans });
+        view
+    }
+
+    #[test]
+    fn overlays_paint_lines_without_a_highlighter() {
+        let mut buffer = Buffer::from("cat dog\ncat");
+        let view = view_with_overlay(&mut buffer, vec![(0..3, 7), (8..11, 7)]);
+        let map = merge_overlays(&view, &buffer, None, &[0, 1]).unwrap();
+        assert_eq!(
+            map[&0],
+            vec![LineSpan {
+                start: 0,
+                end: 3,
+                style: 7
+            }]
+        );
+        // Line 1 starts at byte 8: the span lands line-relative.
+        assert_eq!(
+            map[&1],
+            vec![LineSpan {
+                start: 0,
+                end: 3,
+                style: 7
+            }]
+        );
+    }
+
+    #[test]
+    fn overlay_wins_over_syntax_spans_and_current_wins_over_match() {
+        let mut buffer = Buffer::from("cat dog");
+        // The match span and its same-range "current" twin: set order is
+        // preserved, so the later (current) paint wins.
+        let view = view_with_overlay(&mut buffer, vec![(0..3, 7), (0..3, 8)]);
+        let syntax: std::collections::HashMap<usize, Vec<LineSpan>> = [(
+            0usize,
+            vec![LineSpan {
+                start: 0,
+                end: 7,
+                style: 2,
+            }],
+        )]
+        .into();
+        let map = merge_overlays(&view, &buffer, Some(syntax), &[0]).unwrap();
+        assert_eq!(
+            map[&0],
+            vec![
+                LineSpan {
+                    start: 0,
+                    end: 3,
+                    style: 8
+                },
+                LineSpan {
+                    start: 3,
+                    end: 7,
+                    style: 2
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn stale_overlays_do_not_paint() {
+        let mut buffer = Buffer::from("cat dog");
+        let view = view_with_overlay(&mut buffer, vec![(0..3, 7)]);
+        buffer.insert(0, "x").unwrap();
+        assert!(merge_overlays(&view, &buffer, None, &[0]).is_none());
+    }
+
+    #[test]
+    fn overlay_spans_clamp_to_line_content() {
+        // A span crossing the newline paints each line's intersection only,
+        // excluding the EOL itself.
+        let mut buffer = Buffer::from("abc\ndef");
+        let view = view_with_overlay(&mut buffer, vec![(1..6, 7)]);
+        let map = merge_overlays(&view, &buffer, None, &[0, 1]).unwrap();
+        assert_eq!(
+            map[&0],
+            vec![LineSpan {
+                start: 1,
+                end: 3,
+                style: 7
+            }]
+        );
+        assert_eq!(
+            map[&1],
+            vec![LineSpan {
+                start: 0,
+                end: 2,
+                style: 7
+            }]
         );
     }
 }

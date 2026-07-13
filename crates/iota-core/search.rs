@@ -367,7 +367,11 @@ mod tests {
             let mut text = String::new();
             let mut lines = 0usize;
             while text.len() < size_kib * 1024 {
-                text.push_str(if lines % 40 == 0 { hit } else { filler });
+                text.push_str(if lines.is_multiple_of(40) {
+                    hit
+                } else {
+                    filler
+                });
                 lines += 1;
             }
             let store = RopeyStore::from_text(&text);

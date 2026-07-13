@@ -1639,6 +1639,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn set_overlay_validates_and_stores_via_the_view() {
+        let (rt, _d, _r, _v) = setup();
+        rt.exec(
+            r#"
+            local buf = iota.create_buffer("cat dog cat")
+            local view = iota.open_view(buf)
+            view:set_overlay("search", {
+              { from = 0, to = 3, group = "search.match" },
+              { from = 8, to = 11, group = "search.current" },
+            })
+            view:clear_overlay("search")
+        "#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_overlay_rejects_bad_offsets() {
+        let (rt, _d, _r, _v) = setup();
+        let err = rt
+            .exec(
+                r#"
+                local buf = iota.create_buffer("abc")
+                local view = iota.open_view(buf)
+                view:set_overlay("search", { { from = 0, to = 99, group = "search.match" } })
+            "#,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid"));
+    }
+
+    #[tokio::test]
+    async fn set_overlay_skips_unknown_groups() {
+        let (rt, _d, _r, _v) = setup();
+        // An unthemed group degrades to unpainted (like an unmapped
+        // capture): the call succeeds and stores nothing for that span.
+        rt.exec(
+            r#"
+            local buf = iota.create_buffer("abc")
+            local view = iota.open_view(buf)
+            view:set_overlay("search", { { from = 0, to = 3, group = "no.such.group" } })
+        "#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn select_all_matches_accepts_spec_flags() {
         let (rt, mut d, mut r, v) = setup();
         r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "ax axx a")

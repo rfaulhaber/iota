@@ -11,15 +11,34 @@
 //! remove cursors therefore take the owning [`Buffer`] so they can manage the
 //! backing marks.
 
+use std::collections::HashMap;
+
 use slotmap::new_key_type;
 
 use crate::buffer::{Buffer, BufferId};
 use crate::cursor::{Cursor, CursorKind, CursorSnapshot, ResolvedCursor};
+use crate::edit::ByteRange;
 use crate::error::{Error, Result};
 
 new_key_type! {
     /// Stable identifier for a view within the editor.
     pub struct ViewId;
+}
+
+/// A named, view-scoped decoration layer (docs/search.md §5): absolute byte
+/// ranges with opaque style ids, valid only against the buffer version
+/// stamped here. Core stores overlays; it never interprets style ids or
+/// validates ranges against text — the Lua boundary validates at set time,
+/// and the render path drops a stale overlay wholesale rather than remapping
+/// it (decision S-4).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Overlay {
+    /// The buffer version the spans were computed against.
+    pub version: u64,
+    /// Byte ranges with interned style ids, kept sorted by start
+    /// ([`View::set_overlay`] sorts, stably — a later same-range span wins
+    /// under the render merge).
+    pub spans: Vec<(ByteRange, u32)>,
 }
 
 /// A viewport into a buffer with an independent cursor set.
@@ -42,6 +61,14 @@ pub struct View {
     /// §4). It is here, not in a Lua side table, because it is read on every
     /// keystroke and by the render path, and is genuinely view-scoped.
     state: String,
+    /// Named decoration layers (docs/search.md §5) — the view-local highlight
+    /// slot DESIGN §2.1 reserved. View-scoped so two views of one buffer hold
+    /// independent searches while clients sharing a view share highlights.
+    overlays: HashMap<String, Overlay>,
+    /// Bumped on every overlay mutation. Overlay changes bump no buffer
+    /// version, so the render path compares this instead to know a repaint is
+    /// due — per connection, so view-sharing mirrors each catch up.
+    overlay_epoch: u64,
 }
 
 /// The state a freshly opened view starts in: a modeless self-insert baseline.
@@ -65,6 +92,8 @@ impl View {
             scroll_top: 0,
             viewport_height: DEFAULT_VIEWPORT_HEIGHT,
             state: DEFAULT_STATE.to_owned(),
+            overlays: HashMap::new(),
+            overlay_epoch: 0,
         })
     }
 
@@ -83,6 +112,51 @@ impl View {
     /// rendering give it meaning.
     pub fn set_state(&mut self, state: impl Into<String>) {
         self.state = state.into();
+    }
+
+    // ── Overlays (docs/search.md §5) ─────────────────────────────────
+
+    /// Replace the overlay in `namespace`. Spans are sorted by start (stably,
+    /// so a later same-range span keeps winning the render merge) and the
+    /// epoch is bumped so every connection showing this view repaints.
+    pub fn set_overlay(&mut self, namespace: impl Into<String>, mut overlay: Overlay) {
+        overlay.spans.sort_by_key(|(range, _)| range.start);
+        self.overlays.insert(namespace.into(), overlay);
+        self.overlay_epoch += 1;
+    }
+
+    /// Remove the overlay in `namespace`; `true` if one existed.
+    pub fn clear_overlay(&mut self, namespace: &str) -> bool {
+        let removed = self.overlays.remove(namespace).is_some();
+        if removed {
+            self.overlay_epoch += 1;
+        }
+        removed
+    }
+
+    pub fn overlays(&self) -> &HashMap<String, Overlay> {
+        &self.overlays
+    }
+
+    /// Monotone counter over overlay mutations; render state compares it to
+    /// decide a repaint is due (overlay changes bump no buffer version).
+    pub fn overlay_epoch(&self) -> u64 {
+        self.overlay_epoch
+    }
+
+    /// Drop every overlay not stamped `version` — the buffer moved on, and
+    /// stale byte ranges may split codepoints or overrun lines; a repaint
+    /// without highlights is honest (docs/search.md §12). `true` when
+    /// anything was dropped (the epoch bumped).
+    pub fn drop_stale_overlays(&mut self, version: u64) -> bool {
+        let before = self.overlays.len();
+        self.overlays
+            .retain(|_, overlay| overlay.version == version);
+        let dropped = self.overlays.len() != before;
+        if dropped {
+            self.overlay_epoch += 1;
+        }
+        dropped
     }
 
     // ── Cursors ──────────────────────────────────────────────────────
@@ -478,5 +552,78 @@ mod tests {
         assert_eq!(ed.view(v1).unwrap().primary().head_offset(buffer), Some(2));
         // v2 cursor was at 6 → shifts to 8.
         assert_eq!(ed.view(v2).unwrap().primary().head_offset(buffer), Some(8));
+    }
+
+    // ── Overlays (docs/search.md §5) ─────────────────────────────────
+
+    #[test]
+    fn overlay_set_clear_and_epoch() {
+        let mut buffer = Buffer::from("hello");
+        let mut view = View::new(BufferId::default(), &mut buffer).unwrap();
+        assert_eq!(view.overlay_epoch(), 0);
+
+        view.set_overlay(
+            "search",
+            Overlay {
+                version: 0,
+                spans: vec![(0..2, 1)],
+            },
+        );
+        assert_eq!(view.overlay_epoch(), 1);
+        assert_eq!(view.overlays()["search"].spans, vec![(0..2, 1)]);
+
+        assert!(view.clear_overlay("search"));
+        assert_eq!(view.overlay_epoch(), 2);
+        // Clearing nothing bumps nothing: repeated clears stay idempotent.
+        assert!(!view.clear_overlay("search"));
+        assert_eq!(view.overlay_epoch(), 2);
+    }
+
+    #[test]
+    fn overlay_spans_sort_stably_on_set() {
+        let mut buffer = Buffer::from("hello world");
+        let mut view = View::new(BufferId::default(), &mut buffer).unwrap();
+        // Out-of-order input, plus a same-range pair whose later entry
+        // (the "current match" span) must stay after its twin.
+        view.set_overlay(
+            "search",
+            Overlay {
+                version: 0,
+                spans: vec![(6..9, 1), (0..3, 1), (0..3, 2)],
+            },
+        );
+        assert_eq!(
+            view.overlays()["search"].spans,
+            vec![(0..3, 1), (0..3, 2), (6..9, 1)]
+        );
+    }
+
+    #[test]
+    fn stale_overlays_drop_wholesale() {
+        let mut buffer = Buffer::from("hello");
+        let mut view = View::new(BufferId::default(), &mut buffer).unwrap();
+        view.set_overlay(
+            "search",
+            Overlay {
+                version: 0,
+                spans: vec![(0..2, 1)],
+            },
+        );
+        view.set_overlay(
+            "fresh",
+            Overlay {
+                version: 1,
+                spans: vec![(0..1, 2)],
+            },
+        );
+        let epoch = view.overlay_epoch();
+
+        assert!(view.drop_stale_overlays(1));
+        assert!(!view.overlays().contains_key("search"));
+        assert!(view.overlays().contains_key("fresh"));
+        assert_eq!(view.overlay_epoch(), epoch + 1);
+        // Nothing left to drop: no bump.
+        assert!(!view.drop_stale_overlays(1));
+        assert_eq!(view.overlay_epoch(), epoch + 1);
     }
 }

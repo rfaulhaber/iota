@@ -548,6 +548,25 @@ fmt, live smoke) and reconciles this doc + the project plan.
   `bad_pattern`/`too_many_matches` codes), `iota.query()` in
   `runtime/core/search.lua`. Harness numbers: §7.
 
+**SR-2 (2026-07-13).** As designed, with the repaint mechanism made
+concrete: `View` gained an **overlay epoch** (bumped on set/clear/stale
+drop) and `RenderState` records the epoch each connection last painted —
+an epoch mismatch forces a snapshot, which is what makes overlay changes
+visible without buffer damage *and* catches view-sharing mirrors, each
+comparing its own last-seen epoch. Stale overlays are dropped in
+`render()` on the first render after the buffer moves (the drop itself
+bumps the epoch, so previously highlighted lines repaint clean); the
+merge pass (`merge_overlays`, iota-server/render.rs) additionally skips
+any version-mismatched overlay since `snapshot()` is reachable directly.
+Namespaces paint in name order for determinism; the two-pointer walk
+keeps the pass O(lines + spans) per namespace. `highlight::paint` is now
+`pub` — the third client of the HL-6 merge uses the same primitive, as
+designed. Groups resolve via `iota.syntax.style_for_group` (theme lookup
+by name); unknown groups degrade to unpainted, mirroring unmapped
+captures. Live smoke: the debug client shows `cat` matches carrying
+bg `#3e4452` through the full pipeline and clearing on
+`clear_overlay`.
+
 ## 17. Testing
 
 - **Unit (iota-core)**: compile/execute matrix (literal/regex × case ×

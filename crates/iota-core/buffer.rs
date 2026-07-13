@@ -390,6 +390,11 @@ impl Buffer {
         Ok(range)
     }
 
+    /// Whether `byte` lies on a UTF-8 character boundary (or at the end).
+    pub fn is_char_boundary(&self, byte: usize) -> bool {
+        self.store.is_char_boundary(byte)
+    }
+
     /// Return the character whose first byte is at `byte`.
     pub fn char_at(&self, byte: usize) -> Result<char> {
         let len = self.store.len_bytes();

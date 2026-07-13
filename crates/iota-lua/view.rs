@@ -13,6 +13,7 @@
 //! `(cursor, count) -> region` Lua functions (keymap design §9, Slice C). Until
 //! then, a handful of named directions cover the baseline keymap.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use camino::Utf8PathBuf;
@@ -21,7 +22,7 @@ use iota_core::cursor::{CursorKind, CursorSnapshot, ResolvedCursor};
 use iota_core::edit::EditOp;
 use iota_core::editor::{DEFAULT_COALESCE_IDLE, Editor};
 use iota_core::encoding;
-use iota_core::view::{View, ViewId};
+use iota_core::view::{Overlay, View, ViewId};
 use mlua::{IntoLuaMulti, MultiValue, Table, UserData, Value};
 use slotmap::Key;
 
@@ -88,6 +89,80 @@ impl UserData for ViewHandle {
                 crate::state::record(lua, this.id, from, name);
             }
             Ok(())
+        });
+
+        // ── Overlays (docs/search.md §5) ─────────────────────────────
+        // `spans` is an array of `{ from, to, group }`. Theme groups resolve
+        // to interned style ids now, at set time (an unknown group degrades
+        // to unpainted, like an unmapped capture); offsets validate against
+        // the buffer now; and the overlay is stamped with the buffer version
+        // so the render path drops it wholesale once the text moves on.
+        methods.add_method(
+            "set_overlay",
+            |lua, this, (namespace, spans): (String, Table)| {
+                let mut entries: Vec<(usize, usize, String)> = Vec::new();
+                for value in spans.sequence_values::<Table>() {
+                    let t = value?;
+                    entries.push((t.get("from")?, t.get("to")?, t.get("group")?));
+                }
+                // Resolve styles before borrowing the editor: resolution
+                // calls Lua policy, which must never run under an app-data
+                // borrow (no re-entrant `app_data_mut`).
+                let mut styles: HashMap<String, Option<u32>> = HashMap::new();
+                let mut resolved = Vec::with_capacity(entries.len());
+                for (from, to, group) in entries {
+                    let style = match styles.get(&group) {
+                        Some(&style) => style,
+                        None => {
+                            let style = crate::highlight::style_for_group(lua, &group)?;
+                            styles.insert(group, style);
+                            style
+                        }
+                    };
+                    if let Some(style) = style {
+                        resolved.push((from, to, style));
+                    }
+                }
+                Self::with_editor_mut(lua, |editor| {
+                    let view = editor.view(this.id).ok_or_else(view_closed)?;
+                    let buffer_id = view.buffer_id();
+                    let buffer = editor.buffer(buffer_id).ok_or_else(view_closed)?;
+                    stale::check(lua, buffer_id, buffer.version())?;
+                    let len = buffer.len_bytes();
+                    let version = buffer.version();
+                    let mut overlay_spans = Vec::with_capacity(resolved.len());
+                    for (from, to, style) in resolved {
+                        if from > to || to > len {
+                            return Err(mlua::Error::external(format!(
+                                "overlay span {from}..{to} is invalid (buffer length {len})"
+                            )));
+                        }
+                        if !buffer.is_char_boundary(from) || !buffer.is_char_boundary(to) {
+                            return Err(mlua::Error::external(format!(
+                                "overlay span {from}..{to} splits a UTF-8 character"
+                            )));
+                        }
+                        overlay_spans.push((from..to, style));
+                    }
+                    let view = editor.view_mut(this.id).ok_or_else(view_closed)?;
+                    view.set_overlay(
+                        namespace,
+                        Overlay {
+                            version,
+                            spans: overlay_spans,
+                        },
+                    );
+                    Ok(())
+                })
+            },
+        );
+
+        methods.add_method("clear_overlay", |lua, this, namespace: String| {
+            Self::with_editor_mut(lua, |editor| {
+                let view = editor.view_mut(this.id).ok_or_else(view_closed)?;
+                view.clear_overlay(&namespace);
+                Ok(())
+            })
         });
 
         // Insert `text` at *every* caret as one batch / undo node. Right-gravity
