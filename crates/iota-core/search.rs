@@ -1,0 +1,388 @@
+//! Search over buffer text (`docs/search.md`, DESIGN §14).
+//!
+//! Query compilation and execution are Rust; Lua supplies specs and consumes
+//! match ranges in bulk. Execution materializes the searched range via
+//! [`TextStore::slice`] and runs the `regex` engine over the copy (decision
+//! S-1): the copy is bounded by the same size threshold that bounds scan
+//! time, and the named contingencies (a version-keyed text cache,
+//! `regex-cursor`) stay unbuilt until the `measure_search` harness says
+//! otherwise.
+//!
+//! All positions are absolute byte offsets into the buffer; a query executed
+//! over a sub-range reports matches in buffer coordinates. Searching a
+//! sub-range treats its edges as text boundaries (`\b`, `^`, `$` anchor at
+//! the slice edge) — acceptable v1 semantics, noted in `docs/search.md` §3.
+
+use regex::{Regex, RegexBuilder};
+
+use crate::edit::{ByteRange, EditOp};
+use crate::error::{Error, Result};
+
+/// Cap on enumerated matches (kin to MC-6's edit-count threshold): a clipped
+/// set still counts, navigates, and highlights, but refuses replace-all —
+/// silently replacing a knowingly-incomplete match set would be a lie (S-6).
+pub const MATCH_CAP: usize = 10_000;
+
+/// A search query — the boundary type between Lua and the engine
+/// (`docs/search.md` §2.1). Plain data; compile with [`SearchQuery::compile`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SearchSpec {
+    pub pattern: String,
+    /// `false` → the pattern is literal text (escaped before compilation).
+    pub regex: bool,
+    pub case_insensitive: bool,
+    /// Match only at word boundaries (the compiled pattern is wrapped as
+    /// `\b(?:pattern)\b`; the regex crate's `\b` is Unicode-aware).
+    pub whole_word: bool,
+}
+
+/// The result of enumerating matches: absolute, non-overlapping byte ranges
+/// in ascending order. `find_iter` semantics guarantee an empty match
+/// advances one character, so ranges never coincide; adjacency
+/// (`end == start`) is legal and — deliberately — exactly what
+/// [`Buffer::apply`](crate::buffer::Buffer::apply)'s overlap rule permits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Matches {
+    pub ranges: Vec<ByteRange>,
+    /// True when enumeration stopped at the cap; the set is a prefix.
+    pub clipped: bool,
+}
+
+/// A compiled query. Compilation failures are user typos, not programmer
+/// errors: the Lua surface reports them as `nil, err` (DESIGN §9).
+#[derive(Debug)]
+pub struct SearchQuery {
+    regex: Regex,
+    /// Whether replacement strings undergo `$1`/`${name}` capture expansion
+    /// (regex specs) or insert verbatim (literal specs).
+    expand_replacement: bool,
+}
+
+impl SearchQuery {
+    pub fn compile(spec: &SearchSpec) -> Result<SearchQuery> {
+        let mut pattern = if spec.regex {
+            spec.pattern.clone()
+        } else {
+            regex::escape(&spec.pattern)
+        };
+        if spec.whole_word {
+            pattern = format!(r"\b(?:{pattern})\b");
+        }
+        let regex = RegexBuilder::new(&pattern)
+            .case_insensitive(spec.case_insensitive)
+            .build()
+            .map_err(|e| Error::InvalidPattern {
+                message: e.to_string(),
+            })?;
+        Ok(SearchQuery {
+            regex,
+            expand_replacement: spec.regex,
+        })
+    }
+
+    /// Enumerate up to `cap` matches in `text`, reporting ranges shifted by
+    /// `base` (the buffer offset `text` was sliced from).
+    ///
+    /// An empty pattern matches at every character boundary; that is the
+    /// caller's degenerate case to filter (the search session treats an empty
+    /// pattern as an idle session, `docs/search.md` §12).
+    pub fn find_all(&self, text: &str, base: usize, cap: usize) -> Matches {
+        let mut ranges = Vec::new();
+        let mut clipped = false;
+        for m in self.regex.find_iter(text) {
+            if ranges.len() == cap {
+                clipped = true;
+                break;
+            }
+            ranges.push(base + m.start()..base + m.end());
+        }
+        Matches { ranges, clipped }
+    }
+
+    /// The first match at or after absolute offset `from`. Searching with
+    /// `find_at` keeps boundary assertions (`\b`, look-behind context) exact
+    /// with respect to the text *before* `from`, unlike slicing there.
+    pub fn find_first(&self, text: &str, base: usize, from: usize) -> Option<ByteRange> {
+        let start = from.saturating_sub(base);
+        if start > text.len() {
+            return None;
+        }
+        self.regex
+            .find_at(text, start)
+            .map(|m| base + m.start()..base + m.end())
+    }
+
+    /// Build the replace-all batch: one delete + insert pair per match, in
+    /// ascending order, with the replacement expanded per the spec's mode.
+    /// Returns the ops and the match count. More than `cap` matches is an
+    /// error — see [`MATCH_CAP`].
+    ///
+    /// The pairs are pushed delete-before-insert at the same offset;
+    /// `Buffer::apply`'s stable reverse-positional sort preserves that tie
+    /// order, so each pair applies as delete-then-insert (a replacement).
+    pub fn replace_ops(
+        &self,
+        text: &str,
+        base: usize,
+        replacement: &str,
+        cap: usize,
+    ) -> Result<(Vec<EditOp>, usize)> {
+        let mut ops = Vec::new();
+        let mut count = 0usize;
+        for caps in self.regex.captures_iter(text) {
+            if count == cap {
+                return Err(Error::TooManyMatches { cap });
+            }
+            // `get(0)` is the whole match and always present.
+            let Some(m) = caps.get(0) else { continue };
+            let new_text = if self.expand_replacement {
+                let mut dst = String::new();
+                caps.expand(replacement, &mut dst);
+                dst
+            } else {
+                replacement.to_owned()
+            };
+            ops.push(EditOp::Delete {
+                range: base + m.start()..base + m.end(),
+            });
+            ops.push(EditOp::Insert {
+                at: base + m.start(),
+                text: new_text,
+            });
+            count += 1;
+        }
+        Ok((ops, count))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn spec(pattern: &str) -> SearchSpec {
+        SearchSpec {
+            pattern: pattern.to_owned(),
+            ..SearchSpec::default()
+        }
+    }
+
+    fn regex_spec(pattern: &str) -> SearchSpec {
+        SearchSpec {
+            pattern: pattern.to_owned(),
+            regex: true,
+            ..SearchSpec::default()
+        }
+    }
+
+    fn find(s: &SearchSpec, text: &str) -> Vec<ByteRange> {
+        SearchQuery::compile(s)
+            .unwrap()
+            .find_all(text, 0, MATCH_CAP)
+            .ranges
+    }
+
+    #[test]
+    fn literal_matches_are_escaped() {
+        assert_eq!(find(&spec("a.b"), "a.b axb"), vec![0..3]);
+    }
+
+    #[test]
+    fn regex_mode_compiles_the_pattern() {
+        assert_eq!(find(&regex_spec("a.b"), "a.b axb"), vec![0..3, 4..7]);
+    }
+
+    #[test]
+    fn case_insensitive_flag() {
+        let s = SearchSpec {
+            case_insensitive: true,
+            ..spec("foo")
+        };
+        assert_eq!(find(&s, "FOO foo Foo"), vec![0..3, 4..7, 8..11]);
+    }
+
+    #[test]
+    fn whole_word_wraps_with_boundaries() {
+        let s = SearchSpec {
+            whole_word: true,
+            ..spec("cat")
+        };
+        assert_eq!(find(&s, "cat concatenate cat."), vec![0..3, 16..19]);
+    }
+
+    #[test]
+    fn whole_word_composes_with_regex_alternation() {
+        let s = SearchSpec {
+            whole_word: true,
+            ..regex_spec("cat|dog")
+        };
+        // Without the (?:…) group the \b would bind to one alternative only.
+        assert_eq!(find(&s, "catdog cat dog"), vec![7..10, 11..14]);
+    }
+
+    #[test]
+    fn invalid_pattern_is_an_invalid_pattern_error() {
+        let err = SearchQuery::compile(&regex_spec("(unclosed")).unwrap_err();
+        assert!(matches!(err, Error::InvalidPattern { .. }));
+    }
+
+    #[test]
+    fn offsets_are_bytes_across_multibyte_text() {
+        // 'é' is two bytes; matches land on char boundaries in byte terms.
+        assert_eq!(find(&spec("x"), "éxé x"), vec![2..3, 6..7]);
+    }
+
+    #[test]
+    fn base_offset_shifts_ranges_to_buffer_coordinates() {
+        let q = SearchQuery::compile(&spec("b")).unwrap();
+        assert_eq!(q.find_all("abc", 10, MATCH_CAP).ranges, vec![11..12]);
+    }
+
+    #[test]
+    fn empty_matches_advance_and_never_overlap() {
+        let ranges = find(&regex_spec("a*"), "ba");
+        // Empty at 0, then "a" at 1..2. The engine suppresses the empty
+        // match at a preceding match's end entirely, so empty and non-empty
+        // matches are never even adjacent.
+        assert_eq!(ranges, vec![0..0, 1..2]);
+        for pair in ranges.windows(2) {
+            assert!(pair[0].end <= pair[1].start);
+        }
+    }
+
+    #[test]
+    fn cap_clips_and_reports() {
+        let q = SearchQuery::compile(&spec("a")).unwrap();
+        let m = q.find_all(&"a".repeat(10), 0, 3);
+        assert_eq!(m.ranges.len(), 3);
+        assert!(m.clipped);
+        let all = q.find_all(&"a".repeat(10), 0, MATCH_CAP);
+        assert!(!all.clipped);
+    }
+
+    #[test]
+    fn find_first_respects_boundary_context_before_from() {
+        let s = SearchSpec {
+            whole_word: true,
+            ..spec("cat")
+        };
+        let q = SearchQuery::compile(&s).unwrap();
+        // From inside "concatenate": the 'cat' at offset 3 is not
+        // word-bounded, and find_at can see that because the full text is
+        // the haystack; a slice-at-`from` search would falsely match it.
+        assert_eq!(q.find_first("concatenate cat", 0, 3), Some(12..15));
+    }
+
+    #[test]
+    fn find_first_past_the_end_is_none() {
+        let q = SearchQuery::compile(&spec("a")).unwrap();
+        assert_eq!(q.find_first("aaa", 0, 7), None);
+    }
+
+    #[test]
+    fn replace_ops_expand_captures_in_regex_mode() {
+        let q = SearchQuery::compile(&regex_spec(r"(\w+)@(\w+)")).unwrap();
+        let (ops, count) = q.replace_ops("a@b", 0, "$2@$1", MATCH_CAP).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            ops,
+            vec![
+                EditOp::Delete { range: 0..3 },
+                EditOp::Insert {
+                    at: 0,
+                    text: "b@a".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn replace_is_verbatim_in_literal_mode() {
+        let q = SearchQuery::compile(&spec("x")).unwrap();
+        let (ops, _) = q.replace_ops("x", 0, "$1", MATCH_CAP).unwrap();
+        assert_eq!(
+            ops[1],
+            EditOp::Insert {
+                at: 0,
+                text: "$1".into()
+            }
+        );
+    }
+
+    #[test]
+    fn replace_ops_over_cap_is_an_error() {
+        let q = SearchQuery::compile(&spec("a")).unwrap();
+        let err = q.replace_ops(&"a".repeat(5), 0, "b", 4).unwrap_err();
+        assert!(matches!(err, Error::TooManyMatches { cap: 4 }));
+    }
+
+    /// p50 of `runs` timed executions of `f`, in microseconds.
+    fn p50_us(runs: usize, mut f: impl FnMut()) -> u128 {
+        let mut samples: Vec<u128> = (0..runs)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                f();
+                t.elapsed().as_micros()
+            })
+            .collect();
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    }
+
+    /// The S-1/S-2 measurement harness: per-size cost of the materializing
+    /// copy (`TextStore::slice`) versus the regex scan over it, to place
+    /// `SEARCH_SYNC_MAX` on evidence rather than intuition (the TS-7 lesson).
+    /// Permanent, like `measure_highlight_phases`; re-run when SR-5 lands or
+    /// the engine strategy changes. Results live in `docs/search.md` §7.
+    ///
+    /// `cargo test -p iota-core --release measure_search -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    #[allow(clippy::print_stdout)]
+    fn measure_search() {
+        use crate::textstore::{RopeyStore, TextStore};
+
+        // Sparse matches (one hit line in 40): the harness measures scan
+        // cost, not MATCH_CAP clipping — a hit-per-line corpus saturates the
+        // cap at large sizes and understates the scan.
+        let filler = "The widget registry applies each damage plan entry in \
+                      order and returns one span table per painted line.\n";
+        let hit = "frobnicate(registry, plan) returns spans@offsets here.\n";
+        let queries: Vec<(&str, SearchQuery)> = vec![
+            (
+                "literal",
+                SearchQuery::compile(&spec("frobnicate")).unwrap(),
+            ),
+            (
+                "word-regex",
+                SearchQuery::compile(&regex_spec(r"\bfrob\w*\b")).unwrap(),
+            ),
+            (
+                "no-literal",
+                SearchQuery::compile(&regex_spec(r"[a-z]+@[a-z]+")).unwrap(),
+            ),
+        ];
+
+        for size_kib in [64usize, 256, 1024, 4096] {
+            let mut text = String::new();
+            let mut lines = 0usize;
+            while text.len() < size_kib * 1024 {
+                text.push_str(if lines % 40 == 0 { hit } else { filler });
+                lines += 1;
+            }
+            let store = RopeyStore::from_text(&text);
+            let runs = 30;
+
+            let copy = p50_us(runs, || {
+                std::hint::black_box(store.slice(0..store.len_bytes()));
+            });
+            println!("{size_kib:>5} KiB  copy {copy:>6} µs");
+            for (label, q) in &queries {
+                let scan = p50_us(runs, || {
+                    std::hint::black_box(q.find_all(&text, 0, MATCH_CAP));
+                });
+                println!("{size_kib:>5} KiB  scan/{label} {scan:>6} µs");
+            }
+        }
+    }
+}

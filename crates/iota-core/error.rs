@@ -29,6 +29,12 @@ pub enum Error {
     #[error("cannot remove the last cursor")]
     LastCursor,
 
+    #[error("invalid search pattern: {message}")]
+    InvalidPattern { message: String },
+
+    #[error("search matched too many results ({cap}+); narrow the pattern or range")]
+    TooManyMatches { cap: usize },
+
     #[error("no buffer with the given id (it may have been closed)")]
     BufferNotFound,
 

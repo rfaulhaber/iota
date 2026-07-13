@@ -85,6 +85,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.load(CORE_COMMANDLINE).exec()?;
     lua.load(CORE_OPERATOR).exec()?;
     lua.load(CORE_CURSORS).exec()?;
+    // The search toolbox (docs/search.md): the `iota.query()` builder now;
+    // the SR-3 session/state layer extends the same module. CORE_CURSORS'
+    // select_all_matches calls `buffer:find_all` (a Rust method), so this
+    // only needs the `iota` global.
+    lua.load(CORE_SEARCH).exec()?;
     // The window/split module (G3-1): after CORE_CURSORS, before BASE. It defines
     // the neutral `split`/`vsplit`/`close-window`/`focus-next` commands and emits
     // layouts through `iota.window.__emit` (installed by ui::install, run earlier).
@@ -732,6 +737,7 @@ const CORE_SETTINGS: &str = include_str!("../../runtime/core/settings.lua");
 const CORE_COMMANDLINE: &str = include_str!("../../runtime/core/commandline.lua");
 const CORE_OPERATOR: &str = include_str!("../../runtime/core/operator.lua");
 const CORE_CURSORS: &str = include_str!("../../runtime/core/cursors.lua");
+const CORE_SEARCH: &str = include_str!("../../runtime/core/search.lua");
 const CORE_WINDOW: &str = include_str!("../../runtime/core/window.lua");
 const CORE_SYNTAX: &str = include_str!("../../runtime/core/syntax.lua");
 const BASE: &str = include_str!("../../runtime/base/init.lua");
@@ -1538,6 +1544,117 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(view_text(&rt, v), "..");
+    }
+
+    // ── The search surface (docs/search.md §4, Slice SR-1) ──────────────
+
+    #[tokio::test]
+    async fn find_all_returns_bulk_matches_with_byte_ranges() {
+        let (rt, _d, _r, _v) = setup();
+        rt.exec(
+            r#"
+            local buf = iota.create_buffer("Cat cat concat")
+            local m = buf:find_all({ pattern = "cat" })
+            assert(#m == 2, "expected 2 literal matches, got " .. #m)
+            assert(m[1].from == 4 and m[1].to == 7)
+            assert(m[2].from == 11 and m[2].to == 14)
+            assert(m.clipped == false)
+        "#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn query_builder_composes_flags_onto_the_spec() {
+        let (rt, _d, _r, _v) = setup();
+        rt.exec(
+            r#"
+            local buf = iota.create_buffer("Cat cat concat")
+            local q = iota.query():literal("cat"):case_insensitive():whole_word()
+            local m = buf:find_all(q)
+            assert(#m == 2, "expected the two word-bounded matches, got " .. #m)
+            assert(m[1].from == 0, "case-insensitive should catch 'Cat'")
+            local scoped = buf:find_all(iota.query():literal("cat"):in_range(4, 14))
+            assert(#scoped == 2 and scoped[1].from == 4)
+        "#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bad_pattern_returns_nil_and_a_coded_error() {
+        let (rt, _d, _r, _v) = setup();
+        rt.exec(
+            r#"
+            local buf = iota.create_buffer("text")
+            local m, err = buf:find_all({ pattern = "(", regex = true })
+            assert(m == nil)
+            assert(err.code == "bad_pattern", "got code " .. tostring(err.code))
+            assert(type(err.message) == "string")
+        "#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn find_searches_forward_from_an_offset() {
+        let (rt, _d, _r, _v) = setup();
+        rt.exec(
+            r#"
+            local buf = iota.create_buffer("cat dog cat")
+            local m = buf:find({ pattern = "cat" }, 1)
+            assert(m.from == 8 and m.to == 11)
+            assert(buf:find({ pattern = "fox" }, 0) == nil)
+        "#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn replace_all_expands_captures_and_returns_the_count() {
+        let (rt, _d, _r, _v) = setup();
+        rt.exec(
+            r#"
+            local buf = iota.create_buffer("a@b c@d")
+            local n = buf:replace_all({ pattern = "(\\w)@(\\w)", regex = true }, "$2@$1")
+            assert(n == 2, "expected 2 replacements, got " .. tostring(n))
+            assert(buf:text() == "b@a d@c", "got " .. buf:text())
+        "#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reserved_in_syntax_node_raises_loudly() {
+        let (rt, _d, _r, _v) = setup();
+        let err = rt
+            .exec(
+                r#"
+                local buf = iota.create_buffer("text")
+                buf:find_all({ pattern = "x", in_syntax_node = "fn" })
+            "#,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("not implemented"));
+    }
+
+    #[tokio::test]
+    async fn select_all_matches_accepts_spec_flags() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "ax axx a")
+            .unwrap();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("zap_regex", function(ctx)
+                 iota.cursors.select_all_matches(ctx, "ax+", { regex = true })
+                 iota.op.apply_selection(ctx, "delete")
+               end)"#,
+        );
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "zap_regex", &[])
+                .unwrap()
+        );
+        assert_eq!(view_text(&rt, v), "  a");
     }
 
     #[tokio::test]

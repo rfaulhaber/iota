@@ -5,10 +5,11 @@ use slotmap::new_key_type;
 
 use crate::cursor::CursorSnapshot;
 use crate::damage::Damage;
-use crate::edit::{AppliedEdits, Edit, EditOp};
+use crate::edit::{AppliedEdits, ByteRange, Edit, EditOp};
 use crate::encoding::Encoding;
 use crate::error::{Error, Result};
 use crate::mark::{Bias, MarkId, MarkStore};
+use crate::search::{MATCH_CAP, Matches, SearchQuery, SearchSpec};
 use crate::syntax::{EditPoint, SyntaxDrain, SyntaxEdit, SyntaxLog};
 use crate::textstore::{RopeyStore, TextStore};
 use crate::undo::{UndoCursors, UndoStep, UndoTree};
@@ -305,6 +306,88 @@ impl Buffer {
             return Err(Error::NotCharBoundary { offset: end });
         }
         Ok(self.store.slice(start..end))
+    }
+
+    // ── Search (docs/search.md §3–4) ─────────────────────────────────
+
+    /// Enumerate matches of `spec` in `range` (default: the whole buffer),
+    /// capped at [`MATCH_CAP`](crate::search::MATCH_CAP).
+    pub fn find_all(&self, spec: &SearchSpec, range: Option<ByteRange>) -> Result<Matches> {
+        let query = SearchQuery::compile(spec)?;
+        let range = self.validate_search_range(range)?;
+        let base = range.start;
+        let text = self.store.slice(range);
+        Ok(query.find_all(&text, base, MATCH_CAP))
+    }
+
+    /// The first match of `spec` at or after byte offset `from`. The whole
+    /// buffer is the haystack, so boundary assertions (`\b`) see their
+    /// context before `from` — unlike a search over a slice starting there.
+    pub fn find(&self, spec: &SearchSpec, from: usize) -> Result<Option<ByteRange>> {
+        let len = self.store.len_bytes();
+        if from > len {
+            return Err(Error::OffsetOutOfBounds { offset: from, len });
+        }
+        if !self.store.is_char_boundary(from) {
+            return Err(Error::NotCharBoundary { offset: from });
+        }
+        let query = SearchQuery::compile(spec)?;
+        Ok(query.find_first(&self.text(), 0, from))
+    }
+
+    /// Replace every match of `spec` in `range` (default: the whole buffer)
+    /// with `replacement`, as **one** applied batch — one version bump, one
+    /// mark remap, one undo record (DESIGN §15 invariant 3). Returns the
+    /// replacement count. Refuses sets over the cap rather than silently
+    /// replacing a clipped prefix (docs/search.md §8.1).
+    pub fn replace_all(
+        &mut self,
+        spec: &SearchSpec,
+        replacement: &str,
+        range: Option<ByteRange>,
+    ) -> Result<usize> {
+        let query = SearchQuery::compile(spec)?;
+        let range = self.validate_search_range(range)?;
+        let base = range.start;
+        let text = self.store.slice(range);
+        let (ops, count) = query.replace_ops(&text, base, replacement, MATCH_CAP)?;
+        let applied = self.apply(&ops)?;
+        // Match ranges never overlap (find_iter semantics), so the
+        // conservative drop rule is unreachable for a replace batch; a unit
+        // test pins this for adjacent and empty matches.
+        if !applied.dropped.is_empty() {
+            log::error!(
+                "replace_all dropped {} op(s) from a batch believed non-overlapping",
+                applied.dropped.len()
+            );
+        }
+        Ok(count)
+    }
+
+    fn validate_search_range(&self, range: Option<ByteRange>) -> Result<ByteRange> {
+        let len = self.store.len_bytes();
+        let range = range.unwrap_or(0..len);
+        if range.start > range.end {
+            return Err(Error::InvalidRange {
+                start: range.start,
+                end: range.end,
+            });
+        }
+        if range.end > len {
+            return Err(Error::OffsetOutOfBounds {
+                offset: range.end,
+                len,
+            });
+        }
+        if !self.store.is_char_boundary(range.start) {
+            return Err(Error::NotCharBoundary {
+                offset: range.start,
+            });
+        }
+        if !self.store.is_char_boundary(range.end) {
+            return Err(Error::NotCharBoundary { offset: range.end });
+        }
+        Ok(range)
     }
 
     /// Return the character whose first byte is at `byte`.
@@ -894,6 +977,119 @@ mod tests {
         buf.redo().unwrap();
         let damage = buf.take_damage();
         assert!(damage.contains(1));
+    }
+
+    // ── Search & replace (docs/search.md §3–4, §8.1) ─────────────────
+
+    fn literal(pattern: &str) -> SearchSpec {
+        SearchSpec {
+            pattern: pattern.to_owned(),
+            ..SearchSpec::default()
+        }
+    }
+
+    #[test]
+    fn find_all_reports_buffer_coordinates_within_a_range() {
+        let buf = Buffer::from("cat dog cat dog cat");
+        let m = buf.find_all(&literal("cat"), Some(4..16)).unwrap();
+        assert_eq!(m.ranges, vec![8..11]);
+        assert!(!m.clipped);
+    }
+
+    #[test]
+    fn find_returns_the_first_match_at_or_after_from() {
+        let buf = Buffer::from("cat dog cat");
+        assert_eq!(buf.find(&literal("cat"), 0).unwrap(), Some(0..3));
+        assert_eq!(buf.find(&literal("cat"), 1).unwrap(), Some(8..11));
+        assert_eq!(buf.find(&literal("fox"), 0).unwrap(), None);
+    }
+
+    #[test]
+    fn search_range_is_validated_like_slice() {
+        let buf = Buffer::from("café");
+        assert!(matches!(
+            buf.find_all(&literal("x"), Some(0..99)),
+            Err(Error::OffsetOutOfBounds { .. })
+        ));
+        // Offset 4 splits the two-byte 'é'.
+        assert!(matches!(
+            buf.find_all(&literal("x"), Some(0..4)),
+            Err(Error::NotCharBoundary { .. })
+        ));
+    }
+
+    #[test]
+    fn invalid_pattern_surfaces_from_the_buffer_api() {
+        let buf = Buffer::from("text");
+        let spec = SearchSpec {
+            pattern: "(".into(),
+            regex: true,
+            ..SearchSpec::default()
+        };
+        assert!(matches!(
+            buf.find_all(&spec, None),
+            Err(Error::InvalidPattern { .. })
+        ));
+    }
+
+    #[test]
+    fn replace_all_is_one_version_bump_and_one_undo_step() {
+        let mut buf = Buffer::from("cat dog cat dog cat");
+        let v0 = buf.version();
+        let count = buf.replace_all(&literal("cat"), "bird", None).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(buf.text(), "bird dog bird dog bird");
+        assert_eq!(buf.version(), v0 + 1);
+
+        buf.commit_undo();
+        buf.undo().unwrap();
+        assert_eq!(buf.text(), "cat dog cat dog cat");
+    }
+
+    #[test]
+    fn replace_all_expands_captures_in_regex_mode() {
+        let mut buf = Buffer::from("a@b c@d");
+        let spec = SearchSpec {
+            pattern: r"(\w)@(\w)".into(),
+            regex: true,
+            ..SearchSpec::default()
+        };
+        buf.replace_all(&spec, "$2@$1", None).unwrap();
+        assert_eq!(buf.text(), "b@a d@c");
+    }
+
+    #[test]
+    fn replace_all_remaps_marks_across_the_batch() {
+        let mut buf = Buffer::from("cat dog");
+        let mark = buf.create_mark(4, Bias::Before).unwrap();
+        buf.replace_all(&literal("cat"), "canary", None).unwrap();
+        assert_eq!(buf.mark_offset(mark), Some(7));
+    }
+
+    #[test]
+    fn replace_batches_never_hit_the_overlap_drop_rule() {
+        // Empty and adjacent matches are the adversarial case for the
+        // conservative drop rule; find_iter's advance semantics keep the
+        // batch non-overlapping by construction.
+        let mut buf = Buffer::from("baab");
+        let spec = SearchSpec {
+            pattern: "a*".into(),
+            regex: true,
+            ..SearchSpec::default()
+        };
+        let query = SearchQuery::compile(&spec).unwrap();
+        let (ops, _) = query.replace_ops(&buf.text(), 0, "X", MATCH_CAP).unwrap();
+        let applied = buf.apply(&ops).unwrap();
+        assert!(applied.dropped.is_empty());
+        assert_eq!(buf.text(), "XbXbX");
+    }
+
+    #[test]
+    fn replace_all_scoped_to_a_range_leaves_the_rest_alone() {
+        let mut buf = Buffer::from("cat cat cat");
+        let count = buf.replace_all(&literal("cat"), "dog", Some(4..7)).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(buf.text(), "cat dog cat");
     }
 
     // ── Syntax-edit log (docs/treesitter.md §3) ──────────────────────

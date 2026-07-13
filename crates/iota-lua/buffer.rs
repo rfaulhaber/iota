@@ -1,9 +1,12 @@
 use iota_core::{
     buffer::BufferId,
+    edit::ByteRange,
     editor::Editor,
+    error::Error as CoreError,
     mark::{Bias, MarkId},
+    search::SearchSpec,
 };
-use mlua::UserData;
+use mlua::{IntoLuaMulti, UserData};
 use slotmap::Key;
 
 use super::error::LuaResultExt;
@@ -555,5 +558,124 @@ impl UserData for BufferHandle {
                 Ok(mlua::Value::Table(list))
             },
         );
+
+        // ── Search (docs/search.md §4) ──────────────────────────────────
+        // Bulk results in one boundary crossing, like syntax_captures.
+        // Pattern typos and capped replace sets are environmental
+        // (`nil, { code, message }`); bad offsets and stale segments raise.
+
+        methods.add_method("find_all", |lua, this, spec: mlua::Table| {
+            let (spec, range) = parse_search_spec(&spec)?;
+            this.with_buffer(lua, |buf| {
+                stale::check(lua, this.id, buf.version())?;
+                match buf.find_all(&spec, range) {
+                    Ok(matches) => {
+                        let list = lua.create_table()?;
+                        for (i, r) in matches.ranges.iter().enumerate() {
+                            let t = lua.create_table()?;
+                            t.set("from", r.start)?;
+                            t.set("to", r.end)?;
+                            list.set(i + 1, t)?;
+                        }
+                        list.set("clipped", matches.clipped)?;
+                        mlua::Value::Table(list).into_lua_multi(lua)
+                    }
+                    Err(e) => search_failure(lua, e),
+                }
+            })
+        });
+
+        methods.add_method("find", |lua, this, (spec, from): (mlua::Table, usize)| {
+            let (spec, range) = parse_search_spec(&spec)?;
+            if range.is_some() {
+                return Err(mlua::Error::external(
+                    "in_range is not supported by find (search from an offset instead)",
+                ));
+            }
+            this.with_buffer(lua, |buf| {
+                stale::check(lua, this.id, buf.version())?;
+                match buf.find(&spec, from) {
+                    Ok(Some(r)) => {
+                        let t = lua.create_table()?;
+                        t.set("from", r.start)?;
+                        t.set("to", r.end)?;
+                        mlua::Value::Table(t).into_lua_multi(lua)
+                    }
+                    Ok(None) => mlua::Value::Nil.into_lua_multi(lua),
+                    Err(e) => search_failure(lua, e),
+                }
+            })
+        });
+
+        methods.add_method(
+            "replace_all",
+            |lua, this, (spec, replacement): (mlua::Table, String)| {
+                let (spec, range) = parse_search_spec(&spec)?;
+                this.with_buffer_mut(lua, |buf| {
+                    stale::check(lua, this.id, buf.version())?;
+                    match buf.replace_all(&spec, &replacement, range) {
+                        Ok(count) => {
+                            stale::bless(lua, this.id, buf.version());
+                            count.into_lua_multi(lua)
+                        }
+                        Err(e) => search_failure(lua, e),
+                    }
+                })
+            },
+        );
     }
+}
+
+/// Parse a search spec table (docs/search.md §2.1). A query-builder object
+/// (`iota.query()`) carries its data under a `spec` field; a plain table is
+/// the spec itself. Returns the spec plus the optional `in_range` execution
+/// range.
+fn parse_search_spec(t: &mlua::Table) -> mlua::Result<(SearchSpec, Option<ByteRange>)> {
+    let t = match t.get::<Option<mlua::Table>>("spec")? {
+        Some(inner) => inner,
+        None => t.clone(),
+    };
+    let Some(pattern) = t.get::<Option<String>>("pattern")? else {
+        return Err(mlua::Error::external(
+            "search spec requires a `pattern` string",
+        ));
+    };
+    if !matches!(t.get::<mlua::Value>("in_syntax_node")?, mlua::Value::Nil) {
+        return Err(mlua::Error::external(
+            "in_syntax_node is reserved but not implemented (docs/search.md §15)",
+        ));
+    }
+    let range = match t.get::<Option<mlua::Table>>("in_range")? {
+        Some(r) => {
+            let from: usize = r.get("from")?;
+            let to: usize = r.get("to")?;
+            Some(from..to)
+        }
+        None => None,
+    };
+    Ok((
+        SearchSpec {
+            pattern,
+            regex: t.get::<Option<bool>>("regex")?.unwrap_or(false),
+            case_insensitive: t.get::<Option<bool>>("case_insensitive")?.unwrap_or(false),
+            whole_word: t.get::<Option<bool>>("whole_word")?.unwrap_or(false),
+        },
+        range,
+    ))
+}
+
+/// The `nil, { code, message }` environmental-failure return (DESIGN §9) for
+/// search: a pattern that fails to compile is a user typo, and a capped set
+/// refusing replace-all is a working guard, not a bug. Everything else is a
+/// programmer error and raises.
+fn search_failure(lua: &mlua::Lua, err: CoreError) -> mlua::Result<mlua::MultiValue> {
+    let code = match &err {
+        CoreError::InvalidPattern { .. } => "bad_pattern",
+        CoreError::TooManyMatches { .. } => "too_many_matches",
+        _ => return Err(mlua::Error::external(err)),
+    };
+    let table = lua.create_table()?;
+    table.set("code", code)?;
+    table.set("message", err.to_string())?;
+    (mlua::Value::Nil, mlua::Value::Table(table)).into_lua_multi(lua)
 }

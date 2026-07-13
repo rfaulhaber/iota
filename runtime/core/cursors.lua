@@ -44,19 +44,29 @@ end
 function iota.cursors.add_below(ctx) add_vertical(ctx, 1) end
 function iota.cursors.add_above(ctx) add_vertical(ctx, -1) end
 
--- Replace the cursor set with a selection over every plain-text occurrence of
--- `needle` (kakoune / helix selection-first creation). Needs no Rust search:
--- buffer:text() is a byte string and string.find(..., true) returns byte
--- positions, so anchor = match start, head = byte after the match (exclusive).
-function iota.cursors.select_all_matches(ctx, needle)
+-- Replace the cursor set with a selection over every occurrence of `needle`
+-- (kakoune / helix selection-first creation). `opts` takes the search spec
+-- flags (docs/search.md §2.1): regex / case_insensitive / whole_word; the
+-- default is a literal, case-sensitive match. Zero-width matches are skipped —
+-- an empty "selection" per match is noise, not a selection set.
+function iota.cursors.select_all_matches(ctx, needle, opts)
   if not needle or #needle == 0 then return end
-  local text = ctx.buffer:text()
-  local sels, init = {}, 1
-  while true do
-    local s, e = string.find(text, needle, init, true)
-    if not s then break end
-    sels[#sels + 1] = { anchor = s - 1, head = e }
-    init = e + 1
+  opts = opts or {}
+  local matches, err = ctx.buffer:find_all({
+    pattern = needle,
+    regex = opts.regex,
+    case_insensitive = opts.case_insensitive,
+    whole_word = opts.whole_word,
+  })
+  if not matches then
+    iota.message("select-all-matches: " .. err.message)
+    return
+  end
+  local sels = {}
+  for _, m in ipairs(matches) do
+    if m.to > m.from then
+      sels[#sels + 1] = { anchor = m.from, head = m.to }
+    end
   end
   if #sels > 0 then ctx.view:set_selections(sels) end
 end

@@ -287,6 +287,18 @@ harness (placeholder 512 KiB; regex scans run 1–2 orders faster than
 parses, so this should sit well above `SYNC_PARSE_MAX`'s 64 KiB, but the
 harness decides, not intuition).
 
+*Measured (SR-1, 2026-07-13, release build, p50).* Copy + scan on a
+sparse-match corpus (one hit line in 40): 64 KiB ≈ 3+3 µs; 256 KiB ≈
+8+11 µs; 1 MiB ≈ 38+47 µs; 4 MiB ≈ 156+188 µs (worst of three pattern
+shapes — the literal prefilter makes scan cost nearly copy-bound when
+matches are sparse). The term that actually dominates is **per-match
+enumeration** (~70–80 ns/match): a dense-match corpus (hit per line)
+measured ~700 µs at 1 MiB from match count alone, and `MATCH_CAP`
+bounds exactly that term at ~0.7–0.8 ms. Conclusion: the 512 KiB
+placeholder stands — worst-case sync search (dense matches, cap
+reached) stays ≈ 0.4 ms there, inside the ~1 ms frame budget beside
+existing render work, while both contingencies stay unbuilt.
+
 **At or under threshold** (the overwhelmingly common case): the whole
 buffer is searched synchronously on every search-state keystroke. Budget
 math: a ≤512 KiB slice-copy plus a literal scan is comfortably inside the
@@ -514,7 +526,29 @@ fmt, live smoke) and reconciles this doc + the project plan.
 - **Incremental hook-driven re-search on external edits** while the
   search state is open — v1 blanks and re-runs on next keystroke (§12).
 
-## 16. Testing
+## 16. As-built notes
+
+**SR-1 (2026-07-13).** As designed, with three findings:
+
+- The regex crate's empty-match handling is *stronger* than §3 claimed: an
+  empty match at a preceding match's end is suppressed entirely (`a*` on
+  `"ba"` yields `0..0, 1..2` — no trailing `2..2`), so empty and non-empty
+  matches are never even adjacent. The overlap-drop rule stays unreachable
+  by construction; pinned by `replace_batches_never_hit_the_overlap_drop_rule`.
+- `in_syntax_node` **raises** (`not implemented`) rather than being
+  silently accepted — a reserved field that changed results by being
+  ignored would be worse than a loud error. §2.1's "accepted, validated,
+  not yet honored" applies to `in_range` only, which is fully implemented.
+- `iota.cursors.select_all_matches` gained the spec flags
+  (`{ regex, case_insensitive, whole_word }`) and now skips zero-width
+  matches when building selections.
+- Engine surface: `iota-core/search.rs` (`SearchSpec`/`SearchQuery`/
+  `Matches`, `MATCH_CAP`), `Buffer::{find_all, find, replace_all}`;
+  Lua `buffer:find_all/find/replace_all` (`nil, {code, message}` with
+  `bad_pattern`/`too_many_matches` codes), `iota.query()` in
+  `runtime/core/search.lua`. Harness numbers: §7.
+
+## 17. Testing
 
 - **Unit (iota-core)**: compile/execute matrix (literal/regex × case ×
   word), UTF-8 boundaries, empty/adjacent matches, `MATCH_CAP`, capture

@@ -983,16 +983,39 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     layer, and rust fence layer all painting in one screen. Deferred:
     fence-aware navigation/text objects (root-only per TS7-7), a Lua
     policy hook over which injections activate.
-49. NEXT: *Phase 7 — search & replace* (design closed 2026-07-13:
-    =docs/search.md=, decisions S-1..S-12, slices SR-1..SR-6). Regex
-    engine over materialized store slices (contingencies named, harness
-    decides); the editor's *first view-scoped overlay store* for match
+49. [DONE 2026-07-13] *Phase 7 design closure* (=docs/search.md=,
+    decisions S-1..S-12, slices SR-1..SR-6). Regex engine over
+    materialized store slices (contingencies named, harness decides);
+    the editor's *first view-scoped overlay store* for match
     highlighting, painted into the existing styled-span bake (no
     protocol change); incremental search as a command-line-shaped
     keymap state; replace-all as one normalized batch/undo node;
     whole-buffer scope over the AL-1 snapshot/generation machinery;
     streaming project search via a re-parking =search_wait= effect.
-    Next slice: SR-1 (engine).
+50. [DONE 2026-07-13] *search engine* (Slice SR-1, design:
+    =docs/search.md= §3–4; as-built §16). =regex= became a direct
+    workspace dep; =iota-core/search.rs= (spec/compile/execute,
+    =MATCH_CAP= 10k), =Buffer::{find_all, find, replace_all}= — replace
+    as one batch through =Buffer::apply= (one version/remap/undo node),
+    with the overlap-drop rule unreachable by construction (the engine
+    suppresses empty-at-match-end matches, stronger than designed).
+    Lua: =buffer:find_all/find/replace_all= (bulk tables;
+    =nil, {code, message}= for =bad_pattern=/=too_many_matches=),
+    =iota.query()= builder (spec under =.spec= — no field/method
+    collisions), =select_all_matches= gained regex/case/word flags.
+    =measure_search= (permanent, =#[ignore]='d) sized the S-2
+    threshold: copy+scan ≈ 85 µs at 1 MiB sparse; *per-match
+    enumeration* (~75 ns/match) is the dominant term and =MATCH_CAP=
+    bounds it at ~0.8 ms — the 512 KiB placeholder stands (numbers in
+    =docs/search.md= §7). 803 workspace tests (+31); clippy/fmt clean;
+    live smoke: release debug client with an =init.lua= exercising
+    find/replace/builder/nil-err at config load. Deferred per design:
+    =in_syntax_node= raises loudly; query compile caching (S-1
+    contingency, unneeded at measured cost).
+51. NEXT: *match overlays* (Slice SR-2, =docs/search.md= §5): the
+    view-scoped overlay store on =View=, =style_for_group= resolution
+    through the =StyleRegistry=, the render.rs paint pass after the
+    HL-6 merge, =view:set_overlay/clear_overlay=, version gating.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
