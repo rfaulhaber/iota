@@ -32,6 +32,7 @@ use iota_lua::command::{CommandId, Dispatcher};
 use iota_lua::keymap::InputRouter;
 use iota_lua::runtime::LuaRuntime;
 use iota_lua::scheduler::Scheduler;
+use iota_lua::search_jobs;
 use iota_lua::state::ModeChanges;
 use iota_lua::syntax_jobs;
 use iota_lua::ui::{self, LayoutWindow, UiEffect, UiEffects};
@@ -113,6 +114,9 @@ impl Server {
         dispatcher.install(runtime.lua())?;
         // AL1-8: the syntax layer spawns its background parses on the same
         // scheduler; absent this install, `set_language` always parses inline.
+        // The search layer likewise (SR-5); absent its install, the search
+        // session scans every buffer synchronously.
+        search_jobs::install(runtime.lua(), Arc::clone(&scheduler))?;
         syntax_jobs::install(runtime.lua(), scheduler);
         keymap::install(runtime.lua())?;
         // Make the shipped packages `require`-able so a user's `init.lua` can
@@ -238,6 +242,7 @@ impl Server {
             })
         };
         dispatcher.set_waker(Arc::clone(&waker));
+        search_jobs::set_waker(runtime.lua(), Arc::clone(&waker));
         syntax_jobs::set_waker(runtime.lua(), waker);
 
         // P4-15: persistence is a property of *having a listener*, captured
@@ -543,6 +548,33 @@ impl ServeLoop {
         };
         for buffer in installed {
             self.render_buffer_windows(buffer);
+        }
+        // Landed background scans (SR-5), one at a time so each install's UI
+        // effects — the async match-count echo — attribute to the connection
+        // that typed the search (the session's recorded `ctx.client`), the
+        // pump loop's owner discipline. The install painted the view's
+        // overlay, so its epoch bump makes the buffer-window render below a
+        // real repaint, not a no-op.
+        loop {
+            let landed = {
+                let Self { runtime, .. } = &mut *self;
+                search_jobs::install_next(runtime.lua())
+            };
+            let Some(install) = landed else { break };
+            let owner = install
+                .client
+                .map(|client| client as ConnId)
+                .filter(|id| self.sessions.contains_key(id));
+            let flags = self.after_segment(owner);
+            if flags.shutdown {
+                return true;
+            }
+            if flags.gone
+                && let Some(owner) = owner
+            {
+                self.remove_session(owner);
+            }
+            self.render_buffer_windows(install.buffer);
         }
         false
     }

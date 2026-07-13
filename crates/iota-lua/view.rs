@@ -165,6 +165,38 @@ impl UserData for ViewHandle {
             })
         });
 
+        // ── Background scans (docs/search.md §7, SR-5) ───────────────
+        // Spawn (or supersede) the whole-buffer background scan for this
+        // view's search session; the result lands through
+        // `iota.search.__install` and the count echo routes to `client`
+        // (the session's `ctx.client`, `nil` for ownerless embeddings).
+        // `true` on spawn; a pattern typo is environmental (`nil, err`,
+        // like `find_all`); calling without the machinery installed —
+        // `iota.search.__sync_max` unset — is a programmer error and
+        // raises.
+        methods.add_method(
+            "search_scan",
+            |lua, this, (spec, client): (Table, Option<u64>)| {
+                let (spec, range) = crate::buffer::parse_search_spec(&spec)?;
+                if range.is_some() {
+                    return Err(mlua::Error::external(
+                        "in_range is not supported by search_scan (scans are whole-buffer)",
+                    ));
+                }
+                match crate::search_jobs::scan(lua, this.id, spec, client)? {
+                    Ok(()) => true.into_lua_multi(lua),
+                    Err(err) => crate::buffer::search_failure(lua, err),
+                }
+            },
+        );
+
+        // Drop any in-flight scan: the session left, or a keystroke fell
+        // back to the sync path. Harmless when nothing is pending.
+        methods.add_method("search_scan_cancel", |lua, this, ()| {
+            crate::search_jobs::cancel(lua, this.id);
+            Ok(())
+        });
+
         // Insert `text` at *every* caret as one batch / undo node. Right-gravity
         // marks ride each caret to the end of its own inserted text
         // (multiple-cursor-semantics.md §5.2); a single cursor is the len==1 case.

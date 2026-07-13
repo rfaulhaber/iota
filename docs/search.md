@@ -585,6 +585,48 @@ inherits the MATCH_CAP refusal only (§8.1). Deferred: a cua `C-r`
 binding (needs two-field prompting — the command line serves both
 paradigms for now).
 
+**SR-5 (2026-07-13).** As designed, with four refinements found in the
+build:
+
+- **The sync window is anchor-centered, not viewport-derived.** §7's
+  "viewport ± a fixed margin" became a `SEARCH_SYNC_MAX`-sized window
+  centered on the session anchor: the follow-caret clamp keeps the viewport
+  near the anchor, and a 512 KiB window is orders of magnitude taller than
+  a screen, so the viewport is covered without teaching Lua anything about
+  window geometry. Edges snap outward to char boundaries via
+  `prev_boundary`/`next_boundary`.
+- **The threshold is published to Lua** as `iota.search.__sync_max` at
+  `search_jobs::install` time (absent it, the session searches everything
+  synchronously — headless embeddings and existing tests unchanged). The
+  session needs the value *before* the sync search to pick whole-buffer vs
+  window execution, so it is data the tier decision reads, not a Rust-side
+  gate like `set_language`'s.
+- **Echo attribution rides the session.** The session records `ctx.client`
+  (the G3-2 layout precedent) at start; it travels through the pending
+  entry and back out of `install_next`, so the server routes the async
+  count echo through the ordinary `after_segment(owner)` path — the
+  install is a first-class attributed segment, no new effect types. The
+  overlay-epoch bump from the install's `set_overlay` is what makes the
+  server's `render_buffer_windows` a real repaint (the SR-2 mechanism,
+  reused as designed).
+- **Compilation happens on the main thread** in `view:search_scan` — it is
+  µs-scale and doubles as validation, so a typo'd pattern reports
+  `nil, err` like `find_all` instead of dying silently on a worker; the
+  worker gets the compiled query, and the pending entry keeps the spec for
+  respawns.
+
+Scope notes: SR-3 had shipped whole-buffer-sync for every size (its
+"viewport-only interim" was never needed — buffers over the threshold
+simply hadn't been exercised); the tiering itself therefore landed here.
+`search-next`/`search-select-all`/`replace` remain whole-buffer-sync by
+design — they are one-shot commands, not per-keystroke work, and a
+millisecond-scale sync scan there is the `set_language` inline-attach
+tolerance; §8.1's gather-async-apply-sync for over-threshold `replace_all`
+belongs with SR-6's `search_wait` effect, which is the machinery it needs.
+Live smoke: `/zebra` on a 600 KiB buffer echoes `0/0+?` without blocking,
+then the install jumps across the window to the match (line 4700, painted)
+with `1/1`; `<esc>` restores the origin.
+
 **SR-2 (2026-07-13).** As designed, with the repaint mechanism made
 concrete: `View` gained an **overlay epoch** (bumped on set/clear/stale
 drop) and `RenderState` records the epoch each connection last painted —
@@ -617,7 +659,9 @@ bg `#3e4452` through the full pipeline and clearing on
   land on char boundaries for arbitrary text.
 - **Measurement**: `measure_search` (`#[ignore]`'d, permanent — the
   `measure_highlight_phases` pattern): copy vs scan cost ladder across
-  buffer sizes; sets `SEARCH_SYNC_MAX`; re-run in SR-5.
+  buffer sizes; sets `SEARCH_SYNC_MAX`; re-run in SR-5 (2026-07-13:
+  numbers hold within noise — 256 KiB ≈ 17+23 µs, 1 MiB ≈ 58+71 µs,
+  4 MiB ≈ 156+180 µs worst-pattern — the 512 KiB threshold stands).
 - **Smoke**: scripted debug-client sessions per slice (§14 table).
 - **Golden corpus**: untouched — no protocol change; the overlay rides
   existing `StyledSpan` output (verified by the corpus digest staying

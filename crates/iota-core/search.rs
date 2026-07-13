@@ -87,16 +87,40 @@ impl SearchQuery {
     /// caller's degenerate case to filter (the search session treats an empty
     /// pattern as an idle session, `docs/search.md` §12).
     pub fn find_all(&self, text: &str, base: usize, cap: usize) -> Matches {
+        // The uncancellable closure makes the None arm unreachable.
+        self.find_all_cancellable(text, base, cap, || false)
+            .unwrap_or(Matches {
+                ranges: Vec::new(),
+                clipped: false,
+            })
+    }
+
+    /// [`find_all`](Self::find_all) with a cancellation probe checked between
+    /// matches (S-12): a background scan superseded by further typing stops
+    /// burning its worker instead of enumerating to the end. Returns `None`
+    /// when cancelled. A matchless scan has no between-match check points, so
+    /// its worst-case cancel latency is the full scan — the accepted gap
+    /// `docs/search.md` §7 documents (windowed scanning is the contingency).
+    pub fn find_all_cancellable(
+        &self,
+        text: &str,
+        base: usize,
+        cap: usize,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Option<Matches> {
         let mut ranges = Vec::new();
         let mut clipped = false;
         for m in self.regex.find_iter(text) {
+            if cancelled() {
+                return None;
+            }
             if ranges.len() == cap {
                 clipped = true;
                 break;
             }
             ranges.push(base + m.start()..base + m.end());
         }
-        Matches { ranges, clipped }
+        Some(Matches { ranges, clipped })
     }
 
     /// The first match at or after absolute offset `from`. Searching with
@@ -248,6 +272,21 @@ mod tests {
         for pair in ranges.windows(2) {
             assert!(pair[0].end <= pair[1].start);
         }
+    }
+
+    #[test]
+    fn cancellable_scan_stops_between_matches() {
+        let q = SearchQuery::compile(&spec("a")).unwrap();
+        let mut probes = 0;
+        let result = q.find_all_cancellable(&"a".repeat(10), 0, MATCH_CAP, || {
+            probes += 1;
+            probes > 3
+        });
+        assert_eq!(result, None, "a flipped probe abandons the scan");
+        assert!(probes <= 5, "cancellation observed between matches");
+
+        let all = q.find_all_cancellable(&"a".repeat(10), 0, MATCH_CAP, || false);
+        assert_eq!(all.map(|m| m.ranges.len()), Some(10));
     }
 
     #[test]

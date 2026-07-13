@@ -1062,11 +1062,29 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     pinned). 824 workspace tests (+4); clippy/fmt clean; live smoke:
     y/n/y/q walks =cat cat cat cat= → =dog cat dog cat= with live
     candidate paint, then =replace= batches the rest.
-54. NEXT: *background scope* (Slice SR-5, =docs/search.md= §7):
-    =search_jobs.rs= (snapshot + generation + doorbell, sibling of
-    =syntax_jobs.rs=), =SEARCH_SYNC_MAX= tiering wired into the
-    session (viewport-sync + streamed count above threshold),
-    supersession + token checks, force-render on install.
+54. [DONE 2026-07-13] *background scope* (Slice SR-5, design:
+    =docs/search.md= §7; as-built §16). =search_jobs.rs= (snapshot +
+    generation + doorbell, sibling of =syntax_jobs.rs=; no catch-up
+    replay — stale results respawn from a fresh snapshot per S-3;
+    superseded jobs observe their token between matches per S-12).
+    =SEARCH_SYNC_MAX= 512 KiB published to Lua as
+    =iota.search.__sync_max=; over it the session searches an
+    anchor-centered window of that size synchronously, echoes =n+?=,
+    and =view:search_scan= backgrounds the whole-buffer scan; results
+    land through =iota.search.__install= (full overlay, cross-window
+    live jump, final count). The install's echo attributes to the
+    session's recorded =ctx.client= through =after_segment=; the
+    overlay-epoch bump makes =render_buffer_windows= a real repaint.
+    Repeat/select-all/replace commands stay whole-buffer-sync by
+    design (one-shot commands, the =set_language= tolerance). 837
+    workspace tests (+13); clippy/fmt clean; =measure_search= re-run —
+    numbers hold, threshold stands; live smoke: =/zebra= on a 600 KiB
+    buffer echoes =0/0+?= without blocking, then the async install
+    jumps to line 4700 with the match painted and =1/1=.
+55. NEXT: *project search* (Slice SR-6, =docs/search.md= §9):
+    =ignore= dep; walker job with open-buffer snapshot overlay;
+    =search_wait= effect + =workspace:search_async= handle; =*search*=
+    results buffer + mode + jump.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

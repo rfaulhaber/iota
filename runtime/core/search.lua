@@ -105,7 +105,10 @@ local function echo(session)
   if session.error then
     suffix = "  !" .. session.error
   elseif session.matches then
-    local total = #session.matches .. (session.clipped and "+" or "")
+    -- A pending background scan means the count so far is a window's worth:
+    -- `n+?` until the whole-buffer result lands (docs/search.md §7).
+    local total = #session.matches
+      .. (session.pending and "+?" or (session.clipped and "+" or ""))
     suffix = "  " .. (session.current or 0) .. "/" .. total
   end
   iota.status(session.prefix .. session.pattern .. suffix .. flags_suffix(session.opts))
@@ -189,29 +192,89 @@ local function restore_origin(ctx, session)
   ctx.view:set_selections(session.origin, session.origin_primary)
 end
 
+-- The sync search's execution range (docs/search.md §7): nil — the whole
+-- buffer — at or under `__sync_max` (or whenever the background machinery is
+-- absent); above it, a window of that size centered on the anchor. The
+-- follow-caret clamp keeps the viewport near the anchor, and the window is
+-- orders of magnitude taller than a screen, so on-screen matches paint
+-- instantly while `search_scan` finds the rest. Edges snap outward to char
+-- boundaries; window drift by a character is harmless.
+local function sync_range(ctx, session)
+  local limit = iota.search.__sync_max
+  local len = ctx.buffer:len_bytes()
+  if not limit or len <= limit then return nil end
+  local anchor = math.min(session.anchor, len)
+  local half = math.floor(limit / 2)
+  local from = math.max(anchor - half, 0)
+  local to = math.min(anchor + half, len)
+  if from > 0 then from = ctx.buffer:prev_boundary(from) or 0 end
+  if to < len then to = ctx.buffer:next_boundary(to) or len end
+  return { from = from, to = to }
+end
+
 -- Re-run the search; refresh overlay, cursor, and echo. An invalid pattern
 -- keeps the session alive — the error echoes, the overlay clears, typing
 -- continues (§12). With no match (or none yet), a live session returns the
--- cursor to its origin rather than stranding it on a stale jump.
+-- cursor to its origin rather than stranding it on a stale jump. Over the
+-- sync threshold, only the anchor window is searched here; the whole-buffer
+-- scan runs in the background and lands through `__install`, each keystroke
+-- superseding the last scan (S-12). A keystroke that stops needing the scan
+-- (shrunk buffer, empty pattern, typo) cancels the in-flight one instead.
 local function refresh(ctx, session)
+  local had_scan = session.pending
   session.error, session.matches, session.current, session.clipped = nil, nil, nil, nil
+  session.pending = nil
   if #session.pattern == 0 then
+    if had_scan then ctx.view:search_scan_cancel() end
     ctx.view:clear_overlay("search")
     if session.live then restore_origin(ctx, session) end
     echo(session)
     return
   end
-  local matches, err = ctx.buffer:find_all(spec_for(session))
+  local spec = spec_for(session)
+  spec.in_range = sync_range(ctx, session)
+  local matches, err = ctx.buffer:find_all(spec)
   if not matches then
+    if had_scan then ctx.view:search_scan_cancel() end
     session.error = err.message
     ctx.view:clear_overlay("search")
     echo(session)
     return
   end
+  if spec.in_range then
+    spec.in_range = nil
+    session.pending = true
+    ctx.view:search_scan(spec, session.client)
+  elseif had_scan then
+    ctx.view:search_scan_cancel()
+  end
   session.matches, session.clipped = matches, matches.clipped
   session.current = pick_current(session)
   paint(ctx.view, matches, session.current)
   if session.live then
+    if session.current then
+      jump(ctx, matches[session.current], session.select)
+    else
+      restore_origin(ctx, session)
+    end
+  end
+  echo(session)
+end
+
+-- Land a completed whole-buffer scan (docs/search.md §7). Rust calls this
+-- only after its generation and version gates pass, so the ranges are valid
+-- for the buffer as it stands; a session that ended in a same-tick race (the
+-- scan is cancelled at leave) makes this a no-op. The landing is the back
+-- half of `refresh`: full overlay, cross-window live jump, final count.
+function iota.search.__install(view, matches)
+  local session = sessions[view:id()]
+  if not session or not session.pending then return end
+  session.pending = nil
+  session.matches, session.clipped = matches, matches.clipped
+  session.current = pick_current(session)
+  paint(view, matches, session.current)
+  if session.live then
+    local ctx = { view = view }
     if session.current then
       jump(ctx, matches[session.current], session.select)
     else
@@ -227,6 +290,7 @@ local function leave(ctx)
   local id = ctx.view:id()
   local session = sessions[id]
   sessions[id] = nil
+  if session and session.pending then ctx.view:search_scan_cancel() end
   local resting = iota.state.__defs.normal and "normal" or (session and session.resting)
   ctx.view:set_state(resting or "normal")
   return session
@@ -353,6 +417,9 @@ function iota.search.start(ctx, opts)
     origin = cursors,
     origin_primary = primary_index,
     anchor = math.min(primary.anchor, primary.head),
+    -- The acting connection, so a background scan's install can route its
+    -- count echo back to whoever is typing (docs/search.md §7).
+    client = ctx.client,
   }
   ring():reset()
   ctx.view:set_state("search")

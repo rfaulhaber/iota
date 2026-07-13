@@ -1822,6 +1822,115 @@ mod tests {
         assert_eq!(primary_span(&rt, v), (11, 11));
     }
 
+    // ── Background scope (docs/search.md §7, Slice SR-5) ─────────────────
+
+    /// Make every fixture "over threshold": the session searches an
+    /// 8-byte window around the anchor synchronously and backgrounds the
+    /// whole-buffer scan.
+    fn install_tiny_scan_threshold(rt: &LuaRuntime) {
+        crate::search_jobs::install_with_threshold(
+            rt.lua(),
+            Arc::new(Scheduler::new(Handle::current())),
+            8,
+        )
+        .unwrap();
+    }
+
+    async fn drain_until_scan_installs(rt: &LuaRuntime) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while crate::search_jobs::install_next(rt.lua()).is_none() {
+            assert!(std::time::Instant::now() < deadline, "scan never installed");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    fn overlay_span_count(rt: &LuaRuntime, v: ViewId) -> usize {
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        editor
+            .view(v)
+            .unwrap()
+            .overlays()
+            .get("search")
+            .map_or(0, |overlay| overlay.spans.len())
+    }
+
+    fn last_status(rt: &LuaRuntime) -> Option<String> {
+        let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
+        effects.into_iter().rev().find_map(|effect| match effect {
+            ui::UiEffect::Status(text) => Some(text),
+            _ => None,
+        })
+    }
+
+    #[tokio::test]
+    async fn over_threshold_count_arrives_async_and_typing_supersedes() {
+        let (rt, mut d, mut r, v) = setup();
+        install_tiny_scan_threshold(&rt);
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cat dog cat")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        for token in ["/", "c", "a", "t"] {
+            key(&mut r, &rt, &mut d, v, token);
+        }
+        // The anchor window covers only the first 'cat': one match painted
+        // (match + current spans), count echoed as a window's worth.
+        assert_eq!(overlay_span_count(&rt, v), 2);
+        assert_eq!(last_status(&rt).as_deref(), Some("/cat  1/1+?"));
+
+        // Each keystroke superseded the previous scan; exactly one result —
+        // the "cat" scan's — survives the generation gate and lands.
+        drain_until_scan_installs(&rt).await;
+        assert_eq!(overlay_span_count(&rt, v), 3, "both matches painted");
+        assert_eq!(last_status(&rt).as_deref(), Some("/cat  1/2"));
+        assert!(crate::search_jobs::install_next(rt.lua()).is_none());
+    }
+
+    #[tokio::test]
+    async fn install_navigates_past_the_sync_window() {
+        let (rt, mut d, mut r, v) = setup();
+        install_tiny_scan_threshold(&rt);
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "xxxxxxxxxx dog")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        for token in ["/", "d", "o", "g"] {
+            key(&mut r, &rt, &mut d, v, token);
+        }
+        // The only match sits beyond the window: nothing to jump to yet, the
+        // cursor rests at the origin.
+        assert_eq!(primary_span(&rt, v), (0, 0));
+        assert_eq!(last_status(&rt).as_deref(), Some("/dog  0/0+?"));
+
+        // The whole-buffer result lands and the live jump crosses the window.
+        drain_until_scan_installs(&rt).await;
+        assert_eq!(primary_span(&rt, v), (11, 11));
+        assert_eq!(last_status(&rt).as_deref(), Some("/dog  1/1"));
+    }
+
+    #[tokio::test]
+    async fn leaving_the_session_cancels_the_scan() {
+        let (rt, mut d, mut r, v) = setup();
+        install_tiny_scan_threshold(&rt);
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cat dog cat")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "/");
+        key(&mut r, &rt, &mut d, v, "c");
+        assert!(crate::search_jobs::has_pending(rt.lua(), v));
+        key(&mut r, &rt, &mut d, v, "<esc>");
+        assert!(!crate::search_jobs::has_pending(rt.lua(), v));
+        assert_eq!(state_of(&rt, v), "normal");
+        // The orphaned result — if the job outran the cancel — never lands.
+        for _ in 0..50 {
+            assert!(crate::search_jobs::install_next(rt.lua()).is_none());
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(!search_overlay_active(&rt, v));
+        assert_eq!(primary_span(&rt, v), (0, 0));
+    }
+
     // ── Replace (docs/search.md §8, Slice SR-4) ─────────────────────────
 
     #[tokio::test]

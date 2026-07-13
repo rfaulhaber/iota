@@ -630,7 +630,7 @@ impl UserData for BufferHandle {
 /// (`iota.query()`) carries its data under a `spec` field; a plain table is
 /// the spec itself. Returns the spec plus the optional `in_range` execution
 /// range.
-fn parse_search_spec(t: &mlua::Table) -> mlua::Result<(SearchSpec, Option<ByteRange>)> {
+pub(crate) fn parse_search_spec(t: &mlua::Table) -> mlua::Result<(SearchSpec, Option<ByteRange>)> {
     let t = match t.get::<Option<mlua::Table>>("spec")? {
         Some(inner) => inner,
         None => t.clone(),
@@ -668,7 +668,7 @@ fn parse_search_spec(t: &mlua::Table) -> mlua::Result<(SearchSpec, Option<ByteRa
 /// search: a pattern that fails to compile is a user typo, and a capped set
 /// refusing replace-all is a working guard, not a bug. Everything else is a
 /// programmer error and raises.
-fn search_failure(lua: &mlua::Lua, err: CoreError) -> mlua::Result<mlua::MultiValue> {
+pub(crate) fn search_failure(lua: &mlua::Lua, err: CoreError) -> mlua::Result<mlua::MultiValue> {
     let code = match &err {
         CoreError::InvalidPattern { .. } => "bad_pattern",
         CoreError::TooManyMatches { .. } => "too_many_matches",

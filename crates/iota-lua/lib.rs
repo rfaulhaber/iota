@@ -9,6 +9,7 @@ pub mod node;
 pub mod register;
 pub mod runtime;
 pub mod scheduler;
+pub mod search_jobs;
 pub(crate) mod stale;
 pub mod state;
 pub(crate) mod syntax;
