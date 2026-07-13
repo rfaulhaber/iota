@@ -80,15 +80,18 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // The settings hierarchy: resolution reads active modes (CORE_MODE), and
     // CORE_SYNTAX below defines the `indent_width` setting through it.
     lua.load(CORE_SETTINGS).exec()?;
+    // The input-history rings (docs/search.md §10): a dependency-free
+    // primitive the command line and the search state both consume, so it
+    // loads before either.
+    lua.load(CORE_HISTORY).exec()?;
     // After CORE_KEYMAP: the command-line state needs `iota.state`/`iota.keymap`
     // (loaded above) and `iota.command.run` (from Dispatcher::install, earlier).
     lua.load(CORE_COMMANDLINE).exec()?;
     lua.load(CORE_OPERATOR).exec()?;
     lua.load(CORE_CURSORS).exec()?;
-    // The search toolbox (docs/search.md): the `iota.query()` builder now;
-    // the SR-3 session/state layer extends the same module. CORE_CURSORS'
-    // select_all_matches calls `buffer:find_all` (a Rust method), so this
-    // only needs the `iota` global.
+    // The search toolbox (docs/search.md): the query builder plus the
+    // incremental-search session/state and its commands. Needs `iota.state`/
+    // `iota.command` (CORE_KEYMAP + dispatcher) and CORE_HISTORY above.
     lua.load(CORE_SEARCH).exec()?;
     // The window/split module (G3-1): after CORE_CURSORS, before BASE. It defines
     // the neutral `split`/`vsplit`/`close-window`/`focus-next` commands and emits
@@ -737,6 +740,7 @@ const CORE_SETTINGS: &str = include_str!("../../runtime/core/settings.lua");
 const CORE_COMMANDLINE: &str = include_str!("../../runtime/core/commandline.lua");
 const CORE_OPERATOR: &str = include_str!("../../runtime/core/operator.lua");
 const CORE_CURSORS: &str = include_str!("../../runtime/core/cursors.lua");
+const CORE_HISTORY: &str = include_str!("../../runtime/core/history.lua");
 const CORE_SEARCH: &str = include_str!("../../runtime/core/search.lua");
 const CORE_WINDOW: &str = include_str!("../../runtime/core/window.lua");
 const CORE_SYNTAX: &str = include_str!("../../runtime/core/syntax.lua");
@@ -1683,6 +1687,158 @@ mod tests {
         "#,
         )
         .unwrap();
+    }
+
+    // ── Incremental search (docs/search.md §6, Slice SR-3) ──────────────
+
+    fn state_of(rt: &LuaRuntime, v: ViewId) -> String {
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        editor.view(v).unwrap().state().to_owned()
+    }
+
+    fn primary_span(rt: &LuaRuntime, v: ViewId) -> (usize, usize) {
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let view = editor.view(v).unwrap();
+        let buffer = editor.buffer(view.buffer_id()).unwrap();
+        let cursor = view.primary().resolve(buffer).unwrap();
+        (cursor.anchor, cursor.head)
+    }
+
+    fn search_overlay_active(rt: &LuaRuntime, v: ViewId) -> bool {
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        editor.view(v).unwrap().overlays().contains_key("search")
+    }
+
+    #[tokio::test]
+    async fn incremental_search_jumps_live_and_accepts() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cat dog cat")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "/");
+        assert_eq!(state_of(&rt, v), "search");
+        for token in ["d", "o", "g"] {
+            key(&mut r, &rt, &mut d, v, token);
+        }
+        // Live jump, vim's bare-caret policy (select = false).
+        assert_eq!(primary_span(&rt, v), (4, 4));
+        assert!(search_overlay_active(&rt, v));
+        key(&mut r, &rt, &mut d, v, "<cr>");
+        assert_eq!(state_of(&rt, v), "normal");
+        assert_eq!(primary_span(&rt, v), (4, 4));
+        // vim keeps the highlight after accept (hlsearch).
+        assert!(search_overlay_active(&rt, v));
+    }
+
+    #[tokio::test]
+    async fn search_cancel_restores_the_origin() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cat dog")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "/");
+        key(&mut r, &rt, &mut d, v, "d");
+        assert_eq!(primary_span(&rt, v), (4, 4));
+        key(&mut r, &rt, &mut d, v, "<esc>");
+        assert_eq!(state_of(&rt, v), "normal");
+        assert_eq!(primary_span(&rt, v), (0, 0));
+        assert!(!search_overlay_active(&rt, v));
+    }
+
+    #[tokio::test]
+    async fn search_next_repeats_and_wraps() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cat dog cat")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        for token in ["/", "c", "a", "t", "<cr>"] {
+            key(&mut r, &rt, &mut d, v, token);
+        }
+        assert_eq!(primary_span(&rt, v), (0, 0));
+        key(&mut r, &rt, &mut d, v, "n");
+        assert_eq!(primary_span(&rt, v), (8, 8));
+        key(&mut r, &rt, &mut d, v, "n"); // past the last match → wraps
+        assert_eq!(primary_span(&rt, v), (0, 0));
+        key(&mut r, &rt, &mut d, v, "N"); // reverse wraps back
+        assert_eq!(primary_span(&rt, v), (8, 8));
+    }
+
+    #[tokio::test]
+    async fn search_history_recalls_on_up() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cat dog")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        for token in ["/", "d", "o", "g", "<cr>"] {
+            key(&mut r, &rt, &mut d, v, token);
+        }
+        key(&mut r, &rt, &mut d, v, "0");
+        assert_eq!(primary_span(&rt, v), (0, 0));
+        for token in ["/", "<up>", "<cr>"] {
+            key(&mut r, &rt, &mut d, v, token);
+        }
+        assert_eq!(primary_span(&rt, v), (4, 4));
+    }
+
+    #[tokio::test]
+    async fn search_select_all_builds_the_cursor_set() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "x.x.x")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        for token in ["/", "x", "<cr>"] {
+            key(&mut r, &rt, &mut d, v, token);
+        }
+        runtime_define(
+            &rt,
+            r#"iota.command.define("zap-selected", function(ctx)
+                 iota.op.apply_selection(ctx, "delete")
+               end)"#,
+        );
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "search-select-all", &[])
+                .unwrap()
+        );
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "zap-selected", &[])
+                .unwrap()
+        );
+        assert_eq!(view_text(&rt, v), "..");
+    }
+
+    #[tokio::test]
+    async fn word_search_star_seeds_and_jumps() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cat concat cat")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "*");
+        // Whole-word: skips the 'cat' inside "concat", lands on the last.
+        assert_eq!(primary_span(&rt, v), (11, 11));
+    }
+
+    #[tokio::test]
+    async fn commandline_history_recalls_on_up() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"PINGS = 0
+               iota.command.define("ping", function() PINGS = PINGS + 1 end)"#,
+        );
+        set_state(&rt, v, "normal");
+        for token in [":", "p", "i", "n", "g", "<cr>"] {
+            key(&mut r, &rt, &mut d, v, token);
+        }
+        assert_eq!(rt.eval::<i64>("return PINGS").unwrap(), 1);
+        for token in [":", "<up>", "<cr>"] {
+            key(&mut r, &rt, &mut d, v, token);
+        }
+        assert_eq!(rt.eval::<i64>("return PINGS").unwrap(), 2);
     }
 
     #[tokio::test]

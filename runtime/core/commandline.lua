@@ -6,7 +6,8 @@
 -- prefix, the `:` binding, and the ex-command vocabulary are all package policy
 -- (runtime/vim) — emacs would bind `M-x` to the same `iota.commandline.enter`
 -- with its own parse. Line editing is append/backspace only (v1): no in-line
--- cursor, history, or completion.
+-- cursor or completion. History rides the shared `iota.history` ring
+-- (docs/search.md §10) on <up>/<down>.
 
 iota.commandline = iota.commandline or {}
 
@@ -64,6 +65,7 @@ local function submit(ctx)
     args[#args + 1] = token
   end
   local name = table.remove(args, 1)
+  if name then iota.history.ring("command"):push(line) end
   leave(ctx)
   iota.status("")
   if name then iota.command.run(ctx, name, args) end
@@ -86,6 +88,33 @@ local function backspace(ctx)
   echo(session)
 end
 
+-- <up>/<down> walk the command history; stepping past the newest entry
+-- restores the line the user had been typing (the search state's rule).
+local function history_prev(ctx)
+  local session = sessions[ctx.view:id()]
+  if not session then return end
+  local entry = iota.history.ring("command"):prev()
+  if not entry then return end
+  if session.draft == nil then session.draft = session.line end
+  session.line = entry
+  echo(session)
+end
+
+local function history_next(ctx)
+  local session = sessions[ctx.view:id()]
+  if not session then return end
+  local entry = iota.history.ring("command"):next()
+  if entry == nil then
+    if session.draft ~= nil then
+      session.line, session.draft = session.draft, nil
+      echo(session)
+    end
+    return
+  end
+  session.line = entry
+  echo(session)
+end
+
 -- No count/register rules: every key is literal line text. `cursor = "bar"`
 -- signals text entry. Enter tokenizes as `<cr>` (§3); `<enter>` is a friendly
 -- alias for configs that write it.
@@ -98,6 +127,8 @@ iota.state.define("command-line", {
     ["<enter>"] = { run = function(ctx) submit(ctx) end },
     ["<esc>"]   = { run = function(ctx) cancel(ctx) end },
     ["<bs>"]    = { run = function(ctx) backspace(ctx) end },
+    ["<up>"]    = { run = function(ctx) history_prev(ctx) end },
+    ["<down>"]  = { run = function(ctx) history_next(ctx) end },
   },
 })
 
@@ -107,6 +138,7 @@ iota.state.define("command-line", {
 function iota.commandline.enter(ctx, prefix)
   local id = ctx.view:id()
   sessions[id] = { line = "", prefix = prefix or ":", resting = ctx.view:state() }
+  iota.history.ring("command"):reset()
   ctx.view:set_state("command-line")
   echo(sessions[id])
 end

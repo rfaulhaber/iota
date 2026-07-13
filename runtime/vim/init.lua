@@ -1010,6 +1010,37 @@ local function goto_mark(ctx, name, linewise)
   jump_to(ctx, target)
 end
 
+-- `*`/`#` (docs/search.md §11): whole-word search for the [%w_] word under
+-- the caret (scanning forward to the next word when the caret sits on
+-- whitespace, vim's rule; word chars are ASCII v1, like the word motions).
+-- Seeds `iota.search.last` and steps once via search-next, so `n`/`N`
+-- continue in the seeded direction.
+local function word_search(ctx, direction)
+  local head
+  for _, cur in ipairs(ctx.view:cursors()) do
+    if cur.primary then head = cur.head end
+  end
+  local text = ctx.buffer:text()
+  local at = head + 1 -- byte offsets are 0-based; Lua strings 1-based
+  if not text:sub(at, at):match("[%w_]") then
+    at = text:find("[%w_]", at)
+    if not at then
+      iota.message("no word under cursor")
+      return
+    end
+  end
+  local s, e = at, at
+  while s > 1 and text:sub(s - 1, s - 1):match("[%w_]") do s = s - 1 end
+  while e < #text and text:sub(e + 1, e + 1):match("[%w_]") do e = e + 1 end
+  iota.search.last = {
+    pattern = text:sub(s, e),
+    opts = { whole_word = true },
+    direction = direction,
+    select = false,
+  }
+  iota.command.run(ctx, "search-next", {})
+end
+
 -- ── States ──────────────────────────────────────────────────────────────────
 
 iota.state.define("normal", {
@@ -1071,6 +1102,22 @@ iota.state.define("normal", {
     -- Ex command line (§9.7): `:` is vim policy over the neutral command-line
     -- state; the prompt prefix and ex-command vocabulary are this package's.
     [":"] = { run = function(ctx) iota.commandline.enter(ctx, ":") end },
+    -- Incremental search (Phase 7, docs/search.md §11): `/`/`?` over the
+    -- neutral search state, landing a bare caret at the match start
+    -- (`select = false` — the selection-first default is core policy, the
+    -- collapsed caret is vim's). `n`/`N` honor counts like `;`/`,`.
+    ["/"] = { run = function(ctx)
+      iota.search.start(ctx, { direction = "forward", select = false })
+    end },
+    ["?"] = { run = function(ctx)
+      iota.search.start(ctx, { direction = "backward", select = false })
+    end },
+    ["n"] = { run = "search-next" },
+    ["N"] = { run = "search-prev" },
+    -- `*`/`#`: whole-word search for the word under (or next after) the
+    -- caret, seeding the shared last-search so `n`/`N` continue it.
+    ["*"] = { run = function(ctx) word_search(ctx, "forward") end },
+    ["#"] = { run = function(ctx) word_search(ctx, "backward") end },
   },
 })
 
@@ -1211,3 +1258,10 @@ iota.keymap.base["<esc>"] = { run = function(ctx)
   end
   ctx.view:set_state("normal")
 end }
+
+-- Search policy (docs/search.md §11): vim keeps match highlights up after an
+-- accepted search (hlsearch); `search-clear` is the `:noh` analog until the
+-- ex parser lands (Phase 10). Smart-case mirrors vim's `ignorecase` +
+-- `smartcase` pairing.
+iota.search.config.keep_highlight = true
+iota.search.config.smart_case = true

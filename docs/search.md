@@ -548,6 +548,28 @@ fmt, live smoke) and reconciles this doc + the project plan.
   `bad_pattern`/`too_many_matches` codes), `iota.query()` in
   `runtime/core/search.lua`. Harness numbers: §7.
 
+**SR-3 (2026-07-13).** As designed, with refinements found in the build:
+
+- **`select` joined `live` as a session option** (vim passes
+  `select = false` for a bare caret at the match start; the neutral
+  default keeps the match selected, which is what cua's
+  selection-replacing insert state and the kakoune flow both want).
+- **No-match (and empty-pattern) states restore the origin** during a
+  live session rather than stranding the cursor on a stale jump — vim
+  incsearch's rule; the search re-anchors at `session.anchor` (where the
+  search began), never at the last jump.
+- Wrap counting lives in `nth_from` (index arithmetic over the match
+  set); repeats **re-run the search every time** per S-3 — no stored
+  match set to go stale.
+- The history draft rule: walking `<up>` stashes the typed pattern;
+  stepping `<down>` past the newest entry restores it. The command line
+  adopted the same ring + rule (its documented v1 history gap closed).
+- vim policy: `keep_highlight = true` (hlsearch; `search-clear` is the
+  `:noh` analog until Phase 10's ex parser), `smart_case = true`, and
+  `*`/`#` word chars are ASCII `[%w_]` v1, like the word motions.
+- cua's F3/S-F3 ride the existing `<f3>` key tokens; the debug client
+  can't synthesize F-keys, so the live smoke covered them via vim's `n`.
+
 **SR-2 (2026-07-13).** As designed, with the repaint mechanism made
 concrete: `View` gained an **overlay epoch** (bumped on set/clear/stale
 drop) and `RenderState` records the epoch each connection last painted —

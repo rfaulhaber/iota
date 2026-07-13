@@ -1031,11 +1031,26 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     degrade like unmapped captures). 813 workspace tests (+10);
     clippy/fmt clean; live smoke: debug client shows =cat= matches
     painted bg #3e4452 via a config command and cleared again.
-52. NEXT: *incremental search UI* (Slice SR-3, =docs/search.md= §6):
-    the =search= keymap state + per-view session, live overlay + count
-    echo, accept/cancel/restore, =search_next/prev=, toggles,
-    =search_select_all=, the =iota.history= ring (search + command
-    line), cua =C-f=/=F3=, vim =/ ? n N * #=.
+52. [DONE 2026-07-13] *incremental search UI* (Slice SR-3, design:
+    =docs/search.md= §6; as-built §16). The =search= keymap state —
+    command-line-shaped (=fallback=/=commit= accumulate the pattern) —
+    over a per-view session: live overlay + =current/total= count echo,
+    live jump riding the G1-1 follow-caret clamp, accept/cancel with
+    origin restore, no-match restores origin too (incsearch's rule).
+    =search-next/prev= re-run per repeat (S-3; count-aware, wraps with
+    a message), toggles (=search-toggle-regex/case/word=),
+    =search-select-all= (the kakoune bridge), =search-clear=.
+    =iota.history= ring landed as the shared primitive — the command
+    line adopted it in the same slice, closing its documented v1
+    history gap. Packages: cua =C-f= ("Find: " prompt, match selected)
+    + =F3=/=S-F3=; vim =/ ? n N * #= (bare caret via =select=false=,
+    =keep_highlight= + =smart_case=). 820 workspace tests (+7);
+    clippy/fmt clean; live smokes: vim =/dog= → =1/2= with
+    current/match painted distinctly, =n= swaps to =2/2=; cua =C-f cat=
+    → =Find: cat  1/2=, overlay clears on accept.
+53. NEXT: *replace UX* (Slice SR-4, =docs/search.md= §8): the
+    =replace= command, =replace_interactive= (=replace-pending= state,
+    y/n/!/q), MC-6 threshold interplay, clipped-set refusal tests.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
