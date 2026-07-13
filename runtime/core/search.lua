@@ -483,3 +483,192 @@ iota.command.define("search-clear", function(ctx)
   ctx.view:clear_overlay("search")
   iota.status("")
 end)
+
+-- ── Replace (docs/search.md §8) ─────────────────────────────────────────
+
+-- `replace <pattern> <replacement>`: replace every match in the buffer as
+-- one batch / one undo node (§8.1; the engine refuses sets clipped at the
+-- cap rather than silently replacing a prefix). Command-line tokenization
+-- splits on whitespace, so patterns with spaces need the Lua API — a
+-- documented v1 limit (§8.2); vim's `:s///` parser is Phase 10.
+iota.command.define("replace", function(ctx)
+  local pattern, replacement = ctx.args[1], ctx.args[2]
+  if not pattern or not replacement then
+    iota.message("usage: replace <pattern> <replacement>")
+    return
+  end
+  local count, err = ctx.buffer:replace_all({ pattern = pattern }, replacement)
+  if not count then
+    iota.message("replace: " .. err.message)
+    return
+  end
+  iota.status(count .. " replacement" .. (count == 1 and "" or "s"))
+end)
+
+-- ── Interactive replace (docs/search.md §8.3) ───────────────────────────
+--
+-- A per-view query-replace session over the `replace-pending` state:
+-- y replaces the candidate and advances, n skips, ! replaces all remaining,
+-- q/<esc>/<cr> stop. Runs from the cursor to the end of the buffer, no
+-- wrap (emacs's rule). Each accepted replacement is its own command
+-- dispatch, hence its own undo node (S-7).
+
+local rsessions = {}  -- view id → interactive-replace session
+
+local rp_leave  -- forward: rp_advance ends the session on exhaustion/error
+
+-- Find the next candidate at or after `session.at`, refresh the overlay
+-- (remaining matches, candidate painted current) and the prompt. Ends the
+-- session when nothing remains.
+local function rp_advance(ctx, session)
+  local buf = ctx.buffer
+  local matches, err = buf:find_all({
+    pattern = session.spec.pattern,
+    regex = session.spec.regex,
+    case_insensitive = session.spec.case_insensitive,
+    whole_word = session.spec.whole_word,
+    in_range = { from = session.at, to = buf:len_bytes() },
+  })
+  if not matches then
+    rp_leave(ctx, "replace: " .. err.message)
+    return
+  end
+  if #matches == 0 then
+    rp_leave(ctx, session.replaced .. " replacement" .. (session.replaced == 1 and "" or "s"))
+    return
+  end
+  session.candidate = matches[1]
+  paint(ctx.view, matches, 1)
+  jump(ctx, session.candidate, true)
+  iota.status("replace? y/n/!/q  (" .. #matches .. (matches.clipped and "+" or "") .. " left)")
+end
+
+-- Leave the replace-pending state, clearing session, overlay, and echoing
+-- `message`.
+rp_leave = function(ctx, message)
+  local id = ctx.view:id()
+  local session = rsessions[id]
+  rsessions[id] = nil
+  local resting = iota.state.__defs.normal and "normal" or (session and session.resting)
+  ctx.view:set_state(resting or "normal")
+  ctx.view:clear_overlay("search")
+  iota.status(message or "")
+end
+
+-- Replace the current candidate: one scoped replace_all over exactly the
+-- candidate's range — one apply, one undo node, capture expansion included.
+-- The next search position skips the inserted text (its length recovered
+-- from the buffer-length delta), stepping one boundary on a zero-width
+-- insertion so the scan always advances.
+local function rp_accept(ctx, session)
+  local buf = ctx.buffer
+  local cand = session.candidate
+  local before = buf:len_bytes()
+  local count, err = buf:replace_all({
+    pattern = session.spec.pattern,
+    regex = session.spec.regex,
+    case_insensitive = session.spec.case_insensitive,
+    whole_word = session.spec.whole_word,
+    in_range = { from = cand.from, to = cand.to },
+  }, session.replacement)
+  if not count then
+    rp_leave(ctx, "replace: " .. err.message)
+    return
+  end
+  session.replaced = session.replaced + count
+  local inserted = (cand.to - cand.from) + (buf:len_bytes() - before)
+  session.at = cand.from + inserted
+  if inserted == 0 then
+    session.at = buf:next_boundary(session.at) or buf:len_bytes()
+  end
+  rp_advance(ctx, session)
+end
+
+local function rp_skip(ctx, session)
+  local cand = session.candidate
+  session.at = cand.to > cand.from and cand.to
+    or (ctx.buffer:next_boundary(cand.from) or ctx.buffer:len_bytes())
+  rp_advance(ctx, session)
+end
+
+-- Replace everything from the current candidate to the end as one batch —
+-- one undo node for the tail, matching §8.1.
+local function rp_all(ctx, session)
+  local buf = ctx.buffer
+  local count, err = buf:replace_all({
+    pattern = session.spec.pattern,
+    regex = session.spec.regex,
+    case_insensitive = session.spec.case_insensitive,
+    whole_word = session.spec.whole_word,
+    in_range = { from = session.candidate.from, to = buf:len_bytes() },
+  }, session.replacement)
+  if not count then
+    rp_leave(ctx, "replace: " .. err.message)
+    return
+  end
+  session.replaced = session.replaced + count
+  rp_leave(ctx, session.replaced .. " replacement" .. (session.replaced == 1 and "" or "s"))
+end
+
+local function rp_key(handler)
+  return { run = function(ctx)
+    local session = rsessions[ctx.view:id()]
+    if not session then
+      ctx.view:set_state(iota.state.__defs.normal and "normal" or "insert")
+      return
+    end
+    handler(ctx, session)
+  end }
+end
+
+iota.state.define("replace-pending", {
+  cursor = "block",
+  -- Unknown keys re-echo the prompt rather than editing the buffer.
+  fallback = function(ctx)
+    if rsessions[ctx.view:id()] then
+      iota.status("replace? y/n/!/q")
+    end
+  end,
+  keymaps = {
+    ["y"]     = rp_key(rp_accept),
+    ["n"]     = rp_key(rp_skip),
+    ["!"]     = rp_key(rp_all),
+    ["q"]     = rp_key(function(ctx, s) rp_leave(ctx, s.replaced .. " replacement" .. (s.replaced == 1 and "" or "s")) end),
+    ["<esc>"] = rp_key(function(ctx, s) rp_leave(ctx, s.replaced .. " replacement" .. (s.replaced == 1 and "" or "s")) end),
+    ["<cr>"]  = rp_key(function(ctx, s) rp_leave(ctx, s.replaced .. " replacement" .. (s.replaced == 1 and "" or "s")) end),
+  },
+})
+
+-- Begin interactive replace from the primary cursor (docs/search.md §8.3).
+-- opts take the spec flags; the pattern defaults from the last search when
+-- omitted (nil pattern + a last search → its pattern and flags).
+function iota.search.replace_interactive(ctx, pattern, replacement, opts)
+  opts = opts or {}
+  if (not pattern or #pattern == 0) and iota.search.last then
+    pattern = iota.search.last.pattern
+    opts = iota.search.last.opts
+  end
+  if not pattern or #pattern == 0 or replacement == nil then
+    iota.message("usage: replace-interactive <pattern> <replacement>")
+    return
+  end
+  local _, primary = primary_of(ctx.view:cursors())
+  rsessions[ctx.view:id()] = {
+    spec = {
+      pattern = pattern,
+      regex = opts.regex or false,
+      case_insensitive = opts.case_insensitive or false,
+      whole_word = opts.whole_word or false,
+    },
+    replacement = replacement,
+    resting = ctx.view:state(),
+    at = math.min(primary.anchor, primary.head),
+    replaced = 0,
+  }
+  ctx.view:set_state("replace-pending")
+  rp_advance(ctx, rsessions[ctx.view:id()])
+end
+
+iota.command.define("replace-interactive", function(ctx)
+  iota.search.replace_interactive(ctx, ctx.args[1], ctx.args[2])
+end)

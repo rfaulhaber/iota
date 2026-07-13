@@ -1822,6 +1822,107 @@ mod tests {
         assert_eq!(primary_span(&rt, v), (11, 11));
     }
 
+    // ── Replace (docs/search.md §8, Slice SR-4) ─────────────────────────
+
+    #[tokio::test]
+    async fn replace_command_replaces_all_and_reports() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cat dog cat")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "replace",
+                &["cat".to_string(), "bird".to_string()]
+            )
+            .unwrap()
+        );
+        assert_eq!(view_text(&rt, v), "bird dog bird");
+    }
+
+    #[tokio::test]
+    async fn interactive_replace_walks_y_n_q() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cat cat cat cat")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "replace-interactive",
+                &["cat".to_string(), "dog".to_string()]
+            )
+            .unwrap()
+        );
+        assert_eq!(state_of(&rt, v), "replace-pending");
+        key(&mut r, &rt, &mut d, v, "y"); // first → dog
+        key(&mut r, &rt, &mut d, v, "n"); // second stays
+        key(&mut r, &rt, &mut d, v, "y"); // third → dog
+        key(&mut r, &rt, &mut d, v, "q"); // fourth stays
+        assert_eq!(view_text(&rt, v), "dog cat dog cat");
+        assert_eq!(state_of(&rt, v), "normal");
+        assert!(!search_overlay_active(&rt, v));
+    }
+
+    #[tokio::test]
+    async fn interactive_replace_bang_takes_the_rest() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cat cat cat")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "replace-interactive",
+                &["cat".to_string(), "dog".to_string()]
+            )
+            .unwrap()
+        );
+        key(&mut r, &rt, &mut d, v, "n");
+        key(&mut r, &rt, &mut d, v, "!");
+        assert_eq!(view_text(&rt, v), "cat dog dog");
+        assert_eq!(state_of(&rt, v), "normal");
+    }
+
+    #[tokio::test]
+    async fn interactive_replace_accepts_are_separate_undo_nodes() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cat cat")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "replace-interactive",
+                &["cat".to_string(), "dog".to_string()]
+            )
+            .unwrap()
+        );
+        key(&mut r, &rt, &mut d, v, "y");
+        key(&mut r, &rt, &mut d, v, "y");
+        assert_eq!(view_text(&rt, v), "dog dog");
+        key(&mut r, &rt, &mut d, v, "u"); // vim undo: the last accept only
+        assert_eq!(view_text(&rt, v), "dog cat");
+        key(&mut r, &rt, &mut d, v, "u");
+        assert_eq!(view_text(&rt, v), "cat cat");
+    }
+
     #[tokio::test]
     async fn commandline_history_recalls_on_up() {
         let (rt, mut d, mut r, v) = setup();

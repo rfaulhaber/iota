@@ -1048,9 +1048,25 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     clippy/fmt clean; live smokes: vim =/dog= → =1/2= with
     current/match painted distinctly, =n= swaps to =2/2=; cua =C-f cat=
     → =Find: cat  1/2=, overlay clears on accept.
-53. NEXT: *replace UX* (Slice SR-4, =docs/search.md= §8): the
-    =replace= command, =replace_interactive= (=replace-pending= state,
-    y/n/!/q), MC-6 threshold interplay, clipped-set refusal tests.
+53. [DONE 2026-07-13] *replace UX* (Slice SR-4, design:
+    =docs/search.md= §8; as-built §16). The =replace= command (one
+    batch/undo node via =buffer:replace_all=; whitespace-tokenization
+    limit documented, =:s///= stays Phase 10) and
+    =replace-interactive=: a per-view query-replace session over the
+    =replace-pending= state — y/n/!/q, candidate painted
+    =search.current= over the remaining matches, cursor → end no wrap.
+    An accept is a *scoped replace_all over exactly the candidate's
+    range* (one apply/undo node, capture expansion for free); the scan
+    advances by the buffer-length delta and steps a boundary on
+    zero-width insertions. Each =y= is its own undo node (S-7, test
+    pinned). 824 workspace tests (+4); clippy/fmt clean; live smoke:
+    y/n/y/q walks =cat cat cat cat= → =dog cat dog cat= with live
+    candidate paint, then =replace= batches the rest.
+54. NEXT: *background scope* (Slice SR-5, =docs/search.md= §7):
+    =search_jobs.rs= (snapshot + generation + doorbell, sibling of
+    =syntax_jobs.rs=), =SEARCH_SYNC_MAX= tiering wired into the
+    session (viewport-sync + streamed count above threshold),
+    supersession + token checks, force-render on install.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

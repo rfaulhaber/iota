@@ -570,6 +570,21 @@ fmt, live smoke) and reconciles this doc + the project plan.
 - cua's F3/S-F3 ride the existing `<f3>` key tokens; the debug client
   can't synthesize F-keys, so the live smoke covered them via vim's `n`.
 
+**SR-4 (2026-07-13).** As designed, with one implementation trick worth
+recording: an accepted candidate is applied as a **scoped `replace_all`
+over exactly the candidate's range** — one apply, one undo node, capture
+expansion included, no second replacement path. The next scan position
+recovers the inserted length from the buffer-length delta (regex
+expansion means the replacement's length isn't knowable up front) and
+steps one boundary on zero-width insertions so the walk always advances.
+The session runs cursor → end, no wrap (emacs's rule); each `y` is its
+own command dispatch and therefore its own undo node (S-7, pinned by
+`interactive_replace_accepts_are_separate_undo_nodes`). The MC-6
+oversized-batch prompt remains unimplemented editor-wide; `replace`
+inherits the MATCH_CAP refusal only (§8.1). Deferred: a cua `C-r`
+binding (needs two-field prompting — the command line serves both
+paradigms for now).
+
 **SR-2 (2026-07-13).** As designed, with the repaint mechanism made
 concrete: `View` gained an **overlay epoch** (bumped on set/clear/stale
 drop) and `RenderState` records the epoch each connection last painted —
