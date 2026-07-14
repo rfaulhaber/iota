@@ -8,6 +8,7 @@ pub mod keymap;
 pub mod node;
 pub mod project_search;
 pub mod register;
+pub mod replace_jobs;
 pub mod runtime;
 pub mod scheduler;
 pub mod search_jobs;

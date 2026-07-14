@@ -553,6 +553,33 @@ end)
 
 -- ── Replace (docs/search.md §8) ─────────────────────────────────────────
 
+-- Replace every match of `spec` in `buffer` as one batch — one version
+-- bump, one undo node (§8.1). At or under the sync threshold (or when the
+-- background machinery is absent, or the spec is range-scoped) this is the
+-- synchronous `buffer:replace_all`. Over it, the canonical gather-async /
+-- apply-sync shape: the op batch is built on a worker from a snapshot while
+-- the command is demoted, then applied in a version-guarded resumed
+-- segment; a version race re-gathers from a fresh snapshot. The retry is
+-- bounded — each round requires a real intervening edit, so exhausting it
+-- means sustained concurrent editing, and giving up honestly beats
+-- livelocking against a typist.
+function iota.search.replace_all(buffer, spec, replacement)
+  local plain = spec.spec or spec  -- builder or bare table, like the boundary
+  local max = iota.search.__sync_max
+  if not max or buffer:len_bytes() <= max or plain.in_range then
+    return buffer:replace_all(spec, replacement)
+  end
+  for _ = 1, 3 do
+    local token, err = buffer:stage_replace(spec, replacement)
+    if not token then return nil, err end
+    coroutine.yield({ __effect = "replace_gather", token = token })
+    local count, cerr = buffer:commit_replace(token)
+    if count then return count end
+    if cerr.code ~= "stale" then return nil, cerr end
+  end
+  return nil, { code = "stale", message = "buffer kept changing during replace" }
+end
+
 -- `replace <pattern> <replacement>`: replace every match in the buffer as
 -- one batch / one undo node (§8.1; the engine refuses sets clipped at the
 -- cap rather than silently replacing a prefix). Command-line tokenization
@@ -564,7 +591,7 @@ iota.command.define("replace", function(ctx)
     iota.message("usage: replace <pattern> <replacement>")
     return
   end
-  local count, err = ctx.buffer:replace_all({ pattern = pattern }, replacement)
+  local count, err = iota.search.replace_all(ctx.buffer, { pattern = pattern }, replacement)
   if not count then
     iota.message("replace: " .. err.message)
     return

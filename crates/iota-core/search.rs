@@ -151,11 +151,32 @@ impl SearchQuery {
         replacement: &str,
         cap: usize,
     ) -> Result<(Vec<EditOp>, usize)> {
+        // The uncancellable closure makes the None arm unreachable.
+        self.replace_ops_cancellable(text, base, replacement, cap, || false)
+            .unwrap_or(Ok((Vec::new(), 0)))
+    }
+
+    /// [`replace_ops`](Self::replace_ops) with a cancellation probe checked
+    /// between matches (S-12), for the background gather (docs/search.md
+    /// §8.1): a gather whose command was cancelled stops burning its worker.
+    /// Returns `None` when cancelled; matchless-scan cancel latency is the
+    /// same accepted gap as [`find_all_cancellable`](Self::find_all_cancellable).
+    pub fn replace_ops_cancellable(
+        &self,
+        text: &str,
+        base: usize,
+        replacement: &str,
+        cap: usize,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Option<Result<(Vec<EditOp>, usize)>> {
         let mut ops = Vec::new();
         let mut count = 0usize;
         for caps in self.regex.captures_iter(text) {
+            if cancelled() {
+                return None;
+            }
             if count == cap {
-                return Err(Error::TooManyMatches { cap });
+                return Some(Err(Error::TooManyMatches { cap }));
             }
             // `get(0)` is the whole match and always present.
             let Some(m) = caps.get(0) else { continue };
@@ -175,7 +196,7 @@ impl SearchQuery {
             });
             count += 1;
         }
-        Ok((ops, count))
+        Some(Ok((ops, count)))
     }
 }
 
@@ -353,6 +374,21 @@ mod tests {
         let q = SearchQuery::compile(&spec("a")).unwrap();
         let err = q.replace_ops(&"a".repeat(5), 0, "b", 4).unwrap_err();
         assert!(matches!(err, Error::TooManyMatches { cap: 4 }));
+    }
+
+    #[test]
+    fn cancellable_replace_ops_stop_between_matches() {
+        let q = SearchQuery::compile(&spec("a")).unwrap();
+        let mut probes = 0;
+        let result = q.replace_ops_cancellable(&"a".repeat(10), 0, "b", MATCH_CAP, || {
+            probes += 1;
+            probes > 3
+        });
+        assert!(result.is_none(), "a flipped probe abandons the gather");
+        assert!(probes <= 5, "cancellation observed between matches");
+
+        let all = q.replace_ops_cancellable(&"a".repeat(10), 0, "b", MATCH_CAP, || false);
+        assert_eq!(all.unwrap().unwrap().1, 10);
     }
 
     /// p50 of `runs` timed executions of `f`, in microseconds.

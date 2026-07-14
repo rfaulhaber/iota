@@ -4,12 +4,13 @@ use iota_core::{
     editor::Editor,
     error::Error as CoreError,
     mark::{Bias, MarkId},
-    search::SearchSpec,
+    search::{SearchQuery, SearchSpec},
 };
 use mlua::{IntoLuaMulti, UserData};
 use slotmap::Key;
 
 use super::error::LuaResultExt;
+use super::replace_jobs;
 use super::stale;
 use super::syntax;
 
@@ -611,18 +612,114 @@ impl UserData for BufferHandle {
             "replace_all",
             |lua, this, (spec, replacement): (mlua::Table, String)| {
                 let (spec, range) = parse_search_spec(&spec)?;
-                this.with_buffer_mut(lua, |buf| {
-                    stale::check(lua, this.id, buf.version())?;
-                    match buf.replace_all(&spec, &replacement, range) {
-                        Ok(count) => {
-                            stale::bless(lua, this.id, buf.version());
-                            count.into_lua_multi(lua)
-                        }
-                        Err(e) => search_failure(lua, e),
+                let mut editor = lua
+                    .app_data_mut::<Editor>()
+                    .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+                let version = editor
+                    .buffer(this.id)
+                    .ok_or_else(|| mlua::Error::external("buffer closed"))?
+                    .version();
+                stale::check(lua, this.id, version)?;
+                // The batch is its own undo step (§8.1's transact), never a
+                // rider on a pending typing burst; holds still coalesce.
+                match editor
+                    .transact_buffer(this.id, |buf| buf.replace_all(&spec, &replacement, range))
+                {
+                    Ok(count) => {
+                        let version = editor
+                            .buffer(this.id)
+                            .ok_or_else(|| mlua::Error::external("buffer closed"))?
+                            .version();
+                        stale::bless(lua, this.id, version);
+                        count.into_lua_multi(lua)
                     }
-                })
+                    Err(e) => search_failure(lua, e),
+                }
             },
         );
+
+        // ── Gather-async replace (docs/search.md §8.1, SR-7) ────────────
+        // The over-threshold `replace_all` tier: stage compiles and
+        // snapshots synchronously, the yielded `replace_gather` effect
+        // builds the op batch on a worker, and commit applies it on the
+        // resumed segment under a version guard. Only the opaque token
+        // crosses into Lua.
+
+        methods.add_method(
+            "stage_replace",
+            |lua, this, (spec, replacement): (mlua::Table, String)| {
+                let (spec, range) = parse_search_spec(&spec)?;
+                if range.is_some() {
+                    return Err(mlua::Error::external(
+                        "in_range is not supported by stage_replace \
+                         (scoped replaces run synchronously)",
+                    ));
+                }
+                // Compile here, on the main thread: a typo'd pattern reports
+                // `nil, err` before anything parks (the SR-5 rule).
+                let query = match SearchQuery::compile(&spec) {
+                    Ok(query) => query,
+                    Err(e) => return search_failure(lua, e),
+                };
+                // Snapshot under the editor borrow; stage after it drops.
+                let (version, store) =
+                    this.with_buffer(lua, |buf| Ok((buf.version(), buf.snapshot_store())))?;
+                let token = replace_jobs::stage(lua, this.id, version, query, store, replacement)?;
+                token.into_lua_multi(lua)
+            },
+        );
+
+        methods.add_method("commit_replace", |lua, this, token: u64| {
+            let Some(gathered) = replace_jobs::take_result(lua, token) else {
+                return Err(mlua::Error::external(
+                    "commit_replace: no gathered result for this token",
+                ));
+            };
+            if gathered.buffer != this.id {
+                return Err(mlua::Error::external(
+                    "commit_replace: token belongs to another buffer",
+                ));
+            }
+            let (ops, count) = match gathered.result {
+                Ok(batch) => batch,
+                Err(e) => return search_failure(lua, e),
+            };
+            let mut editor = lua
+                .app_data_mut::<Editor>()
+                .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+            let live = editor
+                .buffer(this.id)
+                .ok_or_else(|| mlua::Error::external("buffer closed"))?
+                .version();
+            // A version race is not a failure: the ops are raw offsets into
+            // a snapshot the buffer has moved past, and the caller re-gathers
+            // from a fresh one (S-3 — no per-range remap).
+            if live != gathered.version {
+                let err = lua.create_table()?;
+                err.set("code", "stale")?;
+                err.set("message", "buffer changed while gathering")?;
+                return (mlua::Value::Nil, mlua::Value::Table(err)).into_lua_multi(lua);
+            }
+            editor
+                .transact_buffer(this.id, |buf| {
+                    let applied = buf.apply(&ops)?;
+                    if !applied.dropped.is_empty() {
+                        log::error!(
+                            "commit_replace dropped {} op(s) from a batch believed non-overlapping",
+                            applied.dropped.len()
+                        );
+                    }
+                    Ok(buf.version())
+                })
+                .map(|version| {
+                    // The version guard is strictly stronger than the stale
+                    // guard's check: passing it proves the command engaged
+                    // with the buffer's current state.
+                    stale::bless(lua, this.id, version);
+                })
+                .map_err(mlua::Error::external)?;
+            count.into_lua_multi(lua)
+        });
     }
 }
 

@@ -2176,6 +2176,265 @@ mod tests {
         assert_eq!(view_text(&rt, v), "cat cat");
     }
 
+    // ── Async replace-all (docs/search.md §8.1, Slice SR-7) ─────────────
+
+    fn last_message(rt: &LuaRuntime) -> Option<String> {
+        let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
+        effects.into_iter().rev().find_map(|effect| match effect {
+            ui::UiEffect::Message(text) => Some(text),
+            _ => None,
+        })
+    }
+
+    #[tokio::test]
+    async fn over_threshold_replace_gathers_in_background_and_applies() {
+        let (rt, mut d, mut r, v) = setup();
+        install_tiny_scan_threshold(&rt);
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cat dog cat")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "replace",
+                &["cat".to_string(), "bird".to_string()]
+            )
+            .unwrap()
+        );
+        // Staged and parked on the gather effect: nothing applied yet.
+        assert_eq!(d.parked_count(), 1);
+        assert_eq!(view_text(&rt, v), "cat dog cat");
+
+        drive_io(&rt, &mut d).await;
+        assert_eq!(view_text(&rt, v), "bird dog bird");
+        assert_eq!(last_status(&rt).as_deref(), Some("2 replacements"));
+
+        // The batch is one undo node of its own (`transact_buffer`): the
+        // first "u" reverts exactly the replace — even though the fixture's
+        // insert burst was still an open coalescing group when the command
+        // ran — and the second reverts that burst.
+        key(&mut r, &rt, &mut d, v, "u");
+        assert_eq!(view_text(&rt, v), "cat dog cat");
+        key(&mut r, &rt, &mut d, v, "u");
+        assert_eq!(view_text(&rt, v), "");
+    }
+
+    #[tokio::test]
+    async fn under_threshold_replace_never_demotes() {
+        let (rt, mut d, mut r, v) = setup();
+        crate::search_jobs::install_with_threshold(
+            rt.lua(),
+            Arc::new(Scheduler::new(Handle::current())),
+            1 << 20,
+        )
+        .unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cat dog cat")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "replace",
+                &["cat".to_string(), "bird".to_string()]
+            )
+            .unwrap()
+        );
+        assert_eq!(d.parked_count(), 0);
+        assert_eq!(view_text(&rt, v), "bird dog bird");
+    }
+
+    #[tokio::test]
+    async fn over_threshold_replace_regathers_on_a_version_race() {
+        let (rt, mut d, mut r, v) = setup();
+        install_tiny_scan_threshold(&rt);
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cat dog cat")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "replace",
+                &["cat".to_string(), "bird".to_string()]
+            )
+            .unwrap()
+        );
+        assert_eq!(d.parked_count(), 1);
+
+        // Mutate behind the parked command's back: its staged snapshot is
+        // now behind the buffer's live version, so the first commit goes
+        // stale and the loop re-gathers from the post-edit text.
+        {
+            let mut ed = rt.lua().app_data_mut::<Editor>().unwrap();
+            let id = ed.view(v).unwrap().buffer_id();
+            ed.buffer_mut(id).unwrap().insert(0, "cat ").unwrap();
+        }
+
+        drive_io(&rt, &mut d).await;
+        assert_eq!(view_text(&rt, v), "bird bird dog bird");
+        assert_eq!(last_status(&rt).as_deref(), Some("3 replacements"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn over_threshold_replace_gives_up_under_sustained_editing() {
+        let (rt, mut d, mut r, v) = setup();
+        install_tiny_scan_threshold(&rt);
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cat dog cat")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "replace",
+                &["cat".to_string(), "bird".to_string()]
+            )
+            .unwrap()
+        );
+        assert_eq!(d.parked_count(), 1);
+
+        // Edit again between every resumption: each of the 3 rounds the loop
+        // allows goes stale in turn, so it never gets a clean commit.
+        // `pump_blocking` resumes exactly one segment per call — a plain
+        // `drive_io` would run the whole retry loop to completion in one
+        // shot, defeating the one-round-per-edit interleaving this test
+        // needs (hence the multi-thread runtime: the blocking recv needs a
+        // second worker to drive the gather job forward).
+        for _ in 0..3 {
+            {
+                let mut ed = rt.lua().app_data_mut::<Editor>().unwrap();
+                let id = ed.view(v).unwrap().buffer_id();
+                ed.buffer_mut(id).unwrap().insert(0, "x ").unwrap();
+            }
+            assert!(d.pump_blocking(rt.lua(), Duration::from_secs(5)).unwrap());
+        }
+
+        assert_eq!(d.parked_count(), 0, "gives up after 3 stale rounds");
+        let text = view_text(&rt, v);
+        assert!(text.contains("cat"), "never applied: {text}");
+        assert_eq!(
+            last_message(&rt).as_deref(),
+            Some("replace: buffer kept changing during replace")
+        );
+    }
+
+    #[tokio::test]
+    async fn over_threshold_replace_refuses_a_capped_match_set() {
+        let (rt, mut d, mut r, v) = setup();
+        install_tiny_scan_threshold(&rt);
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, &"a".repeat(10_001))
+            .unwrap();
+        set_state(&rt, v, "normal");
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "replace",
+                &["a".to_string(), "b".to_string()]
+            )
+            .unwrap()
+        );
+        drive_io(&rt, &mut d).await;
+
+        let text = view_text(&rt, v);
+        assert_eq!(text.len(), 10_001, "refused, not partially applied");
+        assert!(text.starts_with('a'));
+        let msg = last_message(&rt).unwrap();
+        assert!(msg.contains("too many results"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn bad_pattern_reports_without_parking() {
+        let (rt, mut d, mut r, v) = setup();
+        install_tiny_scan_threshold(&rt);
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cat dog cat")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        runtime_define(
+            &rt,
+            r#"iota.command.define("bad-replace", function(ctx)
+                 local count, err = iota.search.replace_all(ctx.buffer, { pattern = "(", regex = true }, "x")
+                 BAD = err and err.code or "none"
+               end)"#,
+        );
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "bad-replace", &[])
+                .unwrap()
+        );
+        // The pattern is compiled inside `stage_replace`, on the main
+        // thread, before the first yield: a typo'd pattern reports without
+        // ever parking.
+        assert_eq!(d.parked_count(), 0);
+        assert_eq!(rt.eval::<String>("return BAD").unwrap(), "bad_pattern");
+    }
+
+    #[tokio::test]
+    async fn commit_blesses_the_stale_guard_for_the_rest_of_the_segment() {
+        let (rt, mut d, mut r, v) = setup();
+        install_tiny_scan_threshold(&rt);
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cat dog cat")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        runtime_define(
+            &rt,
+            r#"iota.command.define("replace-then-read", function(ctx)
+                 local count = iota.search.replace_all(ctx.buffer, { pattern = "cat" }, "bird")
+                 local m = ctx.buffer:find_all({ pattern = "bird" })
+                 FOUND = #m
+               end)"#,
+        );
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "replace-then-read", &[])
+                .unwrap()
+        );
+        drive_io(&rt, &mut d).await;
+        // A positional `find_all` call after the resumed apply must not
+        // raise E_STALE: `commit_replace` blessed the guard at the version
+        // it just applied.
+        assert_eq!(rt.eval::<i64>("return FOUND").unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn range_scoped_replace_stays_synchronous() {
+        let (rt, mut d, mut r, v) = setup();
+        install_tiny_scan_threshold(&rt);
+        // 11 bytes, over the 8-byte threshold — without `in_range` this
+        // would demote; the range scope must force the sync branch anyway.
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cat cat cat")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        runtime_define(
+            &rt,
+            r#"iota.command.define("range-replace", function(ctx)
+                 local count = iota.search.replace_all(
+                   ctx.buffer,
+                   { pattern = "cat", in_range = { from = 0, to = 3 } },
+                   "dog"
+                 )
+                 RANGE_COUNT = count
+               end)"#,
+        );
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "range-replace", &[])
+                .unwrap()
+        );
+        assert_eq!(d.parked_count(), 0);
+        assert_eq!(view_text(&rt, v), "dog cat cat");
+        assert_eq!(rt.eval::<i64>("return RANGE_COUNT").unwrap(), 1);
+    }
+
     #[tokio::test]
     async fn commandline_history_recalls_on_up() {
         let (rt, mut d, mut r, v) = setup();

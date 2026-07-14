@@ -35,6 +35,7 @@ use parking_lot::Mutex;
 
 use crate::client_request::{self, ClientRequestEffect};
 use crate::io_effects::{self, IoJobStart};
+use crate::replace_jobs;
 use crate::scheduler::{JobId, Scheduler};
 use crate::stale::{self, StaleGuard};
 use crate::task::JobError;
@@ -516,6 +517,51 @@ impl Dispatcher {
                         });
                     }),
                 )?
+            }
+            // Replace gather (docs/search.md §8.1): the compiled query and
+            // store snapshot were staged on the main thread; the job builds
+            // the op batch off-thread with between-match cancellation (S-12)
+            // and stashes it back for `commit_replace` on the resumed
+            // segment. Ops never cross into Lua.
+            "replace_gather" => {
+                let token: u64 = table.get("token")?;
+                let staging = replace_jobs::handle(lua)?;
+                match replace_jobs::begin_job(lua, token) {
+                    Some(payload) => Some(self.scheduler.spawn(move |cancel| async move {
+                        let text = payload.store.slice(0..payload.store.len_bytes());
+                        let gathered = payload.query.replace_ops_cancellable(
+                            &text,
+                            0,
+                            &payload.replacement,
+                            iota_core::search::MATCH_CAP,
+                            || cancel.is_cancelled(),
+                        );
+                        match gathered {
+                            // Cancelled with its command: nobody will commit,
+                            // so the entry goes too. No resume — the parked
+                            // coroutine was already dropped.
+                            None => replace_jobs::drop_entry(&staging, token),
+                            Some(result) => {
+                                replace_jobs::stash_result(&staging, token, result);
+                                gate.send(Resumption {
+                                    id,
+                                    value: ResumeValue::Unit,
+                                });
+                            }
+                        }
+                        Ok::<(), JobError>(())
+                    })),
+                    // Defensive: no staged payload (a stale or double-spawned
+                    // token). Resume so the command cannot hang;
+                    // `commit_replace` reports the missing entry.
+                    None => {
+                        gate.send(Resumption {
+                            id,
+                            value: ResumeValue::Unit,
+                        });
+                        None
+                    }
+                }
             }
             // File IO (AL2-1): the payload was staged on the main thread; the
             // job carries only a handle to the staging map, moving bytes across

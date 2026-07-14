@@ -354,6 +354,40 @@ Match sets clipped by `MATCH_CAP` refuse replace-all with a message
 (§3). MC-6's oversized-batch prompt applies as-is, with edit count as the
 metric (one match = one op pair).
 
+The over-threshold machinery (SR-7) is the file-IO staging shape with a
+search-scan job inside it:
+
+- **Stage (sync).** `buffer:stage_replace(spec, replacement)` compiles
+  the query on the main thread (a typo'd pattern reports `nil, err`
+  before anything parks, the SR-5 rule), snapshots the store + version,
+  and stages `{query, snapshot, replacement, buffer, version}` in a
+  token-keyed map (`iota-lua/replace_jobs.rs`, `io_effects.rs`'s shape).
+  Range-scoped specs stay on the sync path — `stage_replace` raises on
+  `in_range`, and the Lua tier routes them to `buffer:replace_all` (a
+  scoped replace is the interactive flow's shape, already bounded).
+- **Gather (background).** The command yields a `replace_gather` effect;
+  the dispatcher arm moves the staged payload into a scheduler job that
+  materializes the snapshot and runs `replace_ops` with a between-match
+  cancellation probe (S-12). The result — the op batch + count, or the
+  `MATCH_CAP` refusal — is stashed back under the token and the command
+  resumes job-side (no server relay, the SR-6 precedent).
+- **Apply (sync, version-guarded).** `buffer:commit_replace(token)`
+  consumes the stash on the resumed segment: live version ≠ gather
+  version returns `nil, {code = "stale"}` and the Lua shim re-gathers
+  from a fresh snapshot; a match applies the pre-built batch through one
+  `Buffer::apply` — one version bump, one undo node, marks remap — and
+  blesses the stale guard (the apply's own version check is strictly
+  stronger than the guard's). The re-gather loop is **bounded**: each
+  retry requires a real intervening edit, so a handful in a row means
+  sustained concurrent editing — give up with an honest message rather
+  than livelock.
+
+The tier decision lives in `iota.search.replace_all(buffer, spec,
+replacement)` — the `replace` command's engine — which reads
+`iota.search.__sync_max` exactly like the session does: absent machinery
+or an at-or-under-threshold buffer is the synchronous whole-buffer path,
+unchanged.
+
 ### 8.2 The `replace` command
 
 `replace <pattern> <replacement>` registered in core, dispatchable from
@@ -503,6 +537,7 @@ search-related.
 | SR-4 — replace UX | `replace` command; `replace_interactive` (`replace-pending` state, y/n/!/q); MC-6 threshold interplay; clipped-set refusal | Smoke: interactive replace session end-to-end; undo granularity tests |
 | SR-5 — background scope | `search_jobs.rs` (snapshot, generation, doorbell, drain, install, force-render); tiering wired into the session; supersession + token checks; re-measure | Over-threshold buffer searches without blocking; count arrives async; typing supersedes |
 | SR-6 — project search | `ignore` dep; walker job with open-buffer snapshot overlay; `search_wait` effect + `workspace:search_async` handle; `*search*` results buffer + mode + jump | Smoke: project search streams into the results buffer; jump opens and lands; cancel stops the walk |
+| SR-7 — async replace-all (Phase 7 coda) | `replace_jobs.rs` staging; `stage_replace`/`commit_replace`; `replace_gather` effect; `iota.search.replace_all` tier + re-gather loop; `replace` command rewired | Over-threshold replace-all gathers without blocking and applies as one undo node; a version race re-gathers; smoke on a >512 KiB buffer |
 
 SR-1 → SR-2 → SR-3 produce the visible alpha feature (search working
 end-to-end for every realistically-sized buffer); SR-4..6 complete the
@@ -703,11 +738,58 @@ bg `#3e4452` through the full pipeline and clearing on
   tokenization rule) and searches literal; extensions pass full specs
   through `workspace:search_async`. Smart-case follows `config.smart_case`
   (S-11).
-- **Still open:** §8.1's gather-async/apply-sync for over-threshold
-  `replace_all` (the SR-5 note pointed it here). The waiter machinery it
-  needs now exists, but wiring a background gather + version-guarded apply
-  into `replace` is its own small slice; today over-threshold `replace_all`
-  stays whole-buffer-sync under the `set_language` inline tolerance.
+- **Still open at SR-6, resolved by SR-7** (the Phase 7 coda): §8.1's
+  gather-async/apply-sync for over-threshold `replace_all` — see the SR-7
+  note below.
+
+**SR-7 (2026-07-14, the Phase 7 coda).** As designed in §8.1's machinery
+paragraphs (written for this slice), with the notes:
+
+- **§8.1's transact was missing from *both* tiers** — found by this
+  slice's undo test. SR-1 bound `replace_all` at buffer level without the
+  `Editor::transact` the design names, and nothing on the buffer-level
+  path breaks decision-16 coalescing (motion breaks live on the *view*
+  path), so a replace silently joined a still-pending typing burst and
+  one undo reverted both. `Editor::transact_buffer` is the fix: the
+  view-less transact — hold-aware break-first/commit-after, no cursor
+  snapshot to stamp (cursors follow by mark remap) — and both the sync
+  binding and `commit_replace` now apply through it. The same gap
+  remains for the raw `buffer:insert`/`buffer:delete` primitives
+  (their edits still join whatever group is pending) — recorded here,
+  deliberately untouched: whether raw single-op primitives *should*
+  force boundaries is a real design question, not a bug fix.
+- **Composition, not invention.** `replace_jobs.rs` is `io_effects.rs`'s
+  staging map holding `search_jobs.rs`'s snapshot; the `replace_gather`
+  effect arm is the `io` arm with `replace_ops` inside; resumption is
+  job-side like every completed-job effect. Zero server diff — the
+  staging installs inside `search_jobs::install_with_threshold` (so
+  `__sync_max` present ⟺ staging present), and the resumed apply renders
+  through the ordinary demoted-segment path (AL1-5 ownership, AL-2 wire
+  splitting).
+- **The version guard replaces the stale guard for the apply.**
+  `commit_replace` compares the live version against the gather's
+  snapshot version itself — strictly stronger than the `E_STALE` check
+  (which compares against the *park-time* acknowledgment and would
+  wrongly raise on the re-gather's apply). A pass proves the ops are
+  valid for the buffer as it stands; the apply blesses, so the command's
+  remaining segment can keep using positional APIs.
+- **The re-gather loop is bounded at 3** — each retry requires a real
+  intervening edit landing in the park window, so exhaustion means
+  sustained concurrent editing; the command gives up with `nil,
+  {code = "stale"}` and an honest message rather than livelocking
+  against a typist. Unbounded was the naive reading of §8.1; bounded is
+  the as-built decision.
+- **Cancellation:** `replace_ops` gained the between-match probe
+  (S-12's shape); a gather cancelled with its command drops its own
+  staging entry job-side. A gather that outruns the cancel leaks its
+  entry until `replace_jobs::clear` — the same post-C-g sweep obligation
+  as `io_effects::clear`/`project_search::clear` (the AL-1 standing
+  gap; search adds no new wiring to it, only a third sweep call).
+- **Range-scoped specs never take the async path** — `stage_replace`
+  raises on `in_range`, and `iota.search.replace_all` routes them to the
+  sync primitive: the scoped shapes are the interactive flow's
+  candidate-sized ranges, already bounded, and supporting them
+  asynchronously would buy nothing.
 
 ## 17. Testing
 

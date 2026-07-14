@@ -1104,9 +1104,35 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     origin window. Deferred, recorded in §16: §8.1's gather-async
     =replace_all= over threshold (its own small slice); never-saved
     buffer paths invisible to the walk.
-56. NEXT: *Phase 7 coda*: §8.1 gather-async/apply-sync for
-    over-threshold =replace_all= (the SR-5/SR-6 handoff note) — then
-    Phase 7 closes and the alpha checkpoint review begins.
+56. [DONE 2026-07-14] *Phase 7 coda* (Slice SR-7, =docs/search.md=
+    §8.1 machinery + as-built §16): gather-async/apply-sync
+    =replace_all= over =SEARCH_SYNC_MAX=. =replace_jobs.rs= staging
+    (=io_effects='s token shape holding a =search_jobs=-style
+    snapshot); =buffer:stage_replace= compiles + snapshots
+    synchronously (typos report before anything parks), the
+    =replace_gather= effect builds the op batch on a worker
+    (between-match cancellation per S-12), =buffer:commit_replace=
+    applies under a version guard — a stale version returns a
+    re-gather signal, bounded at 3 rounds then an honest give-up.
+    Tier decision in =iota.search.replace_all= (reads =__sync_max=,
+    the session's rule); the =replace= command rides it; range-scoped
+    specs stay sync. Zero server diff — staging installs inside
+    =search_jobs::install_with_threshold=, and the resumed apply
+    renders through the ordinary demoted-segment path. Notable find:
+    §8.1's =Editor::transact= was missing from *both* tiers — a
+    buffer-level replace coalesced into a pending typing burst (one
+    =u= undid both), because nothing on the buffer-level path breaks
+    decision-16 groups; =Editor::transact_buffer= (view-less,
+    hold-aware) now wraps both applies. 865 workspace tests (+15);
+    clippy/fmt clean; live smoke: =:cmd replace zebra horse= on a
+    600 KiB buffer renders unchanged text on its own tick (demoted,
+    keystroke pipeline unblocked), then the drain shows =horse= and
+    =4 replacements=. *Phase 7 closes.*
+57. NEXT: *alpha checkpoint review* — Phase 7 was the last pre-ALPHA
+    phase. Review release readiness against the plan's ALPHA gate:
+    the Phase 0 leftovers (name decision, =reference-extension.md=,
+    =lua-stdlib-design.md=, obsolete-doc deletion), and "Re-plan at
+    alpha" for Phases 8–12.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
@@ -1338,7 +1364,8 @@ interactive replace, viewport match highlighting, history, query builder
 for extensions, streaming project-wide search. Slices SR-1 (engine) →
 SR-2 (overlays) → SR-3 (incremental search UI) deliver the visible
 feature; SR-4 (replace UX), SR-5 (background scope), SR-6 (project
-search) complete the phase.
+search), SR-7 (gather-async replace-all, the phase coda) complete the
+phase. *Phase closed 2026-07-14.*
 
 *** Release: ALPHA
 Usable editor with syntax highlighting, structural navigation, and search.

@@ -360,6 +360,32 @@ impl Editor {
         Ok(())
     }
 
+    /// Run a batch edit against `buffer_id` as its own undo step — the
+    /// view-less [`transact`](Editor::transact) for buffer-level batch
+    /// primitives (`replace_all`, docs/search.md §8.1) that must not join a
+    /// pending typing burst. Break-first and commit-after are hold-aware
+    /// exactly like [`transact`](Editor::transact); with no view there is no
+    /// cursor snapshot to stamp — cursors follow the edit through mark
+    /// remapping, and undo restores text without a cursor restore.
+    pub fn transact_buffer<T, F>(&mut self, buffer_id: BufferId, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut Buffer) -> Result<T>,
+    {
+        let held = self.undo_holds.contains_key(&buffer_id);
+        let buffer = self
+            .buffers
+            .get_mut(buffer_id)
+            .ok_or(Error::BufferNotFound)?;
+        if !held {
+            buffer.commit_undo();
+        }
+        let value = f(buffer)?;
+        if !held {
+            buffer.commit_undo();
+        }
+        Ok(value)
+    }
+
     /// Apply a batch of text edits through `view_id` as one undo step.
     ///
     /// Convenience over [`transact`](Editor::transact) for the common case of a
@@ -659,6 +685,74 @@ mod tests {
     fn snapshot_of(ed: &mut Editor, v: ViewId) -> crate::cursor::CursorSnapshot {
         let (view, buffer) = ed.view_and_buffer_mut(v).unwrap();
         view.snapshot(buffer)
+    }
+
+    /// `transact_buffer` (the view-less §8.1 transact) never joins a pending
+    /// coalesced group: one undo reverts the batch alone, a second reverts
+    /// the burst.
+    #[test]
+    fn transact_buffer_is_its_own_undo_step() {
+        let mut ed = Editor::new();
+        let b = ed.create_buffer_from_text("");
+        let v = ed.open_view(b).unwrap();
+
+        // A typing burst whose group is still pending.
+        ed.transact_coalescing(v, None, |_view, buffer| {
+            buffer.apply(&[EditOp::Insert {
+                at: 0,
+                text: "cat".into(),
+            }])?;
+            Ok(())
+        })
+        .unwrap();
+
+        ed.transact_buffer(b, |buffer| {
+            buffer.apply(&[
+                EditOp::Delete { range: 0..3 },
+                EditOp::Insert {
+                    at: 0,
+                    text: "dog".into(),
+                },
+            ])
+        })
+        .unwrap();
+        assert_eq!(ed.buffer(b).unwrap().text(), "dog");
+
+        assert!(ed.undo(v).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "cat", "batch undone alone");
+        assert!(ed.undo(v).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "", "burst is its own node");
+    }
+
+    /// Under an explicit hold, `transact_buffer` coalesces like everything
+    /// else — a hold means "one node until release".
+    #[test]
+    fn transact_buffer_respects_an_undo_hold() {
+        let mut ed = Editor::new();
+        let b = ed.create_buffer_from_text("");
+        let v = ed.open_view(b).unwrap();
+
+        ed.begin_undo_group(v).unwrap();
+        ed.transact(v, |_view, buffer| {
+            buffer.apply(&[EditOp::Insert {
+                at: 0,
+                text: "cat".into(),
+            }])?;
+            Ok(())
+        })
+        .unwrap();
+        ed.transact_buffer(b, |buffer| {
+            buffer.apply(&[EditOp::Insert {
+                at: 3,
+                text: " dog".into(),
+            }])
+        })
+        .unwrap();
+        ed.end_undo_group(v).unwrap();
+
+        assert_eq!(ed.buffer(b).unwrap().text(), "cat dog");
+        assert!(ed.undo(v).unwrap());
+        assert_eq!(ed.buffer(b).unwrap().text(), "", "held edits are one node");
     }
 
     fn insert_at(

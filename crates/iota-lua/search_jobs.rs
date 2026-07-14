@@ -107,6 +107,10 @@ pub fn install_with_threshold(
     scheduler: Arc<Scheduler>,
     threshold: usize,
 ) -> mlua::Result<()> {
+    // The replace-gather staging (docs/search.md §8.1) rides the same
+    // install: `__sync_max` present ⟺ staging present, so the Lua tier can
+    // never route a replace to the background path without it.
+    crate::replace_jobs::install(lua);
     let (tx, rx) = unbounded();
     let waker: Waker = Arc::new(|| {});
     lua.set_app_data(SearchJobs {
