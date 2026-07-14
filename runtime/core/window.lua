@@ -92,12 +92,15 @@ local function emit(ctx, t)
   iota.window.__emit(ctx.client, t.focus.view, windows)
 end
 
--- Split the focused window, showing a new view on the same buffer. `dir` is
--- "h" (stacked, `:split`) or "v" (side by side, `:vsplit`). The new window is
--- inserted as the focused leaf's sibling and becomes focused (vim behaviour).
-function iota.window.split(ctx, dir)
+-- Split the focused window, showing a new view on `buffer` (the focused
+-- window's buffer when omitted). `dir` is "h" (stacked, `:split`) or "v"
+-- (side by side, `:vsplit`). The new window is inserted as the focused
+-- leaf's sibling and becomes focused (vim behaviour). Returns the new view,
+-- so callers that split onto another buffer (the project-search results
+-- window) can keep driving it.
+function iota.window.split(ctx, dir, buffer)
   local t = tree_for(ctx)
-  local leaf = { view = iota.open_view(ctx.buffer) }
+  local leaf = { view = iota.open_view(buffer or ctx.buffer) }
   -- A fresh view starts in the core default state; the new window should feel
   -- like the one it split from (vim: normal stays normal; cua: insert stays
   -- insert). State inheritance is the paradigm-neutral rule.
@@ -115,6 +118,25 @@ function iota.window.split(ctx, dir)
   end
   t.focus = leaf
   emit(ctx, t)
+  return leaf.view
+end
+
+-- Focus the window showing `view_id` in this client's tree, if any. Returns
+-- whether such a window exists — callers use the false case to learn a view
+-- is no longer on screen (the project-search jump's origin-window probe). An
+-- already-focused hit emits no layout, like the mouse-click rule.
+function iota.window.focus_view(ctx, view_id)
+  local t = tree_for(ctx)
+  for _, leaf in ipairs(collect_leaves(t.root)) do
+    if leaf.view:id() == view_id then
+      if leaf ~= t.focus then
+        t.focus = leaf
+        emit(ctx, t)
+      end
+      return true
+    end
+  end
+  return false
 end
 
 -- Close the focused window, refocusing a neighbour. A sole window is a no-op

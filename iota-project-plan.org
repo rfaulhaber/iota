@@ -1081,10 +1081,32 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     numbers hold, threshold stands; live smoke: =/zebra= on a 600 KiB
     buffer echoes =0/0+?= without blocking, then the async install
     jumps to line 4700 with the match painted and =1/1=.
-55. NEXT: *project search* (Slice SR-6, =docs/search.md= §9):
-    =ignore= dep; walker job with open-buffer snapshot overlay;
-    =search_wait= effect + =workspace:search_async= handle; =*search*=
-    results buffer + mode + jump.
+55. [DONE 2026-07-14] *project search* (Slice SR-6, =docs/search.md=
+    §9; as-built §16): =ignore=-crate walker job over the workspace
+    root with an open-buffer snapshot overlay (canonical-path keyed);
+    =search_wait= effect + =workspace:search_async= streaming handle;
+    =*search*= results buffer in a split with a =search-results= mode
+    (=<cr>= jump into the origin window, =q= cancel+close). Notable
+    as-builts: resumption is *job-side* (a waiter closure around the
+    dispatcher's resume gate — zero server diff, works headless), not
+    the drain step §9 sketched; no batch timer (a waiter exists only
+    while the consumer is parked, so batch size self-adapts); new
+    minimal =iota.workspace= surface (decision #9), server roots the
+    implicit workspace at its cwd; =iota.window.split= gained a buffer
+    arg + =focus_view=; results cursor pinned to the first match
+    (right-gravity ride found in smoke); results view rests in
+    =normal= where defined (state keymap outranks mode keymap — vim's
+    insert =<cr>= would shadow the jump). Caps: per-file =MATCH_CAP= +
+    global =PROJECT_ENTRY_CAP= (100k lines), both echoed as
+    =(clipped)=. 850 workspace tests (+13); clippy/fmt clean; live
+    smoke under cua *and* vim: stream → =<cr>= jump lands at
+    line:col with the language mode firing → =q= closes back to the
+    origin window. Deferred, recorded in §16: §8.1's gather-async
+    =replace_all= over threshold (its own small slice); never-saved
+    buffer paths invisible to the walk.
+56. NEXT: *Phase 7 coda*: §8.1 gather-async/apply-sync for
+    over-threshold =replace_all= (the SR-5/SR-6 handoff note) — then
+    Phase 7 closes and the alpha checkpoint review begins.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

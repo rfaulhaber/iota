@@ -97,6 +97,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // the neutral `split`/`vsplit`/`close-window`/`focus-next` commands and emits
     // layouts through `iota.window.__emit` (installed by ui::install, run earlier).
     lua.load(CORE_WINDOW).exec()?;
+    // Project-wide search (docs/search.md §9): the streaming consumer command,
+    // the `*search*` results buffer, and the `search-results` mode. Needs the
+    // mode framework (CORE_MODE), the search config (CORE_SEARCH), and the
+    // window tree (CORE_WINDOW) above.
+    lua.load(CORE_PROJECT).exec()?;
     lua.load(CORE_SYNTAX).exec()?;
     lua.load(BASE).exec()?;
     // The bundled `rust`/`lua` language modes: after BASE (they call
@@ -743,6 +748,7 @@ const CORE_CURSORS: &str = include_str!("../../runtime/core/cursors.lua");
 const CORE_HISTORY: &str = include_str!("../../runtime/core/history.lua");
 const CORE_SEARCH: &str = include_str!("../../runtime/core/search.lua");
 const CORE_WINDOW: &str = include_str!("../../runtime/core/window.lua");
+const CORE_PROJECT: &str = include_str!("../../runtime/core/project.lua");
 const CORE_SYNTAX: &str = include_str!("../../runtime/core/syntax.lua");
 const BASE: &str = include_str!("../../runtime/base/init.lua");
 const BASE_MODES: &str = include_str!("../../runtime/base/modes.lua");
@@ -1929,6 +1935,144 @@ mod tests {
         }
         assert!(!search_overlay_active(&rt, v));
         assert_eq!(primary_span(&rt, v), (0, 0));
+    }
+
+    // ── Project search (docs/search.md §9, Slice SR-6) ──────────────────
+
+    /// Install the Rust-side project-search machinery (`iota.project`'s Lua
+    /// half is already loaded by `install`/`setup`) and point the default
+    /// workspace at `root` — the two things `setup()` does not do for us.
+    fn install_project_search(rt: &LuaRuntime, v: ViewId, root: &camino::Utf8Path) {
+        crate::project_search::install(rt.lua(), Arc::new(Scheduler::new(Handle::current())));
+        rt.exec(&format!(r#"iota.workspace.current():set_root("{root}")"#))
+            .unwrap();
+        // `<cr>`/`q` on the results view fall through the active *state*'s
+        // keymap before the `search-results` *mode* gets a look (§8.1's
+        // state > mode priority): the results view inherits whatever state
+        // the splitting view was in. `insert` binds `<cr>` itself (vim's
+        // dot-repeat wrapper), which would shadow the mode's jump binding, so
+        // pin the origin view to `normal` before splitting off it.
+        set_state(rt, v, "normal");
+    }
+
+    #[tokio::test]
+    async fn project_search_streams_results_into_a_split_buffer() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let root =
+            camino::Utf8PathBuf::from_path_buf(fs_err::canonicalize(dir.path()).unwrap()).unwrap();
+        fs_err::write(root.join("a.txt"), "no match\ncat food").unwrap();
+        fs_err::write(root.join("b.txt"), "another cat").unwrap();
+        install_project_search(&rt, v, &root);
+
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "project-search",
+                &["cat".to_string()]
+            )
+            .unwrap()
+        );
+        drive_io(&rt, &mut d).await; // parked on search_wait until the walk finishes
+
+        let (_client, results_view, windows) = last_layout(&rt);
+        assert_eq!(windows.len(), 2, "the command split a results window");
+
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let results_buffer = editor.view(results_view).unwrap().buffer_id();
+        let text = editor.buffer(results_buffer).unwrap().text();
+        drop(editor);
+
+        assert!(text.contains("a.txt:2:1: cat food"), "got: {text}");
+        assert!(text.contains("b.txt:1:9: another cat"), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn results_buffer_enter_jumps_to_the_match() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let root =
+            camino::Utf8PathBuf::from_path_buf(fs_err::canonicalize(dir.path()).unwrap()).unwrap();
+        fs_err::write(root.join("note.txt"), "hello cat world").unwrap();
+        install_project_search(&rt, v, &root);
+
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "project-search",
+                &["cat".to_string()]
+            )
+            .unwrap()
+        );
+        drive_io(&rt, &mut d).await;
+        let (_client, results_view, _windows) = last_layout(&rt);
+
+        key(&mut r, &rt, &mut d, results_view, "<cr>");
+        drive_io(&rt, &mut d).await; // the jump's `iota.io.edit` resumes the load
+
+        // The origin view now shows the fixture file, cursor at the match
+        // ("hello " is 6 bytes; "cat" starts at byte/col 6).
+        assert_eq!(view_text(&rt, v), "hello cat world");
+        assert_eq!(head(&rt, v), 6);
+    }
+
+    #[tokio::test]
+    async fn results_buffer_q_cancels_and_closes_the_window() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let root =
+            camino::Utf8PathBuf::from_path_buf(fs_err::canonicalize(dir.path()).unwrap()).unwrap();
+        fs_err::write(root.join("a.txt"), "cat").unwrap();
+        install_project_search(&rt, v, &root);
+
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "project-search",
+                &["cat".to_string()]
+            )
+            .unwrap()
+        );
+        drive_io(&rt, &mut d).await;
+        let (_client, results_view, windows) = last_layout(&rt);
+        assert_eq!(windows.len(), 2);
+
+        key(&mut r, &rt, &mut d, results_view, "q");
+        d.pump(rt.lua()).unwrap();
+        assert_eq!(d.parked_count(), 0, "cancel + close run synchronously");
+
+        let (_client2, _focused2, windows2) = last_layout(&rt);
+        assert_eq!(windows2.len(), 1, "the results window closed");
+
+        // The session slot is gone, not stuck: a follow-up search opens a
+        // fresh results window rather than silently doing nothing.
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "project-search",
+                &["cat".to_string()]
+            )
+            .unwrap()
+        );
+        drive_io(&rt, &mut d).await;
+        let (_client3, _focused3, windows3) = last_layout(&rt);
+        assert_eq!(
+            windows3.len(),
+            2,
+            "a fresh search opens a new results window"
+        );
     }
 
     // ── Replace (docs/search.md §8, Slice SR-4) ─────────────────────────

@@ -499,6 +499,24 @@ impl Dispatcher {
                 )?;
                 None
             }
+            // Project search (docs/search.md §9): the consuming command parks
+            // until the walker's next push. The waiter closure delivers the
+            // resumption job-side — like a completed sleep/io job, no server
+            // relay — and the walker's job id becomes the parked command's,
+            // so cancelling the command also cancels the walk (S-12).
+            "search_wait" => {
+                let token: u64 = table.get("token")?;
+                crate::project_search::register_waiter(
+                    lua,
+                    token,
+                    Box::new(move || {
+                        gate.send(Resumption {
+                            id,
+                            value: ResumeValue::Unit,
+                        });
+                    }),
+                )?
+            }
             // File IO (AL2-1): the payload was staged on the main thread; the
             // job carries only a handle to the staging map, moving bytes across
             // the boundary exactly once inside Rust.

@@ -1,0 +1,217 @@
+-- iota standard library (core): project-wide search (docs/search.md §9, SR-6).
+--
+-- The consuming command *is* the stream (S-10): `workspace:search_async`
+-- spawns the background walker, and `project-search` loops `next_batch` —
+-- parking on the `search_wait` effect whenever the accumulator runs dry —
+-- appending one display-ready `path:line:col: text` line per entry into the
+-- `*search*` results buffer, shown in its own split window. Entries are
+-- snapshots, deliberately not live positions: the jump re-resolves at jump
+-- time and tolerates drift (grep-buffer semantics). Neutral mechanism —
+-- packages restyle via the `search-results` mode keymap.
+
+iota.project = iota.project or {}
+
+local sessions = {}  -- client id → results session
+
+-- Pull the next batch off the walker, parking until the job's next push.
+-- Returns `entries|nil, done, clipped`; loops so a resume that races another
+-- take can never return empty-handed before completion.
+local function next_batch(handle)
+  while true do
+    local entries, done, clipped = handle:take()
+    if entries ~= nil or done then return entries, done, clipped end
+    coroutine.yield({ __effect = "search_wait", token = handle:token() })
+  end
+end
+
+-- The session owning `buffer`, if any — mode keybindings dispatch with the
+-- results view as ctx, so lookups key off the buffer they run in.
+local function session_for_buffer(bufid)
+  for _, session in pairs(sessions) do
+    if session.buffer:id() == bufid then return session end
+  end
+  return nil
+end
+
+-- Ensure this client has a results buffer on screen: reuse the previous
+-- session's window when the tree still shows it (cancelling its walk and
+-- clearing its lines), otherwise split a fresh view onto a new scratch
+-- buffer. The `search-results` mode activates by hand — scratch buffers
+-- never fire `buffer-open`, so the detection diff never sees them.
+local function begin_session(ctx)
+  local previous = sessions[ctx.client]
+  if previous then
+    previous.generation = previous.generation + 1
+    if previous.handle then previous.handle:cancel() end
+    if iota.window.focus_view(ctx, previous.view:id()) then
+      local buf = previous.buffer
+      buf:sync()
+      if buf:len_bytes() > 0 then buf:delete(0, buf:len_bytes()) end
+      previous.origin_view = ctx.view
+      previous.origin_buffer = ctx.buffer
+      previous.handle = nil
+      return previous
+    end
+    sessions[ctx.client] = nil
+  end
+  local buf = iota.create_buffer("")
+  local view = iota.window.split(ctx, "h", buf)
+  -- The split inherits the invoking window's state, but a state keymap
+  -- outranks the mode keymap — vim's insert state binds <cr> and would
+  -- shadow the jump. Rest the results window in `normal` when the paradigm
+  -- has one (the search state's leave() rule).
+  if iota.state.__defs.normal then view:set_state("normal") end
+  iota.mode.__active[buf:id()] = { "search-results" }
+  iota.mode.enter(view, buf, "search-results")
+  local session = {
+    client = ctx.client,
+    buffer = buf,
+    view = view,
+    origin_view = ctx.view,
+    origin_buffer = ctx.buffer,
+    generation = 1,
+    handle = nil,
+  }
+  sessions[ctx.client] = session
+  return session
+end
+
+-- Jump to the entry under the cursor: parse its `path:line:col:` prefix,
+-- load the file into the origin window (falling back to the results window
+-- when this client's tree no longer shows it — including another client
+-- pressing <cr> in a shared results buffer, whose tree never had it), and
+-- land the cursor. `position_to_offset` clamps, so an entry pointing past an
+-- edit that shrank the file still lands nearby — drift is tolerated, never
+-- an error.
+local function jump(ctx)
+  local session = session_for_buffer(ctx.buffer:id())
+  local cursors = ctx.view:cursors()
+  local primary = cursors[1]
+  for _, cur in ipairs(cursors) do
+    if cur.primary then primary = cur end
+  end
+  local line_idx = ctx.buffer:byte_to_line(math.min(primary.anchor, primary.head))
+  local text = ctx.buffer:line(line_idx)
+  local path, line, col = text:match("^(.-):(%d+):(%d+): ")
+  if not path then
+    iota.message("no search result on this line")
+    return
+  end
+  local target = path
+  if not path:match("^/") then
+    local root = iota.workspace and iota.workspace.current():root()
+    if root then target = root .. "/" .. path end
+  end
+  local dest_view, dest_buffer = ctx.view, ctx.buffer
+  if session and iota.window.focus_view(ctx, session.origin_view:id()) then
+    dest_view, dest_buffer = session.origin_view, session.origin_buffer
+  end
+  local status, err = iota.io.edit(dest_view, target)
+  if not status then
+    iota.message("jump: " .. err.message)
+    return
+  end
+  -- The load replaced the buffer wholesale; accept its state, land the
+  -- cursor, and fire buffer-open so language modes activate (the `edit`
+  -- command's own sequence).
+  dest_buffer:sync()
+  local offset = dest_buffer:position_to_offset(tonumber(line) - 1, tonumber(col) - 1)
+  dest_view:set_selections({ { anchor = offset, head = offset } })
+  iota.hook.run("buffer-open", { view = dest_view, buffer = dest_buffer, path = target })
+  iota.status(status)
+end
+
+-- Stop the walk and close the results window. The parked consumer wakes from
+-- the cancel, sees its session cancelled, and exits without touching the
+-- buffer.
+local function quit(ctx)
+  local session = session_for_buffer(ctx.buffer:id())
+  if session then
+    session.generation = session.generation + 1
+    if session.handle then session.handle:cancel() end
+    sessions[session.client] = nil
+  end
+  iota.window.close(ctx)
+  iota.status("")
+end
+
+iota.mode.define("search-results", {
+  category = "ui",
+  keybindings = {
+    ["<cr>"]    = { run = jump },
+    ["<enter>"] = { run = jump },
+    ["q"]       = { run = quit },
+  },
+})
+
+-- `project-search <pattern>`: stream matches across the workspace into the
+-- results window. Args re-join on single spaces (the command line tokenizes
+-- on whitespace, the §8.2 rule); the pattern is literal — extensions pass
+-- full specs through `workspace:search_async` directly. Smart-case follows
+-- the incremental search's config switch (S-11).
+iota.command.define("project-search", function(ctx)
+  local pattern = table.concat(ctx.args or {}, " ")
+  if #pattern == 0 then
+    iota.message("usage: project-search <pattern>")
+    return
+  end
+  local case = false
+  if iota.search.config.smart_case then
+    case = not pattern:find("%u")
+  end
+  local handle, err = iota.workspace.current():search_async({
+    pattern = pattern,
+    case_insensitive = case,
+  })
+  if not handle then
+    iota.message("project-search: " .. err.message)
+    return
+  end
+  local session = begin_session(ctx)
+  session.handle = handle
+  local generation = session.generation
+  iota.status("searching: " .. pattern)
+
+  local matches, lines, files, last_path = 0, 0, 0, nil
+  while true do
+    local entries, done, clipped = next_batch(handle)
+    -- A newer search or a `q` superseded this session while we were parked:
+    -- the walk is already cancelled, so just stop consuming.
+    if session.generation ~= generation then return end
+    if entries then
+      local chunk = {}
+      for _, e in ipairs(entries) do
+        chunk[#chunk + 1] = e.path .. ":" .. e.line .. ":" .. e.col .. ": " .. e.text
+        lines = lines + 1
+        matches = matches + #e.ranges
+        if e.path ~= last_path then
+          files = files + 1
+          last_path = e.path
+        end
+      end
+      local buf = session.buffer
+      -- sync() before the positional append: a user edit in the results
+      -- buffer between batches must not strand the stream on E_STALE.
+      buf:sync()
+      local was_empty = buf:len_bytes() == 0
+      buf:insert(buf:len_bytes(), table.concat(chunk, "\n") .. "\n")
+      if was_empty then
+        -- The first append lands *at* the cursor, whose right gravity would
+        -- otherwise carry it (and the follow-caret viewport) to the end of
+        -- every batch; pin it on the first result instead.
+        session.view:set_selections({ { anchor = 0, head = 0 } })
+      end
+      iota.status("searching: " .. pattern .. "  " .. matches .. " matches")
+    end
+    if done then
+      if matches == 0 then
+        iota.status("no matches: " .. pattern)
+      else
+        iota.status(matches .. (matches == 1 and " match in " or " matches in ")
+          .. files .. (files == 1 and " file" or " files")
+          .. (clipped and "  (clipped)" or ""))
+      end
+      return
+    end
+  end
+end)

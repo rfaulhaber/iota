@@ -93,6 +93,10 @@ impl LuaRuntime {
             })?,
         )?;
 
+        // `iota.workspace.current()` (decision #9: plural API over the one
+        // implicit workspace). Handle methods live in `workspace.rs`.
+        crate::workspace::install_into(lua, &iota)?;
+
         lua.globals().set("iota", iota)?;
 
         Ok(())

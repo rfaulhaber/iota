@@ -30,6 +30,7 @@ use iota_core::view::ViewId as CoreViewId;
 use iota_lua::client_request::{ClientRequestEffect, ClientRequests};
 use iota_lua::command::{CommandId, Dispatcher};
 use iota_lua::keymap::InputRouter;
+use iota_lua::project_search;
 use iota_lua::runtime::LuaRuntime;
 use iota_lua::scheduler::Scheduler;
 use iota_lua::search_jobs;
@@ -105,7 +106,20 @@ impl Server {
             .enable_all()
             .build()?;
 
-        let runtime = LuaRuntime::new(Editor::new())?;
+        let mut editor = Editor::new();
+        // The implicit workspace roots at the server's working directory —
+        // the project-search walk root (docs/search.md §9) until workspace
+        // management proper lands (Phase 11). A non-UTF-8 cwd leaves the
+        // root unset; project search then reports `no_root`.
+        if let Ok(cwd) = std::env::current_dir()
+            && let Ok(cwd) = camino::Utf8PathBuf::from_path_buf(cwd)
+        {
+            let workspace = editor.default_workspace();
+            if let Some(workspace) = editor.workspace_mut(workspace) {
+                workspace.set_root(Some(cwd));
+            }
+        }
+        let runtime = LuaRuntime::new(editor)?;
         ui::install(runtime.lua())?;
         register::install(runtime.lua())?;
 
@@ -115,8 +129,10 @@ impl Server {
         // AL1-8: the syntax layer spawns its background parses on the same
         // scheduler; absent this install, `set_language` always parses inline.
         // The search layer likewise (SR-5); absent its install, the search
-        // session scans every buffer synchronously.
+        // session scans every buffer synchronously — and the project-search
+        // walker (SR-6) rides the same scheduler.
         search_jobs::install(runtime.lua(), Arc::clone(&scheduler))?;
+        project_search::install(runtime.lua(), Arc::clone(&scheduler));
         syntax_jobs::install(runtime.lua(), scheduler);
         keymap::install(runtime.lua())?;
         // Make the shipped packages `require`-able so a user's `init.lua` can

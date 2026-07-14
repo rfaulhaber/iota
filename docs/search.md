@@ -646,6 +646,69 @@ captures. Live smoke: the debug client shows `cat` matches carrying
 bg `#3e4452` through the full pipeline and clearing on
 `clear_overlay`.
 
+**SR-6 (2026-07-14).** As designed, with refinements found in the build:
+
+- **Resumption is job-side, not a server drain step.** §9's "fed from the
+  `search_jobs` drain" became a waiter closure: the `search_wait` effect arm
+  registers a `FnOnce` wrapping the dispatcher's resume gate, and the walker
+  fires it after the push that makes `take()` non-empty. Completed-job
+  resumes already flow job-side (`sleep`, `io`); only wire-answered effects
+  (prompt/clipboard) need the server. Zero server diff, works headless, and
+  the doorbell rides the gate as everywhere else. A register that finds data
+  (or a retired token) already waiting fires immediately, so the just-parked
+  consumer can never hang. The walker's `JobId` is returned as the parked
+  command's job, so command cancellation cancels the walk (S-12's "plus the
+  job token"); `project_search::clear` is the post-C-g sweep, waiters
+  dropped unfired (`io_effects::clear`'s asymmetry).
+- **No batch timer.** §9's "every N entries or M ms" fell away: the walker
+  pushes per file, and a waiter exists only while the consumer is parked —
+  so pushes accumulate while a batch is being appended and batch size adapts
+  to consumer latency by construction.
+- **The machinery is its own module** (`iota-lua/project_search.rs`, with
+  `workspace.rs` for the handle surface and `runtime/core/project.lua` for
+  the UX) rather than growing `search_jobs.rs` — one concern per file.
+- **`iota.workspace` exists now** (decision #9's plural API): `current()`
+  returns a handle with `root()`/`set_root()`/`search_async()`. The server
+  roots the implicit workspace at its working directory at startup; no root
+  → `search_async` reports `no_root`.
+- **Results land in a split.** The editor has no buffer-switch primitive, so
+  `iota.window.split` gained an optional buffer argument (returning the new
+  view) and a `focus_view` helper; the results view splits off the invoking
+  window. The jump probes `focus_view(origin)` and loads into the origin
+  window (the emacs-grep shape) or falls back to the results window when
+  this client's tree no longer shows it — which also covers a second client
+  pressing `<cr>` in a shared results buffer. After the load it re-runs the
+  `edit` command's landing sequence (`sync`, cursor, `buffer-open` so
+  language modes fire).
+- **Entries carry 1-based `line` and 1-based *char* `col`** (the jump lands
+  via `position_to_offset`, whose clamping tolerates drift by construction);
+  `ranges` stay byte offsets within `text` for a future results paint.
+  Paths are root-relative for display; the jump re-joins the workspace root.
+- **Caps:** per-file `MATCH_CAP` plus a global `PROJECT_ENTRY_CAP` (100 000
+  matching lines) bound the walk; either reports `clipped`, echoed as
+  `(clipped)` — never a silent prefix.
+- **Open-buffer overlay snapshots every file-backed buffer** (not just
+  modified ones — a clean snapshot equals disk), keyed by canonicalized
+  path. A never-saved buffer path that does not resolve on disk is missed by
+  the walk entirely; tolerated and recorded here.
+- **Scratch-buffer mode activation is manual** (`iota.mode.__active` +
+  `iota.mode.enter`): `buffer-open` never fires for `iota.create_buffer`,
+  so the detection diff cannot see the results buffer. The `search-results`
+  mode's `<cr>`/`q` ride the mode-keymap slot between state map and base.
+- **Cursor pinned to the first result** after the first append — found in
+  smoke: the first insert lands *at* the origin-position cursor, whose right
+  gravity would otherwise carry it (and the follow-caret viewport) to the
+  end of every batch.
+- `project-search <pattern>` re-joins its args on single spaces (§8.2's
+  tokenization rule) and searches literal; extensions pass full specs
+  through `workspace:search_async`. Smart-case follows `config.smart_case`
+  (S-11).
+- **Still open:** §8.1's gather-async/apply-sync for over-threshold
+  `replace_all` (the SR-5 note pointed it here). The waiter machinery it
+  needs now exists, but wiring a background gather + version-guarded apply
+  into `replace` is its own small slice; today over-threshold `replace_all`
+  stays whole-buffer-sync under the `set_language` inline tolerance.
+
 ## 17. Testing
 
 - **Unit (iota-core)**: compile/execute matrix (literal/regex × case ×
