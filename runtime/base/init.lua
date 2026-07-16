@@ -17,11 +17,22 @@ iota.state.define("insert", {
 })
 
 -- Save via the async atomic effect path (async-loop.md §8): the command demotes
--- while the write runs and resumes to report. A refusal or write failure carries
--- its message, which we still surface as a status (today's `:w` UX).
+-- while the write runs and resumes to report. A pathless buffer is not a dead
+-- end: prompt for a target, the way bare `:e` prompts for a source. The no-path
+-- refusal surfaces before any yield, so the retry re-stages whatever the buffer
+-- holds when the prompt answers. Other refusals and write failures surface
+-- their message as a status.
 iota.command.define("save", function(ctx)
   local path = ctx.args and ctx.args[1]
   local status, err = iota.io.save(ctx.view, path)
+  if err and err.code == "no_path" then
+    path = iota.prompt("Save as: ")
+    if path == nil then
+      iota.message("save: cancelled")
+      return
+    end
+    status, err = iota.io.save(ctx.view, path)
+  end
   if err then
     iota.status(err.message)
   else

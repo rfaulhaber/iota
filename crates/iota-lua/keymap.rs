@@ -4731,6 +4731,82 @@ mod tests {
         assert_eq!(fs_err::read_to_string(&path).unwrap(), "Xoriginal");
     }
 
+    /// `save` on a buffer that never had a path (C-s in the startup scratch
+    /// buffer) prompts for a target instead of dead-ending on the `no_path`
+    /// refusal. The refusal precedes any yield, so the command parks exactly
+    /// once at the prompt, then again on the write it stages with the answer.
+    #[tokio::test]
+    async fn save_on_a_pathless_buffer_prompts_for_a_path() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/unnamed.txt", dir.path().display());
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "hello")
+            .unwrap();
+
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "save", &[])
+            .unwrap();
+        let requests = client_requests(&rt);
+        assert_eq!(requests.len(), 1, "got {requests:?}");
+        let id = requests
+            .iter()
+            .find_map(|e| match e {
+                crate::client_request::ClientRequestEffect::Prompt {
+                    message,
+                    default: None,
+                    command,
+                } if message == "Save as: " => Some(*command),
+                _ => None,
+            })
+            .unwrap();
+
+        d.resolve(id, Some(path.clone()));
+        drive_io(&rt, &mut d).await; // the retry stages the write; commit resumes
+
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "hello");
+        // The answered path was adopted, so the next `save` needs no prompt.
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let bid = editor.view(v).unwrap().buffer_id();
+        assert_eq!(
+            editor.buffer(bid).unwrap().file_path().map(|p| p.as_str()),
+            Some(path.as_str())
+        );
+    }
+
+    /// Declining the save-as prompt aborts cleanly: nothing is written, the
+    /// buffer stays pathless, and the message area reports the cancel.
+    #[tokio::test]
+    async fn cancelling_the_save_prompt_saves_nothing() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "hello")
+            .unwrap();
+
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "save", &[])
+            .unwrap();
+        let id = client_requests(&rt)
+            .iter()
+            .find_map(|e| match e {
+                crate::client_request::ClientRequestEffect::Prompt { command, .. } => {
+                    Some(*command)
+                }
+                _ => None,
+            })
+            .unwrap();
+
+        d.resolve(id, None);
+        d.pump(rt.lua()).unwrap();
+        assert_eq!(d.parked_count(), 0);
+        let effects = ui_effects(&rt);
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, ui::UiEffect::Message(m) if m == "save: cancelled")),
+            "expected a cancel message, got {effects:?}"
+        );
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let bid = editor.view(v).unwrap().buffer_id();
+        assert!(editor.buffer(bid).unwrap().file_path().is_none());
+    }
+
     /// G5-2: `:e` on a path with nothing there yet opens an empty buffer bound
     /// to the path, instead of erroring — vim/emacs `:e newfile` semantics.
     #[tokio::test]

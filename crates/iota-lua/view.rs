@@ -599,7 +599,7 @@ impl UserData for ViewHandle {
                     )));
                 }
                 let Some(save_path) = buffer.file_path().map(|p| p.to_owned()) else {
-                    return Ok(Err(("no_path", "no file path (use :w <path>)".to_owned())));
+                    return Ok(Err(("no_path", "buffer has no file path".to_owned())));
                 };
                 let bytes = encoding::encode(&buffer.text(), buffer.encoding());
                 let version = buffer.version();
