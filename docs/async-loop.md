@@ -259,7 +259,7 @@ Landed as designed, with these deviations and measurements:
   `SyntaxDrain::Overflowed` arm still parses inline; the machinery to move
   it now exists).
 - C-g cancellation wiring must clear `command_owners` when it lands (noted
-  on the field).
+  on the field) — designed as §9 (slice CG).
 - The parse job occupies a runtime worker for the parse's duration;
   `spawn_blocking` is the refinement if it ever contends.
 - Multi-window repaint after install shares the TS-3 single-consumer damage
@@ -372,3 +372,101 @@ Landed as designed. Deviations and notes:
   is byte-exact; `:w` + immediate `:q` in one pipe write still lands the
   file (the drain, not luck); async `:e` renders the loaded content;
   scratch keystroke p50 38 µs.
+
+## 9. Slice CG: global cancel (C-g)
+
+> Drafted 2026-07-28 for the alpha checkpoint's sole blocker (AC-2, plan
+> item 58): the standing AL-1 gap, deferred with a banked obligation by
+> every async slice since. The CLAUDE.md contract: "C-g-equivalent drops
+> pending coroutines and flips cancellation tokens for their Rust-side
+> operations."
+
+Scouting found the machinery already built and doc-commented as "the
+C-g sweep" — none of it wired to any trigger. `Dispatcher::cancel` /
+`cancel_all` (`command.rs:302-321`) drop parked coroutines and cancel
+their jobs through `Parked.job`; the subsystem sweeps exist as
+test-only `clear()` functions in `project_search.rs:431`,
+`replace_jobs.rs:170`, and `io_effects.rs:293`, each carrying a comment
+deferring to this slice. `resume_one` already discards resumptions for
+unknown ids (`command.rs:401-434`), so a job completing after its
+command was cancelled is harmless by construction. What this slice adds
+is the trigger path (key → Lua command → effect → serve-loop handler),
+the server-side bookkeeping (`command_owners`, `pending_requests`), the
+orphaned-write eviction AL2-7 promised, and the Lua policy surface. The
+divergence tracker's standing constraint applies: C-g stays Lua-driven
+— no key is hardcoded in Rust.
+
+### 9.1 Decisions
+
+| # | Decision | Rationale |
+|---|----------|-----------|
+| CG1-1 | **C-g is an ordinary dispatched command, not an out-of-band interrupt.** The key arrives as a raw input event, resolves through the state keymaps, and dispatches a non-yielding command in the interactive domain. If a keychord is pending on the view, the router's existing continuation-fail reset consumes the key and aborts the chord; a second press then dispatches the command. | Emacs needs out-of-band quit because elisp blocks the input loop; iota's goal #2 architecture means the keystroke path is always live — there is nothing to interrupt, only pending work to drop. The progressive chord behavior (first press aborts the chord, second cancels background work) falls out of existing router semantics for free. |
+| CG1-2 | **Global, not owner-scoped: one C-g drops every parked command, any owner.** The owner-scoped alternative (cancel only the acting connection's commands) is rejected for alpha and named as the contingency. | Every sweep registry is ownerless — staging tokens live inside the cancelled commands' own Lua state, unreachable from outside — so owner-scoping would mean retrofitting ownership onto four registries for a scenario alpha does not serve: multi-client today is one human mirroring (F-4), and remote multi-user servers are a CLAUDE.md non-goal. The built machinery (`cancel_all` + the `clear()` family) was designed as a global pair. If a shared server between distinct humans ever materializes, the contingency is per-registry ownership keyed at stage time. |
+| CG1-3 | **The trigger crosses domains as `UiEffect::CancelPending`.** `iota.cancel_pending()` pushes the effect; the segment tail notes it during the effects drain and runs the handler at the end of the tail, after `take_newly_demoted()` lands in `command_owners`. | The `Dispatcher`, `command_owners`, and `pending_requests` are serve-loop fields, deliberately not Lua app-data (AL1-5: `ConnId` is a serve-loop concept) — an effect is the only clean crossing, and `Quit`/`Shutdown` are the precedent. Running after the ownership drain means the handler sees fully current bookkeeping. |
+| CG1-4 | **Fixed sweep order: dispatcher → server bookkeeping → subsystem sweeps.** `Dispatcher::cancel_all()` (drops coroutines, cancels each `Parked.job` token), then `command_owners.clear()` and drop of all command-bound `pending_requests` entries, then `project_search::clear()`, `replace_jobs::clear()`, `io_effects` sweep. | `project_search::clear` drops waiters *unfired* on the stated assumption that nothing is left to resume — cancelling first makes that true. A completion racing in anyway resolves against a gone id and is discarded (`resume_one`'s unknown-id rule). Late prompt replies hit a missing `pending_requests` entry and no-op — the `remove_session` precedent. |
+| CG1-5 | **Sweeps evict the provably dead; late completions re-orphan and the next sweep owns them.** `io_effects::clear` grows the eviction AL2-7 promised: retain a `Staged::Write` only while its path is still in `writes_in_flight`; completed-but-uncommitted write metadata (the 8.4 known leak) is dropped. Reads and replace stashes drop unconditionally; a job that stages back after the sweep leaves one bounded orphan for the next sweep (or shutdown clear). | No per-command keying exists and building it buys nothing (CG1-2). The uniform rule — evict now, tolerate re-orphaning, bounded by construction — replaces per-subsystem cleverness. In-flight writes are untouchable by design: their bytes moved into a job that completes regardless (AL2-5's data-loss guarantee). |
+| CG1-6 | **Prompts: a server-side cancel drops the request entry; a client-side C-g during a modal prompt is a *decline*, not a cancel.** No prompt-retract wire message. | The protocol is frozen (G5-6) and this slice makes zero wire changes — the golden corpus must not move. The decline path already exists and resumes the command as `nil` (§8 / `declined_prompt_resumes_nil`); a client presenting a modal prompt owns its local escape hatch. |
+| CG1-7 | **Not cancelled: view scan jobs, background parses, highlight state.** The sweep touches only command-anchored registries. | Scans are keystroke-superseded and leave-cancelled by `search.lua` (S-12: typing is the real cancel signal); a parse's entire cancellation story is the generation check (`syntax_jobs.rs:100` — no await points to observe a token). Neither is a user command; coupling C-g to self-superseding subsystems adds obligations and no user-visible effect. |
+| CG1-8 | **Lua surface: the `iota.cancel_pending()` primitive plus a core `cancel` command; keys are package policy.** Core UI states (commandline, search) gain `<c-g>` beside their existing hardwired `<esc>` local cancels; `runtime/base` binds global `<c-g>` → `cancel`. The command: pending-operator reset (`iota.op.cancel`), `iota.cancel_pending()`, `iota.status("Quit")`. The server appends a count status ("Quit — cancelled N") to the acting connection only when N > 0, overriding the echo. | Mechanism/policy split (the S-11 precedent) and the D-series neutrality constraint: the engine ships a primitive, packages own keys. `<esc>`-beside-`<c-g>` in core states follows the existing `<esc>` precedent rather than extending Rust. The vim package's `C-g` conflict (vim shows file info) is a Phase 10 decision, deliberately not made here. |
+
+### 9.2 Data flow
+
+```
+C-g (raw key event — wire unchanged)
+  InputRouter: chord pending on this view?
+    yes → continuation fails, chord aborts        ── existing reset; key consumed
+    no  → state keymaps resolve:
+      commandline/search states → local <c-g> = existing local cancel (Lua)
+      otherwise → base global <c-g> → command "cancel"
+
+command "cancel"                                   [input segment, non-yielding]
+  iota.op.cancel(ctx)                              ── pending operator state
+  iota.cancel_pending()  → UiEffects: CancelPending
+  iota.status("Quit")
+
+segment tail                                       [main thread]
+  drain effects → Status "Quit" routed to owner; CancelPending noted
+  take_newly_demoted() → command_owners            ── bookkeeping current
+  CancelPending handler:
+    n = parked count
+    Dispatcher::cancel_all()      ── drop coroutines; Scheduler::cancel(Parked.job)
+    command_owners.clear()
+    pending_requests: drop command entries         ── late replies no-op
+    project_search::clear()       ── waiters dropped unfired (built for this order)
+    replace_jobs::clear()         ── orphaned gather stashes
+    io_effects sweep              ── reads, stashes, orphaned writes; in-flight kept
+    n > 0 → Status "Quit — cancelled n" to owner
+```
+
+### 9.3 Tests
+
+- **Dispatcher:** extend the existing `cancel_all` unit: post-cancel
+  resumption discarded; `Parked.job` token observed cancelled by the job.
+- **Sleep-park:** dispatched `iota.async.sleep` + status; C-g; wake —
+  no status ever arrives, `command_owners` empty, no leak (the
+  `owner_disconnect` harness shape).
+- **Prompt-park:** the `prompt_round_trip` shape, C-g between request
+  and reply; the late reply no-ops (no resume, no panic).
+- **Project search:** walk a large fixture, C-g mid-stream; walker job
+  cancelled, waiter dropped unfired, results buffer stops filling; a
+  fresh search afterwards works.
+- **IO orphans:** stage → write lands → C-g before commit: metadata
+  evicted, file intact, `modified` stays true. C-g mid-write: write
+  still lands (AL2-5), entry re-orphans, next sweep evicts it.
+- **Replace:** C-g while parked on a gather; stash swept; a fresh
+  `replace_all` afterwards gathers from a clean slate.
+- **Chord:** C-g with a chord pending aborts the chord only; the second
+  C-g cancels (router-level pin).
+- **No-op:** C-g with nothing pending → "Quit", no count status, no error.
+- **Global semantics pinned:** two clients, A's command parked; B's C-g
+  drops it (CG1-2, deliberate — the test documents the decision).
+- **Regression:** golden corpus untouched at 33 pins (zero wire change);
+  `:bench` scratch p50 unchanged.
+
+### 9.4 Not in this slice
+
+- Interrupting a *running* Lua segment (mlua hooks): segments are short
+  by design; nothing observed needs it.
+- Owner-scoped cancel (the CG1-2 contingency).
+- A prompt-retract protocol message (post-freeze consideration, if ever).
+- Any change to scan/parse cancellation (CG1-7 — owned by supersession).
