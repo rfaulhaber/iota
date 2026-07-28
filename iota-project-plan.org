@@ -1128,11 +1128,23 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     600 KiB buffer renders unchanged text on its own tick (demoted,
     keystroke pipeline unblocked), then the drain shows =horse= and
     =4 replacements=. *Phase 7 closes.*
-57. NEXT: *alpha checkpoint review* — Phase 7 was the last pre-ALPHA
-    phase. Review release readiness against the plan's ALPHA gate:
-    the Phase 0 leftovers (name decision, =reference-extension.md=,
-    =lua-stdlib-design.md=, obsolete-doc deletion), and "Re-plan at
-    alpha" for Phases 8–12.
+57. IN PROGRESS (opened 2026-07-14): *alpha checkpoint review* —
+    Phase 7 was the last pre-ALPHA phase. The review is drafted as the
+    *Alpha Checkpoint Review* section below: decisions AC-1..AC-8
+    covering the name go/no-go, scope triage (blocker vs known-issue),
+    license, publication mechanics, versioning/distribution, stability
+    promises, Phase 0 leftover disposition, and the Phases 8–12
+    re-plan. AC-1 (name) gates all publication work. Progress
+    2026-07-28: AC-1 (name kept), AC-3 (AGPL-3.0-or-later, landed as
+    commit =30cd608=), AC-2 (triage complete; =C-g= cancel is the sole
+    blocker), AC-5 (no crates.io at alpha; prebuilt binaries; platform
+    test before release) all DONE. Open: AC-4, AC-6, AC-7, AC-8.
+58. IN PROGRESS (opened 2026-07-28): *global C-g cancel* (slice CG) —
+    the sole AC-2 alpha blocker; the standing AL-1 gap. CG-1: design
+    section in =docs/async-loop.md= (drop parked coroutines, flip job
+    tokens, clear =command_owners=, sweep =IoStaging= and
+    =project_search=; primitive vs. binding split per paradigm
+    neutrality). CG-2: implementation + verify gauntlet.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
@@ -1145,6 +1157,9 @@ corrects them. If the timebox expires, ship what exists and begin Phase 1
 anyway — design accretion is currently the project's largest risk.
 
 ** TODO Deliverables
+(The outstanding items below are triaged in the *Alpha Checkpoint
+Review*: the name decision is AC-1; the two documents and the
+obsolete-file deletion are AC-7.)
 - [X] =docs/multiple-cursor-semantics.md= — cursors × operators × counts ×
   registers × undo × LSP × *views × clients* + degenerate cases. Drafted
   2026-06-30, grounded in the cursor/mark/undo code; prerequisite for keymap
@@ -1371,6 +1386,193 @@ phase. *Phase closed 2026-07-14.*
 Usable editor with syntax highlighting, structural navigation, and search.
 No LSP/completion. Brave early adopters welcome.
 
+* Alpha Checkpoint Review (opened 2026-07-14) [4/8]
+
+Phase 7 closed 2026-07-14; the ALPHA gate above ("usable editor with
+syntax highlighting, structural navigation, and search — no
+LSP/completion") is *functionally met*: Phases 1–7 closed, five bundled
+grammars (rust/lua/markdown/python/javascript, TS-6), protocol frozen at
+1.0-beta with the corpus armed (G-5), keystroke p50 ~40µs. What is not
+met is *release state*: no =LICENSE= file exists, =README.md= still
+describes Phase 1 ("not yet a usable end-to-end editing loop"), =main=
+on the codeberg remote holds a single initial commit while everything
+lives on =dev=, and the name decision is still open.
+
+Each AC below is one decision. To resolve: cycle the heading to DONE and
+record the ruling inline as a =Decision (YYYY-MM-DD):= line. Decisions
+of record (name, license, stability promises) also get a row in
+=CLAUDE.md='s decision log. Suggested order of attack: AC-1 → AC-3 →
+AC-2 → AC-8 → AC-4/5/6/7 → tag, flip public, announce. AC-1 gates all
+publication work.
+
+** DONE AC-1: Name go/no-go (the Phase 0 deferral, now due)
+
+Keep "iota" — accepting the gchp/iota collision (~1.4k stars, dormant,
+same Rust-terminal-editor niche) and the searchability tax (Greek
+letter, cryptocurrency, English idiom) — or rename before anything goes
+public. Facts that sharpen the original Phase 0 note:
+
+- Eight crates are prefixed =iota-=, the binary is =iota=, the docs use
+  the name throughout. A rename today is a mechanical afternoon; a
+  rename after announcement is a community event.
+- The =iota= name on crates.io is almost certainly claimed by the older
+  editor. Keeping the name takes crates.io publication off the table (or
+  forces an awkward prefix) — interacts with AC-5.
+- The decision criterion is not "is the old iota active?" (it isn't) but
+  "will every search for this editor return someone else's?"
+Decision (2026-07-28): we keep "iota" — it's a small name collision and
+it's a good name. Recorded in =CLAUDE.md= (decision-log row; the "note
+on the name" now records the resolution) — commit =30cd608=.
+
+** DONE AC-2: Alpha scope — blocker vs known-issue triage [7/7]
+
+The functional gate is met, but the docs record deferred gaps. Each
+needs an explicit disposition: *alpha blocker*, *documented known issue*
+(a KNOWN-ISSUES list shipped with the release), or *silent deferral*.
+Tick each box once ruled on; amend the proposed disposition inline.
+
+1. [X] Global =C-g= cancel wiring (the standing AL-1 gap; search.md
+  S-12 deliberately did not smuggle it in). Proposed: the *one* alpha
+  blocker — goal #2 promises never-blocking, and a universal cancel key
+  is core UX for that promise. Typing-as-cancel covers search only.
+  Its own small slice. We will implement this now.
+1. [X] Interactive window resize + layout save/restore (G-3 gaps).
+  Known issue, but users should have the tools to do this themselves.
+1. [X] Tree-sitter injections (treesitter.md §10 — markdown fences
+  degrade gracefully to block styling). Mark as known issue.
+1. [X] Never-saved buffers invisible to the project-search walk (SR-6,
+  item 55). From a UX perspective, I wouldn't expect in-memory buffers to be project-searchable unless they were associated with a workspace and searchable within the context of a workspace.
+1. [X] =:s= absent from the vim runtime (deferred to the Phase 10 vim
+  package's parser). Per plan; note in the vim bindings
+  reference, not a known issue.
+1. [X] Emacs runtime package absent (=runtime/= has base/core/cua/vim).
+  Per plan (Phase 10); state plainly in the README feature
+  matrix.
+1. [X] Dogfooding bar: G-5 said "dogfood daily from here" — that was
+  five days before this checkpoint opened. Decide whether N weeks of
+  daily-driving is an explicit gate criterion before strangers arrive,
+  or whether "brave early adopters" carries that job.
+  My decision: if I can't use it daily then early adopters certainly couldn't. I will try it myself.
+
+Decision (2026-07-28): all seven dispositions ruled inline above. The
+sole alpha blocker is global =C-g= cancel — spawned as slice CG (item
+58: design CG-1 extends =docs/async-loop.md=, implementation CG-2).
+Follow-on work items: window-layout scripting tools (item 2) and the
+=KNOWN-ISSUES= list (items 2–3); the rest are doc notes.
+
+** DONE AC-3: License
+
+No =LICENSE= file exists; the repo cannot go public without one.
+Candidates and the philosophical fork each represents:
+
+- *MIT OR Apache-2.0 dual* — Rust ecosystem default; maximally
+  permissive; closed forks allowed.
+- *MPL-2.0* — Helix's choice; file-level copyleft keeps core
+  improvements open without infecting extensions or configs.
+- *GPL-3.0 / AGPL* — Zed-style strong copyleft.
+
+Wrinkle specific to iota's architecture: user =init.lua= files and
+third-party extensions link against the Lua stdlib, and users copy
+=runtime/= code into their configs as a matter of course. Whatever the
+core gets, =runtime/= probably wants to be unambiguously permissive so
+extension authors never have to think about it — decide whether to split.
+Decision (2026-07-28): we go the AGPL — extensions should necessarily
+be open source. Variant: =AGPL-3.0-or-later= (FSF default); no
+permissive split for =runtime/=. Landed in commit =30cd608=: =LICENSE=
+(verbatim gnu.org text), =[workspace.package]= license inherited by all
+nine packages, a CI license-metadata check beside the boundary check,
+and the =CLAUDE.md= decision-log row.
+
+** TODO AC-4: Publication mechanics [/]
+All post-AC-1. Facts on the ground: origin is
+=codeberg.org/ryf/iota=; =.github/workflows/= already carries =ci.yml=
+(fmt, clippy, tests, and the Rule-2 boundary check) plus =mirror.yml= —
+so a GitHub presence already half-exists for CI.
+
+- [ ] Merge =dev= → =main= before flipping public. Keep the
+  slice-by-slice history? (Honest, well-written engineering history —
+  proposed: keep — but publishing history is irreversible; run a
+  secrets scan over it first regardless.)
+- [ ] Which internal docs ship publicly: the README currently points to
+  =CLAUDE.md= as the orientation document. Keep an agent-flavored doc as
+  the public architecture overview, or split into =ARCHITECTURE.md= +
+  =CONTRIBUTING.md= with =CLAUDE.md= kept as the agent shim? Same call
+  for this plan file (proposed: publish it — honest status lists build
+  trust).
+- [ ] README rewrite — mandatory; it is six phases stale. The
+  positioning policy applies: iota on its own terms, no "Emacs
+  successor" framing.
+- [ ] Canonical public home: codeberg-canonical with GitHub mirror (the
+  current shape), or GitHub-canonical? Where do issues live?
+- [ ] Hygiene: untracked =test.lua= in the working tree; issue
+  templates; "contributions welcome" vs "not yet"; conduct policy.
+
+** DONE AC-5: Versioning and distribution
+
+- Tag scheme: workspace is =0.1.0=; tag =v0.1.0-alpha=? Cheap decision,
+  made once.
+  - The former (2026-07-28)
+- crates.io: proposed *no publication at alpha* — install paths are the
+  flake, =nix run=, and =cargo install --git=. Also decouples AC-1 from
+  crates.io name availability.
+  - For now we will not publish to crates.io (2026-07-28)
+- Platform statement: Linux is dogfooded; macOS presumably compiles;
+  Windows (named pipes via =interprocess=) has never been exercised.
+  Proposed: an explicit "Linux/macOS; Windows untested" line — costs
+  nothing, prevents the worst first-issue experience.
+  - This will be tested before release (2026-07-28)
+- Binaries: prebuilt releases or source-only at alpha? Source-only is
+  defensible for "brave early adopters."
+  - Pre-built binaries (2026-07-28)
+
+** TODO AC-6: Stability promises to early adopters
+
+- Protocol: already frozen at 1.0-beta with =GOLDEN_CORPUS_DIGEST=
+  armed — state it publicly; it is a genuine differentiator for a
+  client/server editor.
+- Lua config API: Phases 8–10 (completion, LSP, keybinding packages)
+  *will* churn it. The honest promise: "config may break until BETA;
+  breaking changes listed per release." Proposed: start a =CHANGELOG=
+  at alpha (none exists) — retrofitting one is miserable.
+
+** TODO AC-7: Phase 0 leftovers disposition [/]
+
+- [ ] =docs/reference-extension.md= — its original purpose (validate an
+  API that didn't exist) is moot; the API exists. Proposed: strike the
+  *document* deliverable and repurpose as *writing surround as a real
+  runtime extension* post-alpha — extension-authoring litmus test,
+  demo, and documentation in one.
+- [ ] =docs/lua-stdlib-design.md= — the stdlib exists and =DESIGN.md=
+  §9 records the conventions. Proposed: strike; fold into Phase 12's
+  Lua API reference.
+- [ ] =iota.txt= / =iota-features.txt= — absent from the repo; confirm
+  gone from the project folder and check off in Phase 0.
+
+** TODO AC-8: Re-plan Phases 8–12
+
+The plan defers sequencing to now ("Re-plan at alpha"). Current order:
+completion → LSP → vim/emacs → workspaces → docs. The real questions:
+
+- *Pull LSP earlier?* Phase 9 carries the last architecture-invalidating
+  risk checkpoint ("does the async architecture deliver
+  imperceptible-latency LSP? If not, revisit the two-domain model
+  before beta"). The TS-1 precedent applies: pulling the risky
+  integration forward de-risked it while change was still cheap. LSP is
+  the only remaining feature that could *invalidate* architecture
+  rather than merely extend it.
+- *Pull the vim package earlier?* Adoption-wise it is what early
+  adopters ask for first, and =runtime/vim= already has a real
+  skeleton. Counter-argument from the paradigm-neutrality principle:
+  building one package deep before the other risks bending the engine
+  toward it.
+- *What can alpha feedback reorder?* Decide in advance which phases are
+  feedback-movable (completion UX, keybinding priorities) and which are
+  fixed (the LSP risk checkpoint).
+- *Announcement:* soft-launch (public repo, no post) vs posting
+  (lobsters/HN/r/rust) — really a decision about issue-triage bandwidth
+  during Phases 8–9. The plan's standing rule applies either way:
+  milestones, not dates.
+
 * Post-Core Phases
 (Sequencing below is intent, not schedule. Re-plan at alpha.)
 
@@ -1404,18 +1606,18 @@ memory/startup audits, dogfooding fixes. *Release: 1.0.*
 
 * Timeline Summary
 
-| Phase | Duration | Cumulative | Confidence |
-|-------+----------+------------+------------|
-| 0. Design closure | 4 wk (timeboxed) | 1 mo | High (it's a timebox) |
-| 1. Foundation + skeleton | 2-3 mo | ~4 mo | Planning-grade |
-| 2. Modal primitives | 2-3 mo | ~7 mo | Planning-grade |
-| 3. Settings/modes/hooks | 1-2 mo | ~9 mo | Planning-grade |
-| 4. Protocol/split | 2-3 mo | ~12 mo | Planning-grade |
-| 5. Terminal client | 2-3 mo | ~15 mo | Planning-grade |
-| 6. Tree-sitter | 2-3 mo | ~18 mo | Sequencing only |
-| 7. Search | 1-2 mo | ~20 mo | Sequencing only |
-| ALPHA | | ~20 mo nominal | Externally: say "when it's ready" |
-| 8-12 → BETA → 1.0 | | ~33 mo nominal | Re-plan at alpha |
+| Phase                    | Duration         | Cumulative     | Confidence                        |
+|--------------------------+------------------+----------------+-----------------------------------|
+| 0. Design closure        | 4 wk (timeboxed) | 1 mo           | High (it's a timebox)             |
+| 1. Foundation + skeleton | 2-3 mo           | ~4 mo          | Planning-grade                    |
+| 2. Modal primitives      | 2-3 mo           | ~7 mo          | Planning-grade                    |
+| 3. Settings/modes/hooks  | 1-2 mo           | ~9 mo          | Planning-grade                    |
+| 4. Protocol/split        | 2-3 mo           | ~12 mo         | Planning-grade                    |
+| 5. Terminal client       | 2-3 mo           | ~15 mo         | Planning-grade                    |
+| 6. Tree-sitter           | 2-3 mo           | ~18 mo         | Sequencing only                   |
+| 7. Search                | 1-2 mo           | ~20 mo         | Sequencing only                   |
+| ALPHA                    |                  | ~20 mo nominal | Externally: say "when it's ready" |
+| 8-12 → BETA → 1.0        |                  | ~33 mo nominal | Re-plan at alpha                  |
 
 Solo-project reality: nominal numbers assume sustained focus with no
 surprises. For any external commitment, multiply by 1.5–2 or, better, commit
