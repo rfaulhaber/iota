@@ -43,10 +43,10 @@ iota on its own terms.
 **A note on the name.** There is an existing, dormant but moderately known
 Rust terminal editor named iota (gchp/iota, ~1.4k GitHub stars) occupying the
 same niche and namespace, and "iota" is additionally a Greek letter, a
-cryptocurrency, and an English idiom — all of which hurt searchability. A
-final go/no-go decision on the name must be made **before** the repository is
-made public. Renaming after publication is far more expensive than before.
-This is tracked in Phase 0 of the project plan.
+cryptocurrency, and an English idiom — all of which hurt searchability.
+**Resolved 2026-07-28 (AC-1): the name stays** — the collision is small and
+the name is good. Consequence: the bare `iota` name on crates.io is likely
+unavailable, which constrains any future crates.io publication (AC-5).
 
 ## Project Goals
 
@@ -550,3 +550,5 @@ the API changed incompatibly with the plan.
 | Protocol discipline | Crate-level enforcement | Clients cannot depend on core; Phase 4 is a transport swap |
 | Boundary cost | Profile Phase 5; contingencies pre-authorized. **Measured 2026-07-09 (G5-4): keystroke p50 ~40µs, ~25× under budget — all contingencies stay unbuilt**; many-cursor remains unprofiled. **2026-07-10 (AL-1): 205 KB syntax-attached buffer p50 666µs — inside budget with ~⅓ headroom; decomposed (treesitter.md §6.5): reparse 409µs, span queries 31µs — background highlighting measured and declined** | Compiled tries, inlined hot commands, dual dispatch |
 | Pre-code docs | **Timeboxed to 4 weeks** (2026-06) | Design accretion is the project's current top risk; documents are corrected by code, not perfected before it |
+| Name | **Keep "iota"** (2026-07-28, AC-1) | Collision with dormant gchp/iota and the searchability tax accepted — small collision, good name. Constrains crates.io publication (AC-5) |
+| License | **AGPL-3.0-or-later** (2026-07-28, AC-3) | Extensions should necessarily be open source; no permissive split for `runtime/`. Workspace-inherited metadata, CI-enforced on every package |

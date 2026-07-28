@@ -43,6 +43,20 @@ jobs:
           done
           exit $status
 
+      - name: License metadata check
+        shell: bash
+        run: |
+          set -euo pipefail
+          # AC-3: every workspace package carries the license of record.
+          # Inheritance is opt-in per crate (`license.workspace = true`), so a
+          # new crate that forgets it would otherwise ship unlicensed metadata.
+          bad=$(cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.license != "AGPL-3.0-or-later") | .name')
+          if [ -n "$bad" ]; then
+            echo "::error::packages missing AGPL-3.0-or-later license metadata: $bad"
+            exit 1
+          fi
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 

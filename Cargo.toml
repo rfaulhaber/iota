@@ -2,6 +2,7 @@
 name = "iota"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 
 [[bin]]
 name = "iota"
@@ -16,6 +17,9 @@ members = [
     "."
 ]
 resolver = "3"
+
+[workspace.package]
+license = "AGPL-3.0-or-later"
 
 [dependencies]
 iota-core = { path = "crates/iota-core" }
