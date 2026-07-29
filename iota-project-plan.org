@@ -1483,11 +1483,13 @@ permissive split for =runtime/=. Landed in commit =30cd608=: =LICENSE=
 nine packages, a CI license-metadata check beside the boundary check,
 and the =CLAUDE.md= decision-log row.
 
-** TODO AC-4: Publication mechanics [/]
+** TODO AC-4: Publication mechanics [1/5]
 All post-AC-1. Facts on the ground: origin is
 =codeberg.org/ryf/iota=; =.github/workflows/= already carries =ci.yml=
 (fmt, clippy, tests, and the Rule-2 boundary check) plus =mirror.yml= —
-so a GitHub presence already half-exists for CI.
+so a GitHub presence already half-exists for CI. /(Overtaken 2026-07-29:
+origin is =github.com/rfaulhaber/iota=; see the canonical-home decision
+below.)/
 
 - [ ] Merge =dev= → =main= before flipping public. Keep the
   slice-by-slice history? (Honest, well-written engineering history —
@@ -1502,8 +1504,19 @@ so a GitHub presence already half-exists for CI.
 - [ ] README rewrite — mandatory; it is six phases stale. The
   positioning policy applies: iota on its own terms, no "Emacs
   successor" framing.
-- [ ] Canonical public home: codeberg-canonical with GitHub mirror (the
+- [X] Canonical public home: codeberg-canonical with GitHub mirror (the
   current shape), or GitHub-canonical? Where do issues live?
+  - Decision (2026-07-29): *GitHub-canonical* — repo moved back from
+    Codeberg; origin is =github.com/rfaulhaber/iota=. =mirror.yml=
+    (Codeberg→GitHub pull mirror) deleted: with GitHub canonical its
+    =git push --mirror= would overwrite live refs with stale Codeberg
+    state. =ci.yml= reworked the same day: lint/invariant gates once on
+    Linux, tests on Linux every push, macOS/Windows tests gate =main=
+    only (private-repo minute multipliers), fmt check restored,
+    boundary check now inspects the resolved graph via =cargo tree=,
+    =--locked= throughout. Residual cleanup: delete the =GH_PAT= secret
+    and =CODEBERG_REPO= variable in GitHub settings, and retire the
+    Codeberg repo (or mark it a mirror) so nothing pushes from it.
 - [ ] Hygiene: untracked =test.lua= in the working tree; issue
   templates; "contributions welcome" vs "not yet"; conduct policy.
 
