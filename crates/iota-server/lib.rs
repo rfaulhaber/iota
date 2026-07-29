@@ -4141,6 +4141,40 @@ mod tests {
     }
 
     #[test]
+    fn resize_window_command_reshapes_the_cell_rects() {
+        // W-1 end to end: `resize-window height 0.1` shifts the stacked split
+        // to 0.6/0.4, and the server's cell math turns that into 14/10 rows of
+        // the 24-row drawable area (edge-stable rounding at 14.4). Zero wire
+        // changes: the same LayoutUpdate shape carries the new rects.
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+        resize(&client, 80, 24);
+        client.send(execute("split")).unwrap();
+        recv_layout(&client);
+
+        client
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "resize-window".to_owned(),
+                    args: vec!["height".to_owned(), "0.1".to_owned()],
+                },
+            ))
+            .unwrap();
+        let layout = recv_layout(&client);
+        assert_eq!(layout.windows.len(), 2);
+        assert_eq!((layout.windows[0].y, layout.windows[0].height), (0, 14));
+        assert_eq!((layout.windows[1].y, layout.windows[1].height), (14, 10));
+        assert_eq!(layout.focused, layout.windows[0].view, "focus unchanged");
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
     fn focus_next_routes_input_to_the_other_window() {
         // After a split (focus on the new window), `focus-next` moves focus back
         // to the original, so subsequent input edits the original view — with an

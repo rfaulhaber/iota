@@ -6077,6 +6077,269 @@ mod tests {
         assert!(same_buffer(&rt, focused, v));
     }
 
+    // ── Slice W-1: window scripting tools (docs/tui.md §W-1) ────────────
+
+    fn buffer_path(rt: &LuaRuntime, view: ViewId) -> Option<String> {
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let buffer = editor.view(view).unwrap().buffer_id();
+        editor
+            .buffer(buffer)
+            .unwrap()
+            .file_path()
+            .map(|p| p.to_string())
+    }
+
+    fn cmd(
+        r: &mut InputRouter,
+        rt: &LuaRuntime,
+        d: &mut Dispatcher,
+        v: ViewId,
+        name: &str,
+        args: &[&str],
+    ) {
+        let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        assert!(
+            r.feed_command(rt.lua(), d, TEST_CLIENT, v, name, &args)
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn resize_shifts_the_split_shares() {
+        let (rt, mut d, mut r, v) = setup();
+        cmd(&mut r, &rt, &mut d, v, "split", &[]);
+        drain_layouts(&rt);
+        cmd(&mut r, &rt, &mut d, v, "resize-window", &["height", "0.1"]);
+        let (_c, focused, windows) = last_layout(&rt);
+        for w in &windows {
+            let expect = if w.view == focused { 0.6 } else { 0.4 };
+            assert!(
+                (w.fh - expect).abs() < 1e-9,
+                "share for {:?}: {} (want {expect})",
+                w.view,
+                w.fh
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resize_without_a_dividing_split_is_a_noop() {
+        let (rt, mut d, mut r, v) = setup();
+        // Sole window: nothing divides either axis.
+        cmd(&mut r, &rt, &mut d, v, "resize-window", &["height", "0.1"]);
+        assert!(drain_layouts(&rt).is_empty(), "a no-op must not emit");
+        // A stacked split divides height only; width resize still no-ops.
+        cmd(&mut r, &rt, &mut d, v, "split", &[]);
+        drain_layouts(&rt);
+        cmd(&mut r, &rt, &mut d, v, "resize-window", &["width", "0.1"]);
+        assert!(drain_layouts(&rt).is_empty());
+    }
+
+    #[tokio::test]
+    async fn resize_clamps_at_the_floor_share() {
+        let (rt, mut d, mut r, v) = setup();
+        cmd(&mut r, &rt, &mut d, v, "split", &[]);
+        drain_layouts(&rt);
+        cmd(&mut r, &rt, &mut d, v, "resize-window", &["height", "-1"]);
+        let (_c, focused, windows) = last_layout(&rt);
+        let focused_share = windows.iter().find(|w| w.view == focused).unwrap().fh;
+        assert!(
+            (focused_share - 0.05).abs() < 1e-9,
+            "shrink clamps at the floor: {focused_share}"
+        );
+        // Already at the floor: a further shrink changes nothing and emits
+        // nothing; growth from the floor still works.
+        cmd(&mut r, &rt, &mut d, v, "resize-window", &["height", "-1"]);
+        assert!(drain_layouts(&rt).is_empty());
+        cmd(&mut r, &rt, &mut d, v, "resize-window", &["height", "0.15"]);
+        let (_c, focused, windows) = last_layout(&rt);
+        let focused_share = windows.iter().find(|w| w.view == focused).unwrap().fh;
+        assert!((focused_share - 0.2).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn split_halves_only_the_focused_share() {
+        let (rt, mut d, mut r, v) = setup();
+        cmd(&mut r, &rt, &mut d, v, "split", &[]);
+        cmd(&mut r, &rt, &mut d, v, "split", &[]);
+        // Splitting the focused half twice: the untouched sibling keeps its
+        // 0.5 while the focused share halves into 0.25 + 0.25 (W1-2).
+        let (_c, _f, windows) = last_layout(&rt);
+        let mut shares: Vec<f64> = windows.iter().map(|w| w.fh).collect();
+        shares.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let expect = [0.25, 0.25, 0.5];
+        for (got, want) in shares.iter().zip(expect) {
+            assert!((got - want).abs() < 1e-9, "shares {shares:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resize_climbs_to_the_dimension_ancestor() {
+        let (rt, mut d, mut r, v) = setup();
+        // Stacked split, then a side-by-side split nested in the top half:
+        // a height resize from the nested window must move the *outer*
+        // stacked split's slot — the whole subtree grows (W1-3).
+        cmd(&mut r, &rt, &mut d, v, "split", &[]);
+        cmd(&mut r, &rt, &mut d, v, "vsplit", &[]);
+        drain_layouts(&rt);
+        cmd(&mut r, &rt, &mut d, v, "resize-window", &["height", "0.1"]);
+        let (_c, _f, windows) = last_layout(&rt);
+        for w in &windows {
+            if (w.fw - 1.0).abs() < 1e-9 {
+                assert!((w.fh - 0.4).abs() < 1e-9, "outer sibling shrinks: {}", w.fh);
+            } else {
+                assert!((w.fh - 0.6).abs() < 1e-9, "nested pair grows: {}", w.fh);
+                assert!((w.fw - 0.5).abs() < 1e-9, "nested widths untouched");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn close_gives_space_back_proportionally() {
+        let (rt, mut d, mut r, v) = setup();
+        cmd(&mut r, &rt, &mut d, v, "split", &[]);
+        cmd(&mut r, &rt, &mut d, v, "split", &[]);
+        drain_layouts(&rt);
+        // Closing the focused 0.25 window: the 0.25/0.5 survivors renormalize
+        // to 1/3 and 2/3 (W1-2's proportional give-back).
+        cmd(&mut r, &rt, &mut d, v, "close-window", &[]);
+        let (_c, _f, windows) = last_layout(&rt);
+        let mut shares: Vec<f64> = windows.iter().map(|w| w.fh).collect();
+        shares.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert!((shares[0] - 1.0 / 3.0).abs() < 1e-9, "shares {shares:?}");
+        assert!((shares[1] - 2.0 / 3.0).abs() < 1e-9, "shares {shares:?}");
+    }
+
+    #[tokio::test]
+    async fn layout_save_returns_a_plain_table() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("layout_prep", function(ctx)
+                 ctx.buffer:set_file_path("/w1/a.txt")
+               end)
+               iota.command.define("layout_save", function(ctx)
+                 SAVED = iota.window.save(ctx)
+               end)"#,
+        );
+        cmd(&mut r, &rt, &mut d, v, "layout_prep", &[]);
+        cmd(&mut r, &rt, &mut d, v, "split", &[]);
+        cmd(&mut r, &rt, &mut d, v, "layout_save", &[]);
+        assert_eq!(rt.eval::<String>("return SAVED.dir").unwrap(), "h");
+        assert_eq!(rt.eval::<usize>("return #SAVED.children").unwrap(), 2);
+        // Both leaves carry the path, the focused (new, first) one the flag,
+        // and no userdata leaks into the snapshot.
+        assert_eq!(
+            rt.eval::<String>("return SAVED.children[1].path").unwrap(),
+            "/w1/a.txt"
+        );
+        assert!(
+            rt.eval::<bool>("return SAVED.children[1].focused == true")
+                .unwrap()
+        );
+        assert!(
+            rt.eval::<bool>("return SAVED.children[2].focused == nil")
+                .unwrap()
+        );
+        assert!(
+            rt.eval::<bool>("return SAVED.children[1].view == nil")
+                .unwrap(),
+            "snapshots must not carry view handles"
+        );
+        assert!(
+            rt.eval::<bool>("return SAVED.weights[1] == SAVED.weights[2]")
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn layout_restore_round_trips_shares_and_buffers() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("layout_prep", function(ctx)
+                 ctx.buffer:set_file_path("/w1/a.txt")
+               end)
+               iota.command.define("layout_save", function(ctx)
+                 SAVED = iota.window.save(ctx)
+               end)
+               iota.command.define("layout_restore", function(ctx)
+                 UNRESOLVED = iota.window.restore(ctx, SAVED)
+               end)"#,
+        );
+        cmd(&mut r, &rt, &mut d, v, "layout_prep", &[]);
+        cmd(&mut r, &rt, &mut d, v, "split", &[]);
+        cmd(&mut r, &rt, &mut d, v, "resize-window", &["height", "0.1"]);
+        cmd(&mut r, &rt, &mut d, v, "layout_save", &[]);
+        cmd(&mut r, &rt, &mut d, v, "close-window", &[]);
+        drain_layouts(&rt);
+
+        cmd(&mut r, &rt, &mut d, v, "layout_restore", &[]);
+        let (_c, focused, windows) = last_layout(&rt);
+        assert_eq!(windows.len(), 2);
+        assert_eq!(rt.eval::<usize>("return #UNRESOLVED").unwrap(), 0);
+        // Shares survive the round trip; every window resolved to the pathed
+        // buffer; focus landed on the flagged (0.6) leaf.
+        for w in &windows {
+            let expect = if w.view == focused { 0.6 } else { 0.4 };
+            assert!((w.fh - expect).abs() < 1e-9, "share {}", w.fh);
+            assert_eq!(buffer_path(&rt, w.view).as_deref(), Some("/w1/a.txt"));
+        }
+    }
+
+    #[tokio::test]
+    async fn layout_restore_gives_unknown_paths_a_scratch() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("layout_restore", function(ctx)
+                 UNRESOLVED = iota.window.restore(ctx, {
+                   dir = "v",
+                   weights = { 1, 3 },
+                   children = {
+                     { path = "/nope/missing.txt" },
+                     { focused = true },
+                   },
+                 })
+               end)"#,
+        );
+        cmd(&mut r, &rt, &mut d, v, "layout_restore", &[]);
+        let (_c, focused, windows) = last_layout(&rt);
+        assert_eq!(windows.len(), 2);
+        assert_eq!(
+            rt.eval::<Vec<String>>("return UNRESOLVED").unwrap(),
+            vec!["/nope/missing.txt".to_owned()]
+        );
+        for w in &windows {
+            // The unresolved leaf's placeholder is a pathless scratch — no
+            // stamped path that a first save would truncate onto disk (W1-4).
+            assert_eq!(buffer_path(&rt, w.view), None);
+            let expect = if w.view == focused { 0.75 } else { 0.25 };
+            assert!((w.fw - expect).abs() < 1e-9, "share {}", w.fw);
+        }
+    }
+
+    #[tokio::test]
+    async fn iota_buffers_enumerates_open_buffers() {
+        let (rt, _d, _r, _v) = setup();
+        let before: usize = rt.eval("return #iota.buffers()").unwrap();
+        rt.exec(r#"B = iota.create_buffer("x"); B:set_file_path("/w1/b.txt")"#)
+            .unwrap();
+        assert_eq!(
+            rt.eval::<usize>("return #iota.buffers()").unwrap(),
+            before + 1
+        );
+        let found: bool = rt
+            .eval(
+                r#"for _, b in ipairs(iota.buffers()) do
+                     if b:file_path() == "/w1/b.txt" then return true end
+                   end
+                   return false"#,
+            )
+            .unwrap();
+        assert!(found, "enumeration must expose the pathed buffer");
+    }
+
     #[tokio::test]
     async fn ctrl_g_mid_chord_aborts_the_chord_only_then_cancels() {
         // CG1-1's progressive quit, pinned at the router: a C-g arriving while

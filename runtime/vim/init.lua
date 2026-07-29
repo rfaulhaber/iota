@@ -1098,6 +1098,12 @@ iota.state.define("normal", {
       ["v"] = { run = function(ctx) iota.window.split(ctx, "v") end },
       ["w"] = { run = function(ctx) iota.window.focus_next(ctx) end },
       ["q"] = { run = function(ctx) iota.window.close(ctx) end },
+      -- Grow/shrink (W1-6) over the neutral resize primitive, fixed 0.05
+      -- steps; counts (`3 C-w +`) are Phase 10 vim-parser work.
+      ["+"] = { run = function(ctx) iota.window.resize(ctx, "height", 0.05) end },
+      ["-"] = { run = function(ctx) iota.window.resize(ctx, "height", -0.05) end },
+      [">"] = { run = function(ctx) iota.window.resize(ctx, "width", 0.05) end },
+      ["<"] = { run = function(ctx) iota.window.resize(ctx, "width", -0.05) end },
     },
     -- Ex command line (§9.7): `:` is vim policy over the neutral command-line
     -- state; the prompt prefix and ex-command vocabulary are this package's.

@@ -76,6 +76,16 @@ impl UserData for ViewHandle {
             })
         });
 
+        // The view's buffer as a handle (W1-5). Rust owns the view→buffer
+        // mapping, so layout save reads it live instead of caching a pairing
+        // in Lua that could rot if views are ever re-pointed.
+        methods.add_method("buffer", |lua, this, ()| {
+            Self::with_editor(lua, |editor| {
+                let view = editor.view(this.id).ok_or_else(view_closed)?;
+                Ok(crate::buffer::BufferHandle::new(view.buffer_id()))
+            })
+        });
+
         methods.add_method("set_state", |lua, this, name: String| {
             // Record the transition for the router to fire `on_exit`/`on_enter`
             // hooks after the command (§4.1) — never synchronously here.

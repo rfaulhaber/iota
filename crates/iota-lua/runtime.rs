@@ -79,6 +79,21 @@ impl LuaRuntime {
             })?,
         )?;
 
+        // `iota.buffers()` (W1-5): the open buffers as an array of handles, in
+        // editor order — the enumeration primitive layout restore resolves
+        // paths against, and the one a user buffer-switcher needs.
+        iota.set(
+            "buffers",
+            lua.create_function(|lua, ()| {
+                let editor = lua
+                    .app_data_ref::<Editor>()
+                    .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+                let handles: Vec<BufferHandle> =
+                    editor.buffer_ids().map(BufferHandle::new).collect();
+                Ok(handles)
+            })?,
+        )?;
+
         // Raw setter behind `iota.state.set_default` (runtime/core/keymap.lua,
         // G5-1): that wrapper validates the state is defined before calling
         // through, so this trusts its argument and just stamps the `Editor`.

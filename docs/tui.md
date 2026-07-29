@@ -39,7 +39,7 @@ freeze. Sliced so each lands with the usual gauntlet:
 | W1-2 | **Split halves the focused window's share; close gives space back proportionally.** Same-axis insert: the new sibling and the old focused child each take half the focused child's former weight — other siblings' absolute shares do not move (vim `:sp` semantics). Axis change: the nested split inherits the focused child's weight slot; its two children start 1/1. Root wrap: 1/1. Close drops the child's weight slot and the survivors renormalize; the single-child collapse keeps the parent's slot weight on the survivor. | Splitting *your* window should cost *you* space, not your neighbours — the least-surprise rule every editor follows. Proportional give-back on close is the simplest stable rule; vim's give-it-to-a-neighbour is policy someone can build on W1-3. |
 | W1-3 | **The resize primitive: `iota.window.resize(ctx, dim, delta)`, clamped.** `dim` is `"width"` or `"height"`; the walk climbs from the focused leaf to the nearest ancestor whose axis divides that dimension (`"v"` divides width, `"h"` divides height) and shifts the focused subtree's share by `delta` — a signed fraction of that ancestor's extent — taken from (given to) the siblings proportionally. Every child keeps a floor share of 0.05; the shift clamps rather than raising. No dividing ancestor (sole window along that axis) → no-op returning `false`; `true` when the layout changed. Bad `dim`/`delta` raise (programmer error). | Dimension-relative matches how users think ("taller", "wider") and how vim's `C-w +`/`C-w >` behave — the nearest-dividing-ancestor walk is exactly vim's rule that growing a nested window grows its whole subtree slot. Proportional siblings keep the operation local and order-independent. The floor keeps every window renderable (a zero-cell rect draws nothing and traps focus). |
 | W1-4 | **Save/restore are plain-table snapshots, resolved against open buffers; restore does no IO.** `iota.window.save(ctx)` returns a deep plain copy: internal `{ dir, weights, children }`, leaf `{ path = <string?>, focused = true? }` — no userdata, so the table survives serialization and editing. `iota.window.restore(ctx, layout)` rebuilds the tree: each leaf's `path` resolves against already-open buffers (W1-5 + `buffer:file_path()`); an unresolved or path-less leaf gets a **fresh empty scratch buffer with no path stamped**, and restore returns the array of unresolved paths so caller policy can load them. New views inherit `ctx.view:state()` (the G-3 as-built rule); focus lands on the first `focused = true` leaf, else the first leaf; one emit at the end; replaced views leave via the G3-4 visibility diff. Malformed tables raise. | Tables are the interface the ruling asked for: users can stash them in globals, write them to disk, or generate them — the editor does not pick a persistence format. Restore staying synchronous keeps it usable anywhere (no demotion mid-rebuild); loading is composable *around* it. Never stamping a path on an empty placeholder is the data-loss rule: a pathed empty buffer's first save would truncate the real file. |
-| W1-5 | **One new engine surface: `iota.buffers()`.** Returns the open buffers as an array of handles, in editor order. | The G3-2 `open_view` precedent: the smallest neutral mechanism that unblocks pure-Lua policy. Restore needs path→buffer resolution; a user buffer-switcher needs the same enumeration — one primitive serves both. Everything else in W-1 is `window.lua`. |
+| W1-5 | **Two small engine surfaces: `iota.buffers()` and `view:buffer()`.** `iota.buffers()` returns the open buffers as an array of handles, in editor order; `view:buffer()` returns the buffer a view shows. | The G3-2 `open_view` precedent: the smallest neutral mechanism that unblocks pure-Lua policy. Restore needs path→buffer resolution (and a user buffer-switcher needs the same enumeration); save needs leaf-view→path, and reading the view→buffer mapping live from Rust beats caching a pairing in Lua that would rot if views are ever re-pointed. Everything else in W-1 is `window.lua`. |
 | W1-6 | **Commands and bindings: a neutral `resize-window`; vim grow/shrink chords; save/restore stay API-only.** `resize-window <width\|height> <delta>` parses its string args and messages on nonsense (user input, not programmer error). vim binds `C-w +`/`C-w -` (height ±0.05) and `C-w >`/`C-w <` (width ±0.05). Layout tables cannot ride command-line args, so `save`/`restore` ship as API only. cua/emacs stay unbound (the G3-7 rationale, unchanged). | Mechanism/policy split: the command exists so any paradigm's command line can drive resize; the vim chords are the classic spelling and double as proof the primitive suffices for user-built interactive resize. The remaining known issue shrinks to mouse-drag polish. |
 
 ### Tests
@@ -71,6 +71,24 @@ grows the top window.
   format is user policy.
 - Counts on the vim resize chords (`3 C-w +`); Phase 10 vim-parser work.
 - vim's give-space-to-neighbour close semantics (buildable over W1-3).
+
+### As-built (2026-07-29)
+
+Landed as designed the same day; one amendment folded into W1-5 — a second
+engine surface, `view:buffer()`, because save needs leaf-view→path and
+reading the view→buffer mapping live from Rust beats caching a pairing in
+Lua that would rot if views are ever re-pointed. Everything else is
+`window.lua`: weights materialize lazily (`weights_of`), resize writes
+normalized shares back so repeated resizes never drift, restore collapses
+degenerate single-child splits on the way in. 11 new tests (885 total):
+the §Tests keymap-harness set, `iota.buffers()` enumeration, and the
+server-level cell pin — 0.6/0.4 of a 24-row area → 14/10 rows through
+unchanged G3-3 math (zero wire changes, corpus untouched at 33 pins).
+Live smoke (debug client): `layout_demo` — split → resize → save → close
+→ restore → re-save — statused "roundtrip ok: 0.60/0.40"; `resize-window`
+along an undivided axis messaged the no-op. The vim `C-w +/-/</>`  chords
+ship; mouse-drag separator resize remains the shipped known issue, now
+one gesture handler away from the primitive.
 
 ## Slice G-5: dogfooding + the freeze checkpoint
 

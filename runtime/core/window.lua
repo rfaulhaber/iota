@@ -13,10 +13,11 @@
 --
 -- The tree is nodes of two shapes:
 --   leaf     = { view = <ViewHandle> }
---   internal = { dir = "h"|"v", children = { <node>, ... } }
+--   internal = { dir = "h"|"v", children = { <node>, ... }, weights = { <n>, ... } }
 -- `dir` "h" stacks children (divides height); "v" places them side by side
--- (divides width). v1 is even splits only — each level divides its axis equally,
--- no ratios and no interactive resize.
+-- (divides width). `weights` parallels `children` (W1-1): child i's share of
+-- the parent's axis is weights[i] / sum. An absent array means all-1s — the
+-- even split every tree starts with.
 
 iota.window = iota.window or {}  -- `__emit` is installed in Rust (ui::install)
 
@@ -51,25 +52,39 @@ local function find_parent(root, node)
   return nil
 end
 
--- Walk the tree, dividing each node's rect evenly along its axis, appending one
--- `{ view, fx, fy, fw, fh }` window per leaf. Fractions of the drawable area in
--- 0..1 (G3-1): the server multiplies them by the client's cell size.
+-- A node's weights, materialized to parallel `children` (all-1s when absent)
+-- so mutations can index them without nil checks.
+local function weights_of(node)
+  local w = node.weights
+  if not w then
+    w = {}
+    for i = 1, #node.children do w[i] = 1 end
+    node.weights = w
+  end
+  return w
+end
+
+-- Walk the tree, dividing each node's rect along its axis by normalized
+-- weights (W1-1), appending one `{ view, fx, fy, fw, fh }` window per leaf.
+-- Fractions of the drawable area in 0..1 (G3-1): the server multiplies them
+-- by the client's cell size.
 local function layout_windows(node, fx, fy, fw, fh, out)
   if is_leaf(node) then
     out[#out + 1] = { view = node.view, fx = fx, fy = fy, fw = fw, fh = fh }
     return out
   end
-  local n = #node.children
-  if node.dir == "v" then
-    local w = fw / n
-    for i, child in ipairs(node.children) do
-      layout_windows(child, fx + (i - 1) * w, fy, w, fh, out)
+  local weights = node.weights
+  local total = 0
+  for i = 1, #node.children do total = total + (weights and weights[i] or 1) end
+  local at = 0
+  for i, child in ipairs(node.children) do
+    local share = (weights and weights[i] or 1) / total
+    if node.dir == "v" then
+      layout_windows(child, fx + at * fw, fy, share * fw, fh, out)
+    else
+      layout_windows(child, fx, fy + at * fh, fw, share * fh, out)
     end
-  else
-    local h = fh / n
-    for i, child in ipairs(node.children) do
-      layout_windows(child, fx, fy + (i - 1) * h, fw, h, out)
-    end
+    at = at + share
   end
   return out
 end
@@ -109,12 +124,19 @@ function iota.window.split(ctx, dir, buffer)
   if not parent then
     -- The focused leaf is the whole tree: wrap it and the newcomer in a fresh
     -- split. New window first, so it lands above (`h`) / left (`v`) like vim.
-    t.root = { dir = dir, children = { leaf, t.focus } }
+    t.root = { dir = dir, children = { leaf, t.focus }, weights = { 1, 1 } }
   elseif parent.dir == dir then
-    table.insert(parent.children, idx, leaf)  -- new sibling just before the old
+    -- New sibling just before the old; the two halve the focused window's
+    -- share (W1-2) so the neighbours' sizes do not move.
+    local weights = weights_of(parent)
+    local half = weights[idx] / 2
+    table.insert(parent.children, idx, leaf)
+    table.insert(weights, idx, half)
+    weights[idx + 1] = half
   else
     -- Axis change: replace the focused leaf with a nested split of the two.
-    parent.children[idx] = { dir = dir, children = { leaf, t.focus } }
+    -- The nested node sits in the focused child's weight slot (W1-2).
+    parent.children[idx] = { dir = dir, children = { leaf, t.focus }, weights = { 1, 1 } }
   end
   t.focus = leaf
   emit(ctx, t)
@@ -158,15 +180,82 @@ function iota.window.close(ctx)
 
   local parent, idx = find_parent(t.root, t.focus)
   table.remove(parent.children, idx)
+  if parent.weights then table.remove(parent.weights, idx) end
+  -- The dropped weight simply leaves the sum: survivors renormalize, so the
+  -- space gives back proportionally (W1-2).
   if #parent.children == 1 then
     -- A split with one child left collapses into that child, in its grandparent
     -- (or as the new root) — no degenerate single-child internal nodes survive.
+    -- The survivor keeps the parent's weight slot (positional in the
+    -- grandparent's array), so the collapsed subtree's share is undisturbed.
     local only = parent.children[1]
     local grand, gidx = find_parent(t.root, parent)
     if grand then grand.children[gidx] = only else t.root = only end
   end
   t.focus = neighbour
   emit(ctx, t)
+end
+
+-- No window's share of its split may drop below this fraction (W1-3): a
+-- zero-cell rect draws nothing and traps focus, so resizing clamps here
+-- rather than raising.
+local FLOOR = 0.05
+
+-- Resize the focused window along `dim` ("width" or "height") by `delta`, a
+-- signed fraction of the nearest enclosing split's extent (W1-3). The walk
+-- climbs to the nearest ancestor whose axis divides that dimension — so
+-- growing a nested window grows its whole subtree slot, vim's rule — and the
+-- space comes from (returns to) the siblings proportionally. Returns whether
+-- the layout changed; false when no split divides `dim`. Bad arguments raise;
+-- user-facing spellings live in the `resize-window` command.
+function iota.window.resize(ctx, dim, delta)
+  assert(dim == "width" or dim == "height", 'resize: dim must be "width" or "height"')
+  assert(type(delta) == "number", "resize: delta must be a number")
+  local t = tree_for(ctx)
+  local want = dim == "width" and "v" or "h"
+  local node = t.focus
+  local parent, idx = find_parent(t.root, node)
+  while parent and parent.dir ~= want do
+    node = parent
+    parent, idx = find_parent(t.root, node)
+  end
+  if not parent then return false end
+
+  local weights = weights_of(parent)
+  local total = 0
+  for _, w in ipairs(weights) do total = total + w end
+  local share = weights[idx] / total
+  local target = share + delta
+  if target < FLOOR then target = FLOOR end
+
+  -- Siblings scale by (1-target)/(1-share) to absorb the shift. When growing,
+  -- the smallest sibling's share must stay above the floor; the shift clamps
+  -- to however much room the siblings actually have.
+  local scale = (1 - target) / (1 - share)
+  if scale < 1 then
+    local min_sibling = math.huge
+    for i, w in ipairs(weights) do
+      if i ~= idx and w / total < min_sibling then min_sibling = w / total end
+    end
+    local floor_scale = math.min(FLOOR / min_sibling, 1)
+    if scale < floor_scale then
+      scale = floor_scale
+      target = 1 - (1 - share) * scale
+    end
+  end
+  if math.abs(target - share) < 1e-9 then return false end
+
+  -- Store normalized shares as the new weights: sums stay 1, so repeated
+  -- resizes never drift the numbers.
+  for i = 1, #weights do
+    if i == idx then
+      weights[i] = target
+    else
+      weights[i] = (weights[i] / total) * scale
+    end
+  end
+  emit(ctx, t)
+  return true
 end
 
 -- Focus the next window in tree order, wrapping around.
@@ -180,6 +269,86 @@ function iota.window.focus_next(ctx)
     end
   end
   emit(ctx, t)
+end
+
+-- Snapshot helper for `save` (W1-4): internal nodes as `{ dir, weights,
+-- children }`, leaves as `{ path, focused }` — no userdata, so the result can
+-- be held in a variable, edited, serialized by caller policy, or fed back to
+-- `restore`. `path` is nil for pathless buffers.
+local function snapshot(node, focus)
+  if is_leaf(node) then
+    local out = { path = node.view:buffer():file_path() }
+    if node == focus then out.focused = true end
+    return out
+  end
+  local weights = weights_of(node)
+  local children, ws = {}, {}
+  for i, child in ipairs(node.children) do
+    children[i] = snapshot(child, focus)
+    ws[i] = weights[i]
+  end
+  return { dir = node.dir, children = children, weights = ws }
+end
+
+-- This client's layout as a plain table (W1-4).
+function iota.window.save(ctx)
+  local t = tree_for(ctx)
+  return snapshot(t.root, t.focus)
+end
+
+-- Rebuild this client's layout from a `save`-shaped table (W1-4). Leaf paths
+-- resolve against already-open buffers; an unresolved or path-less leaf gets
+-- a fresh empty scratch buffer — never a stamped path, which would make its
+-- first save truncate the real file — and the unresolved paths are returned
+-- so caller policy can load them (restore itself does no IO). New views
+-- inherit the acting view's state (the G-3 rule); focus lands on the first
+-- `focused` leaf, else the first leaf. Replaced views leave via the server's
+-- visibility diff (G3-4). Malformed tables raise.
+function iota.window.restore(ctx, layout)
+  assert(type(layout) == "table", "restore: layout must be a table")
+  local by_path = {}
+  for _, buf in ipairs(iota.buffers()) do
+    local p = buf:file_path()
+    if p and not by_path[p] then by_path[p] = buf end
+  end
+  local state = ctx.view:state()
+  local unresolved, focus = {}, nil
+
+  local function build(node)
+    assert(type(node) == "table", "restore: every node must be a table")
+    if node.dir == nil then
+      local buffer = node.path and by_path[node.path]
+      if node.path and not buffer then unresolved[#unresolved + 1] = node.path end
+      local view = iota.open_view(buffer or iota.create_buffer())
+      view:set_state(state)
+      local leaf = { view = view }
+      if node.focused and not focus then focus = leaf end
+      return leaf
+    end
+    assert(node.dir == "h" or node.dir == "v", 'restore: dir must be "h" or "v"')
+    assert(type(node.children) == "table" and #node.children >= 1,
+      "restore: children must be a non-empty array")
+    if #node.children == 1 then
+      -- A degenerate single-child split collapses on the way in, keeping the
+      -- close rule's invariant that no such node exists in a live tree.
+      return build(node.children[1])
+    end
+    local children, weights = {}, {}
+    for i, child in ipairs(node.children) do
+      children[i] = build(child)
+      local w = (node.weights and node.weights[i]) or 1
+      assert(type(w) == "number" and w > 0, "restore: weights must be positive numbers")
+      weights[i] = w
+    end
+    return { dir = node.dir, children = children, weights = weights }
+  end
+
+  local root = build(layout)
+  local t = tree_for(ctx)
+  t.root = root
+  t.focus = focus or collect_leaves(root)[1]
+  emit(ctx, t)
+  return unresolved
 end
 
 -- Click-to-caret (G4-4). The server resolves the wire `view` from the mouse
@@ -226,3 +395,17 @@ iota.command.define("vsplit", function(ctx) iota.window.split(ctx, "v") end)
 iota.command.define("close-window", function(ctx) iota.window.close(ctx) end)
 iota.command.define("focus-next", function(ctx) iota.window.focus_next(ctx) end)
 iota.command.define("mouse-click", iota.window.mouse_click)
+-- `resize-window width|height <delta>` (W1-6): the command-line spelling of
+-- the resize primitive. Args are user input, so nonsense messages rather
+-- than raising.
+iota.command.define("resize-window", function(ctx)
+  local dim = ctx.args and ctx.args[1]
+  local delta = tonumber(ctx.args and ctx.args[2])
+  if (dim ~= "width" and dim ~= "height") or not delta then
+    iota.message("usage: resize-window width|height <delta>")
+    return
+  end
+  if not iota.window.resize(ctx, dim, delta) then
+    iota.message("cannot resize: no split along " .. dim)
+  end
+end)
