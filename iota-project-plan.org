@@ -1397,7 +1397,7 @@ phase. *Phase closed 2026-07-14.*
 Usable editor with syntax highlighting, structural navigation, and search.
 No LSP/completion. Brave early adopters welcome.
 
-* Alpha Checkpoint Review (opened 2026-07-14) [4/8]
+* Alpha Checkpoint Review (opened 2026-07-14) [8/8]
 
 Phase 7 closed 2026-07-14; the ALPHA gate above ("usable editor with
 syntax highlighting, structural navigation, and search — no
@@ -1494,7 +1494,7 @@ permissive split for =runtime/=. Landed in commit =30cd608=: =LICENSE=
 nine packages, a CI license-metadata check beside the boundary check,
 and the =CLAUDE.md= decision-log row.
 
-** TODO AC-4: Publication mechanics [1/5]
+** DONE AC-4: Publication mechanics [1/5]
 All post-AC-1. Facts on the ground: origin is
 =codeberg.org/ryf/iota=; =.github/workflows/= already carries =ci.yml=
 (fmt, clippy, tests, and the Rule-2 boundary check) plus =mirror.yml= —
@@ -1512,6 +1512,7 @@ below.)/
   =CONTRIBUTING.md= with =CLAUDE.md= kept as the agent shim? Same call
   for this plan file (proposed: publish it — honest status lists build
   trust).
+  - [ ] Decision (2026-07-29): CLAUDE.md will remain the agent shim and should only apply to agents. We'll create an ARCHITECTURE.md + CONTRIBUTING.md.
 - [ ] README rewrite — mandatory; it is six phases stale. The
   positioning policy applies: iota on its own terms, no "Emacs
   successor" framing.
@@ -1552,7 +1553,7 @@ below.)/
   defensible for "brave early adopters."
   - Pre-built binaries (2026-07-28)
 
-** TODO AC-6: Stability promises to early adopters
+** DONE AC-6: Stability promises to early adopters
 
 - Protocol: already frozen at 1.0-beta with =GOLDEN_CORPUS_DIGEST=
   armed — state it publicly; it is a genuine differentiator for a
@@ -1561,21 +1562,25 @@ below.)/
   *will* churn it. The honest promise: "config may break until BETA;
   breaking changes listed per release." Proposed: start a =CHANGELOG=
   at alpha (none exists) — retrofitting one is miserable.
+  - Decision (2026-07-29): we will create a CHANGELOG
 
-** TODO AC-7: Phase 0 leftovers disposition [/]
+** DONE AC-7: Phase 0 leftovers disposition [0/3]
 
 - [ ] =docs/reference-extension.md= — its original purpose (validate an
   API that didn't exist) is moot; the API exists. Proposed: strike the
   *document* deliverable and repurpose as *writing surround as a real
   runtime extension* post-alpha — extension-authoring litmus test,
   demo, and documentation in one.
+  - [ ] Decision (2026-07-29): I agree with this proposal, let's do that
 - [ ] =docs/lua-stdlib-design.md= — the stdlib exists and =DESIGN.md=
   §9 records the conventions. Proposed: strike; fold into Phase 12's
   Lua API reference.
+  - [ ] Decision (2026-07-29): agreed, the Lua API reference will be the canonical reference for iota's Lua API, no superfluous docs needed
 - [ ] =iota.txt= / =iota-features.txt= — absent from the repo; confirm
   gone from the project folder and check off in Phase 0.
+  - [ ] Decision (2026-07-29): intentionally removed
 
-** TODO AC-8: Re-plan Phases 8–12
+** DONE AC-8: Re-plan Phases 8–12
 
 The plan defers sequencing to now ("Re-plan at alpha"). Current order:
 completion → LSP → vim/emacs → workspaces → docs. The real questions:
@@ -1587,11 +1592,14 @@ completion → LSP → vim/emacs → workspaces → docs. The real questions:
   integration forward de-risked it while change was still cheap. LSP is
   the only remaining feature that could *invalidate* architecture
   rather than merely extend it.
+  - Decision (2026-07-29): Let's pull the LSP earlier, the LSP implementation could reveal some pretty heavy design issues
 - *Pull the vim package earlier?* Adoption-wise it is what early
   adopters ask for first, and =runtime/vim= already has a real
   skeleton. Counter-argument from the paradigm-neutrality principle:
   building one package deep before the other risks bending the engine
   toward it.
+  - Decision (2026-07-29): Vim package should be deprioritized before all the other work, but we should still aim to implement it, as attempting to
+    implement it could result in discovering a design / feature gap
 - *What can alpha feedback reorder?* Decide in advance which phases are
   feedback-movable (completion UX, keybinding priorities) and which are
   fixed (the LSP risk checkpoint).
@@ -1599,6 +1607,9 @@ completion → LSP → vim/emacs → workspaces → docs. The real questions:
   (lobsters/HN/r/rust) — really a decision about issue-triage bandwidth
   during Phases 8–9. The plan's standing rule applies either way:
   milestones, not dates.
+  - Decision (2026-07-29): I'll make this decision independently of the work we do here. I will likely soft-launch when I feel
+    comfortable doing so, probably after some time of daily driving, and then make an announcement when I feel that that is solid
+    enough
 
 * Post-Core Phases
 (Sequencing below is intent, not schedule. Re-plan at alpha.)
