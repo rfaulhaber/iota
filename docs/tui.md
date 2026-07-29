@@ -18,6 +18,59 @@ freeze. Sliced so each lands with the usual gauntlet:
 | **G-3** | Splits & windows: Lua window-management policy, a real multi-window `Layout`, per-window renders + delta routing, TUI multi-window painting, focus navigation. Needs its own design section before code. |
 | **G-4** | Input/render polish: bracketed paste → `TextInput`, wide-grapheme cursor columns, the TUI modal prompt (F-5 deferral), mouse click-to-caret, line numbers + `~` past-EOF markers, timed message clear. |
 | **G-5** | Dogfooding fixes + the freeze checkpoint: keyrepeat latency vs the §6.5 budget (dispatch contingencies decision), arm the golden corpus, declare protocol 1.0-beta, decide the debug client's fate (likely kept as the scriptable protocol harness). |
+| **W-1 (post-freeze)** | Window scripting tools (the AC-2 disposition of the G-3 gaps): ratio splits, a resize primitive, layout save/restore as plain Lua tables, `iota.buffers()`. Zero wire changes. |
+
+## Slice W-1: window scripting tools
+
+> Drafted 2026-07-29 for the alpha checkpoint. The AC-2 disposition of the
+> G-3 gaps (2026-07-28): interactive resize and layout persistence stay a
+> documented known issue for alpha, *"but users should have the tools to do
+> this themselves."* W-1 is those tools. The polished experience —
+> mouse-drag on separators, persisted sessions — remains user-composable
+> policy, not engine work. Zero wire changes: ratios only change the
+> fractions `UiEffect::Layout` already carries; the golden corpus must not
+> move.
+
+### Decisions
+
+| # | Decision | Rationale |
+|---|----------|-----------|
+| W1-1 | **Weights live on internal nodes, parallel to `children`; the layout walk normalizes.** `internal = { dir, children, weights }`, each weight a positive number; a child's share of the parent's axis is `weights[i] / sum`. An absent `weights` array means all-1s. | A weight only means anything relative to its siblings, so it belongs to the parent's division, not the child — leaves stay `{ view }`, and save/restore serializes weights with the structure they describe. All-1s default keeps every existing tree valid and even splits the unconfigured behavior. |
+| W1-2 | **Split halves the focused window's share; close gives space back proportionally.** Same-axis insert: the new sibling and the old focused child each take half the focused child's former weight — other siblings' absolute shares do not move (vim `:sp` semantics). Axis change: the nested split inherits the focused child's weight slot; its two children start 1/1. Root wrap: 1/1. Close drops the child's weight slot and the survivors renormalize; the single-child collapse keeps the parent's slot weight on the survivor. | Splitting *your* window should cost *you* space, not your neighbours — the least-surprise rule every editor follows. Proportional give-back on close is the simplest stable rule; vim's give-it-to-a-neighbour is policy someone can build on W1-3. |
+| W1-3 | **The resize primitive: `iota.window.resize(ctx, dim, delta)`, clamped.** `dim` is `"width"` or `"height"`; the walk climbs from the focused leaf to the nearest ancestor whose axis divides that dimension (`"v"` divides width, `"h"` divides height) and shifts the focused subtree's share by `delta` — a signed fraction of that ancestor's extent — taken from (given to) the siblings proportionally. Every child keeps a floor share of 0.05; the shift clamps rather than raising. No dividing ancestor (sole window along that axis) → no-op returning `false`; `true` when the layout changed. Bad `dim`/`delta` raise (programmer error). | Dimension-relative matches how users think ("taller", "wider") and how vim's `C-w +`/`C-w >` behave — the nearest-dividing-ancestor walk is exactly vim's rule that growing a nested window grows its whole subtree slot. Proportional siblings keep the operation local and order-independent. The floor keeps every window renderable (a zero-cell rect draws nothing and traps focus). |
+| W1-4 | **Save/restore are plain-table snapshots, resolved against open buffers; restore does no IO.** `iota.window.save(ctx)` returns a deep plain copy: internal `{ dir, weights, children }`, leaf `{ path = <string?>, focused = true? }` — no userdata, so the table survives serialization and editing. `iota.window.restore(ctx, layout)` rebuilds the tree: each leaf's `path` resolves against already-open buffers (W1-5 + `buffer:file_path()`); an unresolved or path-less leaf gets a **fresh empty scratch buffer with no path stamped**, and restore returns the array of unresolved paths so caller policy can load them. New views inherit `ctx.view:state()` (the G-3 as-built rule); focus lands on the first `focused = true` leaf, else the first leaf; one emit at the end; replaced views leave via the G3-4 visibility diff. Malformed tables raise. | Tables are the interface the ruling asked for: users can stash them in globals, write them to disk, or generate them — the editor does not pick a persistence format. Restore staying synchronous keeps it usable anywhere (no demotion mid-rebuild); loading is composable *around* it. Never stamping a path on an empty placeholder is the data-loss rule: a pathed empty buffer's first save would truncate the real file. |
+| W1-5 | **One new engine surface: `iota.buffers()`.** Returns the open buffers as an array of handles, in editor order. | The G3-2 `open_view` precedent: the smallest neutral mechanism that unblocks pure-Lua policy. Restore needs path→buffer resolution; a user buffer-switcher needs the same enumeration — one primitive serves both. Everything else in W-1 is `window.lua`. |
+| W1-6 | **Commands and bindings: a neutral `resize-window`; vim grow/shrink chords; save/restore stay API-only.** `resize-window <width\|height> <delta>` parses its string args and messages on nonsense (user input, not programmer error). vim binds `C-w +`/`C-w -` (height ±0.05) and `C-w >`/`C-w <` (width ±0.05). Layout tables cannot ride command-line args, so `save`/`restore` ship as API only. cua/emacs stay unbound (the G3-7 rationale, unchanged). | Mechanism/policy split: the command exists so any paradigm's command line can drive resize; the vim chords are the classic spelling and double as proof the primitive suffices for user-built interactive resize. The remaining known issue shrinks to mouse-drag polish. |
+
+### Tests
+
+iota-lua (keymap harness, `last_layout`): resize shifts a two-window split
+to 0.55/0.45 and returns `true`; resize with no dividing ancestor returns
+`false` and emits nothing; the clamp floor holds under repeated shrinks;
+split halves only the focused share in a three-window row (siblings'
+fractions unchanged); a nested resize moves the correct ancestor slot
+(width resize inside an `h`-split climbs to the `v` ancestor); close
+renormalizes survivors; save returns a userdata-free table carrying `dir`
+/ `weights` / `path` / `focused`; save→restore round-trips to identical
+fractions; restore resolves a pathed buffer, gives an unknown path a fresh
+scratch (returned in the unresolved list, no path stamped) and focuses the
+flagged leaf. `iota.buffers()` enumerates created buffers with working
+`file_path()`. iota-server: `:cmd split` + `:cmd resize-window height
+0.1` yields a `LayoutUpdate` whose cell rects reflect the new shares;
+golden corpus untouched at 33 pins. Live smoke (debug client): a config
+command that saves the layout to a global, mutates the tree, restores,
+and statuses the fraction match; TUI vim smoke: `:sp`, `C-w +` visibly
+grows the top window.
+
+### Not in this slice
+
+- Mouse-drag separator resize (the shipped known issue: a TUI gesture that
+  would drive W1-3).
+- Cursor/scroll capture in saved layouts — views rebuild fresh.
+- Layout persistence to disk: the table is the interface; serialization
+  format is user policy.
+- Counts on the vim resize chords (`3 C-w +`); Phase 10 vim-parser work.
+- vim's give-space-to-neighbour close semantics (buildable over W1-3).
 
 ## Slice G-5: dogfooding + the freeze checkpoint
 
