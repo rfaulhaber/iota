@@ -1143,6 +1143,12 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     AC-4 canonical home ruled (GitHub-canonical); the AC-2 blocker
     (item 58) cleared — nothing on the alpha critical path remains
     but the open rulings.
+    Progress 2026-07-29 (later, =0e93cfb=): AC-4/6/7/8 ruled — *all
+    eight ACs decided, review cookie [8/8]*. What remains before the
+    tag is execution, not decisions: README rewrite,
+    =ARCHITECTURE.md= + =CONTRIBUTING.md= split (AC-4), =CHANGELOG=
+    (AC-6), secrets scan over the history, dogfooding, then tag
+    =v0.1.0= / flip public / announce (timing Ryan's own, AC-8).
 58. DONE (opened 2026-07-28, closed 2026-07-29): *global C-g cancel*
     (slice CG) — the sole AC-2 alpha blocker; the standing AL-1 gap.
     CG-1 (2026-07-28, =5abcbf0=): design as =docs/async-loop.md= §9,
@@ -1156,6 +1162,30 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     33 pins, live smoke =:cmd nap= + =:bench 1 C-g= → "Quit — cancelled
     1" with no late wake, scratch p50 unchanged (~38 µs). *The alpha
     blocker is cleared.*
+59. DONE (opened and closed 2026-07-29): *window scripting tools*
+    (slice W-1) — the AC-2 disposition of the G-3 gaps ("users should
+    have the tools to do this themselves"). Design =c14b018=
+    (=docs/tui.md= §W-1, decisions W1-1..W1-6), implementation
+    =951e6c1=: split-tree weights (ratio splits; split halves the
+    focused share, close gives back proportionally), the
+    =iota.window.resize= primitive (nearest-dividing-ancestor walk,
+    0.05 floor clamp) + neutral =resize-window= command + vim
+    =C-w +/-/</>= chords, =save=/=restore= as plain no-IO Lua tables
+    (unresolved leaves get a pathless scratch — never a stamped path),
+    engine surfaces =iota.buffers()= and =view:buffer()= (W1-5,
+    amended as-built). Zero wire changes, corpus untouched; 885
+    workspace tests (11 new incl. the 0.6/0.4 → 14/10-row server cell
+    pin); live smoke "roundtrip ok: 0.60/0.40". Interactive polish
+    beyond this — mouse-drag separators — is the shipped known issue.
+60. DONE (2026-07-29): *KNOWN-ISSUES.md seeded* — the AC-2 follow-on
+    (items 2–3). Correction en route: AC-2 item 3's text ("fences
+    degrade to block styling") predated TS-7 landing (item 48,
+    2026-07-10) — fences highlight for real. The *actual* injection
+    residue shipped as the known issue: navigation/text
+    objects/indent read the root tree only inside a layer (TS7-7),
+    and fences in unbundled languages stay unstyled (TS7-2's silent
+    skip). Plus mouse-drag window resize (the W-1 primitive exists;
+    the TUI gesture does not).
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
