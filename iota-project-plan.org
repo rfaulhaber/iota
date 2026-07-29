@@ -1186,6 +1186,24 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     and fences in unbundled languages stay unstyled (TS7-2's silent
     skip). Plus mouse-drag window resize (the W-1 primitive exists;
     the TUI gesture does not).
+61. DONE (2026-07-29): *publication docs* — the AC-4/AC-6 execution
+    items. =CHANGELOG.md= seeded: the AC-6 stability promise up top
+    (protocol frozen; Lua surface may break until BETA, every break
+    listed) plus the =[0.1.0]= alpha section written now rather than
+    retrofitted. =ARCHITECTURE.md= + =CONTRIBUTING.md= created per
+    the AC-4 ruling — CLAUDE.md is agent-only orientation from here
+    (its document map says so and registers the public docs; the
+    struck AC-7 doc rows updated). =README.md= rewritten six phases
+    forward: alpha banner, honest feature matrix ("no emacs package
+    yet" per AC-2 item 6; =:s= deferral stated plainly), the
+    frozen-protocol differentiator public (AC-6), install (source +
+    nix; binaries at tag per AC-5), quick start, config example, no
+    "Emacs successor" framing. AC-4 cookie now [3/5]; still open
+    there: merge =dev= → =main= + the pre-publication secrets scan,
+    and the hygiene box (issue templates, contribution stance,
+    conduct policy). CONTRIBUTING.md ships a default alpha stance —
+    bugs/issues welcome, features start as discussions — for Ryan to
+    adjust with the hygiene ruling.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
@@ -1524,7 +1542,7 @@ permissive split for =runtime/=. Landed in commit =30cd608=: =LICENSE=
 nine packages, a CI license-metadata check beside the boundary check,
 and the =CLAUDE.md= decision-log row.
 
-** DONE AC-4: Publication mechanics [1/5]
+** DONE AC-4: Publication mechanics [3/5]
 All post-AC-1. Facts on the ground: origin is
 =codeberg.org/ryf/iota=; =.github/workflows/= already carries =ci.yml=
 (fmt, clippy, tests, and the Rule-2 boundary check) plus =mirror.yml= —
@@ -1536,16 +1554,24 @@ below.)/
   slice-by-slice history? (Honest, well-written engineering history —
   proposed: keep — but publishing history is irreversible; run a
   secrets scan over it first regardless.)
-- [ ] Which internal docs ship publicly: the README currently points to
+- [X] Which internal docs ship publicly: the README currently points to
   =CLAUDE.md= as the orientation document. Keep an agent-flavored doc as
   the public architecture overview, or split into =ARCHITECTURE.md= +
   =CONTRIBUTING.md= with =CLAUDE.md= kept as the agent shim? Same call
   for this plan file (proposed: publish it — honest status lists build
   trust).
-  - [ ] Decision (2026-07-29): CLAUDE.md will remain the agent shim and should only apply to agents. We'll create an ARCHITECTURE.md + CONTRIBUTING.md.
-- [ ] README rewrite — mandatory; it is six phases stale. The
+  - [X] Decision (2026-07-29): CLAUDE.md will remain the agent shim and should only apply to agents. We'll create an ARCHITECTURE.md + CONTRIBUTING.md.
+  - Executed 2026-07-29 (item 61): both files created; CLAUDE.md's
+    document map marks itself agent-only; the plan file ships (the
+    README links it as "phase history and honest status").
+- [X] README rewrite — mandatory; it is six phases stale. The
   positioning policy applies: iota on its own terms, no "Emacs
   successor" framing.
+  - Executed 2026-07-29 (item 61): rewritten six phases forward —
+    alpha status banner, honest feature matrix (incl. "no emacs
+    package yet", AC-2 item 6), the frozen-protocol differentiator
+    stated publicly (AC-6), install/quick-start/config, links to the
+    new public docs. No successor framing.
 - [X] Canonical public home: codeberg-canonical with GitHub mirror (the
   current shape), or GitHub-canonical? Where do issues live?
   - Decision (2026-07-29): *GitHub-canonical* — repo moved back from

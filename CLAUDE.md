@@ -12,12 +12,17 @@
 
 | Document                            | Role                                                                                                            |
 |-------------------------------------|-----------------------------------------------------------------------------------------------------------------|
-| `CLAUDE.md` (this file)             | Scope, goals, policies, decision log. The orientation document for any agent or contributor.                    |
+| `CLAUDE.md` (this file)             | Scope, goals, policies, decision log. **Agent-only orientation** (AC-4, 2026-07-29): humans get `ARCHITECTURE.md` + `CONTRIBUTING.md`; nothing public may point here. |
 | `DESIGN.md`                         | Detailed technical design: data model, execution pipeline, protocol, two-domain semantics, Lua API conventions. |
 | `iota-project-plan.org`             | Phased implementation path, milestones, risk checkpoints.                                                       |
+| `README.md`                         | Public front door: status, differentiators, install, quick start. Positioning policy applies.                  |
+| `ARCHITECTURE.md`                   | Public architecture overview — the human-facing distillation of this file's technical content.                 |
+| `CONTRIBUTING.md`                   | Public contributor guide: build, gauntlet, lint policy, boundary rules, how changes land.                      |
+| `KNOWN-ISSUES.md`                   | Shipped known-issue list (the AC-2 dispositions).                                                              |
+| `CHANGELOG.md`                      | Per-release changes; Lua-surface breaks called out explicitly until BETA (AC-6).                               |
 | `docs/multiple-cursor-semantics.md` | Cursors × operators × counts × registers × undo × LSP × **views × clients** + degenerate cases. Drafted 2026-06-30; prerequisite for keymap Slice C. |
-| `docs/reference-extension.md`       | (To be written, Phase 0) Speculative surround-style extension validating the Lua API.                           |
-| `docs/lua-stdlib-design.md`         | (To be written, Phase 0) Lua module layout, naming, error conventions. Skeleton in `DESIGN.md` §9.              |
+| `docs/reference-extension.md`       | Struck (AC-7, 2026-07-29): repurposed as a real post-alpha surround extension — no standalone design doc.       |
+| `docs/lua-stdlib-design.md`         | Struck (AC-7, 2026-07-29): folded into the Phase 12 Lua API reference. Conventions live in `DESIGN.md` §9.      |
 | `docs/keymap-state-mode.md`         | Design for the §8 keymap/state/mode resolution layer: data model, pipeline, dispatch integration, phased plan.  |
 | `docs/treesitter.md`                | Tree-sitter integration design: edit stream, sync model, Lua surface, slice plan (expands `DESIGN.md` §12).     |
 | `docs/async-loop.md`                | The async server loop: unified wake sources, per-segment effect attribution, background parsing (expands `DESIGN.md` §4–5). |
