@@ -1524,7 +1524,10 @@ below.)/
 
 - Tag scheme: workspace is =0.1.0=; tag =v0.1.0-alpha=? Cheap decision,
   made once.
-  - The former (2026-07-28)
+  - The former (2026-07-28; clarified 2026-07-29): tag is plain
+    =v0.1.0=, matching the workspace version — no pre-release suffix.
+    The alpha *is* 0.1.0; the next release bumps the version rather
+    than re-tagging the 0.1.0 line.
 - crates.io: proposed *no publication at alpha* — install paths are the
   flake, =nix run=, and =cargo install --git=. Also decouples AC-1 from
   crates.io name availability.
