@@ -36,6 +36,11 @@ pub enum UiEffect {
     /// The editor was asked to stop (P4-19): every session is shut down and the
     /// serve loop returns.
     Shutdown,
+    /// Drop every parked command and orphaned background artifact — the global
+    /// C-g sweep (`docs/async-loop.md` §9). The server runs the sweep at the
+    /// end of the segment's tail, after this segment's parks have landed in
+    /// its ownership bookkeeping (CG1-3).
+    CancelPending,
     /// A view's caret shape is now `shape` (P4-25). Which mode gets which shape
     /// is Lua paradigm policy, so the shape rides as a *string* — `iota-lua`
     /// stays protocol-type-free; the server parses it to a `CursorShape` and
@@ -111,6 +116,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     iota.set(
         "shutdown",
         lua.create_function(|lua, ()| push(lua, UiEffect::Shutdown))?,
+    )?;
+
+    // `iota.cancel_pending()` (§9, CG1-8): the mechanism half of global C-g.
+    // Which key triggers it — and whether anything else does — is Lua policy.
+    iota.set(
+        "cancel_pending",
+        lua.create_function(|lua, ()| push(lua, UiEffect::CancelPending))?,
     )?;
 
     // `iota.cursor_style(view, shape[, blink])` (P4-25). `view` is a view handle

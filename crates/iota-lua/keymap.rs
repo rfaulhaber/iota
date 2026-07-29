@@ -6078,6 +6078,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ctrl_g_mid_chord_aborts_the_chord_only_then_cancels() {
+        // CG1-1's progressive quit, pinned at the router: a C-g arriving while
+        // `C-w` waits for its continuation is consumed as the failed
+        // continuation — the chord dies, no global sweep fires. The next C-g
+        // resolves through the base fallthrough to the `cancel` command and
+        // enqueues the sweep effect.
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+
+        key(&mut r, &rt, &mut d, v, "C-w");
+        assert!(r.has_pending(v));
+        key(&mut r, &rt, &mut d, v, "C-g");
+        assert!(
+            !r.has_pending(v),
+            "the failed continuation must abort the chord"
+        );
+        let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
+        assert!(
+            !effects.contains(&ui::UiEffect::CancelPending),
+            "mid-chord C-g is consumed by the chord, not dispatched: {effects:?}"
+        );
+
+        key(&mut r, &rt, &mut d, v, "C-g");
+        let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
+        assert!(effects.contains(&ui::UiEffect::CancelPending));
+        assert!(effects.contains(&ui::UiEffect::Status("Quit".to_owned())));
+    }
+
+    #[tokio::test]
     async fn timeout_dispatch_carries_the_pending_client() {
         let (rt, mut d, mut r, v) = setup();
         // `g` both runs (recording `ctx.client`) and prefixes `gg`, so a bare `g`

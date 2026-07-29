@@ -971,6 +971,30 @@ mod tests {
         assert!(runtime.eval::<Option<bool>>("RESUMED").unwrap().is_none());
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_all_stops_a_sleeping_job() {
+        let (runtime, mut dispatcher) = setup();
+        runtime
+            .exec(
+                r#"iota.command.define("nap", function()
+                       iota.async.sleep(5)
+                       RESUMED = true
+                   end)"#,
+            )
+            .unwrap();
+
+        demoted(dispatcher.dispatch(runtime.lua(), "nap").unwrap());
+        dispatcher.cancel_all();
+        assert_eq!(dispatcher.parked_count(), 0);
+
+        // Well past the sleep's own deadline: whether the job observed its
+        // cancelled token and exited, or its resumption resolved a dead id and
+        // was discarded, the body after the yield never runs.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        dispatcher.pump(runtime.lua()).unwrap();
+        assert!(runtime.eval::<Option<bool>>("RESUMED").unwrap().is_none());
+    }
+
     // ── AL-1: doorbell, pump_one, demotion reporting ─────────────────
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

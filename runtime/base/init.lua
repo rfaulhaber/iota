@@ -105,6 +105,9 @@ iota.keymap.base["<pageup>"] = { run = function(ctx)
   for _ = 1, ctx.view:viewport().height do ctx.view:move("up") end
 end }
 iota.keymap.base["C-s"]     = { run = "save" }
+-- Global cancel (async-loop.md §9): drop pending background commands. Which
+-- key means "cancel" is package policy (CG1-8); the neutral base picks C-g.
+iota.keymap.base["C-g"]     = { run = "cancel" }
 -- CUA-style undo/redo: paradigm-neutral defaults a package may rebind.
 iota.keymap.base["C-z"]     = { run = function(ctx) ctx.view:undo() end }
 iota.keymap.base["C-y"]     = { run = function(ctx) ctx.view:redo() end }

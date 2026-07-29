@@ -275,8 +275,13 @@ the existing `Scheduler`.
       (opt-in package); `keymap::install` is provably neutral
       (`baseline_default_is_neutral`), the demo binary opts into vim. The Lua
       **selection API** deviation is now **resolved** (C-3a): selection-first
-      (kakoune/helix) verbs are buildable with no Rust patch. Remaining tracked
-      deviation: register/`C-g` must stay Lua-driven.
+      (kakoune/helix) verbs are buildable with no Rust patch. The `C-g` half of
+      the last tracked deviation is **resolved** (2026-07-29, slice CG-2):
+      global cancel landed Lua-driven per the constraint — the key lives in
+      Lua keymaps (base global, commandline/search local), the `cancel`
+      command is core Lua, and Rust owns only the `iota.cancel_pending()`
+      sweep primitive (`docs/async-loop.md` §9). Remaining tracked deviation:
+      registers must stay Lua-driven.
 - [x] The D6 undo-boundary policy (per-command + coalescing + idle) landed
       2026-07-03 as keymap Slice D-2 — see the last D6 checkbox for the
       as-built shape.

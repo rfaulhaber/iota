@@ -407,7 +407,7 @@ divergence tracker's standing constraint applies: C-g stays Lua-driven
 | CG1-5 | **Sweeps evict the provably dead; late completions re-orphan and the next sweep owns them.** `io_effects::clear` grows the eviction AL2-7 promised: retain a `Staged::Write` only while its path is still in `writes_in_flight`; completed-but-uncommitted write metadata (the 8.4 known leak) is dropped. Reads and replace stashes drop unconditionally; a job that stages back after the sweep leaves one bounded orphan for the next sweep (or shutdown clear). | No per-command keying exists and building it buys nothing (CG1-2). The uniform rule — evict now, tolerate re-orphaning, bounded by construction — replaces per-subsystem cleverness. In-flight writes are untouchable by design: their bytes moved into a job that completes regardless (AL2-5's data-loss guarantee). |
 | CG1-6 | **Prompts: a server-side cancel drops the request entry; a client-side C-g during a modal prompt is a *decline*, not a cancel.** No prompt-retract wire message. | The protocol is frozen (G5-6) and this slice makes zero wire changes — the golden corpus must not move. The decline path already exists and resumes the command as `nil` (§8 / `declined_prompt_resumes_nil`); a client presenting a modal prompt owns its local escape hatch. |
 | CG1-7 | **Not cancelled: view scan jobs, background parses, highlight state.** The sweep touches only command-anchored registries. | Scans are keystroke-superseded and leave-cancelled by `search.lua` (S-12: typing is the real cancel signal); a parse's entire cancellation story is the generation check (`syntax_jobs.rs:100` — no await points to observe a token). Neither is a user command; coupling C-g to self-superseding subsystems adds obligations and no user-visible effect. |
-| CG1-8 | **Lua surface: the `iota.cancel_pending()` primitive plus a core `cancel` command; keys are package policy.** Core UI states (commandline, search) gain `<c-g>` beside their existing hardwired `<esc>` local cancels; `runtime/base` binds global `<c-g>` → `cancel`. The command: pending-operator reset (`iota.op.cancel`), `iota.cancel_pending()`, `iota.status("Quit")`. The server appends a count status ("Quit — cancelled N") to the acting connection only when N > 0, overriding the echo. | Mechanism/policy split (the S-11 precedent) and the D-series neutrality constraint: the engine ships a primitive, packages own keys. `<esc>`-beside-`<c-g>` in core states follows the existing `<esc>` precedent rather than extending Rust. The vim package's `C-g` conflict (vim shows file info) is a Phase 10 decision, deliberately not made here. |
+| CG1-8 | **Lua surface: the `iota.cancel_pending()` primitive plus a core `cancel` command; keys are package policy.** Core UI states (commandline, search) gain `C-g` beside their existing hardwired `<esc>` local cancels; `runtime/base` binds global `C-g` → `cancel`. The command: pending-operator reset (`iota.op.cancel`), `iota.cancel_pending()`, `iota.status("Quit")`. The server appends a count status ("Quit — cancelled N") to the acting connection only when N > 0, overriding the echo. | Mechanism/policy split (the S-11 precedent) and the D-series neutrality constraint: the engine ships a primitive, packages own keys. `<esc>`-beside-`C-g` in core states follows the existing `<esc>` precedent rather than extending Rust. The vim package's `C-g` conflict (vim shows file info) is a Phase 10 decision, deliberately not made here. |
 
 ### 9.2 Data flow
 
@@ -416,8 +416,8 @@ C-g (raw key event — wire unchanged)
   InputRouter: chord pending on this view?
     yes → continuation fails, chord aborts        ── existing reset; key consumed
     no  → state keymaps resolve:
-      commandline/search states → local <c-g> = existing local cancel (Lua)
-      otherwise → base global <c-g> → command "cancel"
+      commandline/search states → local C-g = existing local cancel (Lua)
+      otherwise → base global C-g → command "cancel"
 
 command "cancel"                                   [input segment, non-yielding]
   iota.op.cancel(ctx)                              ── pending operator state
@@ -470,3 +470,29 @@ segment tail                                       [main thread]
 - Owner-scoped cancel (the CG1-2 contingency).
 - A prompt-retract protocol message (post-freeze consideration, if ever).
 - Any change to scan/parse cancellation (CG1-7 — owned by supersession).
+
+### 9.5 As-built (2026-07-29, slice CG-2)
+
+Landed as designed — no deviations from the §9.1 table. One notation
+correction: the key token is `C-g` (the router's canonical ctrl form, the
+`C-s`/`C-z` precedent), not the `<c-g>` this section's draft wrote.
+Wiring: `UiEffect::CancelPending` + `iota.cancel_pending()` (`ui.rs`); an
+`EffectOutcome.cancel_pending` flag noted in the effects drain; the sweep
+is `Server::run_cancel_sweep`, called at the very end of `after_segment`
+in the CG1-4 order, with command-bound `pending_requests` entries dropped
+via `retain` (fire-and-forget clipboard acks keep theirs).
+`io_effects::clear` grew the CG1-5 eviction — a `Staged::Write` survives
+only while its path is still in `writes_in_flight`. The core `cancel`
+command lives in `runtime/core/command.lua`; its operator reset is
+guarded (`iota.op.cancel` re-enters `normal`, which the neutral base does
+not define).
+
+§9.3 outcomes: all landed. The CG1-1 chord pin held with zero router
+changes — a mid-chord `C-g` is consumed as the failed continuation, the
+second press cancels. The project-search and replace legs were already
+unit-pinned by their AL slices (`clear_drops_a_live_search_without_firing_
+its_waiter`, `clear_sweeps_entries_and_a_late_stash_is_dropped`); the
+sweep tests cover the wiring above them. Golden corpus untouched at 33
+pins. Live smoke: `:cmd nap` + `:bench 1 C-g` → "Quit — cancelled 1",
+no late "woke"; the cancel round trip measured 382 µs and scratch p50
+37–44 µs across three 500-key runs (the ~38 µs baseline, unchanged).

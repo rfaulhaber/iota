@@ -284,19 +284,25 @@ pub fn drain_writes(lua: &Lua, timeout: Duration) -> bool {
     true
 }
 
-/// Drop every staged *read* (`docs/async-loop.md` AL2-7): a command cancelled
-/// while parked on a read leaks its staged [`LoadedFile`] until this sweep runs.
-/// In-flight writes are left untouched — their payload already moved into the
-/// running job, which completes and clears its own in-flight marker regardless,
-/// so a shutdown [`drain_writes`] still accounts for them. Unused until C-g
-/// cancellation is wired; exercised by a test.
+/// The C-g sweep's IO leg (`docs/async-loop.md` §9, CG1-5): drop every staged
+/// read and stash, and evict any [`Staged::Write`] whose path is no longer in
+/// flight — its write landed but the committing command is gone, so the
+/// metadata would otherwise leak (the §8.4 orphan). A write still in flight is
+/// untouchable by design: its payload already moved into the running job,
+/// which completes and clears its own marker regardless (AL2-5), so a shutdown
+/// [`drain_writes`] still accounts for it; the entry it leaves behind is one
+/// bounded orphan for the next sweep.
 pub fn clear(lua: &Lua) {
     if let Some(staging) = lua.app_data_ref::<IoStaging>() {
-        staging
-            .inner
-            .lock()
-            .entries
-            .retain(|_, staged| matches!(staged, Staged::Write { .. }));
+        let mut inner = staging.inner.lock();
+        let Inner {
+            entries,
+            writes_in_flight,
+            ..
+        } = &mut *inner;
+        entries.retain(
+            |_, staged| matches!(staged, Staged::Write { path, .. } if writes_in_flight.contains(path)),
+        );
     }
 }
 
@@ -380,6 +386,31 @@ mod tests {
         assert!(consume_loaded(&lua, read_token).is_none());
         assert_eq!(pending_writes(&lua), 1);
         assert!(consume_write(&lua, write_token).is_some());
+    }
+
+    #[test]
+    fn clear_evicts_a_landed_but_uncommitted_write() {
+        // §9 CG1-5: the write landed (its in-flight marker cleared) but the
+        // committing command was cancelled — the leftover metadata is the §8.4
+        // orphan and must go, or every cancelled save leaks an entry forever.
+        let lua = lua_with_staging();
+        let token = stage_write(
+            &lua,
+            BufferId::default(),
+            Utf8PathBuf::from("/w"),
+            0,
+            vec![1],
+        )
+        .unwrap()
+        .unwrap();
+        finish_write(&handle(&lua).unwrap(), token, Utf8Path::new("/w"), false);
+
+        clear(&lua);
+
+        assert!(
+            consume_write(&lua, token).is_none(),
+            "landed-but-uncommitted write metadata must be evicted"
+        );
     }
 
     #[test]

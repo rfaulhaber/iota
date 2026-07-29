@@ -126,6 +126,9 @@ iota.state.define("command-line", {
     ["<cr>"]    = { run = function(ctx) submit(ctx) end },
     ["<enter>"] = { run = function(ctx) submit(ctx) end },
     ["<esc>"]   = { run = function(ctx) cancel(ctx) end },
+    -- The C-g convention (§9, CG1-8): in a text-entry state it means the
+    -- state's own local cancel, exactly like <esc> — not the global sweep.
+    ["C-g"]     = { run = function(ctx) cancel(ctx) end },
     ["<bs>"]    = { run = function(ctx) backspace(ctx) end },
     ["<up>"]    = { run = function(ctx) history_prev(ctx) end },
     ["<down>"]  = { run = function(ctx) history_next(ctx) end },

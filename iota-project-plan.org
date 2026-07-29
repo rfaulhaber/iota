@@ -1139,12 +1139,23 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     commit =30cd608=), AC-2 (triage complete; =C-g= cancel is the sole
     blocker), AC-5 (no crates.io at alpha; prebuilt binaries; platform
     test before release) all DONE. Open: AC-4, AC-6, AC-7, AC-8.
-58. IN PROGRESS (opened 2026-07-28): *global C-g cancel* (slice CG) —
-    the sole AC-2 alpha blocker; the standing AL-1 gap. CG-1: design
-    section in =docs/async-loop.md= (drop parked coroutines, flip job
-    tokens, clear =command_owners=, sweep =IoStaging= and
-    =project_search=; primitive vs. binding split per paradigm
-    neutrality). CG-2: implementation + verify gauntlet.
+    Progress 2026-07-29: AC-5 tag ruling clarified (plain =v0.1.0=);
+    AC-4 canonical home ruled (GitHub-canonical); the AC-2 blocker
+    (item 58) cleared — nothing on the alpha critical path remains
+    but the open rulings.
+58. DONE (opened 2026-07-28, closed 2026-07-29): *global C-g cancel*
+    (slice CG) — the sole AC-2 alpha blocker; the standing AL-1 gap.
+    CG-1 (2026-07-28, =5abcbf0=): design as =docs/async-loop.md= §9,
+    decisions CG1-1..CG1-8. CG-2 (2026-07-29): implementation landed
+    as designed — =UiEffect::CancelPending= + =iota.cancel_pending()=,
+    the =run_cancel_sweep= handler at the segment-tail end (CG1-4
+    order), the CG1-5 orphaned-write eviction, core =cancel= command +
+    =C-g= in base and the commandline/search states. Verify gauntlet:
+    874 workspace tests green (7 new, incl. the CG1-2 two-client pin
+    and the CG1-1 chord pin), clippy clean, golden corpus untouched at
+    33 pins, live smoke =:cmd nap= + =:bench 1 C-g= → "Quit — cancelled
+    1" with no late wake, scratch p50 unchanged (~38 µs). *The alpha
+    blocker is cleared.*
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

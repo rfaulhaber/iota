@@ -27,6 +27,20 @@ function iota.command.run(ctx, name, args)
   return fn(ctx)
 end
 
+-- Global cancel (async-loop.md §9, CG1-8): drop whatever is pending — the
+-- view's half-typed operator, then every demoted command and its background
+-- work via the server's C-g sweep. Non-yielding by design: a cancel that
+-- parked would be swept by its own trigger. The operator reset only fires
+-- when one is actually pending: `iota.op.cancel` re-enters the paradigm's
+-- `normal` state, which the neutral base does not define.
+iota.command.define("cancel", function(ctx)
+  if iota.op and iota.op.__pending[ctx.view:id()] then
+    iota.op.cancel(ctx)
+  end
+  iota.cancel_pending()
+  iota.status("Quit")
+end)
+
 iota.async = iota.async or {}
 function iota.async.sleep(ms)
   return coroutine.yield({ __effect = "sleep", ms = ms })

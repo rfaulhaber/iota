@@ -31,6 +31,7 @@ use iota_lua::client_request::{ClientRequestEffect, ClientRequests};
 use iota_lua::command::{CommandId, Dispatcher};
 use iota_lua::keymap::InputRouter;
 use iota_lua::project_search;
+use iota_lua::replace_jobs;
 use iota_lua::runtime::LuaRuntime;
 use iota_lua::scheduler::Scheduler;
 use iota_lua::search_jobs;
@@ -667,9 +668,49 @@ impl ServeLoop {
             gone = true;
         }
         self.emit_mode_changes();
+        if outcome.cancel_pending {
+            // End of the tail (CG1-3): the `take_newly_demoted` drain above has
+            // already landed this segment's parks, so the sweep sees fully
+            // current bookkeeping — including a prompt this same segment queued.
+            self.run_cancel_sweep(if gone { None } else { owner });
+        }
         AfterInput {
             gone,
             shutdown: false,
+        }
+    }
+
+    /// The global C-g sweep (`docs/async-loop.md` §9): drop every parked
+    /// command and its background job, clear the ownership and prompt
+    /// bookkeeping, then sweep each subsystem registry for orphaned artifacts,
+    /// in the fixed CG1-4 order — cancel first, so the registries' "nothing
+    /// left to resume" assumption holds when their waiters drop unfired. A
+    /// completion racing past the sweep resolves against a gone id and is
+    /// discarded (`pump_one`'s stale-resumption rule); what it staged is one
+    /// bounded orphan for the next sweep. The count status goes to the acting
+    /// connection only, overriding the command's own "Quit" echo; a failed
+    /// send is ignored like the quit notification above.
+    fn run_cancel_sweep(&mut self, owner: Option<ConnId>) {
+        let cancelled = self.dispatcher.parked_count();
+        self.dispatcher.cancel_all();
+        self.command_owners.clear();
+        // Command-bound prompt/clipboard entries drop — the late reply then
+        // hits a missing entry and no-ops (CG1-6). Fire-and-forget clipboard
+        // acks keep theirs: nothing is parked on them.
+        self.pending_requests
+            .retain(|_, (_, command)| command.is_none());
+        let lua = self.runtime.lua();
+        project_search::clear(lua);
+        replace_jobs::clear(lua);
+        iota_lua::io_effects::clear(lua);
+        if cancelled > 0
+            && let Some(session) = owner.and_then(|id| self.sessions.get(&id))
+        {
+            let _ = session.transport.send(FromServer::Notification(
+                ServerNotification::StatusUpdate {
+                    text: format!("Quit — cancelled {cancelled}"),
+                },
+            ));
         }
     }
 
@@ -911,6 +952,7 @@ impl ServeLoop {
                 }
                 UiEffect::Quit => outcome.quit = true,
                 UiEffect::Shutdown => outcome.shutdown = true,
+                UiEffect::CancelPending => outcome.cancel_pending = true,
                 UiEffect::CursorStyle { view, shape, blink } => {
                     let Some(shape) = parse_cursor_shape(&shape) else {
                         log::warn!("ignoring unknown cursor shape {shape:?} (P4-25)");
@@ -1434,6 +1476,9 @@ enum Flow {
 struct EffectOutcome {
     quit: bool,
     shutdown: bool,
+    /// The segment asked for the global C-g sweep (§9). Handled at the end of
+    /// the tail, once ownership bookkeeping is current (CG1-3).
+    cancel_pending: bool,
 }
 
 /// What the feed step decided a message needs next — the after-input step and
@@ -2090,6 +2135,8 @@ fn printable_text(key: &KeyEvent) -> Option<String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use iota_protocol::{Style, in_process};
 
@@ -2831,6 +2878,16 @@ mod tests {
         FromClient::Notification(ClientNotification::Key(KeyEvent::new(
             KeyCode::Char(ch),
             Modifiers::NONE,
+        )))
+    }
+
+    fn ctrl_key(ch: char) -> FromClient {
+        FromClient::Notification(ClientNotification::Key(KeyEvent::new(
+            KeyCode::Char(ch),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::NONE
+            },
         )))
     }
 
@@ -5014,6 +5071,244 @@ mod tests {
         recv_render_containing(&client_b, "z");
 
         drop(client_b);
+        handle.join().unwrap().unwrap();
+    }
+
+    // ── Slice CG: global cancel (docs/async-loop.md §9) ──────────────────
+
+    /// The nap/check config the cancel tests share: `NAPPING` proves the
+    /// command parked (set before its yield), `RESUMED` that its body ran on.
+    const NAP_COMMANDS: &str = r#"
+        iota.command.define("nap_mark", function()
+          NAPPING = true
+          iota.async.sleep(30)
+          RESUMED = true
+        end)
+        iota.command.define("check_nap", function()
+          iota.status(RESUMED and "resumed" or (NAPPING and "napping" or "idle"))
+        end)
+    "#;
+
+    #[test]
+    fn ctrl_g_with_nothing_pending_reports_quit_only() {
+        // §9.3 no-op: the base C-g dispatches `cancel`, whose own "Quit" echo
+        // arrives — and with nothing parked, no count status follows.
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(
+                r#"iota.command.define("marker", function() iota.status("marker") end)"#,
+            )
+            .unwrap();
+            srv.run(server)
+        });
+
+        hello(&client);
+        client.send(ctrl_key('g')).unwrap();
+        assert_eq!(recv_status(&client), "Quit");
+
+        // Wire order is the proof: the very next status is the marker's own,
+        // so no "cancelled" count slipped in between.
+        client
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "marker".to_owned(),
+                    args: vec![],
+                },
+            ))
+            .unwrap();
+        assert_eq!(recv_status(&client), "marker");
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn ctrl_g_cancels_a_slept_command_and_reports_the_count() {
+        // §9.3 sleep-park: C-g drops the parked command for good — the count
+        // status arrives, and the body after the yield never runs even well
+        // past the sleep's own deadline.
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(NAP_COMMANDS).unwrap();
+            srv.run(server)
+        });
+
+        hello(&client);
+        client
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "nap_mark".to_owned(),
+                    args: vec![],
+                },
+            ))
+            .unwrap();
+        // Same transport, so the nap is parked before the key is processed.
+        client.send(ctrl_key('g')).unwrap();
+        assert_eq!(recv_status(&client), "Quit");
+        assert_eq!(recv_status(&client), "Quit — cancelled 1");
+
+        // A time-floored poll (the owner_disconnect pattern, inverted): had
+        // the 30 ms sleep survived, its resume would land inside this window
+        // and flip the status to "resumed".
+        let deadline = std::time::Instant::now() + Duration::from_millis(120);
+        while std::time::Instant::now() < deadline {
+            client
+                .send(FromClient::Notification(
+                    ClientNotification::ExecuteCommand {
+                        command: "check_nap".to_owned(),
+                        args: vec![],
+                    },
+                ))
+                .unwrap();
+            assert_eq!(
+                recv_status(&client),
+                "napping",
+                "a cancelled command must never resume"
+            );
+        }
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn ctrl_g_drops_a_parked_prompt_and_the_late_reply_noops() {
+        // §9.3 prompt-park: the sweep drops the pending request entry
+        // (CG1-6), so the client's late answer resolves nothing — no resume,
+        // no panic — and the server keeps serving. Wire order on the single
+        // connection makes the negative deterministic: the late reply is
+        // processed before the check that observes nothing happened.
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(
+                r#"
+                iota.command.define("ask_mark", function()
+                  ANSWERED = iota.prompt("Name? ") or "declined"
+                end)
+                iota.command.define("check_answered", function()
+                  iota.status(ANSWERED or "unanswered")
+                end)
+                "#,
+            )
+            .unwrap();
+            srv.run(server)
+        });
+
+        hello(&client);
+        client
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "ask_mark".to_owned(),
+                    args: vec![],
+                },
+            ))
+            .unwrap();
+        let (id, _) = recv_request(&client);
+
+        client.send(ctrl_key('g')).unwrap();
+        assert_eq!(recv_status(&client), "Quit");
+        assert_eq!(recv_status(&client), "Quit — cancelled 1");
+
+        client
+            .send(FromClient::Response {
+                id,
+                response: ClientResponse::Prompt {
+                    answer: Some("bob".to_owned()),
+                },
+            })
+            .unwrap();
+        client
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "check_answered".to_owned(),
+                    args: vec![],
+                },
+            ))
+            .unwrap();
+        assert_eq!(recv_status(&client), "unanswered");
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn ctrl_g_is_global_across_clients() {
+        // The CG1-2 ruling, pinned deliberately: one C-g drops every parked
+        // command regardless of owner. Alpha multi-client is one human
+        // mirroring, and every sweep registry is ownerless by construction;
+        // owner-scoped cancel is the named contingency, not the behavior.
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(NAP_COMMANDS).unwrap();
+            srv.serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        hello(&client_b);
+
+        client_a
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "nap_mark".to_owned(),
+                    args: vec![],
+                },
+            ))
+            .unwrap();
+        // Cross-connection ordering is not guaranteed, so B waits until the
+        // server has demonstrably parked A's command before cancelling.
+        loop {
+            client_b
+                .send(FromClient::Notification(
+                    ClientNotification::ExecuteCommand {
+                        command: "check_nap".to_owned(),
+                        args: vec![],
+                    },
+                ))
+                .unwrap();
+            if recv_status(&client_b) == "napping" {
+                break;
+            }
+        }
+
+        client_b.send(ctrl_key('g')).unwrap();
+        assert_eq!(recv_status(&client_b), "Quit");
+        assert_eq!(
+            recv_status(&client_b),
+            "Quit — cancelled 1",
+            "B's C-g must drop A's command (global cancel, CG1-2)"
+        );
+
+        // A's command is gone, not delayed (the time-floored poll again).
+        let deadline = std::time::Instant::now() + Duration::from_millis(120);
+        while std::time::Instant::now() < deadline {
+            client_a
+                .send(FromClient::Notification(
+                    ClientNotification::ExecuteCommand {
+                        command: "check_nap".to_owned(),
+                        args: vec![],
+                    },
+                ))
+                .unwrap();
+            assert_eq!(recv_status(&client_a), "napping");
+        }
+
+        client_a
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        client_b
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
         handle.join().unwrap().unwrap();
     }
 

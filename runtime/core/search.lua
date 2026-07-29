@@ -384,6 +384,8 @@ iota.state.define("search", {
     ["<cr>"]    = { run = accept },
     ["<enter>"] = { run = accept },
     ["<esc>"]   = { run = cancel },
+    -- C-g in a text-entry state is the local cancel, like <esc> (§9, CG1-8).
+    ["C-g"]     = { run = cancel },
     ["<bs>"]    = { run = backspace },
     ["<up>"]    = { run = history_prev },
     ["<down>"]  = { run = history_next },
