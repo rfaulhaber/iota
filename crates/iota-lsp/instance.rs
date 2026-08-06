@@ -1,0 +1,705 @@
+//! One running language server: the actor pair and its lifecycle
+//! (L-1, `docs/lsp.md` §4).
+//!
+//! A [`ServerInstance`] is a pair of tokio tasks around a [`Transport`]:
+//! the writer drains an outbound channel (serialization happens there,
+//! off the interactive thread — L-4's split), the reader parses inbound
+//! frames, pushes them onto a crossbeam channel, and rings the doorbell.
+//! The lifecycle machine (`starting → ready → dead`) advances only on
+//! the owning thread, inside [`ServerInstance::pump`] — the tasks carry
+//! bytes, never state, so there is nothing to lock.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::Error;
+use crate::codec::{self, FrameDecoder};
+use crate::message::{INTERNAL_ERROR, Message, RequestId, ResponseError};
+use crate::transport::Transport;
+
+/// The doorbell rung after each inbound push, so an otherwise-idle serve
+/// loop learns traffic is waiting (the `syntax_jobs` waker shape).
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// Caller-minted token naming who asked for a request — a parked
+/// command's identity in later slices. Returned with the correlated
+/// response by [`ServerInstance::pump`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RequestToken(pub u64);
+
+/// §4's lifecycle states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lifecycle {
+    Starting,
+    Ready,
+    Dead,
+}
+
+/// Synthesized error code for requests orphaned by a server that died
+/// before responding — the crash-mid-request path (§11): the parked
+/// command resumes with an error instead of hanging.
+pub const SERVER_DIED: i64 = -32099;
+
+/// What [`ServerInstance::pump`] surfaces to the owner.
+#[derive(Debug)]
+pub enum Event {
+    /// The initialize handshake completed: capabilities are stored and
+    /// the instance is `Ready`.
+    Initialized,
+    /// The server rejected `initialize`, or its result was unreadable.
+    /// The instance is `Dead`; the process (if any) dies when the
+    /// instance drops.
+    InitializeFailed(ResponseError),
+    /// A correlated reply to [`ServerInstance::send_request`].
+    Response {
+        token: RequestToken,
+        result: Result<Value, ResponseError>,
+    },
+    /// Server-pushed traffic: `publishDiagnostics`, `$/progress`, logs.
+    Notification { method: String, params: Value },
+    /// A server-initiated request; answer via [`ServerInstance::respond`].
+    ServerRequest {
+        id: RequestId,
+        method: String,
+        params: Value,
+    },
+    /// EOF from the server — crash or clean exit. The instance is `Dead`.
+    Exited,
+}
+
+/// How [`ServerInstance::shutdown`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownOutcome {
+    Clean,
+    Killed,
+}
+
+enum Inbound {
+    Message(Message),
+    Eof,
+}
+
+enum Pending {
+    Initialize,
+    User(RequestToken),
+}
+
+pub struct ServerInstance {
+    state: Lifecycle,
+    /// `None` once shutdown has begun — dropping the sender is what
+    /// makes the writer task drain and close the server's stdin.
+    outbound: Option<mpsc::UnboundedSender<Message>>,
+    inbound: Receiver<Inbound>,
+    pending: HashMap<RequestId, Pending>,
+    next_id: i64,
+    capabilities: Option<lsp_types::ServerCapabilities>,
+    server_info: Option<lsp_types::ServerInfo>,
+    reader: JoinHandle<()>,
+    writer: JoinHandle<()>,
+    kill: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl ServerInstance {
+    /// Spawn the task pair on `handle` and open the `initialize`
+    /// handshake. `initialize_params` is caller policy (the LS-2 ensure
+    /// path builds it); the instance is `Starting` until the reply is
+    /// pumped. Requests sent meanwhile queue in the writer channel
+    /// behind `initialize` — ordering is the mechanism (§4).
+    pub fn start(
+        transport: Box<dyn Transport>,
+        handle: &tokio::runtime::Handle,
+        waker: Waker,
+        initialize_params: Value,
+    ) -> ServerInstance {
+        let parts = transport.into_parts();
+        let (out_tx, out_rx) = mpsc::unbounded_channel();
+        let (in_tx, in_rx) = unbounded();
+
+        let writer = handle.spawn(write_loop(parts.writer, out_rx));
+        let reader = handle.spawn(read_loop(parts.reader, in_tx, waker));
+
+        let mut instance = ServerInstance {
+            state: Lifecycle::Starting,
+            outbound: Some(out_tx),
+            inbound: in_rx,
+            pending: HashMap::new(),
+            next_id: 0,
+            capabilities: None,
+            server_info: None,
+            reader,
+            writer,
+            kill: Some(parts.kill),
+        };
+        let id = instance.mint_id();
+        instance.pending.insert(id.clone(), Pending::Initialize);
+        instance.enqueue(Message::Request {
+            id,
+            method: "initialize".into(),
+            params: initialize_params,
+        });
+        instance
+    }
+
+    pub fn state(&self) -> Lifecycle {
+        self.state
+    }
+
+    /// Capabilities from the initialize handshake; `None` until `Ready`.
+    /// Feature shims consult these to fail fast as `unsupported` without
+    /// a wire round trip (§4).
+    pub fn capabilities(&self) -> Option<&lsp_types::ServerCapabilities> {
+        self.capabilities.as_ref()
+    }
+
+    pub fn server_info(&self) -> Option<&lsp_types::ServerInfo> {
+        self.server_info.as_ref()
+    }
+
+    /// Send `method` with `params`, correlated to `token`; the reply
+    /// arrives as [`Event::Response`]. Fails immediately against a
+    /// `Dead` instance — the caller surfaces `nil, lsp_down` (L-10).
+    pub fn send_request(
+        &mut self,
+        method: &str,
+        params: Value,
+        token: RequestToken,
+    ) -> Result<RequestId, Error> {
+        if self.state == Lifecycle::Dead {
+            return Err(Error::ServerDown);
+        }
+        let id = self.mint_id();
+        self.pending.insert(id.clone(), Pending::User(token));
+        self.enqueue(Message::Request {
+            id: id.clone(),
+            method: method.into(),
+            params,
+        });
+        Ok(id)
+    }
+
+    /// Send a fire-and-forget notification.
+    pub fn send_notification(&mut self, method: &str, params: Value) -> Result<(), Error> {
+        if self.state == Lifecycle::Dead {
+            return Err(Error::ServerDown);
+        }
+        self.enqueue(Message::Notification {
+            method: method.into(),
+            params,
+        });
+        Ok(())
+    }
+
+    /// Answer a server-initiated request ([`Event::ServerRequest`]).
+    /// Silently dropped against a dead server — there is no one left to
+    /// answer.
+    pub fn respond(&mut self, id: RequestId, result: Result<Value, ResponseError>) {
+        if self.state == Lifecycle::Dead {
+            return;
+        }
+        self.enqueue(Message::Response { id, result });
+    }
+
+    /// Drain inbound traffic and advance the lifecycle. Called by the
+    /// owner on each doorbell wake; never blocks.
+    pub fn pump(&mut self) -> Vec<Event> {
+        let mut events = Vec::new();
+        while let Ok(inbound) = self.inbound.try_recv() {
+            match inbound {
+                Inbound::Eof => self.on_eof(&mut events),
+                Inbound::Message(Message::Response { id, result }) => {
+                    self.on_response(id, result, &mut events);
+                }
+                Inbound::Message(Message::Request { id, method, params }) => {
+                    events.push(Event::ServerRequest { id, method, params });
+                }
+                Inbound::Message(Message::Notification { method, params }) => {
+                    events.push(Event::Notification { method, params });
+                }
+            }
+        }
+        events
+    }
+
+    /// The bounded L-10 teardown: enqueue `shutdown` then `exit`, close
+    /// the outbound channel (the writer drains in order, then closes the
+    /// server's stdin), and wait up to `grace` for the server to hang
+    /// up; past the deadline it is killed. The shutdown *response* is
+    /// not individually awaited — write ordering delivers the pair, and
+    /// EOF is the only signal that matters.
+    pub async fn shutdown(mut self, grace: Duration) -> ShutdownOutcome {
+        if self.state == Lifecycle::Dead {
+            return ShutdownOutcome::Clean;
+        }
+        let id = self.mint_id();
+        self.enqueue(Message::Request {
+            id,
+            method: "shutdown".into(),
+            params: Value::Null,
+        });
+        self.enqueue(Message::Notification {
+            method: "exit".into(),
+            params: Value::Null,
+        });
+        self.outbound = None;
+        match tokio::time::timeout(grace, &mut self.reader).await {
+            Ok(_) => ShutdownOutcome::Clean,
+            // The drop below fires the kill switch and aborts the tasks.
+            Err(_) => ShutdownOutcome::Killed,
+        }
+    }
+
+    fn on_eof(&mut self, events: &mut Vec<Event>) {
+        self.state = Lifecycle::Dead;
+        // Orphaned requests fail rather than hang (§11 crash-mid-
+        // request); sorted so the emission order is deterministic.
+        let mut orphans: Vec<RequestToken> = self
+            .pending
+            .drain()
+            .filter_map(|(_, pending)| match pending {
+                Pending::User(token) => Some(token),
+                Pending::Initialize => None,
+            })
+            .collect();
+        orphans.sort_unstable();
+        for token in orphans {
+            events.push(Event::Response {
+                token,
+                result: Err(ResponseError {
+                    code: SERVER_DIED,
+                    message: "language server exited".into(),
+                    data: None,
+                }),
+            });
+        }
+        events.push(Event::Exited);
+    }
+
+    fn on_response(
+        &mut self,
+        id: RequestId,
+        result: Result<Value, ResponseError>,
+        events: &mut Vec<Event>,
+    ) {
+        match self.pending.remove(&id) {
+            Some(Pending::User(token)) => events.push(Event::Response { token, result }),
+            Some(Pending::Initialize) => self.on_initialize_reply(result, events),
+            None => log::warn!("lsp: dropping response with unknown id {id:?}"),
+        }
+    }
+
+    fn on_initialize_reply(
+        &mut self,
+        result: Result<Value, ResponseError>,
+        events: &mut Vec<Event>,
+    ) {
+        match result {
+            Ok(value) => match serde_json::from_value::<lsp_types::InitializeResult>(value) {
+                Ok(init) => {
+                    self.capabilities = Some(init.capabilities);
+                    self.server_info = init.server_info;
+                    self.state = Lifecycle::Ready;
+                    self.enqueue(Message::Notification {
+                        method: "initialized".into(),
+                        params: Value::Object(serde_json::Map::new()),
+                    });
+                    events.push(Event::Initialized);
+                }
+                Err(err) => self.initialize_failed(
+                    ResponseError {
+                        code: INTERNAL_ERROR,
+                        message: format!("unreadable initialize result: {err}"),
+                        data: None,
+                    },
+                    events,
+                ),
+            },
+            Err(err) => self.initialize_failed(err, events),
+        }
+    }
+
+    fn initialize_failed(&mut self, err: ResponseError, events: &mut Vec<Event>) {
+        self.state = Lifecycle::Dead;
+        events.push(Event::InitializeFailed(err));
+    }
+
+    fn enqueue(&mut self, message: Message) {
+        if let Some(outbound) = &self.outbound {
+            let _ = outbound.send(message);
+        }
+    }
+
+    fn mint_id(&mut self) -> RequestId {
+        self.next_id += 1;
+        RequestId::Number(self.next_id)
+    }
+}
+
+/// Dropping an instance hard-stops it: tasks abort and the kill switch
+/// fires (a no-op or an error on a server that already exited). The
+/// graceful path is [`ServerInstance::shutdown`], which consumes the
+/// instance and leans on this drop for its escalation — a live server
+/// can never be leaked by losing its instance.
+impl Drop for ServerInstance {
+    fn drop(&mut self) {
+        self.reader.abort();
+        self.writer.abort();
+        if let Some(kill) = self.kill.take() {
+            kill();
+        }
+    }
+}
+
+async fn write_loop(
+    mut writer: Box<dyn AsyncWrite + Send + Unpin>,
+    mut rx: mpsc::UnboundedReceiver<Message>,
+) {
+    while let Some(message) = rx.recv().await {
+        let payload = match serde_json::to_vec(&message.into_json()) {
+            Ok(payload) => payload,
+            Err(err) => {
+                log::warn!("lsp: dropping unserializable outbound message: {err}");
+                continue;
+            }
+        };
+        if writer.write_all(&codec::encode(&payload)).await.is_err() {
+            break;
+        }
+        if writer.flush().await.is_err() {
+            break;
+        }
+    }
+    // Channel closed (shutdown) or the pipe broke: closing our half is
+    // stdin EOF to the server — its own cue to exit.
+    let _ = writer.shutdown().await;
+}
+
+async fn read_loop(
+    mut reader: Box<dyn AsyncRead + Send + Unpin>,
+    tx: Sender<Inbound>,
+    waker: Waker,
+) {
+    let mut decoder = FrameDecoder::new();
+    let mut chunk = vec![0u8; 16 * 1024];
+    'read: loop {
+        let n = match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break 'read,
+            Ok(n) => n,
+        };
+        decoder.feed(&chunk[..n]);
+        loop {
+            match decoder.next_frame() {
+                Ok(Some(payload)) => {
+                    let value = match serde_json::from_slice::<Value>(&payload) {
+                        Ok(value) => value,
+                        Err(err) => {
+                            log::warn!("lsp: dropping frame with invalid JSON: {err}");
+                            continue;
+                        }
+                    };
+                    match Message::from_json(value) {
+                        Ok(message) => {
+                            if tx.send(Inbound::Message(message)).is_err() {
+                                break 'read;
+                            }
+                            waker();
+                        }
+                        Err(err) => log::warn!("lsp: dropping unclassifiable message: {err}"),
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => log::warn!("lsp: recovered from malformed frame: {err}"),
+            }
+        }
+    }
+    let _ = tx.send(Inbound::Eof);
+    waker();
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::transport::{ScriptedPeer, scripted_pair};
+
+    fn noop_waker() -> Waker {
+        Arc::new(|| {})
+    }
+
+    fn start_instance(waker: Waker) -> (ServerInstance, ScriptedPeer) {
+        let (transport, peer) = scripted_pair();
+        let instance = ServerInstance::start(
+            Box::new(transport),
+            &tokio::runtime::Handle::current(),
+            waker,
+            json!({"processId": null, "capabilities": {}}),
+        );
+        (instance, peer)
+    }
+
+    /// Pump until at least `want` events have arrived, with a ceiling —
+    /// inbound traffic crosses two tasks, so tests poll rather than
+    /// assume a single pump sees everything.
+    async fn pump_until(instance: &mut ServerInstance, want: usize) -> Vec<Event> {
+        let mut events = Vec::new();
+        for _ in 0..400 {
+            events.extend(instance.pump());
+            if events.len() >= want {
+                return events;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("timed out waiting for {want} events; got {events:?}");
+    }
+
+    /// Answer the initialize handshake and drive the instance to Ready.
+    async fn ready_instance(waker: Waker) -> (ServerInstance, ScriptedPeer) {
+        let (mut instance, mut peer) = start_instance(waker);
+        let Some(Message::Request { id, method, .. }) = peer.recv().await else {
+            panic!("expected the initialize request");
+        };
+        assert_eq!(method, "initialize");
+        peer.send(Message::Response {
+            id,
+            result: Ok(json!({
+                "capabilities": {"hoverProvider": true},
+                "serverInfo": {"name": "scripted", "version": "1"},
+            })),
+        })
+        .await
+        .unwrap();
+        let events = pump_until(&mut instance, 1).await;
+        assert!(matches!(events[0], Event::Initialized));
+        (instance, peer)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn handshake_reaches_ready_and_stores_capabilities() {
+        let (instance, mut peer) = ready_instance(noop_waker()).await;
+        assert_eq!(instance.state(), Lifecycle::Ready);
+        assert!(matches!(
+            instance.capabilities().unwrap().hover_provider,
+            Some(lsp_types::HoverProviderCapability::Simple(true))
+        ));
+        assert_eq!(instance.server_info().unwrap().name, "scripted");
+        // The spec-mandated `initialized` notification follows the reply.
+        let Some(Message::Notification { method, .. }) = peer.recv().await else {
+            panic!("expected the initialized notification");
+        };
+        assert_eq!(method, "initialized");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn request_ids_round_trip_out_of_order() {
+        let (mut instance, mut peer) = ready_instance(noop_waker()).await;
+        peer.recv().await.unwrap(); // initialized
+
+        instance
+            .send_request("textDocument/hover", json!({"a": 1}), RequestToken(7))
+            .unwrap();
+        instance
+            .send_request("textDocument/definition", json!({"b": 2}), RequestToken(8))
+            .unwrap();
+        let Some(Message::Request { id: hover_id, .. }) = peer.recv().await else {
+            panic!("expected the hover request");
+        };
+        let Some(Message::Request { id: def_id, .. }) = peer.recv().await else {
+            panic!("expected the definition request");
+        };
+        // Answer in reverse order: correlation must go by id, not arrival.
+        peer.send(Message::Response {
+            id: def_id,
+            result: Ok(json!("def")),
+        })
+        .await
+        .unwrap();
+        peer.send(Message::Response {
+            id: hover_id,
+            result: Ok(json!("hover")),
+        })
+        .await
+        .unwrap();
+
+        let events = pump_until(&mut instance, 2).await;
+        let tokens: Vec<_> = events
+            .iter()
+            .map(|event| match event {
+                Event::Response { token, result } => (*token, result.clone().unwrap()),
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            tokens,
+            vec![
+                (RequestToken(8), json!("def")),
+                (RequestToken(7), json!("hover")),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn requests_queue_behind_initialize() {
+        let (mut instance, mut peer) = start_instance(noop_waker());
+        instance
+            .send_request("early/request", Value::Null, RequestToken(1))
+            .unwrap();
+        // The writer channel preserves order: initialize first (§4).
+        let Some(Message::Request { method: first, .. }) = peer.recv().await else {
+            panic!("expected a request");
+        };
+        let Some(Message::Request { method: second, .. }) = peer.recv().await else {
+            panic!("expected a request");
+        };
+        assert_eq!(
+            (first.as_str(), second.as_str()),
+            ("initialize", "early/request")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unknown_response_ids_are_dropped() {
+        let (mut instance, mut peer) = ready_instance(noop_waker()).await;
+        peer.send(Message::Response {
+            id: RequestId::Number(999),
+            result: Ok(json!("stray")),
+        })
+        .await
+        .unwrap();
+        peer.send(Message::Notification {
+            method: "window/logMessage".into(),
+            params: json!({"message": "still alive"}),
+        })
+        .await
+        .unwrap();
+        let events = pump_until(&mut instance, 1).await;
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            Event::Notification { method, .. } if method == "window/logMessage"
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn malformed_frames_recover_and_later_traffic_flows() {
+        let (mut instance, mut peer) = ready_instance(noop_waker()).await;
+        // A frame with a broken header, then one with invalid JSON, then
+        // a healthy notification: only the last surfaces.
+        peer.send_raw(b"Garbage: header\r\n\r\n").await.unwrap();
+        peer.send_raw(&codec::encode(b"{not json")).await.unwrap();
+        peer.send(Message::Notification {
+            method: "healthy".into(),
+            params: Value::Null,
+        })
+        .await
+        .unwrap();
+        let events = pump_until(&mut instance, 1).await;
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            Event::Notification { method, .. } if method == "healthy"
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn eof_flips_dead_and_fails_pending_requests() {
+        let (mut instance, peer) = ready_instance(noop_waker()).await;
+        instance
+            .send_request("textDocument/hover", Value::Null, RequestToken(3))
+            .unwrap();
+        peer.close();
+        let events = pump_until(&mut instance, 2).await;
+        let Event::Response { token, result } = &events[0] else {
+            panic!("expected the orphaned response, got {events:?}");
+        };
+        assert_eq!(*token, RequestToken(3));
+        assert_eq!(result.as_ref().unwrap_err().code, SERVER_DIED);
+        assert!(matches!(events[1], Event::Exited));
+        assert_eq!(instance.state(), Lifecycle::Dead);
+        assert!(matches!(
+            instance.send_request("late", Value::Null, RequestToken(4)),
+            Err(Error::ServerDown)
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn initialize_error_reply_fails_the_instance() {
+        let (mut instance, mut peer) = start_instance(noop_waker());
+        let Some(Message::Request { id, .. }) = peer.recv().await else {
+            panic!("expected the initialize request");
+        };
+        peer.send(Message::Response {
+            id,
+            result: Err(ResponseError {
+                code: -32002,
+                message: "not today".into(),
+                data: None,
+            }),
+        })
+        .await
+        .unwrap();
+        let events = pump_until(&mut instance, 1).await;
+        assert!(matches!(
+            &events[0],
+            Event::InitializeFailed(err) if err.code == -32002
+        ));
+        assert_eq!(instance.state(), Lifecycle::Dead);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_is_clean_when_the_server_hangs_up() {
+        let (instance, mut peer) = ready_instance(noop_waker()).await;
+        peer.recv().await.unwrap(); // initialized
+        let handle = tokio::spawn(instance.shutdown(Duration::from_secs(5)));
+
+        let Some(Message::Request { id, method, .. }) = peer.recv().await else {
+            panic!("expected the shutdown request");
+        };
+        assert_eq!(method, "shutdown");
+        peer.send(Message::Response {
+            id,
+            result: Ok(Value::Null),
+        })
+        .await
+        .unwrap();
+        let Some(Message::Notification { method, .. }) = peer.recv().await else {
+            panic!("expected the exit notification");
+        };
+        assert_eq!(method, "exit");
+        // Stdin EOF follows the drained queue; a compliant server exits.
+        assert!(peer.recv().await.is_none());
+        peer.close();
+
+        assert_eq!(handle.await.unwrap(), ShutdownOutcome::Clean);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_kills_an_unresponsive_server_at_the_deadline() {
+        let (instance, peer) = ready_instance(noop_waker()).await;
+        // The peer neither answers nor hangs up — hold it open so the
+        // reader never sees EOF.
+        let outcome = instance.shutdown(Duration::from_millis(100)).await;
+        assert_eq!(outcome, ShutdownOutcome::Killed);
+        drop(peer);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn doorbell_rings_on_inbound_traffic() {
+        let rings = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&rings);
+        let waker: Waker = Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        let (_instance, _peer) = ready_instance(waker).await;
+        assert!(rings.load(Ordering::SeqCst) >= 1);
+    }
+}

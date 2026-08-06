@@ -1247,7 +1247,14 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     under per-buffer version guards (L-9), unopened files through the
     io-effect path; =willSaveWaitUntil= declined on goal-#2 values.
     LS-6 is the checkpoint itself: a permanent =measure_lsp= harness
-    with three named gates so the verdict is a number. Next: LS-1.
+    with three named gates so the verdict is a number. LS-1 landed
+    2026-08-06: =crates/iota-lsp= (codec/message/transport/instance),
+    26 crate tests over the scripted peer covering the full proof
+    list; lifecycle transitions single-threaded in =pump()=, EOF
+    fails pending requests as synthesized =SERVER_DIED= responses,
+    =Drop= is the kill-switch escalation. =iota-core= dep and the
+    child-process transport deferred to LS-2 (as-built, =docs/lsp.md=
+    §14). Next: LS-2.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

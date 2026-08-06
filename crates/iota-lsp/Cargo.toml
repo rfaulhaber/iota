@@ -1,0 +1,19 @@
+[package]
+name = "iota-lsp"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+crossbeam-channel.workspace = true
+log.workspace = true
+lsp-types.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

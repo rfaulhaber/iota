@@ -273,3 +273,43 @@ existing for other reasons). Declined on values: `willSaveWaitUntil`
 (L-12); auto-restart loops (L-10); semantic tokens (tree-sitter owns
 highlighting — reversal would need evidence tree-sitter cannot provide
 something users need).
+
+## 14. As-built notes
+
+**LS-1 (2026-08-06).** As designed — `crates/iota-lsp`: `codec`
+(Content-Length framing), `message` (JSON-RPC model), `transport`
+(trait + in-memory peer), `instance` (task pair, correlation,
+lifecycle, capability storage). 26 crate tests cover the proof list
+(handshake, out-of-order id round trip, malformed-frame recovery,
+EOF → dead, bounded shutdown clean/killed) plus doorbell ring and
+queue-behind-initialize ordering. Findings:
+
+- **Two deferrals into LS-2, both cheap:** the `iota-core` dependency
+  (L-1 names it for `TextStore`, but LS-1 consumes nothing from it —
+  an unused dep is noise) and the child-process transport (lands
+  beside the rust-analyzer live smoke that first exercises it; needs
+  tokio's `process` feature). The tested LS-1 surface is the trait +
+  `ScriptedPeer`, which is *public* API, not `#[cfg(test)]` — LS-2's
+  integration tests drive the same peer from `iota-lua`.
+- **The lifecycle machine advances only in `pump()`, on the owning
+  thread.** The reader/writer tasks carry bytes, never state — nothing
+  to lock, and every transition is single-threaded by construction.
+- **Shutdown does not await the shutdown *response*.** `shutdown` then
+  `exit` are enqueued in order, the outbound channel closes (the
+  writer drains and closes the server's stdin), and one bounded wait
+  watches for EOF; past the deadline the drop path kills. `Drop` is
+  the universal escalation — dropping any instance aborts the tasks
+  and fires the kill switch, so a live server cannot leak.
+- **Crash-mid-request is crate mechanism:** EOF fails every pending
+  request with a synthesized `SERVER_DIED` (-32099) error response
+  (token-sorted, deterministic) before `Exited` — §11's "resumes
+  `nil, lsp_down`" needs no bookkeeping above this layer.
+- **Response parsing is deliberately lenient.** A response that
+  classifies (has an id) but whose body is unreadable — malformed
+  `error` member, or neither `result` nor `error` — still resolves its
+  pending request, as an error. The strict alternative is a parked
+  command that hangs forever on a server bug. Requests and
+  notifications stay strict (drop + warn; framing unaffected).
+- A failed `initialize` (error reply *or* unreadable result) emits
+  `InitializeFailed` and marks the instance `Dead` while the process
+  may live; the drop path reaps it. No auto-restart, per L-10.
