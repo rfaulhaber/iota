@@ -8,6 +8,8 @@ license.workspace = true
 path = "lib.rs"
 
 [dependencies]
+iota-core = { path = "../iota-core" }
+camino.workspace = true
 crossbeam-channel.workspace = true
 log.workspace = true
 lsp-types.workspace = true

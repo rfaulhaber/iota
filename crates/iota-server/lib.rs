@@ -30,6 +30,7 @@ use iota_core::view::ViewId as CoreViewId;
 use iota_lua::client_request::{ClientRequestEffect, ClientRequests};
 use iota_lua::command::{CommandId, Dispatcher};
 use iota_lua::keymap::InputRouter;
+use iota_lua::lsp;
 use iota_lua::project_search;
 use iota_lua::replace_jobs;
 use iota_lua::runtime::LuaRuntime;
@@ -134,6 +135,10 @@ impl Server {
         // walker (SR-6) rides the same scheduler.
         search_jobs::install(runtime.lua(), Arc::clone(&scheduler))?;
         project_search::install(runtime.lua(), Arc::clone(&scheduler));
+        // The LSP engine layer (docs/lsp.md LS-2): registry, (server, root)
+        // instances, and debounced document sync. CORE_LSP's policy wrappers
+        // (loaded by keymap::install below) bind to it.
+        lsp::install(runtime.lua(), Arc::clone(&scheduler))?;
         syntax_jobs::install(runtime.lua(), scheduler);
         keymap::install(runtime.lua())?;
         // Make the shipped packages `require`-able so a user's `init.lua` can
@@ -260,6 +265,7 @@ impl Server {
         };
         dispatcher.set_waker(Arc::clone(&waker));
         search_jobs::set_waker(runtime.lua(), Arc::clone(&waker));
+        lsp::set_waker(runtime.lua(), Arc::clone(&waker));
         syntax_jobs::set_waker(runtime.lua(), waker);
 
         // P4-15: persistence is a property of *having a listener*, captured
@@ -593,6 +599,13 @@ impl ServeLoop {
             }
             self.render_buffer_windows(install.buffer);
         }
+        // LSP traffic (docs/lsp.md LS-2): pump instance events (deferred
+        // didOpens, exits) and flush due document-sync deadlines. No
+        // rendering yet — diagnostics paint arrives in LS-3.
+        {
+            let Self { runtime, .. } = &mut *self;
+            lsp::drain(runtime.lua());
+        }
         false
     }
 
@@ -638,6 +651,10 @@ impl ServeLoop {
     /// returned flags, `gone` means the owner's session must be removed by
     /// the caller — a send failed, or the segment asked to quit.
     fn after_segment(&mut self, owner: Option<ConnId>) -> AfterInput {
+        // The LSP dirty sweep (docs/lsp.md L-4): every edit source ends its
+        // segment here, so a version compare against the sync ledger is the
+        // whole keystroke-path cost of document sync.
+        lsp::note_edits(self.runtime.lua());
         for id in self.dispatcher.take_newly_demoted() {
             if let Some(owner) = owner {
                 self.command_owners.insert(id, owner);

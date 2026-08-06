@@ -5,6 +5,7 @@ pub mod error;
 pub mod highlight;
 pub mod io_effects;
 pub mod keymap;
+pub mod lsp;
 pub mod node;
 pub mod project_search;
 pub mod register;

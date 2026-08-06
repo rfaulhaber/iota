@@ -7,8 +7,11 @@
 //! binary on any CI platform.
 
 use std::io::{Error as IoError, ErrorKind};
+use std::process::Stdio;
 
+use camino::Utf8Path;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::codec::{self, FrameDecoder};
 use crate::message::Message;
@@ -28,6 +31,60 @@ pub struct TransportParts {
 /// protocol logic — framing and correlation live above.
 pub trait Transport: Send {
     fn into_parts(self: Box<Self>) -> TransportParts;
+}
+
+/// A language server as a child process speaking LSP over stdio — the
+/// production transport (L-1).
+pub struct ChildTransport {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+}
+
+impl ChildTransport {
+    /// Spawn `cmd args…` with `root` as its working directory. stderr is
+    /// discarded: draining it would need a task this layer cannot spawn,
+    /// and an undrained pipe would eventually block the server; capture
+    /// is a deferred nicety (`docs/lsp.md` §14). Must be called within a
+    /// tokio runtime context — the child's pipes register with its
+    /// reactor.
+    pub fn spawn(cmd: &str, args: &[String], root: &Utf8Path) -> std::io::Result<ChildTransport> {
+        let mut child = Command::new(cmd)
+            .args(args)
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| IoError::other("child spawned without stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| IoError::other("child spawned without stdout"))?;
+        Ok(ChildTransport {
+            child,
+            stdin,
+            stdout,
+        })
+    }
+}
+
+impl Transport for ChildTransport {
+    fn into_parts(self: Box<Self>) -> TransportParts {
+        let mut child = self.child;
+        TransportParts {
+            reader: Box::new(self.stdout),
+            writer: Box::new(self.stdin),
+            // SIGKILL; harmless on a server that already exited. The
+            // dropped `Child` is reaped by tokio's orphan queue.
+            kill: Box::new(move || {
+                let _ = child.start_kill();
+            }),
+        }
+    }
 }
 
 /// In-memory transport backed by [`tokio::io::duplex`]; the matching

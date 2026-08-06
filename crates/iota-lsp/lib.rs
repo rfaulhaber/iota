@@ -19,6 +19,7 @@ pub mod codec;
 pub mod instance;
 pub mod message;
 pub mod transport;
+pub mod uri;
 
 pub use instance::{Event, Lifecycle, RequestToken, ServerInstance, ShutdownOutcome, Waker};
 pub use message::{Message, RequestId, ResponseError};

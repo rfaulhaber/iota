@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
+use iota_core::textstore::TextStore;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -91,11 +92,66 @@ enum Pending {
     User(RequestToken),
 }
 
+/// What travels down the outbound channel. Plain messages are already
+/// built; document-sync items carry a [`TextStore`] snapshot instead of
+/// text so the rope → `String` → JSON rendering runs on the writer
+/// task, off the interactive thread (L-4's split — the main-thread cost
+/// of a flush is the `clone_box` and this channel send).
+pub(crate) enum Outgoing {
+    Message(Message),
+    DidOpen {
+        uri: String,
+        language_id: String,
+        version: i32,
+        text: Box<dyn TextStore>,
+    },
+    DidChange {
+        uri: String,
+        version: i32,
+        text: Box<dyn TextStore>,
+    },
+}
+
+impl Outgoing {
+    /// Render into the wire message — writer-task-side only.
+    fn into_message(self) -> Message {
+        fn full_text(store: &dyn TextStore) -> String {
+            store.slice(0..store.len_bytes())
+        }
+        match self {
+            Outgoing::Message(message) => message,
+            Outgoing::DidOpen {
+                uri,
+                language_id,
+                version,
+                text,
+            } => Message::Notification {
+                method: "textDocument/didOpen".into(),
+                params: serde_json::json!({
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": language_id,
+                        "version": version,
+                        "text": full_text(text.as_ref()),
+                    }
+                }),
+            },
+            Outgoing::DidChange { uri, version, text } => Message::Notification {
+                method: "textDocument/didChange".into(),
+                params: serde_json::json!({
+                    "textDocument": { "uri": uri, "version": version },
+                    "contentChanges": [{ "text": full_text(text.as_ref()) }],
+                }),
+            },
+        }
+    }
+}
+
 pub struct ServerInstance {
     state: Lifecycle,
     /// `None` once shutdown has begun — dropping the sender is what
     /// makes the writer task drain and close the server's stdin.
-    outbound: Option<mpsc::UnboundedSender<Message>>,
+    outbound: Option<mpsc::UnboundedSender<Outgoing>>,
     inbound: Receiver<Inbound>,
     pending: HashMap<RequestId, Pending>,
     next_id: i64,
@@ -192,6 +248,47 @@ impl ServerInstance {
         self.enqueue(Message::Notification {
             method: method.into(),
             params,
+        });
+        Ok(())
+    }
+
+    /// Announce a document with its full text (`textDocument/didOpen`).
+    /// `text` is a store snapshot; rendering it to a string happens on
+    /// the writer task, not here (L-4).
+    pub fn did_open(
+        &mut self,
+        uri: &str,
+        language_id: &str,
+        version: i32,
+        text: Box<dyn TextStore>,
+    ) -> Result<(), Error> {
+        if self.state == Lifecycle::Dead {
+            return Err(Error::ServerDown);
+        }
+        self.enqueue_outgoing(Outgoing::DidOpen {
+            uri: uri.into(),
+            language_id: language_id.into(),
+            version,
+            text,
+        });
+        Ok(())
+    }
+
+    /// Full-text document sync (`textDocument/didChange`, sync kind
+    /// Full). Same off-thread rendering as [`Self::did_open`].
+    pub fn did_change(
+        &mut self,
+        uri: &str,
+        version: i32,
+        text: Box<dyn TextStore>,
+    ) -> Result<(), Error> {
+        if self.state == Lifecycle::Dead {
+            return Err(Error::ServerDown);
+        }
+        self.enqueue_outgoing(Outgoing::DidChange {
+            uri: uri.into(),
+            version,
+            text,
         });
         Ok(())
     }
@@ -330,8 +427,12 @@ impl ServerInstance {
     }
 
     fn enqueue(&mut self, message: Message) {
+        self.enqueue_outgoing(Outgoing::Message(message));
+    }
+
+    fn enqueue_outgoing(&mut self, outgoing: Outgoing) {
         if let Some(outbound) = &self.outbound {
-            let _ = outbound.send(message);
+            let _ = outbound.send(outgoing);
         }
     }
 
@@ -358,10 +459,10 @@ impl Drop for ServerInstance {
 
 async fn write_loop(
     mut writer: Box<dyn AsyncWrite + Send + Unpin>,
-    mut rx: mpsc::UnboundedReceiver<Message>,
+    mut rx: mpsc::UnboundedReceiver<Outgoing>,
 ) {
-    while let Some(message) = rx.recv().await {
-        let payload = match serde_json::to_vec(&message.into_json()) {
+    while let Some(outgoing) = rx.recv().await {
+        let payload = match serde_json::to_vec(&outgoing.into_message().into_json()) {
             Ok(payload) => payload,
             Err(err) => {
                 log::warn!("lsp: dropping unserializable outbound message: {err}");
@@ -690,6 +791,39 @@ mod tests {
         let outcome = instance.shutdown(Duration::from_millis(100)).await;
         assert_eq!(outcome, ShutdownOutcome::Killed);
         drop(peer);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn document_sync_renders_snapshots_on_the_writer_task() {
+        let (mut instance, mut peer) = ready_instance(noop_waker()).await;
+        peer.recv().await.unwrap(); // initialized
+
+        let store = iota_core::textstore::RopeyStore::from_text("fn main() {}\n");
+        instance
+            .did_open("file:///t/a.rs", "rust", 1, Box::new(store))
+            .unwrap();
+        let Some(Message::Notification { method, params }) = peer.recv().await else {
+            panic!("expected didOpen");
+        };
+        assert_eq!(method, "textDocument/didOpen");
+        assert_eq!(params["textDocument"]["uri"], "file:///t/a.rs");
+        assert_eq!(params["textDocument"]["languageId"], "rust");
+        assert_eq!(params["textDocument"]["version"], 1);
+        assert_eq!(params["textDocument"]["text"], "fn main() {}\n");
+
+        let store = iota_core::textstore::RopeyStore::from_text("fn main() { edited }\n");
+        instance
+            .did_change("file:///t/a.rs", 2, Box::new(store))
+            .unwrap();
+        let Some(Message::Notification { method, params }) = peer.recv().await else {
+            panic!("expected didChange");
+        };
+        assert_eq!(method, "textDocument/didChange");
+        assert_eq!(params["textDocument"]["version"], 2);
+        assert_eq!(
+            params["contentChanges"][0]["text"],
+            "fn main() { edited }\n"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

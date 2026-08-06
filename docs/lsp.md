@@ -313,3 +313,49 @@ queue-behind-initialize ordering. Findings:
 - A failed `initialize` (error reply *or* unreadable result) emits
   `InitializeFailed` and marks the instance `Dead` while the process
   may live; the drop path reaps it. No auto-restart, per L-10.
+
+**LS-2 (2026-08-06).** As designed with one structural correction —
+`iota-lua/lsp.rs` (registry, ensure, sync ledger), `runtime/core/
+lsp.lua` (policy wrappers, hooks, commands), `ChildTransport` and the
+snapshot-carrying `Outgoing` channel in `iota-lsp`. 11 integration
+tests against the scripted peer; live smoke on this repository:
+rust-analyzer ready, `:lsp-status` row, didOpen/didChange logged.
+Findings:
+
+- **Dirty is derived, not set by the mutation path.** §5 put the dirty
+  flag on the buffer's single mutation path; as built, `note_edits`
+  runs in the server's `after_segment` — where every edit source ends
+  its segment — and derives dirty from `version ≠ last_flushed`.
+  Invariant #3 stays untouched, the cost is a few u64 compares per
+  segment, and the serve loop's deadline math is untouched too (the
+  deadline is a scheduler sleep job ringing the doorbell). The barrier
+  works off the version compare alone, so a same-segment edit +
+  request still flushes correctly regardless of sweep timing.
+- **didOpen waits for `Ready` and snapshots at send time**: a buffer
+  attached while the server boots opens with whatever text it holds
+  when `initialized` lands — nothing typed during boot is lost or
+  needs a catch-up flush.
+- **Ensure is also the detach path.** One idempotent resolution covers
+  attach, `:e` replacement (didClose old → didOpen new, same
+  instance), language switches, and buffers that stopped matching;
+  didClose is ordered behind a final flush of pending changes.
+- **The transport factory realizes the L-1 trait payoff**: ensure
+  spawns through a factory stored in `LspState`; production is
+  `ChildTransport::spawn` (landed here, per the LS-1 deferral),
+  integration tests swap in the scripted peer. Child stderr is
+  discarded (`Stdio::null`) — capture is deferred, trigger: a real
+  debugging need.
+- **Dead instances stay listed** with inert sync entries (every send
+  requires `Ready`), which satisfies no-auto-restart literally: later
+  ensures attach inertly to the dead instance until `:lsp-restart`
+  drops it and re-ensures its buffers against a fresh spawn.
+- Server-initiated requests are declined with MethodNotFound until a
+  handler exists — rust-analyzer falls back to initializationOptions
+  when `workspace/configuration` fails, which is exactly the L-7
+  settings passthrough.
+- The registry stores Rust-side behind `iota.lsp.register` (still
+  Lua-fed policy); embeddings without `lsp::install` get inert
+  soft-fails from every `iota.lsp.*` wrapper.
+- The `buffer-save` typed event (E-2's gap) is fired by the base save
+  command on a completed write; core/lsp.lua bridges it to
+  flush-then-didSave.

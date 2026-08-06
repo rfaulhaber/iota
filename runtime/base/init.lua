@@ -37,6 +37,13 @@ iota.command.define("save", function(ctx)
     iota.status(err.message)
   else
     iota.status(status)
+    -- The E-2 seam: a real write completed. LSP's didSave and any user
+    -- save hooks hang here (docs/lsp.md LS-2).
+    iota.hook.run("buffer-save", {
+      view = ctx.view,
+      buffer = ctx.buffer,
+      path = ctx.buffer:file_path(),
+    })
   end
 end)
 

@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 iota-core = { path = "../iota-core" }
+iota-lsp = { path = "../iota-lsp" }
 iota-treesitter = { path = "../iota-treesitter" }
 camino.workspace = true
 crossbeam-channel.workspace = true
@@ -20,6 +21,7 @@ ignore.workspace = true
 log.workspace = true
 mlua = { version = "0.11", features = ["lua54", "send", "serialize", "vendored"] }
 parking_lot.workspace = true
+serde_json.workspace = true
 slotmap.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

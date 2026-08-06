@@ -103,6 +103,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // window tree (CORE_WINDOW) above.
     lua.load(CORE_PROJECT).exec()?;
     lua.load(CORE_SYNTAX).exec()?;
+    // LSP policy (docs/lsp.md LS-2): needs the hook bus (buffer-open /
+    // buffer-save tails) and `iota.command`. Its engine layer
+    // (`iota.lsp.__*`) is installed separately by the server via
+    // `lsp::install`; without it these wrappers soft-fail inert.
+    lua.load(CORE_LSP).exec()?;
     lua.load(BASE).exec()?;
     // The bundled `rust`/`lua` language modes: after BASE (they call
     // `iota.mode.define` from CORE_MODE) and after CORE_SYNTAX (their `enter`
@@ -750,6 +755,7 @@ const CORE_SEARCH: &str = include_str!("../../runtime/core/search.lua");
 const CORE_WINDOW: &str = include_str!("../../runtime/core/window.lua");
 const CORE_PROJECT: &str = include_str!("../../runtime/core/project.lua");
 const CORE_SYNTAX: &str = include_str!("../../runtime/core/syntax.lua");
+const CORE_LSP: &str = include_str!("../../runtime/core/lsp.lua");
 const BASE: &str = include_str!("../../runtime/base/init.lua");
 const BASE_MODES: &str = include_str!("../../runtime/base/modes.lua");
 const VIM: &str = include_str!("../../runtime/vim/init.lua");
