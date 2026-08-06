@@ -1223,6 +1223,31 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     =CODEBERG_REPO= variable, Codeberg retirement, enabling GitHub
     Discussions), the AC-5 macOS/Windows platform test, dogfooding,
     then tag =v0.1.0= / flip public / announce.
+63. IN-PROGRESS (opened 2026-08-06): *LSP integration* (Phase 9,
+    pulled forward per AC-8) — the last architecture-invalidating risk
+    checkpoint ("imperceptible-latency LSP or revisit the two-domain
+    model before beta"), taken before the completion framework while
+    change is cheap. Design drafted as =docs/lsp.md= (decisions
+    L-1..L-12, slices LS-1..LS-6): actor-per-server =iota-lsp= crate
+    (the CLAUDE.md actor exception's first real use; transport behind
+    a trait so tests run against a scripted in-memory peer); *zero
+    editor-protocol wire changes* — =DiagnosticsUpdate= stays reserved,
+    diagnostics live as a mark-backed engine paint layer through the
+    TS-3/SR-2 span bake (marks so squiggles remap instead of
+    flickering; the SR-2 drop-on-edit rule is right for search and
+    wrong here), lists are SR-6 results buffers, hover/signature use
+    the message area; requests ride the AL-2 yield-effect vocabulary
+    (=LspStaging= tokens, E_STALE/attribution/C-g inherited unchanged,
+    CG sweep extended); document sync is debounced full-text over
+    =clone_box= snapshots serialized off-thread, with the incremental
+    =LspEdit= log a *measured* contingency (TS-7 lesson); utf-8
+    =positionEncoding= negotiated, UTF-16 conversion confined to the
+    crate (§13's rule); MC §9 multi-cursor policies adopted verbatim;
+    workspace edits apply gather-async/apply-sync, all-or-nothing
+    under per-buffer version guards (L-9), unopened files through the
+    io-effect path; =willSaveWaitUntil= declined on goal-#2 values.
+    LS-6 is the checkpoint itself: a permanent =measure_lsp= harness
+    with three named gates so the verdict is a number. Next: LS-1.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
@@ -1711,6 +1736,10 @@ Per =DESIGN.md= §13. Diagnostics, goto/references, hover, signature help,
 rename, code actions, formatting, workspace symbols, completion source.
 *Risk checkpoint:* does the async architecture deliver imperceptible-latency
 LSP? If not, revisit the two-domain model before beta.
+/(Pulled forward ahead of Phase 8 per AC-8, 2026-07-29. Design closed
+2026-08-06 as =docs/lsp.md= — decisions L-1..L-12, slices LS-1..LS-6;
+plan item 63. The completion source ships with Phase 8 against the
+§12 seam.)/
 
 ** Phase 10: Vim and Emacs Keybinding Packages (2-3 months)
 Both packages built purely on core primitives (scope as v1 plan: vim
