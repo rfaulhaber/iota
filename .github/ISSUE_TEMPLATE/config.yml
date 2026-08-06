@@ -1,0 +1,7 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Feature ideas & design discussion
+    url: https://github.com/rfaulhaber/iota/discussions
+    about: >-
+      Feature work starts as a conversation, not a PR (see
+      CONTRIBUTING.md) — open a discussion here.

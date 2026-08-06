@@ -8,3 +8,6 @@ tmp/
 target/
 result
 rust_out
+
+# local dogfood config (IOTA_CONFIG=test_config)
+test_config/

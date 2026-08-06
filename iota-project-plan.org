@@ -1204,6 +1204,25 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     conduct policy). CONTRIBUTING.md ships a default alpha stance —
     bugs/issues welcome, features start as discussions — for Ryan to
     adjust with the hygiene ruling.
+62. DONE (2026-08-06): *pre-publication secrets scan + the merge* — the
+    AC-4 execution tail. Scan: gitleaks 8.30.1 over the full history
+    (=--log-opts=--all=, 122 commits — =dev='s 109, =main='s initial,
+    and the stale branches' unique commits), *no leaks found*; a
+    complementary all-refs filename sweep for sensitive-looking paths
+    (=.env=/keys/=secret=/=credential=/…) matched only
+    =runtime/core/history.lua= (the SR-3 history ring — false positive
+    on "history"). Ryan then merged =dev= → =main= keeping the
+    slice-by-slice history per the AC-4 ruling, and deleted the three
+    stale remote branches (=crates=, =editor-ui=, =minibuffers=) the
+    scan had covered. The hygiene box closed the same day (rulings +
+    execution recorded inline in AC-4): =test_config/= gitignored,
+    Contributor Covenant 2.1, bug-report issue form + Discussions
+    redirect, stance kept as shipped. *AC-4 cookie [5/5] — every
+    checkpoint execution item is done.* What remains before the tag
+    is Ryan's alone: the web-UI residue (=GH_PAT= secret,
+    =CODEBERG_REPO= variable, Codeberg retirement, enabling GitHub
+    Discussions), the AC-5 macOS/Windows platform test, dogfooding,
+    then tag =v0.1.0= / flip public / announce.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
@@ -1542,7 +1561,7 @@ permissive split for =runtime/=. Landed in commit =30cd608=: =LICENSE=
 nine packages, a CI license-metadata check beside the boundary check,
 and the =CLAUDE.md= decision-log row.
 
-** DONE AC-4: Publication mechanics [3/5]
+** DONE AC-4: Publication mechanics [5/5]
 All post-AC-1. Facts on the ground: origin is
 =codeberg.org/ryf/iota=; =.github/workflows/= already carries =ci.yml=
 (fmt, clippy, tests, and the Rule-2 boundary check) plus =mirror.yml= —
@@ -1550,10 +1569,14 @@ so a GitHub presence already half-exists for CI. /(Overtaken 2026-07-29:
 origin is =github.com/rfaulhaber/iota=; see the canonical-home decision
 below.)/
 
-- [ ] Merge =dev= → =main= before flipping public. Keep the
+- [X] Merge =dev= → =main= before flipping public. Keep the
   slice-by-slice history? (Honest, well-written engineering history —
   proposed: keep — but publishing history is irreversible; run a
   secrets scan over it first regardless.)
+  - Executed 2026-08-06 (item 62): secrets scan clean (gitleaks over
+    all refs, 122 commits, plus a filename sweep); merged keeping the
+    slice history; stale remote branches (=crates=, =editor-ui=,
+    =minibuffers=) deleted.
 - [X] Which internal docs ship publicly: the README currently points to
   =CLAUDE.md= as the orientation document. Keep an agent-flavored doc as
   the public architecture overview, or split into =ARCHITECTURE.md= +
@@ -1585,8 +1608,17 @@ below.)/
     =--locked= throughout. Residual cleanup: delete the =GH_PAT= secret
     and =CODEBERG_REPO= variable in GitHub settings, and retire the
     Codeberg repo (or mark it a mirror) so nothing pushes from it.
-- [ ] Hygiene: untracked =test.lua= in the working tree; issue
+- [X] Hygiene: untracked =test.lua= in the working tree; issue
   templates; "contributions welcome" vs "not yet"; conduct policy.
+  - Executed 2026-08-06 (item 62): =test_config/= (the successor to
+    the stale =test.lua= note) gitignored as the local dogfood config;
+    =CODE_OF_CONDUCT.md= = Contributor Covenant 2.1 (canonical text,
+    contact =ryf@sent.as=); =.github/ISSUE_TEMPLATE/= bug-report form
+    (version/platform/config/repro, debug-client nudge, KNOWN-ISSUES
+    pointer) + =config.yml= routing feature ideas to GitHub
+    Discussions (blank issues stay enabled); contribution stance kept
+    as CONTRIBUTING.md shipped it, plus a Conduct section linking the
+    covenant. Ruled by Ryan 2026-08-06, all three per recommendation.
 
 ** DONE AC-5: Versioning and distribution
 

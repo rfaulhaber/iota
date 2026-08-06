@@ -78,6 +78,10 @@ changed en route. Behavior defined in Lua is tested at the Lua level;
 one recent slice section (e.g. `docs/tui.md` §W-1 or
 `docs/async-loop.md` §9) shows the whole shape.
 
+## Conduct
+
+The project follows the [Contributor Covenant](CODE_OF_CONDUCT.md).
+
 ## License
 
 iota is AGPL-3.0-or-later, including the bundled Lua runtime — the
