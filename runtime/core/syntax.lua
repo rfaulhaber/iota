@@ -82,7 +82,10 @@ end
 -- Highlight group → style spec. Like `capture_groups`, this is policy data:
 -- users and packages override entries by assigning into the table. Specs are
 -- `{ fg = "#rrggbb", bg = "#rrggbb", bold = true, italic = true,
--- underline = true }`; changes take effect on the next `set-language`.
+-- underline = true, underline_color = "#rrggbb", strikethrough = true }`;
+-- `underline` also takes a kind string ("line", "curl", "dotted", "dashed",
+-- "double"), with `true` meaning "line". Changes take effect on the next
+-- `set-language`.
 iota.syntax.theme = {
   attribute   = { fg = "#d19a66" },
   comment     = { fg = "#5c6370", italic = true },

@@ -16,8 +16,8 @@ use iota_protocol::{
     FromClient, FromServer, HelloResult, KeyCode, KeyEvent, Layout, LineUpdate, Modifiers,
     MouseButton, MouseEvent, MouseKind, PROTOCOL_VERSION, ProtocolError, ProtocolVersion,
     RequestId, Rgb, ServerNotification, ServerRequest, ServerResponse, Style, StyleId,
-    StyleTableUpdate, StyledSpan, ViewDelta, ViewId, ViewInfo, ViewSnapshot, Window, WindowId,
-    decode, encode,
+    StyleTableUpdate, StyledSpan, UnderlineKind, ViewDelta, ViewId, ViewInfo, ViewSnapshot,
+    Window, WindowId, decode, encode,
 };
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -57,7 +57,7 @@ fn hello_request() {
                 version: PROTOCOL_VERSION,
             },
         },
-        "81a752657175657374920181a548656c6c6f92a6676f6c64656e920100",
+        "81a752657175657374920181a548656c6c6f92a6676f6c64656e920200",
     );
 }
 
@@ -95,7 +95,7 @@ fn hello_response() {
                 version: PROTOCOL_VERSION,
             })),
         },
-        "81a8526573706f6e7365920181a24f6b81a548656c6c6f92a4696f7461920100",
+        "81a8526573706f6e7365920181a24f6b81a548656c6c6f92a4696f7461920200",
     );
 }
 
@@ -105,7 +105,7 @@ fn style_table_notification() {
         &FromServer::Notification(ServerNotification::StyleTable(StyleTableUpdate {
             entries: vec![(StyleId(0), Style::default())],
         })),
-        "81ac4e6f74696669636174696f6e81aa5374796c655461626c659191920095c0c0c2c2c2",
+        "81ac4e6f74696669636174696f6e81aa5374796c655461626c659191920097c0c0c2c2c0c0c2",
     );
 }
 
@@ -151,11 +151,55 @@ fn styled_style_table_notification() {
                     bg: None,
                     bold: false,
                     italic: true,
-                    underline: false,
+                    underline: None,
+                    underline_color: None,
+                    strikethrough: false,
                 },
             )],
         })),
-        "81ac4e6f74696669636174696f6e81aa5374796c655461626c65919192019593ccc678ccddc0c2c3c2",
+        "81ac4e6f74696669636174696f6e81aa5374796c655461626c65919192019793ccc678ccddc0c2c3c0c0c2",
+    );
+}
+
+/// GC-P: the GU-1 widening — an undercurl with its own color (the diagnostics
+/// squiggle shape) and a double-underlined strikethrough entry, pinning the
+/// [`UnderlineKind`] variant encoding.
+#[test]
+fn widened_style_table_notification() {
+    assert_golden(
+        &FromServer::Notification(ServerNotification::StyleTable(StyleTableUpdate {
+            entries: vec![
+                (
+                    StyleId(2),
+                    Style {
+                        fg: None,
+                        bg: None,
+                        bold: false,
+                        italic: false,
+                        underline: Some(UnderlineKind::Curl),
+                        underline_color: Some(Rgb {
+                            r: 0xe0,
+                            g: 0x6c,
+                            b: 0x75,
+                        }),
+                        strikethrough: false,
+                    },
+                ),
+                (
+                    StyleId(3),
+                    Style {
+                        fg: None,
+                        bg: None,
+                        bold: false,
+                        italic: false,
+                        underline: Some(UnderlineKind::Double),
+                        underline_color: None,
+                        strikethrough: true,
+                    },
+                ),
+            ],
+        })),
+        "81ac4e6f74696669636174696f6e81aa5374796c655461626c659192920297c0c0c2c2a44375726c93cce06c75c2920397c0c0c2c2a6446f75626c65c0c3",
     );
 }
 
@@ -505,7 +549,7 @@ fn incompatible_version_error_response() {
                 client: ProtocolVersion::new(1, 0),
             }),
         },
-        "81a8526573706f6e7365920181a345727281b3496e636f6d70617469626c6556657273696f6e92920100920100",
+        "81a8526573706f6e7365920181a345727281b3496e636f6d70617469626c6556657273696f6e92920200920100",
     );
 }
 

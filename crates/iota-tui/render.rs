@@ -309,8 +309,17 @@ fn to_ratatui(style: ProtoStyle) -> Style {
     if style.italic {
         out = out.add_modifier(Modifier::ITALIC);
     }
-    if style.underline {
+    // ratatui's cell model carries no underline *kind*, so every kind
+    // degrades to a plain underline (GU-1's sanctioned fallback); the color
+    // survives via `underline_color`.
+    if style.underline.is_some() {
         out = out.add_modifier(Modifier::UNDERLINED);
+    }
+    if let Some(Rgb { r, g, b }) = style.underline_color {
+        out = out.underline_color(Color::Rgb(r, g, b));
+    }
+    if style.strikethrough {
+        out = out.add_modifier(Modifier::CROSSED_OUT);
     }
     out
 }

@@ -35,7 +35,7 @@ pub use message::{
 };
 pub use render::{
     CursorMarker, CursorShape, CursorStyle, LineUpdate, Rgb, Style, StyleId, StyleTableUpdate,
-    StyledSpan, ViewDelta, ViewSnapshot,
+    StyledSpan, UnderlineKind, ViewDelta, ViewSnapshot,
 };
 pub use socket::{
     SocketEnd, SocketListener, connect, current_uid, listen, resolve_socket_path, secure_socket_dir,

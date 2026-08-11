@@ -31,6 +31,17 @@ pub struct LineSpan {
     pub style: u32,
 }
 
+/// How a run is underlined, engine-side (mirrors the protocol's kind set —
+/// GU-1 — without importing it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UnderlineKind {
+    Line,
+    Curl,
+    Dotted,
+    Dashed,
+    Double,
+}
+
 /// A resolved visual style, engine-side. The server converts these into
 /// protocol palette entries; `iota-lua` stays protocol-free.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -39,7 +50,9 @@ pub struct StyleDef {
     pub bg: Option<(u8, u8, u8)>,
     pub bold: bool,
     pub italic: bool,
-    pub underline: bool,
+    pub underline: Option<UnderlineKind>,
+    pub underline_color: Option<(u8, u8, u8)>,
+    pub strikethrough: bool,
 }
 
 /// A changed-range span this wide or wider invalidates as an open tail
@@ -226,7 +239,10 @@ fn policy_styles_for(lua: &Lua) -> Option<Function> {
 }
 
 /// Parse a theme spec table: `{ fg = "#rrggbb", bg = "#rrggbb", bold = true,
-/// italic = true, underline = true }`. Malformed color strings raise.
+/// italic = true, underline = true, underline_color = "#rrggbb",
+/// strikethrough = true }`. `underline` also accepts a kind string —
+/// `"line"`, `"curl"`, `"dotted"`, `"dashed"`, `"double"` — with `true`
+/// meaning `"line"`. Malformed colors and unknown kinds raise.
 fn parse_spec(spec: &Table) -> mlua::Result<StyleDef> {
     let color = |key: &str| -> mlua::Result<Option<(u8, u8, u8)>> {
         match spec.get::<Option<String>>(key)? {
@@ -236,12 +252,36 @@ fn parse_spec(spec: &Table) -> mlua::Result<StyleDef> {
             None => Ok(None),
         }
     };
+    let underline = match spec.get::<Option<mlua::Value>>("underline")? {
+        None => None,
+        Some(mlua::Value::Boolean(on)) => on.then_some(UnderlineKind::Line),
+        Some(mlua::Value::String(kind)) => Some(match &*kind.to_str()? {
+            "line" => UnderlineKind::Line,
+            "curl" => UnderlineKind::Curl,
+            "dotted" => UnderlineKind::Dotted,
+            "dashed" => UnderlineKind::Dashed,
+            "double" => UnderlineKind::Double,
+            other => {
+                return Err(mlua::Error::external(format!(
+                    "unknown underline kind: {other:?}"
+                )));
+            }
+        }),
+        Some(other) => {
+            return Err(mlua::Error::external(format!(
+                "`underline` must be a boolean or kind string, got {}",
+                other.type_name()
+            )));
+        }
+    };
     Ok(StyleDef {
         fg: color("fg")?,
         bg: color("bg")?,
         bold: spec.get::<Option<bool>>("bold")?.unwrap_or(false),
         italic: spec.get::<Option<bool>>("italic")?.unwrap_or(false),
-        underline: spec.get::<Option<bool>>("underline")?.unwrap_or(false),
+        underline,
+        underline_color: color("underline_color")?,
+        strikethrough: spec.get::<Option<bool>>("strikethrough")?.unwrap_or(false),
     })
 }
 
@@ -878,6 +918,30 @@ mod tests {
         assert_eq!(parse_hex("61afef"), None);
         assert_eq!(parse_hex("#61af"), None);
         assert_eq!(parse_hex("#61afzz"), None);
+    }
+
+    #[test]
+    fn specs_parse_the_underline_vocabulary() {
+        let lua = Lua::new();
+        let spec = |src: &str| -> mlua::Result<StyleDef> {
+            parse_spec(&lua.load(src).eval::<Table>().unwrap())
+        };
+
+        // Boolean form stays valid: `true` is a plain line.
+        let plain = spec("{ underline = true }").unwrap();
+        assert_eq!(plain.underline, Some(UnderlineKind::Line));
+        assert_eq!(spec("{ underline = false }").unwrap().underline, None);
+
+        let curl = spec(
+            r##"{ underline = "curl", underline_color = "#e06c75", strikethrough = true }"##,
+        )
+        .unwrap();
+        assert_eq!(curl.underline, Some(UnderlineKind::Curl));
+        assert_eq!(curl.underline_color, Some((0xe0, 0x6c, 0x75)));
+        assert!(curl.strikethrough);
+
+        assert!(spec(r#"{ underline = "wavy" }"#).is_err());
+        assert!(spec("{ underline = 4 }").is_err());
     }
 
     #[test]

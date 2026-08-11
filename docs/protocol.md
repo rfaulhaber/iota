@@ -9,7 +9,10 @@
 ## Versioning & freeze (1.0-beta, declared 2026-07-09)
 
 The protocol froze at the close of Phase 5 (Slice G-5, per Rule 5 and
-DESIGN §6.4). `PROTOCOL_VERSION` is **(1, 0)**.
+DESIGN §6.4). `PROTOCOL_VERSION` is **(2, 0)** — bumped from (1, 0) on
+2026-08-11 by GC-P (`docs/gui.md` GU-1): the `Style` widening (underline
+kind enum, `underline_color`, `strikethrough`), breaking under positional
+encoding, done under the beta waiver below.
 
 - **Additive changes bump minor.** Same-major connections negotiate down to
   the lower minor (P4-20): the server's `HelloResult` answers
@@ -17,7 +20,7 @@ DESIGN §6.4). `PROTOCOL_VERSION` is **(1, 0)**.
 - **Breaking changes bump major** and require regenerating the golden pins
   *and* updating `GOLDEN_CORPUS_DIGEST` in `version.rs` — the corpus is
   armed: a digest test in `tests/golden.rs` self-scans the pinned hex
-  literals (FNV-1a 64, currently 33 pins), so an accidental wire-format
+  literals (FNV-1a 64, currently 34 pins), so an accidental wire-format
   change fails two tests and cannot be "fixed" without deliberately
   touching the file that states this policy.
 - **Beta waiver:** until the first public release, a breaking change needs

@@ -16,10 +16,10 @@
 use iota_core::buffer::{Buffer, BufferId};
 use iota_core::editor::Editor;
 use iota_core::view::{View, ViewId as CoreViewId};
-use iota_lua::highlight::{self, LineSpan, StyleDef};
+use iota_lua::highlight::{self, LineSpan, StyleDef, UnderlineKind as EngineUnderline};
 use iota_protocol::{
-    CursorMarker, LineUpdate, Rgb, Style, StyleId, StyleTableUpdate, StyledSpan, ViewDelta,
-    ViewId as WireViewId, ViewSnapshot,
+    CursorMarker, LineUpdate, Rgb, Style, StyleId, StyleTableUpdate, StyledSpan, UnderlineKind,
+    ViewDelta, ViewId as WireViewId, ViewSnapshot,
 };
 use mlua::Lua;
 
@@ -202,6 +202,13 @@ pub(crate) fn default_style_table() -> StyleTableUpdate {
 /// Convert newly interned engine styles into a protocol palette update.
 pub(crate) fn style_updates(defs: Vec<(u32, StyleDef)>) -> StyleTableUpdate {
     let rgb = |(r, g, b)| Rgb { r, g, b };
+    let underline = |kind| match kind {
+        EngineUnderline::Line => UnderlineKind::Line,
+        EngineUnderline::Curl => UnderlineKind::Curl,
+        EngineUnderline::Dotted => UnderlineKind::Dotted,
+        EngineUnderline::Dashed => UnderlineKind::Dashed,
+        EngineUnderline::Double => UnderlineKind::Double,
+    };
     StyleTableUpdate {
         entries: defs
             .into_iter()
@@ -213,7 +220,9 @@ pub(crate) fn style_updates(defs: Vec<(u32, StyleDef)>) -> StyleTableUpdate {
                         bg: def.bg.map(rgb),
                         bold: def.bold,
                         italic: def.italic,
-                        underline: def.underline,
+                        underline: def.underline.map(underline),
+                        underline_color: def.underline_color.map(rgb),
+                        strikethrough: def.strikethrough,
                     },
                 )
             })

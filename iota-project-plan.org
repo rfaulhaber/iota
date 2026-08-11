@@ -1264,6 +1264,28 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     rust-analyzer ready on this repo, sync traffic logged. Next:
     LS-3 (diagnostics) and LS-4 (effect vocabulary + read-only
     features), parallel-safe per G-3.
+64. DONE (2026-08-11): *GUI design closure + slice GC-P* — GUI client
+    design drafted 2026-08-10 as =docs/gui.md= (decisions GU-1..GU-10,
+    slices GC-P/GC-0..GC-5; rendering-stack shortlist A/B recorded as
+    a 2026-08 snapshot that expires; GUI code itself stays post-1.0).
+    GC-P, the one freeze-sensitive piece, landed 2026-08-11 ahead of
+    LS-3 so diagnostics paint gets the vocabulary from day one:
+    protocol =Style= widened (GU-1 — =underline= kind enum
+    Line/Curl/Dotted/Dashed/Double, =underline_color=,
+    =strikethrough=), breaking under positional encoding →
+    =PROTOCOL_VERSION= (1,0)→(2,0) under the beta waiver, corpus
+    regenerated 33→34 pins (new widened-vocabulary pin) + digest;
+    engine =StyleDef= mirrors the kinds protocol-free; theme specs
+    additively accept =underline = <bool|kind string>=,
+    =underline_color=, =strikethrough= (parse unit-tested). TUI
+    degrades all kinds to plain underline (ratatui 0.29 cells carry
+    no kind; color + strikethrough map); debug client renders the
+    kitty-style variant SGRs (=4:3=/=4:4=/=4:5=, =21=, =9=, =58;2=).
+    GU-2 rode along: DESIGN §6.3's =scroll_offset: f32= reservation
+    retired — smooth scrolling is client-side animation between
+    line-quantized viewport states. Live smoke green: undercurl+color
+    and double+strikethrough painted end-to-end through the debug
+    client at protocol 2.0.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

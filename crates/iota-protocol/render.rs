@@ -24,6 +24,20 @@ pub struct Rgb {
     pub b: u8,
 }
 
+/// How a run is underlined (GU-1). `Curl` is the diagnostics squiggle.
+///
+/// Clients render the closest shape their backend offers, degrading to
+/// `Line` — the *kind* is presentation vocabulary, never semantics, so a
+/// lossy rendering is always acceptable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UnderlineKind {
+    Line,
+    Curl,
+    Dotted,
+    Dashed,
+    Double,
+}
+
 /// A resolved visual style — one entry of the client's palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Style {
@@ -31,7 +45,11 @@ pub struct Style {
     pub bg: Option<Rgb>,
     pub bold: bool,
     pub italic: bool,
-    pub underline: bool,
+    pub underline: Option<UnderlineKind>,
+    /// Underline color when it should differ from `fg` — diagnostics paint
+    /// severity-colored squiggles under normally-colored text.
+    pub underline_color: Option<Rgb>,
+    pub strikethrough: bool,
 }
 
 /// Replaces or extends the client's style palette (DESIGN §6.3).

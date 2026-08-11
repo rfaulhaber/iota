@@ -40,7 +40,14 @@ impl ProtocolVersion {
 /// waiver: until the first public release both clients are in-tree and
 /// update atomically with the server, so a major bump needs no
 /// interoperability period — but it still needs the deliberate act above.
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 0);
+///
+/// Bumped to (2, 0) 2026-08-11 (GC-P): the GU-1 [`Style`] widening —
+/// `underline` kind enum, `underline_color`, `strikethrough`. Structs encode
+/// positionally, so the widening is breaking on the wire; done under the
+/// beta waiver, before 1.0-final makes it a migration.
+///
+/// [`Style`]: crate::render::Style
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(2, 0);
 
 /// FNV-1a 64 digest of every golden-corpus pin (`iota-protocol/tests/golden.rs`),
 /// in file order.
@@ -52,7 +59,7 @@ pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 0);
 /// deliberate act the freeze requires: a post-freeze wire change must bump
 /// `PROTOCOL_VERSION`, regenerate the affected pins, and recompute this
 /// digest from the new corpus. There is no other way to make the test pass.
-pub const GOLDEN_CORPUS_DIGEST: u64 = 0x7bf913b12cdcfb04;
+pub const GOLDEN_CORPUS_DIGEST: u64 = 0x7e7c9dd5e6ca3e2c;
 
 #[cfg(test)]
 mod tests {

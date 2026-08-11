@@ -289,8 +289,12 @@ Neovim's UI-protocol history:
   refer to — no cursor/content tearing).
 - The protocol uses logical lines and grapheme-cluster columns. Nothing in
   the protocol assumes a character grid *cell* model beyond spans; a GUI
-  client maps spans to pixels itself. Fractional scroll is representable
-  (`scroll_offset: f32` reserved field) but unused by the TUI.
+  client maps spans to pixels itself. The viewport is line-quantized on the
+  wire, deliberately: smooth scrolling is client-side animation between
+  discrete viewport states (GU-2, `docs/gui.md`), so no fractional scroll
+  offset exists in the view model — pixel geometry is per-client (two
+  mirrors at different fonts disagree on it) and stays on the client side
+  of the boundary.
 - Full-view snapshots exist (`ViewSnapshot`) for attach, resize, and recovery
   after a client reports a damage gap. The skeleton server also snapshots on
   scroll (a `scroll`-carrying delta is a later optimization) and otherwise

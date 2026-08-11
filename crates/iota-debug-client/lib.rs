@@ -18,7 +18,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use iota_client::Client;
-use iota_protocol::{CursorShape, KeyCode, KeyEvent, Modifiers, Style, StyledSpan};
+use iota_protocol::{CursorShape, KeyCode, KeyEvent, Modifiers, Style, StyledSpan, UnderlineKind};
 
 /// Run the REPL until the user quits, the input ends, or the server shuts down.
 ///
@@ -567,14 +567,32 @@ fn sgr(style: &Style) -> Option<String> {
     if style.italic {
         codes.push("3".to_owned());
     }
-    if style.underline {
-        codes.push("4".to_owned());
+    if let Some(kind) = style.underline {
+        // Kitty-style colon subparameters for the styled variants; terminals
+        // without them show the run un-underlined, which is fine for a
+        // debug dump.
+        codes.push(
+            match kind {
+                UnderlineKind::Line => "4",
+                UnderlineKind::Curl => "4:3",
+                UnderlineKind::Dotted => "4:4",
+                UnderlineKind::Dashed => "4:5",
+                UnderlineKind::Double => "21",
+            }
+            .to_owned(),
+        );
+    }
+    if style.strikethrough {
+        codes.push("9".to_owned());
     }
     if let Some(fg) = style.fg {
         codes.push(format!("38;2;{};{};{}", fg.r, fg.g, fg.b));
     }
     if let Some(bg) = style.bg {
         codes.push(format!("48;2;{};{};{}", bg.r, bg.g, bg.b));
+    }
+    if let Some(uc) = style.underline_color {
+        codes.push(format!("58;2;{};{};{}", uc.r, uc.g, uc.b));
     }
     if codes.is_empty() {
         None

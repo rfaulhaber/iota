@@ -28,6 +28,7 @@
 | `docs/async-loop.md`                | The async server loop: unified wake sources, per-segment effect attribution, background parsing (expands `DESIGN.md` §4–5). |
 | `docs/search.md`                    | Search & replace design: engine, view-scoped overlays, incremental search state, replace, project search, slice plan (expands `DESIGN.md` §14). |
 | `docs/lsp.md`                       | LSP integration design: server lifecycle, document sync, diagnostics as engine paint, request effects, workspace edits, slice plan (expands `DESIGN.md` §13). |
+| `docs/gui.md`                       | GUI client design (post-1.0 scope): feasibility findings, freeze-sensitive protocol obligations (GU-1/GU-2), rendering-stack shortlist, slice plan. Drafted 2026-08-10. |
 | `docs/divergences.md`               | Living tracker of code↔DESIGN divergences (D1–D8) and their resolutions.                                        |
 
 ## What Is Iota?
