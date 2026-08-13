@@ -82,7 +82,7 @@ compressed to what the design leans on:
 | GU-3 | **IME preedit is client-local; `TextInput` is the commit path. No wire change.** The GUI draws composition text as an overlay at the caret, positions the candidate window from the caret's pixel rect, and on commit sends the composed string via the existing `TextInput` notification (the bracketed-paste path, G4-1). The server never learns a composition existed. Mirrors don't see preedit — matching terminal behavior, where composition happens in the terminal emulator. | Neovide's 2.5-year preedit saga was a missing-API problem: Neovim owns rendering, so preedit *had* to cross the wire, and there was no message for it. Iota clients own rendering, so preedit is chrome — the same class as the `:` command line the TUI draws locally. This must be a recorded decision rather than an accident, because the obvious-looking alternative (a `Preedit` notification) would be designing wire surface for a renderer that doesn't exist yet — the G5 lesson, and L-2's. |
 | GU-4 | **Cell metrics own the terminal-unit mapping.** The GUI derives a cell from its font: advance width of a reference glyph × line height (ascent + descent + gap). `Resize` reports `floor(drawable_px / cell)` with chrome (status bar) excluded, mirroring the TUI's `rows - 1` (G1-5). `Layout` rects arrive in cells (G3-3) and multiply back to pixel rects — splits land on cell boundaries, accepted for v1. Mouse clicks convert pixel → display column through the client's own shaped layout, then ride the existing `Mouse` message in the TUI's display-column convention (G4-2/G4-6); verifying that convention end-to-end is a named GC-1 task. | The wire speaks cells in exactly three places (Resize, Layout, Mouse) and all three have a lossless monospace mapping — no protocol change needed, just a documented convention. Hit-testing through the same shaped layout used for painting keeps click targets and glyphs consistent by construction (the thing Neovide's grid could guarantee and a naive pixel→column division would break on wide graphemes). |
 | GU-5 | **`iota-client` grows a wake hook** — additive, no wire change: a way for the transport drain to signal an external event loop (callback or exported channel handle) so server pushes wake the GUI's `EventLoopProxy` instead of being discovered on the next input. `tick()`/`drain()` stay; the TUI is untouched. | `tick()`'s block-for-one-render sync point is built for the TUI's poll loop. A windowing event loop is callback-driven and must not poll; background pushes (diagnostics, async highlights) otherwise sit undelivered while the user isn't typing. |
-| GU-6 | **No widget framework.** The client is a painter plus an input translator over server-owned state; framework text widgets own their text and their state models fight that shape. Assembly instead: **shortlist A** = winit + wgpu + glyphon (cosmic-text) — conservative, every piece versioned, Neovide-shaped; **shortlist B** = winit + vello + parley — the momentum bet, best editing-grade text/IME primitives, alpha-status rendering. GC-0 settles A vs B empirically. Declined: gpui, iced, egui, slint, floem, makepad (§9, with reasons and dates). | The survey's structural finding: general frameworks earn their complexity managing application state, and this client has none. Every serious analogue of "thin GUI over an editor server" (Neovide foremost) is winit plus a painter. The A/B split is real — A is shippable today on stable crates, B has strictly better text primitives (parley's compose API, cursor geometry) on self-described-alpha rendering — and arguing it on paper is worth less than a few hundred lines of spike (§2, stack-choice cost). |
+| GU-6 | **No widget framework.** The client is a painter plus an input translator over server-owned state; framework text widgets own their text and their state models fight that shape. Assembly instead: **shortlist A** = winit + wgpu + glyphon (cosmic-text) — conservative, every piece versioned, Neovide-shaped; **shortlist B** = winit + vello + parley — the momentum bet, best editing-grade text/IME primitives, alpha-status rendering. GC-0 settles A vs B empirically. Declined: gpui, iced, egui, slint, floem, makepad (§9, with reasons and dates). | The survey's structural finding: general frameworks earn their complexity managing application state, and this client has none. Every serious analogue of "thin GUI over an editor server" (Neovide foremost) is winit plus a painter. The A/B split is real — A is shippable today on stable crates, B has strictly better text primitives (parley's compose API, cursor geometry) on self-described-alpha rendering — and arguing it on paper is worth less than a few hundred lines of spike (§2, stack-choice cost). **Resolved at GC-0 (2026-08-13): shortlist A** — numbers and the recorded costs of the choice in the GC-0 record (§5). |
 | GU-7 | **Shape whole lines, color per span.** Each line shapes as one run over its full text; span boundaries color the resulting glyphs, never split the shaping input. Hit-testing and caret x-position use the same shaped layout. | Ligatures survive style-span boundaries (a highlighter splitting `->` across two spans must not break the ligature — the client owns this, so the server's span granularity stays a pure policy choice). One layout for paint, hit-test, and caret means the three can never disagree. |
 | GU-8 | **Event-driven redraw with an animation clock, never unconditional frames.** Repaint on: server message applied, input sent, animation active, window system demand. The one-render-per-input protocol invariant (§6.3) stays the latency sync point; animation frames run only while an animation (scroll interpolation, caret) is live, at vsync cadence with a clamped dt. Per-platform vsync/present strategy is GC-2 work, measured, with Neovide's issue history as the map of the minefield. | Idle CPU is a table-stakes editor requirement; Neovide's PR history (polling → event-driven, #2167) is the documented lesson. The compositor owns most end-to-end latency (§2), so the app-side design goal is to never *add* a frame of buffering to what the platform already imposes. |
 | GU-9 | **Accessibility is designed-for, deferred to GC-5.** AccessKit is the only game in Rust; on shortlist A or B it is a direct integration (neither winit path ships it). The `ViewState` line cache + cursor set is the tree source; the integration point is recorded now so the renderer isn't built in a shape that can't express it. | Zero frameworks in the survey ship a maintained thin-editor-client precedent *with* accessibility; the ones that ship AccessKit at all (egui, slint, masonry) were declined for other reasons. Deferring the slice is honest scope control; designing the seam now is what keeps deferral from becoming exclusion. |
@@ -122,7 +122,7 @@ caret treatment.
 | Slice | Status | Delivers |
 |-------|--------|----------|
 | **GC-P** | **Landed 2026-08-11** | GU-1's `Style` widening end-to-end: protocol types, (2, 0) bump, golden regeneration (33 → 34 pins — a new pin covers the widened vocabulary), TUI mapping, Lua style-group tables gain the optional keys (additive: `underline` takes `true` or a kind string, plus `underline_color`/`strikethrough`). GU-2's DESIGN §6.3 edit rode along. No GUI code. **As-built:** ratatui 0.29's cell model carries no underline *kind*, so the TUI degrades every kind to plain underline — color and strikethrough map fully (`underline-color` is a default ratatui feature); TUI undercurl waits on ratatui, not on iota. The debug client, writing raw SGR, renders the variants for real (`4:3`/`4:4`/`4:5`, `21`, `9`, `58;2` underline color) — variant-capable terminals show true squiggles through it. The "LSP severity groups adopt undercurl" deliverable folded forward into LS-3, which had not yet been built: LS-3 defines `iota.lsp.diagnostic_groups` against the widened vocabulary from day one instead of being retouched. |
-| GC-0 | Unscheduled (post-1.0, or pulled forward at will) | The stack spike: a few hundred throwaway lines painting `ViewSnapshot`/`ViewDelta` from a live daemon and sending keys, built twice — once per shortlist. Exit criteria: keystroke→paint latency measured; a 200 KB syntax-highlighted buffer scrolled; ligatures + CJK + emoji rendered; preedit hello-world; HiDPI checked. Output: the A/B decision, recorded here with numbers. |
+| GC-0 | **Landed 2026-08-13** (pulled forward) | The stack spike, built twice as designed: `spikes/gc0-a` (glyphon) and `spikes/gc0-b` (vello/parley), ~600 lines each over `iota-client` against a live `--mode daemon` socket — same harness, benches, and measurement boundary. Exit criteria all exercised except live IME (no IME daemon on the dev host; both spikes wire the preedit overlay + `TextInput` commit path, real composition deferred to GC-3). **Decision: shortlist A — winit + wgpu + glyphon — builds GC-1.** Numbers and rationale in the GC-0 record below. |
 | GC-1 | Unscheduled | `iota-gui` walking skeleton on the chosen stack: window, snapshot/delta paint, key translation, resize reporting, status line, quit — debug-client parity through the real protocol. Verifies the GU-4 mouse display-column convention end-to-end. GU-5's wake hook lands here. |
 | GC-2 | Unscheduled | Animation & pacing: scroll interpolation, caret animation, event-driven redraw discipline, per-platform vsync strategy — measured against the §6.5 budgets. |
 | GC-3 | Unscheduled | Text input depth: IME preedit overlay + candidate positioning (GU-3), `arboard` clipboard both directions, the modal `Prompt` overlay. |
@@ -130,10 +130,85 @@ caret treatment.
 | GC-5 | Unscheduled | AccessKit tree over the line cache + cursors (GU-9). |
 
 GC-P was the only work this document scheduled; it landed 2026-08-11,
-closing the one freeze risk the exploration surfaced and serving the
-in-flight LSP paint work on its own merits. Everything GC-0+ waits for
-the GUI to be deliberately taken up — the walking-skeleton ethos
-applies then (a visibly usable window early), not now.
+closing the one freeze risk the exploration surfaced. The GUI was then
+deliberately taken up 2026-08-13, starting with GC-0; GC-1+ proceed on
+the walking-skeleton ethos (a visibly usable window early).
+
+### GC-0 record (2026-08-13)
+
+Setup: 197×101-cell grid (1896×2048 px, scale 1), JetBrains Mono 16 px
+loaded from a file path (`--font-dir`), the 219 KB `iota-server/lib.rs`
+as fixture with rust syntax attached, fresh daemon per round (see the
+style-replay bug below), RTX 2070 SUPER / Vulkan / niri Wayland.
+"prep" = everything before surface acquire (shape + span styling +
+atlas/scene + GPU submit); presentation pacing under Fifo is excluded —
+that is GC-2's territory, identical for both stacks.
+
+| µs, p50 / p95                              | A: glyphon 0.12 | B: vello 0.9 + parley 0.11 |
+|--------------------------------------------|-----------------|----------------------------|
+| typing round trip (send → render applied)  | 441 / 611       | 434 / 497                  |
+| typing prep                                | **336 / 430**   | 1590 / 1793                |
+| scroll prep, line cache warm               | **329 / 545**   | 1540 / 1867                |
+| scroll prep, no cache (reshape ~100 lines) | 3751 / 4391     | 3696 / 4685                |
+| cold first frame (max)                     | ~17000          | **~10900**                 |
+
+Readings. The identical no-cache rows are §9's shaping convergence made
+empirical — both stacks shape through HarfRust at ~37 µs per styled
+line, so the per-line shaped-layout cache (§4) is what matters, and it
+works: warm-cache prep is ~11× cheaper than reshaping. The 4.7× gap in
+steady-state prep is pure paint architecture: glyphon's prepare on
+unchanged lines is atlas lookups plus vertex regeneration, while vello
+re-encodes and re-rasterizes the full scene every frame. Identical
+round-trip columns cross-validate that the wire and server costs are
+stack-independent (~0.44 ms through a real socket including a 101-row
+render). Keystroke→scene is therefore ~0.8 ms p50 — inside Neovide's
+"app-side ~1 ms" (§2) with the compositor owning the rest.
+
+**Decision (resolves GU-6's A/B): shortlist A.** Steady-state frame
+cost 0.33 ms vs 1.55 ms at full-screen editor size is the operative
+number — GC-2's animation frames ride it at vsync cadence, and at
+high-refresh (240 Hz ≈ 4.2 ms budget) A leaves 12× headroom where B
+leaves ~2.7×. A is also the stable-versioned, pure-Rust-build option.
+Recorded costs of choosing A, so GC-1+ walk in with eyes open: rects
+and text decorations are hand-rolled (the spike needed a ~130-line
+instanced quad pipeline; vello draws both natively), quad colors must
+be explicitly linearized for sRGB surfaces (the spike hit the
+double-encoding bug; vello was correct out of the box), first-frame
+atlas population is ~17 ms (hide behind window map-in), and there is no
+app-level CPU fallback (§7: vello has `vello_cpu`; on Nix hosts
+Mesa/lavapipe provides a system-level Vulkan fallback, accepted for
+v1). Parley's compose API remains the reference reading for GC-3's IME
+work even though parley itself isn't linked.
+
+Findings beyond the stack question, all field-verified against a live
+daemon:
+
+- Both spikes render ligatures across style-span boundaries (GU-7
+  works as designed), CJK via system fallback, and color emoji; both
+  fall back to a placeholder for ZWJ sequences (👨‍👩‍👧‍👦) — recorded as a
+  shared limitation, not a differentiator.
+- HiDPI (forced scale 2 via `WINIT_X11_SCALE_FACTOR` on the X11
+  backend): both shape at the scaled pixel size — crisp, with cell
+  metrics doubling and the reported grid halving (GU-4's mapping holds
+  under scale).
+- **Server bug found (fixed by neither spike — Rule: spikes touch no
+  server code): the style table does not replay to late-joining
+  connections.** `take_new_styles` drains a global newly-interned
+  queue to whichever connection renders first; every later connection
+  receives spans whose `StyleId`s it was never told, and renders
+  unstyled. The TUI never sees this (first and usually only
+  connection); the third client found it within the hour — the
+  walking-skeleton argument in miniature. Filed in `KNOWN-ISSUES.md`;
+  LS-3 diagnostics paint across a mirror pair will need the fix.
+- The dev shell now carries the GUI runtime/build closure: wayland,
+  libxkbcommon, vulkan-loader, libGL, X11 client libs on
+  `LD_LIBRARY_PATH`, plus pkg-config/fontconfig (a stack-B build-time
+  need, kept — it costs nothing and unblocks future comparisons).
+- Environment quirk, not iota's: niri's virtual-keyboard protocol
+  (wtype) events never surface as winit `KeyboardInput`, so scripted
+  end-to-end keystrokes were measured at the protocol layer instead
+  (the bench modes); interactive typing through winit needs a human at
+  the keyboard.
 
 ## 6. Testing
 
@@ -188,6 +263,22 @@ moment `DiagnosticsUpdate` gets designed, additively, against a real
 renderer. Nothing here front-runs that.
 
 ## 9. Ecosystem record (2026-08 snapshot — expires)
+
+**Re-verified 2026-08-13 at GC-0** (crates.io + upstream manifests):
+winit 0.30.13 stable, 0.31 still beta (beta.2, 2025-11 — the §7 IME
+churn warning stands; both spikes pinned 0.30.13). glyphon 0.12.0
+(wgpu **30**, cosmic-text 0.19); vello 0.9.0 (wgpu **29**, deliberately
+held back between releases) — the two stacks currently cannot share a
+wgpu device, only a winit loop; each spike was its own binary, so this
+cost nothing, but it is the version-treadmill split in miniature.
+vello_cpu/vello_hybrid 0.2.0 shipped 2026-08-07 — the CPU-fallback
+story on the B side is real and the most actively released part of the
+project. cosmic-text 0.19 grew text-decoration attrs (underline/
+strikethrough now expressible in-shaping on the A side too). All four
+projects actively maintained; glyphon's git tags lag its crates.io
+releases (hygiene, not abandonment). arboard 3.6.1 (~1 yr old, repo
+active). parley 0.11's compose/IME + cursor-geometry API confirmed
+present.
 
 Primary-sourced survey, 2026-08-07..10. Full detail lives in the
 exploration conversation; this section records what the decisions above

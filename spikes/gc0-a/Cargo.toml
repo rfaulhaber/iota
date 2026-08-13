@@ -1,0 +1,26 @@
+# GC-0 spike A (throwaway): its own workspace, deliberately outside the root
+# workspace and its lint wall — spike code may unwrap/println freely.
+[package]
+name = "gc0-a"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "gc0-a"
+path = "main.rs"
+
+[dependencies]
+iota-client = { path = "../../crates/iota-client" }
+iota-protocol = { path = "../../crates/iota-protocol" }
+winit = "0.30.13"
+wgpu = "30.0"
+glyphon = "0.12"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+
+[workspace]
+
+# Debug info in release: the spike is a measurement instrument.
+[profile.release]
+debug = true

@@ -1286,6 +1286,32 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     line-quantized viewport states. Live smoke green: undercurl+color
     and double+strikethrough painted end-to-end through the debug
     client at protocol 2.0.
+65. DONE (2026-08-13): *Slice GC-0 — GUI rendering-stack spike* — the
+    GUI deliberately taken up; GC-0 built both shortlist stacks as
+    designed (=spikes/gc0-a= winit+wgpu+glyphon, =spikes/gc0-b=
+    winit+vello+parley; own workspaces outside the lint wall, clients
+    of =iota-client= over a real daemon socket per Rule 2).
+    Ecosystem re-verified first (§9 amendment): winit 0.31 still
+    beta → pinned 0.30.13; glyphon 0.12 rides wgpu 30 while vello 0.9
+    holds wgpu 29 — the stacks can share a winit loop but not a GPU
+    device. Exit criteria: ligatures across style-span boundaries,
+    CJK, color emoji (shared ZWJ-sequence gap), HiDPI at forced
+    scale 2 (metrics double, grid halves), 219 KB syntax-highlighted
+    fixture typed into and scrolled; preedit overlay wired in both,
+    live IME deferred to GC-3 (no IME daemon on host). Measured at
+    197×101 cells: typing round trip ~440 µs p50 for both (server
+    cost is stack-independent); prep p50 336 µs (A) vs 1590 µs (B)
+    warm-cache; no-cache reshape ~3.7 ms for both (HarfRust
+    convergence — the per-line layout cache is what matters).
+    *Decision (GU-6 resolved): shortlist A builds GC-1*; full record
+    with the costs of the choice in =docs/gui.md= §5. Found and filed
+    (=KNOWN-ISSUES.md=): the style table does not replay to
+    late-joining connections (=take_new_styles= drains a global
+    queue) — the third client exposed an F-2 multi-client gap the TUI
+    can never see; fix due at latest with LS-3 diagnostics across a
+    mirror pair. Dev shell grew the GUI closure (wayland, xkbcommon,
+    vulkan-loader, libGL, X11 libs, pkg-config+fontconfig). Next:
+    GC-1 walking skeleton on stack A (GU-5 wake hook lands there).
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

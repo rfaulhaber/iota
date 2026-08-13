@@ -25,3 +25,17 @@ the `iota.window.resize` primitive, and layout save/restore as plain
 Lua tables. The missing piece is the mouse gesture — dragging a window
 separator does nothing. The primitive the gesture would drive exists;
 the TUI drag handler does not.
+
+## Style table does not replay to late-joining clients
+
+A daemon serving multiple connections sends newly interned style
+entries only to whichever connection renders first after the intern:
+`take_new_styles` drains a runtime-global queue (found 2026-08-13 by
+the GC-0 GUI spikes, `docs/gui.md` §5). A client that connects after
+highlighting has been attached receives spans whose `StyleId`s it was
+never announced and renders them unstyled. Single-client sessions —
+the default in-process editor and a lone TUI over the socket — never
+hit this. The fix is per-connection style-table bookkeeping (replay the
+interned table on `Hello`, or track a per-connection high-water mark);
+it lands with the first slice that needs two styled clients at once,
+at latest LS-3's diagnostics paint across a mirror pair.
