@@ -16,8 +16,8 @@ use iota_protocol::{
     FromClient, FromServer, HelloResult, KeyCode, KeyEvent, Layout, LineUpdate, Modifiers,
     MouseButton, MouseEvent, MouseKind, PROTOCOL_VERSION, ProtocolError, ProtocolVersion,
     RequestId, Rgb, ServerNotification, ServerRequest, ServerResponse, Style, StyleId,
-    StyleTableUpdate, StyledSpan, UnderlineKind, ViewDelta, ViewId, ViewInfo, ViewSnapshot,
-    Window, WindowId, decode, encode,
+    StyleTableUpdate, StyledSpan, UnderlineKind, ViewDelta, ViewId, ViewInfo, ViewSnapshot, Window,
+    WindowId, decode, encode,
 };
 
 fn to_hex(bytes: &[u8]) -> String {

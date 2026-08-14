@@ -932,10 +932,9 @@ mod tests {
         assert_eq!(plain.underline, Some(UnderlineKind::Line));
         assert_eq!(spec("{ underline = false }").unwrap().underline, None);
 
-        let curl = spec(
-            r##"{ underline = "curl", underline_color = "#e06c75", strikethrough = true }"##,
-        )
-        .unwrap();
+        let curl =
+            spec(r##"{ underline = "curl", underline_color = "#e06c75", strikethrough = true }"##)
+                .unwrap();
         assert_eq!(curl.underline, Some(UnderlineKind::Curl));
         assert_eq!(curl.underline_color, Some((0xe0, 0x6c, 0x75)));
         assert!(curl.strikethrough);
