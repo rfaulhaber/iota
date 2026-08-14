@@ -56,6 +56,15 @@ pub fn run<R: BufRead + 'static, W: Write + 'static>(
 
         match interpret(trimmed) {
             Action::Quit => {
+                // Apply anything still queued and reprint before leaving, so a
+                // scripted session's final logged state is the truth. The
+                // lockstep tick can run one render behind whenever unsolicited
+                // pushes interleave (AL-1); exiting without this drain froze
+                // that stale frame into the log — the artifact behind GC-1's
+                // misdiagnosed "TextInput dropped under multi-client" report.
+                if client.drain().is_ok() {
+                    render(client, &mut *output.borrow_mut())?;
+                }
                 let _ = client.goodbye();
                 break;
             }

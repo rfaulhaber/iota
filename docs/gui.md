@@ -123,7 +123,7 @@ caret treatment.
 |-------|--------|----------|
 | **GC-P** | **Landed 2026-08-11** | GU-1's `Style` widening end-to-end: protocol types, (2, 0) bump, golden regeneration (33 → 34 pins — a new pin covers the widened vocabulary), TUI mapping, Lua style-group tables gain the optional keys (additive: `underline` takes `true` or a kind string, plus `underline_color`/`strikethrough`). GU-2's DESIGN §6.3 edit rode along. No GUI code. **As-built:** ratatui 0.29's cell model carries no underline *kind*, so the TUI degrades every kind to plain underline — color and strikethrough map fully (`underline-color` is a default ratatui feature); TUI undercurl waits on ratatui, not on iota. The debug client, writing raw SGR, renders the variants for real (`4:3`/`4:4`/`4:5`, `21`, `9`, `58;2` underline color) — variant-capable terminals show true squiggles through it. The "LSP severity groups adopt undercurl" deliverable folded forward into LS-3, which had not yet been built: LS-3 defines `iota.lsp.diagnostic_groups` against the widened vocabulary from day one instead of being retouched. |
 | GC-0 | **Landed 2026-08-13** (pulled forward) | The stack spike, built twice as designed: `spikes/gc0-a` (glyphon) and `spikes/gc0-b` (vello/parley), ~600 lines each over `iota-client` against a live `--mode daemon` socket — same harness, benches, and measurement boundary. Exit criteria all exercised except live IME (no IME daemon on the dev host; both spikes wire the preedit overlay + `TextInput` commit path, real composition deferred to GC-3). **Decision: shortlist A — winit + wgpu + glyphon — builds GC-1.** Numbers and rationale in the GC-0 record below. |
-| GC-1 | **Landed 2026-08-14** | `iota-gui` walking skeleton on the chosen stack: window, snapshot/delta paint, key translation, resize reporting, status line, quit — debug-client parity through the real protocol. Verifies the GU-4 mouse display-column convention end-to-end. GU-5's wake hook lands here. **As-built:** all delivered, plus wheel scroll, CursorStyle shapes, decoration painting (kinds degrade to plain line), and the spike's preedit overlay carried forward; details and the §4 corrections in the GC-1 record below. Found and filed a second multi-client server bug (`TextInput` dropped while a second client is connected, `KNOWN-ISSUES.md`). |
+| GC-1 | **Landed 2026-08-14** | `iota-gui` walking skeleton on the chosen stack: window, snapshot/delta paint, key translation, resize reporting, status line, quit — debug-client parity through the real protocol. Verifies the GU-4 mouse display-column convention end-to-end. GU-5's wake hook lands here. **As-built:** all delivered, plus wheel scroll, CursorStyle shapes, decoration painting (kinds degrade to plain line), and the spike's preedit overlay carried forward; details and the §4 corrections in the GC-1 record below. A suspected second multi-client server bug (`TextInput` dropped) was filed at landing and **retracted 2026-08-14 after investigation** — a smoke-harness display artifact, not a server fault; see the record's correction. |
 | GC-2 | Unscheduled | Animation & pacing: scroll interpolation, caret animation, event-driven redraw discipline, per-platform vsync strategy — measured against the §6.5 budgets. |
 | GC-3 | Unscheduled | Text input depth: IME preedit overlay + candidate positioning (GU-3), `arboard` clipboard both directions, the modal `Prompt` overlay. |
 | GC-4 | Unscheduled | Layout & mouse: split rects, click-to-caret, hover wheel routing, scale-factor changes, `ViewInfo` titles. |
@@ -276,13 +276,32 @@ unprompted. Status bar (message-else-status, TUI policy, with the
 5-second message timeout as a `WaitUntil` deadline — no polling) and
 syntax styling through the style table verified by screenshot.
 
-**Second multi-client server bug found** (the walking-skeleton
-argument, again): with any second client connected — no mirror
-needed — text sent via `TextInput` by the first client is silently
-dropped while `Key` events keep working. Zero GUI involvement
-(reproduced with two debug clients); filed in `KNOWN-ISSUES.md` next
-to GC-0's style-replay gap, which the mirror smoke also re-confirmed
-(the late-joining GUI renders the mirrored buffer unstyled).
+**"Second multi-client server bug" — retracted (2026-08-14).** The
+landing-day smoke reported `TextInput` silently dropped whenever a
+second client was connected. Instrumented investigation the next day
+(probes at the server's input arm, the Lua commit path, and every
+`render_view` emission) proved the server correct at every hop: the
+text commits, the acting client is sent the damaged-line delta, and
+the mirror re-syncs with the P4-10 snapshot — in every topology tried
+(sibling views and true mirrors, with and without highlighting,
+in-process and socket, pre-registered and accept-path connections).
+The report was a three-part harness artifact: (a) the `-f` file open
+is an async load whose render splits per AL-2, desyncing the lockstep
+debug client's *display* one render behind; (b) the pipe-fed smoke put
+its refresh in the same chunk as the insert — violating the SR-6
+sleep-interleaving rule — so every drain missed the in-flight render
+by microseconds; (c) `:q` exited without a final drain, freezing the
+stale frame into the log as false evidence. Remediation: the debug
+client now drains and reprints before quitting; regression tests pin
+`TextInput` under a second connection, and the full mirror-smoke shape
+end-to-end; the `KNOWN-ISSUES.md` entry is withdrawn. GC-0's
+style-replay gap, which the mirror smoke re-confirmed (the
+late-joining GUI renders the mirrored buffer unstyled), stands. The
+investigation also closed a real GC-1 hole found on the way: a
+content-driven repaint that lost the surface (`get_current_texture`
+non-success) silently skipped the frame without re-requesting a
+redraw, which could freeze applied state off-screen; skips now
+re-request.
 
 Deferred, per plan: smooth scrolling, caret blink, vsync/pacing
 (GC-2); IME candidate positioning + `arboard` clipboard + modal

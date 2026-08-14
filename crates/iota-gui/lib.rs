@@ -604,8 +604,13 @@ impl App<'_> {
         )?;
 
         let wgpu::CurrentSurfaceTexture::Success(frame) = gfx.surface.get_current_texture() else {
-            // Lost/outdated surface: skip the frame; the window system asks
-            // again (and a resize reconfigures).
+            // Lost/outdated/timed-out surface: skip the frame but ask for
+            // another — this redraw was content-driven, so waiting for the
+            // window system to volunteer one would freeze the previous frame
+            // on screen (a resize reconfigures the surface separately).
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
             return Ok(());
         };
         let target = frame.texture.create_view(&Default::default());

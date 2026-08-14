@@ -1336,9 +1336,34 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     (=KNOWN-ISSUES.md=): with any second client connected, the first
     client's =TextInput= is silently dropped (=Key= events work) —
     reproduced with two debug clients, no GUI involved; the mirror
-    smoke also re-confirmed the GC-0 style-replay gap. Next: GC-2
-    (animation/pacing) or LS-3 — the GUI can now dogfood diagnostics
-    paint.
+    smoke also re-confirmed the GC-0 style-replay gap. /Amended
+    2026-08-14: the TextInput finding was retracted — see item 67./
+    Next: GC-2 (animation/pacing) or LS-3 — the GUI can now dogfood
+    diagnostics paint.
+67. DONE (2026-08-14): *TextInput multi-client investigation —
+    retraction, not a fix*. Instrumenting every hop (server input arm,
+    Lua =commit_text=/=insert_replacing=, per-connection
+    =render_view= emissions) proved the server correct: the commit
+    lands, the acting client gets the damaged-line delta, the mirror
+    re-syncs via the P4-10 snapshot — across sibling views, true
+    mirrors, ±highlighting, in-process and socket, pre-registered and
+    accept-path connections. The GC-1 report was a harness artifact:
+    the =-f= async load render (AL-2 split) desynced the lockstep
+    debug client's display one render behind; the smoke's refresh sat
+    in the same pipe chunk as the insert (violating the SR-6
+    sleep-interleaving rule), so drains missed by microseconds; and
+    =:q= exited without a final drain, freezing the stale frame into
+    the log. Landed: debug client drains+reprints on quit (the
+    harness's final state is now truthful); three regression tests
+    (=TextInput= and self-insert under a second connection; the full
+    mirror-smoke shape end-to-end over the accept path, cua + async
+    =edit= + =End= + =TextInput=, sentinel-drained per AL-2);
+    =KNOWN-ISSUES.md= entry withdrawn; GC-1 record corrected. Bonus
+    real fix found on the way: a GUI content-driven repaint that lost
+    its surface skipped the frame without re-requesting a redraw —
+    applied state could freeze off-screen; skips now re-request. The
+    GC-0 style-replay gap stands, unaffected. Next: GC-2 or LS-3 as
+    before.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

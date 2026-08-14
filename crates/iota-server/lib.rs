@@ -2852,6 +2852,137 @@ mod tests {
         handle.join().unwrap().unwrap();
     }
 
+    #[test]
+    fn text_input_applies_while_a_second_client_is_connected() {
+        // Found at GC-1 (KNOWN-ISSUES): with any second client connected — no
+        // mirror needed — the first client's `TextInput` was silently dropped
+        // while its `Key` events kept working.
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            Server::new().unwrap().serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        hello(&client_b);
+
+        client_a
+            .send(FromClient::Notification(ClientNotification::TextInput {
+                text: "XYZ".to_owned(),
+            }))
+            .unwrap();
+        let text = loop {
+            if let Some((_, text, _)) = render_parts(&client_a.recv().unwrap()) {
+                break text;
+            }
+        };
+        assert_eq!(
+            text, "XYZ",
+            "TextInput must commit with a second client connected"
+        );
+
+        drop(client_a);
+        drop(client_b);
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn key_self_insert_applies_while_a_second_client_is_connected() {
+        // The Key twin of the test above, scoping the same bug: is it the
+        // TextInput path specifically, or any edit under two live sessions?
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            Server::new().unwrap().serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        hello(&client_b);
+
+        client_a.send(char_key('x')).unwrap();
+        let text = loop {
+            if let Some((_, text, _)) = render_parts(&client_a.recv().unwrap()) {
+                break text;
+            }
+        };
+        assert_eq!(
+            text, "x",
+            "self-insert must commit with a second client connected"
+        );
+
+        drop(client_a);
+        drop(client_b);
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn text_input_commits_and_reaches_a_mirror_after_attach() {
+        // The full shape of GC-1's mirror smoke, over the daemon's real accept
+        // path: A opens a file (an *async* load — its render splits per AL-2,
+        // which is what desynced the lockstep debug client and produced the
+        // misdiagnosed "TextInput dropped under multi-client" report), B
+        // attaches as a mirror, and only then does A move and commit text.
+        // Both connections must converge on the committed content. Assertions
+        // drain to a sentinel and judge cumulative text — never recv
+        // positions (AL-2) — because unsolicited pushes (the load render, the
+        // P4-10 mirror re-sync) interleave freely here.
+        let dir = tempfile::tempdir().unwrap();
+        let file = format!("{}/smoke.rs", dir.path().display());
+        fs_err::write(&file, "fn main() {\n}\n").unwrap();
+        let path = format!("{}/run/s.sock", dir.path().display());
+        let listener = iota_protocol::listen(&path).unwrap();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.enable_cua_bindings().unwrap();
+            srv.serve_socket(listener)
+        });
+
+        let client_a = iota_protocol::connect(&path).unwrap();
+        hello(&client_a);
+        client_a
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "edit".to_owned(),
+                    args: vec![file],
+                },
+            ))
+            .unwrap();
+        recv_render_containing(&client_a, "fn main");
+
+        let client_b = iota_protocol::connect(&path).unwrap();
+        hello(&client_b);
+        mirror(&client_b);
+
+        client_a
+            .send(FromClient::Notification(ClientNotification::Key(
+                KeyEvent::new(KeyCode::End, Modifiers::NONE),
+            )))
+            .unwrap();
+        client_a
+            .send(FromClient::Notification(ClientNotification::TextInput {
+                text: "XYZ".to_owned(),
+            }))
+            .unwrap();
+
+        // The committed text must reach the acting client's own render stream
+        // and — through the observer broadcast / P4-10 re-sync — the mirror's.
+        recv_render_containing(&client_a, "XYZ");
+        recv_render_containing(&client_b, "XYZ");
+
+        client_a
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "shutdown".to_owned(),
+                    args: vec![],
+                },
+            ))
+            .unwrap();
+        assert!(recv_until_shutdown(&client_a));
+        drop(client_a);
+        drop(client_b);
+        handle.join().unwrap().unwrap();
+    }
+
     // ── Slice F-4: connection lifecycle ───────────────────────────────────
 
     /// Drain a client's stream until the server tells it to shut down, tolerating
