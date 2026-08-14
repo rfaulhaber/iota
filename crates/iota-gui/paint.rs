@@ -130,6 +130,172 @@ pub(crate) fn shape_plain(
     buffer
 }
 
+// ── IME composition splice (GC-3) ───────────────────────────────────────
+
+/// Preedit backdrop (GU-3): distinguishable from the document without
+/// claiming a palette entry.
+const PREEDIT_BG: Rgb = Rgb {
+    r: 0x3A,
+    g: 0x44,
+    b: 0x66,
+};
+
+/// The converter's active segment backdrop — brighter than [`PREEDIT_BG`].
+const PREEDIT_ACTIVE_BG: Rgb = Rgb {
+    r: 0x52,
+    g: 0x60,
+    b: 0x90,
+};
+
+const PREEDIT_FG: Rgb = Rgb {
+    r: 0xFF,
+    g: 0xFF,
+    b: 0xFF,
+};
+
+fn preedit_style() -> ProtoStyle {
+    ProtoStyle {
+        fg: Some(PREEDIT_FG),
+        bg: Some(PREEDIT_BG),
+        underline: Some(iota_protocol::UnderlineKind::Line),
+        ..ProtoStyle::default()
+    }
+}
+
+/// `Double` so the segment upgrades for free if kind-faithful decorations
+/// ever land; today the backdrop alone distinguishes it (kinds degrade).
+fn preedit_active_style() -> ProtoStyle {
+    ProtoStyle {
+        fg: Some(PREEDIT_FG),
+        bg: Some(PREEDIT_ACTIVE_BG),
+        underline: Some(iota_protocol::UnderlineKind::Double),
+        ..ProtoStyle::default()
+    }
+}
+
+/// A line reshaped with live IME composition spliced in at the caret (GU-3,
+/// GC-3): synthetic spans whose `StyleId`s index [`styles`](Self::styles)
+/// rather than the server's palette — shaping and quad-building resolve
+/// through that table, so the composition never claims a real palette entry,
+/// and everything downstream (span quads, caret x, GU-7's one-layout
+/// invariant) works unchanged over the spliced buffer.
+pub(crate) struct SplicedLine {
+    pub spans: Vec<StyledSpan>,
+    pub styles: Vec<ProtoStyle>,
+    /// Byte offset of the composition within the spliced text (the caret
+    /// byte, clamped to the line length).
+    pub preedit_start: usize,
+    preedit_len: usize,
+}
+
+impl SplicedLine {
+    fn push(&mut self, text: &str, style: ProtoStyle) {
+        if text.is_empty() {
+            return;
+        }
+        self.styles.push(style);
+        self.spans.push(StyledSpan {
+            text: text.to_owned(),
+            style: StyleId(self.styles.len() as u32 - 1),
+        });
+    }
+
+    /// The style for one of this line's synthetic ids; out-of-table ids (which
+    /// would indicate a construction bug) degrade to the default style rather
+    /// than failing.
+    pub fn style(&self, id: StyleId) -> ProtoStyle {
+        self.styles.get(id.0 as usize).copied().unwrap_or_default()
+    }
+
+    /// Map a document byte offset into the spliced text: offsets at or past
+    /// the insertion point shift right by the composition's length (a
+    /// secondary caret sitting after the primary on the same line).
+    pub fn map_byte(&self, byte: usize) -> usize {
+        if byte >= self.preedit_start {
+            byte + self.preedit_len
+        } else {
+            byte
+        }
+    }
+}
+
+/// Clamp `i` to a char boundary in `s`, rounding down. winit documents the
+/// preedit cursor byte-wise; a misbehaving platform must degrade to a
+/// shifted caret, not a slicing panic.
+fn snap_boundary(s: &str, i: usize) -> usize {
+    let mut i = i.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// The composition caret's byte offset within the spliced text, or `None`
+/// when the platform asked for a hidden caret (`cursor: None`).
+pub(crate) fn preedit_caret_byte(
+    spliced: &SplicedLine,
+    preedit: &str,
+    cursor: Option<(usize, usize)>,
+) -> Option<usize> {
+    cursor.map(|(begin, _)| spliced.preedit_start + snap_boundary(preedit, begin))
+}
+
+/// Splice `preedit` into a line's span vector at `caret_byte` (GU-3). The
+/// composition renders as its own span(s): base style, plus a brighter
+/// active-segment style when the winit cursor marks a range (`begin != end` —
+/// the converter's currently-selected segment). `caret_byte` clamps to the
+/// line length; span cuts inherit the cut span's style on both sides.
+pub(crate) fn splice_preedit(
+    spans: &[StyledSpan],
+    style_of: impl Fn(StyleId) -> ProtoStyle,
+    caret_byte: usize,
+    preedit: &str,
+    cursor: Option<(usize, usize)>,
+) -> SplicedLine {
+    let mut out = SplicedLine {
+        spans: Vec::new(),
+        styles: Vec::new(),
+        preedit_start: 0,
+        preedit_len: preedit.len(),
+    };
+    let push_preedit = |out: &mut SplicedLine| {
+        out.preedit_start = out.spans.iter().map(|s| s.text.len()).sum();
+        let (begin, end) = match cursor {
+            Some((begin, end)) => {
+                let (begin, end) = (snap_boundary(preedit, begin), snap_boundary(preedit, end));
+                (begin.min(end), begin.max(end))
+            }
+            None => (0, 0),
+        };
+        out.push(&preedit[..begin], preedit_style());
+        out.push(&preedit[begin..end], preedit_active_style());
+        out.push(&preedit[end..], preedit_style());
+    };
+
+    let total: usize = spans.iter().map(|s| s.text.len()).sum();
+    let at = caret_byte.min(total);
+    let mut pos = 0;
+    let mut inserted = false;
+    for span in spans {
+        let end = pos + span.text.len();
+        let style = style_of(span.style);
+        if !inserted && at <= end {
+            let cut = at - pos;
+            out.push(&span.text[..cut], style);
+            push_preedit(&mut out);
+            inserted = true;
+            out.push(&span.text[cut..], style);
+        } else {
+            out.push(&span.text, style);
+        }
+        pos = end;
+    }
+    if !inserted {
+        push_preedit(&mut out);
+    }
+    out
+}
+
 // ── Glyph-walk math (GU-4) ──────────────────────────────────────────────
 //
 // Everything below reads the shaped layout's glyph list — byte ranges and
@@ -243,6 +409,22 @@ pub(crate) fn clip_quad(quad: Quad, bottom: f32) -> Option<Quad> {
     Some(Quad {
         pos: [quad.pos[0], y0],
         size: [quad.size[0], y1 - y0],
+        color: quad.color,
+    })
+}
+
+/// Clip a quad to `[left, right)` horizontally — the prompt overlay's input
+/// row scrolls to keep its caret visible, so composition backdrops and the
+/// caret can extend past the box and must be trimmed to it (GC-3).
+pub(crate) fn clip_quad_h(quad: Quad, left: f32, right: f32) -> Option<Quad> {
+    let x0 = quad.pos[0].max(left);
+    let x1 = (quad.pos[0] + quad.size[0]).min(right);
+    if x1 <= x0 {
+        return None;
+    }
+    Some(Quad {
+        pos: [x0, quad.pos[1]],
+        size: [x1 - x0, quad.size[1]],
         color: quad.color,
     })
 }
@@ -414,6 +596,23 @@ mod tests {
     }
 
     #[test]
+    fn clip_quad_h_trims_to_the_box() {
+        let quad = |x: f32, w: f32| Quad {
+            pos: [x, 5.0],
+            size: [w, 20.0],
+            color: [0.0; 4],
+        };
+        let q = clip_quad_h(quad(100.0, 50.0), 90.0, 200.0).unwrap();
+        assert_eq!((q.pos[0], q.size[0]), (100.0, 50.0));
+        let q = clip_quad_h(quad(80.0, 50.0), 90.0, 200.0).unwrap();
+        assert_eq!((q.pos[0], q.size[0]), (90.0, 40.0));
+        let q = clip_quad_h(quad(180.0, 50.0), 90.0, 200.0).unwrap();
+        assert_eq!((q.pos[0], q.size[0]), (180.0, 20.0));
+        assert!(clip_quad_h(quad(10.0, 50.0), 90.0, 200.0).is_none());
+        assert!(clip_quad_h(quad(210.0, 50.0), 90.0, 200.0).is_none());
+    }
+
+    #[test]
     fn clip_quad_trims_to_the_text_region() {
         let quad = |y: f32, h: f32| Quad {
             pos: [5.0, y],
@@ -452,5 +651,114 @@ mod tests {
         assert_eq!(char_column_of_byte("日本語", 3), 1);
         assert_eq!(char_column_of_byte("日本語", 9), 3);
         assert_eq!(char_column_of_byte("abc", 100), 3);
+    }
+
+    // ── IME composition splice (GC-3) ───────────────────────────────────
+
+    /// The spliced text re-concatenated — must always equal
+    /// `before ++ preedit ++ after`.
+    fn spliced_text(s: &SplicedLine) -> String {
+        s.spans.iter().map(|sp| sp.text.as_str()).collect()
+    }
+
+    /// Resolve a synthetic span's style through the side table.
+    fn style_at(s: &SplicedLine, i: usize) -> ProtoStyle {
+        s.style(s.spans[i].style)
+    }
+
+    fn doc_style(id: u32) -> ProtoStyle {
+        ProtoStyle {
+            bold: id == 1,
+            ..ProtoStyle::default()
+        }
+    }
+
+    #[test]
+    fn splice_mid_span_keeps_the_cut_spans_style() {
+        let spans = [span("hello", 1)];
+        let s = splice_preedit(&spans, |id| doc_style(id.0), 2, "あ", Some((0, 0)));
+        assert_eq!(spliced_text(&s), "heあllo");
+        assert_eq!(s.preedit_start, 2);
+        // he / あ / llo — both document halves keep the bold style.
+        assert_eq!(s.spans.len(), 3);
+        assert!(style_at(&s, 0).bold);
+        assert!(!style_at(&s, 1).bold);
+        assert!(style_at(&s, 2).bold);
+        // The preedit span's style is client-local: backdrop + underline.
+        assert!(style_at(&s, 1).bg.is_some());
+        assert!(style_at(&s, 1).underline.is_some());
+    }
+
+    #[test]
+    fn splice_at_span_boundary_and_line_ends() {
+        let spans = [span("ab", 0), span("cd", 1)];
+        // Exactly between the spans.
+        let s = splice_preedit(&spans, |id| doc_style(id.0), 2, "ん", None);
+        assert_eq!(spliced_text(&s), "abんcd");
+        assert_eq!(s.preedit_start, 2);
+        // At the very start.
+        let s = splice_preedit(&spans, |id| doc_style(id.0), 0, "ん", None);
+        assert_eq!(spliced_text(&s), "んabcd");
+        assert_eq!(s.preedit_start, 0);
+        // At the very end.
+        let s = splice_preedit(&spans, |id| doc_style(id.0), 4, "ん", None);
+        assert_eq!(spliced_text(&s), "abcdん");
+        assert_eq!(s.preedit_start, 4);
+    }
+
+    #[test]
+    fn splice_clamps_past_the_end_and_handles_empty_lines() {
+        let spans = [span("ab", 0)];
+        let s = splice_preedit(&spans, |_| ProtoStyle::default(), 100, "x", None);
+        assert_eq!(spliced_text(&s), "abx");
+        assert_eq!(s.preedit_start, 2);
+        // An empty line splices to just the composition.
+        let s = splice_preedit(&[], |_| ProtoStyle::default(), 0, "字", None);
+        assert_eq!(spliced_text(&s), "字");
+        assert_eq!(s.preedit_start, 0);
+        assert_eq!(s.spans.len(), 1);
+    }
+
+    #[test]
+    fn splice_active_segment_splits_three_ways() {
+        // "にほんご" with the converter's active segment on ほん (bytes 3..9).
+        let s = splice_preedit(
+            &[span("x", 0)],
+            |_| ProtoStyle::default(),
+            1,
+            "にほんご",
+            Some((3, 9)),
+        );
+        assert_eq!(spliced_text(&s), "xにほんご");
+        // x / に / ほん / ご
+        assert_eq!(s.spans.len(), 4);
+        assert_eq!(s.spans[2].text, "ほん");
+        assert_ne!(style_at(&s, 1).bg, style_at(&s, 2).bg);
+        assert_eq!(style_at(&s, 1).bg, style_at(&s, 3).bg);
+        // A reversed range is normalized, not panicked on.
+        let r = splice_preedit(&[], |_| ProtoStyle::default(), 0, "にほんご", Some((9, 3)));
+        assert_eq!(spliced_text(&r), "にほんご");
+        assert_eq!(r.spans[1].text, "ほん");
+    }
+
+    #[test]
+    fn splice_snaps_non_boundary_cursor_offsets() {
+        // Byte 1 is inside に (3 bytes): snap down to 0 instead of panicking.
+        let s = splice_preedit(&[], |_| ProtoStyle::default(), 0, "にほ", Some((1, 4)));
+        assert_eq!(spliced_text(&s), "にほ");
+        assert_eq!(s.spans[0].text, "に");
+        assert_eq!(preedit_caret_byte(&s, "にほ", Some((1, 4))), Some(0));
+        assert_eq!(preedit_caret_byte(&s, "にほ", None), None);
+    }
+
+    #[test]
+    fn spliced_byte_mapping_shifts_the_tail() {
+        let spans = [span("abcd", 0)];
+        let s = splice_preedit(&spans, |_| ProtoStyle::default(), 2, "んん", None);
+        // Before the insertion point: unchanged.
+        assert_eq!(s.map_byte(1), 1);
+        // At and after: shifted by the composition's byte length.
+        assert_eq!(s.map_byte(2), 8);
+        assert_eq!(s.map_byte(4), 10);
     }
 }

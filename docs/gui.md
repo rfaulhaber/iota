@@ -88,6 +88,7 @@ compressed to what the design leans on:
 | GU-9 | **Accessibility is designed-for, deferred to GC-5.** AccessKit is the only game in Rust; on shortlist A or B it is a direct integration (neither winit path ships it). The `ViewState` line cache + cursor set is the tree source; the integration point is recorded now so the renderer isn't built in a shape that can't express it. | Zero frameworks in the survey ship a maintained thin-editor-client precedent *with* accessibility; the ones that ship AccessKit at all (egui, slint, masonry) were declined for other reasons. Deferring the slice is honest scope control; designing the seam now is what keeps deferral from becoming exclusion. |
 | GU-10 | **Crate `iota-gui`, wired by the root binary like the TUI** (`iota --gui`, `--gui --connect …`); client-local knobs (font family/size, initial window geometry) are flags/env in v1 — editor configuration stays server-side Lua (decision 13), and the style table *is* the theme, so the GUI invents no theming layer. System clipboard via `arboard`: the GUI answers `ClipboardRead` for real — the capability the TUI had to decline (P4-23, OSC 52 read) — so vim `"+p` becomes fully functional in the GUI. | The root binary is the one place allowed to see both worlds (`docs/tui.md`, Rule 2 section); a GUI changes nothing about that. Font choice is chrome, not editor state — the server has no business knowing it (GU-2's mirror argument again). The clipboard note is recorded because it's a visible capability *gain* over the TUI, not parity — worth advertising when this ships. |
 | GU-11 | **Caret animation is blink only, and blink is server policy.** The client honors the wire's `CursorStyle.blink` (P4-25) — `iota.cursor_style(view, shape, true)` from Lua is the whole configuration surface, so blink stays paradigm policy like the shape itself; no shipped package enables it today. Smooth caret *motion* (Neovide's sliding cursor) is **declined for v1**, not deferred: `ViewDelta.cursors` is an identity-free positional set — only `primary` is flagged — so animating between two cursor sets means guessing which old caret became which new one, and multi-cursor makes a wrong guess visible. A `--no-animate` client flag (GU-10 class) disables every client-clock presentation change: scroll snaps, blink suppressed. | Blink-as-server-policy follows from decision 13 (configuration is Lua) and costs nothing on the wire — the field has been there since P4-25. The motion decline is recorded with its reason so a future slice doesn't "just add it" and rediscover the identity problem; if it ever returns, it is a client-side correspondence heuristic, never a wire change. The kill switch is the accessibility/preference baseline (reduce-motion users exist) and states the invariant cleanly: without it the client repaints only on state changes and deadlines, never on its own initiative. |
+| GU-12 | **The GUI answers `Prompt` as a deferred response, through a new public `Client::respond(id, response)`** — additive, no wire change; the TUI is untouched. The GUI intercepts `FromServer::Request { Prompt }` *before* `apply_message` (which would auto-decline through the P4-23 default), holds it as overlay state, and sends `ClientResponse::Prompt` when the user accepts or cancels. | The `on_prompt` hook is a synchronous callback: the TUI blocks its poll loop inside it (`modal_prompt`), which works because crossterm keeps delivering events to that nested loop. The GUI structurally cannot block — the keys that would answer the prompt arrive as winit events on the very loop the handler would block, so a synchronous handler can never observe them. Deferral is the only shape that fits a callback-driven loop; `respond` is the one missing primitive (GU-5's playbook: the client library grows the smallest additive hook the new client's loop model needs). A side benefit the TUI can't have: server pushes keep applying and painting under a live GUI prompt instead of queueing in the transport. |
 
 ## 4. Architecture sketch
 
@@ -191,6 +192,105 @@ animating/quiescent, and logs a percentile summary at exit — the
 level, animation intervals at the refresh period, idle frame count
 zero).
 
+### Text input depth (GC-3 shape)
+
+Drafted 2026-08-14 before the GC-3 code, per the standing doc-first
+discipline; the GC-3 record below corrects it with as-builts.
+
+**Inline preedit.** GC-1 carried the spike's overlay: composition
+text painted *over* the document at the caret, with document glyphs
+past the caret bleeding through the backdrop (the recorded GC-3
+item — glyphs render after under-quads, so no backdrop can cover
+them). GC-3 replaces the overlay with a real splice: while
+composition is live, the caret line shapes from a **synthetic span
+vector** — the document spans split at the caret byte, the preedit
+text as its own span carrying a client-local style (backdrop bg +
+underline), the tail following after it. Everything downstream
+works unchanged over the synthetic buffer — span background and
+decoration quads, caret x, cluster math, GU-7's one-layout
+invariant — and the tail shifts right the way real composition
+should. The pseudo-span never claims a palette entry: the splice
+returns spans with ids indexing a side table of styles, and shaping
+resolves through that closure. Cost: one reshape per preedit change
+(~37 µs, GC-0's number), cached until the preedit, the line's
+spans, or the font change. The splice math is pure and
+unit-tested.
+
+**Preedit cursor.** winit 0.30's `Ime::Preedit(text, cursor)`
+carries byte offsets `Some((begin, end))`: the caret paints as a
+bar at `begin` inside the composition, solid (blink suppressed —
+the composition caret supersedes the document caret visually, and
+the server's caret sits at the insertion point under it);
+`begin != end` marks the converter's active segment, painted with a
+brighter backdrop (its style also carries `UnderlineKind::Double`,
+so the segment upgrades for free if kind-faithful decorations ever
+land — today every kind degrades to a plain line, which would make
+an underline-only distinction invisible); `None` hides the caret
+entirely. Multi-cursor:
+preedit renders at the primary caret only; commit lands wherever
+the server's `TextInput` semantics puts it. Clicks are ignored
+while composing — the synthetic layout's columns don't map to
+document columns, and ending a composition from the app is not
+portable winit surface.
+
+**Candidate positioning.** `set_ime_cursor_area(position, size)`
+with the composition caret's rect (x/y through the shaped layout,
+GU-4; cluster advance × line height), called from paint and
+deduplicated against the last-sent rect so animation frames don't
+spam the compositor. The rect tracks whichever caret owns input —
+document or prompt. X11 honors position only (winit-documented);
+accepted.
+
+**Clipboard (GU-10 realized).** `arboard::Clipboard::new()` at GUI
+startup; on failure the handlers stay unregistered and the P4-23
+decline defaults stand. The handlers hang off the existing
+`on_clipboard_read`/`on_clipboard_write` hooks and run
+synchronously on the loop thread inside `apply_message` — which is
+winit's main thread, exactly where macOS requires clipboard calls;
+both directions are user-initiated (a yank, a paste), so a
+milliseconds-scale read blocking the loop is acceptable and
+invisible. Register mapping: `Some("*")` → the PRIMARY selection on
+Linux (arboard's `LinuxClipboardKind`; a capability neither OSC 52
+nor the debug slot could offer), everything else (`Some("+")`,
+`None`, unknown names) → the system clipboard — which also matches
+vim's own `"*`≡`"+` equivalence on non-X11 platforms. A failed read
+answers `None` (unavailable); a failed write logs and moves on (the
+wire `Ack`s regardless — P4-22 made the ack vestigial). Recorded
+quirk: on Linux without a clipboard manager, contents die with the
+process — arboard holds them only while the `Clipboard` lives,
+ours for the app's lifetime.
+
+**The modal prompt** (GU-12 for why it must be deferred). Overlay
+state, not a nested loop: intercepted `Prompt` requests queue FIFO
+(defensive — one command per client prompts at a time in
+practice), the front one owns input. Paint: a centered box of
+chrome quads over everything — message line, input line, bar
+caret — in the status-bar palette. Editing is the TUI's G4-7 set
+plus a real caret, since the GUI draws one: chars insert at the
+caret, `Left`/`Right`/`Home`/`End` move it, `Backspace`/`Delete`
+edit around it, `C-u` clears, `Enter` accepts (an empty answer is
+`Some("")`, distinct from cancel — TUI parity), `Esc`/`C-g`
+cancels; the request's `default` prefills with the caret at the
+end. The line-editing state machine is a pure, unit-tested,
+GUI-local type: the TUI's `PromptLine` is append-only and
+crossterm-typed, and a shared home for a richer one would couple
+the clients through `iota-client` for a ~60-line state machine —
+recorded, not planned. While a prompt is live, keyboard and IME
+input route to it (preedit splices into the input at its caret
+through the same splice helper), document-targeted mouse input is
+ignored, and server pushes keep applying and painting underneath —
+the deferred design's structural payoff over the TUI's queue-
+while-blocked. Window close with a live prompt answers `None`
+before goodbye, so the server's awaiting command resolves as
+cancelled instead of dying with the connection.
+
+**winit 0.31 (the §7 revisit, resolved).** Stay pinned on 0.30:
+§9's re-verification one day before this slice (2026-08-13) found
+0.31 still in beta with the IME API mid-redesign
+(`set_ime_cursor_area` already deprecated on master), and nothing
+GC-3 needs is 0.31-only. Revisit when 0.31 ships stable; the
+migration is contained in `lib.rs`'s IME arm plus this section.
+
 ## 5. Slice plan
 
 | Slice | Status | Delivers |
@@ -199,7 +299,7 @@ zero).
 | GC-0 | **Landed 2026-08-13** (pulled forward) | The stack spike, built twice as designed: `spikes/gc0-a` (glyphon) and `spikes/gc0-b` (vello/parley), ~600 lines each over `iota-client` against a live `--mode daemon` socket — same harness, benches, and measurement boundary. Exit criteria all exercised except live IME (no IME daemon on the dev host; both spikes wire the preedit overlay + `TextInput` commit path, real composition deferred to GC-3). **Decision: shortlist A — winit + wgpu + glyphon — builds GC-1.** Numbers and rationale in the GC-0 record below. |
 | GC-1 | **Landed 2026-08-14** | `iota-gui` walking skeleton on the chosen stack: window, snapshot/delta paint, key translation, resize reporting, status line, quit — debug-client parity through the real protocol. Verifies the GU-4 mouse display-column convention end-to-end. GU-5's wake hook lands here. **As-built:** all delivered, plus wheel scroll, CursorStyle shapes, decoration painting (kinds degrade to plain line), and the spike's preedit overlay carried forward; details and the §4 corrections in the GC-1 record below. A suspected second multi-client server bug (`TextInput` dropped) was filed at landing and **retracted 2026-08-14 after investigation** — a smoke-harness display artifact, not a server fault; see the record's correction. |
 | GC-2 | **Landed 2026-08-14** | Animation & pacing: scroll interpolation, caret blink (GU-11), event-driven redraw discipline, vsync strategy — measured against the §6.5 budgets. **As-built:** all delivered per the §4 "Animation & pacing" shape, plus `--no-animate` and the `IOTA_GUI_STATS` hook; numbers and corrections in the GC-2 record below. |
-| GC-3 | Unscheduled | Text input depth: IME preedit overlay + candidate positioning (GU-3), `arboard` clipboard both directions, the modal `Prompt` overlay. |
+| GC-3 | **Landed 2026-08-14** | Text input depth: IME preedit overlay + candidate positioning (GU-3), `arboard` clipboard both directions, the modal `Prompt` overlay. **As-built:** all delivered per the §4 "Text input depth" shape (drafted the same day, survived intact) — inline preedit via span splice, `Client::respond` (GU-12), `"*"`→PRIMARY register mapping. Live-verified with a real fcitx5/anthy IME (commit + candidate positioning); details, the found-and-fixed GC-1 render-state bug, and the preedit-event verification matrix in the GC-3 record below. |
 | GC-4 | Unscheduled | Layout & mouse: split rects, click-to-caret, hover wheel routing, scale-factor changes, `ViewInfo` titles. |
 | GC-5 | Unscheduled | AccessKit tree over the line cache + cursors (GU-9). |
 
@@ -472,6 +572,93 @@ Corrections and accepted quirks:
   (Fifo + latency 1 + redraw-after-present) has no platform-specific
   code paths to diverge.
 
+### GC-3 record (2026-08-14)
+
+Built to the §4 "Text input depth" shape, drafted the same day; it
+survived contact intact — everything below is addition, not reversal.
+New: `prompt.rs` (the `PromptInput` line-editing state machine, pure
+over protocol `KeyEvent`s and unit-tested; `PromptOverlay` state) and
+`clipboard.rs` (arboard behind the P4-23 hooks); `paint.rs` grew the
+splice machinery (`SplicedLine`, `splice_preedit`,
+`preedit_caret_byte`, `clip_quad_h`), all pure and tested, including
+non-boundary-cursor snapping and reversed-range normalization.
+`iota-client` grew `Client::respond` (GU-12) — fourteen lines,
+TUI untouched. `arboard` rides `default-features = false` +
+`wayland-data-control`: the image stack stays out of the build.
+
+**A real GC-1 bug, found by the first big over-text quad.** glyphon's
+`render` binds its own pipeline, bind groups, and vertex buffer and
+restores nothing — and the GC-1 pass drew the over-text quad range
+immediately after it with no re-bind. Every over-text quad since GC-1
+(decorations, bar carets) has actually drawn a slice of *glyphon's
+glyph vertices* — visually a no-op (re-drawing glyphs already on
+screen), which is why nothing ever looked wrong. The prompt box was
+the first over-text content large enough to visibly not appear. The
+quad state is now re-set after every text draw. Diagnosed at the
+boundary per the house rule: pixel-sampling the smoke screenshot
+(backdrop exactly un-dimmed window BG) separated "quads not drawn"
+from every state-side theory.
+
+**Live smoke** (X11 backend under Xwayland, xdotool XTEST, cua
+config, release build):
+
+- *Prompt round trip:* `C-o` → overlay (dim + box + message + input +
+  bar caret, verified by pixel sample: backdrop = window BG through
+  0.35 black, box = the exact `PROMPT_BG` bytes); typed `opened.txt`
+  echoes in the input with the caret tracking; `Enter` opens the file
+  (content rendered); `Esc` cancels a second prompt, discarding its
+  input without touching the document.
+- *Clipboard, both directions, against a real X clipboard:* external
+  `xclip` content pasted via `C-v` (`ClipboardRead` → arboard), then
+  `C-a C-x` cut the buffer and external `xclip -o` read back exactly
+  the merged text (`ClipboardWrite` → arboard). The strongest
+  available assertion — an external process on each end.
+- *Live IME, for real this time* (GC-0/GC-1 had no IME daemon): an
+  ephemeral fcitx5 + anthy from nixpkgs, run as an XIM server against
+  the Xwayland display. Composition keys are consumed by the IME (the
+  key trace shows presses vanishing into the grab), `Enter` commits —
+  `Ime::Commit("あいうえお")` in the trace, the CJK text rendered at
+  the caret through the ordinary `TextInput` path (GU-3 end-to-end).
+  **Candidate positioning verified numerically:** fcitx's input
+  window sat at (80, 10) — the caret rect after five 16 px CJK
+  advances, fed through `set_ime_cursor_area`.
+
+**Preedit-event verification matrix**, recorded honestly: app-side
+`Ime::Preedit` events — the input to the inline splice rendering —
+could not be produced live on this host. X11's XIM negotiated the
+IME-drawn preedit style (fcitx renders its own composition window;
+the app sees only the final commit), and the Wayland IM path is not
+scriptable: wtype's virtual-keyboard events reach neither winit
+(GC-0's finding) nor fcitx's input-method keyboard grab. The splice
+layer is covered by unit tests (span cuts, style tables, active
+segment, caret mapping, tail shift) and the commit/candidate halves
+are live-verified above; the first human at a keyboard under a
+Wayland IME session closes the gap. (A brief attempt fullscreened
+the GUI over the operator's live session and caught their real
+keystrokes — aborted and cleaned up; scripted Wayland-IME smoke is
+recorded as not worth another try until the compositor grows a
+drivable path.)
+
+Corrections and accepted quirks:
+
+- Input tracing (`log::trace!` on `KeyboardInput` and every `Ime`
+  variant) stays in: it converted two hours of focus-flake theories
+  into wire-level facts twice in one session — first proving delivery
+  (keys arrive, XSendEvent drops were the xdotool/focus dance of the
+  GC-2 recipe, not code), then proving the IME grab (presses absent
+  from the trace *because* composed).
+- Empty prompt accept sends `Some("")` and the base package's `edit`
+  quietly re-opens nothing visible — no message. Server-side
+  behavior, noted for the base package's polish list, not a GC-3
+  item.
+- A prompt queued while a composition targets the document leaves
+  `preedit_shaped` stale but unread (the prompt gates it); it clears
+  with the prompt. Not a bug, recorded as intent.
+- The secondary-caret path on a composition line paints shape-styled
+  quads but skips the block cluster overlay (the spliced text is not
+  the document text); composition-window multi-cursor fidelity is
+  not worth the text-mismatch complexity.
+
 ## 6. Testing
 
 House pattern: pure layers headless, live smoke for the rest.
@@ -500,6 +687,9 @@ House pattern: pure layers headless, live smoke for the rest.
 - **winit 0.31 IME churn:** the redesigned capability-negotiated IME
   API has sat in beta since 2025-11 with `set_ime_cursor_area` already
   deprecated on master. Pin stable 0.30 at spike time; revisit at GC-3.
+  **Revisited at GC-3 (2026-08-14): stay on 0.30** — 0.31 still beta
+  per §9's day-old re-verification; next revisit when it ships stable
+  (§4 "Text input depth" bounds the migration surface).
 - **Wayland popup positioning** gaps in winit affect future completion
   popups (Phase 8+), not v1 chrome.
 - **Full-redraw cost:** damage-driven partial redraw of a text window

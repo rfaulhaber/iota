@@ -62,6 +62,11 @@ pub(crate) struct Gfx {
     pub viewport: glyphon::Viewport,
     pub atlas: glyphon::TextAtlas,
     pub text_renderer: glyphon::TextRenderer,
+    /// A second renderer over the same atlas for overlay chrome (the modal
+    /// prompt, GC-3): its glyphs must draw *after* the over-text quads that
+    /// paint the overlay's backdrop over document glyphs — one renderer
+    /// draws all its areas at one z, so layering above quads needs its own.
+    pub overlay_text: glyphon::TextRenderer,
     pub quads: QuadPipeline,
     /// Configured font family; `None` = system monospace (GU-10).
     pub family: Option<String>,
@@ -114,6 +119,8 @@ impl Gfx {
         let mut atlas = glyphon::TextAtlas::new(&device, &queue, &cache, config.format);
         let text_renderer =
             glyphon::TextRenderer::new(&mut atlas, &device, Default::default(), None);
+        let overlay_text =
+            glyphon::TextRenderer::new(&mut atlas, &device, Default::default(), None);
         let quads = QuadPipeline::new(&device, config.format);
 
         let font_size = font_size_logical * window.scale_factor() as f32;
@@ -134,6 +141,7 @@ impl Gfx {
             viewport,
             atlas,
             text_renderer,
+            overlay_text,
             quads,
             family,
             font_size_logical,

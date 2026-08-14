@@ -436,6 +436,20 @@ impl Client {
         self.process(message)
     }
 
+    /// Send the response to a server request the embedding client kept for
+    /// itself instead of passing to [`apply_message`](Self::apply_message)
+    /// (GU-12). The synchronous handler hooks fit a client that can block
+    /// inside the callback (the TUI's modal prompt nests its own event loop);
+    /// a callback-driven event loop cannot — the input that would answer the
+    /// request arrives through the very loop the handler would block — so
+    /// such a client intercepts `FromServer::Request`, presents its UI, and
+    /// answers here when the user does. The correlation `id` is the
+    /// intercepted request's; the server waits indefinitely either way.
+    pub fn respond(&mut self, id: RequestId, response: ClientResponse) -> Result<(), ClientError> {
+        self.transport.send(FromClient::Response { id, response })?;
+        Ok(())
+    }
+
     fn process(&mut self, message: FromServer) -> Result<(), ClientError> {
         match message {
             FromServer::Notification(notification) => self.apply(notification),

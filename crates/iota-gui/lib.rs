@@ -20,22 +20,25 @@
 //! `ControlFlow::WaitUntil`. A quiescent editor paints nothing.
 
 mod anim;
+mod clipboard;
 mod gfx;
 mod key;
 mod metrics;
 mod paint;
+mod prompt;
 mod stats;
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iota_client::{Client, ClientError};
 use iota_protocol::{
-    CursorShape, FromServer, Modifiers, Rgb, ServerNotification, StyleId, StyledSpan,
+    ClientResponse, CursorShape, FromServer, KeyEvent, Modifiers, Rgb, ServerNotification,
+    ServerRequest, Style, StyleId, StyledSpan,
 };
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
@@ -43,6 +46,7 @@ use winit::window::{Window, WindowId};
 use anim::ScrollAnim;
 use gfx::Gfx;
 use paint::LineCache;
+use prompt::{PromptOutcome, PromptOverlay};
 use stats::FrameStats;
 
 /// How long a non-empty `client.message()` stays on screen before the client
@@ -57,12 +61,18 @@ const STATUS_BG: Rgb = Rgb {
     b: 0x40,
 };
 
-/// Preedit overlay background (GU-3): distinguishable from the document
-/// without claiming a palette entry.
-const PREEDIT_BG: Rgb = Rgb {
-    r: 0x3A,
-    g: 0x44,
-    b: 0x66,
+/// Prompt overlay box background (GC-3 chrome, like [`STATUS_BG`]).
+const PROMPT_BG: Rgb = Rgb {
+    r: 0x3B,
+    g: 0x42,
+    b: 0x52,
+};
+
+/// Prompt overlay border.
+const PROMPT_BORDER: Rgb = Rgb {
+    r: 0x6A,
+    g: 0x74,
+    b: 0x88,
 };
 
 /// Client-local presentation knobs (GU-10): flags/env in v1, never editor
@@ -127,6 +137,14 @@ enum UserEvent {
 /// (connect, mirror, the initial `edit`) must have happened before this call:
 /// from here on, every inbound message flows through the forwarder (GU-5).
 pub fn run(client: &mut Client, options: Options) -> Result<(), GuiError> {
+    // System clipboard (GU-10): registered before the forwarder starts so
+    // the handlers are in place for every request. On failure (headless
+    // session, no platform clipboard) the P4-23 decline defaults stand —
+    // the same behavior as a client with no clipboard at all.
+    if let Err(err) = clipboard::install(client) {
+        log::warn!("system clipboard unavailable: {err}");
+    }
+
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
 
     // GU-5: the wake hook. The thread parks on the transport's inbound
@@ -159,6 +177,9 @@ pub fn run(client: &mut Client, options: Options) -> Result<(), GuiError> {
         cursor_px: None,
         scroll_accum: 0.0,
         preedit: None,
+        preedit_shaped: None,
+        prompts: VecDeque::new(),
+        ime_rect: None,
         last_message: String::new(),
         message_shown: None,
         scroll_anim: ScrollAnim::new(),
@@ -179,12 +200,47 @@ pub fn run(client: &mut Client, options: Options) -> Result<(), GuiError> {
     result
 }
 
-/// IME composition state (GU-3): client-local chrome, drawn at the caret and
-/// never sent to the server; the composed string commits via `TextInput`.
+/// IME composition state (GU-3): client-local, never sent to the server; the
+/// composed string commits via `TextInput`. Rendered by splicing into the
+/// caret line — or the prompt input, when one is up — at paint time (GC-3).
 struct Preedit {
     text: String,
-    /// Shaped lazily at paint time; dropped on scale/font changes.
-    buffer: Option<glyphon::Buffer>,
+    /// winit's byte-offset caret within the composition: `Some((begin, end))`
+    /// with `begin != end` marking the converter's active segment; `None`
+    /// asks for a hidden caret.
+    cursor: Option<(usize, usize)>,
+}
+
+/// The primary caret's line reshaped with the composition spliced in,
+/// cached between events: dropped on any IME event, any applied server
+/// message, and font/scale changes — the inputs it was built from — never
+/// per animation frame.
+struct PreeditShaped {
+    line: u64,
+    spliced: paint::SplicedLine,
+    buffer: glyphon::Buffer,
+}
+
+/// One frame's prompt-overlay layout (GC-3): shaped in paint's first pass,
+/// painted in the second (quads into the over-text range, glyphs through the
+/// overlay text renderer, above those quads).
+struct PromptPaint {
+    msg: glyphon::Buffer,
+    input: glyphon::Buffer,
+    /// The input with the live composition spliced in — its spans carry the
+    /// preedit backdrop/underline styling for the quad pass.
+    spliced: paint::SplicedLine,
+    /// Caret x within the input buffer; `None` = hidden (platform request).
+    caret_x: Option<f32>,
+    box_x: f32,
+    box_y: f32,
+    box_w: f32,
+    box_h: f32,
+    /// Absolute x of the input buffer's origin, scrolled to keep the caret
+    /// in view.
+    input_x: f32,
+    msg_y: f32,
+    input_y: f32,
 }
 
 struct App<'a> {
@@ -205,6 +261,13 @@ struct App<'a> {
     cursor_px: Option<(f64, f64)>,
     scroll_accum: f32,
     preedit: Option<Preedit>,
+    preedit_shaped: Option<PreeditShaped>,
+    /// Intercepted `Prompt` requests awaiting the user (GU-12): FIFO, the
+    /// front one owns keyboard and IME input while any are queued.
+    prompts: VecDeque<PromptOverlay>,
+    /// The IME cursor area last sent to the window system, deduplicated so
+    /// animation frames don't spam the compositor.
+    ime_rect: Option<(i32, i32, u32, u32)>,
     last_message: String,
     message_shown: Option<Instant>,
     /// Smooth-scroll interpolator (GC-2); fed by `top_line` movement observed
@@ -247,6 +310,33 @@ fn ensure_shaped(
             |id| client.style(id),
         );
         cache.insert(line, spans.to_vec(), buffer);
+    }
+}
+
+/// Background and decoration quads for one shaped line's spans — the style
+/// lookup is a parameter so document lines resolve through the server's
+/// palette and a composition-spliced line through its own side table (GC-3).
+fn line_span_quads(
+    spans: &[StyledSpan],
+    style_of: impl Fn(StyleId) -> Style,
+    buffer: &glyphon::Buffer,
+    y: f32,
+    line_h: f32,
+    under: &mut Vec<gfx::Quad>,
+    over: &mut Vec<gfx::Quad>,
+) {
+    let mut byte = 0usize;
+    for span in spans {
+        let len = span.text.len();
+        let style = style_of(span.style);
+        if style.bg.is_some() || style.underline.is_some() || style.strikethrough {
+            let (x0, x1) = paint::span_extent(buffer, byte, len);
+            if let Some(bg) = style.bg {
+                under.push(paint::solid(x0, y, x1 - x0, line_h, bg));
+            }
+            paint::decoration_quads(&style, x0, x1, y, line_h, over);
+        }
+        byte += len;
     }
 }
 
@@ -311,6 +401,12 @@ impl App<'_> {
     /// Clicks on the status bar are ignored; a row past the buffer's cached
     /// end sends column 0 (TUI parity — the server clamps).
     fn click(&mut self, event_loop: &ActiveEventLoop) {
+        // Modal prompt: document clicks are ignored (GC-3). Composition:
+        // the spliced layout's columns don't map to document columns, and
+        // ending a composition from the app is not portable winit surface.
+        if !self.prompts.is_empty() || self.preedit.is_some() {
+            return;
+        }
         let Some((px, py)) = self.cursor_px else {
             return;
         };
@@ -365,11 +461,48 @@ impl App<'_> {
         }
     }
 
+    /// Feed one key to the front prompt (modal routing, GU-12): `Pending`
+    /// repaints; accept and cancel answer the server and dismiss.
+    fn prompt_key(&mut self, event_loop: &ActiveEventLoop, key: &KeyEvent) {
+        let Some(front) = self.prompts.front_mut() else {
+            return;
+        };
+        let answer = match front.input.apply(key) {
+            PromptOutcome::Pending => {
+                self.request_redraw();
+                return;
+            }
+            PromptOutcome::Accept(text) => Some(text),
+            PromptOutcome::Cancel => None,
+        };
+        let id = front.id;
+        self.prompts.pop_front();
+        // A composition targeting the prompt dies with it.
+        self.preedit = None;
+        self.preedit_shaped = None;
+        let result = self.client.respond(id, ClientResponse::Prompt { answer });
+        self.check_send(event_loop, result);
+        self.request_redraw();
+    }
+
     /// Apply one forwarded server message (GU-5) and the client-side policy
     /// that hangs off it: palette-redefinition cache clears, the message
     /// timer, shutdown, animation triggers, and the redraw the message
     /// implies.
     fn apply_server_message(&mut self, event_loop: &ActiveEventLoop, message: FromServer) {
+        // GU-12: prompts are answered by the overlay, not `apply_message`'s
+        // P4-23 decline default — intercept before it auto-answers.
+        if let FromServer::Request {
+            id,
+            request: ServerRequest::Prompt { message, default },
+        } = message
+        {
+            self.prompts
+                .push_back(PromptOverlay::new(id, message, default.as_deref()));
+            self.request_redraw();
+            return;
+        }
+
         if let FromServer::Notification(ServerNotification::StyleTable(update)) = &message {
             let redefined = update.entries.iter().any(|(id, style)| {
                 self.known_styles.contains(id) && self.client.style(*id) != *style
@@ -394,6 +527,9 @@ impl App<'_> {
             event_loop.exit();
             return;
         }
+        // Applied state may have moved the caret line or its spans out from
+        // under a live composition; the spliced shape rebuilds at next paint.
+        self.preedit_shaped = None;
 
         // Scroll interpolation (GC-2): any `top_line` movement of the primary
         // view — delta scroll, snapshot re-sync, a mirror's scroll — feeds the
@@ -506,43 +642,164 @@ impl App<'_> {
             );
             self.status_cache = Some((status_text.to_owned(), buffer));
         }
-        if let Some(preedit) = &mut self.preedit
-            && preedit.buffer.is_none()
+        // Composition (GC-3): the caret line reshapes with the preedit
+        // spliced in at the caret byte. Event-invalidated — IME events,
+        // applied messages, and scale changes drop it — so paint rebuilds at
+        // most once per event, never per animation frame. With a prompt up
+        // the composition targets the prompt input instead (below).
+        if self.prompts.is_empty()
+            && let Some(preedit) = &self.preedit
+            && let Some(cursor) = view.primary_cursor()
+            && self
+                .preedit_shaped
+                .as_ref()
+                .is_none_or(|shaped| shaped.line != cursor.line)
         {
-            preedit.buffer = Some(paint::shape_plain(
+            let text = view.line_text(cursor.line);
+            let caret_byte = paint::byte_of_char_column(&text, cursor.column);
+            let spans = view.lines.get(&cursor.line).map_or(&[][..], Vec::as_slice);
+            let spliced = paint::splice_preedit(
+                spans,
+                |id| client.style(id),
+                caret_byte,
+                &preedit.text,
+                preedit.cursor,
+            );
+            let buffer = paint::shape_line(
                 &mut gfx.font_system,
                 gfx.family.as_deref(),
                 gfx.font_size,
                 m.line_h,
-                &preedit.text,
-                glyphon::Color::rgb(0xFF, 0xFF, 0xFF),
-            ));
+                &spliced.spans,
+                |id| spliced.style(id),
+            );
+            self.preedit_shaped = Some(PreeditShaped {
+                line: cursor.line,
+                spliced,
+                buffer,
+            });
         }
+
+        // The front prompt's overlay layout (GC-3): reshaped every paint —
+        // two short lines, and frames are event-driven while it is up. The
+        // live composition splices into the input at its caret through the
+        // same splice helper the document path uses.
+        let prompt_paint: Option<PromptPaint> = self.prompts.front().map(|front| {
+            let (preedit_text, preedit_cursor) = match &self.preedit {
+                Some(preedit) => (preedit.text.as_str(), preedit.cursor),
+                // No composition: the "caret" is the splice point itself.
+                None => ("", Some((0, 0))),
+            };
+            let base = Style {
+                fg: Some(Rgb {
+                    r: 0xE8,
+                    g: 0xEC,
+                    b: 0xF4,
+                }),
+                ..Style::default()
+            };
+            let input_spans = [StyledSpan {
+                text: front.input.text().to_owned(),
+                style: StyleId(0),
+            }];
+            let spliced = paint::splice_preedit(
+                &input_spans,
+                |_| base,
+                front.input.cursor(),
+                preedit_text,
+                preedit_cursor,
+            );
+            let input = paint::shape_line(
+                &mut gfx.font_system,
+                gfx.family.as_deref(),
+                gfx.font_size,
+                m.line_h,
+                &spliced.spans,
+                |id| spliced.style(id),
+            );
+            let msg = paint::shape_plain(
+                &mut gfx.font_system,
+                gfx.family.as_deref(),
+                gfx.font_size,
+                m.line_h,
+                &front.message,
+                gfx::DEFAULT_FG,
+            );
+            let caret_x = paint::preedit_caret_byte(&spliced, preedit_text, preedit_cursor)
+                .map(|byte| paint::x_of_byte(&input, byte));
+            let msg_w = paint::x_of_byte(&msg, usize::MAX);
+            let input_w = paint::x_of_byte(&input, usize::MAX);
+            let pad_y = m.line_h * 0.5;
+            let max_w = (width - 2.0 * m.cell_w).max(m.cell_w * 8.0).min(width);
+            let min_w = (m.cell_w * 24.0).min(max_w);
+            let box_w = (msg_w.max(input_w + m.cell_w) + 2.0 * m.cell_w).clamp(min_w, max_w);
+            let box_h = 2.0 * m.line_h + 2.0 * pad_y;
+            let box_x = ((width - box_w) * 0.5).max(0.0);
+            let box_y = (height * 0.25).min((height - box_h).max(0.0));
+            let msg_y = box_y + pad_y;
+            let input_y = msg_y + m.line_h;
+            // Scroll the input left once the caret outgrows the box, so the
+            // caret (and the composition around it) stays visible.
+            let inner_w = box_w - 2.0 * m.cell_w;
+            let scroll = caret_x.map_or(0.0, |x| (x + m.cell_w - inner_w).max(0.0));
+            let input_x = box_x + m.cell_w - scroll;
+            PromptPaint {
+                msg,
+                input,
+                spliced,
+                caret_x,
+                box_x,
+                box_y,
+                box_w,
+                box_h,
+                input_x,
+                msg_y,
+                input_y,
+            }
+        });
+        let comp: Option<(&PreeditShaped, &Preedit)> = if self.prompts.is_empty() {
+            self.preedit_shaped.as_ref().zip(self.preedit.as_ref())
+        } else {
+            None
+        };
 
         // Pass 2: build quads and text areas over the (now immutable) caches.
         let mut under: Vec<gfx::Quad> = Vec::new();
         let mut over: Vec<gfx::Quad> = Vec::new();
 
         for (line, y) in &visible {
+            // The composition line's quads come from the spliced spans and
+            // their side table (GC-3) — including the preedit backdrop and
+            // underline, which are just span styling there.
+            if let Some((shaped, _)) = comp
+                && shaped.line == *line
+            {
+                line_span_quads(
+                    &shaped.spliced.spans,
+                    |id| shaped.spliced.style(id),
+                    &shaped.buffer,
+                    *y,
+                    m.line_h,
+                    &mut under,
+                    &mut over,
+                );
+                continue;
+            }
             let Some(spans) = view.lines.get(line) else {
                 continue;
             };
             let Some(buffer) = cache.get(*line, spans) else {
                 continue;
             };
-            let mut byte = 0usize;
-            for span in spans {
-                let len = span.text.len();
-                let style = client.style(span.style);
-                if style.bg.is_some() || style.underline.is_some() || style.strikethrough {
-                    let (x0, x1) = paint::span_extent(buffer, byte, len);
-                    if let Some(bg) = style.bg {
-                        under.push(paint::solid(x0, *y, x1 - x0, m.line_h, bg));
-                    }
-                    paint::decoration_quads(&style, x0, x1, *y, m.line_h, &mut over);
-                }
-                byte += len;
-            }
+            line_span_quads(
+                spans,
+                |id| client.style(id),
+                buffer,
+                *y,
+                m.line_h,
+                &mut under,
+                &mut over,
+            );
         }
 
         // Carets (P4-25): shape from the server's per-view `CursorStyle`,
@@ -558,7 +815,7 @@ impl App<'_> {
         if blink {
             self.blink_painted_phase = anim::blink_phase(blink_elapsed);
         }
-        let mut primary_caret: Option<(f32, f32)> = None;
+        let mut primary_caret: Option<(f32, f32, f32)> = None;
         // A block caret hides its glyph (light block, light glyph), so the
         // covered cluster is repainted in the background color on top — the
         // terminal's reverse-video cursor, done with paint.
@@ -572,6 +829,44 @@ impl App<'_> {
                 continue;
             }
             let text = view.line_text(cursor.line);
+            // Composition line (GC-3): positions resolve through the spliced
+            // layout. The primary caret *is* the composition caret — a solid
+            // bar at the preedit cursor, shape and blink suppressed; block
+            // cluster overlays are skipped (the spliced text is not the
+            // document text). Secondary carets shift past the splice point.
+            if let Some((shaped, preedit)) = comp
+                && cursor.line == shaped.line
+            {
+                let (byte, caret_shown) = if cursor.primary {
+                    match paint::preedit_caret_byte(&shaped.spliced, &preedit.text, preedit.cursor)
+                    {
+                        Some(byte) => (byte, true),
+                        None => (shaped.spliced.preedit_start, false),
+                    }
+                } else {
+                    let byte = paint::byte_of_char_column(&text, cursor.column);
+                    (shaped.spliced.map_byte(byte), caret_visible)
+                };
+                let x = paint::x_of_byte(&shaped.buffer, byte);
+                let advance = paint::advance_at_byte(&shaped.buffer, byte).unwrap_or(m.cell_w);
+                if cursor.primary {
+                    primary_caret = Some((x, y, advance));
+                    if caret_shown {
+                        over.push(paint::caret_quad(
+                            CursorShape::Bar,
+                            x,
+                            y,
+                            advance,
+                            m.line_h,
+                            0.9,
+                        ));
+                    }
+                } else if caret_shown {
+                    let alpha = if self.focused { 0.5 } else { 0.25 };
+                    over.push(paint::caret_quad(shape, x, y, advance, m.line_h, alpha));
+                }
+                continue;
+            }
             let byte = paint::byte_of_char_column(&text, cursor.column);
             let (x, advance, cluster) = match view
                 .lines
@@ -586,7 +881,7 @@ impl App<'_> {
                 None => (cursor.column as f32 * m.cell_w, m.cell_w, None),
             };
             if cursor.primary {
-                primary_caret = Some((x, y));
+                primary_caret = Some((x, y, advance));
             }
             if !caret_visible {
                 continue;
@@ -613,32 +908,6 @@ impl App<'_> {
             }
         }
 
-        // Preedit overlay (GU-3), carried at spike fidelity: backdrop +
-        // marker under the composition text at the caret. Mid-line overlap
-        // with following document glyphs is a known GC-3 item.
-        let mut preedit_area: Option<(f32, f32, f32)> = None;
-        if let (Some(preedit), Some((x, y))) = (&self.preedit, primary_caret) {
-            let w = preedit
-                .buffer
-                .as_ref()
-                .map(|buffer| paint::x_of_byte(buffer, preedit.text.len()))
-                .unwrap_or(m.cell_w)
-                .max(m.cell_w);
-            under.push(paint::solid(x, y, w, m.line_h, PREEDIT_BG));
-            over.push(paint::solid(
-                x,
-                y + m.line_h - 2.0,
-                w,
-                2.0,
-                Rgb {
-                    r: 0xD8,
-                    g: 0xDE,
-                    b: 0xE9,
-                },
-            ));
-            preedit_area = Some((x, y, w));
-        }
-
         // Everything above is document content: clip it to the text region so
         // quads riding the animation offset never bleed into the status bar
         // (glyphs are clipped by their `TextBounds` below).
@@ -660,6 +929,60 @@ impl App<'_> {
             STATUS_BG,
         ));
 
+        // Prompt overlay quads (GC-3): pushed after everything already in
+        // `over`, so the modal draws above carets and decorations; its
+        // glyphs render in the overlay text pass, above these quads. A dim
+        // backdrop makes the modal claim on input visible.
+        if let Some(pp) = &prompt_paint {
+            over.push(gfx::Quad {
+                pos: [0.0, 0.0],
+                size: [width, height],
+                color: [0.0, 0.0, 0.0, 0.35],
+            });
+            over.push(paint::solid(
+                pp.box_x - 1.0,
+                pp.box_y - 1.0,
+                pp.box_w + 2.0,
+                pp.box_h + 2.0,
+                PROMPT_BORDER,
+            ));
+            over.push(paint::solid(
+                pp.box_x, pp.box_y, pp.box_w, pp.box_h, PROMPT_BG,
+            ));
+            let inner_left = pp.box_x + m.cell_w;
+            let inner_right = pp.box_x + pp.box_w - m.cell_w;
+            // The input row's own quads — the composition backdrop/underline
+            // from the spliced spans, then the caret bar — offset to the
+            // (possibly scrolled) input origin and clipped to the box.
+            let mut input_under: Vec<gfx::Quad> = Vec::new();
+            let mut input_over: Vec<gfx::Quad> = Vec::new();
+            line_span_quads(
+                &pp.spliced.spans,
+                |id| pp.spliced.style(id),
+                &pp.input,
+                pp.input_y,
+                m.line_h,
+                &mut input_under,
+                &mut input_over,
+            );
+            if let Some(caret_x) = pp.caret_x {
+                input_over.push(paint::caret_quad(
+                    CursorShape::Bar,
+                    caret_x,
+                    pp.input_y,
+                    m.cell_w,
+                    m.line_h,
+                    0.95,
+                ));
+            }
+            for mut quad in input_under.into_iter().chain(input_over) {
+                quad.pos[0] += pp.input_x;
+                if let Some(clipped) = paint::clip_quad_h(quad, inner_left, inner_right) {
+                    over.push(clipped);
+                }
+            }
+        }
+
         let mut text_areas: Vec<glyphon::TextArea> = Vec::with_capacity(visible.len() + 2);
         // Document glyphs clip at the status bar — an edge line sliding
         // through mid-animation must not paint into the chrome; chrome itself
@@ -677,7 +1000,14 @@ impl App<'_> {
             bottom: ((y + m.line_h).min(height)) as i32,
         };
         for (line, y) in &visible {
-            let Some(buffer) = view.lines.get(line).and_then(|s| cache.get(*line, s)) else {
+            let buffer = if let Some((shaped, _)) = comp
+                && shaped.line == *line
+            {
+                Some(&shaped.buffer)
+            } else {
+                view.lines.get(line).and_then(|s| cache.get(*line, s))
+            };
+            let Some(buffer) = buffer else {
                 continue;
             };
             text_areas.push(glyphon::TextArea {
@@ -712,18 +1042,67 @@ impl App<'_> {
                 custom_glyphs: &[],
             });
         }
-        if let (Some(preedit), Some((x, y, _))) = (&self.preedit, preedit_area)
-            && let Some(buffer) = &preedit.buffer
-        {
-            text_areas.push(glyphon::TextArea {
-                buffer,
-                left: x,
-                top: y,
+        // Overlay glyphs (GC-3): the prompt's message and input rows render
+        // through the second text renderer, above the over-text quads that
+        // painted the box.
+        let mut overlay_areas: Vec<glyphon::TextArea> = Vec::new();
+        if let Some(pp) = &prompt_paint {
+            let inner_left = pp.box_x + m.cell_w;
+            let inner_right = pp.box_x + pp.box_w - m.cell_w;
+            let box_bounds = |y: f32| glyphon::TextBounds {
+                left: inner_left as i32,
+                top: y as i32,
+                right: inner_right as i32,
+                bottom: (y + m.line_h) as i32,
+            };
+            overlay_areas.push(glyphon::TextArea {
+                buffer: &pp.msg,
+                left: inner_left,
+                top: pp.msg_y,
                 scale: 1.0,
-                bounds: doc_bounds(y),
-                default_color: glyphon::Color::rgb(0xFF, 0xFF, 0xFF),
+                bounds: box_bounds(pp.msg_y),
+                default_color: gfx::DEFAULT_FG,
                 custom_glyphs: &[],
             });
+            overlay_areas.push(glyphon::TextArea {
+                buffer: &pp.input,
+                left: pp.input_x,
+                top: pp.input_y,
+                scale: 1.0,
+                bounds: box_bounds(pp.input_y),
+                default_color: gfx::DEFAULT_FG,
+                custom_glyphs: &[],
+            });
+        }
+
+        // Candidate-window positioning (GU-3): the composition caret's rect —
+        // the prompt input's when one is up, else the document caret's —
+        // sent only when it changes, so animation frames don't spam the
+        // window system. Sent outside composition too: the IME needs the
+        // rect *before* the first preedit to open in the right place.
+        let ime_target = match &prompt_paint {
+            Some(pp) => Some(match pp.caret_x {
+                Some(caret_x) => (pp.input_x + caret_x, pp.input_y, m.cell_w),
+                None => (pp.box_x + m.cell_w, pp.input_y, m.cell_w),
+            }),
+            None => primary_caret,
+        };
+        if let Some((x, y, w)) = ime_target {
+            let rect = (
+                x as i32,
+                y as i32,
+                w.max(1.0).ceil() as u32,
+                m.line_h.ceil() as u32,
+            );
+            if self.ime_rect != Some(rect)
+                && let Some(window) = &self.window
+            {
+                self.ime_rect = Some(rect);
+                window.set_ime_cursor_area(
+                    PhysicalPosition::new(rect.0, rect.1),
+                    PhysicalSize::new(rect.2, rect.3),
+                );
+            }
         }
 
         let split = under.len();
@@ -745,6 +1124,15 @@ impl App<'_> {
             &mut gfx.atlas,
             &gfx.viewport,
             text_areas,
+            &mut gfx.swash_cache,
+        )?;
+        gfx.overlay_text.prepare(
+            &gfx.device,
+            &gfx.queue,
+            &mut gfx.font_system,
+            &mut gfx.atlas,
+            &gfx.viewport,
+            overlay_areas,
             &mut gfx.swash_cache,
         )?;
         let prep_done = Instant::now();
@@ -782,7 +1170,17 @@ impl App<'_> {
             pass.draw(0..4, 0..split as u32);
             gfx.text_renderer
                 .render(&gfx.atlas, &gfx.viewport, &mut pass)?;
+            // glyphon's render binds its own pipeline and vertex buffer and
+            // restores nothing, so the quad state must be re-set for every
+            // quad draw that follows a text draw. (Found at GC-3: without
+            // this, the over-text range re-drew a slice of glyphon's glyph
+            // vertices — visually a no-op, which masked it since GC-1.)
+            pass.set_pipeline(&gfx.quads.pipeline);
+            pass.set_bind_group(0, &gfx.quads.bind_group, &[]);
+            pass.set_vertex_buffer(0, gfx.quads.instances.slice(..));
             pass.draw(0..4, split as u32..quads.len() as u32);
+            gfx.overlay_text
+                .render(&gfx.atlas, &gfx.viewport, &mut pass)?;
         }
         gfx.queue.submit([encoder.finish()]);
         gfx.queue.present(frame);
@@ -833,7 +1231,17 @@ impl ApplicationHandler<UserEvent> for App<'_> {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                // A live prompt answers "cancelled" (best-effort) so the
+                // server's awaiting command resolves instead of dying with
+                // the connection.
+                while let Some(front) = self.prompts.pop_front() {
+                    let _ = self
+                        .client
+                        .respond(front.id, ClientResponse::Prompt { answer: None });
+                }
+                event_loop.exit()
+            }
             WindowEvent::Resized(size) => {
                 if let Some(gfx) = self.gfx.as_mut() {
                     gfx.resize(size.width, size.height);
@@ -858,9 +1266,7 @@ impl ApplicationHandler<UserEvent> for App<'_> {
                 }
                 self.line_cache.clear();
                 self.status_cache = None;
-                if let Some(preedit) = &mut self.preedit {
-                    preedit.buffer = None;
-                }
+                self.preedit_shaped = None;
                 self.scroll_anim.snap();
                 self.last_frame = None;
                 self.report_size(event_loop);
@@ -883,32 +1289,64 @@ impl ApplicationHandler<UserEvent> for App<'_> {
                     meta: state.super_key(),
                 };
             }
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => {
                 // Quit is a server command like everything else (G2-5): C-q
                 // reaches the package keymap, the server replies `Shutdown`,
                 // and the forwarded message ends the loop. No local intercept.
+                log::trace!(
+                    "key {:?} {:?} synthetic={is_synthetic}",
+                    event.logical_key,
+                    event.state,
+                );
                 if event.state == ElementState::Pressed
                     && let Some(protocol_key) = key::to_protocol(&event.logical_key, self.modifiers)
                 {
-                    let result = self.client.send_key(protocol_key);
-                    self.check_send(event_loop, result);
+                    // Modal routing (GU-12): a live prompt owns the keyboard.
+                    if self.prompts.is_empty() {
+                        let result = self.client.send_key(protocol_key);
+                        self.check_send(event_loop, result);
+                    } else {
+                        self.prompt_key(event_loop, &protocol_key);
+                    }
                 }
             }
             WindowEvent::Ime(ime) => match ime {
-                Ime::Preedit(text, _cursor) => {
-                    self.preedit = (!text.is_empty()).then_some(Preedit { text, buffer: None });
+                Ime::Preedit(text, cursor) => {
+                    log::trace!("ime preedit {text:?} cursor={cursor:?}");
+                    self.preedit = (!text.is_empty()).then_some(Preedit { text, cursor });
+                    self.preedit_shaped = None;
                     self.request_redraw();
                 }
                 Ime::Commit(text) => {
+                    log::trace!("ime commit {text:?}");
                     // GU-3: the composed string commits through the existing
                     // TextInput path; the server never learns a composition
-                    // existed.
+                    // existed. A live prompt owns the commit like it owns
+                    // the keyboard.
                     self.preedit = None;
-                    let result = self.client.send_text(text);
-                    self.check_send(event_loop, result);
+                    self.preedit_shaped = None;
+                    match self.prompts.front_mut() {
+                        Some(front) => front.input.insert(&text),
+                        None => {
+                            let result = self.client.send_text(text);
+                            self.check_send(event_loop, result);
+                        }
+                    }
                     self.request_redraw();
                 }
-                _ => {}
+                Ime::Disabled => {
+                    log::trace!("ime disabled");
+                    // The platform ended the composition (focus moved, IME
+                    // switched off): drop the uncommitted preedit.
+                    self.preedit = None;
+                    self.preedit_shaped = None;
+                    self.request_redraw();
+                }
+                Ime::Enabled => log::trace!("ime enabled"),
             },
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_px = Some((position.x, position.y));

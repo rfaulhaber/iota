@@ -1446,6 +1446,49 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     P4-7's directory hardening, the uid-0 machine-global default
     name, drop-side teardown. These joined the verbatim-root item as
     the "port iota-server to Windows for real" work — none block CI.
+71. DONE (2026-08-14): *Slice GC-3 — GUI text-input depth: IME,
+    clipboard, modal prompt* — design first (gui.md §4 "Text input
+    depth" + decision GU-12), then the code, per the standing
+    rhythm. /Inline preedit/ replaces GC-1's paint-over overlay (its
+    recorded mid-line-overlap defect): the caret line reshapes with
+    the composition *spliced into the span vector* (=splice_preedit=,
+    pure + unit-tested; styles resolve through a synthetic side
+    table, never the palette), so span quads, caret x, and GU-7's
+    one-layout invariant hold over the spliced buffer; the preedit
+    cursor renders (bar at =begin=, active segment =begin≠end= gets a
+    brighter backdrop + =Double= underline kind, =None= hides);
+    =set_ime_cursor_area= tracks the composing caret's rect,
+    deduplicated. /Clipboard/: arboard (=default-features=false= +
+    =wayland-data-control=) behind the P4-23 hooks — the GUI answers
+    =ClipboardRead= for real, the TUI's declined capability; ="*"= →
+    PRIMARY on Linux, all else the system clipboard. /Modal prompt/
+    (GU-12): the GUI cannot block in =on_prompt= — the answering
+    keys arrive on the loop the callback would block — so =Prompt=
+    requests are intercepted before =apply_message= and answered
+    later through the new additive =Client::respond=; overlay box
+    with a caret-bearing line editor (=PromptInput=, pure, TUI G4-7
+    set + Left/Right/Home/End/Delete), FIFO queue, cancel-on-close;
+    server pushes keep painting under it (the TUI queues — structural
+    payoff of deferral). winit 0.31 revisit resolved: stay on 0.30.
+    *Found + fixed a latent GC-1 bug:* glyphon's =render= leaves its
+    own pipeline/vertex buffer bound, so every over-text quad since
+    GC-1 actually re-drew a slice of glyph vertices — a visual no-op
+    that masked it until the prompt box failed to appear; quad state
+    now re-binds after each text draw. Live smoke (xdotool/XTEST):
+    prompt round trip incl. cancel; clipboard both directions
+    asserted by an external =xclip= on each end; *live IME* via an
+    ephemeral nixpkgs fcitx5+anthy XIM server — composition keys
+    vanish into the IM grab, =Ime::Commit("あいうえお")= renders via
+    =TextInput=, and fcitx's candidate window lands at the exact
+    caret rect (80,10) fed by =set_ime_cursor_area=. App-side
+    /preedit events/ remain unproducible on this host (XIM negotiated
+    IME-drawn preedit; wtype reaches neither winit nor the Wayland IM
+    grab) — splice rendering rests on its unit tests until a human
+    types under a Wayland IME; recorded in the gui.md GC-3 record's
+    verification matrix. Input =log::trace= on key/IME events stays —
+    it settled delivery-vs-apply questions twice in one session.
+    Full gauntlet green (26 test binaries; 42 in iota-gui, +12 this
+    slice). Next: GC-4 (layout & mouse) or LS-3.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

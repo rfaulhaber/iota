@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 iota-protocol = { path = "../iota-protocol" }
 iota-client = { path = "../iota-client" }
+arboard.workspace = true
 winit.workspace = true
 wgpu.workspace = true
 glyphon.workspace = true
