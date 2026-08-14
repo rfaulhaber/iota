@@ -238,13 +238,35 @@ impl Drop for SocketListener {
     }
 }
 
+/// The name actually bound or connected for socket `path`. Unix local
+/// sockets are filesystem objects, so the path *is* the name. Windows named
+/// pipes live in a flat `\\.\pipe\` namespace with no directories, so the
+/// path is flattened into a pipe name instead — separators and the drive
+/// colon replaced, keeping distinct paths distinct. `cfg!` rather than an
+/// attribute so both branches compile on every host. The Windows security
+/// model differs too (pipe ACLs, not directory modes — P4-7's hardening is
+/// Unix-only) and `resolve_socket_path`'s uid-0 fallback makes the mapped
+/// name machine-global there; both are recorded open items for any real
+/// Windows release, not test blockers (tests bind under unique tempdirs).
+fn platform_socket_name(path: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows) {
+        std::borrow::Cow::Owned(format!(
+            r"\\.\pipe\iota.{}",
+            path.replace(['\\', '/', ':'], "-")
+        ))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
+}
+
 /// Bind a listener at `path`. Secures the containing directory (per-user,
 /// `0o700`, owner-verified — P4-7), removes any stale socket file left by a
 /// crashed daemon, binds, and restricts the socket file to `0o600`.
 pub fn listen(path: &str) -> io::Result<SocketListener> {
     secure_socket_dir(path, current_uid())?;
     let _ = fs_err::remove_file(path);
-    let name = path.to_fs_name::<GenericFilePath>()?;
+    let bind_name = platform_socket_name(path);
+    let name = bind_name.as_ref().to_fs_name::<GenericFilePath>()?;
     let inner = ListenerOptions::new().name(name).create_sync()?;
     restrict_socket_file(path)?;
     Ok(SocketListener {
@@ -255,7 +277,8 @@ pub fn listen(path: &str) -> io::Result<SocketListener> {
 
 /// Connect to a daemon's socket at `path` and wrap it as a client transport.
 pub fn connect(path: &str) -> io::Result<ClientTransport> {
-    let name = path.to_fs_name::<GenericFilePath>()?;
+    let bind_name = platform_socket_name(path);
+    let name = bind_name.as_ref().to_fs_name::<GenericFilePath>()?;
     let stream = Stream::connect(name)?;
     Ok(ClientTransport::Socket(SocketEnd::new(stream)))
 }
@@ -477,10 +500,8 @@ mod tests {
         let listener = listen(&path).unwrap();
         let client_path = path.clone();
         let handle = std::thread::spawn(move || {
-            let name = client_path
-                .as_str()
-                .to_fs_name::<GenericFilePath>()
-                .unwrap();
+            let bind_name = platform_socket_name(&client_path);
+            let name = bind_name.as_ref().to_fs_name::<GenericFilePath>().unwrap();
             Stream::connect(name).unwrap()
         });
         let server = listener.accept().unwrap();
@@ -490,6 +511,14 @@ mod tests {
         assert_eq!(server.recv(), Err(Disconnected));
     }
 
+    // Unix-only, matching the mechanism it pins: drop-side teardown rides the
+    // shared-fd `shutdown(2)` in `SocketEnd::drop`, and named pipes have no
+    // half-close equivalent — on Windows the dropped end's reader keeps the
+    // handle open and the peer's blocking `recv` here would hang the suite.
+    // The `Drop` doc records that as the documented non-Unix gap; closing it
+    // is part of the open Windows-transport item (peers that *exit* still
+    // propagate EOF, which is the path real disconnects take).
+    #[cfg(unix)]
     #[test]
     fn dropping_a_split_end_disconnects_the_peer() {
         // Unlike `peer_close_disconnects_the_transport`, both ends here are

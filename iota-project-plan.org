@@ -1427,6 +1427,25 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     never yet run there), so red runs were revealing one crate per
     push; expect the next push to surface whatever was hiding behind
     iota-lua.
+70. DONE (2026-08-14): *Windows CI, round 3 — the socket transport*.
+    =--no-fail-fast= let the never-yet-run crates speak: five
+    failures, one cause — =interprocess='s Windows backend rejects
+    filesystem paths as pipe names ("not a named pipe path"; pipes
+    live in the flat =\\.\pipe\= namespace). =listen=/=connect= now
+    map through =platform_socket_name=: identity on Unix, flattened
+    pipe name on Windows, written with =cfg!= so both branches
+    compile (and cross-check) on every host. Round-trip, peer-close,
+    and both daemon tests need only the naming fix — clients depart
+    via Goodbye and full handle-close does propagate EOF on Windows.
+    =dropping_a_split_end_disconnects_the_peer= is now =cfg(unix)=,
+    matching the =Drop= doc's recorded non-Unix gap: named pipes have
+    no half-close, so a dropped-in-process end cannot signal its peer
+    (it would have *hung* the suite, not failed) — peers that exit
+    still propagate EOF, the path real disconnects take. Open
+    Windows-transport items recorded in the helper doc: pipe ACLs vs
+    P4-7's directory hardening, the uid-0 machine-global default
+    name, drop-side teardown. These joined the verbatim-root item as
+    the "port iota-server to Windows for real" work — none block CI.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
