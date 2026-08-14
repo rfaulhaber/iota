@@ -102,7 +102,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   # macOS minutes bill at 10x and Windows at 2x on a private repo, so
   # cross-platform coverage gates main (pushes and PRs targeting it)
@@ -124,4 +124,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
