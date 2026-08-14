@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crossbeam_channel::Receiver;
 use iota_protocol::{
     ClientNotification, ClientRequest, ClientResponse, ClientTransport, CursorMarker, CursorStyle,
     Disconnected, FromClient, FromServer, KeyEvent, Layout, Modifiers, MouseButton, MouseEvent,
@@ -407,6 +408,32 @@ impl Client {
             self.process(message)?;
         }
         Ok(())
+    }
+
+    // ── Event-loop integration (GU-5) ────────────────────────────────
+
+    /// A clone of the transport's inbound receiver, for an event-loop client
+    /// whose loop must be *woken* by server pushes rather than poll for them
+    /// (GU-5): spawn a forwarder thread that blocks on the clone and posts each
+    /// message to the event loop, then apply it on the loop's own thread via
+    /// [`apply_message`](Self::apply_message).
+    ///
+    /// This is a handoff, not an observation tap: crossbeam receivers are
+    /// MPMC, so each message arrives at exactly one receiver. Once the
+    /// forwarder starts consuming, this client's own receiving paths —
+    /// [`tick`](Self::tick), [`drain`](Self::drain), and the blocking
+    /// [`mirror`](Self::mirror) — must no longer be called; do all blocking
+    /// setup (connect, mirror, initial commands) before the forwarder starts.
+    pub fn inbound_receiver(&self) -> Receiver<FromServer> {
+        self.transport.receiver_clone()
+    }
+
+    /// Apply one server message to the cached read model — the event-loop
+    /// counterpart of [`drain`](Self::drain), for messages delivered by a
+    /// forwarder thread (GU-5). Server-initiated requests are answered through
+    /// the registered handlers exactly as the blocking paths answer them.
+    pub fn apply_message(&mut self, message: FromServer) -> Result<(), ClientError> {
+        self.process(message)
     }
 
     fn process(&mut self, message: FromServer) -> Result<(), ClientError> {
@@ -1002,6 +1029,62 @@ mod tests {
         client.click(ViewId(1), 3, 7).unwrap();
 
         fake_server.join().unwrap();
+    }
+
+    #[test]
+    fn forwarded_messages_apply_like_a_drain() {
+        let (client_t, server_t) = in_process();
+        let fake_server = std::thread::spawn(move || {
+            let FromClient::Request {
+                id,
+                request: ClientRequest::Hello { .. },
+            } = server_t.recv().unwrap()
+            else {
+                unreachable!("expected Hello");
+            };
+            server_t
+                .send(FromServer::Response {
+                    id,
+                    result: Ok(ServerResponse::Hello(HelloResult {
+                        server_name: "test".to_owned(),
+                        version: PROTOCOL_VERSION,
+                    })),
+                })
+                .unwrap();
+            server_t
+                .send(FromServer::Notification(snapshot_for(ViewId(1))))
+                .unwrap();
+
+            // Pushed after the handshake render: what a background task (an
+            // async highlight, a status change) would emit unprompted. The
+            // GU-5 forwarder path must deliver these without a `tick`.
+            server_t
+                .send(FromServer::Notification(ServerNotification::StatusUpdate {
+                    text: "ready".to_owned(),
+                }))
+                .unwrap();
+            server_t
+                .send(FromServer::Notification(ServerNotification::Shutdown))
+                .unwrap();
+        });
+
+        let mut client = Client::connect(client_t, "test").unwrap();
+        fake_server.join().unwrap();
+
+        // The forwarder role: consume from the clone, apply on "the loop
+        // thread". `Client::connect` already pumped through the handshake
+        // render, so the clone sees exactly the two later pushes, in order.
+        let rx = client.inbound_receiver();
+        let first = rx.recv().unwrap();
+        let second = rx.recv().unwrap();
+        client.apply_message(first).unwrap();
+        assert_eq!(client.status(), "ready");
+        assert!(client.is_running());
+        client.apply_message(second).unwrap();
+        assert!(
+            !client.is_running(),
+            "Shutdown applies through apply_message"
+        );
     }
 
     #[test]

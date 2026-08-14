@@ -7,6 +7,18 @@ pub struct Args {
     #[arg(short, long)]
     pub debug: bool,
 
+    /// Run the GUI client instead of the TUI (GC-1)
+    #[arg(long, conflicts_with = "debug")]
+    pub gui: bool,
+
+    /// GUI font family (GU-10; default: the system monospace font)
+    #[arg(long, value_name = "FAMILY", requires = "gui")]
+    pub font: Option<String>,
+
+    /// GUI font size in logical pixels (GU-10)
+    #[arg(long, value_name = "PX", requires = "gui")]
+    pub font_size: Option<f32>,
+
     #[arg(long, value_enum, default_value = "in-process")]
     pub mode: Mode,
 

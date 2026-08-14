@@ -28,6 +28,7 @@ iota-server = { path = "crates/iota-server" }
 iota-client = { path = "crates/iota-client" }
 iota-debug-client = { path = "crates/iota-debug-client" }
 iota-tui = { path = "crates/iota-tui" }
+iota-gui = { path = "crates/iota-gui" }
 env_logger.workspace = true
 fs-err.workspace = true
 log.workspace = true
@@ -38,15 +39,18 @@ camino.workspace = true
 tempfile.workspace = true
 
 [workspace.dependencies]
+bytemuck = { version = "1", features = ["derive"] }
 camino = "1.2"
 crossbeam-channel = "0.5"
 interprocess = "2"
 env_logger = "0.11"
 fs-err = { version = "3.3", features = ["tokio"] }
+glyphon = "0.12"
 ignore = "0.4"
 log = "0.4"
 lsp-types = "0.97"
 parking_lot = "0.12"
+pollster = "0.4"
 regex = "1"
 rmp-serde = "1.3"
 ropey = "1.6"
@@ -63,6 +67,8 @@ tree-sitter-lua = "0.4"
 tree-sitter-md = "0.5"
 tree-sitter-toml-ng = "0.7"
 tree-sitter-json = "0.24"
+wgpu = "30.0"
+winit = "0.30.13"
 
 [lints]
 workspace = true

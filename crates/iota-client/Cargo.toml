@@ -12,4 +12,5 @@ workspace = true
 
 [dependencies]
 iota-protocol = { path = "../iota-protocol" }
+crossbeam-channel.workspace = true
 thiserror.workspace = true

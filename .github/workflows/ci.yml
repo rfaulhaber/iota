@@ -46,7 +46,7 @@ jobs:
           # Dev-dependencies are exempt (-e normal): the rule governs what
           # ships in the linked client, and client tests may drive a server.
           status=0
-          for crate in iota-client iota-debug-client iota-tui; do
+          for crate in iota-client iota-debug-client iota-tui iota-gui; do
             deps=$(cargo tree --locked -p "$crate" -e normal --prefix none)
             if grep -q '^iota-core ' <<<"$deps"; then
               echo "::error::client crate '$crate' links iota-core (directly or transitively)"

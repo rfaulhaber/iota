@@ -116,6 +116,19 @@ impl ClientTransport {
             Self::Socket(end) => end.try_recv_msg(),
         }
     }
+
+    /// A clone of the inbound `FromServer` receiver, for an event-loop client's
+    /// forwarder thread (GU-5): the thread blocks on it and wakes the client's
+    /// event loop per message, so server pushes are delivered instead of being
+    /// discovered on the next input. Crossbeam receivers are MPMC — the clone
+    /// *competes* with `recv`/`try_recv` on this transport, so once a forwarder
+    /// consumes from the clone, all receiving must go through it.
+    pub fn receiver_clone(&self) -> Receiver<FromServer> {
+        match self {
+            Self::InProcess { rx, .. } => rx.clone(),
+            Self::Socket(end) => end.receiver_clone(),
+        }
+    }
 }
 
 impl ServerTransport {

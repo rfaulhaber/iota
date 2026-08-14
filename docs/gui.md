@@ -123,7 +123,7 @@ caret treatment.
 |-------|--------|----------|
 | **GC-P** | **Landed 2026-08-11** | GU-1's `Style` widening end-to-end: protocol types, (2, 0) bump, golden regeneration (33 → 34 pins — a new pin covers the widened vocabulary), TUI mapping, Lua style-group tables gain the optional keys (additive: `underline` takes `true` or a kind string, plus `underline_color`/`strikethrough`). GU-2's DESIGN §6.3 edit rode along. No GUI code. **As-built:** ratatui 0.29's cell model carries no underline *kind*, so the TUI degrades every kind to plain underline — color and strikethrough map fully (`underline-color` is a default ratatui feature); TUI undercurl waits on ratatui, not on iota. The debug client, writing raw SGR, renders the variants for real (`4:3`/`4:4`/`4:5`, `21`, `9`, `58;2` underline color) — variant-capable terminals show true squiggles through it. The "LSP severity groups adopt undercurl" deliverable folded forward into LS-3, which had not yet been built: LS-3 defines `iota.lsp.diagnostic_groups` against the widened vocabulary from day one instead of being retouched. |
 | GC-0 | **Landed 2026-08-13** (pulled forward) | The stack spike, built twice as designed: `spikes/gc0-a` (glyphon) and `spikes/gc0-b` (vello/parley), ~600 lines each over `iota-client` against a live `--mode daemon` socket — same harness, benches, and measurement boundary. Exit criteria all exercised except live IME (no IME daemon on the dev host; both spikes wire the preedit overlay + `TextInput` commit path, real composition deferred to GC-3). **Decision: shortlist A — winit + wgpu + glyphon — builds GC-1.** Numbers and rationale in the GC-0 record below. |
-| GC-1 | Unscheduled | `iota-gui` walking skeleton on the chosen stack: window, snapshot/delta paint, key translation, resize reporting, status line, quit — debug-client parity through the real protocol. Verifies the GU-4 mouse display-column convention end-to-end. GU-5's wake hook lands here. |
+| GC-1 | **Landed 2026-08-14** | `iota-gui` walking skeleton on the chosen stack: window, snapshot/delta paint, key translation, resize reporting, status line, quit — debug-client parity through the real protocol. Verifies the GU-4 mouse display-column convention end-to-end. GU-5's wake hook lands here. **As-built:** all delivered, plus wheel scroll, CursorStyle shapes, decoration painting (kinds degrade to plain line), and the spike's preedit overlay carried forward; details and the §4 corrections in the GC-1 record below. Found and filed a second multi-client server bug (`TextInput` dropped while a second client is connected, `KNOWN-ISSUES.md`). |
 | GC-2 | Unscheduled | Animation & pacing: scroll interpolation, caret animation, event-driven redraw discipline, per-platform vsync strategy — measured against the §6.5 budgets. |
 | GC-3 | Unscheduled | Text input depth: IME preedit overlay + candidate positioning (GU-3), `arboard` clipboard both directions, the modal `Prompt` overlay. |
 | GC-4 | Unscheduled | Layout & mouse: split rects, click-to-caret, hover wheel routing, scale-factor changes, `ViewInfo` titles. |
@@ -209,6 +209,88 @@ daemon:
   end-to-end keystrokes were measured at the protocol layer instead
   (the bench modes); interactive typing through winit needs a human at
   the keyboard.
+
+### GC-1 record (2026-08-14)
+
+`crates/iota-gui` exists: a workspace member under the full lint wall
+(unlike the exempt spikes), depending on `iota-client` +
+`iota-protocol` + the stack (winit 0.30.13 / wgpu 30 / glyphon 0.12,
+now workspace-pinned). `iota --gui [--font <family>] [--font-size
+<px>]` wires it through the root binary next to `--debug` (GU-10);
+`--gui --mode connect [--mirror]` works against a daemon. The CI
+boundary check covers the new crate.
+
+**GU-5 as landed — exported channel handle, not a callback.** Both
+transport variants already funnel inbound messages through one
+crossbeam channel, so the hook is
+`ClientTransport::receiver_clone()` → `Client::inbound_receiver()`
+plus a public `Client::apply_message()`. The GUI spawns a forwarder
+thread that parks on the clone and posts each message to winit's
+user-event queue; the loop thread applies it and repaints. This is a
+*handoff*, not a tap — crossbeam receivers are MPMC, each message
+reaches exactly one receiver — so once the forwarder starts, `tick`/
+`drain`/`mirror` are off-limits; all blocking setup (connect, mirror,
+the initial `edit`) happens before. `tick()`/`drain()` and the TUI are
+untouched, as promised.
+
+Corrections to the §4 sketch, discovered by building it:
+
+- **Cache invalidation is a key comparison at lookup, not
+  delta-driven eviction.** The cache keys each line by the span vector
+  that shaped it; a lookup with a different vector is a miss. GC-0's
+  numbers already showed compare-at-paint costs nothing measurable,
+  and presence never has to be trusted. Growth is bounded by evicting
+  entries far from the viewport (the read model owns the data; an
+  evicted line reshapes in ~37 µs).
+- **Colors bake in at shape time, not paint time.** glyphon couples
+  per-glyph color to the shaping input, so "a table update alone
+  invalidates nothing" holds only for *additive* updates — which is
+  all the server emits today. The GUI tracks announced style ids and
+  clears the shaped cache iff an update *redefines* one.
+- **Lines never wrap** (`set_size` width `None`; paint bounds clip),
+  which also makes resizes invalidation-free: only scale/font changes
+  clear the cache.
+- **The block caret paints under the glyphs, with the covered cluster
+  repainted in the background color on top** — the terminal's
+  reverse-video cursor, done with paint (§4 said "caret after text";
+  a light block over a light glyph is unreadable). Bar and underline
+  carets paint over the glyphs. Blink waits for GC-2's animation
+  clock.
+- Caret x, block-caret width, span-background extents, and mouse
+  hit-testing all walk the shaped layout's glyph list (byte ranges +
+  pixel extents) — never `column × cell_w` — so CJK and ligatures
+  position identically for paint, caret, and click (GU-4/GU-7 held).
+
+**GU-4 verified end-to-end, with real input.** Xwayland's XTEST lets
+`xdotool` inject genuine keyboard and pointer events into the winit
+X11 backend — the scripted-input door GC-0's Wayland-side attempt
+(wtype) found closed. Live smoke, all against the release binary:
+typed keys insert and render (in-process, cua config); a click at a
+pixel inside ち's span in `"こんにちは世界"` placed the caret on that
+char and painted a double-width block over the full glyph —
+pixel → layout hit-test → wire char column → server caret →
+layout caret-x, every hop through the one shaped layout. Socket +
+`--mirror` against a live daemon verified the GU-5 path: renders
+driven by the debug client arrive as wakes and repaint the GUI
+unprompted. Status bar (message-else-status, TUI policy, with the
+5-second message timeout as a `WaitUntil` deadline — no polling) and
+syntax styling through the style table verified by screenshot.
+
+**Second multi-client server bug found** (the walking-skeleton
+argument, again): with any second client connected — no mirror
+needed — text sent via `TextInput` by the first client is silently
+dropped while `Key` events keep working. Zero GUI involvement
+(reproduced with two debug clients); filed in `KNOWN-ISSUES.md` next
+to GC-0's style-replay gap, which the mirror smoke also re-confirmed
+(the late-joining GUI renders the mirrored buffer unstyled).
+
+Deferred, per plan: smooth scrolling, caret blink, vsync/pacing
+(GC-2); IME candidate positioning + `arboard` clipboard + modal
+prompt (GC-3); layout splits, hover wheel routing, full scale-factor
+handling, `ViewInfo` titles (GC-4); AccessKit (GC-5). Kind-faithful
+underline decorations (curl/dotted/dashed shaders) are unassigned
+polish; every kind currently degrades to a plain line, as GU-1
+sanctions.
 
 ## 6. Testing
 

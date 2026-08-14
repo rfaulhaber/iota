@@ -1312,6 +1312,33 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     mirror pair. Dev shell grew the GUI closure (wayland, xkbcommon,
     vulkan-loader, libGL, X11 libs, pkg-config+fontconfig). Next:
     GC-1 walking skeleton on stack A (GU-5 wake hook lands there).
+66. DONE (2026-08-14): *Slice GC-1 — GUI walking skeleton* —
+    =crates/iota-gui= (workspace member, full lint wall; CI boundary
+    check extended), wired as =iota --gui [--font --font-size]= and
+    =--gui --mode connect [--mirror]=. GU-5 landed as an exported
+    channel handle: =ClientTransport::receiver_clone= →
+    =Client::inbound_receiver= + =apply_message=; a forwarder thread
+    posts server messages into winit's user-event queue — no =tick()=
+    on any GUI path, TUI untouched. Paint: shaped-line cache keyed by
+    span vector (compare-at-lookup, viewport-bounded eviction; no
+    wrap, so resize invalidates nothing), span bg/underline/
+    strikethrough + carets + hit-testing all through one shaped
+    layout (GU-7); block caret gets a reverse-video cluster overlay;
+    status bar with the TUI's message-else-status policy and a
+    =WaitUntil= message timeout. 17 new unit tests (key twin, cell
+    metrics, cache invalidation, byte/char columns, GU-5 forwarder).
+    Live smoke on the release binary: XTEST via the winit X11 backend
+    injects *real* keys and clicks (the scripted-input door GC-0
+    found closed on Wayland) — typing renders; a click inside ち in a
+    CJK string placed the caret on that char with a double-width
+    block (GU-4 end-to-end); socket =--mirror= against a daemon
+    verified GU-5 pushes repaint unprompted. Found and filed
+    (=KNOWN-ISSUES.md=): with any second client connected, the first
+    client's =TextInput= is silently dropped (=Key= events work) —
+    reproduced with two debug clients, no GUI involved; the mirror
+    smoke also re-confirmed the GC-0 style-replay gap. Next: GC-2
+    (animation/pacing) or LS-3 — the GUI can now dogfood diagnostics
+    paint.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

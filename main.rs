@@ -30,6 +30,13 @@ use iota_server::Server;
 
 use iota::{Args, Mode};
 
+/// Which concrete client renders this session (the server side is identical).
+enum Ui {
+    Debug,
+    Tui,
+    Gui(iota_gui::Options),
+}
+
 fn main() {
     env_logger::init();
 
@@ -37,6 +44,9 @@ fn main() {
 
     let Args {
         debug,
+        gui,
+        font,
+        font_size,
         mode,
         file,
         mirror,
@@ -44,15 +54,30 @@ fn main() {
         ..
     } = args;
 
+    let ui = if debug {
+        Ui::Debug
+    } else if gui {
+        let defaults = iota_gui::Options::default();
+        Ui::Gui(iota_gui::Options {
+            font_family: font,
+            font_size: font_size.unwrap_or(defaults.font_size),
+        })
+    } else {
+        Ui::Tui
+    };
+
     match mode {
-        Mode::InProcess => run_in_process(debug, file, config),
+        Mode::InProcess => run_in_process(ui, file, config),
         Mode::Daemon => run_daemon(config),
-        Mode::Connect => run_connect(debug, mirror, file),
+        Mode::Connect => run_connect(ui, mirror, file),
     }
 }
 
 /// The default: server and client in one process over the in-process transport.
-fn run_in_process(debug: bool, file: Option<Utf8PathBuf>, config: Option<Utf8PathBuf>) {
+/// The client (and for the GUI, its windowing event loop) stays on the main
+/// thread — a platform requirement winit enforces — so the server takes the
+/// spawned thread.
+fn run_in_process(ui: Ui, file: Option<Utf8PathBuf>, config: Option<Utf8PathBuf>) {
     let (client_transport, server_transport) = in_process();
 
     let server = thread::spawn(move || {
@@ -64,7 +89,7 @@ fn run_in_process(debug: bool, file: Option<Utf8PathBuf>, config: Option<Utf8Pat
     });
 
     match Client::connect(client_transport, "iota") {
-        Ok(client) => run_client(client, debug, file),
+        Ok(client) => run_client(client, ui, file),
         Err(err) => log::error!("failed to connect: {err}"),
     }
 
@@ -101,7 +126,7 @@ fn run_daemon(config: Option<Utf8PathBuf>) {
 /// `--connect`: run the client half against a daemon over the socket. With
 /// `--mirror`, attach to the session's shared primary view (F-3) instead of
 /// opening an independent one.
-fn run_connect(debug: bool, mirror: bool, file: Option<Utf8PathBuf>) {
+fn run_connect(ui: Ui, mirror: bool, file: Option<Utf8PathBuf>) {
     let socket = socket_path();
     let transport = match iota_protocol::connect(&socket) {
         Ok(transport) => transport,
@@ -121,7 +146,7 @@ fn run_connect(debug: bool, mirror: bool, file: Option<Utf8PathBuf>) {
         log::error!("failed to mirror the shared view: {err}");
         return;
     }
-    run_client(client, debug, file);
+    run_client(client, ui, file);
 }
 
 /// Build the server and apply the config policy (E-4): load the config file
@@ -169,24 +194,35 @@ fn build_server(config_file: Option<Utf8PathBuf>) -> Option<Server> {
 }
 
 /// Open the requested file, then run the chosen client to completion.
-fn run_client(mut client: Client, debug: bool, file: Option<Utf8PathBuf>) {
+fn run_client(mut client: Client, ui: Ui, file: Option<Utf8PathBuf>) {
     // Open the requested file before the first paint (one render per input, so
     // tick to fold the load into the cache). A load error surfaces in the
-    // message area; the editor still opens on an empty buffer.
+    // message area; the editor still opens on an empty buffer. This blocking
+    // tick is safe for the GUI too: its forwarder thread (GU-5) only starts
+    // inside `iota_gui::run`.
     if let Some(file) = file {
         let _ = client.execute_command("edit", vec![file.to_string()]);
         let _ = client.tick();
     }
 
-    let result = if debug {
-        let stdin = io::stdin();
-        let stdout = io::stdout();
-        iota_debug_client::run(&mut client, stdin.lock(), stdout.lock())
-    } else {
-        iota_tui::run(&mut client)
-    };
-    if let Err(err) = result {
-        log::error!("client i/o error: {err}");
+    match ui {
+        Ui::Debug => {
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            if let Err(err) = iota_debug_client::run(&mut client, stdin.lock(), stdout.lock()) {
+                log::error!("client i/o error: {err}");
+            }
+        }
+        Ui::Tui => {
+            if let Err(err) = iota_tui::run(&mut client) {
+                log::error!("client i/o error: {err}");
+            }
+        }
+        Ui::Gui(options) => {
+            if let Err(err) = iota_gui::run(&mut client, options) {
+                log::error!("gui client error: {err}");
+            }
+        }
     }
 }
 

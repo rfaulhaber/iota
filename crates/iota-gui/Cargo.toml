@@ -1,0 +1,22 @@
+[package]
+name = "iota-gui"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+iota-protocol = { path = "../iota-protocol" }
+iota-client = { path = "../iota-client" }
+winit.workspace = true
+wgpu.workspace = true
+glyphon.workspace = true
+pollster.workspace = true
+bytemuck.workspace = true
+log.workspace = true
+thiserror.workspace = true

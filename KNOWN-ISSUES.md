@@ -39,3 +39,18 @@ hit this. The fix is per-connection style-table bookkeeping (replay the
 interned table on `Hello`, or track a per-connection high-water mark);
 it lands with the first slice that needs two styled clients at once,
 at latest LS-3's diagnostics paint across a mirror pair.
+
+## `TextInput` is dropped while a second client is connected
+
+With two connections on one daemon, text sent through the `TextInput`
+notification (the bracketed-paste / IME-commit path, G4-1) by the
+*first* client is silently lost — the server answers with a render in
+which nothing changed — while `Key` events from the same client keep
+working. A plain second connection is enough; a mirror attach (F-3) is
+not required (found 2026-08-14 by the GC-1 walking skeleton's mirror
+smoke, reproduced with two debug clients and no GUI involved,
+`docs/gui.md` §5). Single-client sessions never hit this, which is why
+every earlier paste/IME smoke passed. Server-side session routing for
+`TextInput` under multi-client is the suspect; the GUI's IME commit
+path makes this reachable from real usage, so it should be fixed
+alongside the style-replay gap above.
