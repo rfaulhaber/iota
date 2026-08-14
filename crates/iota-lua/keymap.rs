@@ -1950,7 +1950,14 @@ mod tests {
     /// workspace at `root` — the two things `setup()` does not do for us.
     fn install_project_search(rt: &LuaRuntime, v: ViewId, root: &camino::Utf8Path) {
         crate::project_search::install(rt.lua(), Arc::new(Scheduler::new(Handle::current())));
-        rt.exec(&format!(r#"iota.workspace.current():set_root("{root}")"#))
+        // Quote the root as a Lua literal: on Windows the canonicalized
+        // tempdir carries `\\?\C:\...`, whose backslashes a bare
+        // interpolation turns into invalid Lua escape sequences.
+        let root_lit = format!(
+            "\"{}\"",
+            root.as_str().replace('\\', "\\\\").replace('"', "\\\"")
+        );
+        rt.exec(&format!("iota.workspace.current():set_root({root_lit})"))
             .unwrap();
         // `<cr>`/`q` on the results view fall through the active *state*'s
         // keymap before the `search-results` *mode* gets a look (§8.1's

@@ -851,6 +851,13 @@ mod tests {
         (dir, root)
     }
 
+    /// Quote `s` as a Lua string literal. Tempdir paths on Windows carry
+    /// backslashes (and canonicalize's `\\?\` verbatim prefix), which a bare
+    /// interpolation turns into invalid Lua escape sequences.
+    fn lua_str(s: &str) -> String {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+
     /// Create a buffer with `path`, expose it to Lua as global `name`,
     /// and fire `buffer-open` — the real activation path: mode detection
     /// attaches the rust grammar, then the lsp-ensure tail runs.
@@ -869,7 +876,8 @@ mod tests {
         lua.globals().set(name, handle).unwrap();
         runtime
             .exec(&format!(
-                "iota.hook.run('buffer-open', {{ buffer = {name}, path = '{path}' }})"
+                "iota.hook.run('buffer-open', {{ buffer = {name}, path = {} }})",
+                lua_str(path.as_str())
             ))
             .unwrap();
         id
@@ -1101,7 +1109,8 @@ mod tests {
         }
         runtime
             .exec(&format!(
-                "iota.hook.run('buffer-open', {{ buffer = b1, path = '{new_path}' }})"
+                "iota.hook.run('buffer-open', {{ buffer = b1, path = {} }})",
+                lua_str(new_path.as_str())
             ))
             .unwrap();
 
@@ -1282,8 +1291,8 @@ mod tests {
         lua.globals().set("bt", handle).unwrap();
         runtime
             .exec(&format!(
-                "iota.hook.run('buffer-open', {{ buffer = bt, path = '{}' }})",
-                root.join("notes.txt")
+                "iota.hook.run('buffer-open', {{ buffer = bt, path = {} }})",
+                lua_str(root.join("notes.txt").as_str())
             ))
             .unwrap();
         assert!(spawns.try_recv().is_err());
