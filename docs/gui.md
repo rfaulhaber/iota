@@ -676,7 +676,53 @@ House pattern: pure layers headless, live smoke for the rest.
   enforces that.
 - **Live smoke:** per-slice, TUI-style — type into a real window against
   a real daemon, `"+p` from a real system clipboard, an IME round trip,
-  a mirror in a terminal alongside the GUI showing the same view.
+  a mirror in a terminal alongside the GUI showing the same view. Run
+  headless by default — see below.
+
+### Headless smoke discipline (2026-08-14)
+
+Scripted GUI smokes run on a **private Xvfb display**, never on the
+developer's live session. The GC-3 smokes drove the live compositor
+and it went exactly as badly as that sounds: smoke windows landed in
+the developer's tiling workflow, XTEST keystrokes raced their real
+typing, and the Wayland-IME attempt fullscreened a test window over
+their session mid-keystroke. None of it was necessary — validated
+the same day against the release binary:
+
+- `Xvfb :99 -screen 0 1600x1000x24 -nolisten tcp`, GUI launched with
+  `DISPLAY=:99` (and an empty `WAYLAND_DISPLAY`, forcing the X11
+  backend). **The real GPU initializes and presents to Xvfb** — the
+  NVIDIA Vulkan WSI is satisfied by the virtual display, so no
+  software-rendering fallback is involved and the smoke exercises the
+  production rendering stack. (Lavapipe remains the fallback for
+  genuinely GPU-less hosts, per §7 — untested here.)
+- Input is *more* reliable headless, not less: bare Xvfb has no
+  window manager and no focus-follows-mouse, so `xdotool windowfocus
+  --sync` alone gives rock-solid XTEST delivery. The entire
+  flake class the live-session recipe fought — pointer parking,
+  `windowactivate` races, focus drifting mid-run and silently
+  degrading delivery to XSendEvent — cannot occur: there is no
+  compositor and no human pointer on the display. `import -window`
+  captures work unchanged.
+- The GC-3 prompt and typing smokes passed on `:99` without recipe
+  changes beyond dropping the focus workarounds.
+
+Two cases still want the real session, and both require the
+developer's consent first:
+
+1. **Pacing and vsync measurement** (GC-2-class): Xvfb has no real
+   refresh, so frame-interval numbers there are meaningless. These
+   runs use the input-free mirror topology — a debug client drives
+   over a socket — so they cost a visible window, never input.
+2. **Live Wayland IME preedit** (the GC-3 verification-matrix gap):
+   needs a compositor speaking input-method-v2. The candidate that
+   would keep even this headless — a wlroots compositor on its
+   headless backend (`WLR_BACKENDS=headless WLR_RENDERER=pixman`,
+   sway or labwc) with fcitx5, `wtype`, and `grim` on a private
+   Wayland socket — is recorded but **unvalidated**; it would also
+   make inline-preedit scriptable at all, which the live niri
+   session cannot do (its virtual-keyboard events reach neither
+   winit nor the IM grab).
 
 ## 7. Risks and open questions
 

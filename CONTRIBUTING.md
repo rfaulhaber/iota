@@ -70,6 +70,12 @@ runs locally), and the full test matrix on Linux (macOS/Windows gate
   neutral mechanisms, packages own opinions. Lua conventions: snake_case,
   module tables with explicit exports, programmer errors raise while
   environmental failures return `nil, err` (`DESIGN.md` §9).
+- **Scripted GUI smokes run on a private Xvfb display** (`Xvfb :99` +
+  `DISPLAY=:99` for the GUI, xdotool, and screenshots), never against
+  your live session — synthetic input on a live display races your
+  real typing, and headless is also less flaky (no window manager, no
+  focus races; the real GPU presents to Xvfb fine). Recipe and the two
+  exceptions that still need a real compositor: `docs/gui.md` §6.
 
 ## How changes land
 
