@@ -718,7 +718,9 @@ bg `#3e4452` through the full pipeline and clearing on
 - **Entries carry 1-based `line` and 1-based *char* `col`** (the jump lands
   via `position_to_offset`, whose clamping tolerates drift by construction);
   `ranges` stay byte offsets within `text` for a future results paint.
-  Paths are root-relative for display; the jump re-joins the workspace root.
+  Paths are root-relative for display, always `/`-separated regardless of
+  host OS (the entry path is Lua-visible surface — rendering and the jump's
+  re-join must not vary by platform); the jump re-joins the workspace root.
 - **Caps:** per-file `MATCH_CAP` plus a global `PROJECT_ENTRY_CAP` (100 000
   matching lines) bound the walk; either reports `clipped`, echoed as
   `(clipped)` — never a silent prefix.

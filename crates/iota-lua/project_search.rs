@@ -220,7 +220,18 @@ fn walk_project(
         }
         clipped |= matches.clipped;
         let display = path.strip_prefix(root).unwrap_or(path);
-        let mut entries = group_by_line(display.as_str(), &text, &matches.ranges);
+        // One canonical `/` on the wire regardless of host separator: the
+        // entry path is Lua-visible surface (results rendering, the jump's
+        // `root .. "/" .. rel` join), so Windows' native backslashes would
+        // leak platform variance into every consumer. Components are parsed
+        // under the platform's own rules, so a Unix filename containing a
+        // literal backslash passes through untouched.
+        let display: String = display
+            .components()
+            .map(|component| component.as_str())
+            .collect::<Vec<_>>()
+            .join("/");
+        let mut entries = group_by_line(&display, &text, &matches.ranges);
         if emitted + entries.len() > PROJECT_ENTRY_CAP {
             entries.truncate(PROJECT_ENTRY_CAP - emitted);
             clipped = true;

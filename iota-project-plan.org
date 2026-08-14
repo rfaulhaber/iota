@@ -1406,6 +1406,27 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     Wayland, =niri msg action fullscreen-window= is what forces a
     smoke window on-view (=focus-window= alone did not). Next: GC-3
     (IME/clipboard/prompt) or LS-3.
+69. DONE (2026-08-14): *Windows CI, round 2 — path semantics*. The
+    Lua-escaping fix cut windows-latest from ~a dozen failures to
+    two, both real: (1) project-search entries carried native
+    separators (=sub\b.txt=) — production now emits =/=-canonical
+    relative paths via a camino components join (parsed under the
+    platform's rules, so a Unix filename containing a literal
+    backslash survives); docs/search.md §9 records the contract, and
+    the existing Linux test asserting =sub/b.txt= becomes the pin.
+    (2) The results-jump test canonicalized its root, and Windows
+    =canonicalize= returns =\\?\=-verbatim paths on which Win32 skips
+    separator normalization — the Lua =root .. "/" .. rel= join
+    produced an unopenable path; the fixture helper now sheds the
+    prefix. /Open policy item:/ any *real* verbatim workspace root
+    breaks the same Lua joins — a Windows path-normalization boundary
+    needs deciding before any Windows release; recorded, not
+    scheduled. Also: CI test jobs now run =--no-fail-fast= — Windows
+    had only reached 9 of Linux's 26 test binaries before stopping
+    (iota-protocol/-server/-treesitter/-tui and the root crate have
+    never yet run there), so red runs were revealing one crate per
+    push; expect the next push to surface whatever was hiding behind
+    iota-lua.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

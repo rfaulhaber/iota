@@ -1945,6 +1945,19 @@ mod tests {
 
     // ── Project search (docs/search.md §9, Slice SR-6) ──────────────────
 
+    /// The canonicalized tempdir as a fixture root, shedding Windows'
+    /// `\\?\` verbatim prefix: Win32 performs no separator normalization on
+    /// verbatim paths, so the jump's Lua-side `root .. "/" .. rel` join
+    /// would produce an unopenable path.
+    fn fixture_root(dir: &tempfile::TempDir) -> camino::Utf8PathBuf {
+        let canonical =
+            camino::Utf8PathBuf::from_path_buf(fs_err::canonicalize(dir.path()).unwrap()).unwrap();
+        match canonical.as_str().strip_prefix(r"\\?\") {
+            Some(stripped) => camino::Utf8PathBuf::from(stripped),
+            None => canonical,
+        }
+    }
+
     /// Install the Rust-side project-search machinery (`iota.project`'s Lua
     /// half is already loaded by `install`/`setup`) and point the default
     /// workspace at `root` — the two things `setup()` does not do for us.
@@ -1972,8 +1985,7 @@ mod tests {
     async fn project_search_streams_results_into_a_split_buffer() {
         let (rt, mut d, mut r, v) = setup();
         let dir = tempfile::tempdir().unwrap();
-        let root =
-            camino::Utf8PathBuf::from_path_buf(fs_err::canonicalize(dir.path()).unwrap()).unwrap();
+        let root = fixture_root(&dir);
         fs_err::write(root.join("a.txt"), "no match\ncat food").unwrap();
         fs_err::write(root.join("b.txt"), "another cat").unwrap();
         install_project_search(&rt, v, &root);
@@ -2007,8 +2019,7 @@ mod tests {
     async fn results_buffer_enter_jumps_to_the_match() {
         let (rt, mut d, mut r, v) = setup();
         let dir = tempfile::tempdir().unwrap();
-        let root =
-            camino::Utf8PathBuf::from_path_buf(fs_err::canonicalize(dir.path()).unwrap()).unwrap();
+        let root = fixture_root(&dir);
         fs_err::write(root.join("note.txt"), "hello cat world").unwrap();
         install_project_search(&rt, v, &root);
 
@@ -2039,8 +2050,7 @@ mod tests {
     async fn results_buffer_q_cancels_and_closes_the_window() {
         let (rt, mut d, mut r, v) = setup();
         let dir = tempfile::tempdir().unwrap();
-        let root =
-            camino::Utf8PathBuf::from_path_buf(fs_err::canonicalize(dir.path()).unwrap()).unwrap();
+        let root = fixture_root(&dir);
         fs_err::write(root.join("a.txt"), "cat").unwrap();
         install_project_search(&rt, v, &root);
 
