@@ -92,6 +92,12 @@ impl Gfx {
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or(GuiError::SurfaceConfig)?;
         config.present_mode = wgpu::PresentMode::Fifo;
+        // One frame in flight, not wgpu's default two (GC-2): prep is
+        // sub-millisecond (GC-0), so there is nothing to pipeline and the
+        // extra queued frame would be pure added latency — the GU-8 rule.
+        // Fifo + latency 1 also paces redraw-after-present animation at the
+        // display's refresh on backends without frame callbacks.
+        config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
         log::info!(
             "gfx adapter={:?} backend={:?} format={:?} scale={}",

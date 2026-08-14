@@ -1364,6 +1364,48 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     applied state could freeze off-screen; skips now re-request. The
     GC-0 style-replay gap stands, unaffected. Next: GC-2 or LS-3 as
     before.
+68. DONE (2026-08-14): *Slice GC-2 — GUI animation & pacing* —
+    design first (gui.md §4 "Animation & pacing" + decision GU-11:
+    blink is server policy via =CursorStyle.blink=, smooth caret
+    *motion* declined — the wire's cursor set is identity-free), then
+    the code: =anim.rs= (exponential-decay scroll interpolator,
+    τ=50 ms, additive retarget, one-viewport clamp, snap past one
+    screen; blink phase math — all pure over injected clocks, 7 unit
+    tests) and =stats.rs= (=IOTA_GUI_STATS=1= per-frame percentile
+    summary). One observation point feeds the interpolator: the
+    primary view's =top_line= diffed across message apply — wheel
+    echo, keyboard scroll, snapshot re-sync, and mirror pushes all
+    animate through it. Paint gained an offset-aware visible range
+    (edge lines from the sparse cache) with quad + =TextBounds=
+    clipping at the status bar; carets place on a signed row and skip
+    quads in the hidden blink phase (unfocused: blink paused, alpha
+    halved). Pacing per GU-8: idle = =Wait= (zero frames, measured);
+    discrete deadlines (message timeout + blink flip) merge into one
+    =WaitUntil= resolved by state comparison; live animation =
+    redraw-after-present, platform-paced, dt clamped ≤50 ms. Vsync:
+    Fifo + =desired_maximum_frame_latency=1=. =iota --gui
+    --no-animate= disables all client-clock presentation. Measured
+    (release, 1896×2058, 60 Hz): animation interval p50 16.63 ms
+    (locked to refresh, p95 17.0), prep p50 725 µs; acquire wait
+    15.3 ms animating vs *41 µs* quiescent — the latency-1 park
+    absorbs the frame budget without touching keystroke latency.
+    Blink: 499.4 ms measured flip cadence, ~72 µs/repaint. Mirror
+    smoke: 31 animated frames driven entirely by a debug client over
+    a socket daemon; =--no-animate=: zero animating frames. The same
+    input-free mirror topology measured the *native Wayland backend*
+    (fullscreened: 27 frames, p50 16.8 ms — frame callbacks pace it)
+    and surfaced a finding recorded in the gui.md GC-2 record: an
+    off-view Wayland surface gets no frame callbacks, so pushes apply
+    to the cache but paint nothing until visible — the event-driven
+    design succeeding (invisible window = zero frames), verified by a
+    GU-5 trace probe, not a wake-path bug. Full gauntlet green (958
+    tests). Harness lessons: =xdotool key/type --window= silently
+    degrades to XSendEvent when the pointer (and so niri's focus)
+    drifts elsewhere — modifiers stop tracking and =Focused(false)=
+    suppresses blink; park the pointer in the window first. On native
+    Wayland, =niri msg action fullscreen-window= is what forces a
+    smoke window on-view (=focus-window= alone did not). Next: GC-3
+    (IME/clipboard/prompt) or LS-3.
 
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:

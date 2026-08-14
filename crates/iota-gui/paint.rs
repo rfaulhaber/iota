@@ -218,6 +218,35 @@ pub(crate) fn span_extent(buffer: &glyphon::Buffer, start: usize, len: usize) ->
     (x_of_byte(buffer, start), x_of_byte(buffer, start + len))
 }
 
+// ── Animation-frame geometry (GC-2) ─────────────────────────────────────
+
+/// The row indices (relative to `top_line`, possibly negative) whose line box
+/// `[i·line_h + offset, i·line_h + offset + line_h)` intersects the text
+/// region `[0, region_h)`. With a zero offset this is exactly `0..rows`;
+/// mid-animation it extends one edge past the grid so sliding lines enter and
+/// leave smoothly.
+pub(crate) fn visible_range(offset: f32, line_h: f32, region_h: f32) -> std::ops::Range<i64> {
+    let first = (-offset / line_h).floor() as i64;
+    let last = ((region_h - offset) / line_h).ceil() as i64;
+    first..last
+}
+
+/// Clip a content quad to `[0, bottom)` vertically. Quads riding an animation
+/// offset would otherwise bleed into the status bar (backgrounds and carets
+/// are drawn as quads, which no `TextBounds` clips).
+pub(crate) fn clip_quad(quad: Quad, bottom: f32) -> Option<Quad> {
+    let y0 = quad.pos[1].max(0.0);
+    let y1 = (quad.pos[1] + quad.size[1]).min(bottom);
+    if y1 <= y0 {
+        return None;
+    }
+    Some(Quad {
+        pos: [quad.pos[0], y0],
+        size: [quad.size[0], y1 - y0],
+        color: quad.color,
+    })
+}
+
 // ── Quad builders ───────────────────────────────────────────────────────
 
 /// Decoration thickness scaled to the line, kept visible at small sizes.
@@ -363,6 +392,46 @@ mod tests {
         }
         cache.evict_distant(5000, 10);
         assert_eq!(cache.get(0, &[span("x", 0)]), Some(&0));
+    }
+
+    // ── animation-frame geometry (GC-2) ─────────────────────────────────
+
+    #[test]
+    fn visible_range_at_rest_is_the_grid() {
+        // 101 rows of 20 px: exactly the GC-1 loop.
+        assert_eq!(visible_range(0.0, 20.0, 2020.0), 0..101);
+    }
+
+    #[test]
+    fn visible_range_extends_past_the_scrolled_edge() {
+        // Content shifted down 10 px: half a row above the top is showing.
+        assert_eq!(visible_range(10.0, 20.0, 2020.0), -1..101);
+        // Shifted up 10 px: half a row past the bottom is showing.
+        assert_eq!(visible_range(-10.0, 20.0, 2020.0), 0..102);
+        // A whole-line offset includes the fully-revealed line above and
+        // excludes the fully-hidden one below.
+        assert_eq!(visible_range(20.0, 20.0, 2020.0), -1..100);
+    }
+
+    #[test]
+    fn clip_quad_trims_to_the_text_region() {
+        let quad = |y: f32, h: f32| Quad {
+            pos: [5.0, y],
+            size: [50.0, h],
+            color: [0.0; 4],
+        };
+        // Fully inside: untouched.
+        let q = clip_quad(quad(100.0, 20.0), 2020.0).unwrap();
+        assert_eq!((q.pos[1], q.size[1]), (100.0, 20.0));
+        // Straddling the top edge: trimmed to start at 0.
+        let q = clip_quad(quad(-8.0, 20.0), 2020.0).unwrap();
+        assert_eq!((q.pos[1], q.size[1]), (0.0, 12.0));
+        // Straddling the status bar: trimmed to end at it.
+        let q = clip_quad(quad(2010.0, 20.0), 2020.0).unwrap();
+        assert_eq!((q.pos[1], q.size[1]), (2010.0, 10.0));
+        // Entirely outside either edge: dropped.
+        assert!(clip_quad(quad(-30.0, 20.0), 2020.0).is_none());
+        assert!(clip_quad(quad(2020.0, 20.0), 2020.0).is_none());
     }
 
     // ── byte/char column conversion (pure halves of the glyph walk) ─────

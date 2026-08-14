@@ -13,12 +13,18 @@
 //! and answered on the loop thread. The render the server emits per input
 //! arrives as an ordinary wake — there is no `tick()` on any GUI path.
 //! Redraws are event-driven (GU-8): a server message applied, client-local
-//! chrome changing, or the window system asking.
+//! chrome changing, a live animation, or the window system asking. Animation
+//! frames self-pace — paint requests the next redraw while the scroll
+//! interpolator is live and the platform's present throttling sets the
+//! cadence; discrete deadlines (message timeout, caret blink) ride
+//! `ControlFlow::WaitUntil`. A quiescent editor paints nothing.
 
+mod anim;
 mod gfx;
 mod key;
 mod metrics;
 mod paint;
+mod stats;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -34,8 +40,10 @@ use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
+use anim::ScrollAnim;
 use gfx::Gfx;
 use paint::LineCache;
+use stats::FrameStats;
 
 /// How long a non-empty `client.message()` stays on screen before the client
 /// clears it (G4-8, TUI parity) — transient chrome, not standing status.
@@ -65,6 +73,10 @@ pub struct Options {
     pub font_family: Option<String>,
     /// Font size in logical pixels.
     pub font_size: f32,
+    /// Client-side animation (GU-11). `false` disables every presentation
+    /// change driven by the client's own clock: scroll snaps, blink is
+    /// suppressed — repaints happen only on state changes and deadlines.
+    pub animate: bool,
 }
 
 impl Default for Options {
@@ -72,6 +84,7 @@ impl Default for Options {
         Options {
             font_family: None,
             font_size: 16.0,
+            animate: true,
         }
     }
 }
@@ -148,9 +161,17 @@ pub fn run(client: &mut Client, options: Options) -> Result<(), GuiError> {
         preedit: None,
         last_message: String::new(),
         message_shown: None,
+        scroll_anim: ScrollAnim::new(),
+        last_frame: None,
+        focused: true,
+        blink_epoch: Instant::now(),
+        blink_painted_phase: 0,
+        last_primary_pos: None,
+        stats: FrameStats::from_env(),
         result: Ok(()),
     };
     event_loop.run_app(&mut app)?;
+    app.stats.log_summary();
     let result = app.result;
     // Best-effort (P4-19, TUI parity): lets the server reclaim the session
     // immediately instead of waiting on socket EOF.
@@ -186,6 +207,23 @@ struct App<'a> {
     preedit: Option<Preedit>,
     last_message: String,
     message_shown: Option<Instant>,
+    /// Smooth-scroll interpolator (GC-2); fed by `top_line` movement observed
+    /// across applied server messages, ticked once per painted frame.
+    scroll_anim: ScrollAnim,
+    /// When the previous animation frame painted — the dt clock. `None`
+    /// outside animation so the first frame after idle ticks with dt 0.
+    last_frame: Option<Instant>,
+    focused: bool,
+    /// When the caret blink phase last reset (primary cursor moved, focus
+    /// gained); even 500 ms phases since then are visible.
+    blink_epoch: Instant,
+    /// The phase index the last paint drew, so `about_to_wait` repaints
+    /// exactly when the current phase differs.
+    blink_painted_phase: u64,
+    /// Primary cursor position after the last applied message — movement
+    /// resets the blink phase (covers local echo and mirror moves alike).
+    last_primary_pos: Option<(u64, u64)>,
+    stats: FrameStats,
     result: Result<(), GuiError>,
 }
 
@@ -256,6 +294,18 @@ impl App<'_> {
         }
     }
 
+    /// Whether the caret should be blinking right now: server-requested
+    /// (`CursorStyle.blink`, GU-11), animation enabled, and window focused.
+    fn blink_active(&self) -> bool {
+        self.options.animate
+            && self.focused
+            && self
+                .client
+                .primary_view()
+                .and_then(|(id, _)| self.client.cursor_style(id))
+                .is_some_and(|style| style.blink)
+    }
+
     /// Click-to-caret (G4-4): pixel → (text row, char column) through the
     /// clicked line's shaped layout (GU-4), then the wire's `Mouse` message.
     /// Clicks on the status bar are ignored; a row past the buffer's cached
@@ -317,7 +367,8 @@ impl App<'_> {
 
     /// Apply one forwarded server message (GU-5) and the client-side policy
     /// that hangs off it: palette-redefinition cache clears, the message
-    /// timer, shutdown, and the redraw the message implies.
+    /// timer, shutdown, animation triggers, and the redraw the message
+    /// implies.
     fn apply_server_message(&mut self, event_loop: &ActiveEventLoop, message: FromServer) {
         if let FromServer::Notification(ServerNotification::StyleTable(update)) = &message {
             let redefined = update.entries.iter().any(|(id, style)| {
@@ -330,6 +381,11 @@ impl App<'_> {
                 .extend(update.entries.iter().map(|(id, _)| *id));
         }
 
+        let before = self
+            .client
+            .primary_view()
+            .map(|(id, view)| (id, view.top_line));
+
         if let Err(err) = self.client.apply_message(message) {
             self.check_send(event_loop, Err(err));
             return;
@@ -337,6 +393,44 @@ impl App<'_> {
         if !self.client.is_running() {
             event_loop.exit();
             return;
+        }
+
+        // Scroll interpolation (GC-2): any `top_line` movement of the primary
+        // view — delta scroll, snapshot re-sync, a mirror's scroll — feeds the
+        // animation through this one observation point.
+        if self.options.animate
+            && let (Some((id0, top0)), Some((id1, top1))) = (
+                before,
+                self.client
+                    .primary_view()
+                    .map(|(id, view)| (id, view.top_line)),
+            )
+            && id0 == id1
+            && top0 != top1
+            && let Some(gfx) = self.gfx.as_ref()
+        {
+            let delta = (i128::from(top1) - i128::from(top0))
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+            let was_active = self.scroll_anim.active();
+            self.scroll_anim.scrolled(
+                delta,
+                gfx.metrics.line_h,
+                gfx.metrics.text_rows(gfx.config.height as f32),
+            );
+            if !was_active {
+                self.last_frame = None;
+            }
+        }
+
+        // Blink phase (GU-11): the caret is solid right after it moves.
+        let cursor_now = self
+            .client
+            .primary_view()
+            .and_then(|(_, view)| view.primary_cursor())
+            .map(|cursor| (cursor.line, cursor.column));
+        if cursor_now != self.last_primary_pos {
+            self.last_primary_pos = cursor_now;
+            self.blink_epoch = Instant::now();
         }
 
         let message_text = self.client.message();
@@ -358,19 +452,36 @@ impl App<'_> {
             return Ok(());
         };
 
+        // The animation clock (GC-2): tick the interpolator by the time since
+        // the previous frame, clamped so a stall slows the animation instead
+        // of teleporting it; the first frame after idle ticks with dt 0.
+        let frame_start = Instant::now();
+        let dt = self.last_frame.map_or(Duration::ZERO, |prev| {
+            (frame_start - prev).min(anim::MAX_FRAME_DT)
+        });
+        let animating = self.scroll_anim.tick(dt);
+        self.last_frame = animating.then_some(frame_start);
+        let offset = self.scroll_anim.offset();
+
         let width = gfx.config.width as f32;
         let height = gfx.config.height as f32;
         let m = gfx.metrics;
         let rows = m.text_rows(height);
+        let status_y = rows as f32 * m.line_h;
         let top = view.top_line;
 
         // Pass 1: shape everything this frame needs (mutates the caches).
+        // Mid-animation the row range extends past the grid edges; lines that
+        // scrolled out a frame ago are still in the sparse cache, and a
+        // genuinely absent line paints as background while passing through.
         let mut visible: Vec<(u64, f32)> = Vec::new();
-        for i in 0..rows {
-            let line = top + i;
+        for i in paint::visible_range(offset, m.line_h, status_y) {
+            let Some(line) = top.checked_add_signed(i) else {
+                continue;
+            };
             if let Some(spans) = view.lines.get(&line) {
                 ensure_shaped(cache, gfx, client, line, spans);
-                visible.push((line, i as f32 * m.line_h));
+                visible.push((line, i as f32 * m.line_h + offset));
             }
         }
         // The status bar shows `message` when set (errors), else `status` —
@@ -436,20 +547,30 @@ impl App<'_> {
 
         // Carets (P4-25): shape from the server's per-view `CursorStyle`,
         // position through the shaped layout. Block paints under the glyphs
-        // (legibility), bar/underline over; blink is GC-2's animation clock.
-        let shape = client
-            .cursor_style(view_id)
-            .map_or(CursorShape::Block, |style| style.shape);
+        // (legibility), bar/underline over. Blink (GU-11) skips the caret
+        // quads in the hidden phase; an unfocused window pauses blink and
+        // halves the caret alpha instead.
+        let cursor_style = client.cursor_style(view_id);
+        let shape = cursor_style.map_or(CursorShape::Block, |style| style.shape);
+        let blink = self.options.animate && self.focused && cursor_style.is_some_and(|s| s.blink);
+        let blink_elapsed = self.blink_epoch.elapsed();
+        let caret_visible = !blink || anim::blink_visible(blink_elapsed);
+        if blink {
+            self.blink_painted_phase = anim::blink_phase(blink_elapsed);
+        }
         let mut primary_caret: Option<(f32, f32)> = None;
         // A block caret hides its glyph (light block, light glyph), so the
         // covered cluster is repainted in the background color on top — the
         // terminal's reverse-video cursor, done with paint.
         let mut caret_overlays: Vec<(f32, f32, glyphon::Buffer)> = Vec::new();
         for cursor in &view.cursors {
-            let Some(row) = cursor.line.checked_sub(top).filter(|row| *row < rows) else {
+            // Signed row: mid-animation a caret can sit on a line above the
+            // viewport top, partially visible at the edge.
+            let row = i128::from(cursor.line) - i128::from(top);
+            let y = row as f32 * m.line_h + offset;
+            if y + m.line_h <= 0.0 || y >= status_y {
                 continue;
-            };
-            let y = row as f32 * m.line_h;
+            }
             let text = view.line_text(cursor.line);
             let byte = paint::byte_of_char_column(&text, cursor.column);
             let (x, advance, cluster) = match view
@@ -467,7 +588,11 @@ impl App<'_> {
             if cursor.primary {
                 primary_caret = Some((x, y));
             }
+            if !caret_visible {
+                continue;
+            }
             let alpha = if cursor.primary { 0.9 } else { 0.5 };
+            let alpha = if self.focused { alpha } else { alpha * 0.5 };
             let quad = paint::caret_quad(shape, x, y, advance, m.line_h, alpha);
             match shape {
                 CursorShape::Block => {
@@ -514,8 +639,19 @@ impl App<'_> {
             preedit_area = Some((x, y, w));
         }
 
+        // Everything above is document content: clip it to the text region so
+        // quads riding the animation offset never bleed into the status bar
+        // (glyphs are clipped by their `TextBounds` below).
+        let mut under: Vec<gfx::Quad> = under
+            .into_iter()
+            .filter_map(|quad| paint::clip_quad(quad, status_y))
+            .collect();
+        let mut over: Vec<gfx::Quad> = over
+            .into_iter()
+            .filter_map(|quad| paint::clip_quad(quad, status_y))
+            .collect();
+
         // Status bar: the reserved bottom row (chrome the server never paints).
-        let status_y = rows as f32 * m.line_h;
         under.push(paint::solid(
             0.0,
             status_y,
@@ -525,7 +661,16 @@ impl App<'_> {
         ));
 
         let mut text_areas: Vec<glyphon::TextArea> = Vec::with_capacity(visible.len() + 2);
-        let bounds_for = |y: f32| glyphon::TextBounds {
+        // Document glyphs clip at the status bar — an edge line sliding
+        // through mid-animation must not paint into the chrome; chrome itself
+        // clips at the window edge.
+        let doc_bounds = |y: f32| glyphon::TextBounds {
+            left: 0,
+            top: y as i32,
+            right: width as i32,
+            bottom: ((y + m.line_h).min(status_y)) as i32,
+        };
+        let chrome_bounds = |y: f32| glyphon::TextBounds {
             left: 0,
             top: y as i32,
             right: width as i32,
@@ -540,7 +685,7 @@ impl App<'_> {
                 left: 0.0,
                 top: *y,
                 scale: 1.0,
-                bounds: bounds_for(*y),
+                bounds: doc_bounds(*y),
                 default_color: gfx::DEFAULT_FG,
                 custom_glyphs: &[],
             });
@@ -551,7 +696,7 @@ impl App<'_> {
                 left: *x,
                 top: *y,
                 scale: 1.0,
-                bounds: bounds_for(*y),
+                bounds: doc_bounds(*y),
                 default_color: gfx::BG_SRGB,
                 custom_glyphs: &[],
             });
@@ -562,7 +707,7 @@ impl App<'_> {
                 left: m.cell_w * 0.5,
                 top: status_y,
                 scale: 1.0,
-                bounds: bounds_for(status_y),
+                bounds: chrome_bounds(status_y),
                 default_color: gfx::DEFAULT_FG,
                 custom_glyphs: &[],
             });
@@ -575,7 +720,7 @@ impl App<'_> {
                 left: x,
                 top: y,
                 scale: 1.0,
-                bounds: bounds_for(y),
+                bounds: doc_bounds(y),
                 default_color: glyphon::Color::rgb(0xFF, 0xFF, 0xFF),
                 custom_glyphs: &[],
             });
@@ -602,6 +747,7 @@ impl App<'_> {
             text_areas,
             &mut gfx.swash_cache,
         )?;
+        let prep_done = Instant::now();
 
         let wgpu::CurrentSurfaceTexture::Success(frame) = gfx.surface.get_current_texture() else {
             // Lost/outdated/timed-out surface: skip the frame but ask for
@@ -613,6 +759,7 @@ impl App<'_> {
             }
             return Ok(());
         };
+        let acquired = Instant::now();
         let target = frame.texture.create_view(&Default::default());
         let mut encoder = gfx.device.create_command_encoder(&Default::default());
         {
@@ -639,6 +786,19 @@ impl App<'_> {
         }
         gfx.queue.submit([encoder.finish()]);
         gfx.queue.present(frame);
+
+        self.stats.record(
+            frame_start,
+            prep_done - frame_start,
+            acquired - prep_done,
+            animating,
+        );
+        // Redraw-after-present (GU-8): while the interpolator is live, the
+        // next frame is requested here and the *platform* paces it — Wayland
+        // frame callbacks, Fifo backpressure elsewhere. No timer cadence.
+        if animating && let Some(window) = &self.window {
+            window.request_redraw();
+        }
 
         cache.evict_distant(top, rows);
         Ok(())
@@ -679,7 +839,11 @@ impl ApplicationHandler<UserEvent> for App<'_> {
                     gfx.resize(size.width, size.height);
                 }
                 // Shaped lines are width-independent (no wrap), so only the
-                // grid report and the repaint follow a resize.
+                // grid report and the repaint follow a resize. A live scroll
+                // animation snaps: its offset was computed against the old
+                // geometry.
+                self.scroll_anim.snap();
+                self.last_frame = None;
                 self.report_size(event_loop);
                 self.request_redraw();
             }
@@ -697,7 +861,17 @@ impl ApplicationHandler<UserEvent> for App<'_> {
                 if let Some(preedit) = &mut self.preedit {
                     preedit.buffer = None;
                 }
+                self.scroll_anim.snap();
+                self.last_frame = None;
                 self.report_size(event_loop);
+                self.request_redraw();
+            }
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                if focused {
+                    // The caret comes back solid; blink restarts from here.
+                    self.blink_epoch = Instant::now();
+                }
                 self.request_redraw();
             }
             WindowEvent::ModifiersChanged(mods) => {
@@ -756,7 +930,10 @@ impl ApplicationHandler<UserEvent> for App<'_> {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::Server(message) => self.apply_server_message(event_loop, *message),
+            UserEvent::Server(message) => {
+                log::trace!("server message forwarded to loop");
+                self.apply_server_message(event_loop, *message);
+            }
             UserEvent::Disconnected => {
                 log::info!("server connection closed");
                 event_loop.exit();
@@ -765,20 +942,38 @@ impl ApplicationHandler<UserEvent> for App<'_> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // G4-8: clear a stale message without polling — the loop sleeps until
-        // exactly the deadline, or forever when there is nothing to time out.
+        // The discrete-deadline half of GU-8: message timeout (G4-8) and
+        // blink flips merge into one `WaitUntil` — the loop sleeps to the
+        // nearest deadline, or forever when nothing is timed. An expired
+        // deadline is detected by state comparison, never by which timer
+        // fired, so spurious wakes are harmless. Continuous animation frames
+        // are *not* scheduled here — redraw-after-present paces those.
+        let mut next: Option<Instant> = None;
+
         match self.message_shown {
             Some(since) if since.elapsed() >= MESSAGE_TIMEOUT => {
                 self.message_shown = None;
                 self.last_message.clear();
                 self.client.clear_message();
                 self.request_redraw();
-                event_loop.set_control_flow(ControlFlow::Wait);
             }
-            Some(since) => {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(since + MESSAGE_TIMEOUT));
-            }
-            None => event_loop.set_control_flow(ControlFlow::Wait),
+            Some(since) => next = Some(since + MESSAGE_TIMEOUT),
+            None => {}
         }
+
+        if self.blink_active() {
+            let elapsed = self.blink_epoch.elapsed();
+            if anim::blink_phase(elapsed) != self.blink_painted_phase {
+                self.request_redraw();
+            } else {
+                let flip = Instant::now() + anim::blink_next_flip(elapsed);
+                next = Some(next.map_or(flip, |deadline| deadline.min(flip)));
+            }
+        }
+
+        event_loop.set_control_flow(match next {
+            Some(deadline) => ControlFlow::WaitUntil(deadline),
+            None => ControlFlow::Wait,
+        });
     }
 }

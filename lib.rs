@@ -19,6 +19,11 @@ pub struct Args {
     #[arg(long, value_name = "PX", requires = "gui")]
     pub font_size: Option<f32>,
 
+    /// Disable GUI client-side animation (GU-11): scrolling snaps and the
+    /// caret never blinks
+    #[arg(long, requires = "gui")]
+    pub no_animate: bool,
+
     #[arg(long, value_enum, default_value = "in-process")]
     pub mode: Mode,
 

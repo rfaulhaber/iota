@@ -47,6 +47,7 @@ fn main() {
         gui,
         font,
         font_size,
+        no_animate,
         mode,
         file,
         mirror,
@@ -61,6 +62,7 @@ fn main() {
         Ui::Gui(iota_gui::Options {
             font_family: font,
             font_size: font_size.unwrap_or(defaults.font_size),
+            animate: !no_animate,
         })
     } else {
         Ui::Tui

@@ -87,6 +87,7 @@ compressed to what the design leans on:
 | GU-8 | **Event-driven redraw with an animation clock, never unconditional frames.** Repaint on: server message applied, input sent, animation active, window system demand. The one-render-per-input protocol invariant (§6.3) stays the latency sync point; animation frames run only while an animation (scroll interpolation, caret) is live, at vsync cadence with a clamped dt. Per-platform vsync/present strategy is GC-2 work, measured, with Neovide's issue history as the map of the minefield. | Idle CPU is a table-stakes editor requirement; Neovide's PR history (polling → event-driven, #2167) is the documented lesson. The compositor owns most end-to-end latency (§2), so the app-side design goal is to never *add* a frame of buffering to what the platform already imposes. |
 | GU-9 | **Accessibility is designed-for, deferred to GC-5.** AccessKit is the only game in Rust; on shortlist A or B it is a direct integration (neither winit path ships it). The `ViewState` line cache + cursor set is the tree source; the integration point is recorded now so the renderer isn't built in a shape that can't express it. | Zero frameworks in the survey ship a maintained thin-editor-client precedent *with* accessibility; the ones that ship AccessKit at all (egui, slint, masonry) were declined for other reasons. Deferring the slice is honest scope control; designing the seam now is what keeps deferral from becoming exclusion. |
 | GU-10 | **Crate `iota-gui`, wired by the root binary like the TUI** (`iota --gui`, `--gui --connect …`); client-local knobs (font family/size, initial window geometry) are flags/env in v1 — editor configuration stays server-side Lua (decision 13), and the style table *is* the theme, so the GUI invents no theming layer. System clipboard via `arboard`: the GUI answers `ClipboardRead` for real — the capability the TUI had to decline (P4-23, OSC 52 read) — so vim `"+p` becomes fully functional in the GUI. | The root binary is the one place allowed to see both worlds (`docs/tui.md`, Rule 2 section); a GUI changes nothing about that. Font choice is chrome, not editor state — the server has no business knowing it (GU-2's mirror argument again). The clipboard note is recorded because it's a visible capability *gain* over the TUI, not parity — worth advertising when this ships. |
+| GU-11 | **Caret animation is blink only, and blink is server policy.** The client honors the wire's `CursorStyle.blink` (P4-25) — `iota.cursor_style(view, shape, true)` from Lua is the whole configuration surface, so blink stays paradigm policy like the shape itself; no shipped package enables it today. Smooth caret *motion* (Neovide's sliding cursor) is **declined for v1**, not deferred: `ViewDelta.cursors` is an identity-free positional set — only `primary` is flagged — so animating between two cursor sets means guessing which old caret became which new one, and multi-cursor makes a wrong guess visible. A `--no-animate` client flag (GU-10 class) disables every client-clock presentation change: scroll snaps, blink suppressed. | Blink-as-server-policy follows from decision 13 (configuration is Lua) and costs nothing on the wire — the field has been there since P4-25. The motion decline is recorded with its reason so a future slice doesn't "just add it" and rediscover the identity problem; if it ever returns, it is a client-side correspondence heuristic, never a wire change. The kill switch is the accessibility/preference baseline (reduce-motion users exist) and states the invariant cleanly: without it the client repaints only on state changes and deadlines, never on its own initiative. |
 
 ## 4. Architecture sketch
 
@@ -117,6 +118,79 @@ client-side per G5-3). Splits paint per `Layout` rects with a
 per-window status row (G3-6 parity); the focused window gets the
 caret treatment.
 
+### Animation & pacing (GC-2 shape)
+
+Drafted 2026-08-14 before the GC-2 code, per the standing doc-first
+discipline; the GC-2 record below corrects it with as-builts and
+measurements.
+
+**Scroll interpolation** is a pixel offset decaying to zero, layered
+over the line-quantized view state (GU-2). One trigger path: the GUI
+diffs the primary view's `top_line` across every applied server
+message. A change of Δ lines adds `Δ × line_h` to the offset —
+covering `ViewDelta.scroll`, snapshot re-syncs, *and* mirror-driven
+scrolls identically; the client's own wheel input still sends
+line-quantized `ViewportMoved` and animates only when the echo comes
+back (~0.44 ms round trip, invisible under a ~50 ms animation, and it
+keeps wheel/keyboard/mirror on one path). Retargeting is additive;
+the offset clamps to one viewport height. When `|Δ|` exceeds the
+visible rows the animation **snaps** instead: the swept region was
+never in the client's line cache, and sliding blank or stale rows
+through the window is worse than a cut. The decay law is exponential
+(`offset ×= exp(−dt/τ)`, τ ≈ 50 ms, settle-and-snap below half a
+pixel): frame-rate independent, and retarget-friendly in a way
+fixed-duration easings are not. Touchpad pixel deltas are quantized
+to lines and re-smoothed by the same interpolator — a recorded
+roughness, acceptable until it isn't.
+
+While the offset is nonzero, paint extends the visible-line range
+past the grid edges (`y = (line − top) × line_h + offset`), reading
+edge lines from the sparse `ViewState` cache — lines that scrolled
+out a frame ago are still there; a genuinely absent line paints as
+background for the few frames it is passing through. Content quads
+and text bounds clip to the text region so sliding lines never bleed
+into the status bar. During a mirror's concurrent edit an off-viewport
+cached line can be transiently stale mid-animation; accepted (sub-200
+ms exposure, corrected by the next delta touching it).
+
+**Caret blink** (GU-11) is deadline-driven, not frame-driven: a
+blinking caret costs two repaints per second, not a frame stream. The
+phase epoch resets whenever the primary cursor *position* changes in
+applied server state (covering local echo and mirror moves in one
+rule) and on focus gain, so the caret is always solid right after it
+moves. Blink pauses while the window is unfocused; unfocused carets
+paint at halved alpha.
+
+**Frame pacing** (GU-8 made concrete). Three regimes:
+
+- *Idle:* `ControlFlow::Wait`, zero frames. (With blink enabled: the
+  two deadline repaints per second.)
+- *Discrete deadlines* (message timeout, blink flip): merged into one
+  `WaitUntil` — the minimum of the live deadlines.
+- *Continuous animation:* redraw-after-present — paint requests the
+  next redraw while the interpolator is live, and the **platform**
+  paces it: winit's frame-callback throttling on Wayland, Fifo
+  backpressure in `get_current_texture` elsewhere. No self-imposed
+  timer cadence, so the animation locks to the display's actual
+  refresh. `dt` is measured between frames and clamped (≤ 50 ms) so a
+  compositor stall slows the animation instead of teleporting it; the
+  first frame after idle ticks with `dt = 0`.
+
+**Vsync strategy:** `PresentMode::Fifo` everywhere for v1 — Mailbox
+and friends trade power for uncapped rates a text editor cannot use —
+with `desired_maximum_frame_latency = 1` (wgpu default 2): with
+sub-millisecond prep (GC-0) there is nothing to pipeline, and the
+extra queued frame is pure added latency, exactly what GU-8 forbids.
+Measured on this host's Wayland and Xwayland/X11 backends; macOS and
+Windows untested and recorded as such.
+
+**Measurement hook:** `IOTA_GUI_STATS=1` records per-frame prep,
+surface-acquire wait, and present-to-present interval, split by
+animating/quiescent, and logs a percentile summary at exit — the
+§6.5-budget evidence for the slice (prep at GC-0's steady-state
+level, animation intervals at the refresh period, idle frame count
+zero).
+
 ## 5. Slice plan
 
 | Slice | Status | Delivers |
@@ -124,7 +198,7 @@ caret treatment.
 | **GC-P** | **Landed 2026-08-11** | GU-1's `Style` widening end-to-end: protocol types, (2, 0) bump, golden regeneration (33 → 34 pins — a new pin covers the widened vocabulary), TUI mapping, Lua style-group tables gain the optional keys (additive: `underline` takes `true` or a kind string, plus `underline_color`/`strikethrough`). GU-2's DESIGN §6.3 edit rode along. No GUI code. **As-built:** ratatui 0.29's cell model carries no underline *kind*, so the TUI degrades every kind to plain underline — color and strikethrough map fully (`underline-color` is a default ratatui feature); TUI undercurl waits on ratatui, not on iota. The debug client, writing raw SGR, renders the variants for real (`4:3`/`4:4`/`4:5`, `21`, `9`, `58;2` underline color) — variant-capable terminals show true squiggles through it. The "LSP severity groups adopt undercurl" deliverable folded forward into LS-3, which had not yet been built: LS-3 defines `iota.lsp.diagnostic_groups` against the widened vocabulary from day one instead of being retouched. |
 | GC-0 | **Landed 2026-08-13** (pulled forward) | The stack spike, built twice as designed: `spikes/gc0-a` (glyphon) and `spikes/gc0-b` (vello/parley), ~600 lines each over `iota-client` against a live `--mode daemon` socket — same harness, benches, and measurement boundary. Exit criteria all exercised except live IME (no IME daemon on the dev host; both spikes wire the preedit overlay + `TextInput` commit path, real composition deferred to GC-3). **Decision: shortlist A — winit + wgpu + glyphon — builds GC-1.** Numbers and rationale in the GC-0 record below. |
 | GC-1 | **Landed 2026-08-14** | `iota-gui` walking skeleton on the chosen stack: window, snapshot/delta paint, key translation, resize reporting, status line, quit — debug-client parity through the real protocol. Verifies the GU-4 mouse display-column convention end-to-end. GU-5's wake hook lands here. **As-built:** all delivered, plus wheel scroll, CursorStyle shapes, decoration painting (kinds degrade to plain line), and the spike's preedit overlay carried forward; details and the §4 corrections in the GC-1 record below. A suspected second multi-client server bug (`TextInput` dropped) was filed at landing and **retracted 2026-08-14 after investigation** — a smoke-harness display artifact, not a server fault; see the record's correction. |
-| GC-2 | Unscheduled | Animation & pacing: scroll interpolation, caret animation, event-driven redraw discipline, per-platform vsync strategy — measured against the §6.5 budgets. |
+| GC-2 | **Landed 2026-08-14** | Animation & pacing: scroll interpolation, caret blink (GU-11), event-driven redraw discipline, vsync strategy — measured against the §6.5 budgets. **As-built:** all delivered per the §4 "Animation & pacing" shape, plus `--no-animate` and the `IOTA_GUI_STATS` hook; numbers and corrections in the GC-2 record below. |
 | GC-3 | Unscheduled | Text input depth: IME preedit overlay + candidate positioning (GU-3), `arboard` clipboard both directions, the modal `Prompt` overlay. |
 | GC-4 | Unscheduled | Layout & mouse: split rects, click-to-caret, hover wheel routing, scale-factor changes, `ViewInfo` titles. |
 | GC-5 | Unscheduled | AccessKit tree over the line cache + cursors (GU-9). |
@@ -310,6 +384,93 @@ handling, `ViewInfo` titles (GC-4); AccessKit (GC-5). Kind-faithful
 underline decorations (curl/dotted/dashed shaders) are unassigned
 polish; every kind currently degrades to a plain line, as GU-1
 sanctions.
+
+### GC-2 record (2026-08-14)
+
+Built to the §4 "Animation & pacing" shape, which was drafted the
+same day and survived contact intact — the corrections below are
+additions, not reversals. New: `anim.rs` (the interpolator and blink
+phase math, pure over injected clocks, unit-tested per §6's recipe)
+and `stats.rs` (the `IOTA_GUI_STATS` hook); `paint.rs` grew the
+offset-aware visible-range and quad-clip helpers, also pure and
+tested. `iota --gui --no-animate` wires GU-11's kill switch.
+
+Measured on the dev host (RTX 2070 SUPER / Vulkan, niri, 60 Hz
+display, 1896×2058 window ≈ the GC-0 grid, release build; X11
+backend under Xwayland driven by xdotool XTEST input — the native
+Wayland backend's numbers, gathered input-free via the mirror
+topology, appear below):
+
+| IOTA_GUI_STATS, µs p50 / p95        | animating       | quiescent   |
+|-------------------------------------|-----------------|-------------|
+| frame interval                      | 16625 / 16951   | — (event-driven) |
+| prep (shape + scene + prepare)      | 725 / 3913      | 1025 / 19702 |
+| surface acquire wait                | 15342 / 15905   | 41 / 16187  |
+
+Readings. Animation locks to the display: interval p50 within 0.5 %
+of the 16.67 ms refresh period with a tight p95 — redraw-after-
+present paced by Fifo backpressure, no timer. The acquire asymmetry
+is the `desired_maximum_frame_latency = 1` design working: during
+animation the loop parks in `get_current_texture` until vsync (the
+15.3 ms is the frame budget being *slept*, not spent), while a
+quiescent typing echo acquires in ~40 µs — keystroke latency is
+untouched by the pacing machinery. Prep p95 under animation is the
+page-scroll frames reshaping a full new screen (GC-0's no-cache
+number); p50 stays at sub-millisecond scene rebuild. Idle is
+genuinely zero frames — a run with 8+ s of idle recorded no frame
+outside its input bursts. Blink costs two repaints per second at
+~72 µs prep (tiny scenes), and the measured quiescent interval p50
+under blink was 499.4 ms — the deadline scheduler landing on the
+500 ms flip. A mirror smoke (debug client driving `PageDown` over a
+socket daemon) animated 31 frames at the same cadence from pushed
+deltas alone — the one-observation-point design (`top_line` diff at
+message apply) covers scrolls the window never initiated.
+`--no-animate` under the same drive recorded zero animating frames.
+
+The same mirror topology measured the **native Wayland backend**
+(input-free, so GC-0's scripted-input limitation doesn't bite):
+fullscreened under niri, 27 animating frames at interval p50/p95
+16797/17516 µs — frame-callback throttling paces redraw-after-present
+at refresh, same as Fifo backpressure on X11. Getting there surfaced
+a finding worth its own paragraph: **an off-view Wayland surface
+receives no frame callbacks, so `RedrawRequested` is never delivered
+and the window paints nothing at all** — niri had tiled the test
+window out of the workspace view (`tile_pos_in_workspace_view:
+null`), and eleven pushed messages applied to the client cache
+without a single frame. A trace probe confirmed the GU-5 wake path
+delivered every message; only paint was withheld. This is the
+event-driven design *succeeding* — an invisible window costs zero
+frames, the cache stays current, and the queued redraw paints
+present-day state the moment the compositor asks — but it took an
+hour of believing GU-5 was broken on Wayland to see it, so it is
+recorded here as behavior, not bug. One consequence to know: a
+scroll that lands while off-view holds its full animation offset
+(no frames means no decay ticks), so re-viewing the window replays
+the settle from wherever it froze, dt-clamped. Harmless, and
+arguably the right visual.
+
+Corrections and accepted quirks:
+
+- **Blink repaint convergence is a phase-index comparison**, not a
+  timer callback: paint records the phase it drew; `about_to_wait`
+  repaints iff the current phase differs, else sleeps to the flip.
+  Spurious wakes re-derive the same conclusion — winit has no "timer
+  X fired" identity, so state comparison is the race-free idiom (the
+  same shape as the message-timeout handling it merged with).
+- **A click mid-animation targets the settled grid**, not the pixels
+  sliding under the pointer — the wire's `Mouse` row is
+  viewport-relative and cannot express "one line above the top".
+  Sub-200 ms exposure; Neovide shares the behavior. Accepted.
+- **The dt clock resets across idle** (`last_frame = None`) so the
+  first frame of a new animation ticks with dt 0 and paints the full
+  offset; without this, the idle gap would count as elapsed decay
+  and long-idle scrolls would start half-settled.
+- Blink phase resets on primary-cursor *position* change observed in
+  applied server state — one rule covers local echo and mirror moves;
+  no client-side input tracking involved.
+- macOS and Windows pacing untested, as §4 records; the strategy
+  (Fifo + latency 1 + redraw-after-present) has no platform-specific
+  code paths to diverge.
 
 ## 6. Testing
 
