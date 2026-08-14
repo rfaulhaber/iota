@@ -43,8 +43,11 @@ cargo fmt --all
 
 CI additionally enforces: the **protocol boundary** (no client crate
 may depend on `iota-core`, checked against the resolved dependency
-graph), **license metadata** on every workspace package, and the full
-test matrix on Linux (macOS/Windows gate `main`).
+graph), **license metadata** on every workspace package, **client-crate
+portability** (`cargo check --target` for macOS and Windows on every
+push — the dev-shell toolchain carries both targets, so the same check
+runs locally), and the full test matrix on Linux (macOS/Windows gate
+`main`).
 
 ## Rules that will bite you if you don't know them
 

@@ -1,2 +1,6 @@
 [toolchain]
 channel = "stable"
+# Cross-check targets: client-side crates must keep compiling for macOS and
+# Windows (CI "Cross-target check"; the same `cargo check --target` works in
+# the dev shell — rust-overlay reads this file's target list).
+targets = ["aarch64-apple-darwin", "x86_64-pc-windows-msvc"]

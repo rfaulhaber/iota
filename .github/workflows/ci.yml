@@ -31,6 +31,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: aarch64-apple-darwin, x86_64-pc-windows-msvc
 
       - uses: Swatinem/rust-cache@v2
 
@@ -70,6 +71,24 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Cross-target check (client crates)
+        run: |
+          set -euo pipefail
+          # Client-side crates must keep compiling for macOS and Windows.
+          # `cargo check --target` with only the target's std catches
+          # Unix-isms (a std::os::unix leak, a unix-only dependency) on every
+          # push — the native test-cross job below covers full builds and
+          # tests but only gates main. Scope is the pure-Rust client stack:
+          # server crates carry vendored C (mlua's Lua, tree-sitter) that
+          # cannot cross-compile from Linux without a target C toolchain.
+          # Lib targets only, deliberately — client dev-dependencies may pull
+          # the server for tests (the boundary rule exempts them), and the
+          # portability rule likewise governs what ships, not test harnesses.
+          for target in aarch64-apple-darwin x86_64-pc-windows-msvc; do
+            cargo check --locked --target "$target" \
+              -p iota-protocol -p iota-client -p iota-debug-client -p iota-tui -p iota-gui
+          done
 
   test:
     name: Test (Linux)
