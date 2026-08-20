@@ -1534,6 +1534,45 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     gauntlet green (26 test binaries; 50 in iota-gui, +8 this
     slice). Next: GC-5 (AccessKit) or LS-3.
 
+73. DONE (2026-08-20): *Slice GC-5 — GUI accessibility: AccessKit
+    tree over the read model* — design first (gui.md §4
+    "Accessibility" + decision GU-13), stack re-verified from tagged
+    upstream source the same day (accesskit 0.24.1 /
+    accesskit_winit 0.33.2 — the winit adapter never left the 0.30
+    line, so the pinned 0.30.13 pairs as-is; =NodeBuilder= is long
+    gone, =TreeUpdate.tree_id= is new, =Role::TextRun= né
+    =InlineTextBox=). The tree exposes the *viewport*, not the
+    document (GU-13: the sparse line cache is the client's honest
+    knowledge; no new wire surface, read-only v1 — a no-op action
+    handler is contract-sanctioned and read-out provably rides tree
+    diffing). Pure =access.rs= builder (255-char run chunks with
+    per-char geometry off the shaped layout — GU-7's one-layout
+    invariant now covers the AT; ids pure functions of
+    (window, line, chunk); trailing =\n= per the hard-break
+    contract dissolves the end-of-line caret edge case), full-tree
+    pushes inside =update_if_active= at every applied message +
+    prompt edges + resize/scale (zero cost with no AT), the adapter
+    riding the GU-5 user-event door with the panic-enforced
+    create-before-visible ordering. *One upstream semantic caught
+    live:* a =Role::Label='s accessible name resolves from =value=,
+    not =label= (=label_comes_from_value=) — the status label read
+    empty on AT-SPI until switched. *Headless AT-SPI smoke with no
+    upstream precedent* (AccessKit's own CI never stands up real
+    AT-SPI): private Xvfb + private session bus +
+    at-spi-bus-launcher/registryd + IsEnabled flip + pyatspi
+    walker — document text exact, caret offsets exact (15+15+2=32),
+    =object:text-caret-moved= events at 15/30/31/32 under vim
+    motions (the Orca signal, end to end), :vsplit → two entries,
+    prompt → modal dialog owning tree focus, live status label
+    mirroring message-else-status. Environment traps recorded:
+    unix-socket path cap (~107 bytes) forces a short
+    XDG_RUNTIME_DIR — overflow made *every* component fail with the
+    GUI adapter no-oping silently, the recorded footgun on cue.
+    Unverified, recorded: real Orca speech (wire-level only);
+    accesskit_windows/macos first cross-check on CI push. Full
+    gauntlet green (62 tests in iota-gui, +12 this slice). GC slices
+    complete — the GUI client is feature-complete for v1 scope.
+
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
 :EFFORT: 4 weeks (HARD timebox)

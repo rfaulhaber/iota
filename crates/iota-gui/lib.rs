@@ -1,7 +1,10 @@
 //! `iota-gui`: the GUI client (GC-1 walking skeleton; design in
 //! `docs/gui.md`). A winit window painted by wgpu + glyphon, rendering the
 //! client-side read model and forwarding raw input; all editor semantics live
-//! on the server, so vim/base/emacs packages work unchanged.
+//! on the server, so vim/base/emacs packages work unchanged. The same read
+//! model feeds an AccessKit tree (GC-5): the visible lines per layout window
+//! with the primary caret as the text selection, pushed on applied state
+//! changes — the viewport, honestly, which is all the client knows (GU-13).
 //!
 //! Per Protocol Discipline (Rule 2) this crate depends only on `iota-client`
 //! and `iota-protocol` (plus the rendering stack). The root binary hands us a
@@ -19,6 +22,7 @@
 //! cadence; discrete deadlines (message timeout, caret blink) ride
 //! `ControlFlow::WaitUntil`. A quiescent editor paints nothing.
 
+mod access;
 mod anim;
 mod clipboard;
 mod gfx;
@@ -133,12 +137,22 @@ pub enum GuiError {
     Client(#[from] ClientError),
 }
 
-/// What the forwarder thread posts to the event loop (GU-5).
+/// What the forwarder thread posts to the event loop (GU-5) — and, since
+/// GC-5, what the AccessKit adapter posts through the same door.
 enum UserEvent {
     /// A server message, to be applied to the client cache on the loop thread.
     Server(Box<FromServer>),
     /// The transport's inbound channel closed: the server is gone.
     Disconnected,
+    /// An AccessKit adapter event (GU-9): initial-tree request, action
+    /// request, or deactivation, marshalled onto the loop thread.
+    Access(accesskit_winit::Event),
+}
+
+impl From<accesskit_winit::Event> for UserEvent {
+    fn from(event: accesskit_winit::Event) -> Self {
+        UserEvent::Access(event)
+    }
 }
 
 /// Run the GUI against `client` until the user quits (window close or a
@@ -177,8 +191,10 @@ pub fn run(client: &mut Client, options: Options) -> Result<(), GuiError> {
     let mut app = App {
         client,
         options,
+        proxy: event_loop.create_proxy(),
         window: None,
         gfx: None,
+        access: None,
         line_cache: LineCache::new(),
         status_cache: None,
         label_cache: HashMap::new(),
@@ -258,8 +274,16 @@ struct PromptPaint {
 struct App<'a> {
     client: &'a mut Client,
     options: Options,
+    /// For the AccessKit adapter (GU-9): its events ride the user-event
+    /// queue like GU-5's forwarded messages.
+    proxy: winit::event_loop::EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
     gfx: Option<Gfx>,
+    /// The AccessKit adapter (GC-5). Constructed with the window — before
+    /// it is first visible, an upstream hard requirement — and pushed a
+    /// full tree via `update_if_active` after every applied state change;
+    /// a session with no assistive technology never invokes the closure.
+    access: Option<accesskit_winit::Adapter>,
     line_cache: LineCache<glyphon::Buffer>,
     /// The shaped status-bar line, keyed by its text.
     status_cache: Option<(String, glyphon::Buffer)>,
@@ -540,6 +564,7 @@ impl App<'_> {
         };
         let answer = match front.input.apply(key) {
             PromptOutcome::Pending => {
+                self.push_access_tree();
                 self.request_redraw();
                 return;
             }
@@ -553,6 +578,7 @@ impl App<'_> {
         self.preedit_shaped = None;
         let result = self.client.respond(id, ClientResponse::Prompt { answer });
         self.check_send(event_loop, result);
+        self.push_access_tree();
         self.request_redraw();
     }
 
@@ -570,6 +596,7 @@ impl App<'_> {
         {
             self.prompts
                 .push_back(PromptOverlay::new(id, message, default.as_deref()));
+            self.push_access_tree();
             self.request_redraw();
             return;
         }
@@ -681,7 +708,114 @@ impl App<'_> {
             self.message_shown = (!message_text.is_empty()).then(Instant::now);
         }
 
+        self.push_access_tree();
         self.request_redraw();
+    }
+
+    /// Push a full AccessKit tree (GC-5, GU-13) from the read model:
+    /// visible cached lines per layout window, the primary caret as the
+    /// text selection, status and prompt chrome. Apply-driven, not
+    /// paint-driven — an off-view Wayland window gets no frames but its
+    /// tree stays current — with all assembly inside `update_if_active`,
+    /// so it costs nothing until an assistive technology activates.
+    /// Shaped buffers are ensured into the same cache paint uses (GU-7:
+    /// one layout for paint, hit-test, caret, and now the AT); geometry is
+    /// the settled grid — animation offsets never reach the AT.
+    fn push_access_tree(&mut self) {
+        let Some(adapter) = self.access.as_mut() else {
+            return;
+        };
+        let Some(gfx) = self.gfx.as_mut() else {
+            return;
+        };
+        let client: &Client = self.client;
+        let cache = &mut self.line_cache;
+        let prompts = &self.prompts;
+        let m = gfx.metrics;
+        let width = gfx.config.width as f32;
+        let height = gfx.config.height as f32;
+        adapter.update_if_active(|| {
+            let status_y = m.text_rows(height) as f32 * m.line_h;
+            let wins = paint::layout_win_rects(
+                client.layout(),
+                client.primary_view().map(|(id, _)| id),
+                m,
+                width,
+                status_y,
+            );
+            let mut access_wins: Vec<access::AccessWin> = Vec::new();
+            for win in &wins {
+                let Some(view) = client.view(win.view) else {
+                    continue;
+                };
+                let rows = (win.text_h / m.line_h) as u64;
+                let mut lines: Vec<access::AccessLine> = Vec::new();
+                for row in 0..rows {
+                    let Some(line) = view.top_line.checked_add(row) else {
+                        break;
+                    };
+                    let Some(spans) = view.lines.get(&line) else {
+                        continue;
+                    };
+                    ensure_shaped(cache, gfx, client, win.view, line, spans);
+                    let Some(buffer) = cache.get(win.view, line, spans) else {
+                        continue;
+                    };
+                    let text = view.line_text(line);
+                    let chars = paint::char_geometry(buffer, &text);
+                    lines.push(access::AccessLine {
+                        line,
+                        y: win.y + row as f32 * m.line_h,
+                        text,
+                        chars,
+                    });
+                }
+                let cursor = if win.focused {
+                    view.primary_cursor()
+                        .map(|cursor| (cursor.line, cursor.column))
+                } else {
+                    None
+                };
+                access_wins.push(access::AccessWin {
+                    key: win.id.unwrap_or(access::FALLBACK_WIN),
+                    label: paint::basename_label(view.path.as_deref()).to_owned(),
+                    rect: (win.x, win.y, win.w, win.text_h),
+                    focused: win.focused,
+                    cursor,
+                    lines,
+                });
+            }
+            let status = if client.message().is_empty() {
+                client.status()
+            } else {
+                client.message()
+            };
+            log::trace!(
+                "access push: wins={} status={status:?} prompt={}",
+                access_wins.len(),
+                prompts.len(),
+            );
+            let prompt = prompts.front().map(|front| {
+                let text = front.input.text();
+                let shaped = paint::shape_plain(
+                    &mut gfx.font_system,
+                    gfx.family.as_deref(),
+                    gfx.font_size,
+                    m.line_h,
+                    text,
+                    gfx::DEFAULT_FG,
+                );
+                let chars = paint::char_geometry(&shaped, text);
+                let cursor = text[..front.input.cursor().min(text.len())].chars().count();
+                access::AccessPrompt {
+                    message: front.message.clone(),
+                    text: text.to_owned(),
+                    cursor,
+                    chars,
+                }
+            });
+            access::build_tree(&access_wins, status, prompt.as_ref(), m.line_h)
+        });
     }
 
     fn paint(&mut self) -> Result<(), GuiError> {
@@ -1450,13 +1584,21 @@ impl ApplicationHandler<UserEvent> for App<'_> {
         if self.window.is_some() {
             return;
         }
+        // Created hidden: the AccessKit adapter must exist before the
+        // window is first visible (upstream panics otherwise, GC-5).
         let attributes = Window::default_attributes()
             .with_title("iota")
-            .with_inner_size(LogicalSize::new(1200.0, 800.0));
+            .with_inner_size(LogicalSize::new(1200.0, 800.0))
+            .with_visible(false);
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(err) => return self.fail(event_loop, err.into()),
         };
+        let adapter = accesskit_winit::Adapter::with_event_loop_proxy(
+            event_loop,
+            &window,
+            self.proxy.clone(),
+        );
         window.set_ime_allowed(true);
         match Gfx::new(
             window.clone(),
@@ -1466,12 +1608,20 @@ impl ApplicationHandler<UserEvent> for App<'_> {
             Ok(gfx) => self.gfx = Some(gfx),
             Err(err) => return self.fail(event_loop, err),
         }
+        self.access = Some(adapter);
+        window.set_visible(true);
         self.window = Some(window);
         self.report_size(event_loop);
         self.request_redraw();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        // The AccessKit adapter must see every window event before the app
+        // handles it (its documented contract; it tracks focus and window
+        // geometry for the AT-SPI side from these).
+        if let (Some(adapter), Some(window)) = (self.access.as_mut(), self.window.as_ref()) {
+            adapter.process_event(window, &event);
+        }
         match event {
             WindowEvent::CloseRequested => {
                 // A live prompt answers "cancelled" (best-effort) so the
@@ -1495,6 +1645,7 @@ impl ApplicationHandler<UserEvent> for App<'_> {
                 self.scroll_anims.clear();
                 self.last_frame = None;
                 self.report_size(event_loop);
+                self.push_access_tree();
                 self.request_redraw();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -1522,6 +1673,7 @@ impl ApplicationHandler<UserEvent> for App<'_> {
                 self.scroll_anims.clear();
                 self.last_frame = None;
                 self.report_size(event_loop);
+                self.push_access_tree();
                 self.request_redraw();
             }
             WindowEvent::Focused(focused) => {
@@ -1582,7 +1734,12 @@ impl ApplicationHandler<UserEvent> for App<'_> {
                     self.preedit = None;
                     self.preedit_shaped = None;
                     match self.prompts.front_mut() {
-                        Some(front) => front.input.insert(&text),
+                        Some(front) => {
+                            front.input.insert(&text);
+                            // Prompt-local state change: no server echo will
+                            // arrive to refresh the tree.
+                            self.push_access_tree();
+                        }
                         None => {
                             let result = self.client.send_text(text);
                             self.check_send(event_loop, result);
@@ -1628,6 +1785,20 @@ impl ApplicationHandler<UserEvent> for App<'_> {
                 log::info!("server connection closed");
                 event_loop.exit();
             }
+            UserEvent::Access(event) => match event.window_event {
+                accesskit_winit::WindowEvent::InitialTreeRequested => {
+                    log::debug!("access: initial tree requested");
+                    self.push_access_tree();
+                }
+                accesskit_winit::WindowEvent::ActionRequested(request) => {
+                    // GU-13: read-only v1 — ignoring unsupported actions is
+                    // the trait's own contract.
+                    log::trace!("access action ignored: {request:?}");
+                }
+                accesskit_winit::WindowEvent::AccessibilityDeactivated => {
+                    log::debug!("access: deactivated");
+                }
+            },
         }
     }
 
@@ -1645,6 +1816,8 @@ impl ApplicationHandler<UserEvent> for App<'_> {
                 self.message_shown = None;
                 self.last_message.clear();
                 self.client.clear_message();
+                // The status label changed back from the message text.
+                self.push_access_tree();
                 self.request_redraw();
             }
             Some(since) => next = Some(since + MESSAGE_TIMEOUT),

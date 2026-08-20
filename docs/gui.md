@@ -89,6 +89,7 @@ compressed to what the design leans on:
 | GU-10 | **Crate `iota-gui`, wired by the root binary like the TUI** (`iota --gui`, `--gui --connect …`); client-local knobs (font family/size, initial window geometry) are flags/env in v1 — editor configuration stays server-side Lua (decision 13), and the style table *is* the theme, so the GUI invents no theming layer. System clipboard via `arboard`: the GUI answers `ClipboardRead` for real — the capability the TUI had to decline (P4-23, OSC 52 read) — so vim `"+p` becomes fully functional in the GUI. | The root binary is the one place allowed to see both worlds (`docs/tui.md`, Rule 2 section); a GUI changes nothing about that. Font choice is chrome, not editor state — the server has no business knowing it (GU-2's mirror argument again). The clipboard note is recorded because it's a visible capability *gain* over the TUI, not parity — worth advertising when this ships. |
 | GU-11 | **Caret animation is blink only, and blink is server policy.** The client honors the wire's `CursorStyle.blink` (P4-25) — `iota.cursor_style(view, shape, true)` from Lua is the whole configuration surface, so blink stays paradigm policy like the shape itself; no shipped package enables it today. Smooth caret *motion* (Neovide's sliding cursor) is **declined for v1**, not deferred: `ViewDelta.cursors` is an identity-free positional set — only `primary` is flagged — so animating between two cursor sets means guessing which old caret became which new one, and multi-cursor makes a wrong guess visible. A `--no-animate` client flag (GU-10 class) disables every client-clock presentation change: scroll snaps, blink suppressed. | Blink-as-server-policy follows from decision 13 (configuration is Lua) and costs nothing on the wire — the field has been there since P4-25. The motion decline is recorded with its reason so a future slice doesn't "just add it" and rediscover the identity problem; if it ever returns, it is a client-side correspondence heuristic, never a wire change. The kill switch is the accessibility/preference baseline (reduce-motion users exist) and states the invariant cleanly: without it the client repaints only on state changes and deadlines, never on its own initiative. |
 | GU-12 | **The GUI answers `Prompt` as a deferred response, through a new public `Client::respond(id, response)`** — additive, no wire change; the TUI is untouched. The GUI intercepts `FromServer::Request { Prompt }` *before* `apply_message` (which would auto-decline through the P4-23 default), holds it as overlay state, and sends `ClientResponse::Prompt` when the user accepts or cancels. | The `on_prompt` hook is a synchronous callback: the TUI blocks its poll loop inside it (`modal_prompt`), which works because crossterm keeps delivering events to that nested loop. The GUI structurally cannot block — the keys that would answer the prompt arrive as winit events on the very loop the handler would block, so a synchronous handler can never observe them. Deferral is the only shape that fits a callback-driven loop; `respond` is the one missing primitive (GU-5's playbook: the client library grows the smallest additive hook the new client's loop model needs). A side benefit the TUI can't have: server pushes keep applying and painting under a live GUI prompt instead of queueing in the transport. |
+| GU-13 | **The accessibility tree exposes the read model, not the document** (2026-08-20, GC-5). The AccessKit tree is built from the sparse viewport-scoped `ViewState` line cache: one text container per layout window, one text run per visible cached line, the primary caret as the text selection. No new wire surface — a "fetch the whole document for the AT" request is declined for v1, and AT-initiated actions are declined with it (read-only tree; a no-op action handler is sanctioned by the trait contract). | The client's honest knowledge *is* the viewport — exposing exactly that matches the thin-client architecture and the terminal-screen-reader precedent (a TUI user's AT reads the terminal screen, which holds the same lines). A full-document a11y surface is an L-2-class trigger: designed additively when a real AT workflow demands it (the §8 rule), never front-run. Primary-caret-only follows from GU-11's identity argument — the cursor set is positional and AT-SPI's caret model is single. |
 
 ## 4. Architecture sketch
 
@@ -393,6 +394,106 @@ origins everywhere, and deserves its own small slice. Drag
 selection, middle/right buttons, and window borders beyond the
 status rows stay v1-dropped exactly as the TUI dropped them.
 
+### Accessibility (GC-5 shape)
+
+Drafted 2026-08-20 before the GC-5 code, per the standing doc-first
+discipline; the GC-5 record below corrects it with as-builts. GU-9
+recorded the seam in 2026-08; this section is the design against the
+stack as it exists today.
+
+**Stack, re-verified 2026-08-20 (the §9 expiry rule).** `accesskit`
+0.24.1 + `accesskit_winit` 0.33.2. The winit adapter has tracked the
+0.30 line its whole life (`^0.30.5`, never moved to 0.31-beta), so it
+pairs with the pinned 0.30.13 as-is. The tree API is the post-2025
+shape — plain mutable `Node::new(Role)` (`NodeBuilder` and
+`NodeClassSet` are gone), `TreeUpdate { nodes, tree, tree_id, focus }`
+with the 0.23-era `tree_id: TreeId::ROOT`, `Role::TextRun` (né
+`InlineTextBox`), `word_starts` (not `word_lengths`) — most published
+examples predate one rename or another and no longer compile. egui's
+`accesskit_text.rs`, pinned to the same 0.24.1, is the working
+text-run reference; AccessKit's own examples contain no text runs at
+all. Integration is proxy-shaped: the adapter posts its events
+(initial-tree request, action requests, deactivation) through winit's
+user-event channel — the same door GU-5's forwarder uses — and its
+`process_event` must see every window event before the app handles
+it. Two hard constraints: the adapter must exist before the window is
+first visible (enforced by panic — window creation changes to
+`.with_visible(false)` → adapter → `set_visible(true)`), and with the
+proxy constructor every `update_if_active` must carry a **full
+tree** — which a viewport-sized tree (GU-13) makes cheap.
+
+**Tree shape.** Root `Window` node → one `MultilineTextInput` per
+layout window (bounds = the window's text rect from the same
+`WinRect`s paint, click, and wheel read; label = the GC-4 basename
+policy at its third display site) → one `TextRun` per visible cached
+line, chunked at 255 characters (egui's cap — `word_starts` indexes
+in `u8`) and linked `previous/next_on_line`. Run values carry the
+line text plus a trailing `\n` counted as one character (the
+AccessKit hard-break contract; whether the buffer's true last line
+has one is unknowable from the read model — accepted). The character
+unit is the Unicode scalar — the wire's char-column unit
+(`byte_of_char_column`) — so the caret maps with no second unit
+system: `set_text_selection` on the focused window's container,
+anchor = focus = (the run holding the primary cursor, its index
+within the chunk). Primary caret only: AT-SPI's caret model is
+single and the cursor set is identity-free (GU-11's argument, third
+appearance). `character_positions`/`character_widths` read off the
+shaped layout in one pass — GU-7's one-layout invariant now covers
+paint, hit-test, caret, and the AT; RTL runs get value-correct but
+geometry-approximate positions, recorded and accepted for v1.
+Chrome: the status/message row is a `Label` marked live-polite, so
+transient messages announce; the prompt overlay is a `Dialog`
+holding a single-run `TextInput` whose selection tracks the prompt
+caret (coarse bounds accepted — value, selection, and focus are what
+an AT reads there), and a live prompt owns `TreeUpdate.focus`
+exactly as it owns the keyboard (GU-12). A cursor scrolled out of
+the cached viewport drops the selection until it returns; preedit
+stays out of the tree (GU-3: composition is client chrome, committed
+text is state).
+
+**Update discipline.** Apply-driven, not paint-driven: one push site
+after every applied server message (where redraw, title, and blink
+already hang), plus the prompt edges, resize/scale, and the
+adapter's initial-tree request. Everything funnels through
+`update_if_active(|| build(...))`, so a session with no AT pays one
+never-invoked closure per message. Building from apply rather than
+paint keeps the tree current for an off-view Wayland window (the
+GC-2 finding: no frame callbacks, no paint — and AT users are
+exactly who read windows they can't see); shaped buffers are ensured
+on demand into the same `LineCache`, so the work is shared with the
+next paint, not duplicated. Bounds are settled-grid positions —
+animation offsets are presentation and never reach the AT — and
+node ids are pure functions of (window, line, chunk), so identity
+is stable across scrolls and full-tree pushes.
+
+**Actions: read-only v1 (GU-13).** The no-op handler is
+contract-sanctioned ("if the requested action is not supported, this
+method must do nothing"), and read-out provably rides tree diffing
+alone — the AT-SPI backend emits CaretMoved by comparing consecutive
+selection states, never from actions. So an AT reads structure,
+text, and caret motion; AT-initiated caret moves and clicks no-op.
+`SetTextSelection` → the existing `Mouse` path is the obvious future
+mapping, recorded not planned (the GU-11 pattern).
+
+**Verification.** The pure half: tree-builder unit tests (chunking,
+id stability, selection mapping, the trailing-`\n` character math,
+prompt focus routing, the cursor-off-viewport drop). The live half
+is unprecedented territory — AccessKit's own CI never stands up real
+AT-SPI (its unix adapter ships zero tests) — so the smoke builds the
+harness on the §6 discipline: private Xvfb + private
+`dbus-run-session`, `at-spi-bus-launcher`/`at-spi2-registryd` from
+nixpkgs, the documented `busctl … IsEnabled true` flip (the adapter
+activates lazily on that property), then a `pyatspi` walker
+asserting document text, a caret offset tracking driven cursor
+motion, and split structure. One recorded footgun shapes the smoke:
+an unreachable session bus no-ops the entire adapter silently, so
+the harness must assert presence positively — a missing tree is a
+failed smoke, never a skipped one. Wayland's Component-interface
+bounds are meaningless platform-wide (a Wayland app cannot learn its
+own window's screen position — upstream-admitted); X11 gets real
+coordinates through the adapter's own event processing. v1 ships
+without a Wayland-bounds story, like every shipping AccessKit app.
+
 ## 5. Slice plan
 
 | Slice | Status | Delivers |
@@ -403,7 +504,7 @@ status rows stay v1-dropped exactly as the TUI dropped them.
 | GC-2 | **Landed 2026-08-14** | Animation & pacing: scroll interpolation, caret blink (GU-11), event-driven redraw discipline, vsync strategy — measured against the §6.5 budgets. **As-built:** all delivered per the §4 "Animation & pacing" shape, plus `--no-animate` and the `IOTA_GUI_STATS` hook; numbers and corrections in the GC-2 record below. |
 | GC-3 | **Landed 2026-08-14** | Text input depth: IME preedit overlay + candidate positioning (GU-3), `arboard` clipboard both directions, the modal `Prompt` overlay. **As-built:** all delivered per the §4 "Text input depth" shape (drafted the same day, survived intact) — inline preedit via span splice, `Client::respond` (GU-12), `"*"`→PRIMARY register mapping. Live-verified with a real fcitx5/anthy IME (commit + candidate positioning); details, the found-and-fixed GC-1 render-state bug, and the preedit-event verification matrix in the GC-3 record below. |
 | GC-4 | **Landed 2026-08-20** | Layout & mouse: split rects, click-to-caret, hover wheel routing, scale-factor changes, `ViewInfo` titles. **As-built:** all delivered per the §4 "Layout & mouse" shape (drafted the same day, survived intact) — per-window painting off the cached `Layout`, `(view, line)` cache keying, per-view scroll interpolators, hover wheel routing with accumulator ownership, OS titles. First slice smoked entirely on the §6 headless Xvfb discipline; evidence, the shared-buffer `:e` observation, and the scale-event verification gap in the GC-4 record below. |
-| GC-5 | Unscheduled | AccessKit tree over the line cache + cursors (GU-9). |
+| GC-5 | **Landed 2026-08-20** | AccessKit tree over the line cache + cursors (GU-9). **As-built:** all delivered per the §4 "Accessibility" shape (drafted the same day, survived intact) — accesskit 0.24.1 / accesskit_winit 0.33.2 against the pinned winit 0.30, a pure `access.rs` tree builder (viewport-honest per GU-13), apply-driven full-tree pushes, read-only v1. One upstream semantic caught live (a `Label`'s accessible name resolves from `value`, not `label`); the headless AT-SPI harness — private Xvfb + private session bus + `pyatspi`, unprecedented upstream — verified document text, exact caret offsets, `object:text-caret-moved` events, split structure, the prompt dialog, and the live status label. Details in the GC-5 record below. |
 
 GC-P was the only work this document scheduled; it landed 2026-08-11,
 closing the one freeze risk the exploration surfaced. The GUI was then
@@ -847,6 +948,93 @@ Corrections and accepted quirks:
   animation (keyed by view) is exactly right for it, so recorded as
   intent, not hazard.
 
+### GC-5 record (2026-08-20)
+
+Built to the §4 "Accessibility" shape, drafted the same day; it
+survived contact intact — everything below is addition, not
+reversal. New: `access.rs` (the pure tree builder — chunking, id
+packing, caret mapping, focus routing — unit-tested per §6's
+recipe, twelve tests) and `paint.rs`'s `char_geometry` (per-char
+positions/advances in one walk over the shaped layout, glyph
+extents distributed evenly across a cluster's characters).
+`lib.rs` wiring: the adapter's events ride the GU-5 user-event
+door (`UserEvent::Access` + a `From` impl), window creation went
+`.with_visible(false)` → adapter → `set_visible(true)` (the
+upstream panic-enforced ordering), `process_event` leads
+`window_event`, and `push_access_tree` hangs off apply, the prompt
+edges, prompt-local IME commits, resize/scale, the message-timeout
+clear, and `InitialTreeRequested`. Dependencies landed exactly as
+§9 records them; the closure-only cost model held — the assembly
+runs inside `update_if_active` and an AT-less session never
+invokes it.
+
+**One real bug, found because the harness asserts content, not
+presence: a `Label`'s accessible name resolves from `value`, not
+`label`.** `accesskit_consumer`'s `label_comes_from_value` is true
+exactly for `Role::Label` — `label` on other roles means "labelled
+by this string", but a label *is* its text. The status node set
+`label`, so AT-SPI read its name as empty; every other node
+worked (dialogs, text inputs, and the window resolve from
+`label`). Switched to `set_value`, pinned by the builder test.
+
+**The headless AT-SPI smoke — no upstream precedent, and it
+works.** The harness: private Xvfb, a private `dbus-daemon
+--session`, `at-spi-bus-launcher --launch-immediately` +
+`at-spi2-registryd` (nixpkgs at-spi2-core), the documented
+`IsEnabled` property flip, then the GUI and a `pyatspi` walker
+sharing that bus. Two environment quirks cost the first run: unix
+socket paths cap at ~107 bytes, so the private `XDG_RUNTIME_DIR`
+must be a short path (the scratchpad path overflowed and every
+component failed — *including the GUI's adapter no-oping silently*,
+the recorded footgun performing itself on cue); and `pyatspi`
+needs `GI_TYPELIB_PATH` carrying both at-spi2-core's and
+gobject-introspection's typelibs. Evidence, all against the
+release binary:
+
+- *Tree and text:* the app registers on the bus; each layout
+  window is an entry whose Text interface carries the full visible
+  text (runs merged by the platform layer), named by the basename.
+- *Caret, exact:* cua `Down Down Right Right` → caret offset 32
+  (two 15-char lines + column 2); typing `XY` → the text reads
+  `chXYarlie` with caret 34.
+- *The Orca signal:* vim `j j l l` under an event listener emitted
+  `object:text-caret-moved` at offsets 15, 30, 31, 32 — the
+  tree-diff emission path (§4: read-out rides diffing, not
+  actions) proven end to end.
+- *Splits:* `:vsplit` → two entries; the unfocused one honestly
+  reports no caret (−1).
+- *Prompt:* `C-o` → a modal dialog named by the prompt message
+  with its own entry and the tree focus.
+- *Live status:* the label mirrors message-else-status at every
+  push — vim's ex echo rides it character by character,
+  `unknown command: xyzzy` lands after execution, cua's persistent
+  `opened <path>` stands after the message timeout.
+
+The push trace (`log::trace!` of window count and status inside
+the closure) stays in, per the GC-3 precedent: it settled a
+phantom divergence in one run — three cross-run theories about an
+"empty status label" died when a single session carrying all three
+observers (paint screenshot, AT-SPI dump, push trace) agreed
+perfectly; the empty labels had come from the pre-fix binary. The
+cross-run comparison was the bug.
+
+Recorded gaps and quirks:
+
+- **Real screen-reader output is unverified**: the harness asserts
+  the AT-SPI wire (tree, text, events) — what Orca consumes — but
+  no speech stack ran. First human Orca session closes it.
+- The cross-target CI check first exercises
+  `accesskit_windows`/`accesskit_macos` on push — the local
+  toolchain carries no cross stds. Same binding class (windows-rs,
+  objc2) as winit's existing deps; low risk, noted honestly.
+- The AT-SPI frame name is the static root label `iota`; the OS
+  title carries the focused basename (GC-4). Accepted — the
+  document entry carries the basename where an AT looks for it.
+- A `:vsplit`'s fresh focused view reports caret 0 — the server's
+  new-view cursor, mirrored faithfully; not a tree defect.
+- Prompt node bounds are coarse (per the shape); value, selection,
+  and focus are what an AT reads there.
+
 ## 6. Testing
 
 House pattern: pure layers headless, live smoke for the rest.
@@ -965,6 +1153,18 @@ projects actively maintained; glyphon's git tags lag its crates.io
 releases (hygiene, not abandonment). arboard 3.6.1 (~1 yr old, repo
 active). parley 0.11's compose/IME + cursor-geometry API confirmed
 present.
+
+**Re-verified 2026-08-20 at GC-5** (crates.io + tagged source in the
+AccessKit monorepo): accesskit 0.24.1 (2026-06-12), accesskit_winit
+0.33.2 (2026-07-14, `winit ^0.30.5` — never on 0.31-beta),
+accesskit_unix 0.22.1 (atspi 0.29 + zbus 5.5; default `async-io`
+feature, no tokio pulled in). API churn map for anyone reading older
+examples: `NodeClassSet` gone 0.14 (2024-04), `NodeBuilder` → `Node`
+0.17 (2024-10), `Role::InlineTextBox` → `Role::TextRun` 0.17,
+`FrozenNode` gone 0.19 (2025-05), `TreeUpdate.tree_id` added 0.23
+(2026-01). AccessKit's own CI never exercises real AT-SPI wire output
+(the unix adapter has zero tests); egui pins the same 0.24.1 and its
+`accesskit_text.rs` is the only real text-run reference found.
 
 Primary-sourced survey, 2026-08-07..10. Full detail lives in the
 exploration conversation; this section records what the decisions above

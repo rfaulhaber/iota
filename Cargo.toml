@@ -39,6 +39,8 @@ camino.workspace = true
 tempfile.workspace = true
 
 [workspace.dependencies]
+accesskit = "0.24.1"
+accesskit_winit = "0.33.2"
 arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"] }
 bytemuck = { version = "1", features = ["derive"] }
 camino = "1.2"

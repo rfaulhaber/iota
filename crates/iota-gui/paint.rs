@@ -393,6 +393,32 @@ pub(crate) fn span_extent(buffer: &glyphon::Buffer, start: usize, len: usize) ->
     (x_of_byte(buffer, start), x_of_byte(buffer, start + len))
 }
 
+/// Per-character (x, advance) for the accessibility tree (GC-5): one walk
+/// over the shaped layout, distributing each glyph cluster's extent evenly
+/// across the characters it covers — a ligature's chars split it, a wide
+/// glyph's one char takes it all. Positions are line-origin-relative,
+/// `x_of_byte`'s frame. Complex clusters shaped as several glyphs over one
+/// byte range keep the last glyph's share (approximate, accepted); RTL runs
+/// break the LTR monotonicity the AT assumes (value and caret stay correct,
+/// geometry is approximate — recorded in the GC-5 shape).
+pub(crate) fn char_geometry(buffer: &glyphon::Buffer, text: &str) -> Vec<(f32, f32)> {
+    let bytes: Vec<usize> = text.char_indices().map(|(byte, _)| byte).collect();
+    let mut out = vec![(0.0f32, 0.0f32); bytes.len()];
+    for run in buffer.layout_runs() {
+        for glyph in run.glyphs.iter() {
+            let lo = bytes.partition_point(|&byte| byte < glyph.start);
+            let hi = bytes.partition_point(|&byte| byte < glyph.end);
+            if hi > lo {
+                let each = glyph.w / (hi - lo) as f32;
+                for (k, slot) in out[lo..hi].iter_mut().enumerate() {
+                    *slot = (glyph.x + each * k as f32, each);
+                }
+            }
+        }
+    }
+    out
+}
+
 // ── Animation-frame geometry (GC-2) ─────────────────────────────────────
 
 /// The row indices (relative to `top_line`, possibly negative) whose line box

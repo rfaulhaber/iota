@@ -1,0 +1,513 @@
+//! The AccessKit tree source (GC-5, GU-9/GU-13): a pure builder from the
+//! client read model — visible cached lines, cursor, chrome — to a full
+//! `TreeUpdate`. The tree exposes the viewport, not the document (GU-13):
+//! one text container per layout window, one text run per visible line,
+//! the primary caret as a degenerate text selection.
+//!
+//! Everything here is data-in/data-out so the tree logic unit-tests without
+//! a font system or a window; `lib.rs` assembles the inputs from the client
+//! cache and the shaped layouts (the same buffers paint uses — GU-7's
+//! one-layout invariant extended to the AT) and only inside
+//! `update_if_active`, so a session with no assistive technology never pays
+//! for any of this.
+
+use accesskit::{
+    Live, Node, NodeId, Rect, Role, TextDirection, TextPosition, TextSelection, Tree, TreeId,
+    TreeUpdate,
+};
+
+/// Runs chunk at 255 characters: `character_lengths` and `word_starts` are
+/// `u8` slices (egui's `MAX_CHARS_PER_TEXT_RUN`, same constraint).
+const MAX_RUN_CHARS: usize = 255;
+
+/// Window key for the pre-layout fallback window (`WinRect.id` = `None`).
+/// Collides only if the server ever allocates 4095 real windows (ids are
+/// small and sequential); accepted.
+pub(crate) const FALLBACK_WIN: u64 = 0xFFF;
+
+const ROOT: NodeId = NodeId(1);
+const STATUS: NodeId = NodeId(2);
+const PROMPT_DIALOG: NodeId = NodeId(3);
+const PROMPT_INPUT: NodeId = NodeId(4);
+
+/// Node ids are pure functions of stable identity — (window, line, chunk) —
+/// so a line keeps its node across scrolls and full-tree pushes and the AT
+/// tracks it instead of re-announcing. Packing: tag ≪ 60 | win ≪ 48 (12
+/// bits) | line ≪ 8 (40 bits) | chunk (8 bits). A 40-bit line index covers
+/// a trillion lines; overflow wraps into id collision, accepted.
+fn doc_id(win: u64) -> NodeId {
+    NodeId((1 << 60) | (win & 0xFFF))
+}
+
+fn run_id(win: u64, line: u64, chunk: usize) -> NodeId {
+    NodeId(
+        (2 << 60) | ((win & 0xFFF) << 48) | ((line & 0xFF_FFFF_FFFF) << 8) | (chunk as u64 & 0xFF),
+    )
+}
+
+fn prompt_run_id(chunk: usize) -> NodeId {
+    NodeId((3 << 60) | (chunk as u64 & 0xFF))
+}
+
+/// One layout window's contribution to the tree.
+pub(crate) struct AccessWin {
+    /// Layout window id, or [`FALLBACK_WIN`] pre-layout.
+    pub key: u64,
+    /// The GC-4 basename policy at its third display site.
+    pub label: String,
+    /// Text rect in physical px: x, y, w, text height (status row excluded).
+    pub rect: (f32, f32, f32, f32),
+    pub focused: bool,
+    /// The primary cursor as (line, char column) — set only for the focused
+    /// window; the caret becomes the container's degenerate selection when
+    /// its line is among `lines`, and is silently dropped while scrolled out
+    /// of the cached viewport.
+    pub cursor: Option<(u64, u64)>,
+    pub lines: Vec<AccessLine>,
+}
+
+/// One visible line: its settled-grid position (animation offsets are
+/// presentation and never reach the AT) and per-character geometry from the
+/// shaped layout.
+pub(crate) struct AccessLine {
+    pub line: u64,
+    /// Top y in physical px (absolute, settled).
+    pub y: f32,
+    /// The line text, no trailing newline (the builder appends one — the
+    /// AccessKit hard-break contract).
+    pub text: String,
+    /// Per character (Unicode scalar — the wire's char-column unit):
+    /// (x, advance) relative to the line origin.
+    pub chars: Vec<(f32, f32)>,
+}
+
+/// The live prompt overlay (GU-12): a modal dialog owning tree focus
+/// exactly as it owns the keyboard.
+pub(crate) struct AccessPrompt {
+    pub message: String,
+    pub text: String,
+    /// Caret as a char index into `text`.
+    pub cursor: usize,
+    /// Per character (x, advance) relative to the input origin.
+    pub chars: Vec<(f32, f32)>,
+}
+
+/// One ≤255-character slice of a line's character stream, ready to become a
+/// `TextRun` node.
+struct RunChunk {
+    value: String,
+    lengths: Vec<u8>,
+    positions: Vec<f32>,
+    widths: Vec<f32>,
+    word_starts: Vec<u8>,
+    /// Pixel extent relative to the line origin.
+    x0: f32,
+    x1: f32,
+}
+
+/// Chunk a line's character stream. With `hard_break` the stream gains a
+/// trailing `\n` counted as one character at the line's end x with zero
+/// width (the Notepad convention: selecting it highlights nothing). Always
+/// yields at least one (possibly empty) chunk so a caret has a node to sit
+/// in.
+fn chunk_line(text: &str, chars: &[(f32, f32)], hard_break: bool) -> Vec<RunChunk> {
+    let end_x = chars.last().map_or(0.0, |&(x, w)| x + w);
+    let stream = text
+        .chars()
+        .enumerate()
+        .map(|(i, ch)| (ch, chars.get(i).copied().unwrap_or((end_x, 0.0))))
+        .chain(hard_break.then_some(('\n', (end_x, 0.0))));
+    let mut chunks: Vec<RunChunk> = Vec::new();
+    let mut prev_ws = true;
+    for (i, (ch, (x, w))) in stream.enumerate() {
+        if i % MAX_RUN_CHARS == 0 {
+            chunks.push(RunChunk {
+                value: String::new(),
+                lengths: Vec::new(),
+                positions: Vec::new(),
+                widths: Vec::new(),
+                word_starts: Vec::new(),
+                x0: x,
+                x1: x,
+            });
+        }
+        // New chunks always exist by the push above; index math only.
+        let Some(chunk) = chunks.last_mut() else {
+            continue;
+        };
+        if !ch.is_whitespace() && prev_ws {
+            chunk.word_starts.push(chunk.lengths.len() as u8);
+        }
+        prev_ws = ch.is_whitespace();
+        chunk.value.push(ch);
+        chunk.lengths.push(ch.len_utf8() as u8);
+        chunk.positions.push(x - chunk.x0);
+        chunk.widths.push(w);
+        chunk.x1 = chunk.x1.max(x + w);
+    }
+    if chunks.is_empty() {
+        chunks.push(RunChunk {
+            value: String::new(),
+            lengths: Vec::new(),
+            positions: Vec::new(),
+            widths: Vec::new(),
+            word_starts: Vec::new(),
+            x0: 0.0,
+            x1: 0.0,
+        });
+    }
+    chunks
+}
+
+/// Map a caret at character `col` of a `stream_len`-character stream to its
+/// (chunk, index). `character_index` may equal the slice length only at the
+/// end of the line's last run, which happens exactly when `stream_len` is a
+/// non-zero multiple of the chunk size (document lines never hit it: their
+/// stream's trailing `\n` keeps the caret strictly inside).
+fn caret_in_chunks(col: usize, stream_len: usize) -> (usize, usize) {
+    let col = col.min(stream_len);
+    if col == stream_len && stream_len > 0 && stream_len.is_multiple_of(MAX_RUN_CHARS) {
+        (stream_len / MAX_RUN_CHARS - 1, MAX_RUN_CHARS)
+    } else {
+        (col / MAX_RUN_CHARS, col % MAX_RUN_CHARS)
+    }
+}
+
+fn rect(x0: f32, y0: f32, x1: f32, y1: f32) -> Rect {
+    Rect {
+        x0: f64::from(x0),
+        y0: f64::from(y0),
+        x1: f64::from(x1),
+        y1: f64::from(y1),
+    }
+}
+
+/// Emit `chunks` as linked `TextRun` nodes with ids from `id_of`, pushing
+/// onto `nodes` and returning the ids.
+fn push_runs(
+    nodes: &mut Vec<(NodeId, Node)>,
+    chunks: Vec<RunChunk>,
+    y: f32,
+    line_h: f32,
+    x_off: f32,
+    id_of: impl Fn(usize) -> NodeId,
+) -> Vec<NodeId> {
+    let ids: Vec<NodeId> = (0..chunks.len()).map(id_of).collect();
+    for (c, chunk) in chunks.into_iter().enumerate() {
+        let mut node = Node::new(Role::TextRun);
+        node.set_bounds(rect(x_off + chunk.x0, y, x_off + chunk.x1, y + line_h));
+        node.set_text_direction(TextDirection::LeftToRight);
+        node.set_value(chunk.value);
+        node.set_character_lengths(chunk.lengths);
+        node.set_character_positions(chunk.positions);
+        node.set_character_widths(chunk.widths);
+        node.set_word_starts(chunk.word_starts);
+        if c > 0 {
+            node.set_previous_on_line(ids[c - 1]);
+        }
+        if c + 1 < ids.len() {
+            node.set_next_on_line(ids[c + 1]);
+        }
+        nodes.push((ids[c], node));
+    }
+    ids
+}
+
+/// Build the full tree (the proxy-constructed adapter requires every update
+/// to be one). Focus routing mirrors input routing: a live prompt owns it,
+/// else the layout-focused window's container, else the root.
+pub(crate) fn build_tree(
+    wins: &[AccessWin],
+    status: &str,
+    prompt: Option<&AccessPrompt>,
+    line_h: f32,
+) -> TreeUpdate {
+    let mut nodes: Vec<(NodeId, Node)> = Vec::new();
+    let mut root_children: Vec<NodeId> = Vec::new();
+    let mut focus = ROOT;
+
+    for win in wins {
+        let (wx, wy, ww, wh) = win.rect;
+        let mut doc = Node::new(Role::MultilineTextInput);
+        doc.set_label(win.label.as_str());
+        doc.set_bounds(rect(wx, wy, wx + ww, wy + wh));
+        let mut children: Vec<NodeId> = Vec::new();
+        for line in &win.lines {
+            let chunks = chunk_line(&line.text, &line.chars, true);
+            children.extend(push_runs(&mut nodes, chunks, line.y, line_h, wx, |c| {
+                run_id(win.key, line.line, c)
+            }));
+        }
+        if let Some((cursor_line, col)) = win.cursor
+            && let Some(line) = win.lines.iter().find(|line| line.line == cursor_line)
+        {
+            // Clamp to the text (the caret never passes the newline), then
+            // map against the full stream so an end-of-line caret on an
+            // exactly-chunk-sized line lands on the newline's chunk.
+            let stream_len = line.text.chars().count() + 1;
+            let col = usize::try_from(col)
+                .unwrap_or(usize::MAX)
+                .min(stream_len - 1);
+            let (chunk, index) = caret_in_chunks(col, stream_len);
+            let position = TextPosition {
+                node: run_id(win.key, cursor_line, chunk),
+                character_index: index,
+            };
+            doc.set_text_selection(TextSelection {
+                anchor: position,
+                focus: position,
+            });
+        }
+        doc.set_children(children);
+        let id = doc_id(win.key);
+        nodes.push((id, doc));
+        root_children.push(id);
+        if win.focused {
+            focus = id;
+        }
+    }
+
+    let mut status_node = Node::new(Role::Label);
+    // A Label's accessible name resolves from `value`, not `label`
+    // (`label_comes_from_value` upstream — `label` on other roles means
+    // "labelled by this string").
+    status_node.set_value(status);
+    status_node.set_live(Live::Polite);
+    nodes.push((STATUS, status_node));
+    root_children.push(STATUS);
+
+    if let Some(prompt) = prompt {
+        let chunks = chunk_line(&prompt.text, &prompt.chars, false);
+        let stream_len = prompt.text.chars().count();
+        let run_ids = push_runs(&mut nodes, chunks, 0.0, line_h, 0.0, prompt_run_id);
+        let (chunk, index) = caret_in_chunks(prompt.cursor, stream_len);
+        let mut input = Node::new(Role::TextInput);
+        let position = TextPosition {
+            node: run_ids[chunk.min(run_ids.len() - 1)],
+            character_index: index,
+        };
+        input.set_text_selection(TextSelection {
+            anchor: position,
+            focus: position,
+        });
+        input.set_children(run_ids);
+        nodes.push((PROMPT_INPUT, input));
+        let mut dialog = Node::new(Role::Dialog);
+        dialog.set_label(prompt.message.as_str());
+        dialog.set_modal();
+        dialog.set_children(vec![PROMPT_INPUT]);
+        nodes.push((PROMPT_DIALOG, dialog));
+        root_children.push(PROMPT_DIALOG);
+        focus = PROMPT_INPUT;
+    }
+
+    let mut root = Node::new(Role::Window);
+    root.set_label("iota");
+    root.set_children(root_children);
+    nodes.push((ROOT, root));
+
+    let mut tree = Tree::new(ROOT);
+    tree.toolkit_name = Some("iota".to_owned());
+    TreeUpdate {
+        nodes,
+        tree: Some(tree),
+        tree_id: TreeId::ROOT,
+        focus,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    /// Synthetic monospace geometry: 10 px per char.
+    fn mono_chars(text: &str) -> Vec<(f32, f32)> {
+        (0..text.chars().count())
+            .map(|i| (i as f32 * 10.0, 10.0))
+            .collect()
+    }
+
+    fn win(lines: Vec<AccessLine>, cursor: Option<(u64, u64)>) -> AccessWin {
+        AccessWin {
+            key: 7,
+            label: "alpha.txt".into(),
+            rect: (0.0, 0.0, 800.0, 400.0),
+            focused: true,
+            cursor,
+            lines,
+        }
+    }
+
+    fn line(n: u64, text: &str) -> AccessLine {
+        AccessLine {
+            line: n,
+            y: n as f32 * 20.0,
+            text: text.to_owned(),
+            chars: mono_chars(text),
+        }
+    }
+
+    fn node_of(update: &TreeUpdate, id: NodeId) -> &Node {
+        &update.nodes.iter().find(|(nid, _)| *nid == id).unwrap().1
+    }
+
+    #[test]
+    fn runs_carry_the_hard_break_and_consistent_slices() {
+        let update = build_tree(&[win(vec![line(0, "hi there")], None)], "", None, 20.0);
+        let run = node_of(&update, run_id(7, 0, 0));
+        assert_eq!(run.value(), Some("hi there\n"));
+        // Slice lengths agree and the byte sum equals the value length.
+        let lengths = run.character_lengths();
+        assert_eq!(lengths.len(), 9);
+        assert_eq!(lengths.iter().map(|&l| usize::from(l)).sum::<usize>(), 9);
+        assert_eq!(run.character_positions().unwrap().len(), 9);
+        assert_eq!(run.character_widths().unwrap().len(), 9);
+        // The newline sits at the line's end x with zero width.
+        assert_eq!(run.character_positions().unwrap()[8], 80.0);
+        assert_eq!(run.character_widths().unwrap()[8], 0.0);
+        // Words start at "hi" and "there".
+        assert_eq!(run.word_starts(), &[0, 3]);
+    }
+
+    #[test]
+    fn empty_line_is_a_lone_newline_run() {
+        let update = build_tree(&[win(vec![line(3, "")], None)], "", None, 20.0);
+        let run = node_of(&update, run_id(7, 3, 0));
+        assert_eq!(run.value(), Some("\n"));
+        assert_eq!(run.character_lengths(), &[1]);
+    }
+
+    #[test]
+    fn long_lines_chunk_at_255_and_link() {
+        let text: String = "x".repeat(255);
+        let update = build_tree(&[win(vec![line(0, &text)], None)], "", None, 20.0);
+        // 255 chars + newline = 256-char stream = two chunks.
+        let first = node_of(&update, run_id(7, 0, 0));
+        let second = node_of(&update, run_id(7, 0, 1));
+        assert_eq!(first.character_lengths().len(), 255);
+        assert_eq!(second.value(), Some("\n"));
+        assert_eq!(first.next_on_line(), Some(run_id(7, 0, 1)));
+        assert_eq!(second.previous_on_line(), Some(run_id(7, 0, 0)));
+        // The document's children hold both, in order.
+        let doc = node_of(&update, doc_id(7));
+        assert_eq!(doc.children(), &[run_id(7, 0, 0), run_id(7, 0, 1)]);
+    }
+
+    #[test]
+    fn caret_maps_into_the_owning_chunk() {
+        let text: String = "y".repeat(300);
+        let update = build_tree(&[win(vec![line(5, &text)], Some((5, 260)))], "", None, 20.0);
+        let doc = node_of(&update, doc_id(7));
+        let sel = doc.text_selection().unwrap();
+        assert_eq!(sel.focus.node, run_id(7, 5, 1));
+        assert_eq!(sel.focus.character_index, 5);
+        assert_eq!(sel.anchor, sel.focus);
+    }
+
+    #[test]
+    fn caret_at_line_end_sits_on_the_newline() {
+        let update = build_tree(&[win(vec![line(0, "abc")], Some((0, 3)))], "", None, 20.0);
+        let sel = node_of(&update, doc_id(7)).text_selection().unwrap();
+        // Index 3 is the \n item — on the break, not after it (the
+        // AccessKit hard-break contract).
+        assert_eq!(sel.focus.node, run_id(7, 0, 0));
+        assert_eq!(sel.focus.character_index, 3);
+    }
+
+    #[test]
+    fn caret_at_end_of_chunk_sized_line_lands_on_the_newline_chunk() {
+        let text: String = "w".repeat(255);
+        let update = build_tree(&[win(vec![line(0, &text)], Some((0, 255)))], "", None, 20.0);
+        let sel = node_of(&update, doc_id(7)).text_selection().unwrap();
+        // Not (chunk 0, index 255): the newline got its own chunk, and the
+        // end-of-line caret belongs on the break itself.
+        assert_eq!(sel.focus.node, run_id(7, 0, 1));
+        assert_eq!(sel.focus.character_index, 0);
+    }
+
+    #[test]
+    fn caret_off_viewport_drops_the_selection() {
+        let update = build_tree(&[win(vec![line(0, "abc")], Some((99, 0)))], "", None, 20.0);
+        assert!(node_of(&update, doc_id(7)).text_selection().is_none());
+        // Focus still lands on the focused window's container.
+        assert_eq!(update.focus, doc_id(7));
+    }
+
+    #[test]
+    fn prompt_owns_focus_and_caret() {
+        let prompt = AccessPrompt {
+            message: "Find file:".into(),
+            text: "src/ma".into(),
+            cursor: 6,
+            chars: mono_chars("src/ma"),
+        };
+        let update = build_tree(
+            &[win(vec![line(0, "doc")], Some((0, 0)))],
+            "status",
+            Some(&prompt),
+            20.0,
+        );
+        assert_eq!(update.focus, PROMPT_INPUT);
+        let input = node_of(&update, PROMPT_INPUT);
+        let sel = input.text_selection().unwrap();
+        assert_eq!(sel.focus.node, prompt_run_id(0));
+        // No hard break in a single-line input: end-of-text caret is index
+        // == slice length, sanctioned at end of line.
+        assert_eq!(sel.focus.character_index, 6);
+        let dialog = node_of(&update, PROMPT_DIALOG);
+        assert_eq!(dialog.label(), Some("Find file:"));
+        assert!(dialog.is_modal());
+    }
+
+    #[test]
+    fn empty_prompt_still_has_a_run_for_the_caret() {
+        let prompt = AccessPrompt {
+            message: "Command:".into(),
+            text: String::new(),
+            cursor: 0,
+            chars: Vec::new(),
+        };
+        let update = build_tree(&[], "", Some(&prompt), 20.0);
+        let sel = node_of(&update, PROMPT_INPUT).text_selection().unwrap();
+        assert_eq!(sel.focus.node, prompt_run_id(0));
+        assert_eq!(sel.focus.character_index, 0);
+        assert_eq!(node_of(&update, prompt_run_id(0)).value(), Some(""));
+    }
+
+    #[test]
+    fn ids_are_stable_and_distinct_across_windows() {
+        assert_eq!(run_id(1, 40, 0), run_id(1, 40, 0));
+        assert_ne!(run_id(1, 40, 0), run_id(2, 40, 0));
+        assert_ne!(run_id(1, 40, 0), run_id(1, 41, 0));
+        assert_ne!(run_id(1, 40, 0), run_id(1, 40, 1));
+        assert_ne!(doc_id(1), doc_id(2));
+        assert_ne!(doc_id(FALLBACK_WIN), ROOT);
+    }
+
+    #[test]
+    fn no_views_yields_root_focus_and_a_live_status() {
+        let update = build_tree(&[], "-- INSERT --", None, 20.0);
+        assert_eq!(update.focus, ROOT);
+        let status = node_of(&update, STATUS);
+        assert_eq!(status.value(), Some("-- INSERT --"));
+        assert_eq!(status.live(), Some(Live::Polite));
+        let root = node_of(&update, ROOT);
+        assert_eq!(root.children(), &[STATUS]);
+    }
+
+    #[test]
+    fn multiple_of_255_prompt_caret_lands_at_last_chunk_end() {
+        let text: String = "z".repeat(255);
+        let prompt = AccessPrompt {
+            message: "m".into(),
+            text: text.clone(),
+            cursor: 255,
+            chars: mono_chars(&text),
+        };
+        let update = build_tree(&[], "", Some(&prompt), 20.0);
+        let sel = node_of(&update, PROMPT_INPUT).text_selection().unwrap();
+        assert_eq!(sel.focus.node, prompt_run_id(0));
+        assert_eq!(sel.focus.character_index, 255);
+    }
+}
