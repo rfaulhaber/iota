@@ -291,6 +291,108 @@ cancelled instead of dying with the connection.
 GC-3 needs is 0.31-only. Revisit when 0.31 ships stable; the
 migration is contained in `lib.rs`'s IME arm plus this section.
 
+### Layout & mouse (GC-4 shape)
+
+Drafted 2026-08-20 before the GC-4 code; the GC-4 record below
+corrects it with as-builts. The semantics were all decided in the
+TUI slices — G3-6 (per-window painting), G4-4 (click-to-caret),
+G4-6 (hover wheel routing), G5-3 (buffer identity as client
+policy) — so this slice is a port from cell space to pixel space;
+the TUI's `render.rs`/`mouse.rs` are the reference reading, and
+where behavior is a judgment call the TUI's call stands.
+
+**Split rects.** Once a `Layout` is cached and non-empty it is
+authoritative: every window paints into its cell rect mapped to
+pixels (`x·cell_w`, `y·line_h` — the GU-4 mapping, exact for
+monospace), clamped to the drawable area (a resize racing an
+in-flight `LayoutUpdate` can hand back rects the surface no longer
+covers; clamp, never trust). Before the first `LayoutUpdate` the
+primary view paints full-frame, unchanged. Per-window status rows
+appear only in a real split (`windows.len() >= 2`, vim's
+`laststatus=1`) — this mirrors a server contract, not taste: a
+never-split connection's viewport is stamped at full drawable
+height, so a solo status row would cover the last text line. The
+row paints the view's basename (or `[scratch]`) over a chrome
+quad, focused window distinguished by a brighter quad (the GUI's
+analog of the TUI's reversed video); the global message/status row
+stays at the window bottom, below the layout area. A window named
+by the layout before its first `ViewSnapshot` paints background
+only. Every per-window content quad and glyph clips to that
+window's text rect — a line sliding mid-animation must not bleed
+into a neighbor — which needs full-rect quad clipping (today's
+clippers only cut bottom and left/right).
+
+**Cache identity.** The shaped-line cache key widens from `line`
+to `(view, line)` — with one view per frame the collision was
+unreachable; with two windows over different buffers it is
+immediate. Eviction anchors on every painted window's viewport,
+and entries for views no window shows any longer age out the same
+way. Window status labels shape into their own small per-window
+cache, keyed by label text.
+
+**Carets.** Only the layout-focused window paints carets — G3-6's
+call (the TUI's hardware cursor can only sit in one window, and it
+chose to show none elsewhere; the GUI could paint ghosts but
+parity wins until someone asks). OS-window focus keeps its
+existing, separate meaning (blink gate, caret alpha). Blink phase
+and composition targeting already follow `layout.focused` through
+`primary_view()`.
+
+**Scroll animation per view.** The GC-2 interpolator becomes a map
+keyed by `ViewId`: the observation point diffs every
+layout-visible view's `top_line` across each applied message (the
+same one-rule design — local wheel, snapshot re-sync, and
+mirror-driven scrolls all feed it), each view animating its own
+offset. Keying by view rather than window is deliberate: two
+windows showing one view share a `top_line`, so they *should*
+share an offset; and the pre-layout fallback path needs no special
+case. Views that leave the layout drop their interpolator.
+
+**Click-to-caret across splits.** Pixel hit-test against the
+layout's window rects (the whole rect, per-window status row
+included — matching the TUI's `window_at`); the status row itself
+then swallows the click (G3-6: dropped, not forwarded). Row is
+window-relative against the window's text height; column resolves
+through the clicked line's shaped layout exactly as GC-1 built it,
+with x taken relative to the window's pixel origin. The wire's
+`MouseEvent.view` names the clicked window's view, so
+focus-follows-click stays server-side Lua policy (G4-4) — the
+client never flips focus itself. The prompt-modal and
+mid-composition guards stand.
+
+**Hover wheel routing (G4-6).** The wheel scrolls the window under
+the pointer, using that window's own `top_line` — falling back to
+the focused view when no layout is cached or the pointer sits
+outside every window. Focus never changes (hover ≠ click). The
+GUI's fractional-delta accumulator resets when the hovered view
+changes: a touchpad's carried remainder belongs to the window that
+accumulated it.
+
+**Scale-factor changes, full treatment.** GC-1's basic handler
+re-derives font size and metrics and drops the shaped caches; what
+it leaves wrong is the surface: it waits for the follow-up
+`Resized` to reconfigure, so the grid re-report computes against
+the *old* physical size with the *new* metrics. Full treatment
+reconfigures from the window's actual inner size at the
+scale-change point, then re-reports — plus the caches GC-3/GC-4
+added (label cache, IME-rect dedup) invalidate alongside the rest.
+Verified live at a forced scale, as GC-0 did for the spikes.
+
+**`ViewInfo` titles (G5-3 realized).** The OS window title tracks
+the focused view: `{basename} — iota`, `[scratch] — iota` for
+pathless views — the same basename policy as the per-window status
+rows, applied at the other display site. Deduplicated against the
+last-set title; re-derived after every applied message batch (a
+string compare — `set_title` is the expensive call, not the
+derivation).
+
+**Declined for this slice, recorded:** the G4-3 line-number gutter
+is a TUI feature the GUI has never had — a real parity gap, but
+not a GC-4 deliverable; it touches caret x, click math, and text
+origins everywhere, and deserves its own small slice. Drag
+selection, middle/right buttons, and window borders beyond the
+status rows stay v1-dropped exactly as the TUI dropped them.
+
 ## 5. Slice plan
 
 | Slice | Status | Delivers |
@@ -300,7 +402,7 @@ migration is contained in `lib.rs`'s IME arm plus this section.
 | GC-1 | **Landed 2026-08-14** | `iota-gui` walking skeleton on the chosen stack: window, snapshot/delta paint, key translation, resize reporting, status line, quit — debug-client parity through the real protocol. Verifies the GU-4 mouse display-column convention end-to-end. GU-5's wake hook lands here. **As-built:** all delivered, plus wheel scroll, CursorStyle shapes, decoration painting (kinds degrade to plain line), and the spike's preedit overlay carried forward; details and the §4 corrections in the GC-1 record below. A suspected second multi-client server bug (`TextInput` dropped) was filed at landing and **retracted 2026-08-14 after investigation** — a smoke-harness display artifact, not a server fault; see the record's correction. |
 | GC-2 | **Landed 2026-08-14** | Animation & pacing: scroll interpolation, caret blink (GU-11), event-driven redraw discipline, vsync strategy — measured against the §6.5 budgets. **As-built:** all delivered per the §4 "Animation & pacing" shape, plus `--no-animate` and the `IOTA_GUI_STATS` hook; numbers and corrections in the GC-2 record below. |
 | GC-3 | **Landed 2026-08-14** | Text input depth: IME preedit overlay + candidate positioning (GU-3), `arboard` clipboard both directions, the modal `Prompt` overlay. **As-built:** all delivered per the §4 "Text input depth" shape (drafted the same day, survived intact) — inline preedit via span splice, `Client::respond` (GU-12), `"*"`→PRIMARY register mapping. Live-verified with a real fcitx5/anthy IME (commit + candidate positioning); details, the found-and-fixed GC-1 render-state bug, and the preedit-event verification matrix in the GC-3 record below. |
-| GC-4 | Unscheduled | Layout & mouse: split rects, click-to-caret, hover wheel routing, scale-factor changes, `ViewInfo` titles. |
+| GC-4 | **Landed 2026-08-20** | Layout & mouse: split rects, click-to-caret, hover wheel routing, scale-factor changes, `ViewInfo` titles. **As-built:** all delivered per the §4 "Layout & mouse" shape (drafted the same day, survived intact) — per-window painting off the cached `Layout`, `(view, line)` cache keying, per-view scroll interpolators, hover wheel routing with accumulator ownership, OS titles. First slice smoked entirely on the §6 headless Xvfb discipline; evidence, the shared-buffer `:e` observation, and the scale-event verification gap in the GC-4 record below. |
 | GC-5 | Unscheduled | AccessKit tree over the line cache + cursors (GU-9). |
 
 GC-P was the only work this document scheduled; it landed 2026-08-11,
@@ -658,6 +760,92 @@ Corrections and accepted quirks:
   quads but skips the block cluster overlay (the spliced text is not
   the document text); composition-window multi-cursor fidelity is
   not worth the text-mismatch complexity.
+
+### GC-4 record (2026-08-20)
+
+Built to the §4 "Layout & mouse" shape, drafted the same day; it
+survived contact intact — everything below is addition, not
+reversal. `paint.rs` grew the layout resolution (`WinRect`,
+`layout_win_rects`, `win_at` — one struct read by paint, click, and
+wheel so the three can never disagree), full-rect quad clipping
+(`clip_quad_rect`, replacing the bottom-only clipper), and the
+`basename_label` policy shared by the per-window rows and the OS
+title; the shaped-line cache keys on `(view, line)` with
+multi-anchor eviction. `lib.rs`'s paint runs per window off the
+resolved rects; the GC-2 interpolator became a per-`ViewId` map fed
+by a per-view `top_line` diff at the same single observation point
+(views leaving the layout drop their interpolator; new views start
+at rest); per-window labels shape into their own id-keyed cache;
+`ScrollAnim::snap` died (clearing the map is the snap). The focused
+row's chrome is `0x4C6A92` against the unfocused rows' `STATUS_BG`.
+
+**First slice smoked entirely under the §6 headless discipline** —
+private Xvfb, real NVIDIA Vulkan, xdotool, vim config, release
+binary; the live session was never touched. Evidence:
+
+- *Split rects + labels:* `:vsplit` paints two side-by-side windows,
+  each with its own status row (basename labels), the focused row at
+  the exact `0x4C6A92` bytes, global message row full-width below.
+  `:q` collapsing back to a solo window (no per-window row, full-rect
+  text) exercised layout shrink and label-cache eviction.
+- *Click-to-caret across splits:* a click at row 5 × char 6 of the
+  unfocused right window placed the block caret on exactly that
+  character (top_line 43 + 5 → "beta line 49", the `i`), and focus
+  followed via the server's `mouse_click` policy — pixel-verified by
+  the label rows swapping colors. The client never flipped focus
+  itself.
+- *Hover wheel routing:* five notches over the unfocused left window
+  scrolled it five lines while the right half of the screenshot
+  changed by zero pixels and focus stayed put. The scroll animated
+  through that view's own interpolator — 25 animating frames in the
+  `IOTA_GUI_STATS` log for a window that was never focused. Frame
+  *intervals* on Xvfb are meaningless (no real vsync — the §6
+  pacing exception, met as predicted); prep p50 129 µs animating /
+  328 µs quiescent with the split scene, inside the GC-0 envelope.
+- *Titles (G5-3):* `alpha.txt — iota` at open, unchanged across
+  `:vsplit`, `beta.txt — iota` after `:e beta.txt`, tracked through
+  the focus-follows-click swap. Deduped against `set_title` spam.
+- *Scale factor:* startup at `WINIT_X11_SCALE_FACTOR=2` doubles the
+  cell metrics (19.27×40 px, font 32) and the physical size
+  (2400×1600) with the reported grid identical at 124×39 — GU-4's
+  mapping holds under scale — and glyphs shape at 32 px (crisp, not
+  upscaled).
+
+**Verification gap, recorded honestly (the GC-3 pattern):** a
+*mid-run* `ScaleFactorChanged` could not be produced on this host —
+neither an `xrdb` `Xft.dpi` merge nor `xrandr --dpi` against Xvfb
+made winit deliver the event, so the full-treatment arm (rescale +
+immediate surface reconfigure from the actual inner size + cache
+drops + re-report) has run only in pieces: the rescale math at
+startup-scale-2, the reconfigure+report on every resize. The arm
+itself first runs live on a real mixed-DPI monitor move.
+
+**Server-side observation, not a GC-4 item:** iota's `edit` loads
+into the focused view's *buffer* wholesale (`apply_load`: delete-all
++ insert-all in one undo node, path adopted on the buffer), and
+`:vsplit` shares the buffer between views — so `:e` in one split
+flips *both* windows to the new file, and the passive view's caret
+rides insertion gravity to EOF with its viewport following (the
+smoke's right window at top_line 43 was three subsystems — mark
+remap, viewport follow, layout push — composing correctly, rendered
+faithfully). Consequence: two windows over two different buffers is
+not reachable from today's base/vim command set; vim parity
+(`:e` allocating a fresh buffer) is server-package polish, filed for
+the vim package's list, and the GUI needs no change when it lands —
+the wire already carries per-view everything.
+
+Corrections and accepted quirks:
+
+- A wheel's fractional accumulator is forfeited on hover moves
+  between windows, per the shape; the reset keys on the *view*, not
+  the window id, matching the interpolator's keying.
+- A layout window naming a view with no cached `ViewState` yet
+  paints background only (the TUI's rule); its label waits too.
+- Two windows showing one view would both match `layout.focused`
+  and both paint carets — same-view mirroring inside one layout is
+  server-reachable only via future commands, and shared-offset
+  animation (keyed by view) is exactly right for it, so recorded as
+  intent, not hazard.
 
 ## 6. Testing
 

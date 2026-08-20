@@ -5,12 +5,13 @@
 
 use std::collections::HashMap;
 
-use iota_protocol::{CursorShape, Rgb, Style as ProtoStyle, StyleId, StyledSpan};
+use iota_protocol::{CursorShape, Layout, Rgb, Style as ProtoStyle, StyleId, StyledSpan, ViewId};
 
 use crate::gfx::{DEFAULT_FG, Quad, base_attrs, lin};
+use crate::metrics::CellMetrics;
 
-/// Shaped-layout cache: one entry per absolute buffer line, keyed by the span
-/// vector that produced it. Staleness is a key comparison at lookup time —
+/// Shaped-layout cache: one entry per (view, absolute buffer line), keyed by
+/// the span vector that produced it. Staleness is a key comparison at lookup time —
 /// measured adequate at GC-0 (warm-cache prep ~330 µs for a full screen,
 /// comparisons included) and simpler to keep correct than delta-driven
 /// eviction: presence never has to be trusted. Callers `clear` on anything
@@ -20,7 +21,7 @@ use crate::gfx::{DEFAULT_FG, Quad, base_attrs, lin};
 /// Generic over the cached value so invalidation is unit-testable without a
 /// font system (`T = ()` in tests, a shaped `glyphon::Buffer` in production).
 pub(crate) struct LineCache<T> {
-    entries: HashMap<u64, Entry<T>>,
+    entries: HashMap<(ViewId, u64), Entry<T>>,
 }
 
 struct Entry<T> {
@@ -35,35 +36,43 @@ impl<T> LineCache<T> {
         }
     }
 
-    /// The cached value for `line`, only if it was shaped from exactly
-    /// `spans` — a changed span vector (text or style ids) is a miss.
-    pub fn get(&self, line: u64, spans: &[StyledSpan]) -> Option<&T> {
+    /// The cached value for `view`'s `line`, only if it was shaped from
+    /// exactly `spans` — a changed span vector (text or style ids) is a miss.
+    /// The view is part of the key (GC-4): two split windows over different
+    /// buffers reuse line numbers freely.
+    pub fn get(&self, view: ViewId, line: u64, spans: &[StyledSpan]) -> Option<&T> {
         self.entries
-            .get(&line)
+            .get(&(view, line))
             .filter(|entry| entry.key.as_slice() == spans)
             .map(|entry| &entry.value)
     }
 
-    pub fn insert(&mut self, line: u64, key: Vec<StyledSpan>, value: T) {
-        self.entries.insert(line, Entry { key, value });
+    pub fn insert(&mut self, view: ViewId, line: u64, key: Vec<StyledSpan>, value: T) {
+        self.entries.insert((view, line), Entry { key, value });
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
     }
 
-    /// Bound the cache to the viewport's neighborhood once it outgrows a
-    /// multiple of the visible row count: entries far from `top_line` are
-    /// dropped. Purely a memory bound — `ViewState` owns the data, so an
+    /// Bound the cache to the painted viewports' neighborhoods once it
+    /// outgrows a multiple of the visible row count: entries far from every
+    /// anchor — and entries for views no anchor names (their window closed) —
+    /// are dropped. Purely a memory bound — `ViewState` owns the data, so an
     /// evicted line reshapes on its next visit (~37 µs, the GC-0 number).
-    pub fn evict_distant(&mut self, top_line: u64, rows: u64) {
-        let cap = (rows.saturating_mul(8)).max(256) as usize;
+    /// `anchors` is each painted window's `(view, top_line)`.
+    pub fn evict_distant(&mut self, anchors: &[(ViewId, u64)], rows: u64) {
+        let cap = (rows.saturating_mul(8)).max(256) as usize * anchors.len().max(1);
         if self.entries.len() <= cap {
             return;
         }
-        let low = top_line.saturating_sub(rows.saturating_mul(3));
-        let high = top_line.saturating_add(rows.saturating_mul(4));
-        self.entries.retain(|line, _| (low..high).contains(line));
+        self.entries.retain(|(view, line), _| {
+            anchors.iter().any(|(anchor_view, top)| {
+                let low = top.saturating_sub(rows.saturating_mul(3));
+                let high = top.saturating_add(rows.saturating_mul(4));
+                anchor_view == view && (low..high).contains(line)
+            })
+        });
     }
 }
 
@@ -397,18 +406,27 @@ pub(crate) fn visible_range(offset: f32, line_h: f32, region_h: f32) -> std::ops
     first..last
 }
 
-/// Clip a content quad to `[0, bottom)` vertically. Quads riding an animation
-/// offset would otherwise bleed into the status bar (backgrounds and carets
-/// are drawn as quads, which no `TextBounds` clips).
-pub(crate) fn clip_quad(quad: Quad, bottom: f32) -> Option<Quad> {
-    let y0 = quad.pos[1].max(0.0);
+/// Clip a content quad to a window's text rect (GC-4). Quads riding an
+/// animation offset would otherwise bleed into a neighboring split or the
+/// status rows (backgrounds and carets are drawn as quads, which no
+/// `TextBounds` clips).
+pub(crate) fn clip_quad_rect(
+    quad: Quad,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+) -> Option<Quad> {
+    let x0 = quad.pos[0].max(left);
+    let x1 = (quad.pos[0] + quad.size[0]).min(right);
+    let y0 = quad.pos[1].max(top);
     let y1 = (quad.pos[1] + quad.size[1]).min(bottom);
-    if y1 <= y0 {
+    if x1 <= x0 || y1 <= y0 {
         return None;
     }
     Some(Quad {
-        pos: [quad.pos[0], y0],
-        size: [quad.size[0], y1 - y0],
+        pos: [x0, y0],
+        size: [x1 - x0, y1 - y0],
         color: quad.color,
     })
 }
@@ -427,6 +445,102 @@ pub(crate) fn clip_quad_h(quad: Quad, left: f32, right: f32) -> Option<Quad> {
         size: [x1 - x0, quad.size[1]],
         color: quad.color,
     })
+}
+
+// ── Layout windows (GC-4) ───────────────────────────────────────────────
+
+/// One layout window resolved to physical pixels: the paint target, click
+/// hit-test region, and wheel routing target all read this one struct so the
+/// three can never disagree about where a window is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct WinRect {
+    /// The layout window's id; `None` for the pre-layout fallback window.
+    pub id: Option<u64>,
+    pub view: ViewId,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Height of the text region: the full rect, minus one row for the
+    /// per-window status row in a real split (G3-6).
+    pub text_h: f32,
+    pub focused: bool,
+}
+
+/// Resolve the cached `Layout` to clamped pixel window rects — or, before the
+/// first `LayoutUpdate` (or a degenerate empty one), a single full-area
+/// window over `fallback` (the primary view), unchanged from pre-split
+/// painting. `layout_h` is the drawable height above the global status row;
+/// server rects are cells from the last size it was told, so a resize racing
+/// an in-flight `LayoutUpdate` can hand back rects past the current surface —
+/// clamp, never trust (the TUI's `clamp_to_frame`). Per-window status rows
+/// exist only in a real split (`windows.len() >= 2`): a never-split
+/// connection's viewport is stamped at full drawable height, so a solo
+/// status row would cover the last text line the server renders.
+pub(crate) fn layout_win_rects(
+    layout: Option<&Layout>,
+    fallback: Option<ViewId>,
+    m: CellMetrics,
+    width: f32,
+    layout_h: f32,
+) -> Vec<WinRect> {
+    let Some(layout) = layout.filter(|layout| !layout.windows.is_empty()) else {
+        return fallback.map_or_else(Vec::new, |view| {
+            vec![WinRect {
+                id: None,
+                view,
+                x: 0.0,
+                y: 0.0,
+                w: width,
+                h: layout_h,
+                text_h: layout_h,
+                focused: true,
+            }]
+        });
+    };
+    let split = layout.windows.len() >= 2;
+    layout
+        .windows
+        .iter()
+        .filter_map(|window| {
+            let x = (window.x as f32 * m.cell_w).min(width);
+            let y = (window.y as f32 * m.line_h).min(layout_h);
+            let w = (window.width as f32 * m.cell_w).min(width - x);
+            let h = (window.height as f32 * m.line_h).min(layout_h - y);
+            if w <= 0.0 || h <= 0.0 {
+                return None;
+            }
+            let text_h = if split { (h - m.line_h).max(0.0) } else { h };
+            Some(WinRect {
+                id: Some(window.id.0),
+                view: window.view,
+                x,
+                y,
+                w,
+                h,
+                text_h,
+                focused: window.view == layout.focused,
+            })
+        })
+        .collect()
+}
+
+/// The window whose rect contains pixel `(px, py)`, or `None` outside every
+/// window (e.g. the global status row). The whole rect counts, per-window
+/// status row included — hover wheel routing scrolls from anywhere over the
+/// window (G4-6); click translation then drops status-row hits itself.
+pub(crate) fn win_at(wins: &[WinRect], px: f32, py: f32) -> Option<&WinRect> {
+    wins.iter()
+        .find(|win| px >= win.x && px < win.x + win.w && py >= win.y && py < win.y + win.h)
+}
+
+/// Buffer identity for display (G5-3): the path's basename, or `[scratch]`
+/// for a pathless view — the TUI's per-window label policy, reused here for
+/// both the per-window status rows and the OS window title.
+pub(crate) fn basename_label(path: Option<&str>) -> &str {
+    path.and_then(|p| p.rsplit('/').next())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("[scratch]")
 }
 
 // ── Quad builders ───────────────────────────────────────────────────────
@@ -528,52 +642,81 @@ mod tests {
 
     // ── LineCache invalidation (§6: the wrong-line-invalidation bug class) ──
 
+    const V1: ViewId = ViewId(1);
+    const V2: ViewId = ViewId(2);
+
     #[test]
     fn cache_hits_only_on_an_identical_span_vector() {
         let mut cache: LineCache<u32> = LineCache::new();
-        cache.insert(5, vec![span("hello", 0)], 42);
-        assert_eq!(cache.get(5, &[span("hello", 0)]), Some(&42));
+        cache.insert(V1, 5, vec![span("hello", 0)], 42);
+        assert_eq!(cache.get(V1, 5, &[span("hello", 0)]), Some(&42));
         // Same text, different style id: a highlight change must reshape.
-        assert_eq!(cache.get(5, &[span("hello", 1)]), None);
+        assert_eq!(cache.get(V1, 5, &[span("hello", 1)]), None);
         // Different text on the same line.
-        assert_eq!(cache.get(5, &[span("hellp", 0)]), None);
+        assert_eq!(cache.get(V1, 5, &[span("hellp", 0)]), None);
         // Same content on a different line.
-        assert_eq!(cache.get(6, &[span("hello", 0)]), None);
+        assert_eq!(cache.get(V1, 6, &[span("hello", 0)]), None);
+        // Same line number in a different view (GC-4: split windows over
+        // different buffers reuse line numbers).
+        assert_eq!(cache.get(V2, 5, &[span("hello", 0)]), None);
+    }
+
+    #[test]
+    fn cache_keys_views_independently() {
+        let mut cache: LineCache<u32> = LineCache::new();
+        cache.insert(V1, 0, vec![span("one", 0)], 1);
+        cache.insert(V2, 0, vec![span("two", 0)], 2);
+        assert_eq!(cache.get(V1, 0, &[span("one", 0)]), Some(&1));
+        assert_eq!(cache.get(V2, 0, &[span("two", 0)]), Some(&2));
     }
 
     #[test]
     fn cache_survives_scroll_and_clear_empties_it() {
         let mut cache: LineCache<u32> = LineCache::new();
-        cache.insert(100, vec![span("x", 0)], 1);
+        cache.insert(V1, 100, vec![span("x", 0)], 1);
         // A scroll changes which lines are *read*, never entry validity.
-        assert_eq!(cache.get(100, &[span("x", 0)]), Some(&1));
+        assert_eq!(cache.get(V1, 100, &[span("x", 0)]), Some(&1));
         cache.clear();
-        assert_eq!(cache.get(100, &[span("x", 0)]), None);
+        assert_eq!(cache.get(V1, 100, &[span("x", 0)]), None);
     }
 
     #[test]
     fn eviction_keeps_the_viewport_neighborhood() {
         let mut cache: LineCache<u32> = LineCache::new();
         for line in 0..2000 {
-            cache.insert(line, vec![span("x", 0)], 0);
+            cache.insert(V1, line, vec![span("x", 0)], 0);
         }
         // 40 visible rows: the cap ((rows*8).max(256)) is exceeded, so only
         // the neighborhood [top - 3*rows, top + 4*rows) survives.
-        cache.evict_distant(1000, 40);
-        assert_eq!(cache.get(1000, &[span("x", 0)]), Some(&0));
-        assert_eq!(cache.get(880, &[span("x", 0)]), Some(&0));
-        assert_eq!(cache.get(500, &[span("x", 0)]), None);
-        assert_eq!(cache.get(1500, &[span("x", 0)]), None);
+        cache.evict_distant(&[(V1, 1000)], 40);
+        assert_eq!(cache.get(V1, 1000, &[span("x", 0)]), Some(&0));
+        assert_eq!(cache.get(V1, 880, &[span("x", 0)]), Some(&0));
+        assert_eq!(cache.get(V1, 500, &[span("x", 0)]), None);
+        assert_eq!(cache.get(V1, 1500, &[span("x", 0)]), None);
+    }
+
+    #[test]
+    fn eviction_drops_views_no_anchor_names() {
+        let mut cache: LineCache<u32> = LineCache::new();
+        for line in 0..600 {
+            cache.insert(V1, line, vec![span("x", 0)], 0);
+            cache.insert(V2, line, vec![span("x", 0)], 0);
+        }
+        // Only V1 is still on screen: V2's entries (its window closed) age
+        // out entirely once the cap trips.
+        cache.evict_distant(&[(V1, 0)], 40);
+        assert_eq!(cache.get(V1, 0, &[span("x", 0)]), Some(&0));
+        assert_eq!(cache.get(V2, 0, &[span("x", 0)]), None);
     }
 
     #[test]
     fn eviction_below_cap_is_a_no_op() {
         let mut cache: LineCache<u32> = LineCache::new();
         for line in 0..100 {
-            cache.insert(line, vec![span("x", 0)], 0);
+            cache.insert(V1, line, vec![span("x", 0)], 0);
         }
-        cache.evict_distant(5000, 10);
-        assert_eq!(cache.get(0, &[span("x", 0)]), Some(&0));
+        cache.evict_distant(&[(V1, 5000)], 10);
+        assert_eq!(cache.get(V1, 0, &[span("x", 0)]), Some(&0));
     }
 
     // ── animation-frame geometry (GC-2) ─────────────────────────────────
@@ -613,24 +756,148 @@ mod tests {
     }
 
     #[test]
-    fn clip_quad_trims_to_the_text_region() {
-        let quad = |y: f32, h: f32| Quad {
-            pos: [5.0, y],
-            size: [50.0, h],
+    fn clip_quad_rect_trims_to_the_window_text_rect() {
+        let quad = |x: f32, y: f32, w: f32, h: f32| Quad {
+            pos: [x, y],
+            size: [w, h],
             color: [0.0; 4],
         };
         // Fully inside: untouched.
-        let q = clip_quad(quad(100.0, 20.0), 2020.0).unwrap();
-        assert_eq!((q.pos[1], q.size[1]), (100.0, 20.0));
-        // Straddling the top edge: trimmed to start at 0.
-        let q = clip_quad(quad(-8.0, 20.0), 2020.0).unwrap();
-        assert_eq!((q.pos[1], q.size[1]), (0.0, 12.0));
-        // Straddling the status bar: trimmed to end at it.
-        let q = clip_quad(quad(2010.0, 20.0), 2020.0).unwrap();
+        let q = clip_quad_rect(quad(105.0, 100.0, 50.0, 20.0), 100.0, 0.0, 300.0, 2020.0).unwrap();
+        assert_eq!((q.pos, q.size), ([105.0, 100.0], [50.0, 20.0]));
+        // Straddling the window's top edge (a line sliding in mid-animation):
+        // trimmed to start at the window top, not the screen top.
+        let q = clip_quad_rect(quad(105.0, 92.0, 50.0, 20.0), 100.0, 100.0, 300.0, 2020.0).unwrap();
+        assert_eq!((q.pos[1], q.size[1]), (100.0, 12.0));
+        // Straddling the window's bottom (its status row): trimmed to end at it.
+        let q = clip_quad_rect(quad(105.0, 2010.0, 50.0, 20.0), 100.0, 0.0, 300.0, 2020.0).unwrap();
         assert_eq!((q.pos[1], q.size[1]), (2010.0, 10.0));
-        // Entirely outside either edge: dropped.
-        assert!(clip_quad(quad(-30.0, 20.0), 2020.0).is_none());
-        assert!(clip_quad(quad(2020.0, 20.0), 2020.0).is_none());
+        // Straddling a vertical-split boundary: trimmed horizontally too.
+        let q = clip_quad_rect(quad(280.0, 100.0, 50.0, 20.0), 100.0, 0.0, 300.0, 2020.0).unwrap();
+        assert_eq!((q.pos[0], q.size[0]), (280.0, 20.0));
+        // Entirely outside any edge: dropped.
+        assert!(
+            clip_quad_rect(quad(105.0, 2020.0, 50.0, 20.0), 100.0, 0.0, 300.0, 2020.0).is_none()
+        );
+        assert!(
+            clip_quad_rect(quad(310.0, 100.0, 50.0, 20.0), 100.0, 0.0, 300.0, 2020.0).is_none()
+        );
+        assert!(clip_quad_rect(quad(10.0, 100.0, 50.0, 20.0), 100.0, 0.0, 300.0, 2020.0).is_none());
+    }
+
+    // ── Layout window rects and hit-testing (GC-4) ──────────────────────
+
+    use iota_protocol::{Window, WindowId};
+
+    const M: CellMetrics = CellMetrics {
+        cell_w: 10.0,
+        line_h: 20.0,
+    };
+
+    fn layout(windows: Vec<Window>, focused: ViewId) -> Layout {
+        Layout { windows, focused }
+    }
+
+    fn window(id: u64, view: ViewId, x: u32, y: u32, width: u32, height: u32) -> Window {
+        Window {
+            id: WindowId(id),
+            view,
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn win_rects_map_cells_to_pixels_with_split_status_rows() {
+        // Two stacked windows in a 100×51-cell grid (1000×1020 px of layout
+        // area): a real split, so each loses one row to its status row.
+        let l = layout(
+            vec![window(1, V1, 0, 0, 100, 25), window(2, V2, 0, 25, 100, 26)],
+            V2,
+        );
+        let wins = layout_win_rects(Some(&l), Some(V1), M, 1000.0, 1020.0);
+        assert_eq!(wins.len(), 2);
+        assert_eq!(
+            (wins[0].x, wins[0].y, wins[0].w, wins[0].h),
+            (0.0, 0.0, 1000.0, 500.0)
+        );
+        assert_eq!(wins[0].text_h, 480.0);
+        assert!(!wins[0].focused);
+        assert_eq!(
+            (wins[1].y, wins[1].h, wins[1].text_h),
+            (500.0, 520.0, 500.0)
+        );
+        assert!(wins[1].focused);
+    }
+
+    #[test]
+    fn solo_window_keeps_its_full_rect_for_text() {
+        // One window: no per-window status row (G3-6 — the server stamped
+        // this connection's viewport at full drawable height).
+        let l = layout(vec![window(1, V1, 0, 0, 100, 51)], V1);
+        let wins = layout_win_rects(Some(&l), Some(V1), M, 1000.0, 1020.0);
+        assert_eq!(wins.len(), 1);
+        assert_eq!(wins[0].text_h, wins[0].h);
+        assert!(wins[0].focused);
+    }
+
+    #[test]
+    fn no_layout_falls_back_to_one_full_area_window() {
+        let wins = layout_win_rects(None, Some(V1), M, 1000.0, 1020.0);
+        assert_eq!(wins.len(), 1);
+        assert_eq!(
+            (wins[0].x, wins[0].y, wins[0].w, wins[0].h, wins[0].text_h),
+            (0.0, 0.0, 1000.0, 1020.0, 1020.0)
+        );
+        assert_eq!(wins[0].id, None);
+        assert!(wins[0].focused);
+        // No fallback view either (pre-handshake): nothing to paint.
+        assert!(layout_win_rects(None, None, M, 1000.0, 1020.0).is_empty());
+    }
+
+    #[test]
+    fn oversized_rects_clamp_and_offscreen_windows_drop() {
+        // A resize raced the layout: the server's rects outrun the surface.
+        let l = layout(
+            vec![
+                window(1, V1, 0, 0, 200, 100),
+                window(2, V2, 0, 100, 200, 100),
+            ],
+            V1,
+        );
+        let wins = layout_win_rects(Some(&l), Some(V1), M, 1000.0, 1020.0);
+        // The first clamps to the drawable area; the second lies entirely
+        // below it and drops.
+        assert_eq!(wins.len(), 1);
+        assert_eq!((wins[0].w, wins[0].h), (1000.0, 1020.0));
+    }
+
+    #[test]
+    fn win_at_picks_the_window_under_the_pointer() {
+        let l = layout(
+            vec![window(1, V1, 0, 0, 100, 25), window(2, V2, 0, 25, 100, 26)],
+            V1,
+        );
+        let wins = layout_win_rects(Some(&l), Some(V1), M, 1000.0, 1020.0);
+        assert_eq!(win_at(&wins, 50.0, 50.0).map(|w| w.view), Some(V1));
+        assert_eq!(win_at(&wins, 50.0, 600.0).map(|w| w.view), Some(V2));
+        // The first window's status row still belongs to it (hover wheel
+        // routing scrolls from anywhere over the window, G4-6).
+        assert_eq!(win_at(&wins, 50.0, 490.0).map(|w| w.view), Some(V1));
+        // Outside every window: the global status row's territory.
+        assert!(win_at(&wins, 50.0, 1021.0).is_none());
+        assert!(win_at(&wins, 1001.0, 50.0).is_none());
+    }
+
+    #[test]
+    fn basename_label_is_the_path_basename_or_scratch() {
+        assert_eq!(basename_label(Some("/tmp/example.txt")), "example.txt");
+        assert_eq!(basename_label(Some("relative/name.lua")), "name.lua");
+        assert_eq!(basename_label(Some("no_slashes.rs")), "no_slashes.rs");
+        assert_eq!(basename_label(Some("trailing/")), "[scratch]");
+        assert_eq!(basename_label(None), "[scratch]");
     }
 
     // ── byte/char column conversion (pure halves of the glyph walk) ─────

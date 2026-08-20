@@ -28,14 +28,14 @@ mod paint;
 mod prompt;
 mod stats;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iota_client::{Client, ClientError};
 use iota_protocol::{
     ClientResponse, CursorShape, FromServer, KeyEvent, Modifiers, Rgb, ServerNotification,
-    ServerRequest, Style, StyleId, StyledSpan,
+    ServerRequest, Style, StyleId, StyledSpan, ViewId,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -73,6 +73,15 @@ const PROMPT_BORDER: Rgb = Rgb {
     r: 0x6A,
     g: 0x74,
     b: 0x88,
+};
+
+/// The focused window's per-window status row in a split (GC-4) — the GUI's
+/// analog of the TUI's reversed video: clearly set off from the unfocused
+/// rows, which reuse [`STATUS_BG`].
+const WIN_STATUS_FOCUSED_BG: Rgb = Rgb {
+    r: 0x4C,
+    g: 0x6A,
+    b: 0x92,
 };
 
 /// Client-local presentation knobs (GU-10): flags/env in v1, never editor
@@ -172,17 +181,20 @@ pub fn run(client: &mut Client, options: Options) -> Result<(), GuiError> {
         gfx: None,
         line_cache: LineCache::new(),
         status_cache: None,
+        label_cache: HashMap::new(),
         known_styles: HashSet::new(),
         modifiers: Modifiers::NONE,
         cursor_px: None,
         scroll_accum: 0.0,
+        wheel_view: None,
         preedit: None,
         preedit_shaped: None,
         prompts: VecDeque::new(),
         ime_rect: None,
         last_message: String::new(),
         message_shown: None,
-        scroll_anim: ScrollAnim::new(),
+        last_title: String::from("iota"),
+        scroll_anims: HashMap::new(),
         last_frame: None,
         focused: true,
         blink_epoch: Instant::now(),
@@ -251,6 +263,9 @@ struct App<'a> {
     line_cache: LineCache<glyphon::Buffer>,
     /// The shaped status-bar line, keyed by its text.
     status_cache: Option<(String, glyphon::Buffer)>,
+    /// Shaped per-window status labels (GC-4), keyed by layout window id,
+    /// each holding the label text it was shaped from.
+    label_cache: HashMap<u64, (String, glyphon::Buffer)>,
     /// Every style id the server has announced — distinguishes a palette
     /// *redefinition* (must clear the shaped cache: colors bake in at shape
     /// time) from the ordinary new-id extension (invalidates nothing).
@@ -260,6 +275,9 @@ struct App<'a> {
     /// separately).
     cursor_px: Option<(f64, f64)>,
     scroll_accum: f32,
+    /// The view the wheel accumulator belongs to (G4-6): a hover move to a
+    /// different window forfeits the fractional carry.
+    wheel_view: Option<ViewId>,
     preedit: Option<Preedit>,
     preedit_shaped: Option<PreeditShaped>,
     /// Intercepted `Prompt` requests awaiting the user (GU-12): FIFO, the
@@ -270,9 +288,14 @@ struct App<'a> {
     ime_rect: Option<(i32, i32, u32, u32)>,
     last_message: String,
     message_shown: Option<Instant>,
-    /// Smooth-scroll interpolator (GC-2); fed by `top_line` movement observed
-    /// across applied server messages, ticked once per painted frame.
-    scroll_anim: ScrollAnim,
+    /// The OS window title last set (GC-4, G5-3): the focused view's
+    /// basename — deduplicated, `set_title` is the expensive call.
+    last_title: String,
+    /// Smooth-scroll interpolators (GC-2), per view since GC-4; fed by
+    /// `top_line` movement observed across applied server messages, ticked
+    /// once per painted frame. Keyed by view, not window: two windows
+    /// showing one view share a `top_line`, so they share an offset.
+    scroll_anims: HashMap<ViewId, ScrollAnim>,
     /// When the previous animation frame painted — the dt clock. `None`
     /// outside animation so the first frame after idle ticks with dt 0.
     last_frame: Option<Instant>,
@@ -297,10 +320,11 @@ fn ensure_shaped(
     cache: &mut LineCache<glyphon::Buffer>,
     gfx: &mut Gfx,
     client: &Client,
+    view: ViewId,
     line: u64,
     spans: &[StyledSpan],
 ) {
-    if cache.get(line, spans).is_none() {
+    if cache.get(view, line, spans).is_none() {
         let buffer = paint::shape_line(
             &mut gfx.font_system,
             gfx.family.as_deref(),
@@ -309,28 +333,33 @@ fn ensure_shaped(
             spans,
             |id| client.style(id),
         );
-        cache.insert(line, spans.to_vec(), buffer);
+        cache.insert(view, line, spans.to_vec(), buffer);
     }
 }
 
 /// Background and decoration quads for one shaped line's spans — the style
 /// lookup is a parameter so document lines resolve through the server's
 /// palette and a composition-spliced line through its own side table (GC-3).
+/// `origin` is the line's pixel position: its x shifts buffer-relative
+/// extents to the window's origin (GC-4); the prompt path passes x 0 and
+/// offsets later, after its own scroll.
 fn line_span_quads(
     spans: &[StyledSpan],
     style_of: impl Fn(StyleId) -> Style,
     buffer: &glyphon::Buffer,
-    y: f32,
+    origin: (f32, f32),
     line_h: f32,
     under: &mut Vec<gfx::Quad>,
     over: &mut Vec<gfx::Quad>,
 ) {
+    let (x_off, y) = origin;
     let mut byte = 0usize;
     for span in spans {
         let len = span.text.len();
         let style = style_of(span.style);
         if style.bg.is_some() || style.underline.is_some() || style.strikethrough {
             let (x0, x1) = paint::span_extent(buffer, byte, len);
+            let (x0, x1) = (x0 + x_off, x1 + x_off);
             if let Some(bg) = style.bg {
                 under.push(paint::solid(x0, y, x1 - x0, line_h, bg));
             }
@@ -396,9 +425,29 @@ impl App<'_> {
                 .is_some_and(|style| style.blink)
     }
 
-    /// Click-to-caret (G4-4): pixel → (text row, char column) through the
-    /// clicked line's shaped layout (GU-4), then the wire's `Mouse` message.
-    /// Clicks on the status bar are ignored; a row past the buffer's cached
+    /// The layout's window rects in pixels — paint, click, and wheel all
+    /// resolve windows through this one call (GC-4), so the three can never
+    /// disagree. Empty before the first view exists.
+    fn win_rects(&self) -> Vec<paint::WinRect> {
+        let Some(gfx) = self.gfx.as_ref() else {
+            return Vec::new();
+        };
+        let m = gfx.metrics;
+        let height = gfx.config.height as f32;
+        paint::layout_win_rects(
+            self.client.layout(),
+            self.client.primary_view().map(|(id, _)| id),
+            m,
+            gfx.config.width as f32,
+            m.text_rows(height) as f32 * m.line_h,
+        )
+    }
+
+    /// Click-to-caret (G4-4), across splits since GC-4: pixel → window →
+    /// (text row, char column) through the clicked line's shaped layout
+    /// (GU-4), then the wire's `Mouse` message naming the clicked window's
+    /// view — focus-follows-click stays server-side Lua policy. Clicks on
+    /// any status row are swallowed (G3-6); a row past the buffer's cached
     /// end sends column 0 (TUI parity — the server clamps).
     fn click(&mut self, event_loop: &ActiveEventLoop) {
         // Modal prompt: document clicks are ignored (GC-3). Composition:
@@ -410,30 +459,35 @@ impl App<'_> {
         let Some((px, py)) = self.cursor_px else {
             return;
         };
+        let wins = self.win_rects();
+        let Some(win) = paint::win_at(&wins, px as f32, py as f32).copied() else {
+            return;
+        };
+        let rel_y = py as f32 - win.y;
+        if rel_y >= win.text_h {
+            return;
+        }
         let Some(gfx) = self.gfx.as_mut() else { return };
         let client: &Client = self.client;
         let cache = &mut self.line_cache;
-        let Some((view_id, view)) = client.primary_view() else {
+        let Some(view) = client.view(win.view) else {
             return;
         };
-        let m = gfx.metrics;
-        let row = (py as f32 / m.line_h) as u64;
-        if row >= m.text_rows(gfx.config.height as f32) {
-            return;
-        }
+        let row = (rel_y / gfx.metrics.line_h) as u64;
         let line = view.top_line + row;
+        let x_rel = px as f32 - win.x;
         let col = match view.lines.get(&line) {
             Some(spans) => {
-                ensure_shaped(cache, gfx, client, line, spans);
+                ensure_shaped(cache, gfx, client, win.view, line, spans);
                 cache
-                    .get(line, spans)
-                    .map(|buffer| paint::char_column_at_x(buffer, &view.line_text(line), px as f32))
+                    .get(win.view, line, spans)
+                    .map(|buffer| paint::char_column_at_x(buffer, &view.line_text(line), x_rel))
                     .unwrap_or(0)
             }
             None => 0,
         };
         let result = client.click(
-            view_id,
+            win.view,
             u32::try_from(row).unwrap_or(u32::MAX),
             u32::try_from(col).unwrap_or(u32::MAX),
         );
@@ -442,20 +496,37 @@ impl App<'_> {
 
     /// Wheel scroll: accumulate fractional deltas, move the viewport by whole
     /// lines (GU-2: smooth scrolling is client animation over line-quantized
-    /// states — the animation itself is GC-2).
+    /// states). Hover-routed since GC-4 (G4-6): the wheel scrolls the window
+    /// under the pointer, using that window's own `top_line` — falling back
+    /// to the focused view when no layout is cached or the pointer sits
+    /// outside every window. Focus never changes (hover ≠ click).
     fn wheel(&mut self, event_loop: &ActiveEventLoop, delta: MouseScrollDelta) {
         let Some(gfx) = self.gfx.as_ref() else { return };
+        let line_h = gfx.metrics.line_h;
+        let wins = self.win_rects();
+        let hovered = self
+            .cursor_px
+            .and_then(|(px, py)| paint::win_at(&wins, px as f32, py as f32))
+            .map(|win| win.view);
+        let Some(target) = hovered.or_else(|| self.client.primary_view().map(|(id, _)| id)) else {
+            return;
+        };
+        // The fractional carry belongs to the window that accumulated it.
+        if self.wheel_view != Some(target) {
+            self.scroll_accum = 0.0;
+            self.wheel_view = Some(target);
+        }
         let lines = match delta {
             MouseScrollDelta::LineDelta(_, y) => -y,
-            MouseScrollDelta::PixelDelta(pos) => -(pos.y as f32) / gfx.metrics.line_h,
+            MouseScrollDelta::PixelDelta(pos) => -(pos.y as f32) / line_h,
         };
         self.scroll_accum += lines;
         let whole = self.scroll_accum.trunc();
         if whole != 0.0 {
             self.scroll_accum -= whole;
-            if let Some((view_id, view)) = self.client.primary_view() {
+            if let Some(view) = self.client.view(target) {
                 let top = view.top_line.saturating_add_signed(whole as i64);
-                let result = self.client.viewport_moved(view_id, top);
+                let result = self.client.viewport_moved(target, top);
                 self.check_send(event_loop, result);
             }
         }
@@ -514,10 +585,26 @@ impl App<'_> {
                 .extend(update.entries.iter().map(|(id, _)| *id));
         }
 
-        let before = self
-            .client
-            .primary_view()
-            .map(|(id, view)| (id, view.top_line));
+        // Scroll interpolation (GC-2, per view since GC-4): snapshot every
+        // layout-visible view's `top_line` before applying, diff after — any
+        // movement (delta scroll, snapshot re-sync, a mirror's scroll, in any
+        // window) feeds that view's interpolator through this one
+        // observation point. Rows come from the view's window (the anim's
+        // snap threshold and clamp bound); a view in two windows takes the
+        // larger.
+        let mut before: HashMap<ViewId, (u64, u64)> = HashMap::new();
+        if self.options.animate
+            && let Some(gfx) = self.gfx.as_ref()
+        {
+            let line_h = gfx.metrics.line_h;
+            for win in self.win_rects() {
+                if let Some(view) = self.client.view(win.view) {
+                    let rows = (win.text_h / line_h) as u64;
+                    let entry = before.entry(win.view).or_insert((view.top_line, 0));
+                    entry.1 = entry.1.max(rows);
+                }
+            }
+        }
 
         if let Err(err) = self.client.apply_message(message) {
             self.check_send(event_loop, Err(err));
@@ -531,31 +618,50 @@ impl App<'_> {
         // under a live composition; the spliced shape rebuilds at next paint.
         self.preedit_shaped = None;
 
-        // Scroll interpolation (GC-2): any `top_line` movement of the primary
-        // view — delta scroll, snapshot re-sync, a mirror's scroll — feeds the
-        // animation through this one observation point.
         if self.options.animate
-            && let (Some((id0, top0)), Some((id1, top1))) = (
-                before,
-                self.client
-                    .primary_view()
-                    .map(|(id, view)| (id, view.top_line)),
-            )
-            && id0 == id1
-            && top0 != top1
             && let Some(gfx) = self.gfx.as_ref()
         {
-            let delta = (i128::from(top1) - i128::from(top0))
-                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
-            let was_active = self.scroll_anim.active();
-            self.scroll_anim.scrolled(
-                delta,
-                gfx.metrics.line_h,
-                gfx.metrics.text_rows(gfx.config.height as f32),
-            );
-            if !was_active {
+            let line_h = gfx.metrics.line_h;
+            let was_active = self.scroll_anims.values().any(ScrollAnim::active);
+            for (view_id, (top0, rows)) in &before {
+                let Some(view) = self.client.view(*view_id) else {
+                    continue;
+                };
+                if view.top_line != *top0 {
+                    let delta = (i128::from(view.top_line) - i128::from(*top0))
+                        .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                        as i64;
+                    self.scroll_anims
+                        .entry(*view_id)
+                        .or_insert_with(ScrollAnim::new)
+                        .scrolled(delta, line_h, *rows);
+                }
+            }
+            // Views that left the layout (window closed, view replaced) drop
+            // their interpolator — and a view *new* to the layout starts at
+            // rest (no before entry), so fresh splits never slide in stale.
+            let live: HashSet<ViewId> = self.win_rects().iter().map(|win| win.view).collect();
+            self.scroll_anims.retain(|view, _| live.contains(view));
+            if !was_active && self.scroll_anims.values().any(ScrollAnim::active) {
                 self.last_frame = None;
             }
+        }
+
+        // Window title (GC-4, G5-3): the focused view's basename, deduped —
+        // `set_title` is the expensive call, the derivation is a compare.
+        let title = format!(
+            "{} — iota",
+            paint::basename_label(
+                self.client
+                    .primary_view()
+                    .and_then(|(_, view)| view.path.as_deref()),
+            )
+        );
+        if title != self.last_title
+            && let Some(window) = &self.window
+        {
+            window.set_title(&title);
+            self.last_title = title;
         }
 
         // Blink phase (GU-11): the caret is solid right after it moves.
@@ -584,42 +690,97 @@ impl App<'_> {
         };
         let client: &Client = self.client;
         let cache = &mut self.line_cache;
-        let Some((view_id, view)) = client.primary_view() else {
-            return Ok(());
-        };
 
-        // The animation clock (GC-2): tick the interpolator by the time since
-        // the previous frame, clamped so a stall slows the animation instead
-        // of teleporting it; the first frame after idle ticks with dt 0.
+        // The animation clock (GC-2): tick every live interpolator by the
+        // time since the previous frame, clamped so a stall slows the
+        // animation instead of teleporting it; the first frame after idle
+        // ticks with dt 0.
         let frame_start = Instant::now();
         let dt = self.last_frame.map_or(Duration::ZERO, |prev| {
             (frame_start - prev).min(anim::MAX_FRAME_DT)
         });
-        let animating = self.scroll_anim.tick(dt);
+        let mut animating = false;
+        for anim in self.scroll_anims.values_mut() {
+            animating |= anim.tick(dt);
+        }
         self.last_frame = animating.then_some(frame_start);
-        let offset = self.scroll_anim.offset();
 
         let width = gfx.config.width as f32;
         let height = gfx.config.height as f32;
         let m = gfx.metrics;
         let rows = m.text_rows(height);
         let status_y = rows as f32 * m.line_h;
-        let top = view.top_line;
+
+        // The layout's windows in pixels (GC-4) — one full-area window until
+        // the first `LayoutUpdate`. Nothing to paint before the first view.
+        let wins = paint::layout_win_rects(
+            client.layout(),
+            client.primary_view().map(|(id, _)| id),
+            m,
+            width,
+            status_y,
+        );
+        if wins.is_empty() {
+            return Ok(());
+        }
+        let offsets: Vec<f32> = wins
+            .iter()
+            .map(|win| {
+                self.scroll_anims
+                    .get(&win.view)
+                    .map_or(0.0, ScrollAnim::offset)
+            })
+            .collect();
 
         // Pass 1: shape everything this frame needs (mutates the caches).
-        // Mid-animation the row range extends past the grid edges; lines that
-        // scrolled out a frame ago are still in the sparse cache, and a
+        // Mid-animation a window's row range extends past its edges; lines
+        // that scrolled out a frame ago are still in the sparse cache, and a
         // genuinely absent line paints as background while passing through.
-        let mut visible: Vec<(u64, f32)> = Vec::new();
-        for i in paint::visible_range(offset, m.line_h, status_y) {
-            let Some(line) = top.checked_add_signed(i) else {
+        let mut visible: Vec<Vec<(u64, f32)>> = Vec::with_capacity(wins.len());
+        for (win, offset) in wins.iter().zip(&offsets) {
+            let mut win_visible: Vec<(u64, f32)> = Vec::new();
+            if let Some(view) = client.view(win.view) {
+                for i in paint::visible_range(*offset, m.line_h, win.text_h) {
+                    let Some(line) = view.top_line.checked_add_signed(i) else {
+                        continue;
+                    };
+                    if let Some(spans) = view.lines.get(&line) {
+                        ensure_shaped(cache, gfx, client, win.view, line, spans);
+                        win_visible.push((line, win.y + i as f32 * m.line_h + offset));
+                    }
+                }
+            }
+            visible.push(win_visible);
+        }
+        // Per-window status labels (GC-4, G3-6): only real splits carry
+        // them; reshaped when the label text changes, dropped with the
+        // window.
+        for win in &wins {
+            let (Some(win_id), Some(view)) = (win.id, client.view(win.view)) else {
                 continue;
             };
-            if let Some(spans) = view.lines.get(&line) {
-                ensure_shaped(cache, gfx, client, line, spans);
-                visible.push((line, i as f32 * m.line_h + offset));
+            if win.text_h >= win.h {
+                continue;
+            }
+            let label = paint::basename_label(view.path.as_deref());
+            if self
+                .label_cache
+                .get(&win_id)
+                .is_none_or(|(cached, _)| cached != label)
+            {
+                let buffer = paint::shape_plain(
+                    &mut gfx.font_system,
+                    gfx.family.as_deref(),
+                    gfx.font_size,
+                    m.line_h,
+                    label,
+                    gfx::DEFAULT_FG,
+                );
+                self.label_cache.insert(win_id, (label.to_owned(), buffer));
             }
         }
+        let live_ids: HashSet<u64> = wins.iter().filter_map(|win| win.id).collect();
+        self.label_cache.retain(|id, _| live_ids.contains(id));
         // The status bar shows `message` when set (errors), else `status` —
         // the TUI's policy, reshaped only when the text changes.
         let status_text = if client.message().is_empty() {
@@ -649,6 +810,7 @@ impl App<'_> {
         // the composition targets the prompt input instead (below).
         if self.prompts.is_empty()
             && let Some(preedit) = &self.preedit
+            && let Some((_, view)) = client.primary_view()
             && let Some(cursor) = view.primary_cursor()
             && self
                 .preedit_shaped
@@ -767,47 +929,15 @@ impl App<'_> {
         let mut under: Vec<gfx::Quad> = Vec::new();
         let mut over: Vec<gfx::Quad> = Vec::new();
 
-        for (line, y) in &visible {
-            // The composition line's quads come from the spliced spans and
-            // their side table (GC-3) — including the preedit backdrop and
-            // underline, which are just span styling there.
-            if let Some((shaped, _)) = comp
-                && shaped.line == *line
-            {
-                line_span_quads(
-                    &shaped.spliced.spans,
-                    |id| shaped.spliced.style(id),
-                    &shaped.buffer,
-                    *y,
-                    m.line_h,
-                    &mut under,
-                    &mut over,
-                );
-                continue;
-            }
-            let Some(spans) = view.lines.get(line) else {
-                continue;
-            };
-            let Some(buffer) = cache.get(*line, spans) else {
-                continue;
-            };
-            line_span_quads(
-                spans,
-                |id| client.style(id),
-                buffer,
-                *y,
-                m.line_h,
-                &mut under,
-                &mut over,
-            );
-        }
-
         // Carets (P4-25): shape from the server's per-view `CursorStyle`,
         // position through the shaped layout. Block paints under the glyphs
         // (legibility), bar/underline over. Blink (GU-11) skips the caret
-        // quads in the hidden phase; an unfocused window pauses blink and
-        // halves the caret alpha instead.
-        let cursor_style = client.cursor_style(view_id);
+        // quads in the hidden phase; an unfocused OS window pauses blink and
+        // halves the caret alpha instead. Only the layout-focused window
+        // paints carets at all (G3-6, GC-4).
+        let cursor_style = client
+            .primary_view()
+            .and_then(|(id, _)| client.cursor_style(id));
         let shape = cursor_style.map_or(CursorShape::Block, |style| style.shape);
         let blink = self.options.animate && self.focused && cursor_style.is_some_and(|s| s.blink);
         let blink_elapsed = self.blink_epoch.elapsed();
@@ -819,106 +949,183 @@ impl App<'_> {
         // A block caret hides its glyph (light block, light glyph), so the
         // covered cluster is repainted in the background color on top — the
         // terminal's reverse-video cursor, done with paint.
-        let mut caret_overlays: Vec<(f32, f32, glyphon::Buffer)> = Vec::new();
-        for cursor in &view.cursors {
-            // Signed row: mid-animation a caret can sit on a line above the
-            // viewport top, partially visible at the edge.
-            let row = i128::from(cursor.line) - i128::from(top);
-            let y = row as f32 * m.line_h + offset;
-            if y + m.line_h <= 0.0 || y >= status_y {
+        let mut caret_overlays: Vec<(f32, f32, glyphon::Buffer, glyphon::TextBounds)> = Vec::new();
+
+        for (wi, win) in wins.iter().enumerate() {
+            let Some(view) = client.view(win.view) else {
                 continue;
-            }
-            let text = view.line_text(cursor.line);
-            // Composition line (GC-3): positions resolve through the spliced
-            // layout. The primary caret *is* the composition caret — a solid
-            // bar at the preedit cursor, shape and blink suppressed; block
-            // cluster overlays are skipped (the spliced text is not the
-            // document text). Secondary carets shift past the splice point.
-            if let Some((shaped, preedit)) = comp
-                && cursor.line == shaped.line
-            {
-                let (byte, caret_shown) = if cursor.primary {
-                    match paint::preedit_caret_byte(&shaped.spliced, &preedit.text, preedit.cursor)
-                    {
-                        Some(byte) => (byte, true),
-                        None => (shaped.spliced.preedit_start, false),
-                    }
-                } else {
-                    let byte = paint::byte_of_char_column(&text, cursor.column);
-                    (shaped.spliced.map_byte(byte), caret_visible)
-                };
-                let x = paint::x_of_byte(&shaped.buffer, byte);
-                let advance = paint::advance_at_byte(&shaped.buffer, byte).unwrap_or(m.cell_w);
-                if cursor.primary {
-                    primary_caret = Some((x, y, advance));
-                    if caret_shown {
-                        over.push(paint::caret_quad(
-                            CursorShape::Bar,
-                            x,
-                            y,
-                            advance,
-                            m.line_h,
-                            0.9,
-                        ));
-                    }
-                } else if caret_shown {
-                    let alpha = if self.focused { 0.5 } else { 0.25 };
-                    over.push(paint::caret_quad(shape, x, y, advance, m.line_h, alpha));
-                }
-                continue;
-            }
-            let byte = paint::byte_of_char_column(&text, cursor.column);
-            let (x, advance, cluster) = match view
-                .lines
-                .get(&cursor.line)
-                .and_then(|s| cache.get(cursor.line, s))
-            {
-                Some(buffer) => (
-                    paint::x_of_byte(buffer, byte),
-                    paint::advance_at_byte(buffer, byte).unwrap_or(m.cell_w),
-                    paint::cluster_at_byte(buffer, byte),
-                ),
-                None => (cursor.column as f32 * m.cell_w, m.cell_w, None),
             };
-            if cursor.primary {
-                primary_caret = Some((x, y, advance));
+            let offset = offsets[wi];
+            let win_right = win.x + win.w;
+            let text_bottom = win.y + win.text_h;
+            let mut w_under: Vec<gfx::Quad> = Vec::new();
+            let mut w_over: Vec<gfx::Quad> = Vec::new();
+
+            for (line, y) in &visible[wi] {
+                // The composition line's quads come from the spliced spans
+                // and their side table (GC-3) — including the preedit
+                // backdrop and underline, which are just span styling there.
+                if win.focused
+                    && let Some((shaped, _)) = comp
+                    && shaped.line == *line
+                {
+                    line_span_quads(
+                        &shaped.spliced.spans,
+                        |id| shaped.spliced.style(id),
+                        &shaped.buffer,
+                        (win.x, *y),
+                        m.line_h,
+                        &mut w_under,
+                        &mut w_over,
+                    );
+                    continue;
+                }
+                let Some(spans) = view.lines.get(line) else {
+                    continue;
+                };
+                let Some(buffer) = cache.get(win.view, *line, spans) else {
+                    continue;
+                };
+                line_span_quads(
+                    spans,
+                    |id| client.style(id),
+                    buffer,
+                    (win.x, *y),
+                    m.line_h,
+                    &mut w_under,
+                    &mut w_over,
+                );
             }
-            if !caret_visible {
-                continue;
-            }
-            let alpha = if cursor.primary { 0.9 } else { 0.5 };
-            let alpha = if self.focused { alpha } else { alpha * 0.5 };
-            let quad = paint::caret_quad(shape, x, y, advance, m.line_h, alpha);
-            match shape {
-                CursorShape::Block => {
-                    under.push(quad);
-                    if let Some((start, end)) = cluster {
-                        let overlay = paint::shape_plain(
-                            &mut gfx.font_system,
-                            gfx.family.as_deref(),
-                            gfx.font_size,
-                            m.line_h,
-                            &text[start..end],
-                            gfx::BG_SRGB,
-                        );
-                        caret_overlays.push((x, y, overlay));
+
+            if win.focused {
+                for cursor in &view.cursors {
+                    // Signed row: mid-animation a caret can sit on a line
+                    // above the viewport top, partially visible at the edge.
+                    let row = i128::from(cursor.line) - i128::from(view.top_line);
+                    let y = win.y + row as f32 * m.line_h + offset;
+                    if y + m.line_h <= win.y || y >= text_bottom {
+                        continue;
+                    }
+                    let text = view.line_text(cursor.line);
+                    // Composition line (GC-3): positions resolve through the
+                    // spliced layout. The primary caret *is* the composition
+                    // caret — a solid bar at the preedit cursor, shape and
+                    // blink suppressed; block cluster overlays are skipped
+                    // (the spliced text is not the document text). Secondary
+                    // carets shift past the splice point.
+                    if let Some((shaped, preedit)) = comp
+                        && cursor.line == shaped.line
+                    {
+                        let (byte, caret_shown) = if cursor.primary {
+                            match paint::preedit_caret_byte(
+                                &shaped.spliced,
+                                &preedit.text,
+                                preedit.cursor,
+                            ) {
+                                Some(byte) => (byte, true),
+                                None => (shaped.spliced.preedit_start, false),
+                            }
+                        } else {
+                            let byte = paint::byte_of_char_column(&text, cursor.column);
+                            (shaped.spliced.map_byte(byte), caret_visible)
+                        };
+                        let x = win.x + paint::x_of_byte(&shaped.buffer, byte);
+                        let advance =
+                            paint::advance_at_byte(&shaped.buffer, byte).unwrap_or(m.cell_w);
+                        if cursor.primary {
+                            primary_caret = Some((x, y, advance));
+                            if caret_shown {
+                                w_over.push(paint::caret_quad(
+                                    CursorShape::Bar,
+                                    x,
+                                    y,
+                                    advance,
+                                    m.line_h,
+                                    0.9,
+                                ));
+                            }
+                        } else if caret_shown {
+                            let alpha = if self.focused { 0.5 } else { 0.25 };
+                            w_over.push(paint::caret_quad(shape, x, y, advance, m.line_h, alpha));
+                        }
+                        continue;
+                    }
+                    let byte = paint::byte_of_char_column(&text, cursor.column);
+                    let (x, advance, cluster) = match view
+                        .lines
+                        .get(&cursor.line)
+                        .and_then(|s| cache.get(win.view, cursor.line, s))
+                    {
+                        Some(buffer) => (
+                            win.x + paint::x_of_byte(buffer, byte),
+                            paint::advance_at_byte(buffer, byte).unwrap_or(m.cell_w),
+                            paint::cluster_at_byte(buffer, byte),
+                        ),
+                        None => (win.x + cursor.column as f32 * m.cell_w, m.cell_w, None),
+                    };
+                    if cursor.primary {
+                        primary_caret = Some((x, y, advance));
+                    }
+                    if !caret_visible {
+                        continue;
+                    }
+                    let alpha = if cursor.primary { 0.9 } else { 0.5 };
+                    let alpha = if self.focused { alpha } else { alpha * 0.5 };
+                    let quad = paint::caret_quad(shape, x, y, advance, m.line_h, alpha);
+                    match shape {
+                        CursorShape::Block => {
+                            w_under.push(quad);
+                            if let Some((start, end)) = cluster {
+                                let overlay = paint::shape_plain(
+                                    &mut gfx.font_system,
+                                    gfx.family.as_deref(),
+                                    gfx.font_size,
+                                    m.line_h,
+                                    &text[start..end],
+                                    gfx::BG_SRGB,
+                                );
+                                let bounds = glyphon::TextBounds {
+                                    left: win.x as i32,
+                                    top: y.max(win.y) as i32,
+                                    right: win_right as i32,
+                                    bottom: ((y + m.line_h).min(text_bottom)) as i32,
+                                };
+                                caret_overlays.push((x, y, overlay, bounds));
+                            }
+                        }
+                        CursorShape::Bar | CursorShape::Underline => w_over.push(quad),
                     }
                 }
-                CursorShape::Bar | CursorShape::Underline => over.push(quad),
+            }
+
+            // Window content clips to the window's text rect: quads riding
+            // an animation offset must not bleed into a neighboring split or
+            // any status row (glyphs are clipped by their `TextBounds`).
+            under.extend(w_under.into_iter().filter_map(|quad| {
+                paint::clip_quad_rect(quad, win.x, win.y, win_right, text_bottom)
+            }));
+            over.extend(w_over.into_iter().filter_map(|quad| {
+                paint::clip_quad_rect(quad, win.x, win.y, win_right, text_bottom)
+            }));
+
+            // Per-window status row (G3-6): only real splits have one; the
+            // focused window's is set off (the TUI's reversed video, done
+            // with color).
+            if win.text_h < win.h {
+                let bg = if win.focused {
+                    WIN_STATUS_FOCUSED_BG
+                } else {
+                    STATUS_BG
+                };
+                under.push(paint::solid(
+                    win.x,
+                    text_bottom,
+                    win.w,
+                    win.h - win.text_h,
+                    bg,
+                ));
             }
         }
-
-        // Everything above is document content: clip it to the text region so
-        // quads riding the animation offset never bleed into the status bar
-        // (glyphs are clipped by their `TextBounds` below).
-        let mut under: Vec<gfx::Quad> = under
-            .into_iter()
-            .filter_map(|quad| paint::clip_quad(quad, status_y))
-            .collect();
-        let mut over: Vec<gfx::Quad> = over
-            .into_iter()
-            .filter_map(|quad| paint::clip_quad(quad, status_y))
-            .collect();
 
         // Status bar: the reserved bottom row (chrome the server never paints).
         under.push(paint::solid(
@@ -960,7 +1167,7 @@ impl App<'_> {
                 &pp.spliced.spans,
                 |id| pp.spliced.style(id),
                 &pp.input,
-                pp.input_y,
+                (0.0, pp.input_y),
                 m.line_h,
                 &mut input_under,
                 &mut input_over,
@@ -983,50 +1190,81 @@ impl App<'_> {
             }
         }
 
-        let mut text_areas: Vec<glyphon::TextArea> = Vec::with_capacity(visible.len() + 2);
-        // Document glyphs clip at the status bar — an edge line sliding
-        // through mid-animation must not paint into the chrome; chrome itself
-        // clips at the window edge.
-        let doc_bounds = |y: f32| glyphon::TextBounds {
-            left: 0,
-            top: y as i32,
-            right: width as i32,
-            bottom: ((y + m.line_h).min(status_y)) as i32,
-        };
+        let mut text_areas: Vec<glyphon::TextArea> = Vec::new();
         let chrome_bounds = |y: f32| glyphon::TextBounds {
             left: 0,
             top: y as i32,
             right: width as i32,
             bottom: ((y + m.line_h).min(height)) as i32,
         };
-        for (line, y) in &visible {
-            let buffer = if let Some((shaped, _)) = comp
-                && shaped.line == *line
-            {
-                Some(&shaped.buffer)
-            } else {
-                view.lines.get(line).and_then(|s| cache.get(*line, s))
-            };
-            let Some(buffer) = buffer else {
+        // Document glyphs clip to their window's text rect (GC-4) — an edge
+        // line sliding through mid-animation must not paint into a neighbor
+        // or a status row, and a line longer than a vertical split trims at
+        // the split boundary; chrome itself clips at the window edge.
+        for (wi, win) in wins.iter().enumerate() {
+            let Some(view) = client.view(win.view) else {
                 continue;
             };
-            text_areas.push(glyphon::TextArea {
-                buffer,
-                left: 0.0,
-                top: *y,
-                scale: 1.0,
-                bounds: doc_bounds(*y),
-                default_color: gfx::DEFAULT_FG,
-                custom_glyphs: &[],
-            });
+            let win_right = win.x + win.w;
+            let text_bottom = win.y + win.text_h;
+            let win_bounds = |y: f32| glyphon::TextBounds {
+                left: win.x as i32,
+                top: y.max(win.y) as i32,
+                right: win_right as i32,
+                bottom: ((y + m.line_h).min(text_bottom)) as i32,
+            };
+            for (line, y) in &visible[wi] {
+                let buffer = if win.focused
+                    && let Some((shaped, _)) = comp
+                    && shaped.line == *line
+                {
+                    Some(&shaped.buffer)
+                } else {
+                    view.lines
+                        .get(line)
+                        .and_then(|s| cache.get(win.view, *line, s))
+                };
+                let Some(buffer) = buffer else {
+                    continue;
+                };
+                text_areas.push(glyphon::TextArea {
+                    buffer,
+                    left: win.x,
+                    top: *y,
+                    scale: 1.0,
+                    bounds: win_bounds(*y),
+                    default_color: gfx::DEFAULT_FG,
+                    custom_glyphs: &[],
+                });
+            }
+            // The window's status label, over its row quad.
+            if win.text_h < win.h
+                && let Some(win_id) = win.id
+                && let Some((_, buffer)) = self.label_cache.get(&win_id)
+            {
+                text_areas.push(glyphon::TextArea {
+                    buffer,
+                    left: win.x + m.cell_w * 0.5,
+                    top: text_bottom,
+                    scale: 1.0,
+                    bounds: glyphon::TextBounds {
+                        left: win.x as i32,
+                        top: text_bottom as i32,
+                        right: win_right as i32,
+                        bottom: (win.y + win.h) as i32,
+                    },
+                    default_color: gfx::DEFAULT_FG,
+                    custom_glyphs: &[],
+                });
+            }
         }
-        for (x, y, buffer) in &caret_overlays {
+        for (x, y, buffer, bounds) in &caret_overlays {
             text_areas.push(glyphon::TextArea {
                 buffer,
                 left: *x,
                 top: *y,
                 scale: 1.0,
-                bounds: doc_bounds(*y),
+                bounds: *bounds,
                 default_color: gfx::BG_SRGB,
                 custom_glyphs: &[],
             });
@@ -1198,7 +1436,11 @@ impl App<'_> {
             window.request_redraw();
         }
 
-        cache.evict_distant(top, rows);
+        let anchors: Vec<(ViewId, u64)> = wins
+            .iter()
+            .filter_map(|win| client.view(win.view).map(|view| (win.view, view.top_line)))
+            .collect();
+        cache.evict_distant(&anchors, rows);
         Ok(())
     }
 }
@@ -1247,27 +1489,37 @@ impl ApplicationHandler<UserEvent> for App<'_> {
                     gfx.resize(size.width, size.height);
                 }
                 // Shaped lines are width-independent (no wrap), so only the
-                // grid report and the repaint follow a resize. A live scroll
-                // animation snaps: its offset was computed against the old
-                // geometry.
-                self.scroll_anim.snap();
+                // grid report and the repaint follow a resize. Live scroll
+                // animations snap: their offsets were computed against the
+                // old geometry.
+                self.scroll_anims.clear();
                 self.last_frame = None;
                 self.report_size(event_loop);
                 self.request_redraw();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                // Basic handling only (full treatment is GC-4): re-derive
-                // physical font size and metrics, drop everything shaped at
-                // the old size.
-                if let Some(gfx) = self.gfx.as_mut()
-                    && let Err(err) = gfx.rescale(scale_factor as f32)
-                {
-                    return self.fail(event_loop, err);
+                // Full treatment (GC-4): re-derive physical font size and
+                // metrics, reconfigure the surface from the window's actual
+                // inner size *now* — the follow-up `Resized` isn't ordered
+                // ahead of the grid re-report below, and reporting the old
+                // physical size against the new metrics computes a wrong
+                // grid — then drop everything shaped or positioned at the
+                // old scale.
+                let size = self.window.as_ref().map(|window| window.inner_size());
+                if let Some(gfx) = self.gfx.as_mut() {
+                    if let Err(err) = gfx.rescale(scale_factor as f32) {
+                        return self.fail(event_loop, err);
+                    }
+                    if let Some(size) = size {
+                        gfx.resize(size.width, size.height);
+                    }
                 }
                 self.line_cache.clear();
                 self.status_cache = None;
+                self.label_cache.clear();
                 self.preedit_shaped = None;
-                self.scroll_anim.snap();
+                self.ime_rect = None;
+                self.scroll_anims.clear();
                 self.last_frame = None;
                 self.report_size(event_loop);
                 self.request_redraw();

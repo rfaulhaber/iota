@@ -1490,6 +1490,50 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     Full gauntlet green (26 test binaries; 42 in iota-gui, +12 this
     slice). Next: GC-4 (layout & mouse) or LS-3.
 
+72. DONE (2026-08-20): *Slice GC-4 — GUI layout & mouse: split
+    rects, click-to-caret, hover wheel, scale, titles* — design
+    first (gui.md §4 "Layout & mouse"), then the code; the semantics
+    were all decided in the TUI slices (G3-6/G4-4/G4-6/G5-3), so the
+    slice is a port from cell space to pixel space and the shape
+    survived intact. Paint runs per window off the cached =Layout=
+    resolved once into pixel rects (=WinRect= /
+    =layout_win_rects= / =win_at= — paint, click, and wheel read the
+    same struct); per-window status rows in real splits (basename
+    labels, focused row =0x4C6A92=), content quads and glyphs
+    clipped to each window's text rect (=clip_quad_rect=), carets in
+    the layout-focused window only. The shaped-line cache keys on
+    =(view, line)= — the single-view keying would collide the moment
+    two buffers paint in one frame — with multi-anchor eviction.
+    The GC-2 scroll interpolator became a per-=ViewId= map fed by a
+    per-view =top_line= diff at the same one observation point
+    (=ScrollAnim::snap= removed; clearing the map is the snap).
+    Click hit-tests the window under the pointer and names its view
+    on the wire — focus-follows-click stays server Lua. Wheel is
+    hover-routed with the fractional accumulator forfeited on view
+    changes. Scale gets the full treatment (rescale + immediate
+    surface reconfigure from the actual inner size + cache/IME-rect
+    drops + re-report). OS title tracks the focused view's basename,
+    deduped. *First slice smoked wholly on the headless-Xvfb
+    discipline* (never the live session): split + labels + exact
+    focused-row bytes; click in the unfocused split landed the caret
+    on the exact clicked char and swapped focus (pixel-verified);
+    five wheel notches scrolled the hovered unfocused window —
+    animated by its own interpolator, 25 animating frames — while
+    the focused half changed zero pixels; titles tracked
+    open/:e/click-focus; =WINIT_X11_SCALE_FACTOR=2= doubles metrics
+    with the grid identical (GU-4 under scale) and 32 px-shaped
+    glyphs. Recorded gap: a *mid-run* =ScaleFactorChanged= is
+    unproducible on this host (xrdb/xrandr fired no winit event on
+    Xvfb) — the arm first runs live on a real mixed-DPI move.
+    Server-side observation filed for the vim package's polish list:
+    =edit= replaces the focused view's *buffer* wholesale and
+    =:vsplit= shares that buffer, so =:e= in a split flips both
+    windows (passive caret rides insertion gravity to EOF, viewport
+    follows) — rendered faithfully; two windows over two buffers
+    needs a vim-parity =:e= server-side, no GUI change. Full
+    gauntlet green (26 test binaries; 50 in iota-gui, +8 this
+    slice). Next: GC-5 (AccessKit) or LS-3.
+
 * Phase 0: Pre-Code Design Closure
 :PROPERTIES:
 :EFFORT: 4 weeks (HARD timebox)

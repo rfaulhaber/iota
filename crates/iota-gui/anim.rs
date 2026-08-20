@@ -74,12 +74,6 @@ impl ScrollAnim {
     pub fn active(&self) -> bool {
         self.offset_px != 0.0
     }
-
-    /// Cancel the animation: the geometry it was computed against changed
-    /// (resize, scale, font), or animation is disabled.
-    pub fn snap(&mut self) {
-        self.offset_px = 0.0;
-    }
 }
 
 /// The blink phase index `elapsed` after the last reset — even phases are
@@ -187,12 +181,9 @@ mod tests {
     }
 
     #[test]
-    fn snap_cancels_and_zero_delta_is_inert() {
+    fn zero_delta_is_inert() {
         let mut anim = ScrollAnim::new();
         anim.scrolled(0, LINE_H, ROWS);
-        assert!(!anim.active());
-        anim.scrolled(4, LINE_H, ROWS);
-        anim.snap();
         assert!(!anim.active());
         assert_eq!(anim.offset(), 0.0);
     }
