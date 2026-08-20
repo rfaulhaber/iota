@@ -1035,6 +1035,38 @@ Recorded gaps and quirks:
 - Prompt node bounds are coarse (per the shape); value, selection,
   and focus are what an AT reads there.
 
+**Post-landing fix (2026-08-20, same day): the `Outdated` acquire
+freeze.** First live interactive run on the developer's real session
+(niri + NVIDIA, native Wayland — a WSI path no smoke rig reaches:
+Xvfb, headless sway, and even *nested* niri all present through
+other machinery) froze the window at its first frame while input,
+the wire, and the whole loop stayed healthy. Root cause was GC-1
+vintage, exposed only now: the acquire `let-else` matched
+`CurrentSurfaceTexture::Success` alone and answered every other
+state with skip + re-request — but an `Outdated` acquire needs
+`Surface::configure` before another attempt can succeed, so when
+niri retiled the freshly mapped window the swapchain went Outdated
+and *stayed* Outdated: every subsequent frame silently skipped,
+the stale first frame left on glass. **Mechanism confirmed on the
+user's own trace** — exactly one `surface acquire Outdated:
+reconfiguring` line, then clean presentation — after an earlier
+theory (wgpu 30's `Suboptimal` variant, a success the same
+`let-else` also dropped) was disproven by a zero count in the same
+log; both readings of one instrumented run, the GC-1 retraction
+playbook again. Diagnosis path: the user-side input trace proved
+delivery and apply, five headless rigs (X11-debug, llvmpipe and
+NVIDIA Wayland, fractional scale 1.5, nested niri) eliminated
+scale, GPU, config, and compositor-protocol theories, and the
+enum's variant list named the states the code dropped on the
+floor. The fix handles every variant per wgpu's contract:
+`Suboptimal` presents as-is (it is a success carrying a usable
+texture; an immediate reconfigure could churn the swapchain
+against a persistent report), `Timeout`/`Occluded` skip +
+re-request, `Outdated`/`Lost` reconfigure + re-request — the
+operative fix here — and `Validation` logs loudly without
+re-requesting (no busy-spin on a permanent error). The GC-2/GC-4
+fractional-scale and pacing smokes hold unchanged.
+
 ## 6. Testing
 
 House pattern: pure layers headless, live smoke for the rest.

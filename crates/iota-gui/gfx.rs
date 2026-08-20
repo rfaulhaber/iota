@@ -156,6 +156,12 @@ impl Gfx {
         self.surface.configure(&self.device, &self.config);
     }
 
+    /// Re-apply the current configuration — the recovery step an `Outdated`
+    /// or `Lost` acquire asks for when no winit resize accompanies it.
+    pub fn reconfigure(&self) {
+        self.surface.configure(&self.device, &self.config);
+    }
+
     /// Re-derive font size and cell metrics for a new scale factor. The caller
     /// clears its shaped-line caches — everything shaped at the old size is
     /// stale.

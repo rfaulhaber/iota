@@ -1509,15 +1509,49 @@ impl App<'_> {
         )?;
         let prep_done = Instant::now();
 
-        let wgpu::CurrentSurfaceTexture::Success(frame) = gfx.surface.get_current_texture() else {
-            // Lost/outdated/timed-out surface: skip the frame but ask for
-            // another — this redraw was content-driven, so waiting for the
-            // window system to volunteer one would freeze the previous frame
-            // on screen (a resize reconfigures the surface separately).
-            if let Some(window) = &self.window {
-                window.request_redraw();
+        let frame = match gfx.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
+            // A suboptimal acquire is a *success* carrying a usable texture —
+            // the swapchain merely mismatches some surface property. Certain
+            // compositor/driver pairs report it persistently (niri + NVIDIA
+            // on Wayland), so treating it as a failure freezes the window at
+            // its last presented frame while the loop stays fully live.
+            // Present as-is: the config already tracks the latest size, so an
+            // immediate reconfigure could churn the swapchain every frame
+            // without clearing the report; resizes reconfigure separately.
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                log::trace!("suboptimal surface acquire; presenting anyway");
+                frame
             }
-            return Ok(());
+            // Transient: skip, but ask for another redraw — this one was
+            // content-driven, so waiting for the window system to volunteer
+            // a frame would freeze applied state off-screen.
+            state @ (wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded) => {
+                log::debug!("surface acquire {state:?}: frame skipped");
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+                return Ok(());
+            }
+            // The surface wants reconfiguring before another acquire can
+            // succeed; without this, an Outdated report that no winit resize
+            // accompanies would never clear.
+            state @ (wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost) => {
+                log::debug!("surface acquire {state:?}: reconfiguring, frame skipped");
+                gfx.reconfigure();
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+                return Ok(());
+            }
+            // A programming error surfaced by validation: log loudly, but do
+            // not re-request — that would busy-spin on a permanent failure.
+            // The next applied state change requests a redraw on its own.
+            wgpu::CurrentSurfaceTexture::Validation => {
+                log::error!("surface acquire validation error: frame skipped");
+                return Ok(());
+            }
         };
         let acquired = Instant::now();
         let target = frame.texture.create_view(&Default::default());
