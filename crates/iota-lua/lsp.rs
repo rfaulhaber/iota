@@ -1,4 +1,4 @@
-//! LSP server registry, activation, and document sync (`docs/lsp.md`
+//! LSP server registry, activation, and document sync (`docs/lsp.org`
 //! L-4/L-7, slice LS-2).
 //!
 //! The mechanism/policy split: `iota-lsp` owns the wire (framing, the

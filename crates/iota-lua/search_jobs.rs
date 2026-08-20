@@ -1,4 +1,4 @@
-//! Background whole-buffer search scans (`docs/search.md` §7, Slice SR-5).
+//! Background whole-buffer search scans (`docs/search.org` §7, Slice SR-5).
 //!
 //! A search-session keystroke on a buffer past [`SEARCH_SYNC_MAX`] paints a
 //! sync window around the anchor and calls `view:search_scan`, which
@@ -36,7 +36,7 @@ use crate::view::ViewHandle;
 /// 512 KiB is ≈ 40 µs sparse, and the term that dominates dense corpora —
 /// per-match enumeration — is bounded by `MATCH_CAP` at ≈ 0.4 ms here,
 /// inside the ~1 ms keystroke frame beside existing render work
-/// (`docs/search.md` §7).
+/// (`docs/search.org` §7).
 pub const SEARCH_SYNC_MAX: usize = 512 * 1024;
 
 /// The doorbell rung after a scan completes. The server enqueues a wake event
@@ -107,7 +107,7 @@ pub fn install_with_threshold(
     scheduler: Arc<Scheduler>,
     threshold: usize,
 ) -> mlua::Result<()> {
-    // The replace-gather staging (docs/search.md §8.1) rides the same
+    // The replace-gather staging (docs/search.org §8.1) rides the same
     // install: `__sync_max` present ⟺ staging present, so the Lua tier can
     // never route a replace to the background path without it.
     crate::replace_jobs::install(lua);

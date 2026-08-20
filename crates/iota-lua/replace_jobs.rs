@@ -1,4 +1,4 @@
-//! Staging for the gather-async / apply-sync `replace_all` (`docs/search.md`
+//! Staging for the gather-async / apply-sync `replace_all` (`docs/search.org`
 //! §8.1, Slice SR-7).
 //!
 //! A `replace_all` on a buffer over `SEARCH_SYNC_MAX` must not materialize

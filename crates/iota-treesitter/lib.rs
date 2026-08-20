@@ -1,5 +1,5 @@
 //! Tree-sitter integration: one syntax tree per buffer, updated
-//! incrementally from the buffer's syntax-edit log (docs/treesitter.md).
+//! incrementally from the buffer's syntax-edit log (docs/treesitter.org).
 //!
 //! This crate owns parsing and tree state; it depends on `iota-core` for
 //! text access and the [`SyntaxEdit`] stream and is consumed only by
@@ -38,7 +38,7 @@ pub enum Error {
     IncludedRanges,
 }
 
-/// The compiled-in grammar registry (docs/treesitter.md §2).
+/// The compiled-in grammar registry (docs/treesitter.org §2).
 pub fn language(name: &str) -> Option<Language> {
     match name {
         "rust" => Some(tree_sitter_rust::LANGUAGE.into()),
@@ -58,7 +58,7 @@ pub fn language(name: &str) -> Option<Language> {
 
 /// The bundled highlights query for a compiled-in language. Queries ride the
 /// grammar registry so a grammar/query version mismatch is a build error, not
-/// a runtime condition (docs/treesitter.md §10). `None` for unknown languages
+/// a runtime condition (docs/treesitter.org §10). `None` for unknown languages
 /// or languages that ship no highlights query — feature-testable, not an
 /// error.
 pub fn highlights_query(name: &str) -> Option<&'static str> {
@@ -76,7 +76,7 @@ pub fn highlights_query(name: &str) -> Option<&'static str> {
     }
 }
 
-/// The bundled injections query for a compiled-in language (docs/treesitter.md
+/// The bundled injections query for a compiled-in language (docs/treesitter.org
 /// §11, TS7-2/3). Only languages that inject register one; the registry is the
 /// depth bound (TS7-3): v1 registers `markdown` (fenced code, front-matter,
 /// the inline layer) and `markdown_inline` (html/latex — grammars we lack, so
@@ -90,7 +90,7 @@ pub fn injections_query(name: &str) -> Option<&'static str> {
     }
 }
 
-/// The bundled indents query for a compiled-in language (docs/treesitter.md
+/// The bundled indents query for a compiled-in language (docs/treesitter.org
 /// §8, IN-4). Hand-written — the grammar crates ship no indents queries —
 /// and bundled beside the registry so drift against the pinned grammar fails
 /// this crate's tests, not the editor at runtime. `None` for unknown
@@ -130,7 +130,7 @@ impl CompiledQuery {
 
     /// The query's capture names (without the `@`), in capture-index order.
     /// The highlight layer hands these to Lua policy at attach time
-    /// (docs/treesitter.md §6, HL-3).
+    /// (docs/treesitter.org §6, HL-3).
     pub fn capture_names(&self) -> &[&str] {
         self.query.capture_names()
     }
@@ -144,7 +144,7 @@ impl std::fmt::Debug for CompiledQuery {
     }
 }
 
-/// Compile-once cache keyed by (language, source) — docs/treesitter.md §5.
+/// Compile-once cache keyed by (language, source) — docs/treesitter.org §5.
 /// Nested maps so a hit borrows `&str` keys without allocating.
 #[derive(Debug, Default)]
 pub struct QueryCache {
@@ -194,7 +194,7 @@ pub struct NodeInfo {
 }
 
 /// Lines whose syntactic structure changed since the last drain — the
-/// highlight layer's invalidation feed (docs/treesitter.md §6, HL-2). Edit
+/// highlight layer's invalidation feed (docs/treesitter.org §6, HL-2). Edit
 /// damage alone under-invalidates: an opening `/*` recolors every line below
 /// it, and only the reparse knows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,7 +221,7 @@ static NEXT_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// it with [`Syntax::epoch`] and the buffer version to enforce that.
 pub type NodePath = Vec<usize>;
 
-/// The result of [`Syntax::catch_up`] (`docs/async-loop.md` AL1-7's install
+/// The result of [`Syntax::catch_up`] (`docs/async-loop.org` AL1-7's install
 /// step).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatchUp {
@@ -236,7 +236,7 @@ pub enum CatchUp {
 /// Per-buffer syntax state: parser, current tree, and the buffer version the
 /// tree reflects. Consumers reach a current tree only through
 /// [`sync`](Syntax::sync), so a tree never answers questions about text that
-/// no longer exists (docs/treesitter.md §4).
+/// no longer exists (docs/treesitter.org §4).
 pub struct Syntax {
     name: String,
     parser: Parser,
@@ -452,7 +452,7 @@ fn compile_injections(name: &str, grammar: &Language) -> Option<Query> {
 }
 
 /// The row spans of a range set — a range's start/end `Point` rows, the
-/// invalidation feed's unit (docs/treesitter.md §6, HL-2).
+/// invalidation feed's unit (docs/treesitter.org §6, HL-2).
 fn range_rows(ranges: &[Range]) -> Vec<(usize, usize)> {
     ranges
         .iter()
@@ -613,7 +613,7 @@ impl Syntax {
     }
 
     /// Assemble a [`Syntax`] from a completed background parse
-    /// (`docs/async-loop.md` AL1-6/7): a fresh epoch, and `changed_all =
+    /// (`docs/async-loop.org` AL1-6/7): a fresh epoch, and `changed_all =
     /// true` since the consumer full-repaints on attach regardless — there
     /// is no prior render to compute incremental damage against, so
     /// per-range bookkeeping here would be pointless.
@@ -684,7 +684,7 @@ impl Syntax {
         Ok(())
     }
 
-    /// Bring a background-assembled tree (`docs/async-loop.md` AL1-7's
+    /// Bring a background-assembled tree (`docs/async-loop.org` AL1-7's
     /// install step) up to the buffer's current version by replaying the
     /// edit log accumulated since the snapshot was taken. The log must
     /// contain *exactly* the edits applied since the snapshot — draining and
@@ -736,7 +736,7 @@ impl Syntax {
     /// Drain the lines whose syntactic structure changed since the last
     /// drain. Ranges accumulated across multiple syncs stay valid to merge
     /// with render damage: line-shifting edits are structural and carry
-    /// open-tail damage of their own (docs/treesitter.md §6, HL-2).
+    /// open-tail damage of their own (docs/treesitter.org §6, HL-2).
     pub fn take_changed_lines(&mut self) -> ChangedLines {
         if std::mem::take(&mut self.changed_all) {
             self.changed.clear();
@@ -1299,7 +1299,7 @@ fn input_edit(e: &SyntaxEdit) -> InputEdit {
 
 /// A source the incremental parser can stream chunks from: either a
 /// [`Buffer`] (interactive [`sync`](Syntax::sync)) or a bare [`TextStore`]
-/// snapshot (background parsing, `docs/async-loop.md` AL1-6) — one streaming
+/// snapshot (background parsing, `docs/async-loop.org` AL1-6) — one streaming
 /// implementation serves both.
 trait ChunkSource {
     fn chunk_at_byte(&self, byte: usize) -> (&str, usize);
@@ -1341,7 +1341,7 @@ fn parse<S: ChunkSource + ?Sized>(
 }
 
 /// Full non-incremental parse of a store snapshot: the function a background
-/// scheduler task calls (`docs/async-loop.md` AL1-6). Touches no [`Buffer`],
+/// scheduler task calls (`docs/async-loop.org` AL1-6). Touches no [`Buffer`],
 /// no Lua, and no global mutable state — [`Syntax::from_background`] reads
 /// the epoch counter at install time, not here.
 pub fn parse_snapshot(name: &str, store: &dyn TextStore) -> Result<(Parser, Tree), Error> {
@@ -1961,7 +1961,7 @@ mod tests {
         assert!(kinds.contains(&"let_declaration"));
     }
 
-    // ── Background parse (docs/async-loop.md AL1-6/7) ────────────────────
+    // ── Background parse (docs/async-loop.org AL1-6/7) ────────────────────
 
     #[test]
     fn parse_snapshot_matches_an_inline_attach_parse() {

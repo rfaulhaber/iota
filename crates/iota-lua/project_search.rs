@@ -1,5 +1,5 @@
 //! Project-wide search: the background walker job and its streaming handle
-//! (`docs/search.md` §9, Slice SR-6).
+//! (`docs/search.org` §9, Slice SR-6).
 //!
 //! `workspace:search_async(spec)` compiles the query on the main thread,
 //! snapshots every open file-backed buffer (so results reflect what the user

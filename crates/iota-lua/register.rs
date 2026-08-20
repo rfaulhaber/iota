@@ -3,7 +3,7 @@
 //! Registers are shared across views and clients, so the store lives in the Lua
 //! VM's `app_data` (one VM per server), reached from Lua via `iota.register`. A
 //! register holds **slots** — one per cursor at yank time
-//! (`docs/multiple-cursor-semantics.md` MC-5) — plus a `linewise` flag so paste
+//! (`docs/multiple-cursor-semantics.org` MC-5) — plus a `linewise` flag so paste
 //! can reconstruct whole lines. The store is a neutral core tool; *which* key
 //! yanks into *which* register is package policy (vim's `"a`, etc.).
 

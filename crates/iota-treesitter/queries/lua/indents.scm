@@ -1,4 +1,4 @@
-; Indents query for Lua (docs/treesitter.md §8). Hand-written: the grammar
+; Indents query for Lua (docs/treesitter.org §8). Hand-written: the grammar
 ; crate ships no indents query. Vocabulary is the IN-2 v1 set:
 ; @indent.begin / @indent.branch / @indent.ignore.
 

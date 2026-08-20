@@ -1,5 +1,5 @@
 -- iota standard library (core): the mode framework — file-type detection and
--- per-buffer mode activation (docs/hooks-modes-settings.md §E-2, DESIGN §8.3).
+-- per-buffer mode activation (docs/hooks-modes-settings.org §E-2, DESIGN §8.3).
 --
 -- A *mode* is a named bundle `{ category, activate, settings, keybindings,
 -- hooks }`. This is the neutral mechanism — the registry, the extension/shebang

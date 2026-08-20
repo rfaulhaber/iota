@@ -65,7 +65,7 @@
           # B finding); harmless for the rest of the workspace.
           nativeBuildInputs = [pkgs.pkg-config];
           buildInputs = [pkgs.fontconfig];
-          # GUI clients (docs/gui.md, GC slices): winit/wgpu binaries dlopen
+          # GUI clients (docs/gui.org, GC slices): winit/wgpu binaries dlopen
           # these at runtime, and Nix-built binaries find them only via the
           # linker path — libGL covers the EGL/GL fallback wgpu probes when
           # Vulkan is unavailable.

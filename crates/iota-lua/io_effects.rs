@@ -1,4 +1,4 @@
-//! File-IO effects for the dispatcher's yield vocabulary (`docs/async-loop.md`
+//! File-IO effects for the dispatcher's yield vocabulary (`docs/async-loop.org`
 //! §8).
 //!
 //! A save or open is *staged* here so Lua only ever sees an opaque token, never
@@ -284,7 +284,7 @@ pub fn drain_writes(lua: &Lua, timeout: Duration) -> bool {
     true
 }
 
-/// The C-g sweep's IO leg (`docs/async-loop.md` §9, CG1-5): drop every staged
+/// The C-g sweep's IO leg (`docs/async-loop.org` §9, CG1-5): drop every staged
 /// read and stash, and evict any [`Staged::Write`] whose path is no longer in
 /// flight — its write landed but the committing command is gone, so the
 /// metadata would otherwise leak (the §8.4 orphan). A write still in flight is

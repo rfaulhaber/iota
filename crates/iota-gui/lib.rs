@@ -1,5 +1,5 @@
 //! `iota-gui`: the GUI client (GC-1 walking skeleton; design in
-//! `docs/gui.md`). A winit window painted by wgpu + glyphon, rendering the
+//! `docs/gui.org`). A winit window painted by wgpu + glyphon, rendering the
 //! client-side read model and forwarding raw input; all editor semantics live
 //! on the server, so vim/base/emacs packages work unchanged. The same read
 //! model feeds an AccessKit tree (GC-5): the visible lines per layout window

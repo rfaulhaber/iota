@@ -1,6 +1,6 @@
 -- iota standard library (core): the multiple-cursor toolkit.
 --
--- Neutral tools (keymap-state-mode.md §13), not a paradigm: packages bind these
+-- Neutral tools (keymap-state-mode.org §13), not a paradigm: packages bind these
 -- to keys. They build only on the engine's selection API
 -- (view:cursors / :set_selections / :extend / :add_cursor / :collapse_cursors),
 -- so a vim, kakoune, or helix package reaches multi-cursor the same way without
@@ -46,7 +46,7 @@ function iota.cursors.add_above(ctx) add_vertical(ctx, -1) end
 
 -- Replace the cursor set with a selection over every occurrence of `needle`
 -- (kakoune / helix selection-first creation). `opts` takes the search spec
--- flags (docs/search.md §2.1): regex / case_insensitive / whole_word; the
+-- flags (docs/search.org §2.1): regex / case_insensitive / whole_word; the
 -- default is a literal, case-sensitive match. Zero-width matches are skipped —
 -- an empty "selection" per match is noise, not a selection set.
 function iota.cursors.select_all_matches(ctx, needle, opts)

@@ -5,7 +5,7 @@
 //! and everything hangs off handles so multi-workspace lands additively. The
 //! surface is deliberately minimal: the root (the project-search walk root,
 //! set to the server's working directory at startup) and `search_async`
-//! (`docs/search.md` §9, SR-6).
+//! (`docs/search.org` §9, SR-6).
 
 use camino::Utf8PathBuf;
 use iota_core::editor::Editor;
@@ -42,7 +42,7 @@ impl UserData for WorkspaceHandle {
         });
 
         // Spawn a streaming project-wide search over the workspace root
-        // (docs/search.md §9): returns the handle whose `take`/`search_wait`
+        // (docs/search.org §9): returns the handle whose `take`/`search_wait`
         // loop the consuming command drives, or `nil, err` for the
         // environmental failures (no root to walk, pattern typo).
         methods.add_method("search_async", |lua, this, spec: mlua::Table| {

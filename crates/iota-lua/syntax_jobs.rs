@@ -1,4 +1,4 @@
-//! Background attach-parse jobs (`docs/async-loop.md` AL1-6/8).
+//! Background attach-parse jobs (`docs/async-loop.org` AL1-6/8).
 //!
 //! `buffer:set_language` on a buffer past [`SYNC_PARSE_MAX`] snapshots the
 //! store and spawns a scheduler job that parses off the interactive thread;
@@ -25,7 +25,7 @@ use crate::syntax;
 /// Measured 2026-07-10: the bundled rust grammar parses at ~4–5 MB/s
 /// (release), so 64 KiB is ~15 ms inline — tolerable for an explicit
 /// `set-language`, which is a command, not a keystroke, but the ceiling of
-/// tolerable: everything larger goes to the background (`docs/async-loop.md`
+/// tolerable: everything larger goes to the background (`docs/async-loop.org`
 /// AL1-6). Conveniently, iota's own two largest sources (~150–180 KB)
 /// exercise the background path when dogfooding.
 pub const SYNC_PARSE_MAX: usize = 64 * 1024;
@@ -163,7 +163,7 @@ fn install_one(lua: &Lua, parse: ParseDone, installed: &mut Vec<BufferId>) {
     // A detach or re-attach bumped the generation (or cleared the marker)
     // while the parse ran: discard the result and leave the current marker —
     // a newer request owns it. This generation-discard is the only
-    // cancellation a parse admits (`docs/async-loop.md` AL1-7).
+    // cancellation a parse admits (`docs/async-loop.org` AL1-7).
     if syntax::pending_generation(lua, buffer) != Some(generation) {
         return;
     }
@@ -208,7 +208,7 @@ fn install_one(lua: &Lua, parse: ParseDone, installed: &mut Vec<BufferId>) {
 }
 
 /// Over-cap edits landed mid-parse; replaying them would splice O(cap)
-/// `Tree::edit`s onto a now-stale tree, so `docs/async-loop.md` §4's rule is to
+/// `Tree::edit`s onto a now-stale tree, so `docs/async-loop.org` §4's rule is to
 /// discard and reparse from a fresh snapshot. Stays pending under a fresh
 /// generation.
 fn respawn(lua: &Lua, buffer: BufferId, name: String, generation: u64) {

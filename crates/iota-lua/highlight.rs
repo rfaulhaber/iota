@@ -1,4 +1,4 @@
-//! Damage-driven highlight span tables (docs/treesitter.md §6).
+//! Damage-driven highlight span tables (docs/treesitter.org §6).
 //!
 //! One [`Highlighter`] per attached buffer: the compiled highlights query,
 //! the attach-time capture → style resolution (Lua policy, resolved once so
@@ -188,7 +188,7 @@ fn resolve_styles(lua: &Lua, query: &CompiledQuery) -> mlua::Result<HashMap<Stri
 
 /// Resolve one theme group name to an interned style id through Lua policy
 /// (`iota.syntax.style_for_group`) — the non-capture resolution path overlays
-/// ride (docs/search.md §5): same registry, same style-table push, no query
+/// ride (docs/search.org §5): same registry, same style-table push, no query
 /// vocabulary. `None` when policy or the group is absent — the span then
 /// degrades to unpainted, like an unmapped capture.
 pub fn style_for_group(lua: &Lua, group: &str) -> mlua::Result<Option<u32>> {
@@ -540,7 +540,7 @@ fn paint_captures(
 /// Overlay `new` on `spans`: overlapped stretches of existing spans are
 /// trimmed away, so the latest paint wins. The HL-6 merge primitive — shared
 /// by capture painting (root, then injection layers) and the server's
-/// view-overlay pass (docs/search.md §5), so the merge stays one code path.
+/// view-overlay pass (docs/search.org §5), so the merge stays one code path.
 pub fn paint(spans: &mut Vec<LineSpan>, new: LineSpan) {
     if new.start >= new.end {
         return;
@@ -1047,7 +1047,7 @@ mod tests {
     /// span-query phases, on plain rust and on fence-heavy markdown (the
     /// TS-7 layer costs — inline layer over every paragraph, a rust layer
     /// over the fences, whole-tree injection discovery per reparse). Grounds
-    /// the background-highlighting decision (`docs/treesitter.md` §6.5). Run:
+    /// the background-highlighting decision (`docs/treesitter.org` §6.5). Run:
     /// `cargo test -p iota-lua --release measure_highlight_phases -- --ignored --nocapture`
     #[tokio::test]
     #[ignore]

@@ -1,35 +1,35 @@
 # CLAUDE.md — Iota Editor
 
 > **Document status: CANONICAL (2026-06).** This document, together with
-> `DESIGN.md` (detailed design) and `iota-project-plan.org` (implementation
+> `DESIGN.org` (detailed design) and `iota-project-plan.org` (implementation
 > path), supersedes all earlier project documents. In particular, `iota.txt`
 > and `iota-features.txt` are **obsolete** and must not be used as sources of
 > truth; if they are present in the repository or project folder, delete them.
-> Where this document and `DESIGN.md` disagree, `DESIGN.md` wins on technical
+> Where this document and `DESIGN.org` disagree, `DESIGN.org` wins on technical
 > detail; this document wins on scope and policy.
 
 ## Document Map
 
 | Document                            | Role                                                                                                            |
 |-------------------------------------|-----------------------------------------------------------------------------------------------------------------|
-| `CLAUDE.md` (this file)             | Scope, goals, policies, decision log. **Agent-only orientation** (AC-4, 2026-07-29): humans get `ARCHITECTURE.md` + `CONTRIBUTING.md`; nothing public may point here. |
-| `DESIGN.md`                         | Detailed technical design: data model, execution pipeline, protocol, two-domain semantics, Lua API conventions. |
+| `CLAUDE.md` (this file)             | Scope, goals, policies, decision log. **Agent-only orientation** (AC-4, 2026-07-29): humans get `ARCHITECTURE.org` + `CONTRIBUTING.org`; nothing public may point here. |
+| `DESIGN.org`                         | Detailed technical design: data model, execution pipeline, protocol, two-domain semantics, Lua API conventions. |
 | `iota-project-plan.org`             | Phased implementation path, milestones, risk checkpoints.                                                       |
-| `README.md`                         | Public front door: status, differentiators, install, quick start. Positioning policy applies.                  |
-| `ARCHITECTURE.md`                   | Public architecture overview — the human-facing distillation of this file's technical content.                 |
-| `CONTRIBUTING.md`                   | Public contributor guide: build, gauntlet, lint policy, boundary rules, how changes land.                      |
-| `KNOWN-ISSUES.md`                   | Shipped known-issue list (the AC-2 dispositions).                                                              |
-| `CHANGELOG.md`                      | Per-release changes; Lua-surface breaks called out explicitly until BETA (AC-6).                               |
-| `docs/multiple-cursor-semantics.md` | Cursors × operators × counts × registers × undo × LSP × **views × clients** + degenerate cases. Drafted 2026-06-30; prerequisite for keymap Slice C. |
+| `README.org`                         | Public front door: status, differentiators, install, quick start. Positioning policy applies.                  |
+| `ARCHITECTURE.org`                   | Public architecture overview — the human-facing distillation of this file's technical content.                 |
+| `CONTRIBUTING.org`                   | Public contributor guide: build, gauntlet, lint policy, boundary rules, how changes land.                      |
+| `KNOWN-ISSUES.org`                   | Shipped known-issue list (the AC-2 dispositions).                                                              |
+| `CHANGELOG.org`                      | Per-release changes; Lua-surface breaks called out explicitly until BETA (AC-6).                               |
+| `docs/multiple-cursor-semantics.org` | Cursors × operators × counts × registers × undo × LSP × **views × clients** + degenerate cases. Drafted 2026-06-30; prerequisite for keymap Slice C. |
 | `docs/reference-extension.md`       | Struck (AC-7, 2026-07-29): repurposed as a real post-alpha surround extension — no standalone design doc.       |
-| `docs/lua-stdlib-design.md`         | Struck (AC-7, 2026-07-29): folded into the Phase 12 Lua API reference. Conventions live in `DESIGN.md` §9.      |
-| `docs/keymap-state-mode.md`         | Design for the §8 keymap/state/mode resolution layer: data model, pipeline, dispatch integration, phased plan.  |
-| `docs/treesitter.md`                | Tree-sitter integration design: edit stream, sync model, Lua surface, slice plan (expands `DESIGN.md` §12).     |
-| `docs/async-loop.md`                | The async server loop: unified wake sources, per-segment effect attribution, background parsing (expands `DESIGN.md` §4–5). |
-| `docs/search.md`                    | Search & replace design: engine, view-scoped overlays, incremental search state, replace, project search, slice plan (expands `DESIGN.md` §14). |
-| `docs/lsp.md`                       | LSP integration design: server lifecycle, document sync, diagnostics as engine paint, request effects, workspace edits, slice plan (expands `DESIGN.md` §13). |
-| `docs/gui.md`                       | GUI client design (post-1.0 scope): feasibility findings, freeze-sensitive protocol obligations (GU-1/GU-2), rendering-stack shortlist, slice plan. Drafted 2026-08-10. |
-| `docs/divergences.md`               | Living tracker of code↔DESIGN divergences (D1–D8) and their resolutions.                                        |
+| `docs/lua-stdlib-design.md`         | Struck (AC-7, 2026-07-29): folded into the Phase 12 Lua API reference. Conventions live in `DESIGN.org` §9.      |
+| `docs/keymap-state-mode.org`         | Design for the §8 keymap/state/mode resolution layer: data model, pipeline, dispatch integration, phased plan.  |
+| `docs/treesitter.org`                | Tree-sitter integration design: edit stream, sync model, Lua surface, slice plan (expands `DESIGN.org` §12).     |
+| `docs/async-loop.org`                | The async server loop: unified wake sources, per-segment effect attribution, background parsing (expands `DESIGN.org` §4–5). |
+| `docs/search.org`                    | Search & replace design: engine, view-scoped overlays, incremental search state, replace, project search, slice plan (expands `DESIGN.org` §14). |
+| `docs/lsp.org`                       | LSP integration design: server lifecycle, document sync, diagnostics as engine paint, request effects, workspace edits, slice plan (expands `DESIGN.org` §13). |
+| `docs/gui.org`                       | GUI client design (post-1.0 scope): feasibility findings, freeze-sensitive protocol obligations (GU-1/GU-2), rendering-stack shortlist, slice plan. Drafted 2026-08-10. |
+| `docs/divergences.org`               | Living tracker of code↔DESIGN divergences (D1–D8) and their resolutions.                                        |
 
 ## What Is Iota?
 
@@ -70,7 +70,7 @@ unavailable, which constrains any future crates.io publication (AC-5).
    formatting — tolerates millisecond delays, runs asynchronously). Lua uses
    coroutines for async operations, not callbacks or promises. Commands that
    yield are **demoted** to the background domain under defined rules — see
-   "Two-Domain Model: Yield Demotion" below and `DESIGN.md` §4.
+   "Two-Domain Model: Yield Demotion" below and `DESIGN.org` §4.
 
 3. **Client/server from day one.** The editor core (server) knows nothing
    about rendering or input. Clients send raw input events; the server
@@ -139,7 +139,7 @@ unavailable, which constrains any future crates.io publication (AC-5).
 The server's primary entity graph: **Workspaces** scope settings and group
 buffers; **Buffers** hold text, undo, and metadata; **Views** hold a cursor
 set and viewport into one buffer; **Clients** attach windows to views.
-Cursors belong to views, never to buffers. Full data model: `DESIGN.md` §2.
+Cursors belong to views, never to buffers. Full data model: `DESIGN.org` §2.
 
 ## Directory Structure
 
@@ -147,7 +147,7 @@ Cursors belong to views, never to buffers. Full data model: `DESIGN.md` §2.
 iota/
 ├── Cargo.toml                  # Workspace manifest
 ├── CLAUDE.md                   # This file
-├── DESIGN.md                   # Detailed technical design
+├── DESIGN.org                   # Detailed technical design
 ├── iota-project-plan.org       # Implementation path
 ├── crates/
 │   ├── iota-core/              # Buffer, undo, region, cursor, view primitives
@@ -165,10 +165,10 @@ iota/
 │   ├── vim/                    # Vim keybinding package
 │   └── emacs/                  # Emacs keybinding package
 ├── docs/
-│   ├── multiple-cursor-semantics.md
+│   ├── multiple-cursor-semantics.org
 │   ├── lua-stdlib-design.md
 │   ├── reference-extension.md
-│   └── protocol.md
+│   └── protocol.org
 └── tests/
 ```
 
@@ -223,7 +223,7 @@ completes without yielding ran in the interactive domain. A command that
 yields is demoted to the background domain at the moment of its first yield;
 the keystroke pipeline does not wait for it.**
 
-Consequences (full semantics in `DESIGN.md` §4):
+Consequences (full semantics in `DESIGN.org` §4):
 
 - Subsequent keystrokes may be processed before a demoted command resumes.
 - A resumed command must not assume buffer or cursor state is unchanged. The
@@ -322,7 +322,7 @@ now so they exist before the problem does:
 
 Note that boundary cost is distinct from **protocol round-trip cost** on the
 keystroke path; that has its own budget and design constraints in
-`DESIGN.md` §6.
+`DESIGN.org` §6.
 
 ## Interactive ↔ Background Handoff
 
@@ -350,7 +350,7 @@ interactive path, sharing mutable state between domains by reference.
 
 Decisions 1–13 carry forward from the 2026-03/04 documents; 14–17 were
 resolved in the 2026-06 review. Full rationale in the decision log below and
-`DESIGN.md`.
+`DESIGN.org`.
 
 1. **Coroutines for async** (not callbacks, not promises). Linear code,
    natural cancellation, coherent stack traces, idiomatic Lua.
@@ -360,7 +360,7 @@ resolved in the 2026-06 review. Full rationale in the decision log below and
 4. **Views as siblings of buffers**, both owned by the editor core. Views
    hold `BufferId`s, never buffer references. **Cursors belong to views.**
    Each client gets independent views by default; two clients may attach to
-   the same view for tmux-style mirroring. See `DESIGN.md` §2–3.
+   the same view for tmux-style mirroring. See `DESIGN.org` §2–3.
 5. **Mode categories with priority** (language < service < completion < UI),
    `when` predicates, explicit fallthrough.
 6. **Modal primitives as first-class concepts**: states, operators, motions,
@@ -369,7 +369,7 @@ resolved in the 2026-06 review. Full rationale in the decision log below and
    cursors, usually with one element." Semantics — including undo, edit
    ordering, LSP policies, operator-count combinatorics, **and the
    cursors × views × clients axis** — are specified in
-   `docs/multiple-cursor-semantics.md`, which must exist before Phase 1 code
+   `docs/multiple-cursor-semantics.org`, which must exist before Phase 1 code
    that touches cursors.
 8. **Client/server protocol**: clients send raw input events; semantic
    meaning lives on the server. MessagePack-RPC over Unix sockets / named
@@ -477,7 +477,7 @@ Each crate inherits via `[lints] workspace = true`.
 - Module-based organization with explicit exports
 - snake_case functions and variables
 - Error convention: programmer errors raise; environmental failures return
-  `nil, err` (full convention in `DESIGN.md` §9)
+  `nil, err` (full convention in `DESIGN.org` §9)
 - Document all public API functions
 
 ## Suggested Dependencies
@@ -555,7 +555,7 @@ the API changed incompatibly with the plan.
 | Encoding | UTF-8 internal, lossy-load flag | No silent lossy round-trips |
 | Error handling | Catch at dispatch boundary | No Lua error crashes the editor |
 | Protocol discipline | Crate-level enforcement | Clients cannot depend on core; Phase 4 is a transport swap |
-| Boundary cost | Profile Phase 5; contingencies pre-authorized. **Measured 2026-07-09 (G5-4): keystroke p50 ~40µs, ~25× under budget — all contingencies stay unbuilt**; many-cursor remains unprofiled. **2026-07-10 (AL-1): 205 KB syntax-attached buffer p50 666µs — inside budget with ~⅓ headroom; decomposed (treesitter.md §6.5): reparse 409µs, span queries 31µs — background highlighting measured and declined** | Compiled tries, inlined hot commands, dual dispatch |
+| Boundary cost | Profile Phase 5; contingencies pre-authorized. **Measured 2026-07-09 (G5-4): keystroke p50 ~40µs, ~25× under budget — all contingencies stay unbuilt**; many-cursor remains unprofiled. **2026-07-10 (AL-1): 205 KB syntax-attached buffer p50 666µs — inside budget with ~⅓ headroom; decomposed (treesitter.org §6.5): reparse 409µs, span queries 31µs — background highlighting measured and declined** | Compiled tries, inlined hot commands, dual dispatch |
 | Pre-code docs | **Timeboxed to 4 weeks** (2026-06) | Design accretion is the project's current top risk; documents are corrected by code, not perfected before it |
 | Name | **Keep "iota"** (2026-07-28, AC-1) | Collision with dormant gchp/iota and the searchability tax accepted — small collision, good name. Constrains crates.io publication (AC-5) |
 | License | **AGPL-3.0-or-later** (2026-07-28, AC-3) | Extensions should necessarily be open source; no permissive split for `runtime/`. Workspace-inherited metadata, CI-enforced on every package |

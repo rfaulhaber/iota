@@ -48,7 +48,7 @@ pub struct Buffer {
     /// (DESIGN §6.3); recorded on the single mutation path so undo/redo damage
     /// like forward edits.
     damage: Damage,
-    /// Bounded log of changes for the syntax layer (docs/treesitter.md §3),
+    /// Bounded log of changes for the syntax layer (docs/treesitter.org §3),
     /// recorded alongside damage and drained via
     /// [`take_syntax_edits`](Buffer::take_syntax_edits).
     syntax_edits: SyntaxLog,
@@ -308,7 +308,7 @@ impl Buffer {
         Ok(self.store.slice(start..end))
     }
 
-    // ── Search (docs/search.md §3–4) ─────────────────────────────────
+    // ── Search (docs/search.org §3–4) ─────────────────────────────────
 
     /// Enumerate matches of `spec` in `range` (default: the whole buffer),
     /// capped at [`MATCH_CAP`](crate::search::MATCH_CAP).
@@ -339,7 +339,7 @@ impl Buffer {
     /// with `replacement`, as **one** applied batch — one version bump, one
     /// mark remap, one undo record (DESIGN §15 invariant 3). Returns the
     /// replacement count. Refuses sets over the cap rather than silently
-    /// replacing a clipped prefix (docs/search.md §8.1).
+    /// replacing a clipped prefix (docs/search.org §8.1).
     pub fn replace_all(
         &mut self,
         spec: &SearchSpec,
@@ -568,7 +568,7 @@ impl Buffer {
     }
 
     /// Drain the syntax-edit log accumulated since the last drain
-    /// (docs/treesitter.md §3). Like damage, records come from the single
+    /// (docs/treesitter.org §3). Like damage, records come from the single
     /// mutation path, so undo/redo feed the syntax layer like forward edits.
     pub fn take_syntax_edits(&mut self) -> SyntaxDrain {
         self.syntax_edits.take()
@@ -582,7 +582,7 @@ impl Buffer {
     }
 
     /// A cheap snapshot of the store for a background consumer (background
-    /// parsing, `docs/async-loop.md` AL1-6). Edits applied to this buffer
+    /// parsing, `docs/async-loop.org` AL1-6). Edits applied to this buffer
     /// after the snapshot is taken are invisible to it; pair with
     /// [`take_syntax_edits`](Buffer::take_syntax_edits) draining at snapshot
     /// time and replaying against it later to catch up.
@@ -984,7 +984,7 @@ mod tests {
         assert!(damage.contains(1));
     }
 
-    // ── Search & replace (docs/search.md §3–4, §8.1) ─────────────────
+    // ── Search & replace (docs/search.org §3–4, §8.1) ─────────────────
 
     fn literal(pattern: &str) -> SearchSpec {
         SearchSpec {
@@ -1097,7 +1097,7 @@ mod tests {
         assert_eq!(buf.text(), "cat dog cat");
     }
 
-    // ── Syntax-edit log (docs/treesitter.md §3) ──────────────────────
+    // ── Syntax-edit log (docs/treesitter.org §3) ──────────────────────
 
     fn drained_edits(buf: &mut Buffer) -> Vec<SyntaxEdit> {
         match buf.take_syntax_edits() {

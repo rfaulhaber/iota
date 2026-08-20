@@ -1,5 +1,5 @@
 //! `iota-tui`: the interactive terminal client (a Phase 5 pull-forward, design
-//! in `docs/tui.md`). It renders the client-side read model and forwards raw key
+//! in `docs/tui.org`). It renders the client-side read model and forwards raw key
 //! events; all editor semantics live on the server.
 //!
 //! Per Protocol Discipline (Rule 2) this crate depends only on `iota-client` and

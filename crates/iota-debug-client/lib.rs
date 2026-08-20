@@ -75,7 +75,7 @@ pub fn run<R: BufRead + 'static, W: Write + 'static>(
             Action::Refresh => {
                 // The server pushes unsolicited state while the REPL idles at
                 // its prompt (a demoted command resuming, a background parse
-                // installing — docs/async-loop.md AL1-2): apply whatever has
+                // installing — docs/async-loop.org AL1-2): apply whatever has
                 // arrived so the reprint shows the present, not the past.
                 if client.drain().is_err() {
                     break;
@@ -198,7 +198,7 @@ pub fn run<R: BufRead + 'static, W: Write + 'static>(
         // Everything above this point that reached the server is answered with
         // at least a re-render; block for it so the screen reflects the result.
         // Then settle: background completions may have pushed renders while
-        // the REPL idled (docs/async-loop.md AL1-2), and `tick` returns on the
+        // the REPL idled (docs/async-loop.org AL1-2), and `tick` returns on the
         // *first* render in the queue — drain the rest so the print below is
         // the latest state, not a stale intermediate.
         if client.tick().is_err() || client.drain().is_err() {
@@ -551,7 +551,7 @@ fn shape_name(shape: CursorShape) -> &'static str {
 }
 
 /// A line's spans as text, wrapping styled runs in truecolor SGR sequences
-/// (docs/treesitter.md §6, HL-7). Default-styled spans stay bare, so
+/// (docs/treesitter.org §6, HL-7). Default-styled spans stay bare, so
 /// unstyled buffers produce escape-free output.
 fn ansi_line(client: &Client, spans: &[StyledSpan]) -> String {
     let mut out = String::new();

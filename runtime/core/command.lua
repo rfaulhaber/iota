@@ -27,7 +27,7 @@ function iota.command.run(ctx, name, args)
   return fn(ctx)
 end
 
--- Global cancel (async-loop.md §9, CG1-8): drop whatever is pending — the
+-- Global cancel (async-loop.org §9, CG1-8): drop whatever is pending — the
 -- view's half-typed operator, then every demoted command and its background
 -- work via the server's C-g sweep. Non-yielding by design: a cancel that
 -- parked would be swept by its own trigger. The operator reset only fires
@@ -68,7 +68,7 @@ function iota.clipboard.read(register)
   return coroutine.yield({ __effect = "clipboard_read", register = register })
 end
 
--- File IO as a yield effect (async-loop.md §8). Both shims follow the
+-- File IO as a yield effect (async-loop.org §8). Both shims follow the
 -- gather-sync → yield → apply-sync shape: a synchronous primitive stages the
 -- operation (returning an opaque token), the command demotes on the yield while
 -- the atomic write / read runs in the background domain, and a synchronous

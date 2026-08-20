@@ -1,7 +1,7 @@
 //! Display-column math (G4-2).
 //!
 //! `CursorMarker.column` on the wire is a char-scalar count — the documented
-//! render-coordinate approximation of a grapheme column (see `docs/tui.md`
+//! render-coordinate approximation of a grapheme column (see `docs/tui.org`
 //! G4-2). How many terminal cells that many chars actually occupies is
 //! terminal knowledge, not editor knowledge: combining marks paint into the
 //! previous cell (0 width), CJK and most emoji are double-wide, and control

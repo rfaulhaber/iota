@@ -1,5 +1,5 @@
 //! Socket transport: framed MessagePack over `interprocess` local sockets
-//! (docs/protocol.md §F-1). The out-of-process counterpart to the in-process
+//! (docs/protocol.org §F-1). The out-of-process counterpart to the in-process
 //! channel transport — same [`ServerTransport`]/[`ClientTransport`] surface, so
 //! the server loop and client are unchanged (Protocol Discipline Rule 3: the
 //! socket is a transport, not a new architecture).

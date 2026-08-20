@@ -355,7 +355,7 @@ impl UserData for BufferHandle {
             this.with_buffer(lua, |buf| Ok(buf.is_lossy_load()))
         });
 
-        // ── Syntax (docs/treesitter.md §5) ───────────────────────────────
+        // ── Syntax (docs/treesitter.org §5) ───────────────────────────────
 
         // Attach a grammar (full parse now, incremental afterwards); `nil`
         // detaches. An unknown language is a programmer error and raises.
@@ -367,7 +367,7 @@ impl UserData for BufferHandle {
             };
             // The registry check stays synchronous and raising: an unknown
             // grammar must fail the call, never a silent background job
-            // (docs/async-loop.md §4). Checked before the path split so the
+            // (docs/async-loop.org §4). Checked before the path split so the
             // raise cannot move off-thread.
             if iota_treesitter::language(&name).is_none() {
                 return Err(mlua::Error::external(
@@ -377,7 +377,7 @@ impl UserData for BufferHandle {
             let byte_len = this.with_buffer(lua, |buf| Ok(buf.len_bytes()))?;
             match crate::syntax_jobs::background_threshold(lua) {
                 // Expensive attach with the background machinery installed:
-                // snapshot and parse off-thread (docs/async-loop.md AL1-6). The
+                // snapshot and parse off-thread (docs/async-loop.org AL1-6). The
                 // call returns immediately; the buffer reads detached until
                 // install_ready lands the tree.
                 Some(threshold) if byte_len > threshold => {
@@ -458,7 +458,7 @@ impl UserData for BufferHandle {
             },
         );
 
-        // Retained node handles (TS-4, docs/treesitter.md §7): the smallest
+        // Retained node handles (TS-4, docs/treesitter.org §7): the smallest
         // named node covering `[from, to]` (`to` defaults to `from`) as
         // version-stamped userdata. Unlike the plain tables above, a handle
         // survives the call — and raises `E_STALE` once the buffer advances
@@ -509,7 +509,7 @@ impl UserData for BufferHandle {
 
         // Run a query over the synced tree: bulk list of
         // `{ capture, kind, from, to }` tables in buffer order, one boundary
-        // crossing (docs/treesitter.md §5). Compilation is cached per
+        // crossing (docs/treesitter.org §5). Compilation is cached per
         // (language, source). `{ from =, to = }` restricts to captures
         // intersecting the byte range. `nil` when no language is attached; a
         // malformed query raises (programmer error).
@@ -560,7 +560,7 @@ impl UserData for BufferHandle {
             },
         );
 
-        // ── Search (docs/search.md §4) ──────────────────────────────────
+        // ── Search (docs/search.org §4) ──────────────────────────────────
         // Bulk results in one boundary crossing, like syntax_captures.
         // Pattern typos and capped replace sets are environmental
         // (`nil, { code, message }`); bad offsets and stale segments raise.
@@ -638,7 +638,7 @@ impl UserData for BufferHandle {
             },
         );
 
-        // ── Gather-async replace (docs/search.md §8.1, SR-7) ────────────
+        // ── Gather-async replace (docs/search.org §8.1, SR-7) ────────────
         // The over-threshold `replace_all` tier: stage compiles and
         // snapshots synchronously, the yielded `replace_gather` effect
         // builds the op batch on a worker, and commit applies it on the
@@ -723,7 +723,7 @@ impl UserData for BufferHandle {
     }
 }
 
-/// Parse a search spec table (docs/search.md §2.1). A query-builder object
+/// Parse a search spec table (docs/search.org §2.1). A query-builder object
 /// (`iota.query()`) carries its data under a `spec` field; a plain table is
 /// the spec itself. Returns the spec plus the optional `in_range` execution
 /// range.
@@ -739,7 +739,7 @@ pub(crate) fn parse_search_spec(t: &mlua::Table) -> mlua::Result<(SearchSpec, Op
     };
     if !matches!(t.get::<mlua::Value>("in_syntax_node")?, mlua::Value::Nil) {
         return Err(mlua::Error::external(
-            "in_syntax_node is reserved but not implemented (docs/search.md §15)",
+            "in_syntax_node is reserved but not implemented (docs/search.org §15)",
         ));
     }
     let range = match t.get::<Option<mlua::Table>>("in_range")? {

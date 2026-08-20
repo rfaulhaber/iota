@@ -1,5 +1,5 @@
 //! State transitions produced by `view:set_state`, drained by the `InputRouter`
-//! to fire `on_enter`/`on_exit` hooks (keymap-state-mode.md §4.1).
+//! to fire `on_enter`/`on_exit` hooks (keymap-state-mode.org §4.1).
 //!
 //! `view:set_state` runs deep inside a command's Lua execution, where firing a
 //! hook synchronously would risk unbounded re-entrancy and forbid the hook from

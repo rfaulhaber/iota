@@ -1,4 +1,4 @@
-//! The per-buffer syntax-state store (docs/treesitter.md §2).
+//! The per-buffer syntax-state store (docs/treesitter.org §2).
 //!
 //! One [`Syntax`] per attached buffer, held in Lua app data and initialized
 //! lazily on first attach. Accessors *remove* the entry and hand ownership to
@@ -6,7 +6,7 @@
 //! `Editor` borrow (needed to sync against the buffer) never overlap.
 //!
 //! A slot may instead be **pending**: a background attach parse
-//! (`docs/async-loop.md` AL1-6/7) is in flight and no tree exists yet. Pending
+//! (`docs/async-loop.org` AL1-6/7) is in flight and no tree exists yet. Pending
 //! lives in a side map disjoint from the ready map, so every accessor that
 //! hands out a [`Syntax`] treats it as absent — queries answer their detached
 //! shapes and highlighting renders unstyled — until [`install_ready_syntax`]
@@ -77,7 +77,7 @@ pub(crate) fn remove(lua: &Lua, id: BufferId) {
 
 /// The attached language's name, or — while a background parse runs — the
 /// requested one. Pending reports the request's intent so `buffer:language()`
-/// is stable across the parse (`docs/async-loop.md` §4).
+/// is stable across the parse (`docs/async-loop.org` §4).
 pub(crate) fn language_of(lua: &Lua, id: BufferId) -> Option<String> {
     let store = lua.app_data_ref::<SyntaxStore>()?;
     if let Some(syntax) = store.map.get(&id) {
@@ -92,7 +92,7 @@ pub(crate) fn language_of(lua: &Lua, id: BufferId) -> Option<String> {
 /// parse's result is discarded on arrival by the generation check. There is no
 /// job to abort — and aborting would not help: the tree-sitter parse has no
 /// await points to observe cancellation at, so discarding the stale result is
-/// the only cancellation available (`docs/async-loop.md` AL1-7).
+/// the only cancellation available (`docs/async-loop.org` AL1-7).
 pub(crate) fn begin_pending(lua: &Lua, id: BufferId, name: &str) -> u64 {
     with_store(lua, |store| {
         let generation = store.next_generation;
@@ -181,7 +181,7 @@ pub(crate) fn repending(lua: &Lua, id: BufferId, generation: u64) -> Option<u64>
 }
 
 /// Fetch (compiling on first sight) the query for `(language, source)` from
-/// the VM-wide [`QueryCache`] — compile once per pair, docs/treesitter.md §5.
+/// the VM-wide [`QueryCache`] — compile once per pair, docs/treesitter.org §5.
 /// A malformed source or unknown language is a programmer error and raises.
 pub(crate) fn cached_query(
     lua: &Lua,
@@ -215,7 +215,7 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(iota_treesitter::highlights_query(&name).map(str::to_owned))
         })?,
     )?;
-    // Same contract for the bundled indents queries (docs/treesitter.md §8).
+    // Same contract for the bundled indents queries (docs/treesitter.org §8).
     syntax.set(
         "indents_query",
         lua.create_function(|_, name: String| {

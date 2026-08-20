@@ -45,7 +45,7 @@ impl ChildTransport {
     /// Spawn `cmd args…` with `root` as its working directory. stderr is
     /// discarded: draining it would need a task this layer cannot spawn,
     /// and an undrained pipe would eventually block the server; capture
-    /// is a deferred nicety (`docs/lsp.md` §14). Must be called within a
+    /// is a deferred nicety (`docs/lsp.org` §14). Must be called within a
     /// tokio runtime context — the child's pipes register with its
     /// reactor.
     pub fn spawn(cmd: &str, args: &[String], root: &Utf8Path) -> std::io::Result<ChildTransport> {

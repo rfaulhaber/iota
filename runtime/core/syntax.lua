@@ -1,5 +1,5 @@
 -- iota standard library (core): syntax-tree introspection tools
--- (docs/treesitter.md §5).
+-- (docs/treesitter.org §5).
 --
 -- Neutral commands over the buffer syntax surface — no bindings, no policy.
 -- Language *detection* (extension → language) belongs to the mode/hook layer;
@@ -77,7 +77,7 @@ function iota.syntax.group_for(capture)
   return nil
 end
 
--- ── Theme (TS-3, docs/treesitter.md §6.3) ───────────────────────────────
+-- ── Theme (TS-3, docs/treesitter.org §6.3) ───────────────────────────────
 --
 -- Highlight group → style spec. Like `capture_groups`, this is policy data:
 -- users and packages override entries by assigning into the table. Specs are
@@ -105,7 +105,7 @@ iota.syntax.theme = {
   strong      = { bold = true },
   type        = { fg = "#e5c07b" },
   variable    = { fg = "#e06c75" },
-  -- Overlay groups (docs/search.md §5): resolved by name through
+  -- Overlay groups (docs/search.org §5): resolved by name through
   -- `style_for_group`, never through captures. The current match inverts
   -- (dark text on the accent) so it reads apart from its siblings.
   ["search.match"]   = { bg = "#3e4452" },
@@ -113,7 +113,7 @@ iota.syntax.theme = {
 }
 
 -- Resolve one theme group *name* to its spec — the overlay path
--- (docs/search.md §5): `view:set_overlay` spans name groups directly, so no
+-- (docs/search.org §5): `view:set_overlay` spans name groups directly, so no
 -- capture vocabulary or `group_for` stripping applies. `nil` (unknown group)
 -- degrades the span to unpainted, mirroring unmapped captures.
 function iota.syntax.style_for_group(group)
@@ -134,7 +134,7 @@ function iota.syntax.styles_for(captures)
   return out
 end
 
--- ── Structural objects (TS-4, docs/treesitter.md §7) ────────────────────
+-- ── Structural objects (TS-4, docs/treesitter.org §7) ────────────────────
 --
 -- Like `capture_groups`, node kinds are grammar vocabulary, so the mapping
 -- from abstract objects ("function") to concrete kinds is policy data, per
@@ -226,7 +226,7 @@ function iota.syntax.object_region(buf, at, object, inner)
   return { from = from, to = to }
 end
 
--- ── Indentation (TS-5, docs/treesitter.md §8) ───────────────────────────
+-- ── Indentation (TS-5, docs/treesitter.org §8) ───────────────────────────
 --
 -- Indent computation is policy over the bulk-query path (IN-1): one
 -- point-ranged query per line returns the anchor's ancestor chain, and the

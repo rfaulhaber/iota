@@ -7,7 +7,7 @@
 -- (runtime/vim) — emacs would bind `M-x` to the same `iota.commandline.enter`
 -- with its own parse. Line editing is append/backspace only (v1): no in-line
 -- cursor or completion. History rides the shared `iota.history` ring
--- (docs/search.md §10) on <up>/<down>.
+-- (docs/search.org §10) on <up>/<down>.
 
 iota.commandline = iota.commandline or {}
 

@@ -1,4 +1,4 @@
--- iota baseline: the bundled language modes (docs/hooks-modes-settings.md §E-2).
+-- iota baseline: the bundled language modes (docs/hooks-modes-settings.org §E-2).
 --
 -- Defaults over the neutral mode framework (runtime/core/mode.lua): opening a
 -- recognized file auto-attaches its tree-sitter grammar, so it highlights and

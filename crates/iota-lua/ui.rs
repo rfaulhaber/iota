@@ -37,7 +37,7 @@ pub enum UiEffect {
     /// serve loop returns.
     Shutdown,
     /// Drop every parked command and orphaned background artifact — the global
-    /// C-g sweep (`docs/async-loop.md` §9). The server runs the sweep at the
+    /// C-g sweep (`docs/async-loop.org` §9). The server runs the sweep at the
     /// end of the segment's tail, after this segment's parks have landed in
     /// its ownership bookkeeping (CG1-3).
     CancelPending,

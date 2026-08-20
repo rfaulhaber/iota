@@ -1,4 +1,4 @@
-//! LSP client mechanism (`docs/lsp.md`, expanding `DESIGN.md` §13).
+//! LSP client mechanism (`docs/lsp.org`, expanding `DESIGN.org` §13).
 //!
 //! One crate, actor-per-server (L-1): JSON-RPC `Content-Length` framing
 //! ([`codec`]), the message model ([`message`]), the transport abstraction

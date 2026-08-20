@@ -5,7 +5,7 @@
 //! resize, or scroll, and a damaged-line [`ViewDelta`] otherwise (DESIGN
 //! §6.3). The delta covers the buffer's accumulated damage — merged with
 //! highlight damage, since a reparse can recolor lines no edit touched
-//! (docs/treesitter.md §6) — clamped to the viewport, and carries a
+//! (docs/treesitter.org §6) — clamped to the viewport, and carries a
 //! `truncate` count when a structural edit may have shrunk the buffer. A
 //! `scroll`-carrying delta is a later optimization; scrolling re-snapshots.
 //!
@@ -43,7 +43,7 @@ pub(crate) struct RenderState {
     /// message. A fresh (absent) map entry counts as "never sent," so the
     /// first render for any (connection, view) always emits one.
     pub(crate) path: Option<String>,
-    /// The view's overlay epoch as of this render (docs/search.md §5).
+    /// The view's overlay epoch as of this render (docs/search.org §5).
     /// Overlay changes bump no buffer version, so this is what tells a
     /// connection its painted lines are behind — including view-sharing
     /// mirrors, which each compare their own last-seen epoch.
@@ -85,7 +85,7 @@ pub(crate) fn render(
         };
         let damage = editor.buffer_mut(buffer_id)?.take_damage();
         // Overlays outlived by an edit are dropped here, once, on the first
-        // render after the buffer moved (docs/search.md §5): dropping bumps
+        // render after the buffer moved (docs/search.org §5): dropping bumps
         // the epoch, so previously painted lines repaint clean below.
         let overlay_epoch = {
             let view = editor.view_mut(core_view)?;
@@ -281,7 +281,7 @@ fn spans_for(
 
 /// Merge the view's overlays into the syntax span map for `indices` — the
 /// third client of the later-paint-wins merge (HL-6), after the root and
-/// injection layers (docs/search.md §5). Namespaces paint in name order
+/// injection layers (docs/search.org §5). Namespaces paint in name order
 /// (deterministic across the HashMap); span order within a namespace is
 /// preserved by the stable sort at set time, so a later same-range span
 /// (`search.current` over its `search.match` twin) wins. Overlays not
@@ -543,7 +543,7 @@ mod tests {
         );
     }
 
-    // ── Overlay merge (docs/search.md §5) ────────────────────────────
+    // ── Overlay merge (docs/search.org §5) ────────────────────────────
 
     use iota_core::buffer::BufferId;
     use iota_core::view::Overlay;

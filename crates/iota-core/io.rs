@@ -2,7 +2,7 @@
 //!
 //! These run in the background domain (tokio worker threads). The interactive
 //! path never calls them directly; they are the job bodies behind the
-//! dispatcher's `io` yield effect (`docs/async-loop.md` §8) — a command
+//! dispatcher's `io` yield effect (`docs/async-loop.org` §8) — a command
 //! parks at the yield, the scheduler runs the future, and the completion
 //! resumes the coroutine on the main thread.
 //!

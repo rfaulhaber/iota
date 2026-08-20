@@ -1,5 +1,5 @@
 //! The transport seam: either an in-process duplex pair of typed channels or a
-//! framed socket, behind one enum each direction (DESIGN §6.1, docs/protocol.md).
+//! framed socket, behind one enum each direction (DESIGN §6.1, docs/protocol.org).
 //!
 //! In-process mode is a transport, not a shortcut (Protocol Discipline Rule 3):
 //! the server still owns all state and the client still only sends events and

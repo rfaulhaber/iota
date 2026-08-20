@@ -76,7 +76,7 @@ pub struct Pumped {
 /// The Lua setup installed into the `iota` global: the command registry and the
 /// async shims that turn a yield into an effect descriptor. Authored as a real
 /// `.lua` file and embedded at compile time so the binary stays self-contained
-/// (keymap-state-mode.md §13.x packaging).
+/// (keymap-state-mode.org §13.x packaging).
 const SETUP_LUA: &str = include_str!("../../runtime/core/command.lua");
 
 /// A value handed back to a parked coroutine when its effect completes.
@@ -500,7 +500,7 @@ impl Dispatcher {
                 )?;
                 None
             }
-            // Project search (docs/search.md §9): the consuming command parks
+            // Project search (docs/search.org §9): the consuming command parks
             // until the walker's next push. The waiter closure delivers the
             // resumption job-side — like a completed sleep/io job, no server
             // relay — and the walker's job id becomes the parked command's,
@@ -518,7 +518,7 @@ impl Dispatcher {
                     }),
                 )?
             }
-            // Replace gather (docs/search.md §8.1): the compiled query and
+            // Replace gather (docs/search.org §8.1): the compiled query and
             // store snapshot were staged on the main thread; the job builds
             // the op batch off-thread with between-match cancellation (S-12)
             // and stashes it back for `commit_replace` on the resumed
@@ -1427,7 +1427,7 @@ mod tests {
         assert_eq!(runtime.eval::<String>("RESULT").unwrap(), "fresh");
     }
 
-    // ── AL-2: file-IO effects (docs/async-loop.md §8) ────────────────
+    // ── AL-2: file-IO effects (docs/async-loop.org §8) ────────────────
 
     fn io_tempdir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()

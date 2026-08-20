@@ -1,4 +1,4 @@
-//! Animation state machines (GC-2; `docs/gui.md` §4 "Animation & pacing"):
+//! Animation state machines (GC-2; `docs/gui.org` §4 "Animation & pacing"):
 //! the scroll interpolator and the caret-blink phase math. Both are pure over
 //! injected clocks — no `Instant::now()` here — so the §6 headless tests can
 //! feed viewport states and ticks and assert offsets, clamp, and settle.

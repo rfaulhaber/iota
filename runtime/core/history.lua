@@ -1,4 +1,4 @@
--- iota standard library (core): input-history rings (docs/search.md §10).
+-- iota standard library (core): input-history rings (docs/search.org §10).
 --
 -- One shared primitive for line-entry states: a bounded, in-memory ring of
 -- accepted inputs with a walk cursor. `prev`/`next` step older/newer from the

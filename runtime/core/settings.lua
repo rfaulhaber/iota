@@ -1,5 +1,5 @@
 -- iota standard library (core): the settings hierarchy
--- (docs/hooks-modes-settings.md §E-3, DESIGN §10).
+-- (docs/hooks-modes-settings.org §E-3, DESIGN §10).
 --
 -- A neutral tool like `hook`/`mode`: it defines *how* a setting resolves over
 -- `global → workspace → mode → buffer-local`, imposing no concrete settings

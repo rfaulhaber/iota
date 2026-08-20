@@ -1,4 +1,4 @@
--- iota standard library (core): LSP policy (docs/lsp.md L-7, LS-2).
+-- iota standard library (core): LSP policy (docs/lsp.org L-7, LS-2).
 --
 -- The engine layer (`iota.lsp.__*`, installed by the server) owns the wire:
 -- spawning servers, document sync, lifecycle. This module owns policy: the
@@ -63,7 +63,7 @@ iota.hook.add("buffer-save", function(payload)
   end
 end, { id = "lsp-did-save" })
 
--- Observability first (docs/lsp.md §4): every debugging session starts
+-- Observability first (docs/lsp.org §4): every debugging session starts
 -- at `:lsp-status`.
 iota.command.define("lsp-status", function()
   local list = iota.lsp.instances()

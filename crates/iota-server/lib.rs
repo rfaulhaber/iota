@@ -11,7 +11,7 @@
 //!
 //! The loop is synchronous but **multi-client** (F-2): per-connection forwarder
 //! threads drain each transport into one merged, connection-tagged channel the
-//! single Lua thread services (`docs/protocol.md` P4-8), so many clients share
+//! single Lua thread services (`docs/protocol.org` P4-8), so many clients share
 //! one editor without a background async runtime yet. Clients open independent
 //! views onto shared buffers; an edit from one is broadcast to the others. The
 //! server is the *only* place that maps connection-scoped wire ids
@@ -110,7 +110,7 @@ impl Server {
 
         let mut editor = Editor::new();
         // The implicit workspace roots at the server's working directory —
-        // the project-search walk root (docs/search.md §9) until workspace
+        // the project-search walk root (docs/search.org §9) until workspace
         // management proper lands (Phase 11). A non-UTF-8 cwd leaves the
         // root unset; project search then reports `no_root`.
         if let Ok(cwd) = std::env::current_dir()
@@ -135,7 +135,7 @@ impl Server {
         // walker (SR-6) rides the same scheduler.
         search_jobs::install(runtime.lua(), Arc::clone(&scheduler))?;
         project_search::install(runtime.lua(), Arc::clone(&scheduler));
-        // The LSP engine layer (docs/lsp.md LS-2): registry, (server, root)
+        // The LSP engine layer (docs/lsp.org LS-2): registry, (server, root)
         // instances, and debounced document sync. CORE_LSP's policy wrappers
         // (loaded by keymap::install below) bind to it.
         lsp::install(runtime.lua(), Arc::clone(&scheduler))?;
@@ -599,7 +599,7 @@ impl ServeLoop {
             }
             self.render_buffer_windows(install.buffer);
         }
-        // LSP traffic (docs/lsp.md LS-2): pump instance events (deferred
+        // LSP traffic (docs/lsp.org LS-2): pump instance events (deferred
         // didOpens, exits) and flush due document-sync deadlines. No
         // rendering yet — diagnostics paint arrives in LS-3.
         {
@@ -651,7 +651,7 @@ impl ServeLoop {
     /// returned flags, `gone` means the owner's session must be removed by
     /// the caller — a send failed, or the segment asked to quit.
     fn after_segment(&mut self, owner: Option<ConnId>) -> AfterInput {
-        // The LSP dirty sweep (docs/lsp.md L-4): every edit source ends its
+        // The LSP dirty sweep (docs/lsp.org L-4): every edit source ends its
         // segment here, so a version compare against the sync ledger is the
         // whole keystroke-path cost of document sync.
         lsp::note_edits(self.runtime.lua());
@@ -679,7 +679,7 @@ impl ServeLoop {
         }
         // Requests queued by a quitting/vanished owner drain as owner-gone —
         // resolved `nil` — rather than sitting queued to bleed into the next
-        // segment (the pre-AL same-tick edge recorded in docs/protocol.md).
+        // segment (the pre-AL same-tick edge recorded in docs/protocol.org).
         let relay_owner = if gone { None } else { owner };
         if self.relay_client_requests(relay_owner) {
             gone = true;
@@ -697,7 +697,7 @@ impl ServeLoop {
         }
     }
 
-    /// The global C-g sweep (`docs/async-loop.md` §9): drop every parked
+    /// The global C-g sweep (`docs/async-loop.org` §9): drop every parked
     /// command and its background job, clear the ownership and prompt
     /// bookkeeping, then sweep each subsystem registry for orphaned artifacts,
     /// in the fixed CG1-4 order — cancel first, so the registries' "nothing
@@ -1997,7 +1997,7 @@ fn render_view(
     }
     conn.last_render.insert(wire_view, state);
     // Any styles the render interned must reach the client before the spans
-    // that reference them (docs/treesitter.md §6, HL-4).
+    // that reference them (docs/treesitter.org §6, HL-4).
     let new_styles = iota_lua::highlight::take_new_styles(runtime.lua());
     if !new_styles.is_empty() {
         transport.send(FromServer::Notification(ServerNotification::StyleTable(
@@ -2337,7 +2337,7 @@ mod tests {
 
     /// `set-language` restyles without any buffer edit: the server must push
     /// a style table for the new interned styles and a render whose spans
-    /// reference them (docs/treesitter.md §6).
+    /// reference them (docs/treesitter.org §6).
     #[test]
     fn set_language_pushes_styles_and_styled_spans() {
         let (client, server) = in_process();
@@ -5256,7 +5256,7 @@ mod tests {
         handle.join().unwrap().unwrap();
     }
 
-    // ── Slice CG: global cancel (docs/async-loop.md §9) ──────────────────
+    // ── Slice CG: global cancel (docs/async-loop.org §9) ──────────────────
 
     /// The nap/check config the cancel tests share: `NAPPING` proves the
     /// command parked (set before its yield), `RESUMED` that its body ran on.
@@ -5527,7 +5527,7 @@ mod tests {
 
         // No further input. The immediate status and the still-unstyled pending
         // render precede the background install, which interns the theme styles
-        // and pushes them ahead of the repaint (docs/treesitter.md §6, HL-4).
+        // and pushes them ahead of the repaint (docs/treesitter.org §6, HL-4).
         let mut style_entries = Vec::new();
         loop {
             match client.recv().unwrap() {

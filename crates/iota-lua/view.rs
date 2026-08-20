@@ -101,7 +101,7 @@ impl UserData for ViewHandle {
             Ok(())
         });
 
-        // ── Overlays (docs/search.md §5) ─────────────────────────────
+        // ── Overlays (docs/search.org §5) ─────────────────────────────
         // `spans` is an array of `{ from, to, group }`. Theme groups resolve
         // to interned style ids now, at set time (an unknown group degrades
         // to unpainted, like an unmapped capture); offsets validate against
@@ -175,7 +175,7 @@ impl UserData for ViewHandle {
             })
         });
 
-        // ── Background scans (docs/search.md §7, SR-5) ───────────────
+        // ── Background scans (docs/search.org §7, SR-5) ───────────────
         // Spawn (or supersede) the whole-buffer background scan for this
         // view's search session; the result lands through
         // `iota.search.__install` and the count echo routes to `client`
@@ -209,7 +209,7 @@ impl UserData for ViewHandle {
 
         // Insert `text` at *every* caret as one batch / undo node. Right-gravity
         // marks ride each caret to the end of its own inserted text
-        // (multiple-cursor-semantics.md §5.2); a single cursor is the len==1 case.
+        // (multiple-cursor-semantics.org §5.2); a single cursor is the len==1 case.
         // `opts.coalesce` joins the buffer's pending undo group instead
         // (DESIGN §7): `true` = the decision-16 default idle break, a number =
         // a custom idle in milliseconds.
@@ -414,7 +414,7 @@ impl UserData for ViewHandle {
             })
         });
 
-        // ── Selection API (keymap-state-mode.md §13.2/§13.3) ─────────
+        // ── Selection API (keymap-state-mode.org §13.2/§13.3) ─────────
         // The neutral surface a selection-first package (kakoune/helix) or a
         // visual mode builds verbs over. A command reads `cursors()`, computes a
         // new selection set, and writes it back here. None of these change text,
@@ -511,7 +511,7 @@ impl UserData for ViewHandle {
             })
         });
 
-        // The operator primitive (multiple-cursor-semantics.md §4.1, §5.2):
+        // The operator primitive (multiple-cursor-semantics.org §4.1, §5.2):
         // collapse each cursor `i` to `carets[i]` (before-coords), then apply
         // `edits` as one batch — all inside one `transact`, so it is a single
         // undo node and the carets ride the marks to their post-edit positions.
@@ -581,7 +581,7 @@ impl UserData for ViewHandle {
             })
         });
 
-        // ── File IO primitives (async-loop.md §8) ────────────────────
+        // ── File IO primitives (async-loop.org §8) ────────────────────
         // Granular, synchronous, main-thread halves of the save/open effects.
         // Lua's `iota.io.*` shims stage here, yield the `io` effect, and apply
         // here on resume; the atomic write / read runs in between, off-thread.

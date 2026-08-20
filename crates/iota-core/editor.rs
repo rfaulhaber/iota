@@ -362,7 +362,7 @@ impl Editor {
 
     /// Run a batch edit against `buffer_id` as its own undo step — the
     /// view-less [`transact`](Editor::transact) for buffer-level batch
-    /// primitives (`replace_all`, docs/search.md §8.1) that must not join a
+    /// primitives (`replace_all`, docs/search.org §8.1) that must not join a
     /// pending typing burst. Break-first and commit-after are hold-aware
     /// exactly like [`transact`](Editor::transact); with no view there is no
     /// cursor snapshot to stamp — cursors follow the edit through mark

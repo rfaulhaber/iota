@@ -43,7 +43,7 @@ impl Damage {
 
     /// Fold `other` into this damage: the union covers every line either
     /// covered. Used by the renderer to combine buffer damage with highlight
-    /// damage (docs/treesitter.md §6, HL-5).
+    /// damage (docs/treesitter.org §6, HL-5).
     pub fn merge(&mut self, other: &Damage) {
         self.lines.extend(&other.lines);
         if let Some(from) = other.from {

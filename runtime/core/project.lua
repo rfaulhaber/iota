@@ -1,4 +1,4 @@
--- iota standard library (core): project-wide search (docs/search.md §9, SR-6).
+-- iota standard library (core): project-wide search (docs/search.org §9, SR-6).
 --
 -- The consuming command *is* the stream (S-10): `workspace:search_async`
 -- spawns the background walker, and `project-search` loops `next_batch` —

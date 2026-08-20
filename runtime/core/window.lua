@@ -1,9 +1,9 @@
 -- iota standard library (core): the neutral window / split-tree manager.
 --
--- Mechanism/policy split (docs/tui.md G3-1): *which* views exist, how rects
+-- Mechanism/policy split (docs/tui.org G3-1): *which* views exist, how rects
 -- reach the client, and what renders are the server's job; *how* windows arrange
 -- — the split-tree shape, even-split geometry, and focus cycling — is paradigm
--- policy and lives here. This is a neutral tool (keymap-state-mode.md §13): vim
+-- policy and lives here. This is a neutral tool (keymap-state-mode.org §13): vim
 -- binds `C-w s`/`C-w v`/etc. to the commands below, a future emacs package would
 -- bind `C-x 2`, and both drive the same tree.
 --

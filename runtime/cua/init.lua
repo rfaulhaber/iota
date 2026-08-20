@@ -1,6 +1,6 @@
 -- iota cua package: the release-default modeless editing model (Slice G-2).
 --
--- Opt-in sibling of runtime/vim (keymap-state-mode.md §13, §14) and the
+-- Opt-in sibling of runtime/vim (keymap-state-mode.org §13, §14) and the
 -- no-config default (decision #33). It redefines the neutral `insert` state to
 -- be *selection-replacing* and carries a CUA / nano / vscode chord set —
 -- shift-arrow selection, C-c/C-x/C-v clipboard, C-a select-all, C-q quit —
@@ -12,7 +12,7 @@
 -- v1 gaps (G2-7): the word-step logic is duplicated from the vim package
 -- (sharing it is a noted cleanup, not a blocker); no S-<page> extends, no
 -- multi-cursor chords. Find landed with Phase 7 (C-f / F3 / S-F3,
--- docs/search.md §11).
+-- docs/search.org §11).
 
 local function is_space(buf, pos)
   if pos < 0 or pos >= buf:len_bytes() then return false end
@@ -324,7 +324,7 @@ iota.state.define("insert", {
     -- C-q runs the F-4 `quit` command (server-side session shutdown).
     ["C-o"] = { run = "edit" },
     ["C-q"] = { run = "quit" },
-    -- Find (Phase 7, docs/search.md §11) — the C-f the G2-7 shipped-state
+    -- Find (Phase 7, docs/search.org §11) — the C-f the G2-7 shipped-state
     -- notes reserved. F3 / S-F3 repeat, the Windows/VS Code idiom; the match
     -- lands selected, so typing replaces it (the cua insert state's rule).
     ["C-f"] = { run = function(ctx) iota.search.start(ctx, { prefix = "Find: " }) end },

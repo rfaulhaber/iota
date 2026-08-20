@@ -1,8 +1,8 @@
 -- iota standard library (core): the operator / motion / text-object framework.
 --
--- This is the *toolbox* (keymap-state-mode.md §9, §13), not a paradigm. It
+-- This is the *toolbox* (keymap-state-mode.org §9, §13), not a paradigm. It
 -- provides the registries and the per-cursor gather-then-apply mechanism
--- (multiple-cursor-semantics.md §4.1); a package (e.g. runtime/vim) supplies the
+-- (multiple-cursor-semantics.org §4.1); a package (e.g. runtime/vim) supplies the
 -- concrete motions/operators/states and decides the verb/object order. A
 -- selection-first package may ignore the operator-pending pieces entirely and
 -- build verbs over selections instead.

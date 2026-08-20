@@ -64,7 +64,7 @@ pub trait TextStore: Debug + Send + Sync {
 
     /// A cheap snapshot of the store's current contents: a structural clone,
     /// not a byte copy. This is the primitive background parsing hands to
-    /// another thread (`docs/async-loop.md` AL1-6) — the snapshot and the
+    /// another thread (`docs/async-loop.org` AL1-6) — the snapshot and the
     /// live store diverge independently from the moment this returns, and a
     /// future CRDT-backed store must satisfy that cheaply too (§2.2,
     /// decision #10).

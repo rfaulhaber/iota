@@ -1,5 +1,5 @@
 //! One running language server: the actor pair and its lifecycle
-//! (L-1, `docs/lsp.md` §4).
+//! (L-1, `docs/lsp.org` §4).
 //!
 //! A [`ServerInstance`] is a pair of tokio tasks around a [`Transport`]:
 //! the writer drains an outbound channel (serialization happens there,

@@ -1,6 +1,6 @@
 -- iota standard library (core): the state + keymap registries and the trie walk.
 --
--- This is the neutral resolution mechanism (keymap-state-mode.md §6, §13). It
+-- This is the neutral resolution mechanism (keymap-state-mode.org §6, §13). It
 -- defines *how* keys resolve against tries; it imposes no paradigm. Packages
 -- (vim, emacs, …) supply states, keymaps, and fallbacks over it.
 

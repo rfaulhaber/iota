@@ -62,7 +62,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // which the server and tests run before this); the install is order-safe.
     crate::client_request::install(lua)?;
     // The file-IO staging map backing `iota.io.save`/`iota.io.edit` (the `save`/
-    // `edit` commands' async effect path, async-loop.md §8). Beside the other
+    // `edit` commands' async effect path, async-loop.org §8). Beside the other
     // per-runtime queues so the server and tests get it from one bootstrap.
     crate::io_effects::install(lua);
     // `iota.syntax` (engine accessors) must exist before core/syntax.lua
@@ -80,7 +80,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // The settings hierarchy: resolution reads active modes (CORE_MODE), and
     // CORE_SYNTAX below defines the `indent_width` setting through it.
     lua.load(CORE_SETTINGS).exec()?;
-    // The input-history rings (docs/search.md §10): a dependency-free
+    // The input-history rings (docs/search.org §10): a dependency-free
     // primitive the command line and the search state both consume, so it
     // loads before either.
     lua.load(CORE_HISTORY).exec()?;
@@ -89,7 +89,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.load(CORE_COMMANDLINE).exec()?;
     lua.load(CORE_OPERATOR).exec()?;
     lua.load(CORE_CURSORS).exec()?;
-    // The search toolbox (docs/search.md): the query builder plus the
+    // The search toolbox (docs/search.org): the query builder plus the
     // incremental-search session/state and its commands. Needs `iota.state`/
     // `iota.command` (CORE_KEYMAP + dispatcher) and CORE_HISTORY above.
     lua.load(CORE_SEARCH).exec()?;
@@ -97,13 +97,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // the neutral `split`/`vsplit`/`close-window`/`focus-next` commands and emits
     // layouts through `iota.window.__emit` (installed by ui::install, run earlier).
     lua.load(CORE_WINDOW).exec()?;
-    // Project-wide search (docs/search.md §9): the streaming consumer command,
+    // Project-wide search (docs/search.org §9): the streaming consumer command,
     // the `*search*` results buffer, and the `search-results` mode. Needs the
     // mode framework (CORE_MODE), the search config (CORE_SEARCH), and the
     // window tree (CORE_WINDOW) above.
     lua.load(CORE_PROJECT).exec()?;
     lua.load(CORE_SYNTAX).exec()?;
-    // LSP policy (docs/lsp.md LS-2): needs the hook bus (buffer-open /
+    // LSP policy (docs/lsp.org LS-2): needs the hook bus (buffer-open /
     // buffer-save tails) and `iota.command`. Its engine layer
     // (`iota.lsp.__*`) is installed separately by the server via
     // `lsp::install`; without it these wrappers soft-fail inert.
@@ -741,7 +741,7 @@ fn command_def(lua: &Lua, name: &str) -> mlua::Result<Option<Function>> {
 }
 
 // The standard Lua, authored as real `.lua` files under `runtime/` and embedded
-// at compile time (keymap-state-mode.md §13): `core` is the neutral toolbox,
+// at compile time (keymap-state-mode.org §13): `core` is the neutral toolbox,
 // `base` the minimal modeless default, `vim` an opt-in paradigm package.
 const CORE_KEYMAP: &str = include_str!("../../runtime/core/keymap.lua");
 const CORE_HOOK: &str = include_str!("../../runtime/core/hook.lua");
@@ -1562,7 +1562,7 @@ mod tests {
         assert_eq!(view_text(&rt, v), "..");
     }
 
-    // ── The search surface (docs/search.md §4, Slice SR-1) ──────────────
+    // ── The search surface (docs/search.org §4, Slice SR-1) ──────────────
 
     #[tokio::test]
     async fn find_all_returns_bulk_matches_with_byte_ranges() {
@@ -1701,7 +1701,7 @@ mod tests {
         .unwrap();
     }
 
-    // ── Incremental search (docs/search.md §6, Slice SR-3) ──────────────
+    // ── Incremental search (docs/search.org §6, Slice SR-3) ──────────────
 
     fn state_of(rt: &LuaRuntime, v: ViewId) -> String {
         let editor = rt.lua().app_data_ref::<Editor>().unwrap();
@@ -1834,7 +1834,7 @@ mod tests {
         assert_eq!(primary_span(&rt, v), (11, 11));
     }
 
-    // ── Background scope (docs/search.md §7, Slice SR-5) ─────────────────
+    // ── Background scope (docs/search.org §7, Slice SR-5) ─────────────────
 
     /// Make every fixture "over threshold": the session searches an
     /// 8-byte window around the anchor synchronously and backgrounds the
@@ -1943,7 +1943,7 @@ mod tests {
         assert_eq!(primary_span(&rt, v), (0, 0));
     }
 
-    // ── Project search (docs/search.md §9, Slice SR-6) ──────────────────
+    // ── Project search (docs/search.org §9, Slice SR-6) ──────────────────
 
     /// The canonicalized tempdir as a fixture root, shedding Windows'
     /// `\\?\` verbatim prefix: Win32 performs no separator normalization on
@@ -2098,7 +2098,7 @@ mod tests {
         );
     }
 
-    // ── Replace (docs/search.md §8, Slice SR-4) ─────────────────────────
+    // ── Replace (docs/search.org §8, Slice SR-4) ─────────────────────────
 
     #[tokio::test]
     async fn replace_command_replaces_all_and_reports() {
@@ -2199,7 +2199,7 @@ mod tests {
         assert_eq!(view_text(&rt, v), "cat cat");
     }
 
-    // ── Async replace-all (docs/search.md §8.1, Slice SR-7) ─────────────
+    // ── Async replace-all (docs/search.org §8.1, Slice SR-7) ─────────────
 
     fn last_message(rt: &LuaRuntime) -> Option<String> {
         let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
@@ -3171,7 +3171,7 @@ mod tests {
         assert_eq!(view_text(&rt, v), "\n");
     }
 
-    // ── Slice TS-1: tree-sitter foundation (docs/treesitter.md) ─────────────
+    // ── Slice TS-1: tree-sitter foundation (docs/treesitter.org) ─────────────
 
     #[tokio::test]
     async fn syntax_node_at_reports_structure_through_lua() {
@@ -3661,7 +3661,7 @@ mod tests {
         assert!(status.contains("@keyword → keyword"), "got: {status}");
     }
 
-    // ── Slice TS-5: indentation (docs/treesitter.md §8) ─────────────────────
+    // ── Slice TS-5: indentation (docs/treesitter.org §8) ─────────────────────
 
     /// Attach `lang`, record `indent_at` for every line (`-1` = no opinion),
     /// then reindent every line in place.
@@ -3925,7 +3925,7 @@ mod tests {
         assert!(status.contains("level 1"), "got: {status}");
     }
 
-    // ── Register model (Slice D-6a, keymap-state-mode.md §9.4) ─────────
+    // ── Register model (Slice D-6a, keymap-state-mode.org §9.4) ─────────
 
     /// First slot of a register, or "" if empty/absent.
     fn reg(rt: &LuaRuntime, name: &str) -> String {
@@ -4081,7 +4081,7 @@ mod tests {
         assert_eq!(view_text(&rt, v), "/tmp/foo.rs");
     }
 
-    // ── Named marks (Slice D-6b, keymap-state-mode.md §9.5) ────────────
+    // ── Named marks (Slice D-6b, keymap-state-mode.org §9.5) ────────────
 
     /// The primary cursor's head offset.
     fn head(rt: &LuaRuntime, view: ViewId) -> usize {
@@ -4211,7 +4211,7 @@ mod tests {
         assert_eq!(view_text(&rt, v), "bc");
     }
 
-    // ── Find-char motions (Slice D-7, keymap-state-mode.md §6.1) ───────
+    // ── Find-char motions (Slice D-7, keymap-state-mode.org §6.1) ───────
 
     /// Feed a find command: the operator (if any), the `f`/`t`/`F`/`T` key, then
     /// the target char (captured as `ctx.arg` via §6.1).
@@ -4408,7 +4408,7 @@ mod tests {
         assert_eq!(view_text(&rt, v), "");
     }
 
-    // ── Command prompt (Slice D-8, keymap-state-mode.md §9.7) ──────────
+    // ── Command prompt (Slice D-8, keymap-state-mode.org §9.7) ──────────
     // The server tokenizes Enter as `<cr>` (§3), so the submit path uses that
     // (the friendly `<enter>` alias is bound too).
 
@@ -4550,7 +4550,7 @@ mod tests {
         assert_eq!(rt.eval::<String>("CAPARGS").unwrap(), "one,two");
     }
 
-    // ── State entry/exit hooks (Slice D-9, keymap-state-mode.md §4.1) ──
+    // ── State entry/exit hooks (Slice D-9, keymap-state-mode.org §4.1) ──
 
     #[tokio::test]
     async fn on_enter_hook_fires_on_a_transition() {
@@ -6100,7 +6100,7 @@ mod tests {
         assert!(same_buffer(&rt, focused, v));
     }
 
-    // ── Slice W-1: window scripting tools (docs/tui.md §W-1) ────────────
+    // ── Slice W-1: window scripting tools (docs/tui.org §W-1) ────────────
 
     fn buffer_path(rt: &LuaRuntime, view: ViewId) -> Option<String> {
         let editor = rt.lua().app_data_ref::<Editor>().unwrap();

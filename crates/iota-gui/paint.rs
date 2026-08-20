@@ -1,5 +1,5 @@
 //! Scene-building helpers: the per-line shaped-layout cache (§4 of
-//! `docs/gui.md`) and the glyph-walk math that keeps paint, caret, and
+//! `docs/gui.org`) and the glyph-walk math that keeps paint, caret, and
 //! hit-testing on one layout (GU-4/GU-7 — the three can never disagree
 //! because they all read the same shaped line).
 

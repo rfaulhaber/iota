@@ -1,6 +1,6 @@
 -- iota vim package: a verb→object modal model over the neutral core.
 --
--- Opt-in (keymap-state-mode.md §13): loaded on top of runtime/core + runtime/base
+-- Opt-in (keymap-state-mode.org §13): loaded on top of runtime/core + runtime/base
 -- when a user wants vim-style editing. It adds the `normal` and `operator-pending`
 -- states, concrete WORD motions / text objects / operators, and the bindings —
 -- all in terms of the core toolbox, never patching Rust. An emacs or kakoune
@@ -132,7 +132,7 @@ end
 iota.textobject.define("af", fn_object(false))
 iota.textobject.define("if", fn_object(true))
 
--- ── Registers: the vim register model (keymap-state-mode.md §9.4) ────────────
+-- ── Registers: the vim register model (keymap-state-mode.org §9.4) ────────────
 -- The store (`iota.register`) is neutral core; everything here is vim policy —
 -- the special registers (black hole `"_`, numbered `"0`/`"1`-`"9`, small-delete
 -- `"-`, uppercase append `"A`-`"Z`) and the unnamed-register mirroring rule.
@@ -402,7 +402,7 @@ function iota.op.paste(ctx, after)
   ctx.view:apply_operator(edits, carets)
 end
 
--- ── `.`-repeat (keymap-state-mode.md §9.1) ─────────────────────────────────
+-- ── `.`-repeat (keymap-state-mode.org §9.1) ─────────────────────────────────
 -- Pure-Lua, package-private. The per-view records are upvalues that persist
 -- across keystrokes (this chunk loads once; the bindings below close over them).
 -- A change stores a replay(ctx) closure rebuilt at the current cursor set; `.`
@@ -796,7 +796,7 @@ do
   insert_def.on_exit = function(ctx) iota.status(""); iota.cursor_style(ctx.view, "block") end
 end
 
--- ── Find-char motions (keymap-state-mode.md §6.1) ────────────────────────────
+-- ── Find-char motions (keymap-state-mode.org §6.1) ────────────────────────────
 -- `f`/`t`/`F`/`T` search the current line for a literal char — captured as
 -- `ctx.arg` via the §6.1 capture rule, the same mechanism named marks use — and
 -- `;`/`,` repeat the last find in the same / opposite direction. Charwise,
@@ -945,7 +945,7 @@ local function install_find_keys(keymaps, run, on_empty)
   keymaps[","] = { run = repeater(true) }
 end
 
--- ── Named marks (keymap-state-mode.md §9.5) ──────────────────────────────────
+-- ── Named marks (keymap-state-mode.org §9.5) ──────────────────────────────────
 -- `m{a-z}` sets a mark, `` `{a-z} `` jumps to it exactly, `'{a-z}` to the first
 -- non-blank of its line; `` `` ``/`''` jump back to the pre-jump position. A mark
 -- is a core mark handle (`buffer:create_mark`), so it remaps across edits for
@@ -1010,7 +1010,7 @@ local function goto_mark(ctx, name, linewise)
   jump_to(ctx, target)
 end
 
--- `*`/`#` (docs/search.md §11): whole-word search for the [%w_] word under
+-- `*`/`#` (docs/search.org §11): whole-word search for the [%w_] word under
 -- the caret (scanning forward to the next word when the caret sits on
 -- whitespace, vim's rule; word chars are ASCII v1, like the word motions).
 -- Seeds `iota.search.last` and steps once via search-next, so `n`/`N`
@@ -1108,7 +1108,7 @@ iota.state.define("normal", {
     -- Ex command line (§9.7): `:` is vim policy over the neutral command-line
     -- state; the prompt prefix and ex-command vocabulary are this package's.
     [":"] = { run = function(ctx) iota.commandline.enter(ctx, ":") end },
-    -- Incremental search (Phase 7, docs/search.md §11): `/`/`?` over the
+    -- Incremental search (Phase 7, docs/search.org §11): `/`/`?` over the
     -- neutral search state, landing a bare caret at the match start
     -- (`select = false` — the selection-first default is core policy, the
     -- collapsed caret is vim's). `n`/`N` honor counts like `;`/`,`.
@@ -1265,7 +1265,7 @@ iota.keymap.base["<esc>"] = { run = function(ctx)
   ctx.view:set_state("normal")
 end }
 
--- Search policy (docs/search.md §11): vim keeps match highlights up after an
+-- Search policy (docs/search.org §11): vim keeps match highlights up after an
 -- accepted search (hlsearch); `search-clear` is the `:noh` analog until the
 -- ex parser lands (Phase 10). Smart-case mirrors vim's `ignorecase` +
 -- `smartcase` pairing.

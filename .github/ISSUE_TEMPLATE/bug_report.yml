@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         Thanks for daily-driving an alpha. Before filing, skim
-        [KNOWN-ISSUES.md](https://github.com/rfaulhaber/iota/blob/main/KNOWN-ISSUES.md) —
+        [KNOWN-ISSUES.org](https://github.com/rfaulhaber/iota/blob/main/KNOWN-ISSUES.org) —
         the gap may already be recorded there.
   - type: input
     id: version

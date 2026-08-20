@@ -3,7 +3,7 @@
 -- Enough to edit, navigate, and save — and nothing that picks a paradigm. It is
 -- modeless: a single `insert` state whose fallback self-inserts, basic motion
 -- keys, and save. No `normal` state, no `<esc>` mode switch — those belong to a
--- package (runtime/vim, runtime/emacs, …) loaded on top (keymap-state-mode.md §13).
+-- package (runtime/vim, runtime/emacs, …) loaded on top (keymap-state-mode.org §13).
 
 -- Self-inserts coalesce into one undo node per typing burst (decision 16):
 -- broken by cursor motion, any non-insert command, or the default 2s idle.
@@ -16,7 +16,7 @@ iota.state.define("insert", {
   end,
 })
 
--- Save via the async atomic effect path (async-loop.md §8): the command demotes
+-- Save via the async atomic effect path (async-loop.org §8): the command demotes
 -- while the write runs and resumes to report. A pathless buffer is not a dead
 -- end: prompt for a target, the way bare `:e` prompts for a source. The no-path
 -- refusal surfaces before any yield, so the retry re-stages whatever the buffer
@@ -38,7 +38,7 @@ iota.command.define("save", function(ctx)
   else
     iota.status(status)
     -- The E-2 seam: a real write completed. LSP's didSave and any user
-    -- save hooks hang here (docs/lsp.md LS-2).
+    -- save hooks hang here (docs/lsp.org LS-2).
     iota.hook.run("buffer-save", {
       view = ctx.view,
       buffer = ctx.buffer,
@@ -68,7 +68,7 @@ iota.command.define("edit", function(ctx)
       return
     end
   end
-  -- The load runs through the async read effect (async-loop.md §8): with a bare
+  -- The load runs through the async read effect (async-loop.org §8): with a bare
   -- `:e`, the command has already parked once at the prompt above and now parks
   -- again at the read — the carried-forward double-park D7 observations cover.
   local status, err = iota.io.edit(ctx.view, path)
@@ -89,7 +89,7 @@ iota.command.define("edit", function(ctx)
 end)
 
 -- Auto-indents when a language is attached; a plain newline otherwise
--- (docs/treesitter.md §8, IN-6) — still paradigm-neutral either way.
+-- (docs/treesitter.org §8, IN-6) — still paradigm-neutral either way.
 iota.keymap.base["<cr>"]    = { run = function(ctx) iota.syntax.newline_and_indent(ctx) end }
 iota.keymap.base["<tab>"]   = { run = function(ctx) ctx.view:insert("\t", { coalesce = true }) end }
 iota.keymap.base["<bs>"]    = { run = function(ctx) ctx.view:delete_backward() end }
@@ -112,7 +112,7 @@ iota.keymap.base["<pageup>"] = { run = function(ctx)
   for _ = 1, ctx.view:viewport().height do ctx.view:move("up") end
 end }
 iota.keymap.base["C-s"]     = { run = "save" }
--- Global cancel (async-loop.md §9): drop pending background commands. Which
+-- Global cancel (async-loop.org §9): drop pending background commands. Which
 -- key means "cancel" is package policy (CG1-8); the neutral base picks C-g.
 iota.keymap.base["C-g"]     = { run = "cancel" }
 -- CUA-style undo/redo: paradigm-neutral defaults a package may rebind.

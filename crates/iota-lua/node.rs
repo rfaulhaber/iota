@@ -1,4 +1,4 @@
-//! Retained syntax-node handles (docs/treesitter.md §7, TS-4).
+//! Retained syntax-node handles (docs/treesitter.org §7, TS-4).
 //!
 //! A handle is a re-derivation recipe — `(buffer, epoch, version, path)` —
 //! not a live tree node (N-1). Every method re-checks the recipe against the

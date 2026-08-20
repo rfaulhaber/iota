@@ -25,7 +25,7 @@ new_key_type! {
     pub struct ViewId;
 }
 
-/// A named, view-scoped decoration layer (docs/search.md §5): absolute byte
+/// A named, view-scoped decoration layer (docs/search.org §5): absolute byte
 /// ranges with opaque style ids, valid only against the buffer version
 /// stamped here. Core stores overlays; it never interprets style ids or
 /// validates ranges against text — the Lua boundary validates at set time,
@@ -61,7 +61,7 @@ pub struct View {
     /// §4). It is here, not in a Lua side table, because it is read on every
     /// keystroke and by the render path, and is genuinely view-scoped.
     state: String,
-    /// Named decoration layers (docs/search.md §5) — the view-local highlight
+    /// Named decoration layers (docs/search.org §5) — the view-local highlight
     /// slot DESIGN §2.1 reserved. View-scoped so two views of one buffer hold
     /// independent searches while clients sharing a view share highlights.
     overlays: HashMap<String, Overlay>,
@@ -114,7 +114,7 @@ impl View {
         self.state = state.into();
     }
 
-    // ── Overlays (docs/search.md §5) ─────────────────────────────────
+    // ── Overlays (docs/search.org §5) ─────────────────────────────────
 
     /// Replace the overlay in `namespace`. Spans are sorted by start (stably,
     /// so a later same-range span keeps winning the render merge) and the
@@ -146,7 +146,7 @@ impl View {
 
     /// Drop every overlay not stamped `version` — the buffer moved on, and
     /// stale byte ranges may split codepoints or overrun lines; a repaint
-    /// without highlights is honest (docs/search.md §12). `true` when
+    /// without highlights is honest (docs/search.org §12). `true` when
     /// anything was dropped (the epoch bumped).
     pub fn drop_stale_overlays(&mut self, version: u64) -> bool {
         let before = self.overlays.len();
@@ -554,7 +554,7 @@ mod tests {
         assert_eq!(ed.view(v2).unwrap().primary().head_offset(buffer), Some(8));
     }
 
-    // ── Overlays (docs/search.md §5) ─────────────────────────────────
+    // ── Overlays (docs/search.org §5) ─────────────────────────────────
 
     #[test]
     fn overlay_set_clear_and_epoch() {

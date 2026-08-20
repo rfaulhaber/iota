@@ -1,4 +1,4 @@
-//! Search over buffer text (`docs/search.md`, DESIGN §14).
+//! Search over buffer text (`docs/search.org`, DESIGN §14).
 //!
 //! Query compilation and execution are Rust; Lua supplies specs and consumes
 //! match ranges in bulk. Execution materializes the searched range via
@@ -11,7 +11,7 @@
 //! All positions are absolute byte offsets into the buffer; a query executed
 //! over a sub-range reports matches in buffer coordinates. Searching a
 //! sub-range treats its edges as text boundaries (`\b`, `^`, `$` anchor at
-//! the slice edge) — acceptable v1 semantics, noted in `docs/search.md` §3.
+//! the slice edge) — acceptable v1 semantics, noted in `docs/search.org` §3.
 
 use regex::{Regex, RegexBuilder};
 
@@ -24,7 +24,7 @@ use crate::error::{Error, Result};
 pub const MATCH_CAP: usize = 10_000;
 
 /// A search query — the boundary type between Lua and the engine
-/// (`docs/search.md` §2.1). Plain data; compile with [`SearchQuery::compile`].
+/// (`docs/search.org` §2.1). Plain data; compile with [`SearchQuery::compile`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SearchSpec {
     pub pattern: String,
@@ -85,7 +85,7 @@ impl SearchQuery {
     ///
     /// An empty pattern matches at every character boundary; that is the
     /// caller's degenerate case to filter (the search session treats an empty
-    /// pattern as an idle session, `docs/search.md` §12).
+    /// pattern as an idle session, `docs/search.org` §12).
     pub fn find_all(&self, text: &str, base: usize, cap: usize) -> Matches {
         // The uncancellable closure makes the None arm unreachable.
         self.find_all_cancellable(text, base, cap, || false)
@@ -100,7 +100,7 @@ impl SearchQuery {
     /// burning its worker instead of enumerating to the end. Returns `None`
     /// when cancelled. A matchless scan has no between-match check points, so
     /// its worst-case cancel latency is the full scan — the accepted gap
-    /// `docs/search.md` §7 documents (windowed scanning is the contingency).
+    /// `docs/search.org` §7 documents (windowed scanning is the contingency).
     pub fn find_all_cancellable(
         &self,
         text: &str,
@@ -157,7 +157,7 @@ impl SearchQuery {
     }
 
     /// [`replace_ops`](Self::replace_ops) with a cancellation probe checked
-    /// between matches (S-12), for the background gather (docs/search.md
+    /// between matches (S-12), for the background gather (docs/search.org
     /// §8.1): a gather whose command was cancelled stops burning its worker.
     /// Returns `None` when cancelled; matchless-scan cancel latency is the
     /// same accepted gap as [`find_all_cancellable`](Self::find_all_cancellable).
@@ -408,7 +408,7 @@ mod tests {
     /// copy (`TextStore::slice`) versus the regex scan over it, to place
     /// `SEARCH_SYNC_MAX` on evidence rather than intuition (the TS-7 lesson).
     /// Permanent, like `measure_highlight_phases`; re-run when SR-5 lands or
-    /// the engine strategy changes. Results live in `docs/search.md` §7.
+    /// the engine strategy changes. Results live in `docs/search.org` §7.
     ///
     /// `cargo test -p iota-core --release measure_search -- --ignored --nocapture`
     #[test]
