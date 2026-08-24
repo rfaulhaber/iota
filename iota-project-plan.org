@@ -1604,6 +1604,35 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     findings in =docs/lsp.org= §14. 1032 workspace tests green.
     Remaining Phase 9 tie-off: the completion /source/ ships with
     Phase 8 against the §12 seam.
+75. [ ] (opened 2026-08-24): *Completion framework* (Phase 8) — design
+    closed as =docs/completion.org= (decisions CP-1..CP-12, slices
+    CS-1..CS-5), the first phase built /on/ the validated two-domain
+    model rather than as a test of it. The popup is *server-painted
+    via a generic anchored panel* — the first additive protocol
+    change since the freeze ((2,0) → (2,1), the P4-20 minor
+    negotiation exercised for real): styled rows + a /logical/ anchor
+    in =CursorMarker= vocabulary, the client owning placement only;
+    the semantic =CompletionMenu= message stays deferred on the L-2
+    trigger. Sources per the =docs/lsp.org= §12 seam, merged and
+    error-isolated; a session is per-view mark-anchored state updated
+    by an after-segment engine sweep (the =note_edits= shape) —
+    gather in background, filter in the interactive domain, apply
+    sync; candidates live in a Rust store filtered by
+    =nucleo-matcher=, Lua reading one page (=CANDIDATE_CAP=
+    provisional 10 000; CS-5's gate derives the real number the way
+    the frame budget derived =DIAGNOSTIC_CAP=); trigger mechanism is
+    paradigm-neutral with base defaulting to manual; popup keys are a
+    completion-category keymap layer (the priority slot reserved
+    since Phase 0), no state change; MC §9 adopted verbatim. *No
+    snippet engine*: =snippetSupport: false= declared so plain-text
+    inserts are protocol-correct, a tolerant stripper as defense;
+    engine deferred, trigger Phase 10 parity or user demand. The LSP
+    source rides L-3/L-4/L-9 unchanged with resolve-at-accept for
+    auto-import (closes the Phase 9 tie-off, slice CS-3). The command
+    line is completion site two — =ctx= abstracts "text being
+    completed", and the =EchoArea= anchor variant is pinned now
+    because adding it later is breaking under positional encoding
+    (the GU-1 lesson).
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:
@@ -2102,6 +2131,10 @@ completion → LSP → vim/emacs → workspaces → docs. The real questions:
 ** TODO Phase 8: Completion Framework (1-2 months)
 Source interface; buffer-word / path / command sources; popup; fuzzy
 filtering; keybindings.
+/(Design closed 2026-08-24 as =docs/completion.org= — decisions
+CP-1..CP-12, slices CS-1..CS-5; plan item 75. Includes the Phase 9
+tie-off: the LSP completion source against the =docs/lsp.org= §12
+seam.)/
 
 ** DONE Phase 9: LSP Integration (2-3 months)
 CLOSED: [2026-08-24 Mon]

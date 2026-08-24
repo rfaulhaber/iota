@@ -29,6 +29,7 @@
 | `docs/search.org`                    | Search & replace design: engine, view-scoped overlays, incremental search state, replace, project search, slice plan (expands `DESIGN.org` §14). |
 | `docs/lsp.org`                       | LSP integration design: server lifecycle, document sync, diagnostics as engine paint, request effects, workspace edits, slice plan (expands `DESIGN.org` §13). |
 | `docs/gui.org`                       | GUI client design (post-1.0 scope): feasibility findings, freeze-sensitive protocol obligations (GU-1/GU-2), rendering-stack shortlist, slice plan. Drafted 2026-08-10. |
+| `docs/completion.org`                | Completion framework design: sessions, the anchored-panel protocol addition, candidate engine, sources, both completion sites, slice plan (consumes `docs/lsp.org` §12). Drafted 2026-08-24. |
 | `docs/divergences.org`               | Living tracker of code↔DESIGN divergences (D1–D8) and their resolutions.                                        |
 
 ## What Is Iota?
@@ -493,6 +494,7 @@ Each crate inherits via `[lints] workspace = true`.
 | Serialization   | serde, rmp-serde (MessagePack)  |
 | IPC             | interprocess                    |
 | Regex           | regex                           |
+| Fuzzy matching  | nucleo-matcher                  |
 | File watching   | notify                          |
 | Stable IDs      | slotmap                         |
 | Sync primitives | parking_lot                     |
