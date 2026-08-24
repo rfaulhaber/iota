@@ -1,6 +1,7 @@
 pub mod buffer;
 pub mod client_request;
 pub mod command;
+pub mod diagnostics;
 pub mod error;
 pub mod highlight;
 pub mod io_effects;

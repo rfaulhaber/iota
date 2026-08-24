@@ -110,6 +110,14 @@ iota.syntax.theme = {
   -- (dark text on the accent) so it reads apart from its siblings.
   ["search.match"]   = { bg = "#3e4452" },
   ["search.current"] = { fg = "#282c34", bg = "#e5c07b" },
+  -- Diagnostic groups (docs/lsp.org §6): severity styles resolved once per
+  -- publish through `iota.lsp.diagnostic_groups`. Underlines, not
+  -- backgrounds — squiggles must coexist with syntax color, and search
+  -- overlays paint over them.
+  ["diagnostic.error"]   = { underline = "curl", underline_color = "#e06c75" },
+  ["diagnostic.warning"] = { underline = "curl", underline_color = "#e5c07b" },
+  ["diagnostic.info"]    = { underline = "curl", underline_color = "#56b6c2" },
+  ["diagnostic.hint"]    = { underline = "dotted", underline_color = "#5c6370" },
 }
 
 -- Resolve one theme group *name* to its spec — the overlay path

@@ -599,12 +599,18 @@ impl ServeLoop {
             }
             self.render_buffer_windows(install.buffer);
         }
-        // LSP traffic (docs/lsp.org LS-2): pump instance events (deferred
-        // didOpens, exits) and flush due document-sync deadlines. No
-        // rendering yet — diagnostics paint arrives in LS-3.
-        {
+        // LSP traffic (docs/lsp.org LS-2/LS-3): pump instance events
+        // (deferred didOpens, exits, publishDiagnostics installs) and flush
+        // due document-sync deadlines. Buffers whose diagnostics changed
+        // render like a finished background parse — a publish is not an
+        // edit (no damage, no version bump), so each window's re-render
+        // fires off the diagnostics-epoch compare instead.
+        let repainted = {
             let Self { runtime, .. } = &mut *self;
-            lsp::drain(runtime.lua());
+            lsp::drain(runtime.lua())
+        };
+        for buffer in repainted {
+            self.render_buffer_windows(buffer);
         }
         false
     }

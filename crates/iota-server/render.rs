@@ -16,6 +16,7 @@
 use iota_core::buffer::{Buffer, BufferId};
 use iota_core::editor::Editor;
 use iota_core::view::{View, ViewId as CoreViewId};
+use iota_lua::diagnostics;
 use iota_lua::highlight::{self, LineSpan, StyleDef, UnderlineKind as EngineUnderline};
 use iota_protocol::{
     CursorMarker, LineUpdate, Rgb, Style, StyleId, StyleTableUpdate, StyledSpan, UnderlineKind,
@@ -48,6 +49,11 @@ pub(crate) struct RenderState {
     /// connection its painted lines are behind — including view-sharing
     /// mirrors, which each compare their own last-seen epoch.
     pub(crate) overlay_epoch: u64,
+    /// The buffer's diagnostics epoch as of this render (docs/lsp.org §6)
+    /// — the overlay-epoch mechanism, buffer-scoped: a publish or clear
+    /// damages no lines, so this is what makes every window showing the
+    /// buffer repaint its squiggles independently.
+    pub(crate) diag_epoch: u64,
 }
 
 /// One render message: a full snapshot or a damaged-line delta.
@@ -128,6 +134,7 @@ pub(crate) fn render(
     // without a text edit (attach repaint, cross-line reparse effects).
     damage.merge(&highlight::refresh(lua, buffer_id, &damage));
 
+    let diag_epoch = diagnostics::epoch(lua, buffer_id);
     let state = RenderState {
         top_line,
         height,
@@ -135,6 +142,7 @@ pub(crate) fn render(
         caret,
         path,
         overlay_epoch,
+        diag_epoch,
     };
     // Snapshot on a viewport change (resize / scroll), on — the multi-client
     // observer case (P4-10) — a buffer that advanced while a sibling view
@@ -148,7 +156,8 @@ pub(crate) fn render(
     let overlay_changed = last
         .as_ref()
         .is_some_and(|l| l.overlay_epoch != overlay_epoch);
-    if viewport_changed || stale_without_damage || overlay_changed {
+    let diagnostics_changed = last.as_ref().is_some_and(|l| l.diag_epoch != diag_epoch);
+    if viewport_changed || stale_without_damage || overlay_changed || diagnostics_changed {
         return Some((
             Render::Snapshot(snapshot(lua, core_view, wire_view)?),
             state,
@@ -170,6 +179,9 @@ pub(crate) fn render(
     let editor = lua.app_data_ref::<Editor>()?;
     let view = editor.view(core_view)?;
     let buffer = editor.buffer(buffer_id)?;
+    // Paint order (docs/lsp.org §6): syntax, then diagnostics, then view
+    // overlays — search highlights win over squiggles by later paint.
+    let spans = diagnostics::merge_spans(lua, buffer, buffer_id, spans, &indices);
     let spans = merge_overlays(view, buffer, spans, &indices);
     let lines = indices
         .iter()
@@ -254,6 +266,8 @@ pub(crate) fn snapshot(
     let editor = lua.app_data_ref::<Editor>()?;
     let view = editor.view(core_view)?;
     let buffer = editor.buffer(buffer_id)?;
+    // Same paint order as the delta path: diagnostics under overlays.
+    let spans = diagnostics::merge_spans(lua, buffer, buffer_id, spans, &indices);
     let spans = merge_overlays(view, buffer, spans, &indices);
     let lines = indices
         .iter()
@@ -609,6 +623,78 @@ mod tests {
                     start: 3,
                     end: 7,
                     style: 2
+                },
+            ]
+        );
+    }
+
+    /// The full §6 merge order through the real chain: syntax spans, then
+    /// diagnostics, then overlays — a search highlight paints over the
+    /// stretch of squiggle it covers, the rest of the squiggle survives.
+    #[tokio::test]
+    async fn overlays_win_over_diagnostics_in_the_render_merge() {
+        use iota_lua::runtime::LuaRuntime;
+
+        let mut editor = Editor::new();
+        let id = editor.create_buffer_from_text("cat dog\n");
+        let runtime = LuaRuntime::new(editor).unwrap();
+        iota_lua::ui::install(runtime.lua()).unwrap();
+        iota_lua::register::install(runtime.lua()).unwrap();
+        let dispatcher = iota_lua::command::Dispatcher::new(std::sync::Arc::new(
+            iota_lua::scheduler::Scheduler::new(tokio::runtime::Handle::current()),
+        ));
+        dispatcher.install(runtime.lua()).unwrap();
+        iota_lua::keymap::install(runtime.lua()).unwrap();
+
+        let installed = diagnostics::publish(
+            runtime.lua(),
+            id,
+            &serde_json::json!([{
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 0, "character": 7 },
+                },
+                "severity": 1,
+                "message": "squiggle",
+            }]),
+            true,
+        );
+        assert!(installed);
+
+        let (version, mut view) = {
+            let mut lua_editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+            let buffer = lua_editor.buffer_mut(id).unwrap();
+            (
+                buffer.version(),
+                View::new(BufferId::default(), buffer).unwrap(),
+            )
+        };
+        view.set_overlay(
+            "search",
+            Overlay {
+                version,
+                spans: vec![(0..3, 7)],
+            },
+        );
+        let lua_editor = runtime.lua().app_data_ref::<Editor>().unwrap();
+        let buffer = lua_editor.buffer(id).unwrap();
+
+        let spans = diagnostics::merge_spans(runtime.lua(), buffer, id, None, &[0]).unwrap();
+        let diag_style = spans[&0][0].style;
+        assert_ne!(diag_style, 7);
+        let map = merge_overlays(&view, buffer, Some(spans), &[0]).unwrap();
+        assert_eq!(
+            map[&0],
+            vec![
+                LineSpan {
+                    start: 0,
+                    end: 3,
+                    style: 7
+                },
+                LineSpan {
+                    start: 3,
+                    end: 7,
+                    style: diag_style
                 },
             ]
         );

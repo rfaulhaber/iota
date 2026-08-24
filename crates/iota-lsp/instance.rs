@@ -218,6 +218,16 @@ impl ServerInstance {
         self.server_info.as_ref()
     }
 
+    /// Whether the server accepted the utf-8 position-encoding offer (L-5).
+    /// Absent or anything else means the spec-default UTF-16, whose
+    /// conversion tax stays confined to the consumers of this flag.
+    pub fn utf8_positions(&self) -> bool {
+        self.capabilities
+            .as_ref()
+            .and_then(|c| c.position_encoding.as_ref())
+            .is_some_and(|kind| kind.as_str() == "utf-8")
+    }
+
     /// Send `method` with `params`, correlated to `token`; the reply
     /// arrives as [`Event::Response`]. Fails immediately against a
     /// `Dead` instance — the caller surfaces `nil, lsp_down` (L-10).

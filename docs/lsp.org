@@ -416,7 +416,7 @@ Neutral commands (=lsp-hover=, =lsp-definition=, =lsp-references=,
 failures (=lsp_down=, =unsupported=, =timeout=) return =nil, err= and
 surface via =iota.message=; the command layer never raises for them.
 
-* 10. Slice plan [2/6]
+* 10. Slice plan [3/6]
 
 ** DONE LS-1 — crate: framing, transport trait, lifecycle
 CLOSED: [2026-08-06 Thu]
@@ -441,13 +441,16 @@ repo, =:lsp-status= shows it, sync traffic logged.
 
 /As-built:/ §14.
 
-** TODO LS-3 — diagnostics
+** DONE LS-3 — diagnostics
+CLOSED: [2026-08-24 Mon]
 Diagnostics: =DiagnosticStore= (mark-backed), paint source + theme
 groups, counts, =]d=/=[d= + echo, results-buffer list.
 
 /Proof:/ The visible payoff. Tests: publish/replace/remap-across-edits, cap,
 stale-buffer drop, paint merge order; live smoke: a real diagnostic squiggle
 in this repo, surviving edits above it un-flickered.
+
+/As-built:/ §14.
 
 ** TODO LS-4 — effect vocabulary + read-only features
 The effect vocabulary + read-only features: ={__effect="lsp"}=
@@ -596,3 +599,45 @@ Findings:
 - The =buffer-save= typed event (E-2's gap) is fired by the base save
   command on a completed write; core/lsp.lua bridges it to
   flush-then-didSave.
+
+*LS-3 (2026-08-24).* As designed — =iota-lua/diagnostics.rs= (store,
+publish install, paint merge, bulk reads), the publish gate and clears
+in =iota-lua/lsp.rs=, the render seam in =iota-server/render.rs=,
+policy/navigation/list in =runtime/core/lsp.lua=, =diagnostic.*= theme
+groups, vim =]d=/=[d=. Eight store tests, three scripted-peer
+integration tests, one cross-crate merge-order test; live smoke:
+rust-analyzer on a scratch crate painted a curl-underline squiggle in
+error red and a dotted hint under the related span, both surviving a
+same-line edit un-flickered in the very next render, before any
+republish. Findings:
+
+- *The stale-buffer drop sharpened into a version-equality gate.* A
+  publish installs only when its carried version equals the last
+  flushed version /and/ the buffer has not typed ahead of that flush —
+  then current text *is* the flushed snapshot, so L-5's conversion
+  confinement needs no retained snapshot at all. A dropped publish
+  leaves the previous set painted (its marks kept it current), and the
+  next debounced flush provokes a fresh publish: staleness is bounded
+  by the debounce plus server think time.
+- *Repaint-without-damage is a buffer-scoped epoch*, the overlay-epoch
+  mechanism one level down: =RenderState= compares =diag_epoch= and
+  re-snapshots, so splits and mirrors each notice a publish on their
+  own; =lsp::drain= returns the changed buffers and the server runs
+  the AL1-7 window render over them. Clears from command context
+  (detach, =:lsp-restart=) ring the waker so the next drain repaints.
+- *Mark gravity: start After, end Before* — typing at either edge of a
+  squiggle neither absorbs the new text nor extends the range; typing
+  inside stretches it. A zero-width diagnostic widens over the
+  character at its position (EOF stays a point).
+- *Severity styles are four =style_for_group= crossings per publish*,
+  named through =iota.lsp.diagnostic_groups= with canonical
+  =diagnostic.*= fallbacks. A missing theme entry leaves that severity
+  unpainted but still counted and navigable.
+- *The flat-span merge replaces, it does not compose*: a squiggle span
+  paints over the syntax span beneath it (default fg + underline), the
+  same semantics search overlays have always had. Underline-over-color
+  compositing would be new paint machinery; declined at alpha.
+- *The list reuses SR-6 wholesale*: =iota.project.results_session= is
+  now exported, rows are =path:line:col: severity: message=, so the
+  existing jump parser and =search-results= mode work unchanged — one
+  results window per client, whichever command filled it last.

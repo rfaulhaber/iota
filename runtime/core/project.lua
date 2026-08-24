@@ -76,6 +76,13 @@ local function begin_session(ctx)
   return session
 end
 
+-- The SR-6 results surface, shared: the diagnostics list (docs/lsp.org §6)
+-- reuses the same per-client session, split window, and `search-results`
+-- mode — one results window per client, whichever command filled it last.
+function iota.project.results_session(ctx)
+  return begin_session(ctx)
+end
+
 -- Jump to the entry under the cursor: parse its `path:line:col:` prefix,
 -- load the file into the origin window (falling back to the results window
 -- when this client's tree no longer shows it — including another client

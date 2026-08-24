@@ -258,6 +258,49 @@ impl UserData for BufferHandle {
             })
         });
 
+        // Mark-backed diagnostic reads (docs/lsp.org L-6/§6): offsets are
+        // current by construction — the marks remap with every edit — so no
+        // staleness guard applies. `range` (`{ from =, to = }`) clips to
+        // diagnostics overlapping `[from, to)`.
+        methods.add_method("diagnostics", |lua, this, range: Option<mlua::Table>| {
+            let range = match range {
+                Some(t) => Some((
+                    t.get::<Option<usize>>("from")?.unwrap_or(0),
+                    t.get::<Option<usize>>("to")?.unwrap_or(usize::MAX),
+                )),
+                None => None,
+            };
+            this.with_buffer(lua, |buf| {
+                let list = lua.create_table()?;
+                let rows = crate::diagnostics::rows(lua, buf, this.id, range);
+                for (i, row) in rows.iter().enumerate() {
+                    let entry = lua.create_table()?;
+                    entry.set("from", row.from)?;
+                    entry.set("to", row.to)?;
+                    entry.set("severity", row.severity.name())?;
+                    entry.set("message", row.message.as_str())?;
+                    if let Some(code) = &row.code {
+                        entry.set("code", code.as_str())?;
+                    }
+                    list.set(i + 1, entry)?;
+                }
+                Ok(list)
+            })
+        });
+
+        // Per-severity totals for statuslines; `clipped` reports a set past
+        // the publish cap (highest-severity-first survived).
+        methods.add_method("diagnostic_counts", |lua, this, ()| {
+            let (counts, clipped) = crate::diagnostics::counts(lua, this.id);
+            let t = lua.create_table()?;
+            t.set("error", counts[0])?;
+            t.set("warning", counts[1])?;
+            t.set("info", counts[2])?;
+            t.set("hint", counts[3])?;
+            t.set("clipped", clipped)?;
+            Ok(t)
+        });
+
         methods.add_method("byte_to_line", |lua, this, offset: usize| {
             this.with_buffer(lua, |buf| {
                 stale::check(lua, this.id, buf.version())?;

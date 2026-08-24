@@ -1072,8 +1072,14 @@ iota.state.define("normal", {
     ["w"] = { run = function(ctx) iota.op.move(ctx, "w") end },
     ["b"] = { run = function(ctx) iota.op.move(ctx, "b") end },
     ["e"] = { run = function(ctx) iota.op.move(ctx, "e") end },
-    ["]"] = { ["f"] = { run = function(ctx) iota.op.move(ctx, "]f") end } },
-    ["["] = { ["f"] = { run = function(ctx) iota.op.move(ctx, "[f") end } },
+    ["]"] = {
+      ["f"] = { run = function(ctx) iota.op.move(ctx, "]f") end },
+      ["d"] = { run = "lsp-next-diagnostic" },
+    },
+    ["["] = {
+      ["f"] = { run = function(ctx) iota.op.move(ctx, "[f") end },
+      ["d"] = { run = "lsp-prev-diagnostic" },
+    },
     -- Page motions (G1-3): full page / half page, up/down.
     ["C-f"] = { run = function(ctx) iota.op.move(ctx, page_motion(ctx.view, true, false)) end },
     ["C-b"] = { run = function(ctx) iota.op.move(ctx, page_motion(ctx.view, false, false)) end },

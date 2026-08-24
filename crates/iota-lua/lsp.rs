@@ -33,6 +33,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 
 use crate::buffer::BufferHandle;
+use crate::diagnostics;
 use crate::scheduler::Scheduler;
 use crate::syntax;
 
@@ -142,10 +143,13 @@ pub fn set_waker(lua: &Lua, waker: Arc<dyn Fn() + Send + Sync>) {
 // ── The wake path ────────────────────────────────────────────────────
 
 /// Drain inbound server traffic and flush due buffers. Called by the
-/// server on each doorbell wake; never blocks.
-pub fn drain(lua: &Lua) {
+/// server on each doorbell wake; never blocks. Returns the buffers whose
+/// diagnostics changed — the server renders their windows (the
+/// `syntax_jobs::install_ready` shape).
+pub fn drain(lua: &Lua) -> Vec<BufferId> {
     pump_instances(lua);
     flush_due(lua);
+    diagnostics::take_repaint(lua)
 }
 
 /// The post-segment sweep: derive `dirty` from a version mismatch and
@@ -215,13 +219,19 @@ pub fn flush_before_request(lua: &Lua, id: BufferId) {
 }
 
 fn pump_instances(lua: &Lua) {
-    let Some(mut state) = lua.app_data_mut::<LspState>() else {
+    // Publish installs mint marks (mutable editor) and cross into Lua for
+    // style policy; both are incompatible with the borrows this loop holds,
+    // so inbound diagnostics are collected here and installed after.
+    let mut publishes: Vec<(BufferId, Value, bool)> = Vec::new();
+    let mut cleared: Vec<BufferId> = Vec::new();
+    let Some(mut state_guard) = lua.app_data_mut::<LspState>() else {
         return;
     };
-    let Some(editor) = lua.app_data_ref::<Editor>() else {
+    let Some(editor_guard) = lua.app_data_ref::<Editor>() else {
         return;
     };
-    let state = &mut *state;
+    let state = &mut *state_guard;
+    let editor = &*editor_guard;
     for instance in state.instances.values_mut() {
         for event in instance.server.pump() {
             match event {
@@ -234,7 +244,7 @@ fn pump_instances(lua: &Lua) {
                         if let Some(entry) = state.sync.get_mut(&id)
                             && !entry.opened
                         {
-                            send_did_open(&editor, instance, id, entry);
+                            send_did_open(editor, instance, id, entry);
                         }
                     }
                 }
@@ -249,7 +259,8 @@ fn pump_instances(lua: &Lua) {
                 }
                 Event::Exited => {
                     // L-10 detach: attached buffers go server-less and
-                    // inert; no auto-restart — `:lsp-restart` re-ensures.
+                    // inert, their diagnostics cleared below; no
+                    // auto-restart — `:lsp-restart` re-ensures.
                     log::warn!("lsp: {} ({}) exited", instance.name, instance.root);
                     for id in &instance.buffers {
                         if let Some(entry) = state.sync.get_mut(id) {
@@ -257,15 +268,23 @@ fn pump_instances(lua: &Lua) {
                             entry.dirty = false;
                             entry.deadline = None;
                         }
+                        cleared.push(*id);
                     }
                 }
                 Event::Response { token, .. } => {
                     // No request layer until LS-4.
                     log::debug!("lsp: dropping response for {token:?}");
                 }
-                Event::Notification { method, .. } => {
-                    // publishDiagnostics lands in LS-3; drop silently.
-                    log::debug!("lsp: unhandled notification {method}");
+                Event::Notification { method, params } => {
+                    if method == "textDocument/publishDiagnostics" {
+                        if let Some(publish) =
+                            gate_publish(editor, &state.sync, &instance.server, params)
+                        {
+                            publishes.push(publish);
+                        }
+                    } else {
+                        log::debug!("lsp: unhandled notification {method}");
+                    }
                 }
                 Event::ServerRequest { id, method, .. } => {
                     log::debug!("lsp: declining server request {method}");
@@ -280,6 +299,76 @@ fn pump_instances(lua: &Lua) {
                 }
             }
         }
+    }
+    drop(editor_guard);
+    drop(state_guard);
+    if !cleared.is_empty()
+        && let Some(mut editor) = lua.app_data_mut::<Editor>()
+    {
+        for id in cleared {
+            diagnostics::clear(lua, &mut editor, id);
+        }
+    }
+    for (id, diags, utf16) in publishes {
+        if diagnostics::publish(lua, id, &diags, utf16) {
+            fire_diagnostics_hook(lua, id);
+        }
+    }
+}
+
+/// Admit a `publishDiagnostics` only when its positions are valid against
+/// the buffer's *current* text (§6's stale-buffer drop): the target must be
+/// an open attachment, the publish's version (when carried) must be the
+/// last flushed one, and the buffer must not have typed ahead of that
+/// flush. A dropped publish leaves the previous set painted — its marks
+/// have remapped across the edits — and the next debounced flush provokes
+/// a fresh publish, so staleness is bounded by the debounce plus server
+/// think time.
+fn gate_publish(
+    editor: &Editor,
+    sync: &HashMap<BufferId, BufferSync>,
+    server: &ServerInstance,
+    mut params: Value,
+) -> Option<(BufferId, Value, bool)> {
+    let uri = params["uri"].as_str()?;
+    let (&id, entry) = sync.iter().find(|(_, entry)| entry.uri == uri)?;
+    if !entry.opened {
+        log::debug!("lsp: dropping publish for unattached {uri}");
+        return None;
+    }
+    let flushed = i64::from(version_i32(entry.last_flushed_version));
+    if let Some(version) = params["version"].as_i64()
+        && version != flushed
+    {
+        log::debug!("lsp: dropping stale publish for {uri} (v{version}, flushed v{flushed})");
+        return None;
+    }
+    if editor.buffer(id).map(|b| b.version()) != Some(entry.last_flushed_version) {
+        log::debug!("lsp: dropping typed-ahead publish for {uri}");
+        return None;
+    }
+    let utf16 = !server.utf8_positions();
+    Some((id, params["diagnostics"].take(), utf16))
+}
+
+/// The typed `diagnostics-updated` event (§3's wake handler): fired after
+/// an installed publish so statuslines and extensions can react without
+/// polling. Hook policy being absent (headless embeddings) is fine.
+fn fire_diagnostics_hook(lua: &Lua, id: BufferId) {
+    let run = lua
+        .globals()
+        .get::<mlua::Table>("iota")
+        .and_then(|iota| iota.get::<mlua::Table>("hook"))
+        .and_then(|hook| hook.get::<mlua::Function>("run"));
+    let Ok(run) = run else {
+        return;
+    };
+    let fired = lua.create_table().and_then(|payload| {
+        payload.set("buffer", lua.create_userdata(BufferHandle::new(id))?)?;
+        run.call::<()>(("diagnostics-updated", payload))
+    });
+    if let Err(err) = fired {
+        log::warn!("diagnostics-updated hook failed: {err}");
     }
 }
 
@@ -308,6 +397,9 @@ fn flush_due(lua: &Lua) {
     }
     for id in vanished {
         detach_entry(state, &editor, id);
+        // The buffer is gone, and its marks with it: forget the record
+        // rather than clearing it (nothing shows it, nothing repaints).
+        diagnostics::remove(lua, id);
     }
 }
 
@@ -428,9 +520,14 @@ pub(crate) fn ensure_buffer(lua: &Lua, id: BufferId) -> EnsureOutcome {
 
     let Some((spec_idx, root, uri, language)) = desired else {
         if state.sync.contains_key(&id)
-            && let Some(editor) = lua.app_data_ref::<Editor>()
+            && let Some(mut editor) = lua.app_data_mut::<Editor>()
         {
             detach_entry(state, &editor, id);
+            // A server-less buffer shows no squiggles (L-10); the waker
+            // ring gets the cleared windows repainted on the next drain.
+            if diagnostics::clear(lua, &mut editor, id) {
+                (state.waker.lock().clone())();
+            }
         }
         return EnsureOutcome::Detached;
     };
@@ -446,8 +543,13 @@ pub(crate) fn ensure_buffer(lua: &Lua, id: BufferId) -> EnsureOutcome {
         if unchanged {
             return EnsureOutcome::Attached(spec_name);
         }
-        if let Some(editor) = lua.app_data_ref::<Editor>() {
+        if let Some(mut editor) = lua.app_data_mut::<Editor>() {
             detach_entry(state, &editor, id);
+            // The re-attach below replaces the document (`:e`, language
+            // switch): the old document's diagnostics no longer apply.
+            if diagnostics::clear(lua, &mut editor, id) {
+                (state.waker.lock().clone())();
+            }
         }
     }
 
@@ -556,7 +658,7 @@ pub(crate) fn did_save_for(lua: &Lua, id: BufferId) {
 /// every buffer that was attached to it — the `:lsp-restart` verb
 /// (L-10's manual recovery; there is no automatic one).
 pub(crate) fn restart_for(lua: &Lua, id: BufferId) -> Option<String> {
-    let orphans = {
+    let (orphans, waker) = {
         let mut state = lua.app_data_mut::<LspState>()?;
         let iid = state.sync.get(&id)?.instance;
         let instance = state.instances.remove(&iid)?;
@@ -564,9 +666,20 @@ pub(crate) fn restart_for(lua: &Lua, id: BufferId) -> Option<String> {
             state.sync.remove(buffer);
         }
         log::info!("lsp: restarting {} ({})", instance.name, instance.root);
-        instance.buffers
+        (instance.buffers, state.waker.lock().clone())
         // `instance` drops here: tasks abort, the kill switch fires.
     };
+    // Squiggles clear now rather than lingering until the fresh server's
+    // first publish; the waker ring repaints the cleared windows.
+    let mut any_cleared = false;
+    if let Some(mut editor) = lua.app_data_mut::<Editor>() {
+        for buffer in &orphans {
+            any_cleared |= diagnostics::clear(lua, &mut editor, *buffer);
+        }
+    }
+    if any_cleared {
+        waker();
+    }
     let mut name = None;
     for buffer in orphans {
         if let EnsureOutcome::Attached(attached) = ensure_buffer(lua, buffer) {
@@ -754,6 +867,47 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                 )?;
                 row.set("buffers", instance.buffers.len())?;
                 list.set(i + 1, row)?;
+            }
+            Ok(list)
+        })?,
+    )?;
+
+    lsp.set(
+        "__diagnostics",
+        lua.create_function(|lua, ()| {
+            let list = lua.create_table()?;
+            let ids = diagnostics::buffers(lua);
+            let Some(editor) = lua.app_data_ref::<Editor>() else {
+                return Ok(list);
+            };
+            // Flat display-ready rows across every buffer holding
+            // diagnostics, sorted by (path, offset) — one bulk crossing for
+            // the `lsp-diagnostics` results fill.
+            let mut rows = Vec::new();
+            for id in ids {
+                let Some(buffer) = editor.buffer(id) else {
+                    continue;
+                };
+                let Some(path) = buffer.file_path().map(|p| p.to_string()) else {
+                    continue;
+                };
+                for row in diagnostics::rows(lua, buffer, id, None) {
+                    let (line, col) = buffer.byte_to_line_col(row.from).unwrap_or((0, 0));
+                    rows.push((path.clone(), line, col, row));
+                }
+            }
+            rows.sort_by(|a, b| (&a.0, a.3.from).cmp(&(&b.0, b.3.from)));
+            for (i, (path, line, col, row)) in rows.iter().enumerate() {
+                let entry = lua.create_table()?;
+                entry.set("path", path.as_str())?;
+                entry.set("line", line + 1)?;
+                entry.set("col", col + 1)?;
+                entry.set("severity", row.severity.name())?;
+                entry.set("message", row.message.as_str())?;
+                if let Some(code) = &row.code {
+                    entry.set("code", code.as_str())?;
+                }
+                list.set(i + 1, entry)?;
             }
             Ok(list)
         })?,
@@ -1296,5 +1450,142 @@ mod tests {
             ))
             .unwrap();
         assert!(spawns.try_recv().is_err());
+    }
+
+    // ── LS-3: diagnostics ────────────────────────────────────────────
+
+    fn publish_msg(uri: &str, version: i32, diagnostics: Value) -> Message {
+        Message::Notification {
+            method: "textDocument/publishDiagnostics".into(),
+            params: json!({ "uri": uri, "version": version, "diagnostics": diagnostics }),
+        }
+    }
+
+    fn one_diag(from: u64, to: u64, message: &str) -> Value {
+        json!([{
+            "range": {
+                "start": { "line": 0, "character": from },
+                "end": { "line": 0, "character": to },
+            },
+            "severity": 1,
+            "message": message,
+        }])
+    }
+
+    /// Drain until a publish lands (the repaint report is the signal).
+    async fn drain_until_repaint(runtime: &LuaRuntime) -> Vec<BufferId> {
+        for _ in 0..200 {
+            let repainted = drain(runtime.lua());
+            if !repainted.is_empty() {
+                return repainted;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("no diagnostics were installed");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn publish_installs_diagnostics_and_fires_the_hook() {
+        let (runtime, _d, _dir, root, id, mut peer) = ready_project(Duration::from_secs(60)).await;
+        runtime
+            .exec(
+                r#"
+                hooked = false
+                iota.hook.add("diagnostics-updated", function(p)
+                  hooked = p.buffer:id() == b1:id()
+                end, { id = "test-probe" })
+                "#,
+            )
+            .unwrap();
+
+        let uri = file_uri(&root.join("src/main.rs"));
+        let version = version_i32(buffer_version(&runtime, id));
+        peer.send(publish_msg(&uri, version, one_diag(3, 7, "boom")))
+            .await
+            .unwrap();
+
+        let repainted = drain_until_repaint(&runtime).await;
+        assert_eq!(repainted, vec![id]);
+        runtime
+            .exec(
+                r#"
+                assert(hooked, "diagnostics-updated must fire")
+                local d = b1:diagnostics()
+                assert(#d == 1, #d)
+                assert(d[1].from == 3 and d[1].to == 7, d[1].from .. ":" .. d[1].to)
+                assert(d[1].message == "boom")
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_and_typed_ahead_publishes_drop() {
+        let (runtime, _d, _dir, root, id, mut peer) = ready_project(Duration::from_secs(60)).await;
+        let uri = file_uri(&root.join("src/main.rs"));
+        let flushed = version_i32(buffer_version(&runtime, id));
+
+        // A publish for a version we never flushed drops; the valid one
+        // sent after it is the only set that lands.
+        peer.send(publish_msg(&uri, flushed + 7, one_diag(0, 2, "stale")))
+            .await
+            .unwrap();
+        peer.send(publish_msg(&uri, flushed, one_diag(3, 7, "ok")))
+            .await
+            .unwrap();
+        drain_until_repaint(&runtime).await;
+        runtime
+            .exec(r#"local d = b1:diagnostics(); assert(#d == 1 and d[1].message == "ok")"#)
+            .unwrap();
+
+        // Typed ahead of the flush: a publish echoing the flushed version
+        // still drops, because its positions describe text the buffer has
+        // already left behind. The next flush's publish lands.
+        edit_buffer(&runtime, id, "z");
+        peer.send(publish_msg(&uri, flushed, one_diag(0, 4, "late")))
+            .await
+            .unwrap();
+        flush_before_request(runtime.lua(), id);
+        let Message::Notification { method, .. } = recv_msg(&mut peer).await else {
+            panic!("expected didChange");
+        };
+        assert_eq!(method, "textDocument/didChange");
+        let fresh = version_i32(buffer_version(&runtime, id));
+        peer.send(publish_msg(&uri, fresh, one_diag(0, 4, "fresh")))
+            .await
+            .unwrap();
+        drain_until_repaint(&runtime).await;
+        runtime
+            .exec(r#"local d = b1:diagnostics(); assert(#d == 1 and d[1].message == "fresh")"#)
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn server_exit_clears_diagnostics_and_reports_the_repaint() {
+        let (runtime, _d, _dir, root, id, mut peer) = ready_project(Duration::from_secs(60)).await;
+        let uri = file_uri(&root.join("src/main.rs"));
+        let version = version_i32(buffer_version(&runtime, id));
+        peer.send(publish_msg(&uri, version, one_diag(3, 7, "doomed")))
+            .await
+            .unwrap();
+        drain_until_repaint(&runtime).await;
+
+        peer.close();
+        let mut repainted = Vec::new();
+        for _ in 0..200 {
+            repainted = drain(runtime.lua());
+            if only_instance_state(&runtime) == Lifecycle::Dead && !repainted.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // L-10: a server-less buffer shows no squiggles, and the clear is
+        // reported so its windows repaint clean.
+        assert_eq!(repainted, vec![id]);
+        runtime
+            .exec("assert(#b1:diagnostics() == 0, 'exit must clear diagnostics')")
+            .unwrap();
+        let editor = runtime.lua().app_data_ref::<Editor>().unwrap();
+        assert_eq!(editor.buffer(id).unwrap().mark_count(), 0, "marks freed");
     }
 }
