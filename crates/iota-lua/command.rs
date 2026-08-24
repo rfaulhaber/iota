@@ -500,6 +500,25 @@ impl Dispatcher {
                 )?;
                 None
             }
+            // LSP request (docs/lsp.org L-3): params were staged and the
+            // request sent before the yield; the waiter fires when the wake
+            // path stages the correlated response, and the resumed segment
+            // consumes it by token. No job — the reply is server-initiated
+            // traffic, and the C-g sweep (not a cancel handle) owns eviction.
+            "lsp" => {
+                let token: u64 = table.get("token")?;
+                crate::lsp::register_request_waiter(
+                    lua,
+                    token,
+                    Box::new(move || {
+                        gate.send(Resumption {
+                            id,
+                            value: ResumeValue::Unit,
+                        });
+                    }),
+                )?;
+                None
+            }
             // Project search (docs/search.org §9): the consuming command parks
             // until the walker's next push. The waiter closure delivers the
             // resumption job-side — like a completed sleep/io job, no server

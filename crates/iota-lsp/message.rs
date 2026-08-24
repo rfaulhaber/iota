@@ -20,7 +20,7 @@ pub enum RequestId {
 }
 
 impl RequestId {
-    fn to_json(&self) -> Value {
+    pub fn to_json(&self) -> Value {
         match self {
             RequestId::Number(n) => json!(n),
             RequestId::String(s) => json!(s),

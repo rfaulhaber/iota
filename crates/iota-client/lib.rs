@@ -461,16 +461,32 @@ impl Client {
         Ok(())
     }
 
+    /// Render-inferred focus: a render of a view the announced layout does
+    /// not show means the server switched what this client displays (a
+    /// mirror attach, F-3) — follow it. A render of a laid-out view is just
+    /// a window refresh — a background segment re-rendering every window
+    /// must not drag focus along — so the layout's focused view (G3-3,
+    /// authoritative) stands.
+    fn infer_focus(&mut self, view: ViewId) {
+        let laid_out = self
+            .layout
+            .as_ref()
+            .is_some_and(|layout| layout.windows.iter().any(|window| window.view == view));
+        if !laid_out {
+            self.focused = Some(view);
+        }
+    }
+
     fn apply(&mut self, notification: ServerNotification) {
         match notification {
             ServerNotification::ViewSnapshot(snapshot) => {
                 let view = snapshot.view;
-                self.focused = Some(view);
+                self.infer_focus(view);
                 self.view_state_mut(view).apply_snapshot(snapshot);
             }
             ServerNotification::ViewDelta(delta) => {
                 let view = delta.view;
-                self.focused = Some(view);
+                self.infer_focus(view);
                 self.view_state_mut(view).apply_delta(delta);
             }
             ServerNotification::StatusUpdate { text } => self.status = text,

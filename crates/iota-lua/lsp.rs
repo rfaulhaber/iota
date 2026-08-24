@@ -23,11 +23,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use iota_core::buffer::BufferId;
+use iota_core::buffer::{Buffer, BufferId};
 use iota_core::editor::Editor;
-use iota_lsp::instance::{Event, Lifecycle, ServerInstance};
+use iota_lsp::ResponseError;
+use iota_lsp::instance::{Event, Lifecycle, RequestToken, SERVER_DIED, ServerInstance};
+use iota_lsp::message::RequestId;
 use iota_lsp::transport::{ChildTransport, Transport};
-use iota_lsp::uri::file_uri;
+use iota_lsp::uri::{file_uri, uri_to_path};
 use mlua::{IntoLuaMulti, Lua, LuaSerdeExt};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -84,6 +86,45 @@ struct BufferSync {
     last_flushed_version: u64,
 }
 
+/// Which feature a pending request belongs to — picked at stage time,
+/// consumed at take time to choose the response normalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestKind {
+    Hover,
+    Definition,
+    References,
+    Signature,
+}
+
+impl RequestKind {
+    fn method(self) -> &'static str {
+        match self {
+            RequestKind::Hover => "textDocument/hover",
+            RequestKind::Definition => "textDocument/definition",
+            RequestKind::References => "textDocument/references",
+            RequestKind::Signature => "textDocument/signatureHelp",
+        }
+    }
+}
+
+/// Fired to queue the parked command's resumption (the `search_wait`
+/// waiter shape): it sends through the dispatcher's gate and rings the
+/// doorbell, never touching Lua or app-data.
+type RequestWaiter = Box<dyn FnOnce() + Send>;
+
+/// One staged request (L-3): minted by [`request_for`], resolved by the
+/// pump's `Event::Response` handling, consumed by [`take_response`] on
+/// the resumed segment. The payload stays here — Lua carries only the
+/// token across the park (AL2-1).
+struct PendingLspRequest {
+    instance: u64,
+    request_id: RequestId,
+    kind: RequestKind,
+    utf16: bool,
+    waiter: Option<RequestWaiter>,
+    response: Option<Result<Value, ResponseError>>,
+}
+
 struct LspState {
     scheduler: Arc<Scheduler>,
     handle: tokio::runtime::Handle,
@@ -94,6 +135,8 @@ struct LspState {
     instances: HashMap<u64, Instance>,
     next_instance: u64,
     sync: HashMap<BufferId, BufferSync>,
+    next_request: u64,
+    pending: HashMap<u64, PendingLspRequest>,
 }
 
 /// Install the LSP layer with the production child-process transport
@@ -126,6 +169,8 @@ pub fn install_with(
         instances: HashMap::new(),
         next_instance: 0,
         sync: HashMap::new(),
+        next_request: 0,
+        pending: HashMap::new(),
     });
     register_bindings(lua)
 }
@@ -222,8 +267,11 @@ fn pump_instances(lua: &Lua) {
     // Publish installs mint marks (mutable editor) and cross into Lua for
     // style policy; both are incompatible with the borrows this loop holds,
     // so inbound diagnostics are collected here and installed after.
+    // Responses only need the pending map, but the instances iterator
+    // borrow shadows it — they collect too and stage right after the loop.
     let mut publishes: Vec<(BufferId, Value, bool)> = Vec::new();
     let mut cleared: Vec<BufferId> = Vec::new();
+    let mut responses: Vec<(RequestToken, Result<Value, ResponseError>)> = Vec::new();
     let Some(mut state_guard) = lua.app_data_mut::<LspState>() else {
         return;
     };
@@ -271,10 +319,7 @@ fn pump_instances(lua: &Lua) {
                         cleared.push(*id);
                     }
                 }
-                Event::Response { token, .. } => {
-                    // No request layer until LS-4.
-                    log::debug!("lsp: dropping response for {token:?}");
-                }
+                Event::Response { token, result } => responses.push((token, result)),
                 Event::Notification { method, params } => {
                     if method == "textDocument/publishDiagnostics" {
                         if let Some(publish) =
@@ -298,6 +343,21 @@ fn pump_instances(lua: &Lua) {
                     );
                 }
             }
+        }
+    }
+    // Stage responses and wake their parked commands (§3's wake handler:
+    // stage result, resolve, doorbell). A token with no pending entry was
+    // evicted by the C-g sweep — its resumption would be discarded anyway,
+    // so the late response drops here (CG1-5's bounded-orphan rule).
+    for (token, result) in responses {
+        match state.pending.get_mut(&token.0) {
+            Some(pending) => {
+                pending.response = Some(result);
+                if let Some(waiter) = pending.waiter.take() {
+                    waiter();
+                }
+            }
+            None => log::debug!("lsp: dropping response for evicted token {token:?}"),
         }
     }
     drop(editor_guard);
@@ -665,6 +725,10 @@ pub(crate) fn restart_for(lua: &Lua, id: BufferId) -> Option<String> {
         for buffer in &instance.buffers {
             state.sync.remove(buffer);
         }
+        // The dropped instance's reader dies with it, so no SERVER_DIED
+        // synthesis will arrive for its in-flight requests — fail them
+        // here or their parked commands hang until C-g.
+        fail_pending_for(&mut state, iid, "language server restarted");
         log::info!("lsp: restarting {} ({})", instance.name, instance.root);
         (instance.buffers, state.waker.lock().clone())
         // `instance` drops here: tasks abort, the kill switch fires.
@@ -687,6 +751,405 @@ pub(crate) fn restart_for(lua: &Lua, id: BufferId) -> Option<String> {
         }
     }
     name
+}
+
+// ── Requests (L-3, slice LS-4) ───────────────────────────────────────
+
+/// Stage and send one feature request for `id`'s attachment: run the L-4
+/// flush barrier, gate on lifecycle and capabilities (fail fast, no wire
+/// round trip), encode the position per the negotiated encoding, and hand
+/// the request to the writer task. Returns the staging token the caller
+/// yields as `{__effect = "lsp", token}` — or `nil, err` (§9's
+/// environmental-failure convention) before anything parks.
+fn request_for(
+    lua: &Lua,
+    id: BufferId,
+    kind: RequestKind,
+    offset: usize,
+) -> mlua::Result<mlua::MultiValue> {
+    flush_before_request(lua, id);
+    let Some(mut state) = lua.app_data_mut::<LspState>() else {
+        return lsp_failure(lua, "unavailable", "lsp unavailable".to_owned());
+    };
+    let Some(editor) = lua.app_data_ref::<Editor>() else {
+        return lsp_failure(lua, "unavailable", "lsp unavailable".to_owned());
+    };
+    let state = &mut *state;
+    let no_server = "no language server attached to this buffer";
+    let (Some(entry), Some(buffer)) = (state.sync.get(&id), editor.buffer(id)) else {
+        return lsp_failure(lua, "no_server", no_server.to_owned());
+    };
+    let Some(instance) = state.instances.get_mut(&entry.instance) else {
+        return lsp_failure(lua, "no_server", no_server.to_owned());
+    };
+    if instance.server.state() == Lifecycle::Dead {
+        return lsp_failure(lua, "lsp_down", format!("{} is down", instance.name));
+    }
+    // `opened` implies `Ready` — the document only exists on the server
+    // after the deferred didOpen wave, so a booting server fails fast
+    // rather than queueing a request against a file it has never seen.
+    if !entry.opened {
+        return lsp_failure(lua, "not_ready", format!("{} is starting", instance.name));
+    }
+    let method = kind.method();
+    if !instance.server.supports(method) {
+        return lsp_failure(
+            lua,
+            "unsupported",
+            format!("{} does not support {method}", instance.name),
+        );
+    }
+    let utf16 = !instance.server.utf8_positions();
+    let (line, character) = offset_to_position(buffer, offset, utf16);
+    let mut params = json!({
+        "textDocument": { "uri": entry.uri },
+        "position": { "line": line, "character": character },
+    });
+    if kind == RequestKind::References {
+        params["context"] = json!({ "includeDeclaration": true });
+    }
+    let token = state.next_request;
+    state.next_request += 1;
+    let request_id = match instance
+        .server
+        .send_request(method, params, RequestToken(token))
+    {
+        Ok(request_id) => request_id,
+        Err(_) => return lsp_failure(lua, "lsp_down", format!("{} is down", instance.name)),
+    };
+    state.pending.insert(
+        token,
+        PendingLspRequest {
+            instance: entry.instance,
+            request_id,
+            kind,
+            utf16,
+            waiter: None,
+            response: None,
+        },
+    );
+    log::debug!("lsp: {method} sent as token {token}");
+    token.into_lua_multi(lua)
+}
+
+/// Park `waiter` on `token`'s response (the `search_wait` shape, called by
+/// the dispatcher's `lsp` effect arm). A token whose response already
+/// landed — or that no longer exists, evicted by the C-g sweep — fires
+/// immediately so the just-yielded command resumes on the next pump
+/// instead of hanging; [`take_response`] classifies what it finds. Raises
+/// when the layer is not installed: an `lsp` yield can only carry a token
+/// this module minted.
+pub(crate) fn register_request_waiter(
+    lua: &Lua,
+    token: u64,
+    waiter: RequestWaiter,
+) -> mlua::Result<()> {
+    let fire = {
+        let Some(mut state) = lua.app_data_mut::<LspState>() else {
+            return Err(mlua::Error::external(
+                "lsp layer not installed (call lsp::install)",
+            ));
+        };
+        match state.pending.get_mut(&token) {
+            None => Some(waiter),
+            Some(pending) if pending.response.is_some() => Some(waiter),
+            Some(pending) => {
+                pending.waiter = Some(waiter);
+                None
+            }
+        }
+    };
+    if let Some(fire) = fire {
+        fire();
+    }
+    Ok(())
+}
+
+/// Consume `token`'s staged response on the resumed segment: normalize
+/// the raw JSON into the feature's Lua shape in one bulk crossing (AL2-1
+/// — the megabytes stay in Rust, Lua gets rows). `nil` means the server
+/// had nothing there; `nil, err` an environmental failure.
+fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
+    let (pending, open_buffers) = {
+        let Some(mut state) = lua.app_data_mut::<LspState>() else {
+            return lsp_failure(lua, "unavailable", "lsp unavailable".to_owned());
+        };
+        let state = &mut *state;
+        let pending = state.pending.remove(&token);
+        // Locations resolve exactly against buffers the ledger holds open
+        // (current text known); everything else passes wire coordinates
+        // through, clamped later at jump time.
+        let open: HashMap<Utf8PathBuf, BufferId> = state
+            .sync
+            .iter()
+            .filter_map(|(&id, entry)| Some((uri_to_path(&entry.uri)?, id)))
+            .collect();
+        (pending, open)
+    };
+    let Some(pending) = pending else {
+        return lsp_failure(lua, "cancelled", "request was cancelled".to_owned());
+    };
+    let result = match pending.response {
+        None => return lsp_failure(lua, "cancelled", "request was cancelled".to_owned()),
+        Some(Err(err)) => {
+            let code = if err.code == SERVER_DIED {
+                "lsp_down"
+            } else {
+                "lsp_error"
+            };
+            return lsp_failure(lua, code, err.message);
+        }
+        Some(Ok(result)) => result,
+    };
+    match pending.kind {
+        RequestKind::Hover => match normalize_hover(&result) {
+            None => mlua::Value::Nil.into_lua_multi(lua),
+            Some(contents) => {
+                let table = lua.create_table()?;
+                table.set("contents", contents)?;
+                table.into_lua_multi(lua)
+            }
+        },
+        RequestKind::Signature => match normalize_signature(&result) {
+            None => mlua::Value::Nil.into_lua_multi(lua),
+            Some(label) => {
+                let table = lua.create_table()?;
+                table.set("label", label)?;
+                table.into_lua_multi(lua)
+            }
+        },
+        RequestKind::Definition | RequestKind::References => {
+            let mut rows: Vec<LocationRow> = normalize_locations(&result)
+                .into_iter()
+                .filter_map(|location| {
+                    resolve_location(lua, &open_buffers, pending.utf16, location)
+                })
+                .collect();
+            if rows.is_empty() {
+                return mlua::Value::Nil.into_lua_multi(lua);
+            }
+            rows.sort_by(|a, b| (&a.path, a.line, a.col).cmp(&(&b.path, b.line, b.col)));
+            let list = lua.create_table()?;
+            for (i, row) in rows.iter().enumerate() {
+                let entry = lua.create_table()?;
+                entry.set("path", row.path.as_str())?;
+                entry.set("line", row.line)?;
+                entry.set("col", row.col)?;
+                entry.set("character", row.character)?;
+                entry.set("text", row.text.as_str())?;
+                list.set(i + 1, entry)?;
+            }
+            let table = lua.create_table()?;
+            table.set("locations", list)?;
+            table.set("utf16", pending.utf16)?;
+            table.into_lua_multi(lua)
+        }
+    }
+}
+
+/// The C-g sweep's LSP leg (L-10, CG1-4/5): evict every pending request —
+/// waiters drop unfired, since the sweep runs after `cancel_all` has
+/// already dropped the parked commands — and send a best-effort
+/// `$/cancelRequest` for ids still in flight. A response landing after
+/// the sweep hits a missing token in the pump and drops there.
+pub fn clear_requests(lua: &Lua) {
+    let Some(mut state) = lua.app_data_mut::<LspState>() else {
+        return;
+    };
+    let state = &mut *state;
+    for (_, pending) in state.pending.drain() {
+        if pending.response.is_none()
+            && let Some(instance) = state.instances.get_mut(&pending.instance)
+        {
+            let _ = instance.server.send_notification(
+                "$/cancelRequest",
+                json!({ "id": pending.request_id.to_json() }),
+            );
+        }
+    }
+}
+
+/// Fail every in-flight request against `iid` with a synthesized
+/// `SERVER_DIED`, waking the parked commands to resume `nil, lsp_down`.
+fn fail_pending_for(state: &mut LspState, iid: u64, message: &str) {
+    for pending in state.pending.values_mut().filter(|p| p.instance == iid) {
+        if pending.response.is_none() {
+            pending.response = Some(Err(ResponseError {
+                code: SERVER_DIED,
+                message: message.to_owned(),
+                data: None,
+            }));
+            if let Some(waiter) = pending.waiter.take() {
+                waiter();
+            }
+        }
+    }
+}
+
+/// One display-ready location row for the definition/references surfaces:
+/// 1-based line/col (byte-exact when resolved against an open buffer,
+/// wire passthrough otherwise), the 0-based wire character kept for exact
+/// re-resolution after a cross-file load, and the target line's text
+/// (empty for unopened files).
+struct LocationRow {
+    path: Utf8PathBuf,
+    line: u64,
+    col: u64,
+    character: u64,
+    text: String,
+}
+
+fn resolve_location(
+    lua: &Lua,
+    open_buffers: &HashMap<Utf8PathBuf, BufferId>,
+    utf16: bool,
+    (uri, line, character): (String, u64, u64),
+) -> Option<LocationRow> {
+    let path = uri_to_path(&uri)?;
+    let resolved = open_buffers.get(&path).and_then(|&id| {
+        let editor = lua.app_data_ref::<Editor>()?;
+        let buffer = editor.buffer(id)?;
+        let offset = position_to_offset(buffer, (line, character), utf16);
+        let (display_line, display_col) = buffer.byte_to_line_col(offset).ok()?;
+        let text = buffer
+            .line(display_line)
+            .map(|text| text.trim_end_matches(['\n', '\r']).to_owned())
+            .unwrap_or_default();
+        Some((display_line as u64 + 1, display_col as u64 + 1, text))
+    });
+    let (line, col, text) = resolved.unwrap_or((line + 1, character + 1, String::new()));
+    Some(LocationRow {
+        path,
+        line,
+        col,
+        character,
+        text,
+    })
+}
+
+/// Hover contents, flattened to one string: `MarkupContent`, a bare
+/// `MarkedString`, or an array of them (joined by blank lines). `None`
+/// for a null result or all-empty contents.
+fn normalize_hover(result: &Value) -> Option<String> {
+    fn marked_string(value: &Value) -> Option<String> {
+        match value {
+            Value::String(s) => Some(s.clone()),
+            Value::Object(_) => value["value"].as_str().map(str::to_owned),
+            _ => None,
+        }
+    }
+    let contents = result.get("contents")?;
+    let text = match contents {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(marked_string)
+            .filter(|part| !part.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        other => marked_string(other)?,
+    };
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Definition/references targets as `(uri, line, character)` triples —
+/// `Location`, `Location[]`, and `LocationLink[]` all flatten here (links
+/// point at their `targetSelectionRange`, the name itself).
+fn normalize_locations(result: &Value) -> Vec<(String, u64, u64)> {
+    fn location(value: &Value) -> Option<(String, u64, u64)> {
+        let (uri, start) = if let Some(uri) = value["uri"].as_str() {
+            (uri, &value["range"]["start"])
+        } else {
+            let uri = value["targetUri"].as_str()?;
+            (uri, &value["targetSelectionRange"]["start"])
+        };
+        Some((
+            uri.to_owned(),
+            start["line"].as_u64().unwrap_or(0),
+            start["character"].as_u64().unwrap_or(0),
+        ))
+    }
+    match result {
+        Value::Array(items) => items.iter().filter_map(location).collect(),
+        Value::Object(_) => location(result).into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The active signature's label. Parameter highlighting needs rendering
+/// affordances the message area lacks — the label alone is the alpha
+/// story.
+fn normalize_signature(result: &Value) -> Option<String> {
+    let signatures = result.get("signatures")?.as_array()?;
+    let active = result["activeSignature"].as_u64().unwrap_or(0) as usize;
+    let signature = signatures.get(active).or_else(|| signatures.first())?;
+    signature["label"].as_str().map(str::to_owned)
+}
+
+/// Convert one LSP position to a byte offset against the buffer's current
+/// text. Publishes are gated on version equality and request-time
+/// conversions run against just-flushed text, so current text *is* the
+/// snapshot the position refers to — L-5's confinement without retaining
+/// one. Everything clamps: line past the end → EOF, column past the
+/// content → content end, column mid-codepoint → snapped to the boundary
+/// before it.
+pub(crate) fn position_to_offset(
+    buffer: &Buffer,
+    (line, character): (u64, u64),
+    utf16: bool,
+) -> usize {
+    let line = line as usize;
+    if line >= buffer.len_lines() {
+        return buffer.len_bytes();
+    }
+    let Ok(start) = buffer.line_to_byte(line) else {
+        return buffer.len_bytes();
+    };
+    let Ok(text) = buffer.line(line) else {
+        return start;
+    };
+    let content = text.trim_end_matches(['\n', '\r']);
+    let target = character as usize;
+    let mut units = 0usize;
+    let mut bytes = 0usize;
+    for ch in content.chars() {
+        let step = if utf16 { ch.len_utf16() } else { ch.len_utf8() };
+        if units + step > target {
+            break;
+        }
+        units += step;
+        bytes += ch.len_utf8();
+        if units == target {
+            break;
+        }
+    }
+    start + bytes
+}
+
+/// [`position_to_offset`]'s inverse, for request params: a byte offset
+/// (clamped to the buffer) becomes `(line, character)` in the negotiated
+/// encoding.
+fn offset_to_position(buffer: &Buffer, offset: usize, utf16: bool) -> (u64, u64) {
+    let offset = offset.min(buffer.len_bytes());
+    let Ok((line, byte_col)) = buffer.byte_to_line_col(offset) else {
+        return (0, 0);
+    };
+    if !utf16 {
+        return (line as u64, byte_col as u64);
+    }
+    let Ok(text) = buffer.line(line) else {
+        return (line as u64, 0);
+    };
+    let mut units = 0usize;
+    let mut bytes = 0usize;
+    for ch in text.chars() {
+        if bytes >= byte_col {
+            break;
+        }
+        units += ch.len_utf16();
+        bytes += ch.len_utf8();
+    }
+    (line as u64, units as u64)
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────
@@ -937,6 +1400,51 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
+    lsp.set(
+        "__request",
+        lua.create_function(
+            |lua, (buffer, kind, offset): (mlua::AnyUserData, String, usize)| {
+                let id = buffer.borrow::<BufferHandle>()?.id();
+                let kind = match kind.as_str() {
+                    "hover" => RequestKind::Hover,
+                    "definition" => RequestKind::Definition,
+                    "references" => RequestKind::References,
+                    "signature" => RequestKind::Signature,
+                    other => {
+                        return Err(mlua::Error::runtime(format!(
+                            "unknown lsp request kind: {other}"
+                        )));
+                    }
+                };
+                request_for(lua, id, kind, offset)
+            },
+        )?,
+    )?;
+
+    lsp.set(
+        "__take",
+        lua.create_function(|lua, token: u64| take_response(lua, token))?,
+    )?;
+
+    // Wire position → byte offset, clamped, no staleness guard: jump
+    // targets are version-tolerant by design (§7 — land nearby rather
+    // than raise, the SR-6 jump's drift rule).
+    lsp.set(
+        "__position_offset",
+        lua.create_function(
+            |lua, (buffer, line, character, utf16): (mlua::AnyUserData, u64, u64, bool)| {
+                let id = buffer.borrow::<BufferHandle>()?.id();
+                let Some(editor) = lua.app_data_ref::<Editor>() else {
+                    return Ok(0);
+                };
+                let Some(buffer) = editor.buffer(id) else {
+                    return Ok(0);
+                };
+                Ok(position_to_offset(buffer, (line, character), utf16))
+            },
+        )?,
+    )?;
+
     Ok(())
 }
 
@@ -1085,19 +1593,35 @@ mod tests {
         );
     }
 
-    /// Answer `initialize`, returning its params for assertions.
-    async fn answer_initialize(peer: &mut ScriptedPeer) -> Value {
+    /// Answer `initialize` declaring `capabilities`, returning the request
+    /// params for assertions.
+    async fn answer_initialize_with(peer: &mut ScriptedPeer, capabilities: Value) -> Value {
         let Message::Request { id, method, params } = recv_msg(peer).await else {
             panic!("expected the initialize request");
         };
         assert_eq!(method, "initialize");
         peer.send(Message::Response {
             id,
-            result: Ok(serde_json::json!({"capabilities": {}})),
+            result: Ok(serde_json::json!({ "capabilities": capabilities })),
         })
         .await
         .unwrap();
         params
+    }
+
+    /// Answer `initialize`, returning its params for assertions.
+    async fn answer_initialize(peer: &mut ScriptedPeer) -> Value {
+        answer_initialize_with(peer, serde_json::json!({})).await
+    }
+
+    /// Every capability the LS-4 request shims probe for.
+    fn full_caps() -> Value {
+        json!({
+            "hoverProvider": true,
+            "definitionProvider": true,
+            "referencesProvider": true,
+            "signatureHelpProvider": {},
+        })
     }
 
     async fn drain_until_ready(runtime: &LuaRuntime) {
@@ -1123,13 +1647,28 @@ mod tests {
         BufferId,
         ScriptedPeer,
     ) {
+        ready_project_with(debounce, full_caps()).await
+    }
+
+    /// [`ready_project`] with an explicit initialize capability set.
+    async fn ready_project_with(
+        debounce: Duration,
+        capabilities: Value,
+    ) -> (
+        LuaRuntime,
+        Dispatcher,
+        tempfile::TempDir,
+        Utf8PathBuf,
+        BufferId,
+        ScriptedPeer,
+    ) {
         let (runtime, dispatcher, spawns) = setup(debounce);
         let (dir, root) = project_dir();
         register_rust_analyzer(&runtime);
         let id = open_rust_buffer(&runtime, &root.join("src/main.rs"), "b1");
         let mut spawn = spawns.try_recv().expect("ensure should spawn a server");
         assert_eq!(spawn.root, root);
-        answer_initialize(&mut spawn.peer).await;
+        answer_initialize_with(&mut spawn.peer, capabilities).await;
         drain_until_ready(&runtime).await;
         let Message::Notification { method, .. } = recv_msg(&mut spawn.peer).await else {
             panic!("expected initialized");
@@ -1587,5 +2126,421 @@ mod tests {
             .unwrap();
         let editor = runtime.lua().app_data_ref::<Editor>().unwrap();
         assert_eq!(editor.buffer(id).unwrap().mark_count(), 0, "marks freed");
+    }
+
+    // ── LS-4: requests ───────────────────────────────────────────────
+
+    /// Open a view over `id` and expose it to Lua as global `name`.
+    fn open_view(runtime: &LuaRuntime, id: BufferId, name: &str) {
+        let lua = runtime.lua();
+        let view = {
+            let mut editor = lua.app_data_mut::<Editor>().unwrap();
+            editor.open_view(id).unwrap()
+        };
+        lua.globals()
+            .set(name, crate::view::ViewHandle::new(view))
+            .unwrap();
+    }
+
+    /// Define a probe command running `body` and dispatch it once.
+    fn dispatch_probe(runtime: &LuaRuntime, dispatcher: &mut Dispatcher, body: &str) {
+        runtime
+            .exec(&format!(
+                "iota.command.define('t-probe', function() {body} end)"
+            ))
+            .unwrap();
+        dispatcher.dispatch(runtime.lua(), "t-probe").unwrap();
+    }
+
+    /// Drain and pump until nothing is parked — the serve loop's wake
+    /// cycle, hand-cranked.
+    async fn resolve_parked(runtime: &LuaRuntime, dispatcher: &mut Dispatcher) {
+        for _ in 0..400 {
+            drain(runtime.lua());
+            let _ = dispatcher
+                .pump_blocking(runtime.lua(), Duration::from_millis(5))
+                .unwrap();
+            if dispatcher.parked_count() == 0 {
+                return;
+            }
+        }
+        panic!("parked command never resumed");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hover_flushes_the_barrier_parks_and_resumes_with_contents() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        edit_buffer(&runtime, id, "x");
+        open_view(&runtime, id, "v1");
+        runtime
+            .exec("v1:set_selections({ { anchor = 3, head = 3 } })")
+            .unwrap();
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            r#"
+            local h, e = iota.lsp.hover(v1)
+            got = h and h.contents or (e and e.code)
+            "#,
+        );
+        // Parked at the yield, and the park surfaced for the server's
+        // owner-attribution bookkeeping (AL1-5).
+        assert_eq!(dispatcher.parked_count(), 1);
+        assert_eq!(dispatcher.take_newly_demoted().len(), 1);
+
+        // Wire order: the dirty buffer flushed before the request rode
+        // the same queue (the L-4 barrier).
+        let Message::Notification { method, .. } = recv_msg(&mut peer).await else {
+            panic!("expected didChange");
+        };
+        assert_eq!(method, "textDocument/didChange");
+        let Message::Request {
+            id: rid,
+            method,
+            params,
+        } = recv_msg(&mut peer).await
+        else {
+            panic!("expected the hover request");
+        };
+        assert_eq!(method, "textDocument/hover");
+        assert_eq!(
+            params["textDocument"]["uri"],
+            file_uri(&root.join("src/main.rs"))
+        );
+        assert_eq!(params["position"]["line"], 0);
+        assert_eq!(params["position"]["character"], 3);
+
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!({"contents": {"kind": "markdown", "value": "a **doc**"}})),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        runtime
+            .exec(r#"assert(got == "a **doc**", tostring(got))"#)
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn positions_encode_per_the_negotiated_encoding() {
+        // Spec-default UTF-16: "αβ" is 2 units for its 4 bytes.
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        edit_buffer(&runtime, id, "αβ");
+        open_view(&runtime, id, "v1");
+        runtime
+            .exec("v1:set_selections({ { anchor = 4, head = 4 } })")
+            .unwrap();
+        dispatch_probe(&runtime, &mut dispatcher, "iota.lsp.hover(v1)");
+        let Message::Notification { .. } = recv_msg(&mut peer).await else {
+            panic!("expected didChange");
+        };
+        let Message::Request {
+            id: rid, params, ..
+        } = recv_msg(&mut peer).await
+        else {
+            panic!("expected the hover request");
+        };
+        assert_eq!(params["position"]["character"], 2);
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(Value::Null),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        // A server that accepted the utf-8 offer gets byte offsets (L-5).
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) = ready_project_with(
+            Duration::from_secs(60),
+            json!({"hoverProvider": true, "positionEncoding": "utf-8"}),
+        )
+        .await;
+        edit_buffer(&runtime, id, "αβ");
+        open_view(&runtime, id, "v1");
+        runtime
+            .exec("v1:set_selections({ { anchor = 4, head = 4 } })")
+            .unwrap();
+        dispatch_probe(&runtime, &mut dispatcher, "iota.lsp.hover(v1)");
+        let Message::Notification { .. } = recv_msg(&mut peer).await else {
+            panic!("expected didChange");
+        };
+        let Message::Request {
+            id: rid, params, ..
+        } = recv_msg(&mut peer).await
+        else {
+            panic!("expected the hover request");
+        };
+        assert_eq!(params["position"]["character"], 4);
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(Value::Null),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unsupported_and_unattached_requests_fail_fast_without_traffic() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project_with(Duration::from_secs(60), json!({})).await;
+        open_view(&runtime, id, "v1");
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            r#"
+            local _, e = iota.lsp.hover(v1)
+            got = e and e.code
+            "#,
+        );
+        // Failed before the yield: nothing parked, nothing on the wire.
+        assert_eq!(dispatcher.parked_count(), 0);
+        runtime
+            .exec(r#"assert(got == "unsupported", tostring(got))"#)
+            .unwrap();
+        expect_silence(&mut peer).await;
+
+        // A buffer with no attachment at all.
+        let scratch = {
+            let lua = runtime.lua();
+            let mut editor = lua.app_data_mut::<Editor>().unwrap();
+            editor.create_buffer_from_text("plain\n")
+        };
+        open_view(&runtime, scratch, "v2");
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            r#"
+            local _, e = iota.lsp.references(v2)
+            got = e and e.code
+            "#,
+        );
+        assert_eq!(dispatcher.parked_count(), 0);
+        runtime
+            .exec(r#"assert(got == "no_server", tostring(got))"#)
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn crash_mid_request_resumes_nil_lsp_down() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        open_view(&runtime, id, "v1");
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            r#"
+            local _, e = iota.lsp.hover(v1)
+            got = e and e.code or "unexpected"
+            "#,
+        );
+        let Message::Request { .. } = recv_msg(&mut peer).await else {
+            panic!("expected the hover request");
+        };
+        // EOF: the instance synthesizes SERVER_DIED for the in-flight id
+        // (§11's crash-mid-request), which classifies as lsp_down.
+        peer.close();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        runtime
+            .exec(r#"assert(got == "lsp_down", tostring(got))"#)
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_sweep_evicts_pending_and_sends_cancel_request() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        open_view(&runtime, id, "v1");
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            r#"
+            iota.lsp.hover(v1)
+            got = "resumed"
+            "#,
+        );
+        let Message::Request { id: rid, .. } = recv_msg(&mut peer).await else {
+            panic!("expected the hover request");
+        };
+        // The CG1-4 order: parked commands drop first, then the LSP leg
+        // evicts its staging and tells the server (best-effort).
+        dispatcher.cancel_all();
+        clear_requests(runtime.lua());
+        assert_eq!(dispatcher.parked_count(), 0);
+        let Message::Notification { method, params } = recv_msg(&mut peer).await else {
+            panic!("expected $/cancelRequest");
+        };
+        assert_eq!(method, "$/cancelRequest");
+        assert_eq!(params["id"], rid.to_json());
+        {
+            let lua = runtime.lua();
+            let state = lua.app_data_ref::<LspState>().unwrap();
+            assert!(state.pending.is_empty(), "eviction leaves no orphans");
+        }
+        // A response racing past the sweep resolves nothing, resumes no one.
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(Value::Null),
+        })
+        .await
+        .unwrap();
+        for _ in 0..10 {
+            drain(runtime.lua());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !dispatcher
+                .pump_blocking(runtime.lua(), Duration::from_millis(50))
+                .unwrap()
+        );
+        runtime.exec("assert(got == nil)").unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn definition_locations_resolve_open_buffers_and_pass_files_through() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        open_view(&runtime, id, "v1");
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            "got = { iota.lsp.definition(v1) }",
+        );
+        let Message::Request {
+            id: rid, method, ..
+        } = recv_msg(&mut peer).await
+        else {
+            panic!("expected the definition request");
+        };
+        assert_eq!(method, "textDocument/definition");
+        let open_uri = file_uri(&root.join("src/main.rs"));
+        let other_uri = file_uri(&root.join("src/other.rs"));
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([
+                { "uri": other_uri, "range": {
+                    "start": { "line": 9, "character": 2 },
+                    "end": { "line": 9, "character": 6 } } },
+                { "uri": open_uri, "range": {
+                    "start": { "line": 0, "character": 3 },
+                    "end": { "line": 0, "character": 7 } } },
+            ])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        runtime
+            .exec(&format!(
+                r#"
+                local r = got[1]
+                assert(r and #r.locations == 2, "two locations expected")
+                assert(r.utf16 == true)
+                -- Sorted by path; the open buffer's row is byte-exact and
+                -- carries its line text, the unopened file passes through.
+                local a, b = r.locations[1], r.locations[2]
+                assert(a.path == {}, a.path)
+                assert(a.line == 1 and a.col == 4, a.line .. ":" .. a.col)
+                assert(a.text == "fn main() {{}}", a.text)
+                assert(b.path == {}, b.path)
+                assert(b.line == 10 and b.col == 3, b.line .. ":" .. b.col)
+                assert(b.text == "", b.text)
+                "#,
+                lua_str(root.join("src/main.rs").as_str()),
+                lua_str(root.join("src/other.rs").as_str()),
+            ))
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn foreign_edits_during_the_park_stale_the_resumed_segment() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        open_view(&runtime, id, "v1");
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            r#"
+            iota.lsp.hover(v1)
+            local ok, err = pcall(function() b1:insert(0, "!") end)
+            got = ok and "applied" or tostring(err)
+            "#,
+        );
+        let Message::Request { id: rid, .. } = recv_msg(&mut peer).await else {
+            panic!("expected the hover request");
+        };
+        // A foreign segment edits while the command is parked: the E_STALE
+        // guard composes unchanged with the lsp effect (DESIGN §4.2).
+        edit_buffer(&runtime, id, "zz");
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(Value::Null),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        runtime.exec(r#"assert(got:find("E_STALE"), got)"#).unwrap();
+    }
+
+    #[test]
+    fn normalization_flattens_the_wire_shapes() {
+        assert_eq!(normalize_hover(&json!(null)), None);
+        assert_eq!(
+            normalize_hover(&json!({"contents": "plain"})).as_deref(),
+            Some("plain")
+        );
+        assert_eq!(
+            normalize_hover(&json!({"contents": {"kind": "markdown", "value": "md"}})).as_deref(),
+            Some("md")
+        );
+        assert_eq!(
+            normalize_hover(&json!({"contents": [
+                {"language": "rust", "value": "fn f()"},
+                "doc line",
+                "",
+            ]}))
+            .as_deref(),
+            Some("fn f()\n\ndoc line")
+        );
+        assert_eq!(normalize_hover(&json!({"contents": "  "})), None);
+
+        assert_eq!(normalize_signature(&json!(null)), None);
+        assert_eq!(
+            normalize_signature(&json!({
+                "signatures": [{"label": "f(a)"}, {"label": "f(a, b)"}],
+                "activeSignature": 1,
+            }))
+            .as_deref(),
+            Some("f(a, b)")
+        );
+        // An out-of-range active index falls back to the first signature.
+        assert_eq!(
+            normalize_signature(&json!({"signatures": [{"label": "f()"}], "activeSignature": 9}))
+                .as_deref(),
+            Some("f()")
+        );
+
+        assert_eq!(
+            normalize_locations(&json!({
+                "uri": "file:///a.rs",
+                "range": {"start": {"line": 1, "character": 2},
+                          "end": {"line": 1, "character": 3}},
+            })),
+            vec![("file:///a.rs".to_owned(), 1, 2)]
+        );
+        // LocationLinks point at their targetSelectionRange — the name.
+        assert_eq!(
+            normalize_locations(&json!([{
+                "targetUri": "file:///b.rs",
+                "targetRange": {"start": {"line": 0, "character": 0},
+                                "end": {"line": 9, "character": 0}},
+                "targetSelectionRange": {"start": {"line": 4, "character": 7},
+                                         "end": {"line": 4, "character": 9}},
+            }])),
+            vec![("file:///b.rs".to_owned(), 4, 7)]
+        );
+        assert!(normalize_locations(&json!(null)).is_empty());
     }
 }

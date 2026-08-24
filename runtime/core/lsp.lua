@@ -151,6 +151,132 @@ iota.command.define("lsp-diagnostics", function(ctx)
   iota.status(#rows .. (#rows == 1 and " diagnostic" or " diagnostics"))
 end)
 
+-- ── Requests (docs/lsp.org §7/§9, LS-4) ─────────────────────────────
+
+-- One request round trip: stage params and send (`__request` runs the
+-- L-4 flush barrier first), park on the lsp effect, consume the staged
+-- response on the resumed segment. Which cursor asks is policy (L-8,
+-- MC §9: the primary), so it resolves here, not in the engine.
+local function request_at(view, kind)
+  if iota.lsp.__request == nil then
+    return nil, { code = "unavailable", message = "lsp unavailable" }
+  end
+  local token, err = iota.lsp.__request(view:buffer(), kind, primary_cursor(view).head)
+  if not token then return nil, err end
+  coroutine.yield({ __effect = "lsp", token = token })
+  return iota.lsp.__take(token)
+end
+
+-- Read-only feature shims (§9). All park; all return the feature table,
+-- nil (the server had nothing there), or nil, err (environmental).
+function iota.lsp.hover(view) return request_at(view, "hover") end
+function iota.lsp.definition(view) return request_at(view, "definition") end
+function iota.lsp.references(view) return request_at(view, "references") end
+function iota.lsp.signature(view) return request_at(view, "signature") end
+
+-- Land on one location: the same file is a plain caret move (follow-
+-- caret clamps the viewport); another file rides the io-effect edit path
+-- first. Position resolution clamps rather than raising — jumps are
+-- version-tolerant (§7), the SR-6 jump's drift rule.
+local function jump_to_location(ctx, loc, utf16)
+  local view, buffer = ctx.view, ctx.buffer
+  local cross = buffer:file_path() ~= loc.path
+  if cross then
+    local status, err = iota.io.edit(view, loc.path)
+    if not status then
+      iota.message("lsp: " .. err.message)
+      return
+    end
+    buffer:sync()
+  end
+  local offset = iota.lsp.__position_offset(buffer, loc.line - 1, loc.character, utf16)
+  view:set_selections({ { anchor = offset, head = offset } })
+  if cross then
+    iota.hook.run("buffer-open", { view = view, buffer = buffer, path = loc.path })
+  end
+end
+
+-- Location rows into the shared results window — `path:line:col: text`,
+-- the SR-6 grammar, so the existing jump parser and `search-results`
+-- mode work unchanged.
+local function fill_locations(ctx, locations, what)
+  local root = iota.workspace and iota.workspace.current():root()
+  local lines = {}
+  for _, loc in ipairs(locations) do
+    local path = loc.path
+    if root and path:sub(1, #root + 1) == root .. "/" then
+      path = path:sub(#root + 2)
+    end
+    lines[#lines + 1] = string.format("%s:%d:%d: %s", path, loc.line, loc.col, loc.text)
+  end
+  local session = iota.project.results_session(ctx)
+  local buf = session.buffer
+  buf:sync()
+  buf:insert(0, table.concat(lines, "\n") .. "\n")
+  session.view:set_selections({ { anchor = 0, head = 0 } })
+  iota.status(#locations .. " " .. what)
+end
+
+-- The last hover's full contents, kept for the overflow split (§7:
+-- message-area rendering, multi-line overflow on demand).
+local last_hover = nil
+
+iota.command.define("lsp-hover", function(ctx)
+  local hover, err = iota.lsp.hover(ctx.view)
+  if err then iota.message("lsp: " .. err.message); return end
+  if not hover then iota.message("no hover info"); return end
+  last_hover = hover.contents
+  local first = hover.contents:match("[^\n]*")
+  local _, rest = hover.contents:gsub("\n", "")
+  if rest > 0 then
+    iota.message(string.format("%s  (%d more line%s — lsp-hover-doc)",
+      first, rest, rest == 1 and "" or "s"))
+  else
+    iota.message(first)
+  end
+end)
+
+-- The rest of the last hover, in the shared results window (one results
+-- surface per client, whichever command filled it last — SR-6).
+iota.command.define("lsp-hover-doc", function(ctx)
+  if not last_hover then
+    iota.message("no hover to show")
+    return
+  end
+  local session = iota.project.results_session(ctx)
+  local buf = session.buffer
+  buf:sync()
+  buf:insert(0, last_hover .. "\n")
+  session.view:set_selections({ { anchor = 0, head = 0 } })
+end)
+
+iota.command.define("lsp-definition", function(ctx)
+  local result, err = iota.lsp.definition(ctx.view)
+  if err then iota.message("lsp: " .. err.message); return end
+  if not result then iota.message("no definition found"); return end
+  if #result.locations == 1 then
+    jump_to_location(ctx, result.locations[1], result.utf16)
+  else
+    -- Multiple targets fall through to the list (§7).
+    fill_locations(ctx, result.locations, "definitions")
+  end
+end)
+
+iota.command.define("lsp-references", function(ctx)
+  local result, err = iota.lsp.references(ctx.view)
+  if err then iota.message("lsp: " .. err.message); return end
+  if not result then iota.message("no references"); return end
+  fill_locations(ctx, result.locations,
+    #result.locations == 1 and "reference" or "references")
+end)
+
+iota.command.define("lsp-signature", function(ctx)
+  local sig, err = iota.lsp.signature(ctx.view)
+  if err then iota.message("lsp: " .. err.message); return end
+  if not sig then iota.message("no signature help"); return end
+  iota.message(sig.label:match("[^\n]*"))
+end)
+
 -- Observability first (docs/lsp.org §4): every debugging session starts
 -- at `:lsp-status`.
 iota.command.define("lsp-status", function()

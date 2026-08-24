@@ -228,6 +228,34 @@ impl ServerInstance {
             .is_some_and(|kind| kind.as_str() == "utf-8")
     }
 
+    /// Whether the initialize capabilities declare support for `method` —
+    /// the feature shims' fail-fast probe (§4: an unsupported request
+    /// returns `nil, unsupported` without a wire round trip). Keyed by the
+    /// wire method so `lsp_types` stays confined to this crate. Unknown
+    /// methods and a still-`Starting` instance read as unsupported.
+    pub fn supports(&self, method: &str) -> bool {
+        fn provided<T>(cap: &Option<lsp_types::OneOf<bool, T>>) -> bool {
+            matches!(
+                cap,
+                Some(lsp_types::OneOf::Left(true)) | Some(lsp_types::OneOf::Right(_))
+            )
+        }
+        let Some(caps) = &self.capabilities else {
+            return false;
+        };
+        match method {
+            "textDocument/hover" => match &caps.hover_provider {
+                Some(lsp_types::HoverProviderCapability::Simple(enabled)) => *enabled,
+                Some(_) => true,
+                None => false,
+            },
+            "textDocument/definition" => provided(&caps.definition_provider),
+            "textDocument/references" => provided(&caps.references_provider),
+            "textDocument/signatureHelp" => caps.signature_help_provider.is_some(),
+            _ => false,
+        }
+    }
+
     /// Send `method` with `params`, correlated to `token`; the reply
     /// arrives as [`Event::Response`]. Fails immediately against a
     /// `Dead` instance — the caller surfaces `nil, lsp_down` (L-10).
@@ -608,6 +636,35 @@ mod tests {
             panic!("expected the initialized notification");
         };
         assert_eq!(method, "initialized");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn supports_reads_the_capability_shapes() {
+        let (mut instance, mut peer) = start_instance(noop_waker());
+        let Some(Message::Request { id, .. }) = peer.recv().await else {
+            panic!("expected the initialize request");
+        };
+        peer.send(Message::Response {
+            id,
+            result: Ok(json!({
+                "capabilities": {
+                    "hoverProvider": false,
+                    "definitionProvider": true,
+                    "referencesProvider": { "workDoneProgress": true },
+                    "signatureHelpProvider": { "triggerCharacters": ["("] },
+                }
+            })),
+        })
+        .await
+        .unwrap();
+        pump_until(&mut instance, 1).await;
+        // `false` and absent both read unsupported; bool-true, options
+        // objects, and provider options all read supported.
+        assert!(!instance.supports("textDocument/hover"));
+        assert!(instance.supports("textDocument/definition"));
+        assert!(instance.supports("textDocument/references"));
+        assert!(instance.supports("textDocument/signatureHelp"));
+        assert!(!instance.supports("textDocument/unknown"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

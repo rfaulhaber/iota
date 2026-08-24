@@ -1072,6 +1072,11 @@ iota.state.define("normal", {
     ["w"] = { run = function(ctx) iota.op.move(ctx, "w") end },
     ["b"] = { run = function(ctx) iota.op.move(ctx, "b") end },
     ["e"] = { run = function(ctx) iota.op.move(ctx, "e") end },
+    ["K"] = { run = "lsp-hover" },
+    ["g"] = {
+      ["d"] = { run = "lsp-definition" },
+      ["r"] = { run = "lsp-references" },
+    },
     ["]"] = {
       ["f"] = { run = function(ctx) iota.op.move(ctx, "]f") end },
       ["d"] = { run = "lsp-next-diagnostic" },

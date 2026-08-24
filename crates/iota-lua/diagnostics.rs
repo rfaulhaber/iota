@@ -24,6 +24,7 @@ use mlua::{Lua, Table};
 use serde_json::Value;
 
 use crate::highlight::{self, LineSpan};
+use crate::lsp::position_to_offset;
 
 /// Per-buffer diagnostic cap (`MATCH_CAP` lineage): beyond it,
 /// highest-severity-first wins and the counts surface says clipped.
@@ -145,41 +146,6 @@ fn parse_wire(diagnostics: &Value) -> Vec<Parsed> {
             })
         })
         .collect()
-}
-
-/// Convert one LSP position to a byte offset against the buffer's current
-/// text. The caller has already gated on version equality (docs/lsp.org
-/// §6's stale-drop), so current text *is* the flushed snapshot the position
-/// refers to — L-5's confinement without retaining the snapshot. Everything
-/// clamps: line past the end → EOF, column past the content → content end,
-/// column mid-codepoint → snapped to the boundary before it.
-fn position_to_offset(buffer: &Buffer, (line, character): (u64, u64), utf16: bool) -> usize {
-    let line = line as usize;
-    if line >= buffer.len_lines() {
-        return buffer.len_bytes();
-    }
-    let Ok(start) = buffer.line_to_byte(line) else {
-        return buffer.len_bytes();
-    };
-    let Ok(text) = buffer.line(line) else {
-        return start;
-    };
-    let content = text.trim_end_matches(['\n', '\r']);
-    let target = character as usize;
-    let mut units = 0usize;
-    let mut bytes = 0usize;
-    for ch in content.chars() {
-        let step = if utf16 { ch.len_utf16() } else { ch.len_utf8() };
-        if units + step > target {
-            break;
-        }
-        units += step;
-        bytes += ch.len_utf8();
-        if units == target {
-            break;
-        }
-    }
-    start + bytes
 }
 
 /// Severity → interned style id, through Lua policy resolved once per

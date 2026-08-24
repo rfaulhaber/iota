@@ -416,7 +416,7 @@ Neutral commands (=lsp-hover=, =lsp-definition=, =lsp-references=,
 failures (=lsp_down=, =unsupported=, =timeout=) return =nil, err= and
 surface via =iota.message=; the command layer never raises for them.
 
-* 10. Slice plan [3/6]
+* 10. Slice plan [4/6]
 
 ** DONE LS-1 — crate: framing, transport trait, lifecycle
 CLOSED: [2026-08-06 Thu]
@@ -452,7 +452,8 @@ in this repo, surviving edits above it un-flickered.
 
 /As-built:/ §14.
 
-** TODO LS-4 — effect vocabulary + read-only features
+** DONE LS-4 — effect vocabulary + read-only features
+CLOSED: [2026-08-24 Mon]
 The effect vocabulary + read-only features: ={__effect="lsp"}=
 park/resume, =LspStaging=, hover, goto-definition (incl. cross-file),
 references, signature help.
@@ -460,6 +461,8 @@ references, signature help.
 /Proof:/ Tests: park/resume through the scripted peer, E_STALE composition,
 owner attribution, C-g mid-request; live smoke: =gd= across files, =K= on
 stdlib.
+
+/As-built:/ §14.
 
 ** TODO LS-5 — mutating features
 Mutating features: formatting, rename with the L-9 three-stage apply
@@ -641,3 +644,62 @@ republish. Findings:
   now exported, rows are =path:line:col: severity: message=, so the
   existing jump parser and =search-results= mode work unchanged — one
   results window per client, whichever command filled it last.
+
+*LS-4 (2026-08-24).* As designed — the =lsp= effect arm beside
+=search_wait= in the dispatcher, the pending-request staging inside
+=LspState= (=__request= / =__take= / =__position_offset= bindings), a
+=supports()= capability probe and =uri_to_path= in =iota-lsp=, shims
+and the four commands (+ =lsp-hover-doc=) in =runtime/core/lsp.lua=,
+vim =K=/=gd=/=gr=, and the =clear_requests= leg appended to the C-g
+sweep. Seven scripted-peer integration tests, one server-level
+wake-segment test, normalization/capability/uri unit tests; live
+smoke: rust-analyzer hover on stdlib =String= (171 lines → headline +
+overflow split), signature echo, =lsp-definition= landing the caret on
+=helper= in another file through the io-effect edit path, references
+listing an open-buffer row byte-exact-with-text beside an
+unopened-file passthrough row. Findings:
+
+- *The park is the =search_wait= shape, not a job.* The effect arm
+  registers a waiter closure; the wake path stages the correlated
+  response into the pending map and fires it — no tokio job, no new
+  wake source, and cancellation belongs wholly to the C-g sweep. A
+  waiter registering against an already-staged (or already-evicted)
+  token fires immediately, so a command can never park past its own
+  answer.
+- *Requests require =opened=, not just =Ready=.* §4's
+  queue-behind-initialize would name a document the server has never
+  seen — the LS-2 as-built defers didOpen until =Ready= — so a booting
+  attachment fails fast as =not_ready= instead. The §9 code list
+  gains =not_ready=, =lsp_error=, and =cancelled= beside =lsp_down= /
+  =unsupported=.
+- *The shims split policy from mechanism at the cursor.* Lua passes
+  =(buffer, kind, primary head offset)= — which cursor asks is L-8
+  policy — and the engine owns encoding: =offset_to_position= for
+  params, the LS-3 converter (now shared from =lsp.rs=) for results.
+- *Location rows resolve against open buffers at take time.* The sync
+  ledger's uri→buffer map gives byte-exact 1-based columns plus line
+  text in one bulk crossing; unopened files pass wire coordinates
+  through (display drift for utf-16 servers accepted, clamped at
+  jump). Rows keep the wire =character= so the cross-file jump
+  re-resolves exactly via =__position_offset= after the load — a
+  same-path check picks caret-move vs the io-effect edit (the =:e=
+  model: the jump's load detaches the old document and opens the new
+  one on the same instance).
+- *=restart_for= synthesizes =SERVER_DIED= for its in-flight ids* —
+  dropping the instance aborts the reader that would have done it, so
+  without the sweep its parked commands would hang until C-g. Crash
+  EOF needs nothing: the LS-1 orphan synthesis resumes them
+  =nil, lsp_down=.
+- *The first wake-segment window creation exposed a client-cache
+  bug*: render-inferred focus (kept for the F-3 mirror attach)
+  clobbered the layout's authoritative focus when a resumed segment
+  re-rendered every owner window. =iota-client= now infers focus only
+  for views outside the announced layout — exactly the mirror case —
+  and a server test pins the wake-segment fill (layout → status →
+  content) end to end. The server was already correct; the protocol
+  did not move.
+- *Hover overflow is one stashed string.* =lsp-hover= echoes the
+  headline plus a line count; =lsp-hover-doc= fills the SR-6 results
+  session with the stashed contents — the "on-demand split" with zero
+  new machinery. =lsp-signature= exists as a command (§9's list
+  omitted it; a command is its only trigger until Phase 8).

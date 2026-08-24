@@ -726,6 +726,7 @@ impl ServeLoop {
         project_search::clear(lua);
         replace_jobs::clear(lua);
         iota_lua::io_effects::clear(lua);
+        lsp::clear_requests(lua);
         if cancelled > 0
             && let Some(session) = owner.and_then(|id| self.sessions.get(&id))
         {
@@ -4371,6 +4372,57 @@ mod tests {
             sibling_col, 0,
             "the new window's caret is independent, still 0"
         );
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_wake_segment_results_fill_reaches_the_owner() {
+        // A parked command that splits and fills the results window on
+        // *resume* (the lsp-references shape, docs/lsp.org §7): the wake
+        // segment's layout, content render, and status must all reach the
+        // owning client — AL1-4's attribution, exercised past the park.
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(
+                r#"
+                iota.command.define("late-fill", function(ctx)
+                  iota.async.sleep(10)
+                  local session = iota.project.results_session(ctx)
+                  local buf = session.buffer
+                  buf:sync()
+                  buf:insert(0, "a.txt:1:1: hit\n")
+                  session.view:set_selections({ { anchor = 0, head = 0 } })
+                  iota.status("filled")
+                end)
+                "#,
+            )
+            .unwrap();
+            srv.run(server)
+        });
+
+        hello(&client);
+        client
+            .send(FromClient::Notification(ClientNotification::Resize {
+                width: 80,
+                height: 24,
+            }))
+            .unwrap();
+        let original = recv_layout(&client).focused;
+        recv_render(&client);
+        client.send(execute("late-fill")).unwrap();
+
+        // The resumed segment pushes, in order: the two-window layout
+        // focused on the results view, the status, and the fill's render.
+        let layout = recv_layout(&client);
+        assert_eq!(layout.windows.len(), 2, "the results split exists");
+        assert_ne!(layout.focused, original, "focus moved to the results view");
+        assert_eq!(recv_status(&client), "filled");
+        recv_render_containing(&client, "a.txt:1:1: hit");
 
         client
             .send(FromClient::Notification(ClientNotification::Goodbye))
