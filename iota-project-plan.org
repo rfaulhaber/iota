@@ -1223,7 +1223,7 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     =CODEBERG_REPO= variable, Codeberg retirement, enabling GitHub
     Discussions), the AC-5 macOS/Windows platform test, dogfooding,
     then tag =v0.1.0= / flip public / announce.
-63. [ ] (opened 2026-08-06): *LSP integration* (Phase 9,
+63. [X] (opened 2026-08-06): *LSP integration* (Phase 9,
     pulled forward per AC-8) — the last architecture-invalidating risk
     checkpoint ("imperceptible-latency LSP or revisit the two-domain
     model before beta"), taken before the completion framework while
@@ -1263,7 +1263,9 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     §14). 11 scripted-peer integration tests; live smoke green:
     rust-analyzer ready on this repo, sync traffic logged. Next:
     LS-3 (diagnostics) and LS-4 (effect vocabulary + read-only
-    features), parallel-safe per G-3.
+    features), parallel-safe per G-3. Closed 2026-08-24: LS-3..LS-6
+    all landed (item 74); the risk checkpoint PASSED — verdict and
+    gate numbers in =docs/lsp.org= §14.
 64. [X] (2026-08-11): *GUI design closure + slice GC-P* — GUI client
     design drafted 2026-08-10 as =docs/gui.org= (decisions GU-1..GU-10,
     slices GC-P/GC-0..GC-5; rendering-stack shortlist A/B recorded as
@@ -1572,6 +1574,36 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     accesskit_windows/macos first cross-check on CI push. Full
     gauntlet green (62 tests in iota-gui, +12 this slice). GC slices
     complete — the GUI client is feature-complete for v1 scope.
+74. [X] (2026-08-24): *LSP slices LS-3..LS-6 — Phase 9 complete,
+    risk checkpoint PASSED.* All four remaining slices landed in one
+    day against the LS-2 base: LS-3 diagnostics (mark-backed
+    =DiagnosticStore=, paint between injections and overlays, counts,
+    =]d=/=[d= + echo, results-buffer list), LS-4 the =lsp= effect
+    vocabulary + read-only features (park/resume over =LspStaging=
+    tokens, hover/goto/references/signature, cross-file goto through
+    the =edit= path), LS-5 mutating features (L-9 three-stage
+    workspace-edit apply incl. unopened files through detached-buffer
+    io, rename/formatting/code-action pick; guard re-anchored to the
+    request-time flushed snapshot — the literal last-flushed check
+    races the debounce), LS-6 workspace symbols + the permanent
+    =measure_lsp= harness + the churn sweep verification. Zero
+    editor-protocol wire changes across the phase (corpus at 34 pins
+    throughout — the tested property held). *The L-11 checkpoint,
+    measured (release, scripted peer = main-thread cost only; live
+    dogfood for the composed form):* gate (a) keystroke sync hot path
+    arm/no-op/flush p50 2/0/0 µs, composed live =:bench= on the
+    227 KB =iota-server/lib.rs= with tree-sitter + rust-analyzer
+    active p50 783 µs (AL-1's 666 µs re-measured per §11), scratch
+    bench unchanged with/without LSP registered (~357 µs both, same
+    binary); gate (b) doorbell→painted diagnostics 0.5/4.0/12.1 ms at
+    100/1 000/5 000 (=DIAGNOSTIC_CAP=) — the frame budget now
+    /derives/ the cap; gate (c) hover round trip ~13 µs main-thread
+    total (send 10, stage 1, resume 2). *Verdict: the async
+    architecture delivers imperceptible-latency LSP; the two-domain
+    model stands; no revisit before beta.* Full as-builts and
+    findings in =docs/lsp.org= §14. 1032 workspace tests green.
+    Remaining Phase 9 tie-off: the completion /source/ ships with
+    Phase 8 against the §12 seam.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:
@@ -2071,15 +2103,20 @@ completion → LSP → vim/emacs → workspaces → docs. The real questions:
 Source interface; buffer-word / path / command sources; popup; fuzzy
 filtering; keybindings.
 
-** IN-PROGRESS Phase 9: LSP Integration (2-3 months)
+** DONE Phase 9: LSP Integration (2-3 months)
+CLOSED: [2026-08-24 Mon]
 Per =DESIGN.org= §13. Diagnostics, goto/references, hover, signature help,
 rename, code actions, formatting, workspace symbols, completion source.
-*Risk checkpoint:* does the async architecture deliver imperceptible-latency
-LSP? If not, revisit the two-domain model before beta.
+*Risk checkpoint — PASSED 2026-08-24 (LS-6, plan item 74):* the async
+architecture delivers imperceptible-latency LSP — keystroke p50 783 µs
+on a 227 KB buffer with sync active, diagnostics install inside one
+frame at the cap, request round trips ~13 µs of main-thread cost. The
+two-domain model stands; no revisit before beta. Gate numbers in
+=docs/lsp.org= §14.
 /(Pulled forward ahead of Phase 8 per AC-8, 2026-07-29. Design closed
 2026-08-06 as =docs/lsp.org= — decisions L-1..L-12, slices LS-1..LS-6;
-plan item 63. The completion source ships with Phase 8 against the
-§12 seam.)/
+plan items 63 and 74. The completion source ships with Phase 8 against
+the §12 seam.)/
 
 ** TODO Phase 10: Vim and Emacs Keybinding Packages (2-3 months)
 Both packages built purely on core primitives (scope as v1 plan: vim

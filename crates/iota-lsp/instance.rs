@@ -272,6 +272,7 @@ impl ServerInstance {
                     if o.resolve_provider == Some(true)
             ),
             "workspace/executeCommand" => caps.execute_command_provider.is_some(),
+            "workspace/symbol" => provided(&caps.workspace_symbol_provider),
             _ => false,
         }
     }
@@ -676,6 +677,7 @@ mod tests {
                     "renameProvider": { "prepareProvider": true },
                     "codeActionProvider": { "resolveProvider": true },
                     "executeCommandProvider": { "commands": ["x"] },
+                    "workspaceSymbolProvider": true,
                 }
             })),
         })
@@ -693,6 +695,7 @@ mod tests {
         assert!(instance.supports("textDocument/codeAction"));
         assert!(instance.supports("codeAction/resolve"));
         assert!(instance.supports("workspace/executeCommand"));
+        assert!(instance.supports("workspace/symbol"));
         assert!(!instance.supports("textDocument/unknown"));
     }
 

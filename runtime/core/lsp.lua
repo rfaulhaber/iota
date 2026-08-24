@@ -174,6 +174,13 @@ function iota.lsp.definition(view) return request_at(view, "definition") end
 function iota.lsp.references(view) return request_at(view, "references") end
 function iota.lsp.signature(view) return request_at(view, "signature") end
 
+-- Workspace symbols (§7/§9). The view routes the query to a server —
+-- workspace/symbol is instance-scoped, and "which server hears it" is
+-- answered the way every other request answers it: whoever is attached
+-- to the buffer you're in. An empty query is legal ("everything",
+-- server-ranked).
+function iota.lsp.symbols(view, query) return request_at(view, "symbols", query) end
+
 -- Mutating shims (§8/§9). These return an *edit summary* — the workspace
 -- edit itself stays in the engine (the L-9 staging); `iota.lsp.apply_edit`
 -- runs the gather/apply/save stages against it.
@@ -337,6 +344,20 @@ iota.command.define("lsp-references", function(ctx)
   if not result then iota.message("no references"); return end
   fill_locations(ctx, result.locations,
     #result.locations == 1 and "reference" or "references")
+end)
+
+-- Workspace symbols: prompt for the query, rows into the shared results
+-- window in the server's relevance order. The row text is the symbol
+-- (`name [kind] — container`), not the line — the SR-6 jump grammar
+-- only reads the `path:line:col:` prefix, so the tail is free.
+iota.command.define("lsp-symbols", function(ctx)
+  local query = iota.prompt("Symbol: ")
+  if not query then iota.message("symbols cancelled"); return end
+  local result, err = iota.lsp.symbols(ctx.view, query)
+  if err then iota.message("lsp: " .. err.message); return end
+  if not result then iota.message("no symbols found"); return end
+  fill_locations(ctx, result.locations,
+    #result.locations == 1 and "symbol" or "symbols")
 end)
 
 iota.command.define("lsp-signature", function(ctx)

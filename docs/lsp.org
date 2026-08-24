@@ -9,7 +9,9 @@ extend it, so it lands before the completion framework — while change
 is still cheap. The phase's risk checkpoint is explicit: *does the
 async architecture deliver imperceptible-latency LSP? If not, revisit
 the two-domain model before beta.* This document exists to make that
-checkpoint measurable rather than vibes-based.
+checkpoint measurable rather than vibes-based. /Answered 2026-08-24
+(LS-6, §14): it does — gates (a)/(b)/(c) all pass with headroom; the
+two-domain model stands./
 
 ~70% quality per the standing timebox discipline; the slice as-builts
 correct it. Multi-cursor policies were decided conservatively in
@@ -416,7 +418,7 @@ Neutral commands (=lsp-hover=, =lsp-definition=, =lsp-references=,
 failures (=lsp_down=, =unsupported=, =timeout=) return =nil, err= and
 surface via =iota.message=; the command layer never raises for them.
 
-* 10. Slice plan [5/6]
+* 10. Slice plan [6/6]
 
 ** DONE LS-1 — crate: framing, transport trait, lifecycle
 CLOSED: [2026-08-06 Thu]
@@ -475,13 +477,16 @@ across two files in this repo.
 
 /As-built:/ §14.
 
-** TODO LS-6 — workspace symbols + =measure_lsp= + checkpoint verdict
+** DONE LS-6 — workspace symbols + =measure_lsp= + checkpoint verdict
+CLOSED: [2026-08-24 Mon]
 Workspace symbols; =measure_lsp= harness; the risk-checkpoint
 verdict recorded here as-built; CG sweep extension (=LspStaging= eviction)
 verified under churn.
 
 /Proof:/ Gates (a)/(b)/(c) numbers in the as-built; the checkpoint sentence
 in the plan flipped from question to answer.
+
+/As-built:/ §14.
 
 ** Dependencies
 LS-3 needs only LS-2; LS-4 needs LS-2; LS-5 needs LS-4.
@@ -767,3 +772,79 @@ Findings:
   answers a prompt on the line after a refresh, not after the =:cmd=.
   Recorded here because the next scripted smoke will trip over it
   again otherwise.
+
+*LS-6 (2026-08-24).* Workspace symbols, the permanent =measure_lsp=
+harness, the churn form of the C-g sweep verification, and the L-11
+checkpoint verdict. Two new scripted-peer tests + the =#[ignore]='d
+harness; clippy 0; corpus untouched at 34 pins. Live dogfood on this
+repository: rust-analyzer over =crates/iota-server=,
+=lsp-symbols merge_spans= → two rows in the results buffer in server
+relevance order (=crates/iota-lua/diagnostics.rs:390:8: merge_spans
+[function]= first), and the gate (a) composed =:bench= below.
+
+*The checkpoint (L-11): PASSED.* All numbers are main-thread cost in a
+release build against the scripted peer (which answers instantly — no
+server think time can hide in them); the composed number is the live
+dogfood. Run:
+=cargo test -p iota-lua --release measure_lsp -- --ignored --nocapture=.
+
+- *Gate (a) — keystroke p50 ≤ 1 ms with sync active: PASS.* Harness,
+  200 KiB attached buffer: arming sweep p50 2 µs, no-op sweep p50
+  0 µs, flush p50 0 µs. The flush is "free" because the rope snapshot
+  is an O(1) persistent-structure share and rope→JSON serialization
+  lives on the writer task — the zero is the design working, not a
+  measurement gap. Composed live form (=:bench 200 x= on the 227 KB
+  =crates/iota-server/lib.rs=, tree-sitter + rust-analyzer sync both
+  active): p50 783 µs, p90 1.5 ms — AL-1's 666 µs syntax-only datum
+  re-measured per §11 on a bigger buffer, still inside the budget.
+  §11's other regression gate also holds like-for-like: scratch
+  =:bench= p50 ~357 µs with rust-analyzer registered vs ~358 µs with
+  no LSP config at all (same binary, three runs each) — the machinery
+  costs an unattached keystroke nothing measurable.
+- *Gate (b) — doorbell→painted diagnostics ≤ one frame: PASS.*
+  Install + 40-line viewport paint: 100 diagnostics 452 + 42 µs;
+  1 000: 3 981 + 54 µs; 5 000: 12 079 + 67 µs. Install is linear in
+  count, which makes the frame budget the thing that /sets/
+  =DIAGNOSTIC_CAP=: 5 000 fits a 16.7 ms frame with ~27% headroom and
+  double would not. The cap is now a derived constant, not a guess.
+- *Gate (c) — request round trip µs-class on the main thread: PASS.*
+  Hover exemplar: send p50 10 µs (dispatch, barrier no-op, position
+  encode on the large rope, params, writer-queue send, park), stage
+  p50 1 µs (the drain that lands the response and fires the waiter),
+  resume p50 2 µs (take + normalize + command tail). ~13 µs total —
+  every remaining millisecond a user ever waits belongs to the
+  server process, which is precisely the claim the architecture
+  makes.
+
+/Verdict: the two-domain model stands. No revisit before beta./
+
+Findings:
+
+- *=iota.lsp.symbols= takes the view.* §9's =symbols(query)= was
+  unimplementable as written: =workspace/symbol= is instance-scoped
+  and /something/ must pick the instance. As built,
+  =symbols(view, query)= — the view's buffer routes, the same answer
+  every other shim gives. Empty query is legal and means "everything,
+  server-ranked"; only a cancelled prompt (nil) aborts, unlike rename
+  where the empty string also cancels.
+- *Symbol rows carry the symbol, not the line.* The =LocationRow=
+  shape is reused with =text= overridden to =name [kind] — container=,
+  and — unlike definitions/references — /no path sort/: the server's
+  order is relevance order, and sorting it away would discard
+  information. The SR-6 jump grammar only parses the
+  =path:line:col:= prefix, so the tail is free.
+- *The churn test's third shape is the instructive one.* An action
+  stash whose command already finished (the user saw the numbered
+  prompt and hit C-g instead of answering) leaves /no parked
+  coroutine/ — only the sweep's staging pass can find it. Six
+  interleaved rounds of parked-request / mid-gather / orphan-stash
+  residue, each swept, each cancelled round's response racing in
+  late: no pending entries, no staging, no leaked buffers, no
+  resumed ghosts.
+- *Root resolution surprises exactly once.* The dogfood's
+  =:lsp-status= shows the instance rooted at =crates/iota-server= —
+  L-7's marker walk stops at the /nearest/ =Cargo.toml=, the crate
+  manifest, not the workspace root. rust-analyzer expands to the
+  containing cargo workspace on its own, so symbols still span the
+  repo. Correct behavior worth one recorded sentence, because it
+  reads like a bug in the status line.

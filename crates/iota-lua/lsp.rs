@@ -102,6 +102,7 @@ enum RequestKind {
     CodeActionResolve,
     /// Follow-up minted by an action pick, never by `__request`.
     ExecuteCommand,
+    WorkspaceSymbol,
 }
 
 impl RequestKind {
@@ -116,6 +117,7 @@ impl RequestKind {
             RequestKind::CodeAction => "textDocument/codeAction",
             RequestKind::CodeActionResolve => "codeAction/resolve",
             RequestKind::ExecuteCommand => "workspace/executeCommand",
+            RequestKind::WorkspaceSymbol => "workspace/symbol",
         }
     }
 
@@ -926,6 +928,15 @@ fn request_for(
                 "context": { "diagnostics": diagnostics_at(lua, buffer, id, offset, utf16) },
             })
         }
+        // Instance-scoped, not document-scoped: the buffer only picked
+        // which server hears the query. An empty query is legal and means
+        // "everything", ranked by the server.
+        RequestKind::WorkspaceSymbol => {
+            let Some(mlua::Value::String(query)) = &extra else {
+                return Err(mlua::Error::runtime("symbols requires a query"));
+            };
+            json!({ "query": query.to_str()?.to_owned() })
+        }
         _ => {
             let mut params = json!({
                 "textDocument": { "uri": uri },
@@ -1092,20 +1103,24 @@ fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
                 return mlua::Value::Nil.into_lua_multi(lua);
             }
             rows.sort_by(|a, b| (&a.path, a.line, a.col).cmp(&(&b.path, b.line, b.col)));
-            let list = lua.create_table()?;
-            for (i, row) in rows.iter().enumerate() {
-                let entry = lua.create_table()?;
-                entry.set("path", row.path.as_str())?;
-                entry.set("line", row.line)?;
-                entry.set("col", row.col)?;
-                entry.set("character", row.character)?;
-                entry.set("text", row.text.as_str())?;
-                list.set(i + 1, entry)?;
+            locations_table(lua, &rows, pending.utf16)?.into_lua_multi(lua)
+        }
+        RequestKind::WorkspaceSymbol => {
+            // The row's display text is the symbol, not the line — a
+            // symbol list answers "what is named this", not "what does
+            // the line say". Server order is relevance order; keep it.
+            let rows: Vec<LocationRow> = normalize_symbols(&result)
+                .into_iter()
+                .filter_map(|(location, label)| {
+                    let mut row = resolve_location(lua, &open_buffers, pending.utf16, location)?;
+                    row.text = label;
+                    Some(row)
+                })
+                .collect();
+            if rows.is_empty() {
+                return mlua::Value::Nil.into_lua_multi(lua);
             }
-            let table = lua.create_table()?;
-            table.set("locations", list)?;
-            table.set("utf16", pending.utf16)?;
-            table.into_lua_multi(lua)
+            locations_table(lua, &rows, pending.utf16)?.into_lua_multi(lua)
         }
         RequestKind::Formatting => {
             // Bare `TextEdit[]` naming no document: the target is the
@@ -1789,6 +1804,90 @@ fn normalize_locations(result: &Value) -> Vec<(String, u64, u64)> {
     }
 }
 
+/// Location rows as the `{locations, utf16}` table the list commands
+/// consume (§7's results-buffer grammar).
+fn locations_table(lua: &Lua, rows: &[LocationRow], utf16: bool) -> mlua::Result<mlua::Table> {
+    let list = lua.create_table()?;
+    for (i, row) in rows.iter().enumerate() {
+        let entry = lua.create_table()?;
+        entry.set("path", row.path.as_str())?;
+        entry.set("line", row.line)?;
+        entry.set("col", row.col)?;
+        entry.set("character", row.character)?;
+        entry.set("text", row.text.as_str())?;
+        list.set(i + 1, entry)?;
+    }
+    let table = lua.create_table()?;
+    table.set("locations", list)?;
+    table.set("utf16", utf16)?;
+    Ok(table)
+}
+
+/// `workspace/symbol` results as `((uri, line, character), label)` rows —
+/// `SymbolInformation[]` and `WorkspaceSymbol[]` both flatten here. A
+/// `WorkspaceSymbol` may carry a range-less `{uri}` location, but only
+/// when the client declared `resolveSupport` — we don't, so a missing
+/// range clamping to the file's start is a server bug tolerated, not an
+/// expected shape.
+fn normalize_symbols(result: &Value) -> Vec<((String, u64, u64), String)> {
+    let Value::Array(items) = result else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let name = item["name"].as_str()?;
+            let uri = item["location"]["uri"].as_str()?.to_owned();
+            let start = &item["location"]["range"]["start"];
+            let line = start["line"].as_u64().unwrap_or(0);
+            let character = start["character"].as_u64().unwrap_or(0);
+            let mut label = match symbol_kind_name(item["kind"].as_u64()) {
+                Some(kind) => format!("{name} [{kind}]"),
+                None => name.to_owned(),
+            };
+            if let Some(container) = item["containerName"].as_str().filter(|c| !c.is_empty()) {
+                label.push_str(" — ");
+                label.push_str(container);
+            }
+            Some(((uri, line, character), label))
+        })
+        .collect()
+}
+
+/// `SymbolKind` (LSP 3.17 §symbolKind) as a display word. Unknown values
+/// read as `None` — the label just omits the bracket.
+fn symbol_kind_name(kind: Option<u64>) -> Option<&'static str> {
+    Some(match kind? {
+        1 => "file",
+        2 => "module",
+        3 => "namespace",
+        4 => "package",
+        5 => "class",
+        6 => "method",
+        7 => "property",
+        8 => "field",
+        9 => "constructor",
+        10 => "enum",
+        11 => "interface",
+        12 => "function",
+        13 => "variable",
+        14 => "constant",
+        15 => "string",
+        16 => "number",
+        17 => "boolean",
+        18 => "array",
+        19 => "object",
+        20 => "key",
+        21 => "null",
+        22 => "enum member",
+        23 => "struct",
+        24 => "event",
+        25 => "operator",
+        26 => "type parameter",
+        _ => return None,
+    })
+}
+
 /// The active signature's label. Parameter highlighting needs rendering
 /// affordances the message area lacks — the label alone is the alpha
 /// story.
@@ -2149,6 +2248,7 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                     "formatting" => RequestKind::Formatting,
                     "rename" => RequestKind::Rename,
                     "code_action" => RequestKind::CodeAction,
+                    "symbols" => RequestKind::WorkspaceSymbol,
                     other => {
                         return Err(mlua::Error::runtime(format!(
                             "unknown lsp request kind: {other}"
@@ -2321,10 +2421,19 @@ mod tests {
     /// and fire `buffer-open` — the real activation path: mode detection
     /// attaches the rust grammar, then the lsp-ensure tail runs.
     fn open_rust_buffer(runtime: &LuaRuntime, path: &Utf8Path, name: &str) -> BufferId {
+        open_rust_buffer_with(runtime, path, name, "fn main() {}\n")
+    }
+
+    fn open_rust_buffer_with(
+        runtime: &LuaRuntime,
+        path: &Utf8Path,
+        name: &str,
+        text: &str,
+    ) -> BufferId {
         let lua = runtime.lua();
         let id = {
             let mut editor = lua.app_data_mut::<Editor>().unwrap();
-            let id = editor.create_buffer_from_text("fn main() {}\n");
+            let id = editor.create_buffer_from_text(text);
             editor
                 .buffer_mut(id)
                 .unwrap()
@@ -2422,6 +2531,7 @@ mod tests {
             "renameProvider": true,
             "codeActionProvider": { "resolveProvider": true },
             "executeCommandProvider": { "commands": ["test.cmd"] },
+            "workspaceSymbolProvider": true,
         })
     }
 
@@ -3256,6 +3366,65 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn workspace_symbols_keep_server_order_and_label_rows_with_the_symbol() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        open_view(&runtime, id, "v1");
+        dispatch_body(
+            &runtime,
+            &mut dispatcher,
+            r#"got = { iota.lsp.symbols(v1, "ma") }"#,
+        );
+        let Message::Request {
+            id: rid,
+            method,
+            params,
+        } = recv_msg(&mut peer).await
+        else {
+            panic!("expected the symbol request");
+        };
+        assert_eq!(method, "workspace/symbol");
+        assert_eq!(params, json!({ "query": "ma" }));
+        let open_uri = file_uri(&root.join("src/main.rs"));
+        let other_uri = file_uri(&root.join("src/zzz.rs"));
+        // Relevance order deliberately disagrees with path order: the
+        // pass-through file arriving first proves no re-sort happens.
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([
+                { "name": "map_all", "kind": 12, "containerName": "zzz",
+                  "location": { "uri": other_uri, "range": {
+                      "start": { "line": 4, "character": 7 },
+                      "end": { "line": 4, "character": 14 } } } },
+                { "name": "main", "kind": 12,
+                  "location": { "uri": open_uri, "range": {
+                      "start": { "line": 0, "character": 3 },
+                      "end": { "line": 0, "character": 7 } } } },
+            ])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        runtime
+            .exec(&format!(
+                r#"
+                local r = got[1]
+                assert(r and #r.locations == 2, "two symbols expected")
+                local a, b = r.locations[1], r.locations[2]
+                assert(a.path == {}, a.path)
+                assert(a.line == 5 and a.col == 8, a.line .. ":" .. a.col)
+                assert(a.text == "map_all [function] — zzz", a.text)
+                assert(b.path == {}, b.path)
+                assert(b.line == 1 and b.col == 4, b.line .. ":" .. b.col)
+                assert(b.text == "main [function]", b.text)
+                "#,
+                lua_str(root.join("src/zzz.rs").as_str()),
+                lua_str(root.join("src/main.rs").as_str()),
+            ))
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn foreign_edits_during_the_park_stale_the_resumed_segment() {
         let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
@@ -3922,6 +4091,133 @@ mod tests {
         assert_eq!(text_of(&runtime, id), "fn main() {}\n");
     }
 
+    /// The LS-6 churn form of the sweep tests above: every kind of
+    /// residue the request layer can hold mid-flight — a parked request,
+    /// a staged edit with an adopted gather buffer, an unclaimed action
+    /// stash — created and swept repeatedly, with the cancelled round's
+    /// response racing in late each cycle. Nothing may accumulate: no
+    /// pending entries, no staging, no leaked buffers, no resumed ghosts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn repeated_sweeps_under_churn_leave_no_residue() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let lib = root.join("src/lib.rs");
+        fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
+        open_view(&runtime, id, "v1");
+        let baseline = buffer_count(&runtime);
+        let uri1 = file_uri(&root.join("src/main.rs"));
+        let uri2 = file_uri(&lib);
+        let rename_edit = json!({"changes": {
+            uri1: [{"range": {"start": {"line": 0, "character": 3},
+                              "end": {"line": 0, "character": 7}},
+                    "newText": "z"}],
+            uri2: [{"range": {"start": {"line": 0, "character": 7},
+                              "end": {"line": 0, "character": 15}},
+                    "newText": "z"}],
+        }});
+
+        for round in 0..6 {
+            match round % 3 {
+                // A parked request swept before its response; the late
+                // response must land on a missing token and drop.
+                0 => {
+                    dispatch_body(
+                        &runtime,
+                        &mut dispatcher,
+                        "iota.lsp.hover(v1) got = 'resumed'",
+                    );
+                    let Message::Request { id: rid, .. } = recv_msg(&mut peer).await else {
+                        panic!("expected the hover request");
+                    };
+                    dispatcher.cancel_all();
+                    crate::io_effects::clear(runtime.lua());
+                    clear_requests(runtime.lua());
+                    let Message::Notification { method, .. } = recv_msg(&mut peer).await else {
+                        panic!("expected $/cancelRequest");
+                    };
+                    assert_eq!(method, "$/cancelRequest");
+                    peer.send(Message::Response {
+                        id: rid,
+                        result: Ok(json!({ "contents": "late" })),
+                    })
+                    .await
+                    .unwrap();
+                }
+                // A staged edit mid-gather: the sweep must close the
+                // adopted buffer and drop the staging, every time.
+                1 => {
+                    dispatch_body(
+                        &runtime,
+                        &mut dispatcher,
+                        r#"
+                        local s = iota.lsp.rename(v1, "z")
+                        if s then iota.lsp.apply_edit(s) end
+                        got = 'resumed'
+                        "#,
+                    );
+                    let Message::Request { id: rid, .. } = recv_msg(&mut peer).await else {
+                        panic!("expected the rename request");
+                    };
+                    peer.send(Message::Response {
+                        id: rid,
+                        result: Ok(rename_edit.clone()),
+                    })
+                    .await
+                    .unwrap();
+                    pump_until_gathering(&runtime, &mut dispatcher).await;
+                    dispatcher.cancel_all();
+                    crate::io_effects::clear(runtime.lua());
+                    clear_requests(runtime.lua());
+                }
+                // An action stash nobody picked: the command finished,
+                // only the staging remains — the sweep must still find it.
+                _ => {
+                    dispatch_body(&runtime, &mut dispatcher, "out = iota.lsp.code_actions(v1)");
+                    let Message::Request { id: rid, .. } = recv_msg(&mut peer).await else {
+                        panic!("expected the code-action request");
+                    };
+                    peer.send(Message::Response {
+                        id: rid,
+                        result: Ok(json!([
+                            { "title": "do it", "edit": {"changes": {}} },
+                        ])),
+                    })
+                    .await
+                    .unwrap();
+                    resolve_parked(&runtime, &mut dispatcher).await;
+                    assert_eq!(staged_counts(&runtime).1, 1, "stash exists");
+                    dispatcher.cancel_all();
+                    crate::io_effects::clear(runtime.lua());
+                    clear_requests(runtime.lua());
+                }
+            }
+            assert_eq!(dispatcher.parked_count(), 0, "round {round}");
+            assert_eq!(staged_counts(&runtime), (0, 0), "round {round}");
+            assert_eq!(buffer_count(&runtime), baseline, "round {round}");
+            let lua = runtime.lua();
+            let state = lua.app_data_ref::<LspState>().unwrap();
+            assert!(state.pending.is_empty(), "round {round}");
+        }
+
+        // Settle: the late responses must not have resumed anything, and
+        // neither buffer nor disk carries any half-applied rename.
+        for _ in 0..10 {
+            drain(runtime.lua());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !dispatcher
+                .pump_blocking(runtime.lua(), Duration::from_millis(50))
+                .unwrap()
+        );
+        runtime.exec("assert(got == nil)").unwrap();
+        assert_eq!(text_of(&runtime, id), "fn main() {}\n");
+        assert_eq!(
+            fs_err::read_to_string(lib.as_std_path()).unwrap(),
+            "pub fn old_name() {}\n"
+        );
+    }
+
     #[test]
     fn workspace_edits_flatten_both_encodings_and_refuse_resource_ops() {
         // The `changes` map form.
@@ -3999,6 +4295,225 @@ mod tests {
                 .map(|(s, e, t)| (*s, *e, t.as_str()))
                 .collect::<Vec<_>>(),
             vec![(0, 5, "A"), (5, 5, "B"), (5, 5, "C")]
+        );
+    }
+
+    // ── LS-6: the measure_lsp harness (L-11) ─────────────────────────
+
+    /// The L-11 risk-checkpoint gates, pinned as numbers (the
+    /// `measure_highlight_phases`/`measure_search` lineage). Main-thread
+    /// cost only — the scripted peer answers instantly, so nothing here
+    /// includes server think time, which is exactly the separation the
+    /// checkpoint demands. Gate (a)'s realistic composed form (full
+    /// keystroke round trip, syntax + rust-analyzer attached) is the
+    /// live-smoke `:bench`; this pins the LSP increment in isolation. Run:
+    /// `cargo test -p iota-lua --release measure_lsp -- --ignored --nocapture`
+    #[allow(clippy::print_stdout)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn measure_lsp() {
+        let unit = r#"
+/// Frobnicates the widget registry against the damage plan.
+pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span>, Error> {
+    let mut spans = Vec::with_capacity(plan.len());
+    for (line, entry) in plan.iter().enumerate() {
+        match entry.kind {
+            Kind::Insert { at, ref text } => {
+                registry.apply(at, text)?;
+                spans.push(Span { line, from: at, to: at + text.len() });
+            }
+            Kind::Delete { range } => registry.remove(range.clone()),
+        }
+    }
+    Ok(spans)
+}
+"#;
+        let mut source = String::new();
+        while source.len() < 200 * 1024 {
+            source.push_str(unit);
+        }
+        let total_lines = source.lines().count() as u64;
+
+        let (runtime, mut dispatcher, spawns) = setup(Duration::from_secs(60));
+        let (_dir, root) = project_dir();
+        register_rust_analyzer(&runtime);
+        let path = root.join("src/main.rs");
+        let id = open_rust_buffer_with(&runtime, &path, "b1", &source);
+        let mut spawn = spawns.try_recv().expect("ensure should spawn a server");
+        answer_initialize_with(&mut spawn.peer, full_caps()).await;
+        drain_until_ready(&runtime).await;
+        let mut peer = spawn.peer;
+        let Message::Notification { method, .. } = recv_msg(&mut peer).await else {
+            panic!("expected initialized");
+        };
+        assert_eq!(method, "initialized");
+        let Message::Notification { method, .. } = recv_msg(&mut peer).await else {
+            panic!("expected didOpen");
+        };
+        assert_eq!(method, "textDocument/didOpen");
+        open_view(&runtime, id, "v1");
+
+        let p50 = |v: &mut Vec<u128>| {
+            v.sort_unstable();
+            v[v.len() / 2]
+        };
+
+        // Gate (a): the per-keystroke sync hot path. Each iteration edits,
+        // then times the three main-thread shapes a keystroke can pay:
+        // the arming sweep (dirty flag + deadline + timer job), the
+        // no-op sweep every later keystroke pays, and the flush
+        // (clone_box snapshot + writer-queue send; serialization is the
+        // writer task's problem).
+        let offset = source.len() / 2;
+        let (mut arm_us, mut noop_us, mut flush_us) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..200u32 {
+            {
+                let lua = runtime.lua();
+                let mut editor = lua.app_data_mut::<Editor>().unwrap();
+                let buffer = editor.buffer_mut(id).unwrap();
+                if i % 2 == 0 {
+                    buffer.insert(offset, "x").unwrap();
+                } else {
+                    buffer.delete(offset, offset + 1).unwrap();
+                }
+            }
+            let t = std::time::Instant::now();
+            note_edits(runtime.lua());
+            arm_us.push(t.elapsed().as_micros());
+            let t = std::time::Instant::now();
+            note_edits(runtime.lua());
+            noop_us.push(t.elapsed().as_micros());
+            let t = std::time::Instant::now();
+            flush_before_request(runtime.lua(), id);
+            flush_us.push(t.elapsed().as_micros());
+            let Message::Notification { method, .. } = recv_msg(&mut peer).await else {
+                panic!("expected didChange");
+            };
+            assert_eq!(method, "textDocument/didChange");
+        }
+        println!(
+            "gate (a) sync hot path, {} KiB buffer: arm p50={}us  noop-sweep p50={}us  flush p50={}us  [budget ≤1ms]",
+            source.len() / 1024,
+            p50(&mut arm_us),
+            p50(&mut noop_us),
+            p50(&mut flush_us),
+        );
+
+        // Gate (b): doorbell → painted diagnostics. `install` is the
+        // drain that lands the publish (gate + parse + mark free/mint +
+        // Lua style resolution + hook); `paint` is the 40-line viewport
+        // through the line_spans → merge_spans render path. From the
+        // second iteration on, each install also frees the previous
+        // set's marks — the steady state a chatty server produces.
+        let uri = file_uri(&path);
+        let viewport: Vec<usize> = (0..40).collect();
+        // 5000 is DIAGNOSTIC_CAP — the worst install the cap permits.
+        for count in [100u64, 1000, 5000] {
+            let diags: Vec<Value> = (0..count)
+                .map(|i| {
+                    json!({
+                        "range": {
+                            "start": { "line": i * total_lines / count, "character": 0 },
+                            "end": { "line": i * total_lines / count, "character": 4 },
+                        },
+                        "severity": if i % 3 == 0 { 1 } else { 2 },
+                        "message": format!("diagnostic {i}"),
+                    })
+                })
+                .collect();
+            let payload = Value::Array(diags);
+            let version = version_i32(buffer_version(&runtime, id));
+            let (mut install_us, mut paint_us) = (Vec::new(), Vec::new());
+            let mut painted_lines = 0;
+            for _ in 0..50 {
+                peer.send(publish_msg(&uri, version, payload.clone()))
+                    .await
+                    .unwrap();
+                loop {
+                    let t = std::time::Instant::now();
+                    let repainted = drain(runtime.lua());
+                    if !repainted.is_empty() {
+                        install_us.push(t.elapsed().as_micros());
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_micros(200)).await;
+                }
+                let t = std::time::Instant::now();
+                let spans = crate::highlight::line_spans(runtime.lua(), id, &viewport);
+                let merged = {
+                    let lua = runtime.lua();
+                    let editor = lua.app_data_ref::<Editor>().unwrap();
+                    let buffer = editor.buffer(id).unwrap();
+                    diagnostics::merge_spans(lua, buffer, id, spans, &viewport)
+                };
+                paint_us.push(t.elapsed().as_micros());
+                painted_lines = merged.map(|m| m.len()).unwrap_or(0);
+            }
+            println!(
+                "gate (b) doorbell→painted, {count} diagnostics: install p50={}us  paint p50={}us ({painted_lines} viewport lines carry spans)  [budget ≤1 frame]",
+                p50(&mut install_us),
+                p50(&mut paint_us),
+            );
+        }
+
+        // Gate (c): the request round trip's main-thread halves. `send`
+        // is the dispatch segment (Lua entry, barrier no-op, position
+        // encode on the large rope, params, writer-queue send, park);
+        // `stage` is the drain that lands the response and fires the
+        // waiter; `resume` is the resumed segment (take + normalize +
+        // the command's tail). The gap between them is server time and
+        // belongs to the server.
+        runtime
+            .exec(&format!(
+                "v1:set_selections({{ {{ anchor = {mid}, head = {mid} }} }})\n\
+                 iota.command.define('m-hover', function() got = {{ iota.lsp.hover(v1) }} end)",
+                mid = offset
+            ))
+            .unwrap();
+        let (mut send_us, mut stage_us, mut resume_us) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..100 {
+            let t = std::time::Instant::now();
+            dispatcher.dispatch(runtime.lua(), "m-hover").unwrap();
+            send_us.push(t.elapsed().as_micros());
+            let Message::Request {
+                id: rid, method, ..
+            } = recv_msg(&mut peer).await
+            else {
+                panic!("expected the hover request");
+            };
+            assert_eq!(method, "textDocument/hover");
+            peer.send(Message::Response {
+                id: rid,
+                result: Ok(json!({ "contents": "measured" })),
+            })
+            .await
+            .unwrap();
+            loop {
+                let t = std::time::Instant::now();
+                drain(runtime.lua());
+                let staged = {
+                    let lua = runtime.lua();
+                    let state = lua.app_data_ref::<LspState>().unwrap();
+                    state.pending.values().any(|p| p.response.is_some())
+                };
+                if staged {
+                    stage_us.push(t.elapsed().as_micros());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_micros(200)).await;
+            }
+            let t = std::time::Instant::now();
+            dispatcher
+                .pump_blocking(runtime.lua(), Duration::from_millis(50))
+                .unwrap();
+            assert_eq!(dispatcher.parked_count(), 0);
+            resume_us.push(t.elapsed().as_micros());
+        }
+        println!(
+            "gate (c) hover round trip, main-thread halves: send p50={}us  stage p50={}us  resume p50={}us  [budget µs-class]",
+            p50(&mut send_us),
+            p50(&mut stage_us),
+            p50(&mut resume_us),
         );
     }
 }
