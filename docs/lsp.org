@@ -416,7 +416,7 @@ Neutral commands (=lsp-hover=, =lsp-definition=, =lsp-references=,
 failures (=lsp_down=, =unsupported=, =timeout=) return =nil, err= and
 surface via =iota.message=; the command layer never raises for them.
 
-* 10. Slice plan [4/6]
+* 10. Slice plan [5/6]
 
 ** DONE LS-1 — crate: framing, transport trait, lifecycle
 CLOSED: [2026-08-06 Thu]
@@ -464,13 +464,16 @@ stdlib.
 
 /As-built:/ §14.
 
-** TODO LS-5 — mutating features
+** DONE LS-5 — mutating features
+CLOSED: [2026-08-24 Mon]
 Mutating features: formatting, rename with the L-9 three-stage apply
 (incl. unopened files), code actions with the numbered pick.
 
 /Proof:/ Tests: all-or-nothing version guard, multi-buffer undo nodes,
 detached-buffer load/save round trip, declined pick; live smoke: rename
 across two files in this repo.
+
+/As-built:/ §14.
 
 ** TODO LS-6 — workspace symbols + =measure_lsp= + checkpoint verdict
 Workspace symbols; =measure_lsp= harness; the risk-checkpoint
@@ -703,3 +706,64 @@ unopened-file passthrough row. Findings:
   session with the stashed contents — the "on-demand split" with zero
   new machinery. =lsp-signature= exists as a command (§9's list
   omitted it; a command is its only trigger until Phase 8).
+
+*LS-5 (2026-08-24).* The L-9 three-stage apply, built as designed:
+mutating kinds in the same =__request=/=__take= cycle, workspace edits
+staged in =LspState= (Lua sees a summary, never the edits), a
+gather driven from =runtime/core/lsp.lua= over new *buffer-level* io
+primitives (=stage_read= / =apply_load= / =stage_save= /
+=commit_save= / =close= on =BufferHandle= — the view methods minus the
+acting-view normalize), and an all-or-nothing =__apply_edit= with one
+=transact_buffer= undo node per buffer. Code actions stash the raw
+response in Rust and prompt titles; the pick stages an edit, sends
+=workspace/executeCommand=, or parks again on =codeAction/resolve= —
+zero new effect kinds in the whole slice. Ten scripted-peer
+integration tests + workspace-edit/conversion unit tests + capability
+tests; live smoke: rename across two files (=util.rs= unopened —
+loaded, edited, saved to disk, closed; echo =renamed in 2 buffers (1
+loaded, saved)=), =formatted (1 edit)=, and a numbered pick applying
+"Replace qualified path with use" (2 edits) from rust-analyzer.
+Findings:
+
+- *The guard anchors to the request-time flushed snapshot, not
+  "last-flushed".* L-9's literal check races the debounce: an edit +
+  flush landing mid-request re-equalizes =version ==
+  last_flushed_version= while the response is stale. =__request= for
+  mutating kinds snapshots every opened buffer's flushed version into
+  the pending entry; stage and apply both compare against that. The
+  same broadening applies to the barrier: a mutating request flushes
+  /every/ opened buffer of the instance (the server computes
+  cross-file edits), not just the requester's.
+- *Open-but-unattached buffers are guarded too.* A target path held by
+  a buffer outside the sync ledger (the server computed from disk) is
+  sound only while unmodified: modified refuses =stale= at stage time;
+  clean applies to the buffer (left modified, not saved) anchored at
+  its current version.
+- *=Buffer::apply='s batch overlap rule is wrong for LSP edits* — a
+  replace whose start ties a zero-width insert would be dropped as
+  "overlapping" by the conservative §3.4 rule. The apply runs each
+  TextEdit as its own mini-batch in descending position order inside
+  one =transact_buffer= node: correctness per edit, one undo node per
+  buffer, and same-position inserts keep spec order. Overlap and
+  inversion are validated for /every/ file before /any/ buffer is
+  touched.
+- *The staging owns the gather buffers.* =__adopt= records each
+  detached load against its staged edit, so every abort path — stage
+  refusal, apply failure, Lua-side io failure via =__discard_edit=,
+  and the C-g sweep — closes them. The one leak window is C-g while
+  parked on a post-apply /save/ (staging already consumed); bounded,
+  accepted.
+- *=codeActionLiteralSupport= is load-bearing*: rust-analyzer
+  withholds its entire assist catalog from clients that omit it, and
+  the scripted peer could never notice — only the live smoke did. The
+  §4 capability set now declares it plus
+  =workspaceEdit.documentChanges= (both encodings normalize;
+  resource operations refuse the whole edit rather than
+  half-applying). Named gap: server-initiated =workspace/applyEdit=
+  is unhandled — a command-only action whose effects arrive that way
+  executes but applies nothing.
+- *Prompts reach the debug client one action-tick late* — the server
+  renders before it relays client requests, so a scripted session
+  answers a prompt on the line after a refresh, not after the =:cmd=.
+  Recorded here because the next scripted smoke will trip over it
+  again otherwise.

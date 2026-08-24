@@ -1,7 +1,8 @@
 use iota_core::{
     buffer::BufferId,
-    edit::ByteRange,
+    edit::{ByteRange, EditOp},
     editor::Editor,
+    encoding,
     error::Error as CoreError,
     mark::{Bias, MarkId},
     search::{SearchQuery, SearchSpec},
@@ -10,9 +11,11 @@ use mlua::{IntoLuaMulti, UserData};
 use slotmap::Key;
 
 use super::error::LuaResultExt;
+use super::io_effects;
 use super::replace_jobs;
 use super::stale;
 use super::syntax;
+use crate::view::io_refusal;
 
 #[derive(Debug)]
 pub struct BufferHandle {
@@ -396,6 +399,134 @@ impl UserData for BufferHandle {
 
         methods.add_method("is_lossy_load", |lua, this, ()| {
             this.with_buffer(lua, |buf| Ok(buf.is_lossy_load()))
+        });
+
+        // ── View-less file IO (docs/lsp.org L-9) ──────────────────────────
+        // The buffer-level halves of the save/open effects, for detached
+        // buffers a workspace-edit gather creates: same staging protocol as
+        // the `view:` methods, minus the acting view's cursor normalize.
+
+        methods.add_method("stage_read", |lua, this, path: String| {
+            this.with_buffer(lua, |_| Ok(()))?;
+            io_effects::stage_read(lua, camino::Utf8PathBuf::from(path))
+        });
+
+        // Apply a completed open: replace the content as one undo node and
+        // adopt path/encoding/lossy. Cursors of any views on the buffer
+        // follow through mark remapping; there is no acting view to clamp.
+        methods.add_method("apply_load", |lua, this, token: u64| {
+            let Some(loaded) = io_effects::consume_loaded(lua, token) else {
+                return io_refusal(
+                    lua,
+                    "stale_token",
+                    "no loaded file for this token".to_owned(),
+                );
+            };
+            let io_effects::LoadedFile {
+                path,
+                text,
+                encoding: file_encoding,
+                lossy,
+                new_file,
+            } = loaded;
+            let mut editor = lua
+                .app_data_mut::<Editor>()
+                .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+            let replaced = editor.transact_buffer(this.id, |buf| {
+                let len = buf.len_bytes();
+                let mut ops = Vec::new();
+                if len > 0 {
+                    ops.push(EditOp::Delete { range: 0..len });
+                }
+                if !text.is_empty() {
+                    ops.push(EditOp::Insert { at: 0, text });
+                }
+                if !ops.is_empty() {
+                    buf.apply(&ops)?;
+                }
+                Ok(())
+            });
+            if let Err(err) = replaced {
+                return io_refusal(lua, "io_apply", format!("open failed: {err}"));
+            }
+            let Some(buf) = editor.buffer_mut(this.id) else {
+                return io_refusal(lua, "no_buffer", "buffer closed".to_owned());
+            };
+            buf.set_file_path(Some(path.clone()));
+            buf.set_encoding(file_encoding);
+            buf.set_lossy_load(lossy);
+            buf.set_modified(false);
+            let status = if new_file {
+                format!("\"{path}\" [new file]")
+            } else {
+                format!("opened {path}")
+            };
+            status.into_lua_multi(lua)
+        });
+
+        // Stage a save of this buffer to its own path (no adoption — a
+        // gather-loaded buffer got its path from the load).
+        methods.add_method("stage_save", |lua, this, ()| {
+            let prepared = this.with_buffer(lua, |buf| {
+                if buf.is_lossy_load() {
+                    return Ok(Err((
+                        "lossy_load",
+                        "refusing to save a lossy-loaded buffer".to_owned(),
+                    )));
+                }
+                let Some(path) = buf.file_path().map(|p| p.to_owned()) else {
+                    return Ok(Err(("no_path", "buffer has no file path".to_owned())));
+                };
+                let bytes = encoding::encode(&buf.text(), buf.encoding());
+                Ok(Ok((path, buf.version(), bytes)))
+            })?;
+            match prepared {
+                Err((code, message)) => io_refusal(lua, code, message),
+                Ok((path, version, bytes)) => {
+                    match io_effects::stage_write(lua, this.id, path, version, bytes)? {
+                        Some(token) => token.into_lua_multi(lua),
+                        None => io_refusal(
+                            lua,
+                            "save_in_flight",
+                            "a save to this path is already in progress".to_owned(),
+                        ),
+                    }
+                }
+            }
+        });
+
+        // `_this` unused, exactly as in the view method: the token names
+        // its own buffer.
+        methods.add_method("commit_save", |lua, _this, token: u64| {
+            let Some(staged) = io_effects::consume_write(lua, token) else {
+                return io_refusal(
+                    lua,
+                    "stale_token",
+                    "no staged write for this token".to_owned(),
+                );
+            };
+            let mut editor = lua
+                .app_data_mut::<Editor>()
+                .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+            let Some(buf) = editor.buffer_mut(staged.buffer) else {
+                return io_refusal(lua, "no_buffer", "buffer closed".to_owned());
+            };
+            if buf.version() == staged.version {
+                buf.set_modified(false);
+            }
+            format!("wrote {}", staged.path).into_lua_multi(lua)
+        });
+
+        // Close the buffer, discarding every view on it. Detaches from the
+        // LSP ledger first (didClose) when attached. Idempotent: closing a
+        // dead handle is a no-op.
+        methods.add_method("close", |lua, this, ()| {
+            crate::lsp::buffer_closed(lua, this.id);
+            let mut editor = lua
+                .app_data_mut::<Editor>()
+                .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+            editor.close_buffer(this.id);
+            Ok(())
         });
 
         // ── Syntax (docs/treesitter.org §5) ───────────────────────────────

@@ -157,11 +157,11 @@ end)
 -- L-4 flush barrier first), park on the lsp effect, consume the staged
 -- response on the resumed segment. Which cursor asks is policy (L-8,
 -- MC §9: the primary), so it resolves here, not in the engine.
-local function request_at(view, kind)
+local function request_at(view, kind, extra)
   if iota.lsp.__request == nil then
     return nil, { code = "unavailable", message = "lsp unavailable" }
   end
-  local token, err = iota.lsp.__request(view:buffer(), kind, primary_cursor(view).head)
+  local token, err = iota.lsp.__request(view:buffer(), kind, primary_cursor(view).head, extra)
   if not token then return nil, err end
   coroutine.yield({ __effect = "lsp", token = token })
   return iota.lsp.__take(token)
@@ -173,6 +173,75 @@ function iota.lsp.hover(view) return request_at(view, "hover") end
 function iota.lsp.definition(view) return request_at(view, "definition") end
 function iota.lsp.references(view) return request_at(view, "references") end
 function iota.lsp.signature(view) return request_at(view, "signature") end
+
+-- Mutating shims (§8/§9). These return an *edit summary* — the workspace
+-- edit itself stays in the engine (the L-9 staging); `iota.lsp.apply_edit`
+-- runs the gather/apply/save stages against it.
+function iota.lsp.rename(view, name) return request_at(view, "rename", name) end
+function iota.lsp.code_actions(view) return request_at(view, "code_action") end
+
+-- Formatting is buffer-scoped (§9): no cursor involved, and the tab width
+-- is policy — the resolved indent unit, the same answer `tab` gives.
+function iota.lsp.format(buffer)
+  if iota.lsp.__request == nil then
+    return nil, { code = "unavailable", message = "lsp unavailable" }
+  end
+  local token, err = iota.lsp.__request(buffer, "formatting", 0, #iota.syntax.indent_unit(buffer))
+  if not token then return nil, err end
+  coroutine.yield({ __effect = "lsp", token = token })
+  return iota.lsp.__take(token)
+end
+
+-- The L-9 three-stage apply, from the Lua side. `summary` is what a
+-- mutating request staged: `{ edit = token, files = { { path, open,
+-- edits } … } }`. Gather: each unopened target loads into a detached
+-- buffer through the same io effect `:e` uses (every load parks; the
+-- engine owns the buffers via `__adopt`, so C-g mid-gather leaks
+-- nothing). Apply: one synchronous all-or-nothing call. Then the
+-- detached buffers save (parking again) and close. Returns
+-- `{ applied, buffers, loaded, saved }` or nil, err.
+function iota.lsp.apply_edit(summary)
+  local loaded = {}
+  for _, file in ipairs(summary.files) do
+    if not file.open then
+      local buffer = iota.create_buffer("")
+      local adopted, aerr = iota.lsp.__adopt(summary.edit, file.path, buffer)
+      if not adopted then
+        buffer:close()
+        return nil, aerr
+      end
+      loaded[#loaded + 1] = buffer
+      local token = buffer:stage_read(file.path)
+      local ok, why = coroutine.yield({ __effect = "io", token = token })
+      if not ok then
+        iota.lsp.__discard_edit(summary.edit)
+        return nil, { code = "io_read", message = why }
+      end
+      local status, lerr = buffer:apply_load(token)
+      if not status then
+        iota.lsp.__discard_edit(summary.edit)
+        return nil, lerr
+      end
+    end
+  end
+  local applied, err = iota.lsp.__apply_edit(summary.edit)
+  if not applied then return nil, err end
+  local saved = 0
+  for _, buffer in ipairs(loaded) do
+    local token = buffer:stage_save()
+    if token then
+      local ok = coroutine.yield({ __effect = "io", token = token })
+      if ok and buffer:commit_save(token) then saved = saved + 1 end
+    end
+    buffer:close()
+  end
+  return {
+    applied = applied.applied,
+    buffers = #summary.files,
+    loaded = #loaded,
+    saved = saved,
+  }
+end
 
 -- Land on one location: the same file is a plain caret move (follow-
 -- caret clamps the viewport); another file rides the io-effect edit path
@@ -275,6 +344,89 @@ iota.command.define("lsp-signature", function(ctx)
   if err then iota.message("lsp: " .. err.message); return end
   if not sig then iota.message("no signature help"); return end
   iota.message(sig.label:match("[^\n]*"))
+end)
+
+-- ── Mutating commands (docs/lsp.org §8, LS-5) ───────────────────────
+
+local function plural(n, word)
+  return n .. " " .. word .. (n == 1 and "" or "s")
+end
+
+iota.command.define("lsp-format", function(ctx)
+  local summary, err = iota.lsp.format(ctx.buffer)
+  if err then iota.message("lsp: " .. err.message); return end
+  if not summary then iota.message("already formatted"); return end
+  local result, aerr = iota.lsp.apply_edit(summary)
+  if not result then iota.message("lsp: " .. aerr.message); return end
+  iota.message("formatted (" .. plural(result.applied, "edit") .. ")")
+end)
+
+-- The §8 echo reports scope honestly: "renamed in 3 buffers (1 loaded,
+-- saved)" — the user learns unopened files were touched on disk.
+local function rename_echo(result)
+  local msg = "renamed in " .. plural(result.buffers, "buffer")
+  if result.loaded > 0 then
+    local saves = result.saved == result.loaded and "saved"
+      or result.saved .. " of " .. result.loaded .. " saved"
+    msg = msg .. " (" .. plural(result.loaded, "loaded") .. ", " .. saves .. ")"
+  end
+  return msg
+end
+
+iota.command.define("lsp-rename", function(ctx)
+  local name = iota.prompt("Rename to: ")
+  if not name or name == "" then iota.message("rename cancelled"); return end
+  local summary, err = iota.lsp.rename(ctx.view, name)
+  if err then iota.message("lsp: " .. err.message); return end
+  if not summary then iota.message("nothing to rename"); return end
+  local result, aerr = iota.lsp.apply_edit(summary)
+  if not result then iota.message("lsp: " .. aerr.message); return end
+  iota.message(rename_echo(result))
+end)
+
+-- Code actions (§8): titles as a numbered message-area prompt; the pick
+-- either stages an edit (applied via L-9), executes a command, or parks
+-- again on a resolve round trip — the loop follows whichever chain the
+-- server chose, every leg just another yield.
+iota.command.define("lsp-code-action", function(ctx)
+  local outcome, err = iota.lsp.code_actions(ctx.view)
+  if err then iota.message("lsp: " .. err.message); return end
+  if not outcome then iota.message("no code actions"); return end
+  local parts = {}
+  for i, title in ipairs(outcome.titles) do
+    parts[#parts + 1] = i .. ") " .. title
+  end
+  local answer = iota.prompt("Code action: " .. table.concat(parts, "  "))
+  local choice = tonumber(answer)
+  local title = choice and outcome.titles[choice]
+  if not title then
+    iota.lsp.__action_discard(outcome.pick)
+    iota.message("code action cancelled")
+    return
+  end
+  local step, perr = iota.lsp.__action_pick(outcome.pick, choice)
+  while step do
+    if step.edit then
+      local result, aerr = iota.lsp.apply_edit(step)
+      if not result then iota.message("lsp: " .. aerr.message); return end
+      iota.message(string.format("applied: %s (%s)", title, plural(result.applied, "edit")))
+      return
+    elseif step.executed then
+      iota.message("executed: " .. title)
+      return
+    elseif step.resolve or step.command then
+      local token = step.resolve or step.command
+      coroutine.yield({ __effect = "lsp", token = token })
+      step, perr = iota.lsp.__take(token)
+    else
+      break
+    end
+  end
+  if perr then
+    iota.message("lsp: " .. perr.message)
+  else
+    iota.message("nothing to apply")
+  end
 end)
 
 -- Observability first (docs/lsp.org §4): every debugging session starts

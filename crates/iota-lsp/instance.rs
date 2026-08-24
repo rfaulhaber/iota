@@ -252,6 +252,26 @@ impl ServerInstance {
             "textDocument/definition" => provided(&caps.definition_provider),
             "textDocument/references" => provided(&caps.references_provider),
             "textDocument/signatureHelp" => caps.signature_help_provider.is_some(),
+            "textDocument/formatting" => provided(&caps.document_formatting_provider),
+            "textDocument/rename" => match &caps.rename_provider {
+                Some(lsp_types::OneOf::Left(enabled)) => *enabled,
+                Some(lsp_types::OneOf::Right(_)) => true,
+                None => false,
+            },
+            "textDocument/codeAction" => match &caps.code_action_provider {
+                Some(lsp_types::CodeActionProviderCapability::Simple(enabled)) => *enabled,
+                Some(lsp_types::CodeActionProviderCapability::Options(_)) => true,
+                None => false,
+            },
+            // Resolve support is a *flag on* the code-action options, not a
+            // provider of its own — plain `codeActionProvider: true` means
+            // actions arrive fully formed and resolve must not be sent.
+            "codeAction/resolve" => matches!(
+                &caps.code_action_provider,
+                Some(lsp_types::CodeActionProviderCapability::Options(o))
+                    if o.resolve_provider == Some(true)
+            ),
+            "workspace/executeCommand" => caps.execute_command_provider.is_some(),
             _ => false,
         }
     }
@@ -652,6 +672,10 @@ mod tests {
                     "definitionProvider": true,
                     "referencesProvider": { "workDoneProgress": true },
                     "signatureHelpProvider": { "triggerCharacters": ["("] },
+                    "documentFormattingProvider": true,
+                    "renameProvider": { "prepareProvider": true },
+                    "codeActionProvider": { "resolveProvider": true },
+                    "executeCommandProvider": { "commands": ["x"] },
                 }
             })),
         })
@@ -664,7 +688,32 @@ mod tests {
         assert!(instance.supports("textDocument/definition"));
         assert!(instance.supports("textDocument/references"));
         assert!(instance.supports("textDocument/signatureHelp"));
+        assert!(instance.supports("textDocument/formatting"));
+        assert!(instance.supports("textDocument/rename"));
+        assert!(instance.supports("textDocument/codeAction"));
+        assert!(instance.supports("codeAction/resolve"));
+        assert!(instance.supports("workspace/executeCommand"));
         assert!(!instance.supports("textDocument/unknown"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bare_code_action_provider_reads_as_no_resolve() {
+        let (mut instance, mut peer) = start_instance(noop_waker());
+        let Some(Message::Request { id, .. }) = peer.recv().await else {
+            panic!("expected the initialize request");
+        };
+        peer.send(Message::Response {
+            id,
+            result: Ok(json!({
+                "capabilities": { "codeActionProvider": true }
+            })),
+        })
+        .await
+        .unwrap();
+        pump_until(&mut instance, 1).await;
+        assert!(instance.supports("textDocument/codeAction"));
+        assert!(!instance.supports("codeAction/resolve"));
+        assert!(!instance.supports("workspace/executeCommand"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

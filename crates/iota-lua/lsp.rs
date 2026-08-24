@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use iota_core::buffer::{Buffer, BufferId};
+use iota_core::edit::EditOp;
 use iota_core::editor::Editor;
 use iota_lsp::ResponseError;
 use iota_lsp::instance::{Event, Lifecycle, RequestToken, SERVER_DIED, ServerInstance};
@@ -94,6 +95,13 @@ enum RequestKind {
     Definition,
     References,
     Signature,
+    Formatting,
+    Rename,
+    CodeAction,
+    /// Follow-up minted by an action pick, never by `__request`.
+    CodeActionResolve,
+    /// Follow-up minted by an action pick, never by `__request`.
+    ExecuteCommand,
 }
 
 impl RequestKind {
@@ -103,7 +111,25 @@ impl RequestKind {
             RequestKind::Definition => "textDocument/definition",
             RequestKind::References => "textDocument/references",
             RequestKind::Signature => "textDocument/signatureHelp",
+            RequestKind::Formatting => "textDocument/formatting",
+            RequestKind::Rename => "textDocument/rename",
+            RequestKind::CodeAction => "textDocument/codeAction",
+            RequestKind::CodeActionResolve => "codeAction/resolve",
+            RequestKind::ExecuteCommand => "workspace/executeCommand",
         }
+    }
+
+    /// Whether responses of this kind stage edits to apply (L-9). Mutating
+    /// requests broaden the flush barrier to the whole instance and snapshot
+    /// flushed versions — the guard anchor for the eventual apply.
+    fn mutating(self) -> bool {
+        matches!(
+            self,
+            RequestKind::Formatting
+                | RequestKind::Rename
+                | RequestKind::CodeAction
+                | RequestKind::CodeActionResolve
+        )
     }
 }
 
@@ -121,8 +147,56 @@ struct PendingLspRequest {
     request_id: RequestId,
     kind: RequestKind,
     utf16: bool,
+    /// The requesting buffer — the implied edit target for `Formatting`,
+    /// whose response carries bare `TextEdit[]` naming no document.
+    buffer: Option<BufferId>,
+    /// Mutating kinds only: every opened buffer of the instance and its
+    /// flushed version at request time — what the server computed against.
+    /// "Last flushed" alone would race the debounce (an edit + flush landing
+    /// mid-request re-equalizes the versions while the response is stale).
+    flushed: HashMap<BufferId, u64>,
     waiter: Option<RequestWaiter>,
     response: Option<Result<Value, ResponseError>>,
+}
+
+/// One `TextEdit` as it came off the wire: range in the negotiated
+/// encoding, converted to byte offsets only at apply time, against the
+/// buffer text the version guard has just pinned.
+struct WireEdit {
+    start: (u64, u64),
+    end: (u64, u64),
+    text: String,
+}
+
+/// One file's share of a staged workspace edit (L-9).
+struct StagedFileEdits {
+    path: Utf8PathBuf,
+    edits: Vec<WireEdit>,
+    /// `Some((buffer, expected_version))` when the file was open at stage
+    /// time — the all-or-nothing guard re-checks it at apply. `None` marks
+    /// a gather target Lua loads into a detached buffer.
+    open: Option<(BufferId, u64)>,
+}
+
+/// A workspace edit between its three stages: staged by the response,
+/// populated by the gather (`__adopt`), consumed by `__apply_edit` — or
+/// evicted by the C-g sweep, which closes the adopted buffers.
+struct StagedEdit {
+    files: Vec<StagedFileEdits>,
+    utf16: bool,
+    /// Detached buffers the gather created, keyed by target path. Owned by
+    /// the staging so an abort (Rust or sweep) can close them.
+    loaded: HashMap<Utf8PathBuf, BufferId>,
+}
+
+/// A code-action response awaiting the user's numbered pick: the raw
+/// actions stay here (AL2-1 — an action can carry a full workspace edit),
+/// Lua gets titles.
+struct StagedActions {
+    instance: u64,
+    utf16: bool,
+    flushed: HashMap<BufferId, u64>,
+    actions: Vec<Value>,
 }
 
 struct LspState {
@@ -137,6 +211,8 @@ struct LspState {
     sync: HashMap<BufferId, BufferSync>,
     next_request: u64,
     pending: HashMap<u64, PendingLspRequest>,
+    staged_edits: HashMap<u64, StagedEdit>,
+    staged_actions: HashMap<u64, StagedActions>,
 }
 
 /// Install the LSP layer with the production child-process transport
@@ -171,6 +247,8 @@ pub fn install_with(
         sync: HashMap::new(),
         next_request: 0,
         pending: HashMap::new(),
+        staged_edits: HashMap::new(),
+        staged_actions: HashMap::new(),
     });
     register_bindings(lua)
 }
@@ -766,6 +844,7 @@ fn request_for(
     id: BufferId,
     kind: RequestKind,
     offset: usize,
+    extra: Option<mlua::Value>,
 ) -> mlua::Result<mlua::MultiValue> {
     flush_before_request(lua, id);
     let Some(mut state) = lua.app_data_mut::<LspState>() else {
@@ -779,7 +858,10 @@ fn request_for(
     let (Some(entry), Some(buffer)) = (state.sync.get(&id), editor.buffer(id)) else {
         return lsp_failure(lua, "no_server", no_server.to_owned());
     };
-    let Some(instance) = state.instances.get_mut(&entry.instance) else {
+    let iid = entry.instance;
+    let uri = entry.uri.clone();
+    let opened = entry.opened;
+    let Some(instance) = state.instances.get_mut(&iid) else {
         return lsp_failure(lua, "no_server", no_server.to_owned());
     };
     if instance.server.state() == Lifecycle::Dead {
@@ -788,7 +870,7 @@ fn request_for(
     // `opened` implies `Ready` — the document only exists on the server
     // after the deferred didOpen wave, so a booting server fails fast
     // rather than queueing a request against a file it has never seen.
-    if !entry.opened {
+    if !opened {
         return lsp_failure(lua, "not_ready", format!("{} is starting", instance.name));
     }
     let method = kind.method();
@@ -799,15 +881,62 @@ fn request_for(
             format!("{} does not support {method}", instance.name),
         );
     }
+    // A mutating request can touch any document the server holds, so the
+    // barrier broadens: flush every opened buffer of this instance (write
+    // ordering makes the server compute against current text), and snapshot
+    // the flushed versions as the apply guard's anchor.
+    let mut flushed = HashMap::new();
+    if kind.mutating() {
+        for (&bid, entry) in state.sync.iter_mut().filter(|(_, e)| e.instance == iid) {
+            if !entry.opened {
+                continue;
+            }
+            flush_entry(&editor, instance, bid, entry);
+            flushed.insert(bid, entry.last_flushed_version);
+        }
+    }
     let utf16 = !instance.server.utf8_positions();
     let (line, character) = offset_to_position(buffer, offset, utf16);
-    let mut params = json!({
-        "textDocument": { "uri": entry.uri },
-        "position": { "line": line, "character": character },
-    });
-    if kind == RequestKind::References {
-        params["context"] = json!({ "includeDeclaration": true });
-    }
+    let params = match kind {
+        RequestKind::Formatting => {
+            let tab_size = match &extra {
+                Some(mlua::Value::Integer(n)) if *n > 0 => *n,
+                _ => 4,
+            };
+            json!({
+                "textDocument": { "uri": uri },
+                "options": { "tabSize": tab_size, "insertSpaces": true },
+            })
+        }
+        RequestKind::Rename => {
+            let Some(mlua::Value::String(name)) = &extra else {
+                return Err(mlua::Error::runtime("rename requires a new name"));
+            };
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character },
+                "newName": name.to_str()?.to_owned(),
+            })
+        }
+        RequestKind::CodeAction => {
+            let position = json!({ "line": line, "character": character });
+            json!({
+                "textDocument": { "uri": uri },
+                "range": { "start": position, "end": position },
+                "context": { "diagnostics": diagnostics_at(lua, buffer, id, offset, utf16) },
+            })
+        }
+        _ => {
+            let mut params = json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character },
+            });
+            if kind == RequestKind::References {
+                params["context"] = json!({ "includeDeclaration": true });
+            }
+            params
+        }
+    };
     let token = state.next_request;
     state.next_request += 1;
     let request_id = match instance
@@ -820,16 +949,50 @@ fn request_for(
     state.pending.insert(
         token,
         PendingLspRequest {
-            instance: entry.instance,
+            instance: iid,
             request_id,
             kind,
             utf16,
+            buffer: Some(id),
+            flushed,
             waiter: None,
             response: None,
         },
     );
     log::debug!("lsp: {method} sent as token {token}");
     token.into_lua_multi(lua)
+}
+
+/// The store's diagnostics overlapping `offset`, re-encoded to wire shape
+/// for a code-action context — servers use it to decide which quickfixes
+/// apply at the cursor.
+fn diagnostics_at(lua: &Lua, buffer: &Buffer, id: BufferId, offset: usize, utf16: bool) -> Value {
+    let rows = diagnostics::rows(lua, buffer, id, Some((offset, offset + 1)));
+    let list: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            let (from_line, from_char) = offset_to_position(buffer, row.from, utf16);
+            let (to_line, to_char) = offset_to_position(buffer, row.to, utf16);
+            let mut diag = json!({
+                "range": {
+                    "start": { "line": from_line, "character": from_char },
+                    "end": { "line": to_line, "character": to_char },
+                },
+                "severity": match row.severity {
+                    diagnostics::Severity::Error => 1,
+                    diagnostics::Severity::Warning => 2,
+                    diagnostics::Severity::Info => 3,
+                    diagnostics::Severity::Hint => 4,
+                },
+                "message": row.message.as_str(),
+            });
+            if let Some(code) = &row.code {
+                diag["code"] = json!(code);
+            }
+            diag
+        })
+        .collect();
+    Value::Array(list)
 }
 
 /// Park `waiter` on `token`'s response (the `search_wait` shape, called by
@@ -944,6 +1107,77 @@ fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
             table.set("utf16", pending.utf16)?;
             table.into_lua_multi(lua)
         }
+        RequestKind::Formatting => {
+            // Bare `TextEdit[]` naming no document: the target is the
+            // requesting buffer (L-9's single-buffer degenerate case).
+            let edits = normalize_text_edits(&result);
+            let (Some(buffer_id), false) = (pending.buffer, edits.is_empty()) else {
+                return mlua::Value::Nil.into_lua_multi(lua);
+            };
+            let Some(path) = open_buffers
+                .iter()
+                .find_map(|(path, &id)| (id == buffer_id).then(|| path.clone()))
+            else {
+                return lsp_failure(lua, "no_server", "buffer detached mid-request".to_owned());
+            };
+            stage_edit_summary(lua, vec![(path, edits)], pending.utf16, &pending.flushed)
+        }
+        RequestKind::Rename => {
+            let files = match normalize_workspace_edit(&result) {
+                Ok(files) => files,
+                Err(message) => return lsp_failure(lua, "lsp_error", message),
+            };
+            if files.is_empty() {
+                return mlua::Value::Nil.into_lua_multi(lua);
+            }
+            stage_edit_summary(lua, files, pending.utf16, &pending.flushed)
+        }
+        RequestKind::CodeAction => {
+            let Some(actions) = result.as_array().filter(|a| !a.is_empty()) else {
+                return mlua::Value::Nil.into_lua_multi(lua);
+            };
+            let titles = lua.create_table()?;
+            for (i, action) in actions.iter().enumerate() {
+                titles.set(i + 1, action["title"].as_str().unwrap_or("(untitled)"))?;
+            }
+            let stash_token = {
+                let Some(mut state) = lua.app_data_mut::<LspState>() else {
+                    return lsp_failure(lua, "unavailable", "lsp unavailable".to_owned());
+                };
+                let token = state.next_request;
+                state.next_request += 1;
+                state.staged_actions.insert(
+                    token,
+                    StagedActions {
+                        instance: pending.instance,
+                        utf16: pending.utf16,
+                        flushed: pending.flushed,
+                        actions: actions.clone(),
+                    },
+                );
+                token
+            };
+            let table = lua.create_table()?;
+            table.set("pick", stash_token)?;
+            table.set("titles", titles)?;
+            table.into_lua_multi(lua)
+        }
+        RequestKind::CodeActionResolve => action_outcome(
+            lua,
+            &result,
+            pending.instance,
+            pending.utf16,
+            &pending.flushed,
+        ),
+        RequestKind::ExecuteCommand => {
+            // The response payload is command-defined and unconsumed; what
+            // matters is that the round trip completed. Side effects the
+            // server pushes back as `workspace/applyEdit` are a named gap
+            // (§14) — the server→client request family is unhandled.
+            let table = lua.create_table()?;
+            table.set("executed", true)?;
+            table.into_lua_multi(lua)
+        }
     }
 }
 
@@ -951,20 +1185,36 @@ fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
 /// waiters drop unfired, since the sweep runs after `cancel_all` has
 /// already dropped the parked commands — and send a best-effort
 /// `$/cancelRequest` for ids still in flight. A response landing after
-/// the sweep hits a missing token in the pump and drops there.
+/// the sweep hits a missing token in the pump and drops there. The LS-5
+/// staging is swept too: staged edits close the detached buffers their
+/// gathers created (nobody is left to apply or discard them), and action
+/// stashes drop.
 pub fn clear_requests(lua: &Lua) {
-    let Some(mut state) = lua.app_data_mut::<LspState>() else {
-        return;
+    let loaded: Vec<BufferId> = {
+        let Some(mut state) = lua.app_data_mut::<LspState>() else {
+            return;
+        };
+        let state = &mut *state;
+        for (_, pending) in state.pending.drain() {
+            if pending.response.is_none()
+                && let Some(instance) = state.instances.get_mut(&pending.instance)
+            {
+                let _ = instance.server.send_notification(
+                    "$/cancelRequest",
+                    json!({ "id": pending.request_id.to_json() }),
+                );
+            }
+        }
+        state.staged_actions.clear();
+        state
+            .staged_edits
+            .drain()
+            .flat_map(|(_, staged)| staged.loaded.into_values())
+            .collect()
     };
-    let state = &mut *state;
-    for (_, pending) in state.pending.drain() {
-        if pending.response.is_none()
-            && let Some(instance) = state.instances.get_mut(&pending.instance)
-        {
-            let _ = instance.server.send_notification(
-                "$/cancelRequest",
-                json!({ "id": pending.request_id.to_json() }),
-            );
+    if let Some(mut editor) = lua.app_data_mut::<Editor>() {
+        for id in loaded {
+            editor.close_buffer(id);
         }
     }
 }
@@ -984,6 +1234,469 @@ fn fail_pending_for(state: &mut LspState, iid: u64, message: &str) {
             }
         }
     }
+}
+
+// ── Workspace edits (L-9: gather async, apply sync, all-or-nothing) ──
+
+/// Classify one target file of a workspace edit and pin its guard.
+///
+/// Ledger-attached buffers anchor to the request-time flushed snapshot;
+/// an open-but-unattached buffer (the server computed from disk) is sound
+/// only while unmodified, anchored at its current version; everything
+/// else is a gather target. `Err` is the environmental `(code, message)`.
+fn classify_target(
+    editor: &Editor,
+    ledger: &HashMap<Utf8PathBuf, BufferId>,
+    flushed: &HashMap<BufferId, u64>,
+    path: &Utf8Path,
+) -> Result<Option<(BufferId, u64)>, (&'static str, String)> {
+    if let Some(&id) = ledger.get(path) {
+        let Some(expected) = flushed.get(&id).copied() else {
+            return Err((
+                "stale",
+                format!("{path} attached after the request — rerun"),
+            ));
+        };
+        let Some(buffer) = editor.buffer(id) else {
+            return Err(("stale", format!("{path} was closed — rerun")));
+        };
+        if buffer.version() != expected {
+            return Err(("stale", format!("{path} changed since the request — rerun")));
+        }
+        return Ok(Some((id, expected)));
+    }
+    for id in editor.buffer_ids() {
+        let Some(buffer) = editor.buffer(id) else {
+            continue;
+        };
+        if buffer.file_path() == Some(path) {
+            if buffer.is_modified() {
+                return Err(("stale", format!("{path} has unsaved changes — save first")));
+            }
+            return Ok(Some((id, buffer.version())));
+        }
+    }
+    Ok(None)
+}
+
+/// Stage a normalized workspace edit (the response side of L-9 stage 1):
+/// classify every target, pin the guards, and hand Lua the summary —
+/// `{ edit = token, files = { { path, open, edits } … } }`. The edits
+/// themselves stay here. Any guard failure refuses the whole edit now,
+/// before anything is staged.
+fn stage_edit_summary(
+    lua: &Lua,
+    files: Vec<(Utf8PathBuf, Vec<WireEdit>)>,
+    utf16: bool,
+    flushed: &HashMap<BufferId, u64>,
+) -> mlua::Result<mlua::MultiValue> {
+    let staged = {
+        let Some(mut state) = lua.app_data_mut::<LspState>() else {
+            return lsp_failure(lua, "unavailable", "lsp unavailable".to_owned());
+        };
+        let Some(editor) = lua.app_data_ref::<Editor>() else {
+            return lsp_failure(lua, "unavailable", "lsp unavailable".to_owned());
+        };
+        let state = &mut *state;
+        let ledger: HashMap<Utf8PathBuf, BufferId> = state
+            .sync
+            .iter()
+            .filter_map(|(&id, entry)| Some((uri_to_path(&entry.uri)?, id)))
+            .collect();
+        let mut staged_files = Vec::new();
+        for (path, edits) in files {
+            let open = match classify_target(&editor, &ledger, flushed, &path) {
+                Ok(open) => open,
+                Err((code, message)) => return lsp_failure(lua, code, message),
+            };
+            staged_files.push(StagedFileEdits { path, edits, open });
+        }
+        let rows: Vec<_> = staged_files
+            .iter()
+            .map(|f| (f.path.clone(), f.open.is_some(), f.edits.len()))
+            .collect();
+        let token = state.next_request;
+        state.next_request += 1;
+        state.staged_edits.insert(
+            token,
+            StagedEdit {
+                files: staged_files,
+                utf16,
+                loaded: HashMap::new(),
+            },
+        );
+        (token, rows)
+    };
+    let (token, rows) = staged;
+    let list = lua.create_table()?;
+    for (i, (path, open, edits)) in rows.iter().enumerate() {
+        let entry = lua.create_table()?;
+        entry.set("path", path.as_str())?;
+        entry.set("open", *open)?;
+        entry.set("edits", *edits)?;
+        list.set(i + 1, entry)?;
+    }
+    let table = lua.create_table()?;
+    table.set("edit", token)?;
+    table.set("files", list)?;
+    table.into_lua_multi(lua)
+}
+
+/// Record a gather-loaded detached buffer against its staged edit, so the
+/// staging owns it: an abort — Rust-side or the C-g sweep — closes it.
+/// A missing token means the staging was already evicted; the gather
+/// learns to stop.
+fn adopt_loaded(lua: &Lua, token: u64, path: Utf8PathBuf, id: BufferId) -> bool {
+    let Some(mut state) = lua.app_data_mut::<LspState>() else {
+        return false;
+    };
+    match state.staged_edits.get_mut(&token) {
+        Some(staged) => {
+            staged.loaded.insert(path, id);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Drop a staged edit and close every buffer its gather created. The
+/// Lua-side failure paths call this; the sweep does the same inline.
+fn discard_edit(lua: &Lua, token: u64) {
+    let staged = lua
+        .app_data_mut::<LspState>()
+        .and_then(|mut state| state.staged_edits.remove(&token));
+    let Some(staged) = staged else {
+        return;
+    };
+    if let Some(mut editor) = lua.app_data_mut::<Editor>() {
+        for (_, id) in staged.loaded {
+            editor.close_buffer(id);
+        }
+    }
+}
+
+/// One wire edit resolved against a buffer: `(start, end, replacement)`
+/// byte offsets into the text the version guard pinned.
+type ConvertedEdit = (usize, usize, String);
+
+/// One file's edits converted to byte offsets against its buffer's
+/// current text, validated: ranges ordered, in bounds by clamping, and
+/// non-overlapping (ties between zero-width inserts allowed). Returned
+/// ascending by position with array order preserved on ties.
+fn convert_file_edits(
+    buffer: &Buffer,
+    edits: &[WireEdit],
+    utf16: bool,
+) -> Result<Vec<ConvertedEdit>, String> {
+    let mut converted: Vec<ConvertedEdit> = Vec::with_capacity(edits.len());
+    for edit in edits {
+        let start = position_to_offset(buffer, edit.start, utf16);
+        let end = position_to_offset(buffer, edit.end, utf16);
+        if end < start {
+            return Err("server sent an inverted edit range".to_owned());
+        }
+        converted.push((start, end, edit.text.clone()));
+    }
+    converted.sort_by_key(|&(start, end, _)| (start, end));
+    for pair in converted.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err("server sent overlapping edits".to_owned());
+        }
+    }
+    Ok(converted)
+}
+
+/// Consume a staged edit and apply it (L-9 stage 3): re-check every
+/// pinned version, convert and validate every file's edits, and only
+/// then mutate — one `transact_buffer` undo node per buffer. Any failure
+/// aborts the whole apply with nothing written and the gather buffers
+/// closed. Resumes `{ applied = n }` to the echoing command.
+fn apply_staged_edit(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
+    let staged = lua
+        .app_data_mut::<LspState>()
+        .and_then(|mut state| state.staged_edits.remove(&token));
+    let Some(staged) = staged else {
+        return lsp_failure(lua, "cancelled", "edit was cancelled".to_owned());
+    };
+    let Some(mut editor) = lua.app_data_mut::<Editor>() else {
+        return lsp_failure(lua, "unavailable", "lsp unavailable".to_owned());
+    };
+    let editor = &mut *editor;
+    let fail = |editor: &mut Editor, lua: &Lua, code: &str, message: String| {
+        for id in staged.loaded.values() {
+            editor.close_buffer(*id);
+        }
+        lsp_failure(lua, code, message)
+    };
+
+    // Resolve and validate everything before touching anything.
+    let mut batches: Vec<(BufferId, Vec<ConvertedEdit>)> = Vec::new();
+    for file in &staged.files {
+        let id = match file.open {
+            Some((id, expected)) => {
+                if editor.buffer(id).map(Buffer::version) != Some(expected) {
+                    let message = format!("{} changed during the edit — rerun", file.path);
+                    return fail(editor, lua, "stale", message);
+                }
+                id
+            }
+            None => match staged.loaded.get(&file.path) {
+                Some(&id) => id,
+                None => {
+                    let message = format!("{} was not loaded", file.path);
+                    return fail(editor, lua, "io_read", message);
+                }
+            },
+        };
+        let Some(buffer) = editor.buffer(id) else {
+            let message = format!("{} was closed mid-edit", file.path);
+            return fail(editor, lua, "stale", message);
+        };
+        match convert_file_edits(buffer, &file.edits, staged.utf16) {
+            Ok(converted) => batches.push((id, converted)),
+            Err(message) => return fail(editor, lua, "lsp_error", message),
+        }
+    }
+
+    let mut applied = 0usize;
+    for (id, converted) in batches {
+        let result = editor.transact_buffer(id, |buf| {
+            // Descending application: each edit is its own mini-batch so a
+            // replace never ties an unrelated insert inside one `apply`
+            // (whose conservative overlap rule would drop it). Reverse
+            // order keeps same-position inserts in array order and leaves
+            // lower offsets untouched by higher applications.
+            for (start, end, text) in converted.iter().rev() {
+                let mut ops = Vec::with_capacity(2);
+                if end > start {
+                    ops.push(EditOp::Delete {
+                        range: *start..*end,
+                    });
+                }
+                if !text.is_empty() {
+                    ops.push(EditOp::Insert {
+                        at: *start,
+                        text: text.clone(),
+                    });
+                }
+                if ops.is_empty() {
+                    continue;
+                }
+                let outcome = buf.apply(&ops)?;
+                if !outcome.dropped.is_empty() {
+                    log::error!(
+                        "lsp apply dropped {} op(s) from an edit validated non-overlapping",
+                        outcome.dropped.len()
+                    );
+                }
+                applied += 1;
+            }
+            Ok(())
+        });
+        if let Err(err) = result {
+            // Unreachable by construction (validated above); refuse to
+            // continue half-applied if it ever happens.
+            let message = format!("apply failed: {err}");
+            return fail(editor, lua, "lsp_error", message);
+        }
+    }
+    let table = lua.create_table()?;
+    table.set("applied", applied)?;
+    table.into_lua_multi(lua)
+}
+
+/// Decide what a picked (or freshly resolved) code action means next:
+/// stage its edit, send its command, or park again on a resolve round
+/// trip — surfaced to Lua as `{ edit … }`, `{ command = token }`, or
+/// `{ resolve = token }` (`nil` when the action carries nothing).
+fn action_outcome(
+    lua: &Lua,
+    action: &Value,
+    instance: u64,
+    utf16: bool,
+    flushed: &HashMap<BufferId, u64>,
+) -> mlua::Result<mlua::MultiValue> {
+    if action["edit"].is_object() {
+        let files = match normalize_workspace_edit(&action["edit"]) {
+            Ok(files) => files,
+            Err(message) => return lsp_failure(lua, "lsp_error", message),
+        };
+        if !files.is_empty() {
+            return stage_edit_summary(lua, files, utf16, flushed);
+        }
+    }
+    // A `Command` literal has a string `command`; a `CodeAction` nests one.
+    let command = match &action["command"] {
+        Value::String(_) => Some(action),
+        Value::Object(_) => Some(&action["command"]),
+        _ => None,
+    };
+    if let Some(command) = command {
+        let params = json!({
+            "command": command["command"],
+            "arguments": command["arguments"],
+        });
+        return match send_follow_up(lua, instance, RequestKind::ExecuteCommand, params, utf16) {
+            Ok(token) => {
+                let table = lua.create_table()?;
+                table.set("command", token)?;
+                table.into_lua_multi(lua)
+            }
+            Err((code, message)) => lsp_failure(lua, code, message),
+        };
+    }
+    // Neither edit nor command: the action arrived lazy and needs the
+    // resolve round trip to fill in its edit — just another yield.
+    if action.is_object() && !action["title"].is_null() {
+        return match send_follow_up(
+            lua,
+            instance,
+            RequestKind::CodeActionResolve,
+            action.clone(),
+            utf16,
+        ) {
+            Ok(token) => {
+                let Some(mut state) = lua.app_data_mut::<LspState>() else {
+                    return lsp_failure(lua, "unavailable", "lsp unavailable".to_owned());
+                };
+                if let Some(pending) = state.pending.get_mut(&token) {
+                    pending.flushed = flushed.clone();
+                }
+                drop(state);
+                let table = lua.create_table()?;
+                table.set("resolve", token)?;
+                table.into_lua_multi(lua)
+            }
+            Err((code, message)) => lsp_failure(lua, code, message),
+        };
+    }
+    mlua::Value::Nil.into_lua_multi(lua)
+}
+
+/// Send a pick-initiated follow-up request (`workspace/executeCommand`,
+/// `codeAction/resolve`) against `instance`, minting a pending entry the
+/// usual park/take cycle consumes. No new barrier: the flushed snapshot
+/// still anchors any edit the response stages.
+fn send_follow_up(
+    lua: &Lua,
+    instance: u64,
+    kind: RequestKind,
+    params: Value,
+    utf16: bool,
+) -> Result<u64, (&'static str, String)> {
+    let Some(mut state) = lua.app_data_mut::<LspState>() else {
+        return Err(("unavailable", "lsp unavailable".to_owned()));
+    };
+    let state = &mut *state;
+    let Some(inst) = state.instances.get_mut(&instance) else {
+        return Err(("lsp_down", "server is gone".to_owned()));
+    };
+    let method = kind.method();
+    if !inst.server.supports(method) {
+        return Err((
+            "unsupported",
+            format!("{} does not support {method}", inst.name),
+        ));
+    }
+    let token = state.next_request;
+    state.next_request += 1;
+    let request_id = match inst
+        .server
+        .send_request(method, params, RequestToken(token))
+    {
+        Ok(request_id) => request_id,
+        Err(_) => return Err(("lsp_down", format!("{} is down", inst.name))),
+    };
+    state.pending.insert(
+        token,
+        PendingLspRequest {
+            instance,
+            request_id,
+            kind,
+            utf16,
+            buffer: None,
+            flushed: HashMap::new(),
+            waiter: None,
+            response: None,
+        },
+    );
+    log::debug!("lsp: {method} sent as token {token}");
+    Ok(token)
+}
+
+/// A buffer is being closed from Lua: if the ledger holds it, detach —
+/// `didClose`, diagnostics drop, instance bookkeeping — before the
+/// editor entry disappears.
+pub(crate) fn buffer_closed(lua: &Lua, id: BufferId) {
+    let Some(mut state) = lua.app_data_mut::<LspState>() else {
+        return;
+    };
+    let Some(editor) = lua.app_data_ref::<Editor>() else {
+        return;
+    };
+    let state = &mut *state;
+    if state.sync.contains_key(&id) {
+        detach_entry(state, &editor, id);
+    }
+}
+
+/// Bare `TextEdit[]` (a formatting response, or one file's slot in a
+/// workspace edit). Anything malformed is skipped, not raised — the
+/// validation that matters (ranges, overlap) runs against the buffer at
+/// apply time.
+fn normalize_text_edits(result: &Value) -> Vec<WireEdit> {
+    let Some(edits) = result.as_array() else {
+        return Vec::new();
+    };
+    edits
+        .iter()
+        .filter_map(|edit| {
+            let range = edit.get("range")?;
+            let position = |key: &str| {
+                let p = range.get(key)?;
+                Some((p["line"].as_u64()?, p["character"].as_u64()?))
+            };
+            Some(WireEdit {
+                start: position("start")?,
+                end: position("end")?,
+                text: edit["newText"].as_str()?.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// A `WorkspaceEdit` flattened to per-path edit lists. Both encodings
+/// land here — `documentChanges` wins when present (the spec's rule) —
+/// and resource operations (create/rename/delete file) refuse the whole
+/// edit: applying the text half of an edit whose file operations were
+/// skipped would corrupt the workspace.
+fn normalize_workspace_edit(result: &Value) -> Result<Vec<(Utf8PathBuf, Vec<WireEdit>)>, String> {
+    let mut files: Vec<(Utf8PathBuf, Vec<WireEdit>)> = Vec::new();
+    let mut push = |uri: &str, edits: Vec<WireEdit>| -> Result<(), String> {
+        let Some(path) = uri_to_path(uri) else {
+            return Err(format!("edit targets a non-file uri: {uri}"));
+        };
+        match files.iter_mut().find(|(p, _)| p == &path) {
+            Some((_, existing)) => existing.extend(edits),
+            None => files.push((path, edits)),
+        }
+        Ok(())
+    };
+    if let Some(changes) = result["documentChanges"].as_array() {
+        for change in changes {
+            if let Some(uri) = change["textDocument"]["uri"].as_str() {
+                push(uri, normalize_text_edits(&change["edits"]))?;
+            } else if change["kind"].is_string() {
+                return Err("edit contains file operations (unsupported)".to_owned());
+            }
+        }
+    } else if let Some(changes) = result["changes"].as_object() {
+        for (uri, edits) in changes {
+            push(uri, normalize_text_edits(edits))?;
+        }
+    }
+    files.retain(|(_, edits)| !edits.is_empty());
+    Ok(files)
 }
 
 /// One display-ready location row for the definition/references surfaces:
@@ -1217,9 +1930,26 @@ fn initialize_params(root: &Utf8Path, settings: Option<&Value>) -> Value {
                 "signatureHelp": {},
                 "rename": {},
                 "formatting": {},
-                "codeAction": {},
+                // Literal support is load-bearing: rust-analyzer withholds
+                // its assists entirely from clients that omit it.
+                "codeAction": {
+                    "codeActionLiteralSupport": {
+                        "codeActionKind": { "valueSet": [
+                            "", "quickfix", "refactor", "refactor.extract",
+                            "refactor.inline", "refactor.rewrite",
+                            "source", "source.organizeImports",
+                        ] },
+                    },
+                },
             },
-            "workspace": { "symbol": {}, "workspaceFolders": true },
+            "workspace": {
+                "symbol": {},
+                "workspaceFolders": true,
+                // Text-document edits in either encoding apply (L-9);
+                // resource operations stay undeclared — an edit carrying
+                // one refuses whole rather than half-applying.
+                "workspaceEdit": { "documentChanges": true, "failureHandling": "abort" },
+            },
         },
     });
     if let (Some(obj), Some(settings)) = (params.as_object_mut(), settings) {
@@ -1403,20 +2133,29 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
     lsp.set(
         "__request",
         lua.create_function(
-            |lua, (buffer, kind, offset): (mlua::AnyUserData, String, usize)| {
+            |lua,
+             (buffer, kind, offset, extra): (
+                mlua::AnyUserData,
+                String,
+                usize,
+                Option<mlua::Value>,
+            )| {
                 let id = buffer.borrow::<BufferHandle>()?.id();
                 let kind = match kind.as_str() {
                     "hover" => RequestKind::Hover,
                     "definition" => RequestKind::Definition,
                     "references" => RequestKind::References,
                     "signature" => RequestKind::Signature,
+                    "formatting" => RequestKind::Formatting,
+                    "rename" => RequestKind::Rename,
+                    "code_action" => RequestKind::CodeAction,
                     other => {
                         return Err(mlua::Error::runtime(format!(
                             "unknown lsp request kind: {other}"
                         )));
                     }
                 };
-                request_for(lua, id, kind, offset)
+                request_for(lua, id, kind, offset, extra)
             },
         )?,
     )?;
@@ -1424,6 +2163,64 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
     lsp.set(
         "__take",
         lua.create_function(|lua, token: u64| take_response(lua, token))?,
+    )?;
+
+    // The gather leg (L-9 stage 2): register a detached buffer against
+    // its staged edit so the staging owns it across the io parks.
+    lsp.set(
+        "__adopt",
+        lua.create_function(
+            |lua, (token, path, buffer): (u64, String, mlua::AnyUserData)| {
+                let id = buffer.borrow::<BufferHandle>()?.id();
+                if adopt_loaded(lua, token, Utf8PathBuf::from(path), id) {
+                    true.into_lua_multi(lua)
+                } else {
+                    lsp_failure(lua, "cancelled", "edit was cancelled".to_owned())
+                }
+            },
+        )?,
+    )?;
+
+    lsp.set(
+        "__discard_edit",
+        lua.create_function(|lua, token: u64| {
+            discard_edit(lua, token);
+            Ok(())
+        })?,
+    )?;
+
+    lsp.set(
+        "__apply_edit",
+        lua.create_function(|lua, token: u64| apply_staged_edit(lua, token))?,
+    )?;
+
+    lsp.set(
+        "__action_pick",
+        lua.create_function(|lua, (token, index): (u64, usize)| {
+            let stash = {
+                let Some(mut state) = lua.app_data_mut::<LspState>() else {
+                    return lsp_failure(lua, "unavailable", "lsp unavailable".to_owned());
+                };
+                state.staged_actions.remove(&token)
+            };
+            let Some(stash) = stash else {
+                return lsp_failure(lua, "cancelled", "code actions were cancelled".to_owned());
+            };
+            let Some(action) = index.checked_sub(1).and_then(|i| stash.actions.get(i)) else {
+                return lsp_failure(lua, "cancelled", "no such action".to_owned());
+            };
+            action_outcome(lua, action, stash.instance, stash.utf16, &stash.flushed)
+        })?,
+    )?;
+
+    lsp.set(
+        "__action_discard",
+        lua.create_function(|lua, token: u64| {
+            if let Some(mut state) = lua.app_data_mut::<LspState>() {
+                state.staged_actions.remove(&token);
+            }
+            Ok(())
+        })?,
     )?;
 
     // Wire position → byte offset, clamped, no staleness guard: jump
@@ -1621,6 +2418,10 @@ mod tests {
             "definitionProvider": true,
             "referencesProvider": true,
             "signatureHelpProvider": {},
+            "documentFormattingProvider": true,
+            "renameProvider": true,
+            "codeActionProvider": { "resolveProvider": true },
+            "executeCommandProvider": { "commands": ["test.cmd"] },
         })
     }
 
@@ -2542,5 +3343,662 @@ mod tests {
             vec![("file:///b.rs".to_owned(), 4, 7)]
         );
         assert!(normalize_locations(&json!(null)).is_empty());
+    }
+
+    // ── LS-5: mutating requests (L-9) ────────────────────────────────
+
+    /// Like [`dispatch_probe`] but string-concatenated, so probe bodies
+    /// may contain Lua table constructors (braces break `format!`).
+    fn dispatch_body(runtime: &LuaRuntime, dispatcher: &mut Dispatcher, body: &str) {
+        let mut code = String::from("iota.command.define('t5-probe', function() ");
+        code.push_str(body);
+        code.push_str(" end)");
+        runtime.exec(&code).unwrap();
+        dispatcher.dispatch(runtime.lua(), "t5-probe").unwrap();
+    }
+
+    fn text_of(runtime: &LuaRuntime, id: BufferId) -> String {
+        let lua = runtime.lua();
+        let editor = lua.app_data_ref::<Editor>().unwrap();
+        editor.buffer(id).unwrap().text()
+    }
+
+    fn buffer_count(runtime: &LuaRuntime) -> usize {
+        let lua = runtime.lua();
+        let editor = lua.app_data_ref::<Editor>().unwrap();
+        editor.buffer_ids().count()
+    }
+
+    fn staged_counts(runtime: &LuaRuntime) -> (usize, usize) {
+        let lua = runtime.lua();
+        let state = lua.app_data_ref::<LspState>().unwrap();
+        (state.staged_edits.len(), state.staged_actions.len())
+    }
+
+    fn ui_texts(runtime: &LuaRuntime) -> Vec<String> {
+        let lua = runtime.lua();
+        let effects = lua.app_data_ref::<ui::UiEffects>().unwrap();
+        effects
+            .drain()
+            .into_iter()
+            .filter_map(|e| match e {
+                ui::UiEffect::Status(s) | ui::UiEffect::Message(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Drain the client-request queue and return the one pending prompt.
+    fn take_prompt(runtime: &LuaRuntime) -> (crate::command::CommandId, String) {
+        let lua = runtime.lua();
+        let requests = lua
+            .app_data_ref::<crate::client_request::ClientRequests>()
+            .unwrap();
+        let mut prompts = requests.drain().into_iter().filter_map(|e| match e {
+            crate::client_request::ClientRequestEffect::Prompt {
+                message, command, ..
+            } => Some((command, message)),
+            _ => None,
+        });
+        let prompt = prompts.next().expect("expected a pending prompt");
+        assert!(prompts.next().is_none(), "expected exactly one prompt");
+        prompt
+    }
+
+    /// Pump until the L-9 gather has parked on its io read: a staged edit
+    /// exists and the command is still parked.
+    async fn pump_until_gathering(runtime: &LuaRuntime, dispatcher: &mut Dispatcher) {
+        for _ in 0..400 {
+            drain(runtime.lua());
+            let _ = dispatcher
+                .pump_blocking(runtime.lua(), Duration::from_millis(5))
+                .unwrap();
+            if staged_counts(runtime).0 == 1 {
+                assert_eq!(
+                    dispatcher.parked_count(),
+                    1,
+                    "gather should still be parked"
+                );
+                return;
+            }
+        }
+        panic!("the gather never staged its edit");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn formatting_applies_the_servers_edits_as_one_undo_node() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        open_view(&runtime, id, "v1");
+        dispatch_body(
+            &runtime,
+            &mut dispatcher,
+            r#"
+            local s, e = iota.lsp.format(v1:buffer())
+            if e then got = e.code return end
+            if not s then got = "clean" return end
+            local r, ae = iota.lsp.apply_edit(s)
+            got = r and r.applied or ae.code
+            "#,
+        );
+        assert_eq!(dispatcher.parked_count(), 1);
+        let Message::Request {
+            id: rid,
+            method,
+            params,
+        } = recv_msg(&mut peer).await
+        else {
+            panic!("expected the formatting request");
+        };
+        assert_eq!(method, "textDocument/formatting");
+        // The tab width came from the Lua-side indent policy (rust: 4).
+        assert_eq!(params["options"]["tabSize"], 4);
+        assert_eq!(params["options"]["insertSpaces"], true);
+        // Two disjoint edits against "fn main() {}\n": rename the fn and
+        // append after the braces.
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([
+                {"range": {"start": {"line": 0, "character": 3},
+                           "end": {"line": 0, "character": 7}},
+                 "newText": "tidy"},
+                {"range": {"start": {"line": 0, "character": 12},
+                           "end": {"line": 0, "character": 12}},
+                 "newText": " // ok"},
+            ])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        runtime.exec("assert(got == 2, tostring(got))").unwrap();
+        assert_eq!(text_of(&runtime, id), "fn tidy() {} // ok\n");
+        // One undo node: a single undo restores the pre-format text.
+        runtime.exec("v1:undo()").unwrap();
+        assert_eq!(text_of(&runtime, id), "fn main() {}\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rename_flushes_the_whole_instance_and_applies_per_buffer_undo_nodes() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let other = root.join("src/util.rs");
+        let b2 = open_rust_buffer(&runtime, &other, "b2");
+        let Message::Notification { method, .. } = recv_msg(&mut peer).await else {
+            panic!("expected didOpen for util.rs");
+        };
+        assert_eq!(method, "textDocument/didOpen");
+        open_view(&runtime, id, "v1");
+        open_view(&runtime, b2, "v2");
+        // b2 gains an unflushed edit: the broadened barrier must flush it
+        // before the rename request rides the same queue.
+        edit_buffer(&runtime, b2, "x");
+        dispatch_body(
+            &runtime,
+            &mut dispatcher,
+            r#"
+            local s, e = iota.lsp.rename(v1, "renamed")
+            if e then got = e.code return end
+            local r, ae = iota.lsp.apply_edit(s)
+            got = r and (r.applied .. " in " .. r.buffers) or ae.code
+            "#,
+        );
+        let Message::Notification { method, params } = recv_msg(&mut peer).await else {
+            panic!("expected the barrier didChange");
+        };
+        assert_eq!(method, "textDocument/didChange");
+        assert_eq!(params["textDocument"]["uri"], file_uri(&other));
+        let Message::Request {
+            id: rid,
+            method,
+            params,
+        } = recv_msg(&mut peer).await
+        else {
+            panic!("expected the rename request");
+        };
+        assert_eq!(method, "textDocument/rename");
+        assert_eq!(params["newName"], "renamed");
+        let uri1 = file_uri(&root.join("src/main.rs"));
+        let uri2 = file_uri(&other);
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!({"changes": {
+                uri1: [{"range": {"start": {"line": 0, "character": 3},
+                                  "end": {"line": 0, "character": 7}},
+                        "newText": "renamed"}],
+                uri2: [{"range": {"start": {"line": 0, "character": 4},
+                                  "end": {"line": 0, "character": 8}},
+                        "newText": "renamed"}],
+            }})),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        runtime
+            .exec(r#"assert(got == "2 in 2", tostring(got))"#)
+            .unwrap();
+        assert_eq!(text_of(&runtime, id), "fn renamed() {}\n");
+        assert_eq!(text_of(&runtime, b2), "xfn renamed() {}\n");
+        // One undo node per buffer: each single undo unwinds only the
+        // rename there (b2's earlier manual edit is its own node).
+        runtime.exec("v1:undo() v2:undo()").unwrap();
+        assert_eq!(text_of(&runtime, id), "fn main() {}\n");
+        assert_eq!(text_of(&runtime, b2), "xfn main() {}\n");
+        assert_eq!(staged_counts(&runtime), (0, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rename_loads_edits_saves_and_closes_an_unopened_file() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let lib = root.join("src/lib.rs");
+        fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
+        open_view(&runtime, id, "v1");
+        let baseline = buffer_count(&runtime);
+        // The real command end to end, prompt included.
+        dispatch_body(
+            &runtime,
+            &mut dispatcher,
+            r#"iota.command.run({ view = v1, buffer = v1:buffer() }, "lsp-rename")"#,
+        );
+        let (cid, message) = take_prompt(&runtime);
+        assert_eq!(message, "Rename to: ");
+        dispatcher.resolve(cid, Some("new_name".to_owned()));
+        dispatcher.pump(runtime.lua()).unwrap();
+        let Message::Request {
+            id: rid,
+            method,
+            params,
+        } = recv_msg(&mut peer).await
+        else {
+            panic!("expected the rename request");
+        };
+        assert_eq!(method, "textDocument/rename");
+        assert_eq!(params["newName"], "new_name");
+        let uri1 = file_uri(&root.join("src/main.rs"));
+        let uri2 = file_uri(&lib);
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!({"changes": {
+                uri1: [{"range": {"start": {"line": 0, "character": 3},
+                                  "end": {"line": 0, "character": 7}},
+                        "newText": "new_name"}],
+                uri2: [{"range": {"start": {"line": 0, "character": 7},
+                                  "end": {"line": 0, "character": 15}},
+                        "newText": "new_name"}],
+            }})),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        assert_eq!(text_of(&runtime, id), "fn new_name() {}\n");
+        // The unopened file went through load → apply → save → close.
+        assert_eq!(
+            fs_err::read_to_string(lib.as_std_path()).unwrap(),
+            "pub fn new_name() {}\n"
+        );
+        assert_eq!(buffer_count(&runtime), baseline, "detached buffer closed");
+        assert_eq!(staged_counts(&runtime), (0, 0));
+        // The §8 echo reports scope honestly.
+        assert!(
+            ui_texts(&runtime)
+                .iter()
+                .any(|m| m == "renamed in 2 buffers (1 loaded, saved)"),
+            "missing the honest-scope echo"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_edit_after_the_request_fails_the_stage_with_stale() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        open_view(&runtime, id, "v1");
+        dispatch_body(
+            &runtime,
+            &mut dispatcher,
+            r#"
+            local s, e = iota.lsp.rename(v1, "z")
+            got = e and e.code or "staged"
+            "#,
+        );
+        let Message::Request { id: rid, .. } = recv_msg(&mut peer).await else {
+            panic!("expected the rename request");
+        };
+        // The user types while the request is in flight: the response is
+        // computed against text the buffer has left behind.
+        edit_buffer(&runtime, id, "y");
+        let uri = file_uri(&root.join("src/main.rs"));
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!({"changes": {
+                uri: [{"range": {"start": {"line": 0, "character": 3},
+                                 "end": {"line": 0, "character": 7}},
+                       "newText": "z"}],
+            }})),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        runtime
+            .exec(r#"assert(got == "stale", tostring(got))"#)
+            .unwrap();
+        assert_eq!(text_of(&runtime, id), "yfn main() {}\n", "nothing applied");
+        assert_eq!(staged_counts(&runtime), (0, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_edit_during_the_gather_aborts_the_whole_apply() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let lib = root.join("src/lib.rs");
+        fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
+        open_view(&runtime, id, "v1");
+        let baseline = buffer_count(&runtime);
+        dispatch_body(
+            &runtime,
+            &mut dispatcher,
+            r#"
+            local s, e = iota.lsp.rename(v1, "z")
+            if e then got = e.code return end
+            local r, ae = iota.lsp.apply_edit(s)
+            got = r and "applied" or ae.code
+            "#,
+        );
+        let Message::Request { id: rid, .. } = recv_msg(&mut peer).await else {
+            panic!("expected the rename request");
+        };
+        let uri1 = file_uri(&root.join("src/main.rs"));
+        let uri2 = file_uri(&lib);
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!({"changes": {
+                uri1: [{"range": {"start": {"line": 0, "character": 3},
+                                  "end": {"line": 0, "character": 7}},
+                        "newText": "z"}],
+                uri2: [{"range": {"start": {"line": 0, "character": 7},
+                                  "end": {"line": 0, "character": 15}},
+                        "newText": "z"}],
+            }})),
+        })
+        .await
+        .unwrap();
+        // Let the stage pass and the gather park on its io read, then land
+        // an edit in the open target: the apply-time guard must refuse.
+        pump_until_gathering(&runtime, &mut dispatcher).await;
+        edit_buffer(&runtime, id, "w");
+        resolve_parked(&runtime, &mut dispatcher).await;
+        runtime
+            .exec(r#"assert(got == "stale", tostring(got))"#)
+            .unwrap();
+        // All-or-nothing across domains: the open buffer holds only the
+        // manual edit, the disk file is untouched, the gather buffer is
+        // closed, the staging is gone.
+        assert_eq!(text_of(&runtime, id), "wfn main() {}\n");
+        assert_eq!(
+            fs_err::read_to_string(lib.as_std_path()).unwrap(),
+            "pub fn old_name() {}\n"
+        );
+        assert_eq!(buffer_count(&runtime), baseline);
+        assert_eq!(staged_counts(&runtime), (0, 0));
+    }
+
+    /// Drive `lsp-code-action` to its prompt: dispatch with a real ctx,
+    /// answer the codeAction request with `actions`, pump to the prompt.
+    async fn code_action_to_prompt(
+        runtime: &LuaRuntime,
+        dispatcher: &mut Dispatcher,
+        peer: &mut ScriptedPeer,
+        actions: Value,
+    ) -> (crate::command::CommandId, String) {
+        dispatch_body(
+            runtime,
+            dispatcher,
+            r#"iota.command.run({ view = v1, buffer = v1:buffer() }, "lsp-code-action")"#,
+        );
+        let Message::Request {
+            id: rid,
+            method,
+            params,
+        } = recv_msg(peer).await
+        else {
+            panic!("expected the codeAction request");
+        };
+        assert_eq!(method, "textDocument/codeAction");
+        assert_eq!(params["context"]["diagnostics"], json!([]));
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(actions),
+        })
+        .await
+        .unwrap();
+        for _ in 0..400 {
+            drain(runtime.lua());
+            let _ = dispatcher
+                .pump_blocking(runtime.lua(), Duration::from_millis(5))
+                .unwrap();
+            if staged_counts(runtime).1 == 1 {
+                return take_prompt(runtime);
+            }
+        }
+        panic!("the pick prompt never arrived");
+    }
+
+    fn two_actions(edit_uri: &str) -> Value {
+        json!([
+            {"title": "run it", "command": "test.cmd", "arguments": [1]},
+            {"title": "fix it", "edit": {"changes": {
+                edit_uri: [{"range": {"start": {"line": 0, "character": 3},
+                                      "end": {"line": 0, "character": 7}},
+                            "newText": "fixed"}],
+            }}},
+        ])
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_picked_code_action_applies_its_edit() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        open_view(&runtime, id, "v1");
+        let uri = file_uri(&root.join("src/main.rs"));
+        let (cid, message) =
+            code_action_to_prompt(&runtime, &mut dispatcher, &mut peer, two_actions(&uri)).await;
+        assert!(
+            message.contains("1) run it") && message.contains("2) fix it"),
+            "numbered prompt, got: {message}"
+        );
+        dispatcher.resolve(cid, Some("2".to_owned()));
+        dispatcher.pump(runtime.lua()).unwrap();
+        assert_eq!(text_of(&runtime, id), "fn fixed() {}\n");
+        assert_eq!(staged_counts(&runtime), (0, 0));
+        assert!(
+            ui_texts(&runtime)
+                .iter()
+                .any(|m| m == "applied: fix it (1 edit)"),
+            "missing the applied echo"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_declined_pick_discards_the_stash_without_traffic() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        open_view(&runtime, id, "v1");
+        let uri = file_uri(&root.join("src/main.rs"));
+        let (cid, _) =
+            code_action_to_prompt(&runtime, &mut dispatcher, &mut peer, two_actions(&uri)).await;
+        dispatcher.resolve(cid, None);
+        dispatcher.pump(runtime.lua()).unwrap();
+        assert_eq!(text_of(&runtime, id), "fn main() {}\n");
+        assert_eq!(staged_counts(&runtime), (0, 0), "stash discarded");
+        assert!(
+            ui_texts(&runtime)
+                .iter()
+                .any(|m| m == "code action cancelled")
+        );
+        expect_silence(&mut peer).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_action_executes_via_the_server() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        open_view(&runtime, id, "v1");
+        let uri = file_uri(&root.join("src/main.rs"));
+        let (cid, _) =
+            code_action_to_prompt(&runtime, &mut dispatcher, &mut peer, two_actions(&uri)).await;
+        dispatcher.resolve(cid, Some("1".to_owned()));
+        dispatcher.pump(runtime.lua()).unwrap();
+        let Message::Request {
+            id: rid,
+            method,
+            params,
+        } = recv_msg(&mut peer).await
+        else {
+            panic!("expected the executeCommand request");
+        };
+        assert_eq!(method, "workspace/executeCommand");
+        assert_eq!(params["command"], "test.cmd");
+        assert_eq!(params["arguments"], json!([1]));
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(Value::Null),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        assert!(ui_texts(&runtime).iter().any(|m| m == "executed: run it"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lazy_action_resolves_then_applies() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        open_view(&runtime, id, "v1");
+        let uri = file_uri(&root.join("src/main.rs"));
+        let lazy = json!([{"title": "lazy fix", "data": {"k": 1}}]);
+        let (cid, _) = code_action_to_prompt(&runtime, &mut dispatcher, &mut peer, lazy).await;
+        dispatcher.resolve(cid, Some("1".to_owned()));
+        dispatcher.pump(runtime.lua()).unwrap();
+        // The pick found neither edit nor command: a resolve round trip,
+        // carrying the raw action as params — just another yield.
+        let Message::Request {
+            id: rid,
+            method,
+            params,
+        } = recv_msg(&mut peer).await
+        else {
+            panic!("expected the resolve request");
+        };
+        assert_eq!(method, "codeAction/resolve");
+        assert_eq!(params["title"], "lazy fix");
+        assert_eq!(params["data"]["k"], 1);
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!({"title": "lazy fix", "edit": {"changes": {
+                uri: [{"range": {"start": {"line": 0, "character": 3},
+                                 "end": {"line": 0, "character": 7}},
+                       "newText": "lazier"}],
+            }}})),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        assert_eq!(text_of(&runtime, id), "fn lazier() {}\n");
+        assert!(
+            ui_texts(&runtime)
+                .iter()
+                .any(|m| m == "applied: lazy fix (1 edit)")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sweep_mid_gather_closes_adopted_buffers_and_staging() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let lib = root.join("src/lib.rs");
+        fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
+        open_view(&runtime, id, "v1");
+        let baseline = buffer_count(&runtime);
+        dispatch_body(
+            &runtime,
+            &mut dispatcher,
+            r#"
+            local s = iota.lsp.rename(v1, "z")
+            if s then iota.lsp.apply_edit(s) end
+            got = "resumed"
+            "#,
+        );
+        let Message::Request { id: rid, .. } = recv_msg(&mut peer).await else {
+            panic!("expected the rename request");
+        };
+        let uri1 = file_uri(&root.join("src/main.rs"));
+        let uri2 = file_uri(&lib);
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!({"changes": {
+                uri1: [{"range": {"start": {"line": 0, "character": 3},
+                                  "end": {"line": 0, "character": 7}},
+                        "newText": "z"}],
+                uri2: [{"range": {"start": {"line": 0, "character": 7},
+                                  "end": {"line": 0, "character": 15}},
+                        "newText": "z"}],
+            }})),
+        })
+        .await
+        .unwrap();
+        pump_until_gathering(&runtime, &mut dispatcher).await;
+        assert!(buffer_count(&runtime) > baseline, "gather buffer exists");
+        // The CG1-4 order: commands drop, io staging clears, the LSP leg
+        // evicts — including the L-9 staging and its adopted buffers.
+        dispatcher.cancel_all();
+        crate::io_effects::clear(runtime.lua());
+        clear_requests(runtime.lua());
+        assert_eq!(dispatcher.parked_count(), 0);
+        assert_eq!(staged_counts(&runtime), (0, 0));
+        assert_eq!(buffer_count(&runtime), baseline, "adopted buffer closed");
+        assert_eq!(
+            fs_err::read_to_string(lib.as_std_path()).unwrap(),
+            "pub fn old_name() {}\n"
+        );
+        assert_eq!(text_of(&runtime, id), "fn main() {}\n");
+    }
+
+    #[test]
+    fn workspace_edits_flatten_both_encodings_and_refuse_resource_ops() {
+        // The `changes` map form.
+        let changes = normalize_workspace_edit(&json!({"changes": {
+            "file:///a.rs": [{"range": {"start": {"line": 0, "character": 1},
+                                        "end": {"line": 0, "character": 2}},
+                              "newText": "x"}],
+            "file:///b.rs": [],
+        }}))
+        .unwrap();
+        assert_eq!(changes.len(), 1, "empty file slots drop");
+        assert_eq!(changes[0].0, Utf8PathBuf::from("/a.rs"));
+        assert_eq!(changes[0].1.len(), 1);
+
+        // `documentChanges` wins when present; duplicate uris merge.
+        let doc = normalize_workspace_edit(&json!({
+            "changes": {"file:///ignored.rs": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": "no"}]},
+            "documentChanges": [
+                {"textDocument": {"uri": "file:///a.rs", "version": 3},
+                 "edits": [{"range": {"start": {"line": 1, "character": 0},
+                                      "end": {"line": 1, "character": 1}},
+                            "newText": "y"}]},
+                {"textDocument": {"uri": "file:///a.rs", "version": 3},
+                 "edits": [{"range": {"start": {"line": 2, "character": 0},
+                                      "end": {"line": 2, "character": 0}},
+                            "newText": "z"}]},
+            ],
+        }))
+        .unwrap();
+        assert_eq!(doc.len(), 1);
+        assert_eq!(doc[0].1.len(), 2);
+
+        // Resource operations refuse the whole edit.
+        assert!(
+            normalize_workspace_edit(&json!({"documentChanges": [
+                {"kind": "rename", "oldUri": "file:///a.rs", "newUri": "file:///b.rs"},
+            ]}))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn converted_edits_validate_order_and_overlap() {
+        let buffer = Buffer::from("hello world\n");
+        let edit = |s: (u64, u64), e: (u64, u64), t: &str| WireEdit {
+            start: s,
+            end: e,
+            text: t.to_owned(),
+        };
+        // Overlapping ranges refuse.
+        assert!(
+            convert_file_edits(
+                &buffer,
+                &[edit((0, 0), (0, 5), "a"), edit((0, 3), (0, 8), "b"),],
+                false,
+            )
+            .is_err()
+        );
+        // An inverted range refuses.
+        assert!(convert_file_edits(&buffer, &[edit((0, 5), (0, 2), "a")], false).is_err());
+        // Touching ranges and same-position inserts pass, sorted ascending
+        // with array order preserved on ties.
+        let ok = convert_file_edits(
+            &buffer,
+            &[
+                edit((0, 5), (0, 5), "B"),
+                edit((0, 0), (0, 5), "A"),
+                edit((0, 5), (0, 5), "C"),
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            ok.iter()
+                .map(|(s, e, t)| (*s, *e, t.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(0, 5, "A"), (5, 5, "B"), (5, 5, "C")]
+        );
     }
 }

@@ -733,7 +733,7 @@ impl UserData for ViewHandle {
 
 /// Build the `nil, { code, message }` environmental-failure return (DESIGN §9)
 /// shared by the file-IO primitives.
-fn io_refusal(lua: &mlua::Lua, code: &str, message: String) -> mlua::Result<MultiValue> {
+pub(crate) fn io_refusal(lua: &mlua::Lua, code: &str, message: String) -> mlua::Result<MultiValue> {
     let table = lua.create_table()?;
     table.set("code", code)?;
     table.set("message", message)?;
