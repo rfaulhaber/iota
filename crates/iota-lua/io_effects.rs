@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use camino::{Utf8Path, Utf8PathBuf};
 use iota_core::buffer::BufferId;
 use iota_core::encoding::Encoding;
-use mlua::Lua;
+use mlua::{Lua, Table, Value};
 use parking_lot::{Condvar, Mutex};
 
 /// One staged file operation, keyed by token in [`Inner::entries`].
@@ -44,6 +44,18 @@ enum Staged {
     PendingRead { path: Utf8PathBuf },
     /// A completed open, ready for `apply_load` to install on the main thread.
     Loaded(LoadedFile),
+    /// A directory listing that has not completed: the job reads `path`, then
+    /// replaces this with [`Staged::Listed`] (the CS-4 path source).
+    PendingList { path: Utf8PathBuf },
+    /// A completed listing, ready for `__take_list` on the main thread.
+    Listed(Vec<DirEntryInfo>),
+}
+
+/// One directory entry as the path source consumes it: the bare name and
+/// whether it is itself a directory (labels get a trailing `/`).
+pub(crate) struct DirEntryInfo {
+    pub name: String,
+    pub dir: bool,
 }
 
 /// The decoded result of an open, staged back by the read job (AL2-4).
@@ -70,6 +82,8 @@ pub(crate) enum IoJobStart {
     Write { path: Utf8PathBuf, bytes: Vec<u8> },
     /// Read and decode `path`, staging the result back.
     Read { path: Utf8PathBuf },
+    /// List `path`'s entries, staging the result back (CS-4).
+    List { path: Utf8PathBuf },
     /// No live entry for the token (a stale or double-spawned effect); the
     /// caller resumes the command with an error rather than spawning.
     Unknown,
@@ -102,11 +116,46 @@ impl Default for IoStaging {
     }
 }
 
-/// Install the staging map into `lua`. The server calls this once at startup
+/// Install the staging map into `lua`, plus the `iota.io.__*` privates the
+/// `list_dir` shim wraps (CS-4). The server calls this once at startup
 /// (beside `ui::install` / `client_request::install`); without it the
-/// `stage_*` primitives raise, since no dispatched save/open can stage.
-pub fn install(lua: &Lua) {
+/// `stage_*` primitives raise, since no dispatched save/open can stage. A
+/// runtime without the `iota` global (bare embeddings) gets the staging map
+/// only — the shim then soft-fails as `unavailable`.
+pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.set_app_data(IoStaging::default());
+    let Ok(iota) = lua.globals().get::<Table>("iota") else {
+        return Ok(());
+    };
+    let io: Table = match iota.get::<Option<Table>>("io")? {
+        Some(table) => table,
+        None => {
+            let table = lua.create_table()?;
+            iota.set("io", &table)?;
+            table
+        }
+    };
+    io.set(
+        "__stage_list",
+        lua.create_function(|lua, path: String| stage_list(lua, Utf8PathBuf::from(path)))?,
+    )?;
+    io.set(
+        "__take_list",
+        lua.create_function(|lua, token: u64| {
+            let Some(entries) = consume_listed(lua, token) else {
+                return Ok(Value::Nil);
+            };
+            let list = lua.create_table()?;
+            for (i, entry) in entries.into_iter().enumerate() {
+                let row = lua.create_table()?;
+                row.set("name", entry.name)?;
+                row.set("dir", entry.dir)?;
+                list.set(i + 1, row)?;
+            }
+            Ok(Value::Table(list))
+        })?,
+    )?;
+    Ok(())
 }
 
 fn not_installed() -> mlua::Error {
@@ -161,6 +210,16 @@ pub(crate) fn stage_read(lua: &Lua, path: Utf8PathBuf) -> mlua::Result<u64> {
     Ok(token)
 }
 
+/// Register intent to list directory `path` (the CS-4 path source).
+pub(crate) fn stage_list(lua: &Lua, path: Utf8PathBuf) -> mlua::Result<u64> {
+    let staging = lua.app_data_ref::<IoStaging>().ok_or_else(not_installed)?;
+    let mut inner = staging.inner.lock();
+    let token = inner.next_token;
+    inner.next_token += 1;
+    inner.entries.insert(token, Staged::PendingList { path });
+    Ok(token)
+}
+
 /// Resolve a yielded token into the job to spawn (AL2-1). A write's bytes are
 /// *taken* (the entry stays for `commit_save`); a read yields its path.
 pub(crate) fn begin_job(lua: &Lua, token: u64) -> IoJobStart {
@@ -178,7 +237,8 @@ pub(crate) fn begin_job(lua: &Lua, token: u64) -> IoJobStart {
             None => IoJobStart::Unknown,
         },
         Some(Staged::PendingRead { path }) => IoJobStart::Read { path: path.clone() },
-        Some(Staged::Loaded(_)) | None => IoJobStart::Unknown,
+        Some(Staged::PendingList { path }) => IoJobStart::List { path: path.clone() },
+        Some(Staged::Loaded(_) | Staged::Listed(_)) | None => IoJobStart::Unknown,
     }
 }
 
@@ -222,6 +282,30 @@ pub(crate) fn consume_loaded(lua: &Lua, token: u64) -> Option<LoadedFile> {
     }
 }
 
+/// Consume a completed listing on the resumed segment. `None` when the token
+/// names no listed entry (stale token, swept, or the listing failed).
+pub(crate) fn consume_listed(lua: &Lua, token: u64) -> Option<Vec<DirEntryInfo>> {
+    let staging = lua.app_data_ref::<IoStaging>()?;
+    let mut inner = staging.inner.lock();
+    match inner.entries.remove(&token) {
+        Some(Staged::Listed(entries)) => Some(entries),
+        Some(other) => {
+            inner.entries.insert(token, other);
+            None
+        }
+        None => None,
+    }
+}
+
+/// Job side: stash a listing's result. If the placeholder is gone (a C-g
+/// sweep cleared it, AL2-7), the result is dropped. Off-thread.
+pub(crate) fn stash_listed(staging: &IoStaging, token: u64, entries: Vec<DirEntryInfo>) {
+    let mut inner = staging.inner.lock();
+    if matches!(inner.entries.get(&token), Some(Staged::PendingList { .. })) {
+        inner.entries.insert(token, Staged::Listed(entries));
+    }
+}
+
 /// Job side: record a write's completion. On error the entry is removed (no
 /// `commit_save` will run); either way the in-flight marker clears and, if that
 /// empties the set, drainers are woken (AL2-5). Off-thread: takes an owned
@@ -254,6 +338,29 @@ pub(crate) fn stash_loaded(staging: &IoStaging, token: u64, loaded: LoadedFile) 
 /// Job side: drop a token's entry (a failed read stages nothing). Off-thread.
 pub(crate) fn drop_entry(staging: &IoStaging, token: u64) {
     staging.inner.lock().entries.remove(&token);
+}
+
+/// Job side: read `path`'s entries, sorted by name for a stable panel
+/// order. Unreadable names are skipped; an unreadable file type reads as
+/// not-a-directory rather than failing the listing.
+pub(crate) async fn read_dir_entries(path: &Utf8Path) -> Result<Vec<DirEntryInfo>, String> {
+    let mut reader = tokio::fs::read_dir(path.as_std_path())
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut entries = Vec::new();
+    while let Some(entry) = reader.next_entry().await.map_err(|e| e.to_string())? {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let dir = entry
+            .file_type()
+            .await
+            .map(|kind| kind.is_dir())
+            .unwrap_or(false);
+        entries.push(DirEntryInfo { name, dir });
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(entries)
 }
 
 /// Number of writes currently in flight — for tests and shutdown accounting.
@@ -307,13 +414,13 @@ pub fn clear(lua: &Lua) {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
 
     fn lua_with_staging() -> Lua {
         let lua = Lua::new();
-        install(&lua);
+        install(&lua).unwrap();
         lua
     }
 
@@ -363,6 +470,54 @@ mod tests {
         // `drain_writes` blocks this worker; the spawned task runs on the other.
         assert!(drain_writes(&lua, Duration::from_secs(2)));
         assert_eq!(pending_writes(&lua), 0);
+    }
+
+    #[tokio::test]
+    async fn list_staging_round_trips_directory_entries() {
+        let lua = lua_with_staging();
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        fs_err::write(root.join("beta.txt").as_std_path(), "").unwrap();
+        fs_err::write(root.join("alpha.txt").as_std_path(), "").unwrap();
+        fs_err::create_dir(root.join("subdir").as_std_path()).unwrap();
+
+        let token = stage_list(&lua, root.clone()).unwrap();
+        let IoJobStart::List { path } = begin_job(&lua, token) else {
+            panic!("expected a list job");
+        };
+        let entries = read_dir_entries(&path).await.unwrap();
+        stash_listed(&handle(&lua).unwrap(), token, entries);
+
+        let listed = consume_listed(&lua, token).unwrap();
+        let names: Vec<(&str, bool)> = listed
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.dir))
+            .collect();
+        // Sorted by name, directories flagged.
+        assert_eq!(
+            names,
+            [("alpha.txt", false), ("beta.txt", false), ("subdir", true)]
+        );
+        // Consumed once: a second take finds nothing.
+        assert!(consume_listed(&lua, token).is_none());
+    }
+
+    #[test]
+    fn clear_sweeps_a_pending_list() {
+        // The C-g sweep (AL2-7): a swept placeholder drops the eventual
+        // stash, and the consume on a resumed-then-cancelled path is None.
+        let lua = lua_with_staging();
+        let token = stage_list(&lua, Utf8PathBuf::from("/d")).unwrap();
+        clear(&lua);
+        stash_listed(
+            &handle(&lua).unwrap(),
+            token,
+            vec![DirEntryInfo {
+                name: "late".to_owned(),
+                dir: false,
+            }],
+        );
+        assert!(consume_listed(&lua, token).is_none());
     }
 
     #[test]

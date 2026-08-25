@@ -426,7 +426,7 @@ skipped source, never a raised error, never a dead session.
 - *Cap overflow*: highest-rank-first within =CANDIDATE_CAP=, panel
   footer row says =(clipped)= — the DIAGNOSTIC_CAP convention.
 
-* 10. Slice plan [3/5]
+* 10. Slice plan [4/5]
 
 ** DONE CS-1 — session + panel + buffer-word, end to end
 CLOSED: [2026-08-25 Tue]
@@ -461,7 +461,8 @@ L-9 guard, capability-gated registration. Closes the Phase 9 tie-off.
 isIncomplete re-query, stale resolve drop, cancel mid-park); live:
 rust-analyzer members after =.=, an auto-import lands via resolve.
 
-** TODO CS-4 — sites and the remaining sources
+** DONE CS-4 — sites and the remaining sources
+CLOSED: [2026-08-25 Tue]
 The =ctx= site abstraction proven: command source + commandline
 completion (=EchoArea= anchor), path source (=list_dir= io effect),
 both sites exercised (CP-10).
@@ -735,3 +736,75 @@ through the debug client against real rust-analyzer: =self.= +
 select, accept; =zeta_hel= flyimport candidate → accept inserts the
 call /and/ =use crate::util::zeta_helper;= lands at the top via the
 parked resolve tail.
+
+*CS-4 (2026-08-25).* As designed; no wire change (the =EchoArea= arm
+was pinned in CS-1 exactly for this — corpus stays at 37). The engine
+session gained a =SessionSite= enum: buffer sessions keep the mark
+anchor and the sweep; commandline sessions hold no mark and are
+*Lua-driven* — the line handlers push each prefix change in
+(=__update_query=) because every commandline keystroke already runs
+Lua, so there is no hot path for the engine sweep to protect. The
+sweep's commandline verdict is just "view alive, still in
+=command-line=" — submit, cancel, and every other exit kill the
+session through the CP-3 state-transition rule unchanged.
+
+The =ctx= shape is now the CP-10 contract for real: =text= is the
+text before point (the caret's line for the buffer site, the whole
+line for the commandline), =prefix= the span being completed, and the
+commandline ctx carries =replace= — accept routes on the engine-
+reported site and hands the line surgery to it. The commandline
+prefix rule is "trailing run up to whitespace or =/=": command names
+keep their hyphens (=lsp-st= filters as one token), path completion
+filters on the basename, and typing a space or =/= empties the prefix
+and dismisses — re-triggering after a =/= lists the new directory,
+which with dir labels carrying a trailing =/= makes segment-by-
+segment descent one =Tab= per level.
+
+Deviations, discoveries, and named gaps:
+- *State maps shadow the completion layer, by design — and each
+  shadow re-makes the CP-6 conventions its own way.* The
+  =command-line= state's own =<cr>=/=<esc>=/=C-g= became completion-
+  aware (accept-if-selected else submit; dismiss-first else cancel).
+  The vim package's insert-state recording wrap of =<cr>= (a *state*
+  binding, above the completion layer) silently swallowed
+  accept — invisible in every CS-1 smoke because base's =<cr>= lives
+  in the bottom-ranked base map. Fixed with a declining =when= (the
+  walk's fallthrough mechanism doing exactly what it was built for).
+  Named parity gap: text inserted by completion-accept is not
+  recorded into an open vim =.=-repeat session (Phase 10).
+- *The path source resolves like =:e=*: relative dirnames go to the
+  server's working directory (consistency over cleverness), =~/=
+  expands via =HOME=. It serves only path-shaped tokens (contains
+  =/=, or leads with =~=); hidden entries show when
+  =completion.path_hidden= is set *or the typed basename already
+  starts with a dot* — and a dot-leading basename rides the CS-3
+  =replace_before= machinery so accept replaces =.gi= with
+  =.gitignore= whole. Token recognition is a pragmatic ASCII charset
+  (=[%w._%-~/]=); quotes and exotic bytes end the token.
+- *=list_dir= is the io family's fourth arm* (=PendingList= →
+  =Listed=, the AL2-1 stage/park/stash shape verbatim): entries cross
+  once, sorted by name Rust-side; the C-g sweep drops pending
+  listings like pending reads, and a stash landing after the sweep is
+  discarded (AL2-7).
+- *The command source is eight lines* — the site-two proof came out
+  as cheap as CP-10 promised. First-token gating is "nothing but
+  whitespace before the prefix".
+- Public surface grew =iota.commandline.line(view)= (the in-progress
+  line) and =iota.commandline.complete(view)= — the latter also the
+  routing target =completion.trigger= takes in the =command-line=
+  state, so base's =C-n= trigger-or-cycle works at both sites
+  unchanged. The debug client gained =:tab=.
+
+Verified: +2 io-staging tests (list round trip incl. sorted
+dir-flagged entries; the C-g sweep dropping a pending listing), +7
+engine tests (commandline open/refine/accept via the real state
+handlers, =<cr>= submit-vs-accept, =<esc>= dismiss-before-cancel,
+state-transition death, path listing + accept, dot-basename
+extension, C-g mid-=list_dir= park); =iota-lua= at 454 green,
+workspace green.
+Live smoke through the debug client under the vim package:
+=:comp= + =Tab= → the five =completion-*= commands in an echo-area
+panel, accept rewrites the line; =:e src/ma= + =Tab= + =<cr>= +
+=<cr>= opens =src/main.rs= end to end; insert-mode =src/ma= +
+=C-n= → =main.rs file= at the text anchor, accept completes the
+token in-buffer.

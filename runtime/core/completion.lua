@@ -269,46 +269,27 @@ local function spawn_gather(view, meta, p)
   end)
 end
 
--- Manual entry (CP-5's always-available path; the `completion-trigger`
--- command's body). Opens a session at the word boundary before the primary
--- head (`__prefix_start`, the engine's Unicode-correct scan); a re-trigger
--- on an open session replaces it (CP-3). Synchronous sources are in the
--- panel this segment; parking sources refine it as their batches land
--- (CP-2). `opts.quiet` suppresses the "No completion" report — the auto
--- path must not narrate every keystroke.
-function iota.completion.trigger(view, opts)
-  opts = opts or {}
-  local buffer = view:buffer()
-  local head = primary_head(view)
-  if head == nil then return false end
-  local anchor = iota.completion.__prefix_start(view)
-  if anchor == nil then return false end
-  local prefix = buffer:slice(anchor, head)
+-- The site-independent open: consult the sources, open the engine session
+-- (`open_opts` carries the site half), record the meta, and spawn the
+-- parked gathers. `open_opts.anchor` is the buffer-site anchor offset
+-- (ignored for the commandline site).
+local function start_session(view, ctx, open_opts, opts)
   local meta = {
     quiet = opts.quiet,
     incomplete = {}, batches = {}, inflight = {}, seq = {},
-    pending = 0,
+    pending = 0, ctx = ctx,
   }
-  local ctx = {
-    site = "buffer",
-    text = prefix,
-    prefix = prefix,
-    view = view,
-    buffer = buffer,
-  }
-  meta.ctx = ctx
   local merged, parked = consult(ctx, meta)
   if #merged == 0 and #parked == 0 then
     if not opts.quiet then iota.message("No completion") end
     return false
   end
-  ensure_mode(view, buffer)
-  local gen = iota.completion.__open(view, anchor, merged, {
-    max_height = iota.settings.get("completion.max_height", { buffer = buffer }),
-    max_width = iota.settings.get("completion.max_width", { buffer = buffer }),
-    allow_empty = #parked > 0,
-    incomplete = next(meta.incomplete) ~= nil,
-  })
+  ensure_mode(view, ctx.buffer)
+  open_opts.max_height = iota.settings.get("completion.max_height", { buffer = ctx.buffer })
+  open_opts.max_width = iota.settings.get("completion.max_width", { buffer = ctx.buffer })
+  open_opts.allow_empty = #parked > 0
+  open_opts.incomplete = next(meta.incomplete) ~= nil
+  local gen = iota.completion.__open(view, open_opts.anchor or 0, merged, open_opts)
   if not gen then
     if not opts.quiet then iota.message("No completion") end
     return false
@@ -322,6 +303,51 @@ function iota.completion.trigger(view, opts)
   return true
 end
 
+-- The buffer-site ctx against the current caret (CP-10): `text` is the
+-- line before point, `prefix` the word span the engine anchors and
+-- filters on. nil when the view has no usable caret.
+local function buffer_ctx(view)
+  local buffer = view:buffer()
+  local head = primary_head(view)
+  if head == nil then return nil end
+  local anchor = iota.completion.__prefix_start(view)
+  if anchor == nil then return nil end
+  local line_start = buffer:line_to_byte(buffer:byte_to_line(head))
+  return {
+    site = "buffer",
+    text = buffer:slice(line_start, head),
+    prefix = buffer:slice(anchor, head),
+    view = view,
+    buffer = buffer,
+  }, anchor
+end
+
+-- Manual entry (CP-5's always-available path; the `completion-trigger`
+-- command's body). Opens a session at the word boundary before the primary
+-- head (`__prefix_start`, the engine's Unicode-correct scan); a re-trigger
+-- on an open session replaces it (CP-3). Synchronous sources are in the
+-- panel this segment; parking sources refine it as their batches land
+-- (CP-2). In the `command-line` state the trigger routes to site two
+-- (CP-10), so trigger-or-cycle keys work there unchanged. `opts.quiet`
+-- suppresses the "No completion" report — the auto path must not narrate
+-- every keystroke.
+function iota.completion.trigger(view, opts)
+  opts = opts or {}
+  if view:state() == "command-line" and iota.commandline and iota.commandline.complete then
+    return iota.commandline.complete(view, opts)
+  end
+  local ctx, anchor = buffer_ctx(view)
+  if ctx == nil then return false end
+  return start_session(view, ctx, { anchor = anchor }, opts)
+end
+
+-- Commandline entry (CP-10, called by `iota.commandline.complete`): `ctx`
+-- arrives site-shaped from the commandline module — `text` the line,
+-- `prefix` its trailing token, `replace` the line surgery accept calls.
+function iota.completion.__trigger_site(view, ctx, opts)
+  return start_session(view, ctx, { site = ctx.site, prefix = ctx.prefix }, opts or {})
+end
+
 -- The engine sweep's re-query consult (CP-9): a prefix change while some
 -- source's batch said `isIncomplete` re-asks *those* sources against the
 -- moved prefix. The predecessor's in-flight request is superseded — evicted
@@ -330,18 +356,12 @@ end
 function iota.completion.__requery(view)
   local meta = metas[view:id()]
   if meta == nil or meta.gen == nil or not iota.completion.active(view) then return end
-  local buffer = view:buffer()
-  local head = primary_head(view)
-  local anchor = iota.completion.__prefix_start(view)
-  if head == nil or anchor == nil then return end
-  local prefix = buffer:slice(anchor, head)
-  local ctx = {
-    site = "buffer",
-    text = prefix,
-    prefix = prefix,
-    view = view,
-    buffer = buffer,
-  }
+  -- Only buffer sessions re-query: the engine sweep (whose Refilter calls
+  -- here) never moves a commandline prefix, and no commandline source is
+  -- isIncomplete-shaped.
+  if meta.ctx and meta.ctx.site ~= "buffer" then return end
+  local ctx = buffer_ctx(view)
+  if ctx == nil then return end
   meta.ctx = ctx
   for _, spec in ipairs(iota.completion.__sources) do
     if meta.incomplete[spec.name] then
@@ -442,6 +462,16 @@ end, { id = "completion.auto-cache" })
 function iota.completion.accept(view)
   local info = iota.completion.__accept_info(view)
   if info == nil then return false end
+  -- Site two (CP-10): the commandline ctx's `replace` owns the line
+  -- surgery — no buffer offsets are involved at all.
+  if info.site == "commandline" then
+    local meta = metas[view:id()]
+    iota.completion.__close(view)
+    if meta and meta.ctx and meta.ctx.replace then
+      meta.ctx.replace(info)
+    end
+    return true
+  end
   local buffer = view:buffer()
   local replaced = (info.before or "") .. info.prefix
   local rlen = #replaced
@@ -563,10 +593,80 @@ iota.completion.register({
     if ctx.site ~= "buffer" then return nil end
     local seen, out = {}, {}
     for word in ctx.buffer:text():gmatch("[%w_]+") do
-      if #word >= 3 and word ~= ctx.text and not seen[word] then
+      if #word >= 3 and word ~= ctx.prefix and not seen[word] then
         seen[word] = true
         out[#out + 1] = word
       end
+    end
+    return out
+  end,
+})
+
+-- ── The path source ──────────────────────────────────────────────────
+
+-- Completes the path token before point via the `list_dir` io effect
+-- (docs/completion.org §6): both sites, triggered by `/` under auto or by
+-- any explicit trigger when the token is path-shaped. Directory labels get
+-- a trailing `/` so accepting one tees up the next segment. Relative paths
+-- resolve like `:e` does (the server's working directory); `~/` expands.
+-- Dot-files hide behind `completion.path_hidden` unless the basename
+-- being typed already starts with a dot.
+iota.completion.register({
+  name = "path",
+  priority = 3,
+  trigger_chars = { "/" },
+  complete = function(ctx)
+    local token = (ctx.text or ""):match("[%w%._%-~/]+$")
+    if token == nil then return nil end
+    if not (token:find("/", 1, true) or token:match("^~")) then return nil end
+    local dirname = token:match("^(.*/)") or ""
+    if dirname == "" then return nil end
+    local basename = token:sub(#dirname + 1)
+    local dir = dirname
+    if dir:match("^~/") then
+      local home = os.getenv("HOME")
+      if home then dir = home .. dir:sub(2) end
+    end
+    local entries, err = iota.io.list_dir(dir)
+    if entries == nil then return nil, err end
+    local scope = ctx.buffer and { buffer = ctx.buffer } or nil
+    local show_hidden = iota.settings.get("completion.path_hidden", scope)
+      or basename:sub(1, 1) == "."
+    -- The engine prefix is the word-char tail of the basename; any earlier
+    -- basename bytes (a leading dot) ride `replace_before` so accept
+    -- replaces the whole basename (the CP-9 extension, source-side).
+    local extend = math.max(0, #basename - #(ctx.prefix or ""))
+    local out = {}
+    for _, entry in ipairs(entries) do
+      if show_hidden or entry.name:sub(1, 1) ~= "." then
+        out[#out + 1] = {
+          label = entry.dir and (entry.name .. "/") or entry.name,
+          kind = entry.dir and "dir" or "file",
+          filter_text = entry.name,
+          sort_text = entry.name,
+          replace_before = extend > 0 and extend or nil,
+        }
+      end
+    end
+    return out
+  end,
+})
+
+-- ── The command source ───────────────────────────────────────────────
+
+-- `iota.command` registry names, commandline site only, first token only —
+-- the site-two proof (docs/completion.org §6). Synchronous and tiny; the
+-- engine's rank chain (label fallback) orders equal matches alphabetically.
+iota.completion.register({
+  name = "command",
+  priority = 5,
+  sites = { "commandline" },
+  complete = function(ctx)
+    local before = ctx.text:sub(1, #ctx.text - #ctx.prefix)
+    if not before:match("^%s*$") then return nil end
+    local out = {}
+    for name in pairs(iota.command.__defs) do
+      out[#out + 1] = name
     end
     return out
   end,

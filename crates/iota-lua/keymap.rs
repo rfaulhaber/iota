@@ -64,7 +64,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // The file-IO staging map backing `iota.io.save`/`iota.io.edit` (the `save`/
     // `edit` commands' async effect path, async-loop.org §8). Beside the other
     // per-runtime queues so the server and tests get it from one bootstrap.
-    crate::io_effects::install(lua);
+    crate::io_effects::install(lua)?;
     // `iota.syntax` (engine accessors) must exist before core/syntax.lua
     // layers its policy onto it.
     crate::syntax::install(lua)?;

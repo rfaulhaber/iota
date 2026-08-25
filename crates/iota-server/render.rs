@@ -218,9 +218,9 @@ pub(crate) fn panel(lua: &Lua, core_view: CoreViewId, wire_view: WireViewId) -> 
     let data = completion::panel(lua, core_view)?;
     Some(Panel {
         view: wire_view,
-        anchor: PanelAnchor::Text {
-            line: data.anchor_line,
-            col: data.anchor_col,
+        anchor: match data.anchor {
+            completion::PanelDataAnchor::Text { line, col } => PanelAnchor::Text { line, col },
+            completion::PanelDataAnchor::EchoArea => PanelAnchor::EchoArea,
         },
         rows: data
             .rows

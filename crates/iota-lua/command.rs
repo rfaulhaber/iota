@@ -693,6 +693,29 @@ impl Dispatcher {
                             Ok::<(), JobError>(())
                         }))
                     }
+                    // Directory listing (CS-4's path source): entries stage
+                    // back like a read's decoded text; the resumed segment
+                    // consumes them via `__take_list`.
+                    IoJobStart::List { path } => {
+                        Some(self.scheduler.spawn(move |_cancel| async move {
+                            let outcome: Result<(), String> =
+                                match io_effects::read_dir_entries(&path).await {
+                                    Ok(entries) => {
+                                        io_effects::stash_listed(&staging, token, entries);
+                                        Ok(())
+                                    }
+                                    Err(err) => {
+                                        io_effects::drop_entry(&staging, token);
+                                        Err(format!("list failed: {err}"))
+                                    }
+                                };
+                            gate.send(Resumption {
+                                id,
+                                value: ResumeValue::Outcome(outcome),
+                            });
+                            Ok::<(), JobError>(())
+                        }))
+                    }
                     // Defensive: a token with no live entry (should not happen).
                     // Resume the command so it does not hang.
                     IoJobStart::Unknown => {
@@ -758,7 +781,7 @@ mod tests {
         crate::client_request::install(runtime.lua()).unwrap();
         // Likewise the io-effect staging map (normally installed by the server):
         // the save/open effects stage through it.
-        crate::io_effects::install(runtime.lua());
+        crate::io_effects::install(runtime.lua()).unwrap();
         runtime
             .exec(r#"TEST_BUFFER = iota.create_buffer("")"#)
             .unwrap();

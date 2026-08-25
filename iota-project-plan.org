@@ -1662,8 +1662,18 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     "additionalTextEdits"]= (the codeActionLiteralSupport lesson
     again). Live: =self.= members and a flyimport auto-import via the
     parked resolve, through the debug client. No wire change; corpus
-    at 37 pins. As-builts in =docs/completion.org= §12. Next: CS-4
-    (sites), then CS-5 (gates).
+    at 37 pins. As-builts in =docs/completion.org= §12. CS-4 landed
+    2026-08-25 — sites and the remaining sources (CP-10 proven): the
+    engine session gained buffer/commandline site variants (=EchoArea=
+    panels, Lua-driven prefix pushes — no sweep on a path that already
+    runs Lua per keystroke), the path source on a new =list_dir= io
+    arm (resolves like =:e=; dot-basenames ride =replace_before=), the
+    eight-line command source, and completion-aware commandline keys.
+    Discovery: state maps shadow the completion layer — vim's insert
+    =<cr>= recording wrap swallowed accept, fixed with a declining
+    =when= (fallthrough); =.=-repeat of accepted text is a named
+    Phase 10 gap. Live: =:e src/ma= + =Tab= opens the file end to
+    end. Next: CS-5 (=measure_completion=, gates, churn).
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:

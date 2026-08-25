@@ -324,6 +324,7 @@ fn interpret(line: &str) -> Action {
         "del" | "delete" => key(KeyCode::Delete),
         "enter" | "nl" => key(KeyCode::Enter),
         "esc" => key(KeyCode::Escape),
+        "tab" => key(KeyCode::Tab),
         "key" => match parts.next() {
             Some(chars) => Action::Keys(
                 chars
@@ -642,7 +643,7 @@ fn write_help<W: Write>(output: &mut W) -> io::Result<()> {
         output,
         "  :left :right :up :down :home :end   move the caret"
     )?;
-    writeln!(output, "  :bs :del :enter move/edit by key")?;
+    writeln!(output, "  :bs :del :enter :tab   move/edit by key")?;
     writeln!(
         output,
         "  :esc            send Escape (e.g. to enter normal mode)"

@@ -773,6 +773,16 @@ do
   end
   wrap("<cr>", function(ctx) rec_type(ctx, "\n") end)
   wrap("<tab>", function(ctx) rec_type(ctx, "\t") end)
+  -- The recording wrap put <cr> in the *state* map, which outranks the
+  -- completion layer — so with a popup row explicitly selected this
+  -- binding declines and the key falls through to completion-accept
+  -- (CP-6), exactly as base's bottom-ranked <cr> does naturally. The
+  -- accepted text is not yet recorded into an open `.`-repeat session —
+  -- a named parity gap.
+  insert_def.keymaps["<cr>"].when = function(ctx)
+    return not (iota.completion and iota.completion.selected
+      and iota.completion.selected(ctx.view))
+  end
   wrap("<bs>", rec_backspace)
   wrap("<del>", rec_dirty)
   -- Caret motion mid-insert starts a new undo point (vim ins-special-special):

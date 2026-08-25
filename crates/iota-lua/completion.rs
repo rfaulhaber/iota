@@ -44,11 +44,23 @@ struct PanelStyles {
     detail: u32,
 }
 
+/// Where a session completes (CP-10): a buffer position anchored by a
+/// mark and swept for liveness, or the per-view command line, whose
+/// prefix is pushed in by the commandline policy (`__update_query`)
+/// because every commandline keystroke already runs Lua — there is no
+/// hot path to keep the engine sweep on.
+enum SessionSite {
+    Buffer {
+        buffer: BufferId,
+        /// Prefix start. Left gravity: text typed at an empty prefix
+        /// lands after the mark, growing the prefix.
+        anchor: MarkId,
+    },
+    CommandLine,
+}
+
 struct Session {
-    buffer: BufferId,
-    /// Prefix start. Left gravity: text typed at an empty prefix lands after
-    /// the mark, growing the prefix.
-    anchor: MarkId,
+    site: SessionSite,
     store: CandidateStore,
     /// Index into the store's ranked view. `None` = browsing not started
     /// (CP-6: `<cr>` falls through to newline until a row is explicitly
@@ -133,10 +145,16 @@ fn is_active(lua: &Lua, view: ViewId) -> bool {
 /// spans plus a logical anchor. `iota-lua` does not depend on
 /// `iota-protocol`, so the server converts this to the wire `Panel`.
 pub struct PanelData {
-    pub anchor_line: u64,
-    pub anchor_col: u64,
+    pub anchor: PanelDataAnchor,
     pub rows: Vec<Vec<(String, u32)>>,
     pub selected: Option<u32>,
+}
+
+/// The engine half of the wire `PanelAnchor` (CP-1/CP-10): a text
+/// position for buffer sessions, the echo area for commandline ones.
+pub enum PanelDataAnchor {
+    Text { line: u64, col: u64 },
+    EchoArea,
 }
 
 /// Append `text` to the row within the char budget, merging into the
@@ -224,15 +242,22 @@ pub fn panel(lua: &Lua, view: ViewId) -> Option<PanelData> {
     if total == 0 {
         return None;
     }
-    let (anchor_line, anchor_col) = {
-        let editor = lua.app_data_ref::<Editor>()?;
-        let buffer = editor.buffer(session.buffer)?;
-        let offset = buffer.mark_offset(session.anchor)?;
-        let line = buffer.byte_to_line(offset).ok()?;
-        let line_start = buffer.line_to_byte(line).ok()?;
-        // Grapheme columns approximated by scalar count, as cursor markers do.
-        let col = buffer.slice(line_start, offset).ok()?.chars().count() as u64;
-        (line as u64, col)
+    let anchor = match session.site {
+        SessionSite::Buffer { buffer, anchor } => {
+            let editor = lua.app_data_ref::<Editor>()?;
+            let buffer = editor.buffer(buffer)?;
+            let offset = buffer.mark_offset(anchor)?;
+            let line = buffer.byte_to_line(offset).ok()?;
+            let line_start = buffer.line_to_byte(line).ok()?;
+            // Grapheme columns approximated by scalar count, as cursor
+            // markers do.
+            let col = buffer.slice(line_start, offset).ok()?.chars().count() as u64;
+            PanelDataAnchor::Text {
+                line: line as u64,
+                col,
+            }
+        }
+        SessionSite::CommandLine => PanelDataAnchor::EchoArea,
     };
 
     // Scroll the selection into the page window server-side (CP-1: the
@@ -272,8 +297,7 @@ pub fn panel(lua: &Lua, view: ViewId) -> Option<PanelData> {
         rows.push(vec![("(clipped)".to_owned(), session.styles.detail)]);
     }
     Some(PanelData {
-        anchor_line,
-        anchor_col,
+        anchor,
         rows,
         selected: session
             .selected
@@ -295,10 +319,17 @@ enum Verdict {
 /// verdict pass can hold the editor instead.
 struct SessionProbe {
     view: ViewId,
-    buffer: BufferId,
-    anchor: MarkId,
+    site: ProbeSite,
     last_prefix: String,
     state_name: String,
+}
+
+/// The site half of a probe. Commandline sessions have no buffer tie: the
+/// sweep only checks that the view still exists in the state the session
+/// opened in — prefix movement is Lua-driven (`__update_query`).
+enum ProbeSite {
+    Buffer { buffer: BufferId, anchor: MarkId },
+    CommandLine,
 }
 
 /// The session-liveness sweep (CP-3), run at the end of every attributed
@@ -326,8 +357,10 @@ pub fn sweep(lua: &Lua, acting: Option<ViewId>) {
             .iter()
             .map(|(&view, s)| SessionProbe {
                 view,
-                buffer: s.buffer,
-                anchor: s.anchor,
+                site: match s.site {
+                    SessionSite::Buffer { buffer, anchor } => ProbeSite::Buffer { buffer, anchor },
+                    SessionSite::CommandLine => ProbeSite::CommandLine,
+                },
                 last_prefix: s.last_prefix.clone(),
                 state_name: s.state_name.clone(),
             })
@@ -344,9 +377,10 @@ pub fn sweep(lua: &Lua, acting: Option<ViewId>) {
             for probe in probes {
                 let verdict = session_verdict(&editor, &probe);
                 if matches!(verdict, Verdict::Close)
-                    && let Some(buffer) = editor.buffer_mut(probe.buffer)
+                    && let ProbeSite::Buffer { buffer, anchor } = probe.site
+                    && let Some(buffer) = editor.buffer_mut(buffer)
                 {
-                    buffer.remove_mark(probe.anchor);
+                    buffer.remove_mark(anchor);
                 }
                 verdicts.push((probe.view, verdict));
             }
@@ -459,19 +493,29 @@ fn session_verdict(editor: &Editor, probe: &SessionProbe) -> Verdict {
     let Some(view) = editor.view(probe.view) else {
         return Verdict::Close;
     };
-    // `:e` swaps the view's buffer wholesale; the session dies with the old one.
-    if view.buffer_id() != probe.buffer {
-        return Verdict::Close;
-    }
     // A state transition means the user left the editing posture the session
     // opened in (CP-3) — modal packages exit insert, the session follows.
     if view.state() != probe.state_name {
         return Verdict::Close;
     }
-    let Some(buffer) = editor.buffer(probe.buffer) else {
+    // A commandline session has nothing else the engine can check: its
+    // prefix moves through `__update_query`, its death through dismiss or
+    // the state check above (submit/cancel leave `command-line`).
+    let ProbeSite::Buffer {
+        buffer: buffer_id,
+        anchor,
+    } = probe.site
+    else {
+        return Verdict::Unchanged;
+    };
+    // `:e` swaps the view's buffer wholesale; the session dies with the old one.
+    if view.buffer_id() != buffer_id {
+        return Verdict::Close;
+    }
+    let Some(buffer) = editor.buffer(buffer_id) else {
         return Verdict::Close;
     };
-    let Some(anchor_offset) = buffer.mark_offset(probe.anchor) else {
+    let Some(anchor_offset) = buffer.mark_offset(anchor) else {
         return Verdict::Close;
     };
     let Some(head) = view.primary().head_offset(buffer) else {
@@ -512,20 +556,24 @@ fn refilter(session: &mut Session, prefix: &str) {
 
 // ── Session operations (the Lua-facing privates) ─────────────────────
 
-/// Free the replaced session's anchor and mint the new one, reading the
-/// prefix and the view's editing state under the same borrow. `None` on any
-/// failure (dead view, offset past the head, out-of-bounds anchor).
+/// Free a replaced session's buffer-site anchor (a commandline session
+/// holds no mark).
+fn free_anchor(editor: &mut Editor, old: &Session) {
+    if let SessionSite::Buffer { buffer, anchor } = old.site
+        && let Some(buffer) = editor.buffer_mut(buffer)
+    {
+        buffer.remove_mark(anchor);
+    }
+}
+
+/// Mint a buffer-site anchor, reading the prefix and the view's editing
+/// state under the same borrow. `None` on any failure (dead view, offset
+/// past the head, out-of-bounds anchor).
 fn mint(
     editor: &mut Editor,
     view_id: ViewId,
     anchor_offset: usize,
-    old: Option<&Session>,
 ) -> Option<(BufferId, MarkId, String, String)> {
-    if let Some(old) = old
-        && let Some(buffer) = editor.buffer_mut(old.buffer)
-    {
-        buffer.remove_mark(old.anchor);
-    }
     let view = editor.view(view_id)?;
     let buffer_id = view.buffer_id();
     let state_name = view.state().to_owned();
@@ -556,12 +604,19 @@ struct Geometry {
     incomplete: bool,
 }
 
+/// What `__open` anchors the session to (CP-10): a buffer offset (the
+/// mark-anchored site) or the command line, whose prefix arrives by value.
+enum OpenTarget {
+    Buffer { anchor_offset: usize },
+    CommandLine { prefix: String },
+}
+
 /// Returns the new session's generation — the handle a parked gather's
 /// install must present (S-12) — or `None` when nothing opened.
 fn open(
     lua: &Lua,
     view_id: ViewId,
-    anchor_offset: usize,
+    target: OpenTarget,
     items: Vec<Candidate>,
     geometry: Geometry,
 ) -> Option<u64> {
@@ -589,14 +644,27 @@ fn open(
     });
     let had_old = old.is_some();
 
-    let minted = lua
-        .app_data_mut::<Editor>()
-        .and_then(|mut editor| mint(&mut editor, view_id, anchor_offset, old.as_ref()));
+    let minted: Option<(SessionSite, String, String)> = match lua.app_data_mut::<Editor>() {
+        Some(mut editor) => {
+            if let Some(old) = &old {
+                free_anchor(&mut editor, old);
+            }
+            match target {
+                OpenTarget::Buffer { anchor_offset } => mint(&mut editor, view_id, anchor_offset)
+                    .map(|(buffer, anchor, prefix, state_name)| {
+                        (SessionSite::Buffer { buffer, anchor }, prefix, state_name)
+                    }),
+                OpenTarget::CommandLine { prefix } => editor
+                    .view(view_id)
+                    .map(|view| (SessionSite::CommandLine, prefix, view.state().to_owned())),
+            }
+        }
+        None => None,
+    };
 
-    let opened = minted.and_then(|(buffer_id, anchor, prefix, state_name)| {
+    let opened = minted.and_then(|(site, prefix, state_name)| {
         let mut session = Session {
-            buffer: buffer_id,
-            anchor,
+            site,
             store: CandidateStore::new(),
             selected: None,
             last_prefix: String::new(),
@@ -610,12 +678,10 @@ fn open(
         session.store.push_batch(items);
         refilter(&mut session, &prefix);
         if session.store.ranked().is_empty() && !geometry.allow_empty {
-            // Nothing to show: free the mark and report failure rather than
+            // Nothing to show: free any mark and report failure rather than
             // opening an invisible session.
-            if let Some(mut editor) = lua.app_data_mut::<Editor>()
-                && let Some(buffer) = editor.buffer_mut(buffer_id)
-            {
-                buffer.remove_mark(session.anchor);
+            if let Some(mut editor) = lua.app_data_mut::<Editor>() {
+                free_anchor(&mut editor, &session);
             }
             None
         } else {
@@ -644,10 +710,8 @@ fn close(lua: &Lua, view_id: ViewId) -> bool {
     let Some(session) = removed else {
         return false;
     };
-    if let Some(mut editor) = lua.app_data_mut::<Editor>()
-        && let Some(buffer) = editor.buffer_mut(session.buffer)
-    {
-        buffer.remove_mark(session.anchor);
+    if let Some(mut editor) = lua.app_data_mut::<Editor>() {
+        free_anchor(&mut editor, &session);
     }
     with_state(lua, |state| {
         bump_epoch(state, view_id);
@@ -776,9 +840,27 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                         incomplete: false,
                     },
                 };
+                // Site two (CP-10): `opts.site = "commandline"` anchors to
+                // the echo area with the prefix passed by value; the buffer
+                // site reads `anchor_offset` as before.
+                let commandline = match &opts {
+                    Some(opts) => {
+                        opts.get::<Option<String>>("site")?.as_deref() == Some("commandline")
+                    }
+                    None => false,
+                };
+                let target = if commandline {
+                    let prefix = match &opts {
+                        Some(opts) => opts.get::<Option<String>>("prefix")?.unwrap_or_default(),
+                        None => String::new(),
+                    };
+                    OpenTarget::CommandLine { prefix }
+                } else {
+                    OpenTarget::Buffer { anchor_offset }
+                };
                 // The generation (truthy) doubles as "opened"; parked
                 // gathers present it at `__install` (S-12).
-                Ok(open(lua, view_id, anchor_offset, candidates, geometry))
+                Ok(open(lua, view_id, target, candidates, geometry))
             },
         )?,
     )?;
@@ -861,6 +943,31 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                 .app_data_ref::<CompletionState>()
                 .and_then(|state| Some(state.sessions.get(&view.view_id())?.store.total()));
             Ok(total)
+        })?,
+    )?;
+
+    // The commandline site's prefix push (CP-10): the line handlers call
+    // this on every change instead of the engine sweeping — a commandline
+    // keystroke already runs Lua, so there is no hot path to protect.
+    // Buffer sessions refuse it: their prefix is the sweep's to derive.
+    completion.set(
+        "__update_query",
+        lua.create_function(|lua, (view, prefix): (UserDataRef<ViewHandle>, String)| {
+            let view_id = view.view_id();
+            drop(view);
+            Ok(with_state(lua, |state| {
+                let Some(session) = state.sessions.get_mut(&view_id) else {
+                    return false;
+                };
+                if !matches!(session.site, SessionSite::CommandLine) {
+                    return false;
+                }
+                if session.last_prefix != prefix {
+                    refilter(session, &prefix);
+                    bump_epoch(state, view_id);
+                }
+                true
+            }))
         })?,
     )?;
 
@@ -960,7 +1067,7 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, view: UserDataRef<ViewHandle>| {
             let view_id = view.view_id();
             drop(view);
-            let (candidate, buffer_id, anchor) = {
+            let (candidate, site, last_prefix) = {
                 let Some(state) = lua.app_data_ref::<CompletionState>() else {
                     return Ok(mlua::Value::Nil);
                 };
@@ -976,44 +1083,55 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                 let Some(candidate) = session.store.candidate(entry.item) else {
                     return Ok(mlua::Value::Nil);
                 };
-                (candidate.clone(), session.buffer, session.anchor)
+                let site = match session.site {
+                    SessionSite::Buffer { buffer, anchor } => Some((buffer, anchor)),
+                    SessionSite::CommandLine => None,
+                };
+                (candidate.clone(), site, session.last_prefix.clone())
             };
-            let (prefix, before) = {
-                let Some(editor) = lua.app_data_ref::<Editor>() else {
-                    return Ok(mlua::Value::Nil);
-                };
-                let Some(buffer) = editor.buffer(buffer_id) else {
-                    return Ok(mlua::Value::Nil);
-                };
-                let Some(anchor_offset) = buffer.mark_offset(anchor) else {
-                    return Ok(mlua::Value::Nil);
-                };
-                let Some(head) = editor
-                    .view(view_id)
-                    .and_then(|view| view.primary().head_offset(buffer))
-                else {
-                    return Ok(mlua::Value::Nil);
-                };
-                if head < anchor_offset {
-                    return Ok(mlua::Value::Nil);
+            let (site_name, prefix, before) = match site {
+                Some((buffer_id, anchor)) => {
+                    let Some(editor) = lua.app_data_ref::<Editor>() else {
+                        return Ok(mlua::Value::Nil);
+                    };
+                    let Some(buffer) = editor.buffer(buffer_id) else {
+                        return Ok(mlua::Value::Nil);
+                    };
+                    let Some(anchor_offset) = buffer.mark_offset(anchor) else {
+                        return Ok(mlua::Value::Nil);
+                    };
+                    let Some(head) = editor
+                        .view(view_id)
+                        .and_then(|view| view.primary().head_offset(buffer))
+                    else {
+                        return Ok(mlua::Value::Nil);
+                    };
+                    if head < anchor_offset {
+                        return Ok(mlua::Value::Nil);
+                    }
+                    let Ok(prefix) = buffer.slice(anchor_offset, head) else {
+                        return Ok(mlua::Value::Nil);
+                    };
+                    // The pre-anchor span the edit extends over, re-anchored
+                    // through the mark: a count pinned at install stays valid
+                    // because CP-3 kills the session on edits before the anchor.
+                    let extend = (candidate.extend_left as usize).min(anchor_offset);
+                    let before = if extend > 0 {
+                        buffer
+                            .slice(anchor_offset - extend, anchor_offset)
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    ("buffer", prefix, before)
                 }
-                let Ok(prefix) = buffer.slice(anchor_offset, head) else {
-                    return Ok(mlua::Value::Nil);
-                };
-                // The pre-anchor span the edit extends over, re-anchored
-                // through the mark: a count pinned at install stays valid
-                // because CP-3 kills the session on edits before the anchor.
-                let extend = (candidate.extend_left as usize).min(anchor_offset);
-                let before = if extend > 0 {
-                    buffer
-                        .slice(anchor_offset - extend, anchor_offset)
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                (prefix, before)
+                // Commandline: the prefix is whatever the policy layer last
+                // pushed in (`__update_query`); the line surgery is its
+                // `ctx.replace` (CP-10), so no offsets cross here.
+                None => ("commandline", last_prefix, String::new()),
             };
             let info = lua.create_table()?;
+            info.set("site", site_name)?;
             info.set("text", candidate.insert_text.unwrap_or(candidate.label))?;
             info.set("prefix", prefix)?;
             if !before.is_empty() {
@@ -1039,6 +1157,8 @@ mod tests {
     use std::sync::Arc;
 
     use tokio::runtime::Handle;
+
+    use std::time::Duration;
 
     use super::*;
     use crate::buffer::BufferHandle;
@@ -1096,7 +1216,10 @@ mod tests {
             .unwrap();
         assert_eq!(panel_labels(runtime.lua(), view), ["hello", "help", "hero"]);
         let data = panel(runtime.lua(), view).unwrap();
-        assert_eq!((data.anchor_line, data.anchor_col), (0, 18));
+        assert!(matches!(
+            data.anchor,
+            PanelDataAnchor::Text { line: 0, col: 18 }
+        ));
         assert_eq!(data.selected, None);
         assert!(epoch(runtime.lua(), view) > 0);
     }
@@ -1603,6 +1726,269 @@ mod tests {
                 "#,
             )
             .unwrap();
+    }
+
+    // ── CS-4: sites and the remaining sources ────────────────────────
+
+    /// Type into the open command line the way the router would: through
+    /// the state's fallback handler.
+    fn commandline_type(runtime: &LuaRuntime, text: &str) {
+        runtime
+            .exec(&format!(
+                "iota.state.__defs['command-line'].fallback({{ view = view, text = '{text}' }})"
+            ))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn commandline_completion_lists_commands_and_rewrites_the_line() {
+        let (runtime, _, view) = setup("");
+        runtime
+            .exec("iota.commandline.enter({ view = view }, ':')")
+            .unwrap();
+        commandline_type(&runtime, "comp");
+        runtime
+            .exec(
+                r#"
+                assert(iota.commandline.complete(view))
+                assert(iota.completion.active(view))
+                "#,
+            )
+            .unwrap();
+        // Site two anchors to the echo area (CP-10), and the command
+        // source serves registry names against the first token.
+        let data = panel(runtime.lua(), view).unwrap();
+        assert!(matches!(data.anchor, PanelDataAnchor::EchoArea));
+        let labels = panel_labels(runtime.lua(), view);
+        assert!(
+            labels.iter().any(|l| l.contains("completion-accept")),
+            "{labels:?}"
+        );
+
+        // Typing refines through the Lua-driven query push, not the sweep.
+        commandline_type(&runtime, "letion-di");
+        let labels = panel_labels(runtime.lua(), view);
+        assert!(
+            labels.iter().any(|l| l.contains("completion-dismiss")),
+            "{labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|l| l.contains("completion-next")),
+            "{labels:?}"
+        );
+
+        // Accept rewrites the token in the line and keeps the entry open.
+        runtime
+            .exec(
+                r#"
+                iota.completion.select(view, 1)
+                assert(iota.completion.accept(view))
+                assert(iota.commandline.line(view) == "completion-dismiss",
+                       tostring(iota.commandline.line(view)))
+                assert(not iota.completion.active(view))
+                assert(view:state() == "command-line")
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn commandline_cr_submits_without_a_selection_and_accepts_with_one() {
+        let (runtime, _, _view) = setup("");
+        runtime
+            .exec("iota.commandline.enter({ view = view }, ':')")
+            .unwrap();
+        commandline_type(&runtime, "comp");
+        runtime
+            .exec(
+                r#"
+                assert(iota.commandline.complete(view))
+                local cr = iota.state.__defs['command-line'].keymaps['<cr>'].run
+                -- No selection: <cr> means submit — the popup dies with the
+                -- entry (an unknown command just reports).
+                cr({ view = view })
+                assert(not iota.completion.active(view))
+                assert(view:state() ~= "command-line")
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn commandline_escape_dismisses_the_popup_before_the_entry() {
+        let (runtime, _, _view) = setup("");
+        runtime
+            .exec("iota.commandline.enter({ view = view }, ':')")
+            .unwrap();
+        commandline_type(&runtime, "comp");
+        runtime
+            .exec(
+                r#"
+                assert(iota.commandline.complete(view))
+                local esc = iota.state.__defs['command-line'].keymaps['<esc>'].run
+                esc({ view = view })
+                assert(not iota.completion.active(view))
+                assert(view:state() == "command-line", view:state())
+                esc({ view = view })
+                assert(view:state() ~= "command-line")
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn commandline_session_dies_with_the_state() {
+        let (runtime, _, view) = setup("");
+        runtime
+            .exec("iota.commandline.enter({ view = view }, ':')")
+            .unwrap();
+        commandline_type(&runtime, "comp");
+        runtime
+            .exec("assert(iota.commandline.complete(view))")
+            .unwrap();
+        // A state transition (submit, cancel, anything) is the commandline
+        // session's CP-3 death condition, applied by the ordinary sweep.
+        runtime.exec("view:set_state('insert')").unwrap();
+        sweep(runtime.lua(), None);
+        runtime
+            .exec("assert(not iota.completion.active(view))")
+            .unwrap();
+        assert!(panel(runtime.lua(), view).is_none());
+    }
+
+    /// A dispatcher wired for the io-effect path (the path source parks on
+    /// `list_dir`), a tempdir to complete against, and a buffer whose text
+    /// is `{text_prefix}{tempdir}{token_tail}` with the caret at the end.
+    fn path_fixture(
+        text_prefix: &str,
+        token_tail: &str,
+    ) -> (LuaRuntime, ViewId, Dispatcher, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        fs_err::write(root.join("alpha.txt").as_std_path(), "").unwrap();
+        fs_err::write(root.join("almond.txt").as_std_path(), "").unwrap();
+        fs_err::write(root.join(".gitignore").as_std_path(), "").unwrap();
+        fs_err::create_dir(root.join("beta").as_std_path()).unwrap();
+        let text = format!("{text_prefix}{root}{token_tail}");
+        let (runtime, _, view) = setup(&text);
+        crate::io_effects::install(runtime.lua()).unwrap();
+        let dispatcher = Dispatcher::new(Arc::new(Scheduler::new(Handle::current())));
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        (runtime, view, dispatcher, dir)
+    }
+
+    async fn pump_all(runtime: &LuaRuntime, dispatcher: &mut Dispatcher) {
+        for _ in 0..400 {
+            let _ = dispatcher
+                .pump_blocking(runtime.lua(), Duration::from_millis(5))
+                .unwrap();
+            if dispatcher.parked_count() == 0 {
+                return;
+            }
+        }
+        panic!("parked command never resumed");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn path_source_lists_the_directory_and_accepts_an_entry() {
+        let (runtime, view, mut dispatcher, dir) = path_fixture("see ", "/al");
+        runtime
+            .exec(
+                "iota.command.define('t-trig', function() ok = iota.completion.trigger(view) end)",
+            )
+            .unwrap();
+        dispatcher.dispatch(runtime.lua(), "t-trig").unwrap();
+        runtime.exec("assert(ok == true)").unwrap();
+        // The path source parked on the list_dir effect; the trampoline
+        // dispatches from the spawn queue and installs on resume.
+        dispatcher.drain_spawns(runtime.lua());
+        assert_eq!(dispatcher.parked_count(), 1);
+        pump_all(&runtime, &mut dispatcher).await;
+
+        let labels = panel_labels(runtime.lua(), view);
+        assert!(labels.iter().any(|l| l.contains("alpha.txt")), "{labels:?}");
+        assert!(
+            labels.iter().any(|l| l.contains("almond.txt")),
+            "{labels:?}"
+        );
+        // Query "al": the dir and the dot-file filter out; hidden stays
+        // hidden by default anyway (completion.path_hidden).
+        assert!(!labels.iter().any(|l| l.contains("beta")), "{labels:?}");
+        assert!(
+            !labels.iter().any(|l| l.contains(".gitignore")),
+            "{labels:?}"
+        );
+
+        runtime
+            .exec(
+                r#"
+                iota.completion.select(view, 1)
+                assert(iota.completion.accept(view))
+                assert(buf:text():match("/almond%.txt$"), buf:text())
+                "#,
+            )
+            .unwrap();
+        drop(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn path_source_extends_over_a_dot_basename() {
+        // "{dir}/.gi" — the engine prefix is "gi"; the source's
+        // `replace_before` covers the dot, so accept produces
+        // "{dir}/.gitignore" (typing the dot also reveals hidden entries).
+        let (runtime, view, mut dispatcher, dir) = path_fixture("", "/.gi");
+        runtime
+            .exec(
+                "iota.command.define('t-trig', function() ok = iota.completion.trigger(view) end)",
+            )
+            .unwrap();
+        dispatcher.dispatch(runtime.lua(), "t-trig").unwrap();
+        dispatcher.drain_spawns(runtime.lua());
+        pump_all(&runtime, &mut dispatcher).await;
+        let labels = panel_labels(runtime.lua(), view);
+        assert!(
+            labels.iter().any(|l| l.contains(".gitignore")),
+            "{labels:?}"
+        );
+        runtime
+            .exec(
+                r#"
+                iota.completion.select(view, 1)
+                assert(iota.completion.accept(view))
+                assert(buf:text():match("/%.gitignore$"), buf:text())
+                "#,
+            )
+            .unwrap();
+        drop(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_mid_list_park_leaves_nothing_behind() {
+        let (runtime, view, mut dispatcher, dir) = path_fixture("see ", "/al");
+        runtime
+            .exec("iota.command.define('t-trig', function() iota.completion.trigger(view) end)")
+            .unwrap();
+        dispatcher.dispatch(runtime.lua(), "t-trig").unwrap();
+        dispatcher.drain_spawns(runtime.lua());
+        assert_eq!(dispatcher.parked_count(), 1);
+        // The C-g sweep, mid-park: the trampoline dies, the staged listing
+        // sweeps, a late stash is dropped (AL2-7) — and the session keeps
+        // its synchronous half only.
+        dispatcher.cancel_all();
+        Dispatcher::clear_spawns(runtime.lua());
+        crate::io_effects::clear(runtime.lua());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = dispatcher
+            .pump_blocking(runtime.lua(), Duration::from_millis(20))
+            .unwrap();
+        let labels = panel_labels(runtime.lua(), view);
+        assert!(
+            !labels.iter().any(|l| l.contains("alpha.txt")),
+            "{labels:?}"
+        );
+        drop(dir);
     }
 
     #[tokio::test]

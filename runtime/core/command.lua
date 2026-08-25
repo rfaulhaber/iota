@@ -105,6 +105,28 @@ function iota.io.save(view, path)
   return view:commit_save(token)
 end
 
+-- List a directory's entries as `{ { name, dir } … }`, sorted by name — the
+-- completion path source's backing (docs/completion.org §6, CS-4). Relative
+-- paths resolve like `:e` does (against the server's working directory).
+-- Parks on the listing; returns `nil, { code, message }` on failure or when
+-- the staged result was swept (C-g) before the resume consumed it.
+function iota.io.list_dir(path)
+  assert(type(path) == "string", "iota.io.list_dir: path must be a string")
+  if iota.io.__stage_list == nil then
+    return nil, { code = "unavailable", message = "io unavailable" }
+  end
+  local token = iota.io.__stage_list(path)
+  local ok, why = coroutine.yield({ __effect = "io", token = token })
+  if not ok then
+    return nil, { code = "io_list", message = why }
+  end
+  local entries = iota.io.__take_list(token)
+  if entries == nil then
+    return nil, { code = "io_list", message = "listing was cancelled" }
+  end
+  return entries
+end
+
 -- Load `path` into `view`'s buffer wholesale. `path` must be resolved by the
 -- caller (the `edit` command owns the bare-`:e` prompt fallback, not this shim).
 -- Returns the open status or `nil, { code, message }` on a read failure.
