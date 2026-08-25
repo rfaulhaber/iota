@@ -664,8 +664,13 @@ impl ServeLoop {
         lsp::note_edits(self.runtime.lua());
         // The completion-session sweep (docs/completion.org CP-3): re-derive
         // each live session's prefix and liveness. One map check when no
-        // session is open.
-        completion::sweep(self.runtime.lua());
+        // session is open. The owner's focused view is the acting view — the
+        // only one the CP-5 auto-trigger consult may fire for.
+        let acting = owner
+            .and_then(|id| self.sessions.get(&id))
+            .and_then(|session| session.conn.focused_core())
+            .map(|(_, core)| core);
+        completion::sweep(self.runtime.lua(), acting);
         for id in self.dispatcher.take_newly_demoted() {
             if let Some(owner) = owner {
                 self.command_owners.insert(id, owner);

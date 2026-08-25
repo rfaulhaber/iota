@@ -3,33 +3,45 @@
 //! A session is per-view state anchored by a mark at the prefix start (CP-3):
 //! the prefix is re-read as `anchor..primary-head` text on every post-segment
 //! sweep, so candidates gathered before an edit re-filter against the current
-//! prefix instead of going stale. Candidates live Rust-side and cross to Lua
-//! only at policy moments (CP-4) — the popup-open keystroke path never enters
-//! Lua.
+//! prefix instead of going stale. Candidates live in the Rust-side
+//! [`CandidateStore`] (CP-4) and cross to Lua only at policy moments — the
+//! popup-open keystroke path never enters Lua.
 //!
-//! CS-1 scope: the session state machine, naive prefix filtering (the CS-2
-//! candidate engine replaces it), and panel data for the render pass (CP-1).
+//! CS-2 scope: the store-backed engine (fuzzy rank, match-position
+//! highlighting, kind/detail columns, the `(clipped)` footer), panel geometry
+//! from the `completion.max_*` settings snapshotted at open, the
+//! state-transition death condition, and the auto-trigger consult (CP-5) —
+//! gated on an engine-cached flag so an unconfigured editor's sweep stays one
+//! map check and one bool.
+//!
 //! The panel epoch is the `diag_epoch` shape, view-scoped: bumped on every
 //! visible change — including close, so a connection's `RenderState` notices
 //! a panel it must erase.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use iota_core::buffer::BufferId;
+use iota_core::completion::{Candidate, CandidateStore};
 use iota_core::editor::Editor;
 use iota_core::mark::{Bias, MarkId};
 use iota_core::view::ViewId;
-use mlua::{Lua, Table, UserDataRef};
+use mlua::{Function, Lua, Table, UserDataRef};
 
 use crate::view::ViewHandle;
 
-/// Page geometry until CS-2 lands `completion.max_height` / `max_width` as
-/// settings (CP-5).
-const PANEL_MAX_HEIGHT: usize = 10;
-const PANEL_MAX_WIDTH: usize = 60;
+/// Engine fallbacks when `__open` receives no geometry — the same numbers as
+/// the `completion.max_height` / `completion.max_width` setting defaults.
+const DEFAULT_PANEL_HEIGHT: usize = 10;
+const DEFAULT_PANEL_WIDTH: usize = 60;
 
-struct Candidate {
-    label: String,
+/// Interned style ids for the panel's paint groups, resolved once at open
+/// (the diagnostics-publish shape).
+struct PanelStyles {
+    label: u32,
+    selected: u32,
+    matched: u32,
+    kind: u32,
+    detail: u32,
 }
 
 struct Session {
@@ -37,18 +49,20 @@ struct Session {
     /// Prefix start. Left gravity: text typed at an empty prefix lands after
     /// the mark, growing the prefix.
     anchor: MarkId,
-    items: Vec<Candidate>,
-    /// Indices into `items` after the prefix filter, in rank order (CS-1:
-    /// source order).
-    filtered: Vec<usize>,
-    /// `None` = browsing not started (CP-6: `<cr>` falls through to newline
-    /// until a row is explicitly selected).
+    store: CandidateStore,
+    /// Index into the store's ranked view. `None` = browsing not started
+    /// (CP-6: `<cr>` falls through to newline until a row is explicitly
+    /// selected).
     selected: Option<usize>,
     last_prefix: String,
-    /// Interned style ids, resolved once at open (the diagnostics-publish
-    /// shape): rows, and the selected row.
-    style_label: u32,
-    style_selected: u32,
+    /// The view's editing state at open: a transition kills the session
+    /// (CP-3 — leaving insert means the user stopped completing).
+    state_name: String,
+    /// Panel geometry, snapshotted from the `completion.max_*` settings at
+    /// open; a mid-session settings change applies from the next session.
+    max_height: usize,
+    max_width: usize,
+    styles: PanelStyles,
 }
 
 #[derive(Default)]
@@ -56,6 +70,18 @@ struct CompletionState {
     sessions: HashMap<ViewId, Session>,
     /// Per-view panel epoch. Survives its session so the close repaints.
     epochs: HashMap<ViewId, u64>,
+    /// Whether `completion.auto` is enabled at *any* settings scope — the
+    /// Lua-maintained cache (`__set_auto`) that keeps the per-keystroke auto
+    /// gate out of Lua. A coarse superset: the consult re-resolves the
+    /// setting at the acting buffer.
+    auto_enabled: bool,
+    /// Last observed `(buffer, version, len)` per view, tracked only while
+    /// auto is enabled: "this segment self-inserted" is approximated as the
+    /// version advancing while the text grew.
+    auto_seen: HashMap<ViewId, (BufferId, u64, usize)>,
+    /// Views whose session was explicitly closed this segment (accept,
+    /// dismiss): the closing edit must not instantly re-open the menu.
+    auto_suppressed: HashSet<ViewId>,
 }
 
 fn with_state<R>(lua: &Lua, f: impl FnOnce(&mut CompletionState) -> R) -> R {
@@ -70,6 +96,10 @@ fn with_state<R>(lua: &Lua, f: impl FnOnce(&mut CompletionState) -> R) -> R {
 
 fn bump_epoch(state: &mut CompletionState, view: ViewId) {
     *state.epochs.entry(view).or_insert(0) += 1;
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 /// The view's panel epoch, compared by `RenderState`s to notice a panel
@@ -98,15 +128,89 @@ pub struct PanelData {
     pub selected: Option<u32>,
 }
 
+/// Append `text` to the row within the char budget, merging into the
+/// previous span when the style repeats.
+fn push_span(spans: &mut Vec<(String, u32)>, text: &str, style: u32, budget: &mut usize) {
+    if *budget == 0 || text.is_empty() {
+        return;
+    }
+    let clipped: String = text.chars().take(*budget).collect();
+    *budget -= clipped.chars().count();
+    match spans.last_mut() {
+        Some((last, last_style)) if *last_style == style => last.push_str(&clipped),
+        _ => spans.push((clipped, style)),
+    }
+}
+
+/// One panel row: the label with matched characters styled apart (the bold
+/// run), then the kind and detail columns when the candidate carries them.
+/// A selected row is painted whole in the selection style — the baked
+/// highlight (CP-1), with `PanelData::selected` for clients that can do
+/// better.
+fn build_row(
+    candidate: &Candidate,
+    positions: &[u32],
+    selected: bool,
+    styles: &PanelStyles,
+    max_width: usize,
+) -> Vec<(String, u32)> {
+    let (label_style, matched_style, kind_style, detail_style) = if selected {
+        (
+            styles.selected,
+            styles.selected,
+            styles.selected,
+            styles.selected,
+        )
+    } else {
+        (styles.label, styles.matched, styles.kind, styles.detail)
+    };
+    let mut spans = Vec::new();
+    let mut budget = max_width;
+    let mut run = String::new();
+    let mut run_matched = false;
+    for (i, c) in candidate.label.chars().enumerate() {
+        let matched = positions.binary_search(&(i as u32)).is_ok();
+        if matched != run_matched && !run.is_empty() {
+            let style = if run_matched {
+                matched_style
+            } else {
+                label_style
+            };
+            push_span(&mut spans, &run, style, &mut budget);
+            run.clear();
+        }
+        run_matched = matched;
+        run.push(c);
+    }
+    if !run.is_empty() {
+        let style = if run_matched {
+            matched_style
+        } else {
+            label_style
+        };
+        push_span(&mut spans, &run, style, &mut budget);
+    }
+    if let Some(kind) = &candidate.kind {
+        push_span(&mut spans, &format!(" {kind}"), kind_style, &mut budget);
+    }
+    if let Some(detail) = &candidate.detail {
+        push_span(&mut spans, &format!(" {detail}"), detail_style, &mut budget);
+    }
+    spans
+}
+
 /// Build `view`'s panel, or `None` when no session is open or the filter
 /// currently matches nothing (§9: zero candidates close the panel while the
 /// session stays alive). The selection is scrolled into the page and styled
 /// in; `selected` is page-relative for clients that can do better than the
-/// baked highlight.
+/// baked highlight. Takes the state borrow mutably because match positions
+/// for the visible rows are extracted on demand (the CP-4 split: score per
+/// keystroke, indices per repaint).
 pub fn panel(lua: &Lua, view: ViewId) -> Option<PanelData> {
-    let state = lua.app_data_ref::<CompletionState>()?;
-    let session = state.sessions.get(&view)?;
-    if session.filtered.is_empty() {
+    let mut state = lua.app_data_mut::<CompletionState>()?;
+    let session = state.sessions.get_mut(&view)?;
+    let total = session.store.ranked().len();
+    if total == 0 {
         return None;
     }
     let (anchor_line, anchor_col) = {
@@ -122,31 +226,40 @@ pub fn panel(lua: &Lua, view: ViewId) -> Option<PanelData> {
 
     // Scroll the selection into the page window server-side (CP-1: the
     // client does placement only, never menu scrolling).
-    let total = session.filtered.len();
-    let height = PANEL_MAX_HEIGHT.min(total);
+    let height = session.max_height.min(total);
     let page_start = match session.selected {
         Some(selected) if selected >= height => selected + 1 - height,
         _ => 0,
     }
     .min(total - height);
-    let rows = session.filtered[page_start..page_start + height]
+    let page: Vec<(usize, bool)> = session.store.ranked()[page_start..page_start + height]
         .iter()
         .enumerate()
-        .map(|(row, &item)| {
-            let selected = session.selected == Some(page_start + row);
-            let label: String = session.items[item]
-                .label
-                .chars()
-                .take(PANEL_MAX_WIDTH)
-                .collect();
-            let style = if selected {
-                session.style_selected
-            } else {
-                session.style_label
-            };
-            vec![(label, style)]
-        })
+        .map(|(row, entry)| (entry.item, session.selected == Some(page_start + row)))
         .collect();
+    let mut rows = Vec::with_capacity(height + 1);
+    for (item, selected) in page {
+        // The baked highlight replaces the bold run on the selected row, so
+        // its positions are never needed.
+        let positions = if selected {
+            Vec::new()
+        } else {
+            session.store.match_positions(item)
+        };
+        let candidate = session.store.candidate(item)?;
+        rows.push(build_row(
+            candidate,
+            &positions,
+            selected,
+            &session.styles,
+            session.max_width,
+        ));
+    }
+    if session.store.clipped() {
+        // §9 cap overflow: the footer says so — a silently partial menu
+        // would be a lie (the DIAGNOSTIC_CAP convention).
+        rows.push(vec![("(clipped)".to_owned(), session.styles.detail)]);
+    }
     Some(PanelData {
         anchor_line,
         anchor_col,
@@ -167,82 +280,166 @@ enum Verdict {
     Unchanged,
 }
 
+/// One live session's identity, snapshotted out of the state borrow so the
+/// verdict pass can hold the editor instead.
+struct SessionProbe {
+    view: ViewId,
+    buffer: BufferId,
+    anchor: MarkId,
+    last_prefix: String,
+    state_name: String,
+}
+
 /// The session-liveness sweep (CP-3), run at the end of every attributed
-/// segment beside `lsp::note_edits`. With no session it is one map check —
-/// the entire keystroke cost of an unused completion framework.
+/// segment beside `lsp::note_edits`. `acting` is the view the segment's
+/// input went to, when the server knows one — the only view the CP-5 auto
+/// consult may fire for. With no session and auto off this is one map check
+/// and one bool — the entire keystroke cost of an unused completion
+/// framework.
 ///
 /// A session dies when its anchor mark vanished, the caret left the anchor's
-/// line or moved before the anchor, or the anchor..head text stopped being a
-/// word prefix (a motion, a deletion past the anchor, an edit through the
-/// span). Otherwise a changed prefix re-filters and resets the selection.
-pub fn sweep(lua: &Lua) {
-    let snapshot: Vec<(ViewId, BufferId, MarkId, String)> = {
+/// line or moved before the anchor, the view's editing state changed, or the
+/// anchor..head text stopped being a word prefix (a motion, a deletion past
+/// the anchor, an edit through the span). Otherwise a changed prefix
+/// re-filters and resets the selection.
+pub fn sweep(lua: &Lua, acting: Option<ViewId>) {
+    let (probes, auto_enabled) = {
         let Some(state) = lua.app_data_ref::<CompletionState>() else {
             return;
         };
-        if state.sessions.is_empty() {
+        if state.sessions.is_empty() && !state.auto_enabled {
             return;
         }
-        state
+        let probes: Vec<SessionProbe> = state
             .sessions
             .iter()
-            .map(|(&view, s)| (view, s.buffer, s.anchor, s.last_prefix.clone()))
-            .collect()
+            .map(|(&view, s)| SessionProbe {
+                view,
+                buffer: s.buffer,
+                anchor: s.anchor,
+                last_prefix: s.last_prefix.clone(),
+                state_name: s.state_name.clone(),
+            })
+            .collect();
+        (probes, state.auto_enabled)
     };
 
-    let mut verdicts: Vec<(ViewId, Verdict)> = Vec::with_capacity(snapshot.len());
-    {
-        let Some(mut editor) = lua.app_data_mut::<Editor>() else {
-            return;
-        };
-        for (view_id, buffer_id, anchor, last_prefix) in snapshot {
-            let verdict = session_verdict(&editor, view_id, buffer_id, anchor, &last_prefix);
-            if matches!(verdict, Verdict::Close)
-                && let Some(buffer) = editor.buffer_mut(buffer_id)
-            {
-                buffer.remove_mark(anchor);
-            }
-            verdicts.push((view_id, verdict));
-        }
-    }
-
-    with_state(lua, |state| {
-        for (view, verdict) in verdicts {
-            match verdict {
-                Verdict::Unchanged => {}
-                Verdict::Close => {
-                    state.sessions.remove(&view);
-                    bump_epoch(state, view);
+    if !probes.is_empty() {
+        let mut verdicts: Vec<(ViewId, Verdict)> = Vec::with_capacity(probes.len());
+        {
+            let Some(mut editor) = lua.app_data_mut::<Editor>() else {
+                return;
+            };
+            for probe in probes {
+                let verdict = session_verdict(&editor, &probe);
+                if matches!(verdict, Verdict::Close)
+                    && let Some(buffer) = editor.buffer_mut(probe.buffer)
+                {
+                    buffer.remove_mark(probe.anchor);
                 }
-                Verdict::Refilter(prefix) => {
-                    if let Some(session) = state.sessions.get_mut(&view) {
-                        refilter(session, &prefix);
+                verdicts.push((probe.view, verdict));
+            }
+        }
+
+        with_state(lua, |state| {
+            for (view, verdict) in verdicts {
+                match verdict {
+                    Verdict::Unchanged => {}
+                    Verdict::Close => {
+                        state.sessions.remove(&view);
                         bump_epoch(state, view);
+                    }
+                    Verdict::Refilter(prefix) => {
+                        if let Some(session) = state.sessions.get_mut(&view) {
+                            refilter(session, &prefix);
+                            bump_epoch(state, view);
+                        }
                     }
                 }
             }
-        }
-    });
+        });
+    }
+
+    // The auto-trigger consult (CP-5): at most one bounded policy call into
+    // Lua, only for the acting view, only on a segment that grew its buffer.
+    if auto_enabled
+        && let Some(view_id) = acting
+        && auto_should_consult(lua, view_id)
+    {
+        auto_consult(lua, view_id);
+    }
 }
 
-fn session_verdict(
-    editor: &Editor,
-    view_id: ViewId,
-    buffer_id: BufferId,
-    anchor: MarkId,
-    last_prefix: &str,
-) -> Verdict {
-    let Some(view) = editor.view(view_id) else {
+/// The Lua-free half of the CP-5 auto gate: track the acting view's buffer
+/// `(identity, version, len)` and report whether this segment looks like
+/// self-insertion — the version advanced while the text grew — on a view
+/// with no session and no explicit close this segment. The first observation
+/// of a view is baseline only, so enabling auto mid-flight never fires on a
+/// stale delta.
+fn auto_should_consult(lua: &Lua, view_id: ViewId) -> bool {
+    let now = {
+        let Some(editor) = lua.app_data_ref::<Editor>() else {
+            return false;
+        };
+        editor.view(view_id).and_then(|view| {
+            let buffer_id = view.buffer_id();
+            editor
+                .buffer(buffer_id)
+                .map(|buffer| (buffer_id, buffer.version(), buffer.len_bytes()))
+        })
+    };
+    with_state(lua, |state| {
+        let suppressed = state.auto_suppressed.remove(&view_id);
+        let Some(now) = now else {
+            state.auto_seen.remove(&view_id);
+            return false;
+        };
+        let before = state.auto_seen.insert(view_id, now);
+        if suppressed || state.sessions.contains_key(&view_id) {
+            return false;
+        }
+        matches!(
+            before,
+            Some((buffer, version, len))
+                if buffer == now.0 && version != now.1 && len < now.2
+        )
+    })
+}
+
+/// The bounded policy call (CP-5): `iota.completion.__auto_consult` resolves
+/// `completion.auto` / `auto_min_chars` / source trigger characters at the
+/// acting buffer and calls `trigger` when they say so. Error-isolated like a
+/// hook (E-1); absent policy (a bare runtime) is a no-op.
+fn auto_consult(lua: &Lua, view_id: ViewId) {
+    let func = lua
+        .globals()
+        .get::<Table>("iota")
+        .and_then(|iota| iota.get::<Table>("completion"))
+        .and_then(|completion| completion.get::<Function>("__auto_consult"));
+    if let Ok(func) = func
+        && let Err(err) = func.call::<()>(ViewHandle::new(view_id))
+    {
+        log::warn!("completion: auto consult failed: {err}");
+    }
+}
+
+fn session_verdict(editor: &Editor, probe: &SessionProbe) -> Verdict {
+    let Some(view) = editor.view(probe.view) else {
         return Verdict::Close;
     };
     // `:e` swaps the view's buffer wholesale; the session dies with the old one.
-    if view.buffer_id() != buffer_id {
+    if view.buffer_id() != probe.buffer {
         return Verdict::Close;
     }
-    let Some(buffer) = editor.buffer(buffer_id) else {
+    // A state transition means the user left the editing posture the session
+    // opened in (CP-3) — modal packages exit insert, the session follows.
+    if view.state() != probe.state_name {
+        return Verdict::Close;
+    }
+    let Some(buffer) = editor.buffer(probe.buffer) else {
         return Verdict::Close;
     };
-    let Some(anchor_offset) = buffer.mark_offset(anchor) else {
+    let Some(anchor_offset) = buffer.mark_offset(probe.anchor) else {
         return Verdict::Close;
     };
     let Some(head) = view.primary().head_offset(buffer) else {
@@ -263,41 +460,35 @@ fn session_verdict(
     let Ok(prefix) = buffer.slice(anchor_offset, head) else {
         return Verdict::Close;
     };
-    if !prefix.chars().all(|c| c.is_alphanumeric() || c == '_') {
+    if !prefix.chars().all(is_word_char) {
         return Verdict::Close;
     }
-    if prefix == last_prefix {
+    if prefix == probe.last_prefix {
         Verdict::Unchanged
     } else {
-        Verdict::Refilter(prefix.to_string())
+        Verdict::Refilter(prefix)
     }
 }
 
-/// The CS-1 filter: plain prefix match, source order preserved. Selection
+/// Re-rank against the moved prefix (the engine loop, CP-4). Selection
 /// resets — the rows under it changed identity.
 fn refilter(session: &mut Session, prefix: &str) {
-    session.filtered = session
-        .items
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.label.starts_with(prefix))
-        .map(|(i, _)| i)
-        .collect();
+    session.store.set_query(prefix);
     session.selected = None;
-    session.last_prefix = prefix.to_owned();
+    prefix.clone_into(&mut session.last_prefix);
 }
 
 // ── Session operations (the Lua-facing privates) ─────────────────────
 
 /// Free the replaced session's anchor and mint the new one, reading the
-/// prefix under the same borrow. `None` on any failure (dead view, offset
-/// past the head, out-of-bounds anchor).
+/// prefix and the view's editing state under the same borrow. `None` on any
+/// failure (dead view, offset past the head, out-of-bounds anchor).
 fn mint(
     editor: &mut Editor,
     view_id: ViewId,
     anchor_offset: usize,
     old: Option<&Session>,
-) -> Option<(BufferId, MarkId, String)> {
+) -> Option<(BufferId, MarkId, String, String)> {
     if let Some(old) = old
         && let Some(buffer) = editor.buffer_mut(old.buffer)
     {
@@ -305,6 +496,7 @@ fn mint(
     }
     let view = editor.view(view_id)?;
     let buffer_id = view.buffer_id();
+    let state_name = view.state().to_owned();
     let head = {
         let buffer = editor.buffer(buffer_id)?;
         view.primary().head_offset(buffer)?
@@ -313,20 +505,39 @@ fn mint(
         return None;
     }
     let buffer = editor.buffer_mut(buffer_id)?;
-    let prefix = buffer.slice(anchor_offset, head).ok()?.to_string();
+    let prefix = buffer.slice(anchor_offset, head).ok()?;
     let anchor = buffer.create_mark(anchor_offset, Bias::Before).ok()?;
-    Some((buffer_id, anchor, prefix))
+    Some((buffer_id, anchor, prefix, state_name))
 }
 
-fn open(lua: &Lua, view_id: ViewId, anchor_offset: usize, items: Vec<Candidate>) -> bool {
+/// Panel geometry as `__open` received it (from the `completion.max_*`
+/// settings, resolved by the Lua trigger policy at the acting buffer).
+struct Geometry {
+    max_height: usize,
+    max_width: usize,
+}
+
+fn open(
+    lua: &Lua,
+    view_id: ViewId,
+    anchor_offset: usize,
+    items: Vec<Candidate>,
+    geometry: Geometry,
+) -> bool {
     // Theme policy is arbitrary Lua and must not observe a held borrow:
     // resolve styles before touching editor or state.
-    let style_label = crate::highlight::style_for_group(lua, "completion.label")
-        .unwrap_or(None)
-        .unwrap_or(0);
-    let style_selected = crate::highlight::style_for_group(lua, "completion.selected")
-        .unwrap_or(None)
-        .unwrap_or(0);
+    let style = |group: &str| {
+        crate::highlight::style_for_group(lua, group)
+            .unwrap_or(None)
+            .unwrap_or(0)
+    };
+    let styles = PanelStyles {
+        label: style("completion.label"),
+        selected: style("completion.selected"),
+        matched: style("completion.matched"),
+        kind: style("completion.kind"),
+        detail: style("completion.detail"),
+    };
 
     // At most one session per view (CP-3): a re-trigger replaces, freeing the
     // old anchor before minting the new one.
@@ -337,19 +548,21 @@ fn open(lua: &Lua, view_id: ViewId, anchor_offset: usize, items: Vec<Candidate>)
         .app_data_mut::<Editor>()
         .and_then(|mut editor| mint(&mut editor, view_id, anchor_offset, old.as_ref()));
 
-    let opened = minted.and_then(|(buffer_id, anchor, prefix)| {
+    let opened = minted.and_then(|(buffer_id, anchor, prefix, state_name)| {
         let mut session = Session {
             buffer: buffer_id,
             anchor,
-            items,
-            filtered: Vec::new(),
+            store: CandidateStore::new(),
             selected: None,
             last_prefix: String::new(),
-            style_label,
-            style_selected,
+            state_name,
+            max_height: geometry.max_height.max(1),
+            max_width: geometry.max_width.max(1),
+            styles,
         };
+        session.store.push_batch(items);
         refilter(&mut session, &prefix);
-        if session.filtered.is_empty() {
+        if session.store.ranked().is_empty() {
             // Nothing to show: free the mark and report failure rather than
             // opening an invisible session.
             if let Some(mut editor) = lua.app_data_mut::<Editor>()
@@ -378,7 +591,10 @@ fn open(lua: &Lua, view_id: ViewId, anchor_offset: usize, items: Vec<Candidate>)
 }
 
 fn close(lua: &Lua, view_id: ViewId) -> bool {
-    let Some(session) = with_state(lua, |state| state.sessions.remove(&view_id)) else {
+    let (removed, auto_enabled) = with_state(lua, |state| {
+        (state.sessions.remove(&view_id), state.auto_enabled)
+    });
+    let Some(session) = removed else {
         return false;
     };
     if let Some(mut editor) = lua.app_data_mut::<Editor>()
@@ -386,7 +602,14 @@ fn close(lua: &Lua, view_id: ViewId) -> bool {
     {
         buffer.remove_mark(session.anchor);
     }
-    with_state(lua, |state| bump_epoch(state, view_id));
+    with_state(lua, |state| {
+        bump_epoch(state, view_id);
+        if auto_enabled {
+            // An explicit close's own edit (accept's insertion) must not
+            // re-open the menu at this segment's sweep.
+            state.auto_suppressed.insert(view_id);
+        }
+    });
     true
 }
 
@@ -398,7 +621,7 @@ fn select(lua: &Lua, view_id: ViewId, delta: i64) -> bool {
         let Some(session) = state.sessions.get_mut(&view_id) else {
             return false;
         };
-        let len = session.filtered.len() as i64;
+        let len = session.store.ranked().len() as i64;
         if len == 0 {
             return false;
         }
@@ -416,6 +639,30 @@ fn select(lua: &Lua, view_id: ViewId, delta: i64) -> bool {
         bump_epoch(state, view_id);
         true
     })
+}
+
+fn candidate_from_value(value: mlua::Value) -> mlua::Result<Option<Candidate>> {
+    match value {
+        mlua::Value::String(label) => Ok(Some(Candidate {
+            label: label.to_string_lossy(),
+            ..Candidate::default()
+        })),
+        mlua::Value::Table(table) => {
+            let Some(label) = table.get::<Option<String>>("label")? else {
+                return Ok(None);
+            };
+            Ok(Some(Candidate {
+                label,
+                kind: table.get("kind")?,
+                detail: table.get("detail")?,
+                source: table.get("source")?,
+                sort_text: table.get("sort_text")?,
+                filter_text: table.get("filter_text")?,
+                priority: table.get::<Option<i64>>("priority")?.unwrap_or(0),
+            }))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn register_bindings_table(lua: &Lua) -> mlua::Result<Table> {
@@ -438,24 +685,36 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
     completion.set(
         "__open",
         lua.create_function(
-            |lua, (view, anchor_offset, items): (UserDataRef<ViewHandle>, usize, Table)| {
+            |lua,
+             (view, anchor_offset, items, opts): (
+                UserDataRef<ViewHandle>,
+                usize,
+                Table,
+                Option<Table>,
+            )| {
                 let view_id = view.view_id();
                 drop(view);
                 let mut candidates = Vec::new();
                 for entry in items.sequence_values::<mlua::Value>() {
-                    match entry? {
-                        mlua::Value::String(label) => candidates.push(Candidate {
-                            label: label.to_string_lossy(),
-                        }),
-                        mlua::Value::Table(table) => {
-                            if let Some(label) = table.get::<Option<String>>("label")? {
-                                candidates.push(Candidate { label });
-                            }
-                        }
-                        _ => {}
+                    if let Some(candidate) = candidate_from_value(entry?)? {
+                        candidates.push(candidate);
                     }
                 }
-                Ok(open(lua, view_id, anchor_offset, candidates))
+                let geometry = match &opts {
+                    Some(opts) => Geometry {
+                        max_height: opts
+                            .get::<Option<usize>>("max_height")?
+                            .unwrap_or(DEFAULT_PANEL_HEIGHT),
+                        max_width: opts
+                            .get::<Option<usize>>("max_width")?
+                            .unwrap_or(DEFAULT_PANEL_WIDTH),
+                    },
+                    None => Geometry {
+                        max_height: DEFAULT_PANEL_HEIGHT,
+                        max_width: DEFAULT_PANEL_WIDTH,
+                    },
+                };
+                Ok(open(lua, view_id, anchor_offset, candidates, geometry))
             },
         )?,
     )?;
@@ -496,6 +755,64 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
+    // The word-prefix boundary (CP-3's predicate, Unicode-correct): the byte
+    // offset where the prefix before the primary head starts. Replaces the
+    // CS-1 Lua byte-pattern scan, so the trigger anchors exactly where the
+    // sweep's liveness check expects.
+    completion.set(
+        "__prefix_start",
+        lua.create_function(|lua, view: UserDataRef<ViewHandle>| {
+            let view_id = view.view_id();
+            drop(view);
+            let Some(editor) = lua.app_data_ref::<Editor>() else {
+                return Ok(None);
+            };
+            let Some(view) = editor.view(view_id) else {
+                return Ok(None);
+            };
+            let Some(buffer) = editor.buffer(view.buffer_id()) else {
+                return Ok(None);
+            };
+            let Some(head) = view.primary().head_offset(buffer) else {
+                return Ok(None);
+            };
+            let Ok(line) = buffer.byte_to_line(head) else {
+                return Ok(None);
+            };
+            let Ok(line_start) = buffer.line_to_byte(line) else {
+                return Ok(None);
+            };
+            let Ok(before) = buffer.slice(line_start, head) else {
+                return Ok(None);
+            };
+            let mut start = head;
+            for c in before.chars().rev() {
+                if is_word_char(c) {
+                    start -= c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            Ok(Some(start))
+        })?,
+    )?;
+
+    // The auto-gate cache (CP-5): Lua policy pushes "is completion.auto
+    // enabled anywhere" down so the sweep's check never enters Lua.
+    completion.set(
+        "__set_auto",
+        lua.create_function(|lua, enabled: bool| {
+            with_state(lua, |state| {
+                state.auto_enabled = enabled;
+                if !enabled {
+                    state.auto_seen.clear();
+                    state.auto_suppressed.clear();
+                }
+            });
+            Ok(())
+        })?,
+    )?;
+
     // The accept handoff (CP-7): the selected label plus the current prefix,
     // read through the anchor mark so it is current by construction. The
     // edit itself is Lua policy (`iota.completion.accept`).
@@ -514,14 +831,13 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                 let Some(selected) = session.selected else {
                     return Ok(mlua::Value::Nil);
                 };
-                let Some(&item) = session.filtered.get(selected) else {
+                let Some(entry) = session.store.ranked().get(selected) else {
                     return Ok(mlua::Value::Nil);
                 };
-                (
-                    session.items[item].label.clone(),
-                    session.buffer,
-                    session.anchor,
-                )
+                let Some(candidate) = session.store.candidate(entry.item) else {
+                    return Ok(mlua::Value::Nil);
+                };
+                (candidate.label.clone(), session.buffer, session.anchor)
             };
             let prefix = {
                 let Some(editor) = lua.app_data_ref::<Editor>() else {
@@ -543,7 +859,7 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                     return Ok(mlua::Value::Nil);
                 }
                 match buffer.slice(anchor_offset, head) {
-                    Ok(text) => text.to_string(),
+                    Ok(text) => text,
                     Err(_) => return Ok(mlua::Value::Nil),
                 }
             };
@@ -669,7 +985,7 @@ mod tests {
         // Typing narrows the prefix; the selection resets — the rows under it
         // changed identity (CP-3).
         runtime.exec("view:insert('l')").unwrap();
-        sweep(runtime.lua());
+        sweep(runtime.lua(), None);
         assert_eq!(panel_labels(runtime.lua(), view), ["hello", "help"]);
         runtime
             .exec("assert(iota.completion.selected(view) == nil)")
@@ -678,7 +994,7 @@ mod tests {
         // A prefix matching nothing closes the panel but not the session
         // (§9: typing more may match again).
         runtime.exec("view:insert('q')").unwrap();
-        sweep(runtime.lua());
+        sweep(runtime.lua(), None);
         assert!(panel(runtime.lua(), view).is_none());
         runtime
             .exec("assert(iota.completion.active(view))")
@@ -686,12 +1002,12 @@ mod tests {
 
         // Deleting back re-derives the prefix through the anchor mark.
         runtime.exec("view:delete_backward()").unwrap();
-        sweep(runtime.lua());
+        sweep(runtime.lua(), None);
         assert_eq!(panel_labels(runtime.lua(), view), ["hello", "help"]);
 
         // The caret leaving the anchor..head span kills the session.
         runtime.exec("view:move('line_start')").unwrap();
-        sweep(runtime.lua());
+        sweep(runtime.lua(), None);
         runtime
             .exec("assert(not iota.completion.active(view))")
             .unwrap();
@@ -702,7 +1018,7 @@ mod tests {
     async fn sweep_costs_one_map_check_without_a_session() {
         let (runtime, _, view) = setup("hello he");
         // No session: the sweep must not conjure state or bump epochs.
-        sweep(runtime.lua());
+        sweep(runtime.lua(), None);
         assert_eq!(epoch(runtime.lua(), view), 0);
     }
 
@@ -785,5 +1101,281 @@ mod tests {
         // Session marks are freed on replace and close alike.
         let editor = runtime.lua().app_data_ref::<Editor>().unwrap();
         assert_eq!(editor.buffer(id).unwrap().mark_count(), marks_before);
+    }
+
+    // ── CS-2: the candidate engine ───────────────────────────────────
+
+    #[tokio::test]
+    async fn fuzzy_matching_ranks_tighter_matches_first() {
+        // "spl" is not a prefix of either word: CS-1's starts_with would show
+        // nothing. The engine matches both and ranks the tighter run first.
+        let (runtime, _, view) = setup("spawn_local split spl");
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        runtime
+            .exec("assert(iota.completion.trigger(view))")
+            .unwrap();
+        assert_eq!(panel_labels(runtime.lua(), view), ["split", "spawn_local"]);
+    }
+
+    #[tokio::test]
+    async fn state_transition_kills_the_session() {
+        let (runtime, _, view) = setup("hello help he");
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        runtime
+            .exec("assert(iota.completion.trigger(view))")
+            .unwrap();
+        // Leaving the editing state the session opened in (insert → normal,
+        // the modal-package escape) is a CP-3 death condition.
+        runtime.exec("view:set_state('normal')").unwrap();
+        sweep(runtime.lua(), None);
+        runtime
+            .exec("assert(not iota.completion.active(view))")
+            .unwrap();
+        assert!(panel(runtime.lua(), view).is_none());
+    }
+
+    #[tokio::test]
+    async fn rich_candidates_rank_by_priority_and_sort_text_with_columns() {
+        let (runtime, _, view) = setup("zz ");
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        // Empty prefix (caret after a space): legal per §9, sources decide.
+        runtime
+            .exec(
+                r#"
+                iota.completion.register{
+                  name = "test-rich",
+                  priority = 5,
+                  complete = function(ctx)
+                    return {
+                      { label = "task_two", kind = "fn", detail = "a detail" },
+                      { label = "task_one", sort_text = "0" },
+                    }
+                  end,
+                }
+                assert(iota.completion.trigger(view))
+                "#,
+            )
+            .unwrap();
+        // Equal scores (empty query), equal priority: sort_text "0" beats the
+        // label fallback "task_two".
+        assert_eq!(
+            panel_labels(runtime.lua(), view),
+            ["task_one", "task_two fn a detail"]
+        );
+        // The columns are separate spans in their own styles.
+        let data = panel(runtime.lua(), view).unwrap();
+        let row = &data.rows[1];
+        assert_eq!(row.len(), 3, "{row:?}");
+        assert_eq!(row[0].0, "task_two");
+        assert_eq!(row[1].0, " fn");
+        assert_eq!(row[2].0, " a detail");
+        assert_ne!(row[0].1, row[1].1);
+        assert_ne!(row[1].1, row[2].1);
+    }
+
+    #[tokio::test]
+    async fn panel_bolds_matched_characters() {
+        let (runtime, _, view) = setup("foo_bar fb");
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        runtime
+            .exec("assert(iota.completion.trigger(view))")
+            .unwrap();
+        let data = panel(runtime.lua(), view).unwrap();
+        let row = &data.rows[0];
+        let texts: Vec<&str> = row.iter().map(|(text, _)| text.as_str()).collect();
+        assert_eq!(texts, ["f", "oo_", "b", "ar"]);
+        // Matched runs share one style, unmatched runs another.
+        assert_eq!(row[0].1, row[2].1);
+        assert_eq!(row[1].1, row[3].1);
+        assert_ne!(row[0].1, row[1].1);
+    }
+
+    #[tokio::test]
+    async fn panel_geometry_follows_the_settings() {
+        let (runtime, _, view) = setup("alpha1 alpha2 alpha3 alpha4 al");
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        runtime
+            .exec(
+                r#"
+                iota.settings.set("completion.max_height", 2)
+                iota.settings.set("completion.max_width", 5)
+                assert(iota.completion.trigger(view))
+                "#,
+            )
+            .unwrap();
+        // Two rows despite four matches; labels clipped at five cells.
+        assert_eq!(panel_labels(runtime.lua(), view), ["alpha", "alpha"]);
+        let data = panel(runtime.lua(), view).unwrap();
+        assert_eq!(data.rows.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cap_overflow_reports_a_clipped_footer() {
+        let (runtime, _, view) = setup("zz ");
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        runtime
+            .exec(
+                r#"
+                iota.completion.register{
+                  name = "test-flood",
+                  complete = function(ctx)
+                    local t = {}
+                    for i = 1, 10001 do t[i] = string.format("w%05d", i) end
+                    return t
+                  end,
+                }
+                assert(iota.completion.trigger(view))
+                "#,
+            )
+            .unwrap();
+        let labels = panel_labels(runtime.lua(), view);
+        // A full page plus the §9 footer.
+        assert_eq!(labels.len(), 11);
+        assert_eq!(labels.last().unwrap(), "(clipped)");
+    }
+
+    #[tokio::test]
+    async fn prefix_anchor_is_unicode_aware() {
+        let (runtime, _, view) = setup("h\u{e9}llo h\u{e9}");
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        runtime
+            .exec(
+                r#"
+                -- "hé" is three bytes; the anchor scan must not stop at the
+                -- multi-byte boundary the CS-1 byte patterns tripped on.
+                assert(iota.completion.__prefix_start(view) == buf:len_bytes() - 3)
+                iota.completion.register{
+                  name = "test-unicode",
+                  complete = function(ctx) return { "h\u{e9}llo" } end,
+                }
+                assert(iota.completion.trigger(view))
+                "#,
+            )
+            .unwrap();
+        assert_eq!(panel_labels(runtime.lua(), view), ["h\u{e9}llo"]);
+    }
+
+    // ── CS-2: the auto trigger (CP-5) ────────────────────────────────
+
+    #[tokio::test]
+    async fn auto_off_never_consults() {
+        let (runtime, _, view) = setup("hello help\n");
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        runtime.exec("view:insert('he')").unwrap();
+        sweep(runtime.lua(), Some(view));
+        runtime
+            .exec("assert(not iota.completion.active(view))")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn auto_trigger_opens_at_the_threshold() {
+        let (runtime, _, view) = setup("hello help\n");
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        runtime
+            .exec(r#"iota.settings.set("completion.auto", true)"#)
+            .unwrap();
+        // First auto-on sweep records a baseline only — enabling auto must
+        // not fire on a stale delta.
+        sweep(runtime.lua(), Some(view));
+        runtime
+            .exec("assert(not iota.completion.active(view))")
+            .unwrap();
+
+        // One word char: below auto_min_chars (2), the consult declines.
+        runtime.exec("view:insert('h')").unwrap();
+        sweep(runtime.lua(), Some(view));
+        runtime
+            .exec("assert(not iota.completion.active(view))")
+            .unwrap();
+
+        // The second char reaches the threshold: the session opens itself.
+        runtime.exec("view:insert('e')").unwrap();
+        sweep(runtime.lua(), Some(view));
+        runtime
+            .exec("assert(iota.completion.active(view))")
+            .unwrap();
+        assert_eq!(panel_labels(runtime.lua(), view), ["hello", "help"]);
+    }
+
+    #[tokio::test]
+    async fn accept_suppresses_the_auto_reopen() {
+        let (runtime, _, view) = setup("hello help he");
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        runtime
+            .exec(r#"iota.settings.set("completion.auto", true)"#)
+            .unwrap();
+        sweep(runtime.lua(), Some(view));
+        runtime
+            .exec(
+                r#"
+                assert(iota.completion.trigger(view))
+                iota.completion.select(view, 1)
+                assert(iota.completion.accept(view))
+                "#,
+            )
+            .unwrap();
+        // Accept's own insertion grew the buffer, but the explicit close
+        // suppresses this segment's consult: no instant re-open.
+        sweep(runtime.lua(), Some(view));
+        runtime
+            .exec("assert(not iota.completion.active(view))")
+            .unwrap();
+
+        // The suppression is one segment deep: typing afterwards auto-opens.
+        runtime.exec("view:insert(' he')").unwrap();
+        sweep(runtime.lua(), Some(view));
+        runtime
+            .exec("assert(iota.completion.active(view))")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn auto_trigger_chars_fire_on_an_empty_prefix() {
+        let (runtime, _, view) = setup("zz");
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        runtime
+            .exec(
+                r#"
+                iota.completion.register{
+                  name = "test-dot",
+                  trigger_chars = { "." },
+                  complete = function(ctx) return { "dotted_one" } end,
+                }
+                iota.settings.set("completion.auto", true)
+                "#,
+            )
+            .unwrap();
+        sweep(runtime.lua(), Some(view));
+        // A trigger character self-inserted with an empty prefix consults
+        // the sources even though the threshold path has nothing to measure.
+        runtime.exec("view:insert('.')").unwrap();
+        sweep(runtime.lua(), Some(view));
+        runtime
+            .exec("assert(iota.completion.active(view))")
+            .unwrap();
+        assert_eq!(panel_labels(runtime.lua(), view), ["dotted_one"]);
     }
 }

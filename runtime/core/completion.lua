@@ -11,6 +11,20 @@
 iota.completion = iota.completion or {}
 iota.completion.__sources = {}
 
+-- The CP-5 settings. All buffer-scopable through the ordinary hierarchy;
+-- the geometry pair is snapshotted per session at open, `path_hidden` is
+-- consumed by the CS-4 path source.
+iota.settings.define{ name = "completion.auto", type = "boolean", default = false,
+  doc = "Open the completion panel automatically while typing." }
+iota.settings.define{ name = "completion.auto_min_chars", type = "integer", default = 2,
+  doc = "Word-prefix length that arms the automatic trigger." }
+iota.settings.define{ name = "completion.max_height", type = "integer", default = 10,
+  doc = "Completion panel page height, in rows." }
+iota.settings.define{ name = "completion.max_width", type = "integer", default = 60,
+  doc = "Completion panel width cap, in cells." }
+iota.settings.define{ name = "completion.path_hidden", type = "boolean", default = false,
+  doc = "Offer dotfiles in path completion." }
+
 -- Register a completion source (CP-2, the docs/lsp.org §12 seam):
 --   `spec` = { name, trigger_chars?, languages?, sites?, priority?, complete }
 -- `complete(ctx)` receives `{ site, text, view, buffer }` where `text` is the
@@ -46,17 +60,6 @@ end
 
 function iota.completion.select(view, delta)
   return iota.completion.__select(view, delta)
-end
-
--- The word-prefix boundary: byte offset where the completion prefix starts,
--- scanning back over `[%w_]` from the primary head. ASCII word characters
--- only in CS-1 (Lua patterns are byte-based).
-local function prefix_start(buffer, head)
-  local line = buffer:byte_to_line(head)
-  local line_start = buffer:line_to_byte(line)
-  local before = buffer:slice(line_start, head)
-  local word = before:match("[%w_]*$") or ""
-  return head - #word
 end
 
 local function primary_head(view)
@@ -131,7 +134,12 @@ local function gather(ctx)
           iota.message("completion: " .. spec.name .. ": " .. tostring(err.message or err))
         end
       else
+        -- Stamp provenance for the engine's rank chain (CP-4): the source's
+        -- registration priority ties scores, its name travels for messages.
         for _, c in ipairs(candidates) do
+          if type(c) == "string" then c = { label = c } end
+          c.source = c.source or spec.name
+          c.priority = c.priority or spec.priority
           merged[#merged + 1] = c
         end
       end
@@ -142,12 +150,16 @@ end
 
 -- Manual entry (CP-5's always-available path; the `completion-trigger`
 -- command's body). Opens a session at the word boundary before the primary
--- head; a re-trigger on an open session replaces it (CP-3).
-function iota.completion.trigger(view)
+-- head (`__prefix_start`, the engine's Unicode-correct scan); a re-trigger
+-- on an open session replaces it (CP-3). `opts.quiet` suppresses the "No
+-- completion" report — the auto path must not narrate every keystroke.
+function iota.completion.trigger(view, opts)
+  opts = opts or {}
   local buffer = view:buffer()
   local head = primary_head(view)
   if head == nil then return false end
-  local anchor = prefix_start(buffer, head)
+  local anchor = iota.completion.__prefix_start(view)
+  if anchor == nil then return false end
   local ctx = {
     site = "buffer",
     text = buffer:slice(anchor, head),
@@ -156,16 +168,79 @@ function iota.completion.trigger(view)
   }
   local candidates = gather(ctx)
   if #candidates == 0 then
-    iota.message("No completion")
+    if not opts.quiet then iota.message("No completion") end
     return false
   end
   ensure_mode(view, buffer)
-  local opened = iota.completion.__open(view, anchor, candidates)
-  if not opened then
+  local opened = iota.completion.__open(view, anchor, candidates, {
+    max_height = iota.settings.get("completion.max_height", { buffer = buffer }),
+    max_width = iota.settings.get("completion.max_width", { buffer = buffer }),
+  })
+  if not opened and not opts.quiet then
     iota.message("No completion")
   end
   return opened
 end
+
+-- ── The automatic trigger (CP-5) ─────────────────────────────────────
+
+-- The bounded policy consult: the engine sweep calls this at most once per
+-- edited segment, only while the auto cache says `completion.auto` is on
+-- somewhere and the acting view has no session. Here the setting resolves
+-- for real at the acting buffer, source trigger characters fire on an empty
+-- prefix, and the word-prefix threshold gates the rest.
+function iota.completion.__auto_consult(view)
+  local buffer = view:buffer()
+  if not iota.settings.get("completion.auto", { buffer = buffer }) then return end
+  local head = primary_head(view)
+  if head == nil or head == 0 then return end
+  local anchor = iota.completion.__prefix_start(view)
+  if anchor == nil then return end
+  local prefix = buffer:slice(anchor, head)
+  if #prefix > 0 then
+    local min = iota.settings.get("completion.auto_min_chars", { buffer = buffer })
+    if (utf8.len(prefix) or #prefix) >= min then
+      iota.completion.trigger(view, { quiet = true })
+    end
+    return
+  end
+  -- Empty prefix: does a registered source's trigger character end here?
+  -- (Only the auto path consults trigger_chars — CP-5.)
+  for _, spec in ipairs(iota.completion.__sources) do
+    for _, tc in ipairs(spec.trigger_chars or {}) do
+      if #tc > 0 and head >= #tc then
+        local ok, tail = pcall(buffer.slice, buffer, head - #tc, head)
+        if ok and tail == tc then
+          iota.completion.trigger(view, { quiet = true })
+          return
+        end
+      end
+    end
+  end
+end
+
+-- Whether `completion.auto` is enabled at any settings scope — the coarse
+-- flag pushed down to the engine so the no-auto sweep never enters Lua.
+-- Mode-carried values (`settings` tables in mode definitions) are scanned
+-- too, but only re-scanned when some `settings.set` touches the name; a
+-- mode defined afterward is picked up on the next such set.
+local function auto_enabled_anywhere()
+  if iota.settings.__global["completion.auto"] then return true end
+  if iota.settings.__workspace["completion.auto"] then return true end
+  for _, values in pairs(iota.settings.__buffer) do
+    if values["completion.auto"] then return true end
+  end
+  for _, spec in pairs(iota.mode.__defs) do
+    if spec.settings and spec.settings["completion.auto"] then return true end
+  end
+  return false
+end
+
+iota.hook.add("setting-changed", function(ev)
+  if ev.name == "completion.auto" then
+    iota.completion.__set_auto(auto_enabled_anywhere())
+  end
+end, { id = "completion.auto-cache" })
 
 -- Accept the selected row (CP-7, MC §9): the same literal text at every
 -- cursor as one reverse-positional batch under one undo node. A cursor whose

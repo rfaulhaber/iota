@@ -120,10 +120,11 @@ iota.syntax.theme = {
   ["diagnostic.hint"]    = { underline = "dotted", underline_color = "#5c6370" },
   -- Completion panel groups (docs/completion.org §4): resolved by name once
   -- per session open. Backgrounds, so panel rows read as a floating surface
-  -- over the buffer; the selected row inverts to the accent. `kind`/`detail`
-  -- are reserved for the CS-2 columns.
+  -- over the buffer; the selected row inverts to the accent, `matched` bolds
+  -- the fuzzy-matched characters, `kind`/`detail` paint the columns.
   ["completion.label"]    = { fg = "#abb2bf", bg = "#3e4452" },
   ["completion.selected"] = { fg = "#282c34", bg = "#61afef" },
+  ["completion.matched"]  = { fg = "#61afef", bg = "#3e4452", bold = true },
   ["completion.kind"]     = { fg = "#c678dd", bg = "#3e4452" },
   ["completion.detail"]   = { fg = "#5c6370", bg = "#3e4452" },
 }

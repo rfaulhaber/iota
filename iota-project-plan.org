@@ -1639,7 +1639,18 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     on it), the completion keymap layer, sync buffer-word source,
     literal multi-cursor accept. Scratch =:bench= p50 38 µs — the
     no-session sweep is free. As-builts and named gaps in
-    =docs/completion.org= §12. Next: CS-2 (candidate engine).
+    =docs/completion.org= §12. CS-2 landed 2026-08-25 — the
+    =nucleo-matcher= store in =iota-core/completion.rs= (CP-4 rank
+    chain, match-position bolding, kind/detail columns, the
+    =(clipped)= footer, =CANDIDATE_CAP= 10 000 provisional), the CP-5
+    settings incl. the auto trigger (engine-cached gate + one policy
+    consult; a new =setting-changed= hook feeds the cache), the
+    state-transition death, and the Unicode prefix anchor — two CS-1
+    gaps closed. No wire change; corpus stays at 37 pins. Bench
+    sample: 237 KB buffer, session re-ranking ~2.2 k candidates,
+    keystroke p50 283–314 µs vs 199 µs without (+~100 µs). Next: CS-3
+    (LSP source) and CS-4 (sites) — parallel-safe per the slice
+    dependency note.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:

@@ -81,6 +81,14 @@ function iota.settings.set(name, value, opts)
   else
     error("cannot set '" .. name .. "' at scope '" .. tostring(scope) .. "'")
   end
+  -- Consumers that cache a setting engine-side (completion's auto gate)
+  -- subscribe here rather than polling per keystroke. Handler errors are
+  -- isolated by the bus; a runtime without the hook module (load order,
+  -- minimal fixtures) just has no subscribers.
+  if iota.hook and iota.hook.run then
+    iota.hook.run("setting-changed",
+      { name = name, value = value, scope = scope, buffer = opts.buffer })
+  end
 end
 
 -- Resolve `name` for a context. `opts`: `{ buffer = <handle> }` (omit for the

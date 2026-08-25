@@ -426,7 +426,7 @@ skipped source, never a raised error, never a dead session.
 - *Cap overflow*: highest-rank-first within =CANDIDATE_CAP=, panel
   footer row says =(clipped)= — the DIAGNOSTIC_CAP convention.
 
-* 10. Slice plan [1/5]
+* 10. Slice plan [2/5]
 
 ** DONE CS-1 — session + panel + buffer-word, end to end
 CLOSED: [2026-08-25 Tue]
@@ -440,7 +440,8 @@ cursors (CP-7).
 two cursors; corpus at 34+new pins; scripted debug-client session
 drives the whole loop headless.
 
-** TODO CS-2 — the candidate engine
+** DONE CS-2 — the candidate engine
+CLOSED: [2026-08-25 Tue]
 =iota-core/completion.rs= + =nucleo-matcher=; the store handle,
 ranking, match-position highlighting, =CANDIDATE_CAP=; the after-
 segment sweep moves filtering to the engine; settings land (CP-5),
@@ -568,3 +569,76 @@ digest. Live smoke: trigger → refine-by-typing → accept and the
 newline fallthrough both correct through the debug client; scratch
 =:bench 2000= p50 38 µs — at the G5-4/LS-6 baseline, the no-session
 sweep is invisible (the §11 regression gate).
+
+*CS-2 (2026-08-25).* As designed. The engine is
+=iota-core/completion.rs=: =CandidateStore= wrapping =nucleo-matcher=
+0.3 (=prefer_prefix= on — a typed prefix should beat an equal-length
+scatter), append-batch / re-query / read-page per §5, =CANDIDATE_CAP=
+10 000 provisional. Rank is the CP-4 chain with a final
+insertion-order tiebreak making it total; =filter_text= *replaces*
+the label as the match target, =sort_text= falls back to the label
+(the LSP convention — so equal-score buffer words display
+alphabetically, not in buffer order). Match positions are extracted
+on demand for the visible page only: scoring is per-keystroke,
+indices are per-repaint. The panel gained the matched-char bold run
+(new =completion.matched= theme group), the kind/detail columns the
+theme reserved, and the §9 =(clipped)= footer; geometry comes from
+the CP-5 settings resolved at the acting buffer and snapshotted at
+open (a mid-session =set= applies from the next session). The CP-5
+auto trigger is a three-layer funnel: an engine-cached "enabled
+anywhere" flag (=__set_auto=, fed by a new =setting-changed= hook the
+settings layer now emits on every =set=), a version+length delta on
+the acting view only — the server passes its owner's focused view
+into the sweep — and one error-isolated policy call
+(=__auto_consult=) that re-resolves the setting per buffer, fires
+source =trigger_chars= on an empty prefix, and applies
+=auto_min_chars= (chars, not bytes). Accept/dismiss suppress the
+same segment's re-open (a consumed set, one segment deep).
+
+Deviations, closures, and named gaps:
+- *Two CS-1 gaps closed.* The state-transition death needed no new
+  hook — core =View= already carries the state string, so the session
+  snapshots it at open and the sweep compares (the CS-1 note's
+  premise was wrong). The ASCII/Unicode word-character divergence:
+  the trigger now anchors through the engine's =__prefix_start=
+  (Unicode, the sweep's own predicate); the buffer-word source's
+  /gathering/ stays byte-pattern ASCII — source policy, non-ASCII
+  identifiers are simply not offered by that source yet.
+- *CP-4's "weights Lua-configurable" reading:* the chain is
+  lexicographic — there are no numeric weights to configure. The
+  Lua-visible knob is per-source =priority= in the registration spec,
+  which =gather= stamps onto every candidate (with =source= for
+  messages).
+- *"Self-inserted at a cursor" is approximated*, not exact:
+  version-advanced ∧ length-grew on the acting view. A paste can
+  consult (the prefix threshold still gates); a deletion never
+  re-opens. Exactness would need edit-shape attribution the sweep
+  does not have; revisit only if dogfood complains.
+- *The auto cache tracks =settings.set= paths only*: a mode-carried
+  =completion.auto= in a mode definition's =settings= table is seen
+  by the per-buffer resolution but arms the engine flag only after
+  some =set= touches the name. Recorded, accepted at alpha.
+- *The auto consult is a plain synchronous call.* Fine for CS-2's
+  sync sources; CS-3's parking sources cannot yield inside it — the
+  auto path must stage parked gathers through the dispatcher when
+  they arrive (named for CS-3).
+- =trigger= grew =opts.quiet= for the auto path (no per-keystroke
+  "No completion" narration).
+
+Verified: 13 store unit tests (rank order, cap, positions,
+filter_text precedence, smart case, char-not-byte indices), 18
+engine tests (the 7 CS-1 ones unchanged in expectation — fuzzy at
+2–3-char prefixes ranks like prefix match — plus 11 new: fuzzy rank,
+state-transition death, columns + =sort_text=/priority, bold runs,
+geometry settings, clipped footer, Unicode anchor, and four auto
+cases incl. suppression and trigger_chars); workspace green; corpus
+untouched at 37 pins — no wire change, =PanelRow= was span-shaped
+from CS-1. Live smoke through the debug client: fuzzy panel
+(=spl= → =split=, =spawn_local=), cycle, accept; auto-open after
+=set-option completion.auto true=. Bench sample (the CS-2 proof, not
+the CP-11 gate): 237 KB =iota-server/lib.rs=, plain buffer, =:bench
+2000 e= — no session p50 199 µs; session open re-ranking 2 187
+candidates every keystroke p50 283–314 µs, so sweep+re-rank ≈
++100 µs at that population. Extrapolated to the 10 000 cap that is
+roughly +0.5 ms — inside the composed ≤1 ms class but the reason
+gate (a) formally derives =CANDIDATE_CAP= in CS-5.

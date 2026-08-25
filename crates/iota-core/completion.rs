@@ -1,0 +1,419 @@
+//! The completion candidate engine (`docs/completion.org` CP-4, §5).
+//!
+//! A session's candidates live here, Rust-side; Lua sees one page at policy
+//! moments and the popup-open keystroke path re-ranks without crossing the
+//! boundary per candidate. Fuzzy matching is `nucleo-matcher` wrapped as a
+//! primitive (the `regex`-crate relationship, S-1 lineage): an engine
+//! dependency whose types never appear in the public surface.
+//!
+//! The store is append-batch / re-query / read-page: sources push batches as
+//! they arrive (synchronous ones at open, parked ones on resume — CS-3), the
+//! sweep re-queries against the moving prefix, and the panel reads the ranked
+//! head. Match *positions* are computed on demand for visible rows only —
+//! scoring 10 000 candidates is a per-keystroke cost, extracting indices for
+//! ten rows is a per-repaint one.
+
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
+
+/// Per-session candidate cap (`MATCH_CAP` lineage): batches beyond it are
+/// dropped at arrival — sources run in priority order, so higher-priority
+/// batches survive preferentially — and the panel footer reports the clip
+/// (the `DIAGNOSTIC_CAP` convention). Provisional; CS-5 derives the real
+/// number from the CP-11 gate (a) budget.
+pub const CANDIDATE_CAP: usize = 10_000;
+
+/// One completion candidate as a source produced it (CP-4). `label` is what
+/// the panel shows and accept inserts; matching runs against
+/// `filter_text | label`; ranking ties break on `sort_text | label`.
+/// `edit_range` / resolve `data` join in CS-3 with the LSP source.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Candidate {
+    pub label: String,
+    /// Short classifier column ("fn", "mod", …) — `completion.kind` paint.
+    pub kind: Option<String>,
+    /// Trailing annotation column — `completion.detail` paint.
+    pub detail: Option<String>,
+    /// Registered name of the producing source, for messages and debugging.
+    pub source: Option<String>,
+    pub sort_text: Option<String>,
+    pub filter_text: Option<String>,
+    /// The source's registration priority: ranks after match score, before
+    /// `sort_text` (CP-4). Higher ranks earlier.
+    pub priority: i64,
+}
+
+impl Candidate {
+    fn match_target(&self) -> &str {
+        self.filter_text.as_deref().unwrap_or(&self.label)
+    }
+
+    fn sort_key(&self) -> &str {
+        self.sort_text.as_deref().unwrap_or(&self.label)
+    }
+}
+
+/// One entry of the ranked view: an index into the store's items plus the
+/// score that placed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RankedMatch {
+    pub item: usize,
+    pub score: u32,
+}
+
+/// The per-session candidate store. Rank order (CP-4): match score, then
+/// source priority, then `sort_text | label`, then insertion order — the
+/// last tiebreak makes the order total, so equal candidates keep their
+/// arrival (priority-ordered) positions.
+pub struct CandidateStore {
+    items: Vec<Candidate>,
+    clipped: bool,
+    matcher: Matcher,
+    pattern: Pattern,
+    query: String,
+    ranked: Vec<RankedMatch>,
+    /// Scratch for `Utf32Str` conversion, reused across candidates.
+    haystack: Vec<char>,
+}
+
+impl Default for CandidateStore {
+    fn default() -> Self {
+        // `prefer_prefix` biases toward matches at the candidate's start —
+        // the completion-shaped choice (a prefix the user typed should beat
+        // an equal-length scatter), not the picker default.
+        let mut config = Config::DEFAULT;
+        config.prefer_prefix = true;
+        CandidateStore {
+            items: Vec::new(),
+            clipped: false,
+            matcher: Matcher::new(config),
+            pattern: Pattern::default(),
+            query: String::new(),
+            ranked: Vec::new(),
+            haystack: Vec::new(),
+        }
+    }
+}
+
+impl CandidateStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Append a source's batch, clipping at [`CANDIDATE_CAP`], and re-rank
+    /// against the current query. Batches are rare (session open, a parked
+    /// source resuming) next to queries (every popup-open keystroke), so the
+    /// full rescore here buys simplicity for nothing that is ever hot.
+    pub fn push_batch(&mut self, batch: impl IntoIterator<Item = Candidate>) {
+        for candidate in batch {
+            if self.items.len() >= CANDIDATE_CAP {
+                self.clipped = true;
+                break;
+            }
+            self.items.push(candidate);
+        }
+        self.rescore();
+    }
+
+    /// Re-rank against `query` — the sweep's per-keystroke call. Prefixes
+    /// are word characters only (CP-3 kills a session on anything else), so
+    /// the pattern syntax `Pattern::parse` reserves (`^`/`$`/`!`/`'`,
+    /// whitespace atoms) is unreachable and the query is always literal.
+    pub fn set_query(&mut self, query: &str) {
+        if query == self.query {
+            return;
+        }
+        query.clone_into(&mut self.query);
+        self.pattern
+            .reparse(query, CaseMatching::Smart, Normalization::Smart);
+        self.rescore();
+    }
+
+    fn rescore(&mut self) {
+        self.ranked.clear();
+        if self.query.is_empty() {
+            // Empty prefix is legal (§9: manual trigger before a word):
+            // everything matches at score zero and priority order decides.
+            self.ranked
+                .extend((0..self.items.len()).map(|item| RankedMatch { item, score: 0 }));
+        } else {
+            for (item, candidate) in self.items.iter().enumerate() {
+                let haystack = Utf32Str::new(candidate.match_target(), &mut self.haystack);
+                if let Some(score) = self.pattern.score(haystack, &mut self.matcher) {
+                    self.ranked.push(RankedMatch { item, score });
+                }
+            }
+        }
+        let items = &self.items;
+        self.ranked.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| items[b.item].priority.cmp(&items[a.item].priority))
+                .then_with(|| items[a.item].sort_key().cmp(items[b.item].sort_key()))
+                .then_with(|| a.item.cmp(&b.item))
+        });
+    }
+
+    /// Matched character positions (indices into the label's chars, sorted,
+    /// deduplicated) for one item — the panel's bold run. Empty when there is
+    /// no query, or when matching ran against a `filter_text` that is not the
+    /// label (positions into text the panel does not show mean nothing).
+    pub fn match_positions(&mut self, item: usize) -> Vec<u32> {
+        let Some(candidate) = self.items.get(item) else {
+            return Vec::new();
+        };
+        if self.query.is_empty()
+            || candidate
+                .filter_text
+                .as_deref()
+                .is_some_and(|filter| filter != candidate.label)
+        {
+            return Vec::new();
+        }
+        let mut indices = Vec::new();
+        let haystack = Utf32Str::new(&candidate.label, &mut self.haystack);
+        if self
+            .pattern
+            .indices(haystack, &mut self.matcher, &mut indices)
+            .is_none()
+        {
+            return Vec::new();
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    }
+
+    /// The ranked view over the current query, best first.
+    pub fn ranked(&self) -> &[RankedMatch] {
+        &self.ranked
+    }
+
+    pub fn candidate(&self, item: usize) -> Option<&Candidate> {
+        self.items.get(item)
+    }
+
+    /// Whether any batch was clipped at [`CANDIDATE_CAP`] (§9: the panel
+    /// footer reports it — a silently partial menu would be a lie, S-6).
+    pub fn clipped(&self) -> bool {
+        self.clipped
+    }
+
+    /// Total stored candidates (not the matched count — that is
+    /// `ranked().len()`).
+    pub fn total(&self) -> usize {
+        self.items.len()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn labeled(label: &str) -> Candidate {
+        Candidate {
+            label: label.to_owned(),
+            ..Candidate::default()
+        }
+    }
+
+    fn ranked_labels(store: &CandidateStore) -> Vec<&str> {
+        store
+            .ranked()
+            .iter()
+            .map(|m| store.candidate(m.item).unwrap().label.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn score_orders_before_everything_else() {
+        let mut store = CandidateStore::new();
+        // "spawn_local" only matches "spl" as a scatter; "split" matches it
+        // as a prefix-adjacent run and must outrank it regardless of the
+        // insertion order putting it second.
+        store.push_batch([labeled("spawn_local"), labeled("split")]);
+        store.set_query("spl");
+        assert_eq!(ranked_labels(&store), ["split", "spawn_local"]);
+    }
+
+    #[test]
+    fn nonmatching_candidates_drop_from_the_ranked_view() {
+        let mut store = CandidateStore::new();
+        store.push_batch([labeled("alpha"), labeled("beta")]);
+        store.set_query("al");
+        assert_eq!(ranked_labels(&store), ["alpha"]);
+        store.set_query("zz");
+        assert!(store.ranked().is_empty());
+        assert_eq!(store.total(), 2);
+    }
+
+    #[test]
+    fn priority_breaks_score_ties() {
+        let mut store = CandidateStore::new();
+        store.push_batch([
+            labeled("prefix_one"),
+            Candidate {
+                label: "prefix_two".to_owned(),
+                priority: 5,
+                ..Candidate::default()
+            },
+        ]);
+        store.set_query("prefix");
+        assert_eq!(ranked_labels(&store), ["prefix_two", "prefix_one"]);
+    }
+
+    #[test]
+    fn sort_text_breaks_priority_ties_and_falls_back_to_label() {
+        let mut store = CandidateStore::new();
+        store.push_batch([
+            Candidate {
+                label: "item_bb".to_owned(),
+                ..Candidate::default()
+            },
+            Candidate {
+                label: "item_aa".to_owned(),
+                // sort_text overrides the label fallback: ranks *after*
+                // item_bb despite the smaller label.
+                sort_text: Some("zzz".to_owned()),
+                ..Candidate::default()
+            },
+            Candidate {
+                label: "item_cc".to_owned(),
+                ..Candidate::default()
+            },
+        ]);
+        store.set_query("item");
+        assert_eq!(ranked_labels(&store), ["item_bb", "item_cc", "item_aa"]);
+    }
+
+    #[test]
+    fn insertion_order_is_the_final_tiebreak() {
+        let mut store = CandidateStore::new();
+        // Identical rank inputs: arrival order (priority-ordered gather)
+        // must hold.
+        store.push_batch([
+            Candidate {
+                label: "same_b".to_owned(),
+                sort_text: Some("s".to_owned()),
+                ..Candidate::default()
+            },
+            Candidate {
+                label: "same_a".to_owned(),
+                sort_text: Some("s".to_owned()),
+                ..Candidate::default()
+            },
+        ]);
+        store.set_query("same");
+        assert_eq!(ranked_labels(&store), ["same_b", "same_a"]);
+    }
+
+    #[test]
+    fn empty_query_matches_everything_in_priority_order() {
+        let mut store = CandidateStore::new();
+        store.push_batch([
+            labeled("bbb"),
+            Candidate {
+                label: "aaa".to_owned(),
+                priority: 1,
+                ..Candidate::default()
+            },
+        ]);
+        assert_eq!(ranked_labels(&store), ["aaa", "bbb"]);
+        assert_eq!(store.ranked()[0].score, 0);
+    }
+
+    #[test]
+    fn filter_text_takes_precedence_over_the_label() {
+        let mut store = CandidateStore::new();
+        store.push_batch([
+            Candidate {
+                label: "…println!".to_owned(),
+                filter_text: Some("println".to_owned()),
+                ..Candidate::default()
+            },
+            labeled("print"),
+        ]);
+        // Matches through filter_text even though the label starts with a
+        // char the query never mentions…
+        store.set_query("pri");
+        assert_eq!(ranked_labels(&store), ["print", "…println!"]);
+        // …and a query matching the label but not the filter_text finds
+        // nothing: filter_text *replaces* the label as the match target.
+        store.set_query("…pr");
+        assert!(store.ranked().is_empty());
+    }
+
+    #[test]
+    fn match_positions_are_sorted_label_char_indices() {
+        let mut store = CandidateStore::new();
+        store.push_batch([labeled("foo_bar")]);
+        store.set_query("fb");
+        let item = store.ranked()[0].item;
+        assert_eq!(store.match_positions(item), [0, 4]);
+    }
+
+    #[test]
+    fn match_positions_are_char_not_byte_indices() {
+        let mut store = CandidateStore::new();
+        store.push_batch([labeled("héllo_wörld")]);
+        store.set_query("hw");
+        let item = store.ranked()[0].item;
+        // 'w' is char 6; bytes would say 7 (é is two bytes).
+        assert_eq!(store.match_positions(item), [0, 6]);
+    }
+
+    #[test]
+    fn match_positions_empty_without_query_or_against_foreign_filter_text() {
+        let mut store = CandidateStore::new();
+        store.push_batch([
+            labeled("plain"),
+            Candidate {
+                label: "shown".to_owned(),
+                filter_text: Some("hidden".to_owned()),
+                ..Candidate::default()
+            },
+        ]);
+        assert_eq!(store.match_positions(0), Vec::<u32>::new());
+        store.set_query("hid");
+        let item = store.ranked()[0].item;
+        assert_eq!(store.candidate(item).unwrap().label, "shown");
+        // The match ran against "hidden"; positions into "shown" would lie.
+        assert_eq!(store.match_positions(item), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn smart_case_ignores_case_for_lowercase_queries_only() {
+        let mut store = CandidateStore::new();
+        store.push_batch([labeled("FooBar"), labeled("foobar")]);
+        store.set_query("foob");
+        assert_eq!(ranked_labels(&store).len(), 2);
+        store.set_query("FooB");
+        assert_eq!(ranked_labels(&store), ["FooBar"]);
+    }
+
+    #[test]
+    fn batches_clip_at_the_cap() {
+        let mut store = CandidateStore::new();
+        store.push_batch((0..CANDIDATE_CAP + 5).map(|i| labeled(&format!("word_{i:05}"))));
+        assert_eq!(store.total(), CANDIDATE_CAP);
+        assert!(store.clipped());
+        // A later batch still cannot enter.
+        store.push_batch([labeled("late")]);
+        assert_eq!(store.total(), CANDIDATE_CAP);
+        store.set_query("word");
+        assert_eq!(store.ranked().len(), CANDIDATE_CAP);
+    }
+
+    #[test]
+    fn push_after_query_ranks_the_new_batch_against_the_current_prefix() {
+        let mut store = CandidateStore::new();
+        store.push_batch([labeled("alpha")]);
+        store.set_query("al");
+        // The CS-3 shape: a parked source's batch lands after typing moved
+        // the prefix — it must filter against the *current* one (CP-3).
+        // Equal scores, so the label-fallback sort key orders the pair.
+        store.push_batch([labeled("almond"), labeled("beta")]);
+        assert_eq!(ranked_labels(&store), ["almond", "alpha"]);
+    }
+}
