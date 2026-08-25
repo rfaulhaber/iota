@@ -733,6 +733,14 @@ command lives in =runtime/core/command.lua=; its operator reset is
 guarded (=iota.op.cancel= re-enters =normal=, which the neutral base does
 not define).
 
+/Addendum (2026-08-25, CS-5):/ the sweep gained a completion leg —
+=completion::clear= closes every session, last in the CG1-4 order.
+=cancel_all= kills parked gather trampolines and =clear_spawns= drops
+queued ones, so a surviving session would wait forever for installs (an
+=allow_empty= one invisibly, holding its mark and the keymap predicate);
+a batch racing past the sweep drops at the S-12 generation seam per
+CG1-5's re-orphan rule. Full story: =docs/completion.org= §12.
+
 §9.3 outcomes: all landed. The CG1-1 chord pin held with zero router
 changes — a mid-chord =C-g= is consumed as the failed continuation, the
 second press cancels. The project-search and replace legs were already

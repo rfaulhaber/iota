@@ -5599,4 +5599,543 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         expect_silence(&mut peer).await;
         runtime.exec("assert(iota.completion.active(v1))").unwrap();
     }
+
+    // ── CS-5: the C-g sweep over sessions and parked sources ─────────
+
+    /// The server's `run_cancel_sweep`, subsystem half, in the CG1-4 order.
+    fn cg_sweep(runtime: &LuaRuntime, dispatcher: &mut Dispatcher) {
+        dispatcher.cancel_all();
+        Dispatcher::clear_spawns(runtime.lua());
+        crate::io_effects::clear(runtime.lua());
+        clear_requests(runtime.lua());
+        crate::completion::clear(runtime.lua());
+    }
+
+    fn session_mark_count(runtime: &LuaRuntime, id: BufferId) -> usize {
+        let lua = runtime.lua();
+        let editor = lua.app_data_ref::<Editor>().unwrap();
+        editor.buffer(id).unwrap().mark_count()
+    }
+
+    /// The CS-5 churn form of the C-g sweep over completion (the LS-6
+    /// third-shape lesson): every kind of residue a session can hold when
+    /// the sweep fires — a parked gather trampoline, a gather still in the
+    /// spawn queue under an invisible `allow_empty` session, a dead
+    /// session's late batch with no coroutine attached at all — created
+    /// and swept repeatedly, with each cancelled round's response racing
+    /// in late. Nothing may accumulate: no sessions, no marks, no panels,
+    /// no pending requests, no batch stashes, no resumed ghosts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn repeated_cg_sweeps_under_completion_churn_leave_no_residue() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        seed_prefix(&runtime, id);
+        let baseline = session_mark_count(&runtime, id);
+
+        for round in 0..6 {
+            match round % 3 {
+                // A visible session whose gather trampoline is parked on
+                // the request: the sweep kills the trampoline, and without
+                // the completion leg the session would sit waiting for an
+                // install that is no longer coming.
+                0 => {
+                    runtime.exec("v1:insert('x')").unwrap();
+                    let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+                    assert!(!panel_labels(&runtime, "v1").is_empty(), "round {round}");
+                    cg_sweep(&runtime, &mut dispatcher);
+                    let Message::Notification { method, .. } = recv_msg(&mut peer).await else {
+                        panic!("expected $/cancelRequest");
+                    };
+                    assert_eq!(method, "$/cancelRequest");
+                    peer.send(Message::Response {
+                        id: rid,
+                        result: Ok(json!([{ "label": "seq_late" }])),
+                    })
+                    .await
+                    .unwrap();
+                }
+                // The invisible session: only the lsp source runs, so the
+                // open is `allow_empty` with no panel, and the sweep fires
+                // while the gather still sits in the spawn queue — only
+                // its last returning gather could ever have closed it, and
+                // `clear_spawns` just dropped that gather unrun.
+                1 => {
+                    runtime
+                        .exec(
+                            r#"
+                            saved_sources = iota.completion.__sources
+                            local only = {}
+                            for _, s in ipairs(saved_sources) do
+                              if s.name == "lsp" then only[#only + 1] = s end
+                            end
+                            iota.completion.__sources = only
+                            v1:insert('x')
+                            "#,
+                        )
+                        .unwrap();
+                    dispatch_probe(
+                        &runtime,
+                        &mut dispatcher,
+                        "opened = iota.completion.trigger(v1)",
+                    );
+                    runtime
+                        .exec("assert(opened == true); assert(iota.completion.active(v1))")
+                        .unwrap();
+                    assert!(panel_labels(&runtime, "v1").is_empty(), "round {round}");
+                    let Message::Notification { method, .. } = recv_msg(&mut peer).await else {
+                        panic!("expected the barrier didChange");
+                    };
+                    assert_eq!(method, "textDocument/didChange");
+                    let Message::Request {
+                        id: rid, method, ..
+                    } = recv_msg(&mut peer).await
+                    else {
+                        panic!("expected the completion request");
+                    };
+                    assert_eq!(method, "textDocument/completion");
+                    cg_sweep(&runtime, &mut dispatcher);
+                    let Message::Notification { method, .. } = recv_msg(&mut peer).await else {
+                        panic!("expected $/cancelRequest");
+                    };
+                    assert_eq!(method, "$/cancelRequest");
+                    peer.send(Message::Response {
+                        id: rid,
+                        result: Ok(json!([{ "label": "seq_late" }])),
+                    })
+                    .await
+                    .unwrap();
+                    runtime
+                        .exec("iota.completion.__sources = saved_sources")
+                        .unwrap();
+                }
+                // The third shape: no coroutine anywhere — just a session
+                // and, after the sweep, a straggling batch presenting its
+                // generation. It must drop at the S-12 seam, not resurrect
+                // a panel.
+                _ => {
+                    runtime
+                        .exec(
+                            r#"
+                            gen = iota.completion.__open(v1,
+                              iota.completion.__prefix_start(v1) or 0, {},
+                              { allow_empty = true })
+                            assert(gen ~= nil)
+                            "#,
+                        )
+                        .unwrap();
+                    cg_sweep(&runtime, &mut dispatcher);
+                    runtime
+                        .exec(
+                            r#"
+                            assert(iota.completion.__install(v1, gen,
+                              { "straggler" }, { source = "x", replace = true }) == nil)
+                            "#,
+                        )
+                        .unwrap();
+                }
+            }
+            assert_eq!(dispatcher.parked_count(), 0, "round {round}");
+            runtime
+                .exec("assert(not iota.completion.active(v1))")
+                .unwrap();
+            assert!(panel_labels(&runtime, "v1").is_empty(), "round {round}");
+            assert_eq!(session_mark_count(&runtime, id), baseline, "round {round}");
+            let lua = runtime.lua();
+            let state = lua.app_data_ref::<LspState>().unwrap();
+            assert!(state.pending.is_empty(), "round {round}");
+            assert!(state.completion_batches.is_empty(), "round {round}");
+        }
+
+        // Settle: the late responses hit missing tokens and drop; nothing
+        // resumes, no session reappears.
+        for _ in 0..10 {
+            drain(runtime.lua());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !dispatcher
+                .pump_blocking(runtime.lua(), Duration::from_millis(50))
+                .unwrap()
+        );
+        runtime
+            .exec("assert(not iota.completion.active(v1))")
+            .unwrap();
+        assert_eq!(session_mark_count(&runtime, id), baseline);
+    }
+
+    // ── CS-5: the measure_completion harness (CP-11) ─────────────────
+
+    /// The CP-11 phase gates, pinned as numbers (the `measure_lsp`
+    /// lineage). Main-thread cost only, against the scripted peer — no
+    /// server think time can hide in these; gate (a)'s realistic composed
+    /// form (full keystroke, tree-sitter + rust-analyzer + session open)
+    /// is the live `:bench` recorded in docs/completion.org §12. Gate (a)
+    /// sweeps the store population to expose the per-candidate re-rank
+    /// slope — the number that sizes `CANDIDATE_CAP` against the
+    /// keystroke budget's measured headroom. Run:
+    /// `cargo test -p iota-lua --release measure_completion -- --ignored --nocapture`
+    #[allow(clippy::print_stdout)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn measure_completion() {
+        use iota_core::completion::CANDIDATE_CAP;
+
+        let unit = r#"
+/// Frobnicates the widget registry against the damage plan.
+pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span>, Error> {
+    let mut spans = Vec::with_capacity(plan.len());
+    for (line, entry) in plan.iter().enumerate() {
+        match entry.kind {
+            Kind::Insert { at, ref text } => {
+                registry.apply(at, text)?;
+                spans.push(Span { line, from: at, to: at + text.len() });
+            }
+            Kind::Delete { range } => registry.remove(range.clone()),
+        }
+    }
+    Ok(spans)
+}
+"#;
+        let mut source = String::new();
+        while source.len() < 200 * 1024 {
+            source.push_str(unit);
+        }
+        source.push_str("wor");
+
+        let (runtime, mut dispatcher, spawns) = setup(Duration::from_secs(60));
+        let (_dir, root) = project_dir();
+        register_rust_analyzer(&runtime);
+        let path = root.join("src/main.rs");
+        let id = open_rust_buffer_with(&runtime, &path, "b1", &source);
+        let mut spawn = spawns.try_recv().expect("ensure should spawn a server");
+        answer_initialize_with(&mut spawn.peer, full_caps()).await;
+        drain_until_ready(&runtime).await;
+        let mut peer = spawn.peer;
+        let Message::Notification { method, .. } = recv_msg(&mut peer).await else {
+            panic!("expected initialized");
+        };
+        assert_eq!(method, "initialized");
+        let Message::Notification { method, .. } = recv_msg(&mut peer).await else {
+            panic!("expected didOpen");
+        };
+        assert_eq!(method, "textDocument/didOpen");
+        open_view(&runtime, id, "v1");
+        let view = view_id_of(&runtime, "v1");
+        runtime
+            .exec(
+                r#"
+                v1:set_selections({ { anchor = b1:len_bytes(), head = b1:len_bytes() } })
+                iota.completion.register{ name = "flood",
+                  complete = function() return flood end }
+                all_sources = iota.completion.__sources
+                function only_source(name)
+                  local out = {}
+                  for _, s in ipairs(all_sources) do
+                    if s.name == name then out[#out + 1] = s end
+                  end
+                  iota.completion.__sources = out
+                end
+                "#,
+            )
+            .unwrap();
+        let _ = id;
+
+        let p50 = |v: &mut Vec<u128>| {
+            v.sort_unstable();
+            v[v.len() / 2]
+        };
+
+        // Gate (a): the popup-open keystroke's completion increment. With a
+        // session open at population P, every keystroke pays the engine
+        // sweep (prefix re-read through the mark, set_query, full re-rank)
+        // and the panel repaint (page build + match positions for the
+        // visible rows). The prefix alternates "wor"/"word" so the query
+        // changes every time and every candidate matches — the full-sort
+        // worst case. The no-session sweep is the §11 regression control.
+        let (mut noop_us, mut edits) = (Vec::new(), 0u32);
+        for i in 0..200u32 {
+            let op = if i % 2 == 0 {
+                "v1:insert('d')"
+            } else {
+                "v1:delete_backward()"
+            };
+            runtime.exec(op).unwrap();
+            edits += 1;
+            let t = std::time::Instant::now();
+            crate::completion::sweep(runtime.lua(), None);
+            noop_us.push(t.elapsed().as_micros());
+        }
+        println!(
+            "gate (a) control, no session: sweep p50={}us  [budget ~0]",
+            p50(&mut noop_us)
+        );
+
+        runtime.exec("only_source('flood')").unwrap();
+        let mut slope_points: Vec<(usize, u128)> = Vec::new();
+        for population in [
+            CANDIDATE_CAP / 8,
+            CANDIDATE_CAP / 4,
+            CANDIDATE_CAP / 2,
+            CANDIDATE_CAP,
+        ] {
+            runtime
+                .exec(&format!(
+                    r#"
+                    flood = {{}}
+                    for i = 1, {population} do
+                      flood[i] = string.format("word%05d", i)
+                    end
+                    assert(iota.completion.trigger(v1))
+                    "#
+                ))
+                .unwrap();
+            let (mut sweep_us, mut panel_us) = (Vec::new(), Vec::new());
+            for i in 0..200u32 {
+                let op = if i % 2 == 0 {
+                    "v1:insert('d')"
+                } else {
+                    "v1:delete_backward()"
+                };
+                runtime.exec(op).unwrap();
+                edits += 1;
+                let t = std::time::Instant::now();
+                crate::completion::sweep(runtime.lua(), None);
+                sweep_us.push(t.elapsed().as_micros());
+                let t = std::time::Instant::now();
+                let data = crate::completion::panel(runtime.lua(), view);
+                panel_us.push(t.elapsed().as_micros());
+                assert!(data.is_some(), "session died at population {population}");
+            }
+            runtime.exec("assert(iota.completion.active(v1))").unwrap();
+            let sweep = p50(&mut sweep_us);
+            slope_points.push((population, sweep));
+            println!(
+                "gate (a) popup-open keystroke, {population} candidates: sweep+re-rank p50={sweep}us  panel p50={}us  [composed budget ≤1ms]",
+                p50(&mut panel_us),
+            );
+        }
+        let (p_lo, t_lo) = slope_points[0];
+        let (p_hi, t_hi) = slope_points[slope_points.len() - 1];
+        println!(
+            "gate (a) re-rank slope: {:.1}ns/candidate over {p_lo}→{p_hi} (derives CANDIDATE_CAP against the live-bench headroom)",
+            (t_hi.saturating_sub(t_lo)) as f64 * 1000.0 / (p_hi - p_lo) as f64,
+        );
+        runtime.exec("iota.completion.dismiss(v1)").unwrap();
+
+        // Gate (b), synchronous form: trigger → painted panel at the cap in
+        // one segment — the Lua consult, the one-time boundary crossing of
+        // CANDIDATE_CAP candidates, the rank, and the first paint.
+        let (mut trigger_us, mut first_paint_us) = (Vec::new(), Vec::new());
+        for _ in 0..20u32 {
+            let t = std::time::Instant::now();
+            runtime.exec("assert(iota.completion.trigger(v1))").unwrap();
+            trigger_us.push(t.elapsed().as_micros());
+            let t = std::time::Instant::now();
+            let data = crate::completion::panel(runtime.lua(), view);
+            first_paint_us.push(t.elapsed().as_micros());
+            assert!(data.is_some());
+        }
+        println!(
+            "gate (b) sync trigger→panel, {CANDIDATE_CAP} candidates: trigger p50={}us  paint p50={}us  [budget ≤1 frame]",
+            p50(&mut trigger_us),
+            p50(&mut first_paint_us),
+        );
+        runtime.exec("iota.completion.dismiss(v1)").unwrap();
+
+        // Gate (b), LSP form: a batch install at the cap. `stage` is the
+        // drain that lands the response and fires the waiter; `resume` is
+        // the pump that runs the source's tail — item normalization, the
+        // stash, the `__install` crossing, the re-rank. The wire and JSON
+        // parse live on the reader task and are deliberately absent.
+        runtime.exec("only_source('lsp')").unwrap();
+        let cap_items: Vec<Value> = (0..CANDIDATE_CAP)
+            .map(|i| json!({ "label": format!("cand{i:05}"), "kind": 3, "detail": "usize" }))
+            .collect();
+        let cap_response = json!({ "isIncomplete": false, "items": Value::Array(cap_items) });
+        let (mut stage_us, mut resume_us) = (Vec::new(), Vec::new());
+        for _ in 0..10u32 {
+            runtime.exec("v1:insert(' wor')").unwrap();
+            dispatch_probe(
+                &runtime,
+                &mut dispatcher,
+                "opened = iota.completion.trigger(v1)",
+            );
+            runtime.exec("assert(opened == true)").unwrap();
+            dispatcher.drain_spawns(runtime.lua());
+            let rid = loop {
+                match recv_msg(&mut peer).await {
+                    Message::Notification { method, .. } => {
+                        assert_eq!(method, "textDocument/didChange");
+                    }
+                    Message::Request { id, method, .. } => {
+                        assert_eq!(method, "textDocument/completion");
+                        break id;
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            };
+            peer.send(Message::Response {
+                id: rid,
+                result: Ok(cap_response.clone()),
+            })
+            .await
+            .unwrap();
+            loop {
+                let t = std::time::Instant::now();
+                drain(runtime.lua());
+                let staged = {
+                    let lua = runtime.lua();
+                    let state = lua.app_data_ref::<LspState>().unwrap();
+                    state.pending.values().any(|p| p.response.is_some())
+                };
+                if staged {
+                    stage_us.push(t.elapsed().as_micros());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_micros(200)).await;
+            }
+            let t = std::time::Instant::now();
+            dispatcher
+                .pump_blocking(runtime.lua(), Duration::from_millis(200))
+                .unwrap();
+            resume_us.push(t.elapsed().as_micros());
+            assert_eq!(dispatcher.parked_count(), 0);
+            let total: usize = runtime
+                .lua()
+                .load("return iota.completion.__total(v1)")
+                .eval()
+                .unwrap();
+            assert_eq!(total, CANDIDATE_CAP);
+            runtime.exec("iota.completion.dismiss(v1)").unwrap();
+        }
+        println!(
+            "gate (b) lsp batch install, {CANDIDATE_CAP} items: stage p50={}us  resume+install p50={}us  [budget ≤1 frame]",
+            p50(&mut stage_us),
+            p50(&mut resume_us),
+        );
+
+        // Gate (c), plain accept: the no-yield segment — replaced-span
+        // read-back through the mark, the reverse-positional edit batch,
+        // one undo node, session close.
+        runtime
+            .exec(
+                r#"
+                only_source('flood')
+                flood = {}
+                for i = 1, 100 do flood[i] = string.format("word%05d", i) end
+                iota.command.define('m-accept', function()
+                  iota.completion.select(v1, 1)
+                  assert(iota.completion.accept(v1))
+                end)
+                "#,
+            )
+            .unwrap();
+        let mut accept_us = Vec::new();
+        for _ in 0..50u32 {
+            runtime
+                .exec("v1:insert(' wor'); assert(iota.completion.trigger(v1))")
+                .unwrap();
+            let t = std::time::Instant::now();
+            dispatcher.dispatch(runtime.lua(), "m-accept").unwrap();
+            accept_us.push(t.elapsed().as_micros());
+            assert_eq!(dispatcher.parked_count(), 0);
+        }
+        println!(
+            "gate (c) plain accept: p50={}us  [budget µs-class]",
+            p50(&mut accept_us)
+        );
+
+        // Gate (c), resolve tail: `send` is the accept segment that parks
+        // on completionItem/resolve after committing the main edit;
+        // `stage` lands the response; `resume` applies the extras through
+        // the L-9 guard. The gap between them belongs to the server.
+        runtime.exec("only_source('lsp')").unwrap();
+        let (mut send_us, mut rstage_us, mut rresume_us) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..30u32 {
+            runtime.exec("v1:insert(' se')").unwrap();
+            dispatch_probe(
+                &runtime,
+                &mut dispatcher,
+                "opened = iota.completion.trigger(v1)",
+            );
+            runtime.exec("assert(opened == true)").unwrap();
+            dispatcher.drain_spawns(runtime.lua());
+            let rid = loop {
+                match recv_msg(&mut peer).await {
+                    Message::Notification { method, .. } => {
+                        assert_eq!(method, "textDocument/didChange");
+                    }
+                    Message::Request { id, method, .. } => {
+                        assert_eq!(method, "textDocument/completion");
+                        break id;
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            };
+            peer.send(Message::Response {
+                id: rid,
+                result: Ok(json!([{ "label": "seq_item", "data": { "i": 1 } }])),
+            })
+            .await
+            .unwrap();
+            resolve_parked(&runtime, &mut dispatcher).await;
+
+            let t = std::time::Instant::now();
+            dispatcher.dispatch(runtime.lua(), "m-accept").unwrap();
+            send_us.push(t.elapsed().as_micros());
+            assert_eq!(dispatcher.parked_count(), 1, "the accept tail parked");
+            let rid = loop {
+                match recv_msg(&mut peer).await {
+                    Message::Notification { method, .. } => {
+                        assert_eq!(method, "textDocument/didChange");
+                    }
+                    Message::Request { id, method, .. } => {
+                        assert_eq!(method, "completionItem/resolve");
+                        break id;
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            };
+            peer.send(Message::Response {
+                id: rid,
+                result: Ok(json!({
+                    "label": "seq_item",
+                    "additionalTextEdits": [{
+                        "range": { "start": { "line": 0, "character": 0 },
+                                   "end": { "line": 0, "character": 0 } },
+                        "newText": "use q;\n",
+                    }],
+                })),
+            })
+            .await
+            .unwrap();
+            loop {
+                let t = std::time::Instant::now();
+                drain(runtime.lua());
+                let staged = {
+                    let lua = runtime.lua();
+                    let state = lua.app_data_ref::<LspState>().unwrap();
+                    state.pending.values().any(|p| p.response.is_some())
+                };
+                if staged {
+                    rstage_us.push(t.elapsed().as_micros());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_micros(200)).await;
+            }
+            let t = std::time::Instant::now();
+            dispatcher
+                .pump_blocking(runtime.lua(), Duration::from_millis(200))
+                .unwrap();
+            rresume_us.push(t.elapsed().as_micros());
+            assert_eq!(dispatcher.parked_count(), 0);
+        }
+        println!(
+            "gate (c) resolve tail, main-thread halves: send p50={}us  stage p50={}us  resume p50={}us  [budget µs-class]",
+            p50(&mut send_us),
+            p50(&mut rstage_us),
+            p50(&mut rresume_us),
+        );
+        let _ = edits;
+    }
 }

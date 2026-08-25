@@ -724,6 +724,25 @@ fn close(lua: &Lua, view_id: ViewId) -> bool {
     true
 }
 
+/// The C-g sweep's completion leg (CG1-4, CS-5): close every session. C-g
+/// is a CP-3 death condition, and the sweep runs after `cancel_all` has
+/// killed any parked gather trampolines — a surviving session would wait
+/// forever for installs that are no longer coming (an `allow_empty` one
+/// invisibly, holding its mark and the keymap `when` predicate, since only
+/// its last returning gather ever closes it). Anchors free and epochs bump
+/// through the ordinary close, so every client's panel erases on this
+/// segment's render; a batch racing past the sweep hits the missing
+/// session at `__install` and drops (S-12 — CG1-5's re-orphan rule).
+pub fn clear(lua: &Lua) {
+    let views: Vec<ViewId> = lua
+        .app_data_ref::<CompletionState>()
+        .map(|state| state.sessions.keys().copied().collect())
+        .unwrap_or_default();
+    for view in views {
+        close(lua, view);
+    }
+}
+
 /// Cycle the selection by `delta`, passing through "nothing selected" at
 /// either end (CP-6: `None` is a real position — it is how `<cr>` gets back
 /// to meaning newline).
@@ -1989,6 +2008,137 @@ mod tests {
             "{labels:?}"
         );
         drop(dir);
+    }
+
+    // ── CS-5: the C-g sweep leg and the §11 interleaving property ────
+
+    fn mark_count(runtime: &LuaRuntime, id: BufferId) -> usize {
+        let lua = runtime.lua();
+        let editor = lua.app_data_ref::<Editor>().unwrap();
+        editor.buffer(id).unwrap().mark_count()
+    }
+
+    #[tokio::test]
+    async fn cg_clear_closes_buffer_and_commandline_sessions_alike() {
+        let (runtime, id, view) = setup("hello help he");
+        let view2 = {
+            let lua = runtime.lua();
+            let mut editor = lua.app_data_mut::<Editor>().unwrap();
+            editor.open_view(id).unwrap()
+        };
+        runtime
+            .lua()
+            .globals()
+            .set("view2", ViewHandle::new(view2))
+            .unwrap();
+        let marks_before = mark_count(&runtime, id);
+        runtime
+            .exec(
+                r#"
+                view:apply_operator({}, { buf:len_bytes() })
+                assert(iota.completion.trigger(view))
+                iota.commandline.enter({ view = view2 }, ':')
+                iota.state.__defs['command-line'].fallback({ view = view2, text = 'comp' })
+                assert(iota.commandline.complete(view2))
+                assert(iota.completion.active(view))
+                assert(iota.completion.active(view2))
+                "#,
+            )
+            .unwrap();
+        let epoch_v1 = epoch(runtime.lua(), view);
+        let epoch_v2 = epoch(runtime.lua(), view2);
+
+        clear(runtime.lua());
+
+        // Both sites close through the one path: anchors freed, epochs
+        // bumped so every client's panel erases on the next render.
+        runtime
+            .exec(
+                r#"
+                assert(not iota.completion.active(view))
+                assert(not iota.completion.active(view2))
+                "#,
+            )
+            .unwrap();
+        assert!(panel(runtime.lua(), view).is_none());
+        assert!(panel(runtime.lua(), view2).is_none());
+        assert!(epoch(runtime.lua(), view) > epoch_v1);
+        assert!(epoch(runtime.lua(), view2) > epoch_v2);
+        assert_eq!(mark_count(&runtime, id), marks_before);
+    }
+
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// §11's session/edit property in the LS-6 churn form (CS-5): arbitrary
+    /// interleavings of keystrokes, motions, triggers, dismissals, accepts,
+    /// C-g sweeps, and a straggler's late batch (`__install` against a
+    /// possibly-dead generation) never leave a live mark, a panel, or a
+    /// session behind its own bookkeeping. The post-segment sweep runs
+    /// after every op, as the server would; the invariant is exactly one
+    /// anchor mark per live buffer session and none otherwise.
+    #[tokio::test]
+    async fn random_interleavings_leave_no_session_residue() {
+        for seed in [
+            0x9e37_79b9_7f4a_7c15_u64,
+            0xdead_beef_cafe_f00d,
+            0x0123_4567_89ab_cdef,
+        ] {
+            let (runtime, id, view) = setup("hello help hero herd he");
+            runtime
+                .exec("view:apply_operator({}, { buf:len_bytes() })")
+                .unwrap();
+            let baseline = mark_count(&runtime, id);
+            let mut rng = seed;
+            for step in 0..250 {
+                let r = xorshift(&mut rng);
+                let chunk = match r % 12 {
+                    0..=2 => {
+                        let c = char::from(b'a' + (r / 12 % 26) as u8);
+                        format!("pcall(function() view:insert('{c}') end)")
+                    }
+                    3 => "pcall(function() view:insert(' ') end)".to_owned(),
+                    4 => "pcall(function() view:delete_backward() end)".to_owned(),
+                    5 => "pcall(function() view:move('line_start') end)".to_owned(),
+                    6 => "pcall(function() iota.completion.trigger(view) end)".to_owned(),
+                    7 => "iota.completion.dismiss(view)".to_owned(),
+                    8 => "iota.completion.select(view, 1)".to_owned(),
+                    9 => "pcall(function() iota.completion.accept(view) end)".to_owned(),
+                    10 => "last_gen = iota.completion.__open(view, \
+                           iota.completion.__prefix_start(view) or 0, {}, \
+                           { allow_empty = true })"
+                        .to_owned(),
+                    _ => "if last_gen then iota.completion.__install(view, last_gen, \
+                          { 'helped', 'hemmed' }, { source = 'late', replace = true }) end"
+                        .to_owned(),
+                };
+                runtime
+                    .exec(&chunk)
+                    .unwrap_or_else(|err| panic!("seed {seed:#x} step {step}: {err}"));
+                if r.is_multiple_of(17) {
+                    clear(runtime.lua());
+                }
+                sweep(runtime.lua(), None);
+                let active = is_active(runtime.lua(), view);
+                assert_eq!(
+                    mark_count(&runtime, id),
+                    baseline + usize::from(active),
+                    "seed {seed:#x} step {step}: mark residue"
+                );
+                if !active {
+                    assert!(
+                        panel(runtime.lua(), view).is_none(),
+                        "seed {seed:#x} step {step}: panel for a dead session"
+                    );
+                }
+            }
+            clear(runtime.lua());
+            assert_eq!(mark_count(&runtime, id), baseline, "seed {seed:#x}: final");
+        }
     }
 
     #[tokio::test]

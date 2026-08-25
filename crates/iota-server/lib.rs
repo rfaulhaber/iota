@@ -742,6 +742,11 @@ impl ServeLoop {
         replace_jobs::clear(lua);
         iota_lua::io_effects::clear(lua);
         lsp::clear_requests(lua);
+        // Sessions last: their parked gathers died with `cancel_all` above and
+        // their batch stashes with the LSP leg, so closing every session here
+        // leaves a late batch nothing to land in (S-12). The epoch bumps reach
+        // this same tick's render — every client's panel erases now.
+        completion::clear(lua);
         if cancelled > 0
             && let Some(session) = owner.and_then(|id| self.sessions.get(&id))
         {

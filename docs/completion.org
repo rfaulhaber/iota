@@ -426,7 +426,7 @@ skipped source, never a raised error, never a dead session.
 - *Cap overflow*: highest-rank-first within =CANDIDATE_CAP=, panel
   footer row says =(clipped)= — the DIAGNOSTIC_CAP convention.
 
-* 10. Slice plan [4/5]
+* 10. Slice plan [5/5]
 
 ** DONE CS-1 — session + panel + buffer-word, end to end
 CLOSED: [2026-08-25 Tue]
@@ -471,7 +471,8 @@ both sites exercised (CP-10).
 path completion mid-buffer and mid-commandline; io-effect tests for
 =list_dir= incl. C-g mid-park.
 
-** TODO CS-5 — =measure_completion= + gates + churn
+** DONE CS-5 — =measure_completion= + gates + churn
+CLOSED: [2026-08-25 Tue]
 The CP-11 harness and numbers; =CANDIDATE_CAP= derived from gate (a);
 the C-g churn sweep extended over sessions/parked sources (the LS-6
 third-shape lesson: a dead session's late batch); as-built verdict
@@ -808,3 +809,89 @@ panel, accept rewrites the line; =:e src/ma= + =Tab= + =<cr>= +
 =<cr>= opens =src/main.rs= end to end; insert-mode =src/ma= +
 =C-n= → =main.rs file= at the text anchor, accept completes the
 token in-buffer.
+
+*CS-5 (2026-08-25).* The phase gate and the churn tail; no wire
+change, corpus at 37 pins. Two halves: the permanent
+=measure_completion= harness (the =measure_lsp= lineage, beside it in
+=iota-lua/lsp.rs=; run with =cargo test -p iota-lua --release
+measure_completion -- --ignored --nocapture=), and the C-g sweep
+extended over sessions — =completion::clear= as =run_cancel_sweep='s
+last subsystem leg, closing every session wholesale (CG1-5's uniform
+rule). The leg exists because =cancel_all= kills parked gather
+trampolines and =clear_spawns= drops queued ones: a surviving session
+would wait forever for installs, and an =allow_empty= session waits
+/invisibly/ — only its last returning gather ever closes it, so
+without the leg it leaks its mark, keeps =completion_active= truthy
+(silently eating the next C-g at the keymap layer), and blocks the
+auto trigger, forever. The sweep runs before the segment's render, so
+the epoch bumps reach every client as =PanelClose= in the same tick;
+a batch racing past the sweep drops at the S-12 generation seam.
+
+*The gate (CP-11): PASSED.* Release build, scripted peer (no server
+think time hides in the numbers); the composed form is the live
+dogfood below.
+
+- *Gate (a) — popup-open keystroke: PASS.* The engine sweep
+  (prefix re-read through the mark, =set_query=, full re-rank) is
+  linear at *~81 ns/candidate* in the all-match worst case (41 µs at
+  500 → 324 µs at 4 000); the panel repaint is flat at *4 µs*
+  regardless of population — the CP-4 score-per-keystroke /
+  indices-per-repaint split doing exactly what it promised. The
+  no-session sweep is 0 µs (the §11 regression control). Composed
+  against the live baseline below: ~0.70 ms worst-case at cap, ~30%
+  headroom inside the ≤1 ms class.
+- *Gate (b) — trigger→panel ≤ one frame: PASS, and it derives the
+  cap.* Sync trigger at cap (Lua consult + the one-time boundary
+  crossing + rank + first paint): 6.9 ms. An LSP batch install at cap
+  (drain 3 µs; resume — item normalization, stash, =__install=
+  crossing, re-rank — 13.3 ms). Install is linear at *~3.6 µs/item*
+  of JSON → Lua → Rust boundary crossing, so 4 000 fits the 16.7 ms
+  frame with ~20% headroom and 5 000 would not.
+- *Gate (c) — accept µs-class: PASS.* Plain accept 17 µs
+  main-thread. Resolve tail halves: send (accept segment incl. main
+  edit + park) 55 µs, stage 1 µs, resume (extras through the L-9
+  guard) 25 µs — every remaining millisecond of an auto-import
+  belongs to the server.
+
+*=CANDIDATE_CAP= 10 000 → 4 000*, and the derivation surprised in an
+instructive way: CP-11 predicted gate (a) would size the cap, but at
+81 ns/candidate the keystroke budget would have allowed nearly 8 000 —
+it is gate (b)'s /install/ that binds, the =DIAGNOSTIC_CAP= story
+repeating (the linear one-shot cost sets the constant, not
+steady-state use). The derivation lives as a comment on the constant.
+
+*Composed live dogfood* (=:bench 200 x=, 237 KB
+=crates/iota-server/lib.rs=, tree-sitter + real rust-analyzer):
+no-session baseline p50 *365–378 µs* across three runs (and 368 µs
+re-measured after full indexing — r-a on other cores does not move
+the keystroke p50). With a live session — panel open on =se=, and in
+the steady-state run r-a's flyimport batch installed under it
+(=serde_json::=, =select!(use …)= rows with kind columns) — p50
+*402–476 µs*, p90 646 µs, p99 845 µs: the session costs ~+35–100 µs
+at the ~2–4 k live population, well under the harness's all-match
+worst case because a non-matching prefix scores cheaply. Bench
+footnote: =min=2 µs= ticks appear with a panel open — the lockstep
+debug client's AL-1 one-behind artifact (unsolicited panel pushes
+desync a tick), not a real round trip.
+
+Tests: +2 engine (=clear= over buffer + commandline sessions with
+epoch/mark assertions; the §11 session/edit property as a
+seeded-xorshift interleaving fuzz — 3 seeds × 250 ops of keystrokes,
+motions, triggers, dismissals, accepts, stale installs, and mid-run
+=clear=s, with the mark/panel invariant checked after every sweep),
++1 composed churn test in the lsp layer (the LS-6 form, six rounds
+over three shapes: a parked trampoline swept mid-park with
+=$/cancelRequest= verified and the response racing in late; a
+spawn-queue gather under an invisible =allow_empty= session swept
+before it ever parks; a dead session's late batch presenting its
+generation — each round asserting no sessions, no marks, no panel,
+no pending, no stashes), +1 =#[ignore]='d harness. Workspace green,
+clippy clean.
+
+*Phase verdict:* CP-11 holds with headroom everywhere it was
+promised; the framework's keystroke story — engine-side sweep, one
+bulk crossing per policy moment, panel as paint — survives contact
+with a real server at real populations. Phase 8 complete; the CP-12
+"out" list (docs-on-selection, ghost text, the snippet engine, the
+semantic menu message, signature-help panels, frecency, the word
+index) stands untouched with its named triggers.

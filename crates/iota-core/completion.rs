@@ -19,9 +19,17 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 /// Per-session candidate cap (`MATCH_CAP` lineage): batches beyond it are
 /// dropped at arrival — sources run in priority order, so higher-priority
 /// batches survive preferentially — and the panel footer reports the clip
-/// (the `DIAGNOSTIC_CAP` convention). Provisional; CS-5 derives the real
-/// number from the CP-11 gate (a) budget.
-pub const CANDIDATE_CAP: usize = 10_000;
+/// (the `DIAGNOSTIC_CAP` convention).
+///
+/// Derived from the CP-11 gates (`measure_completion`, 2026-08-25), and —
+/// like `DIAGNOSTIC_CAP` — by the linear *install* cost, not steady-state
+/// use: an LSP batch install runs ~3.6 µs/item of boundary crossing
+/// (JSON → Lua → Rust per candidate), so 4 000 fits the 16.7 ms frame
+/// with ~15% headroom and 5 000 would not. The per-keystroke re-rank
+/// (~82 ns/candidate worst-case) costs +0.33 ms here — inside the
+/// composed ≤1 ms keystroke class with ~30% headroom on the dogfood
+/// baseline — and alone would have allowed nearly twice this cap.
+pub const CANDIDATE_CAP: usize = 4_000;
 
 /// One completion candidate as a source produced it (CP-4). `label` is what
 /// the panel shows; matching runs against `filter_text | label`; ranking

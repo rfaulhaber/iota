@@ -1604,7 +1604,8 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     findings in =docs/lsp.org= §14. 1032 workspace tests green.
     Remaining Phase 9 tie-off: the completion /source/ ships with
     Phase 8 against the §12 seam.
-75. [ ] (opened 2026-08-24): *Completion framework* (Phase 8) — design
+75. [X] (opened 2026-08-24, closed 2026-08-25): *Completion framework*
+    (Phase 8) — design
     closed as =docs/completion.org= (decisions CP-1..CP-12, slices
     CS-1..CS-5), the first phase built /on/ the validated two-domain
     model rather than as a test of it. The popup is *server-painted
@@ -1673,7 +1674,25 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     =<cr>= recording wrap swallowed accept, fixed with a declining
     =when= (fallthrough); =.=-repeat of accepted text is a named
     Phase 10 gap. Live: =:e src/ma= + =Tab= opens the file end to
-    end. Next: CS-5 (=measure_completion=, gates, churn).
+    end. CS-5 landed 2026-08-25, closing the phase — the permanent
+    =measure_completion= harness (the =measure_lsp= lineage), the
+    CP-11 gates all PASSED, and the C-g sweep extended over
+    sessions/parked sources (=completion::clear= as
+    =run_cancel_sweep='s last leg — an =allow_empty= session whose
+    gathers die with =cancel_all= would otherwise leak forever).
+    Discovery: =CANDIDATE_CAP= (10 000 → *4 000*) is derived by the
+    LSP *batch-install* frame budget (~3.6 µs/item of boundary
+    crossing; 5 000 would blow the frame), not gate (a)'s keystroke
+    budget as designed — the =DIAGNOSTIC_CAP= story repeating.
+    Keystroke re-rank is 81 ns/candidate (+0.33 ms at cap, ~30%
+    headroom composed); accept 17 µs, resolve tail 55/1/25 µs.
+    Composed dogfood =:bench= with a live session ~0.5 ms p50 vs
+    ~0.37 ms without. Tests: a seeded-interleaving session/edit
+    property (§11's promise), the LS-6-form churn test (parked
+    trampoline / spawn-queue gather under an invisible session / a
+    dead session's late batch), engine =clear= coverage. No wire
+    change; corpus at 37 pins. Verdict and as-builts in
+    =docs/completion.org= §12. *Phase 8 complete.*
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:
@@ -2169,9 +2188,15 @@ completion → LSP → vim/emacs → workspaces → docs. The real questions:
 * Post-Core Phases [/]
 (Sequencing below is intent, not schedule. Re-plan at alpha.)
 
-** TODO Phase 8: Completion Framework (1-2 months)
+** DONE Phase 8: Completion Framework (1-2 months)
+CLOSED: [2026-08-25 Tue]
 Source interface; buffer-word / path / command sources; popup; fuzzy
 filtering; keybindings.
+*Phase gate — PASSED 2026-08-25 (CP-11, plan item 75):* popup-open
+keystroke +0.33 ms worst-case at =CANDIDATE_CAP= (derived 4 000, by the
+batch-install frame budget); trigger→panel and an install at cap inside
+one frame; accept µs-class; composed dogfood =:bench= with a live
+session ~0.5 ms p50. Gate numbers in =docs/completion.org= §12.
 /(Design closed 2026-08-24 as =docs/completion.org= — decisions
 CP-1..CP-12, slices CS-1..CS-5; plan item 75. Includes the Phase 9
 tie-off: the LSP completion source against the =docs/lsp.org= §12
