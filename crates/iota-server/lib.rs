@@ -671,6 +671,10 @@ impl ServeLoop {
             .and_then(|session| session.conn.focused_core())
             .map(|(_, core)| core);
         completion::sweep(self.runtime.lua(), acting);
+        // Dispatch what the segment queued via `iota.command.spawn` — parked
+        // completion gathers, mainly (CS-3). Before the demotion drain, so a
+        // spawned command that parks is owned by this segment's owner.
+        self.dispatcher.drain_spawns(self.runtime.lua());
         for id in self.dispatcher.take_newly_demoted() {
             if let Some(owner) = owner {
                 self.command_owners.insert(id, owner);
@@ -726,6 +730,7 @@ impl ServeLoop {
     fn run_cancel_sweep(&mut self, owner: Option<ConnId>) {
         let cancelled = self.dispatcher.parked_count();
         self.dispatcher.cancel_all();
+        Dispatcher::clear_spawns(self.runtime.lua());
         self.command_owners.clear();
         // Command-bound prompt/clipboard entries drop — the late reply then
         // hits a missing entry and no-ops (CG1-6). Fire-and-forget clipboard

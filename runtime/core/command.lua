@@ -27,6 +27,19 @@ function iota.command.run(ctx, name, args)
   return fn(ctx)
 end
 
+-- Queue `fn` to run as its own dispatched command after the current segment
+-- (docs/completion.org CS-3): a fresh coroutine with full yield-demotion
+-- rights, owned by the queueing segment's owner. This is how synchronous
+-- policy code (a sweep consult, a trigger) hands off work that needs to
+-- park — it cannot yield itself, but a spawned command can. The server
+-- drains the queue after each segment; a C-g sweep clears it unrun.
+iota.command.__spawn_queue = iota.command.__spawn_queue or {}
+function iota.command.spawn(fn)
+  assert(type(fn) == "function", "command.spawn: fn must be a function")
+  local queue = iota.command.__spawn_queue
+  queue[#queue + 1] = fn
+end
+
 -- Global cancel (async-loop.org §9, CG1-8): drop whatever is pending — the
 -- view's half-typed operator, then every demoted command and its background
 -- work via the server's C-g sweep. Non-yielding by design: a cancel that

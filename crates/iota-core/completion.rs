@@ -24,9 +24,8 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 pub const CANDIDATE_CAP: usize = 10_000;
 
 /// One completion candidate as a source produced it (CP-4). `label` is what
-/// the panel shows and accept inserts; matching runs against
-/// `filter_text | label`; ranking ties break on `sort_text | label`.
-/// `edit_range` / resolve `data` join in CS-3 with the LSP source.
+/// the panel shows; matching runs against `filter_text | label`; ranking
+/// ties break on `sort_text | label`; accept inserts `insert_text | label`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Candidate {
     pub label: String,
@@ -41,6 +40,22 @@ pub struct Candidate {
     /// The source's registration priority: ranks after match score, before
     /// `sort_text` (CP-4). Higher ranks earlier.
     pub priority: i64,
+    /// What accept inserts when it differs from the label (an LSP
+    /// `textEdit.newText` / `insertText`, snippet-stripped per CP-8).
+    pub insert_text: Option<String>,
+    /// Bytes immediately *before* the session anchor that accept's
+    /// replacement also covers — the engine form of CP-4's `edit_range`: a
+    /// server `textEdit` starting before the anchor (CP-9), or a path
+    /// source's dot-file basename (CS-4). Text before the anchor is stable
+    /// while a session lives (CP-3 kills on edits through it), so a byte
+    /// count re-anchored through the mark at accept time stays valid.
+    pub extend_left: u32,
+    /// Byte offset into the accepted text where the caret lands (a stripped
+    /// snippet's `$0`, CP-8); `None` means after the inserted text.
+    pub caret_offset: Option<u32>,
+    /// Opaque backing reference for resolve-at-accept (CP-9): the producing
+    /// layer's `(batch, index)` into state the engine never inspects.
+    pub data: Option<(u64, u32)>,
 }
 
 impl Candidate {
@@ -113,6 +128,16 @@ impl CandidateStore {
             self.items.push(candidate);
         }
         self.rescore();
+    }
+
+    /// Replace `source`'s previous batch with `batch` and re-rank — the
+    /// CP-9 `isIncomplete` re-query path, where appending would duplicate
+    /// every re-served candidate. Candidates from other sources keep their
+    /// positions relative to each other; the cap check runs as on any push.
+    pub fn replace_batch(&mut self, source: &str, batch: impl IntoIterator<Item = Candidate>) {
+        self.items
+            .retain(|candidate| candidate.source.as_deref() != Some(source));
+        self.push_batch(batch);
     }
 
     /// Re-rank against `query` — the sweep's per-keystroke call. Prefixes
@@ -403,6 +428,36 @@ mod tests {
         assert_eq!(store.total(), CANDIDATE_CAP);
         store.set_query("word");
         assert_eq!(store.ranked().len(), CANDIDATE_CAP);
+    }
+
+    #[test]
+    fn replace_batch_swaps_one_sources_candidates_and_keeps_the_rest() {
+        let mut store = CandidateStore::new();
+        store.push_batch([
+            Candidate {
+                label: "word_local".to_owned(),
+                source: Some("buffer-word".to_owned()),
+                ..Candidate::default()
+            },
+            Candidate {
+                label: "word_first".to_owned(),
+                source: Some("lsp".to_owned()),
+                ..Candidate::default()
+            },
+        ]);
+        store.set_query("word");
+        // The isIncomplete re-query shape (CP-9): the lsp batch is replaced
+        // wholesale; append would have kept "word_first" as a duplicate peer.
+        store.replace_batch(
+            "lsp",
+            [Candidate {
+                label: "word_second".to_owned(),
+                source: Some("lsp".to_owned()),
+                ..Candidate::default()
+            }],
+        );
+        assert_eq!(ranked_labels(&store), ["word_local", "word_second"]);
+        assert_eq!(store.total(), 2);
     }
 
     #[test]

@@ -273,8 +273,27 @@ impl ServerInstance {
             ),
             "workspace/executeCommand" => caps.execute_command_provider.is_some(),
             "workspace/symbol" => provided(&caps.workspace_symbol_provider),
+            "textDocument/completion" => caps.completion_provider.is_some(),
+            // Like codeAction/resolve: a flag *on* the provider options, not
+            // a provider of its own — absent means items arrive fully formed.
+            "completionItem/resolve" => matches!(
+                &caps.completion_provider,
+                Some(options) if options.resolve_provider == Some(true)
+            ),
             _ => false,
         }
+    }
+
+    /// The advertised completion trigger characters (empty when none, or
+    /// before `Ready`) — the Lua source's registration metadata
+    /// (docs/completion.org CS-3), surfaced as strings so `lsp_types`
+    /// stays confined to this crate.
+    pub fn completion_trigger_characters(&self) -> Vec<String> {
+        self.capabilities
+            .as_ref()
+            .and_then(|caps| caps.completion_provider.as_ref())
+            .and_then(|provider| provider.trigger_characters.clone())
+            .unwrap_or_default()
     }
 
     /// Send `method` with `params`, correlated to `token`; the reply
@@ -678,6 +697,10 @@ mod tests {
                     "codeActionProvider": { "resolveProvider": true },
                     "executeCommandProvider": { "commands": ["x"] },
                     "workspaceSymbolProvider": true,
+                    "completionProvider": {
+                        "triggerCharacters": [".", "::"],
+                        "resolveProvider": true,
+                    },
                 }
             })),
         })
@@ -696,7 +719,28 @@ mod tests {
         assert!(instance.supports("codeAction/resolve"));
         assert!(instance.supports("workspace/executeCommand"));
         assert!(instance.supports("workspace/symbol"));
+        assert!(instance.supports("textDocument/completion"));
+        assert!(instance.supports("completionItem/resolve"));
         assert!(!instance.supports("textDocument/unknown"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_completion_provider_without_resolve_reads_as_no_resolve() {
+        let (mut instance, mut peer) = start_instance(noop_waker());
+        let Some(Message::Request { id, .. }) = peer.recv().await else {
+            panic!("expected the initialize request");
+        };
+        peer.send(Message::Response {
+            id,
+            result: Ok(json!({
+                "capabilities": { "completionProvider": {} }
+            })),
+        })
+        .await
+        .unwrap();
+        pump_until(&mut instance, 1).await;
+        assert!(instance.supports("textDocument/completion"));
+        assert!(!instance.supports("completionItem/resolve"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

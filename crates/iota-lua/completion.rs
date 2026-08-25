@@ -58,6 +58,14 @@ struct Session {
     /// The view's editing state at open: a transition kills the session
     /// (CP-3 — leaving insert means the user stopped completing).
     state_name: String,
+    /// S-12 supersession (CP-2/CS-3): a parked source's batch installs only
+    /// while its generation matches — a batch gathered for a session that
+    /// died or was replaced is dropped at this seam.
+    generation: u64,
+    /// Some source's last batch said `isIncomplete` (CP-9): a prefix change
+    /// asks the Lua policy layer to re-query instead of trusting the local
+    /// re-filter.
+    incomplete: bool,
     /// Panel geometry, snapshotted from the `completion.max_*` settings at
     /// open; a mid-session settings change applies from the next session.
     max_height: usize,
@@ -68,6 +76,9 @@ struct Session {
 #[derive(Default)]
 struct CompletionState {
     sessions: HashMap<ViewId, Session>,
+    /// Session generation mint — never reused, so a stale install can never
+    /// collide with a successor session on the same view.
+    next_generation: u64,
     /// Per-view panel epoch. Survives its session so the close repaints.
     epochs: HashMap<ViewId, u64>,
     /// Whether `completion.auto` is enabled at *any* settings scope — the
@@ -341,7 +352,8 @@ pub fn sweep(lua: &Lua, acting: Option<ViewId>) {
             }
         }
 
-        with_state(lua, |state| {
+        let requery: Vec<ViewId> = with_state(lua, |state| {
+            let mut requery = Vec::new();
             for (view, verdict) in verdicts {
                 match verdict {
                     Verdict::Unchanged => {}
@@ -352,12 +364,32 @@ pub fn sweep(lua: &Lua, acting: Option<ViewId>) {
                     Verdict::Refilter(prefix) => {
                         if let Some(session) = state.sessions.get_mut(&view) {
                             refilter(session, &prefix);
+                            let incomplete = session.incomplete;
                             bump_epoch(state, view);
+                            if incomplete {
+                                requery.push(view);
+                            }
                         }
                     }
                 }
             }
+            requery
         });
+        // An isIncomplete source cannot be trusted to local re-filtering
+        // (CP-9): one bounded policy call per moved prefix asks Lua to
+        // re-consult it. Error-isolated like the auto consult (E-1).
+        for view_id in requery {
+            let func = lua
+                .globals()
+                .get::<Table>("iota")
+                .and_then(|iota| iota.get::<Table>("completion"))
+                .and_then(|completion| completion.get::<Function>("__requery"));
+            if let Ok(func) = func
+                && let Err(err) = func.call::<()>(ViewHandle::new(view_id))
+            {
+                log::warn!("completion: requery failed: {err}");
+            }
+        }
     }
 
     // The auto-trigger consult (CP-5): at most one bounded policy call into
@@ -515,15 +547,24 @@ fn mint(
 struct Geometry {
     max_height: usize,
     max_width: usize,
+    /// Open even when no candidate matches yet: parked sources are still
+    /// gathering and their batches will install into this session (CS-3).
+    /// Without it a zero-match trigger opens nothing (the CS-1 rule).
+    allow_empty: bool,
+    /// A synchronous source's opening batch already said `isIncomplete`
+    /// (CP-9) — rare, but the re-query consult must arm from the start.
+    incomplete: bool,
 }
 
+/// Returns the new session's generation — the handle a parked gather's
+/// install must present (S-12) — or `None` when nothing opened.
 fn open(
     lua: &Lua,
     view_id: ViewId,
     anchor_offset: usize,
     items: Vec<Candidate>,
     geometry: Geometry,
-) -> bool {
+) -> Option<u64> {
     // Theme policy is arbitrary Lua and must not observe a held borrow:
     // resolve styles before touching editor or state.
     let style = |group: &str| {
@@ -541,7 +582,11 @@ fn open(
 
     // At most one session per view (CP-3): a re-trigger replaces, freeing the
     // old anchor before minting the new one.
-    let old = with_state(lua, |state| state.sessions.remove(&view_id));
+    let (old, generation) = with_state(lua, |state| {
+        let generation = state.next_generation;
+        state.next_generation += 1;
+        (state.sessions.remove(&view_id), generation)
+    });
     let had_old = old.is_some();
 
     let minted = lua
@@ -556,13 +601,15 @@ fn open(
             selected: None,
             last_prefix: String::new(),
             state_name,
+            generation,
+            incomplete: geometry.incomplete,
             max_height: geometry.max_height.max(1),
             max_width: geometry.max_width.max(1),
             styles,
         };
         session.store.push_batch(items);
         refilter(&mut session, &prefix);
-        if session.store.ranked().is_empty() {
+        if session.store.ranked().is_empty() && !geometry.allow_empty {
             // Nothing to show: free the mark and report failure rather than
             // opening an invisible session.
             if let Some(mut editor) = lua.app_data_mut::<Editor>()
@@ -587,7 +634,7 @@ fn open(
             bump_epoch(state, view_id);
         });
     }
-    opened_some
+    opened_some.then_some(generation)
 }
 
 fn close(lua: &Lua, view_id: ViewId) -> bool {
@@ -651,6 +698,13 @@ fn candidate_from_value(value: mlua::Value) -> mlua::Result<Option<Candidate>> {
             let Some(label) = table.get::<Option<String>>("label")? else {
                 return Ok(None);
             };
+            let data = match (
+                table.get::<Option<u64>>("data_batch")?,
+                table.get::<Option<u32>>("data_item")?,
+            ) {
+                (Some(batch), Some(item)) => Some((batch, item)),
+                _ => None,
+            };
             Ok(Some(Candidate {
                 label,
                 kind: table.get("kind")?,
@@ -659,6 +713,10 @@ fn candidate_from_value(value: mlua::Value) -> mlua::Result<Option<Candidate>> {
                 sort_text: table.get("sort_text")?,
                 filter_text: table.get("filter_text")?,
                 priority: table.get::<Option<i64>>("priority")?.unwrap_or(0),
+                insert_text: table.get("insert_text")?,
+                extend_left: table.get::<Option<u32>>("replace_before")?.unwrap_or(0),
+                caret_offset: table.get("caret_offset")?,
+                data,
             }))
         }
         _ => Ok(None),
@@ -708,12 +766,18 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                         max_width: opts
                             .get::<Option<usize>>("max_width")?
                             .unwrap_or(DEFAULT_PANEL_WIDTH),
+                        allow_empty: opts.get::<Option<bool>>("allow_empty")?.unwrap_or(false),
+                        incomplete: opts.get::<Option<bool>>("incomplete")?.unwrap_or(false),
                     },
                     None => Geometry {
                         max_height: DEFAULT_PANEL_HEIGHT,
                         max_width: DEFAULT_PANEL_WIDTH,
+                        allow_empty: false,
+                        incomplete: false,
                     },
                 };
+                // The generation (truthy) doubles as "opened"; parked
+                // gathers present it at `__install` (S-12).
                 Ok(open(lua, view_id, anchor_offset, candidates, geometry))
             },
         )?,
@@ -725,6 +789,78 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
             let view_id = view.view_id();
             drop(view);
             Ok(close(lua, view_id))
+        })?,
+    )?;
+
+    // A parked source's batch landing (CS-3): install into the session's
+    // store *if* `generation` still names the live session (S-12 — a batch
+    // for a dead or replaced session drops here), re-ranked against the
+    // current prefix by construction (the query is already set; this is
+    // the point of the mark-anchored design). Returns the store's total
+    // candidate count, or nil when superseded. `opts.replace` swaps the
+    // source's previous batch (the isIncomplete re-query); `opts.incomplete`
+    // arms the re-query-on-prefix-change consult (CP-9).
+    completion.set(
+        "__install",
+        lua.create_function(
+            |lua,
+             (view, generation, items, opts): (
+                UserDataRef<ViewHandle>,
+                u64,
+                Table,
+                Option<Table>,
+            )| {
+                let view_id = view.view_id();
+                drop(view);
+                let mut candidates = Vec::new();
+                for entry in items.sequence_values::<mlua::Value>() {
+                    if let Some(candidate) = candidate_from_value(entry?)? {
+                        candidates.push(candidate);
+                    }
+                }
+                let (source, incomplete, replace) = match &opts {
+                    Some(opts) => (
+                        opts.get::<Option<String>>("source")?,
+                        opts.get::<Option<bool>>("incomplete")?.unwrap_or(false),
+                        opts.get::<Option<bool>>("replace")?.unwrap_or(false),
+                    ),
+                    None => (None, false, false),
+                };
+                Ok(with_state(lua, |state| {
+                    let session = state.sessions.get_mut(&view_id)?;
+                    if session.generation != generation {
+                        return None;
+                    }
+                    let installed = !candidates.is_empty();
+                    match (&source, replace) {
+                        (Some(source), true) => session.store.replace_batch(source, candidates),
+                        _ => session.store.push_batch(candidates),
+                    }
+                    session.incomplete = incomplete;
+                    let total = session.store.total();
+                    if installed || replace {
+                        // The rows changed identity under any selection
+                        // (the refilter rule); an install that changed
+                        // nothing repaints nothing.
+                        session.selected = None;
+                        bump_epoch(state, view_id);
+                    }
+                    Some(total)
+                }))
+            },
+        )?,
+    )?;
+
+    // Total stored candidates for `view`'s session (not the matched
+    // count) — how a gather learns "every source reported, nothing came"
+    // and closes the invisible session it opened with `allow_empty`.
+    completion.set(
+        "__total",
+        lua.create_function(|lua, view: UserDataRef<ViewHandle>| {
+            let total = lua
+                .app_data_ref::<CompletionState>()
+                .and_then(|state| Some(state.sessions.get(&view.view_id())?.store.total()));
+            Ok(total)
         })?,
     )?;
 
@@ -813,15 +949,18 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // The accept handoff (CP-7): the selected label plus the current prefix,
-    // read through the anchor mark so it is current by construction. The
-    // edit itself is Lua policy (`iota.completion.accept`).
+    // The accept handoff (CP-7/CP-9): what to insert, the current prefix
+    // (read through the anchor mark so it is current by construction), any
+    // pre-anchor text the candidate's edit also covers (`before`, the
+    // engine form of the server textEdit range winning over the anchor),
+    // the stripped-snippet caret, and the resolve back-reference. The edit
+    // itself is Lua policy (`iota.completion.accept`).
     completion.set(
         "__accept_info",
         lua.create_function(|lua, view: UserDataRef<ViewHandle>| {
             let view_id = view.view_id();
             drop(view);
-            let (label, buffer_id, anchor) = {
+            let (candidate, buffer_id, anchor) = {
                 let Some(state) = lua.app_data_ref::<CompletionState>() else {
                     return Ok(mlua::Value::Nil);
                 };
@@ -837,9 +976,9 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                 let Some(candidate) = session.store.candidate(entry.item) else {
                     return Ok(mlua::Value::Nil);
                 };
-                (candidate.label.clone(), session.buffer, session.anchor)
+                (candidate.clone(), session.buffer, session.anchor)
             };
-            let prefix = {
+            let (prefix, before) = {
                 let Some(editor) = lua.app_data_ref::<Editor>() else {
                     return Ok(mlua::Value::Nil);
                 };
@@ -858,14 +997,35 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                 if head < anchor_offset {
                     return Ok(mlua::Value::Nil);
                 }
-                match buffer.slice(anchor_offset, head) {
-                    Ok(text) => text,
-                    Err(_) => return Ok(mlua::Value::Nil),
-                }
+                let Ok(prefix) = buffer.slice(anchor_offset, head) else {
+                    return Ok(mlua::Value::Nil);
+                };
+                // The pre-anchor span the edit extends over, re-anchored
+                // through the mark: a count pinned at install stays valid
+                // because CP-3 kills the session on edits before the anchor.
+                let extend = (candidate.extend_left as usize).min(anchor_offset);
+                let before = if extend > 0 {
+                    buffer
+                        .slice(anchor_offset - extend, anchor_offset)
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                (prefix, before)
             };
             let info = lua.create_table()?;
-            info.set("text", label)?;
+            info.set("text", candidate.insert_text.unwrap_or(candidate.label))?;
             info.set("prefix", prefix)?;
+            if !before.is_empty() {
+                info.set("before", before)?;
+            }
+            if let Some(caret) = candidate.caret_offset {
+                info.set("caret_offset", caret)?;
+            }
+            if let Some((batch, item)) = candidate.data {
+                info.set("data_batch", batch)?;
+                info.set("data_item", item)?;
+            }
             Ok(mlua::Value::Table(info))
         })?,
     )?;
@@ -1377,5 +1537,101 @@ mod tests {
             .exec("assert(iota.completion.active(view))")
             .unwrap();
         assert_eq!(panel_labels(runtime.lua(), view), ["dotted_one"]);
+    }
+
+    // ── CS-3: generations, installs, rich accepts ────────────────────
+
+    #[tokio::test]
+    async fn install_respects_generation_and_lands_against_the_current_prefix() {
+        let (runtime, _, view) = setup("hello he");
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        runtime
+            .exec(
+                r#"
+                -- An allow_empty open: parked sources are "still out there".
+                gen = iota.completion.__open(view, buf:len_bytes() - 2, {}, { allow_empty = true })
+                assert(gen ~= nil)
+                -- A batch presenting a dead generation drops at the seam (S-12).
+                assert(iota.completion.__install(view, gen + 1, { "hedge" },
+                  { source = "x", replace = true }) == nil)
+                assert(iota.completion.__total(view) == 0)
+                "#,
+            )
+            .unwrap();
+        assert!(panel(runtime.lua(), view).is_none());
+
+        // The prefix moves before the batch lands…
+        runtime.exec("view:insert('l')").unwrap();
+        sweep(runtime.lua(), None);
+        runtime
+            .exec(
+                r#"
+                assert(iota.completion.active(view))
+                -- …and the late batch re-filters against "hel", not "he"
+                -- (CP-3: the point of the mark-anchored design).
+                assert(iota.completion.__install(view, gen, { "helper", "hectic" },
+                  { source = "x", replace = true }) == 2)
+                "#,
+            )
+            .unwrap();
+        assert_eq!(panel_labels(runtime.lua(), view), ["helper"]);
+    }
+
+    #[tokio::test]
+    async fn accept_extends_left_of_the_anchor_when_the_candidate_says_so() {
+        // The dot-file shape: the anchor sits after the "." (not a word
+        // char), the candidate replaces through it (CP-9's textEdit form).
+        let (runtime, _, _view) = setup("x .gi");
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        runtime
+            .exec(
+                r#"
+                iota.completion.register{
+                  name = "test-dotfile",
+                  complete = function(ctx)
+                    return { { label = ".gitignore", replace_before = 1 } }
+                  end,
+                }
+                assert(iota.completion.trigger(view))
+                iota.completion.select(view, 1)
+                assert(iota.completion.accept(view))
+                assert(buf:text() == "x .gitignore", buf:text())
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn accept_places_the_caret_at_the_candidate_stop_in_one_undo_node() {
+        let (runtime, _, _view) = setup("se");
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        runtime
+            .exec(
+                r#"
+                iota.completion.register{
+                  name = "test-caret",
+                  complete = function(ctx)
+                    return { { label = "seq", insert_text = "seq()", caret_offset = 4 } }
+                  end,
+                }
+                assert(iota.completion.trigger(view))
+                iota.completion.select(view, 1)
+                assert(iota.completion.accept(view))
+                assert(buf:text() == "seq()", buf:text())
+                -- CP-8: the caret pulled back inside the inserted text…
+                local head = view:cursors()[1].head
+                assert(head == 4, tostring(head))
+                -- …and the pullback did not split the accept's undo node.
+                view:undo()
+                assert(buf:text() == "se", buf:text())
+                "#,
+            )
+            .unwrap();
     }
 }

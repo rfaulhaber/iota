@@ -426,7 +426,7 @@ skipped source, never a raised error, never a dead session.
 - *Cap overflow*: highest-rank-first within =CANDIDATE_CAP=, panel
   footer row says =(clipped)= — the DIAGNOSTIC_CAP convention.
 
-* 10. Slice plan [2/5]
+* 10. Slice plan [3/5]
 
 ** DONE CS-1 — session + panel + buffer-word, end to end
 CLOSED: [2026-08-25 Tue]
@@ -451,7 +451,8 @@ auto-trigger policy consult included.
 filter_text precedence); sweep cost sampled in a =:bench= run with a
 session open.
 
-** TODO CS-3 — the LSP source
+** DONE CS-3 — the LSP source
+CLOSED: [2026-08-25 Tue]
 CP-9 complete: park through L-3, =isIncomplete=, =textEdit= range,
 =snippetSupport: false= + stripper (CP-8), resolve-at-accept with the
 L-9 guard, capability-gated registration. Closes the Phase 9 tie-off.
@@ -642,3 +643,95 @@ candidates every keystroke p50 283–314 µs, so sweep+re-rank ≈
 +100 µs at that population. Extrapolated to the 10 000 cap that is
 roughly +0.5 ms — inside the composed ≤1 ms class but the reason
 gate (a) formally derives =CANDIDATE_CAP= in CS-5.
+
+*CS-3 (2026-08-25).* As designed; no wire change, corpus untouched at
+37 pins. The load-bearing addition is *how a source parks without the
+panel waiting* (CP-2): =trigger= runs each source in an /inner/
+coroutine — one that returns without yielding contributes to the
+synchronous open, one that yields is handed off half-run to its own
+spawned command (new =iota.command.spawn= queue, drained by
+=Dispatcher::drain_spawns= in =after_segment= before the demotion
+drain, so ownership attribution holds). The spawned trampoline
+re-yields the source's effect and forwards resume values until the
+source returns, then installs by generation (=__install=, S-12 at the
+engine seam: dead or replaced sessions drop the batch). Because the
+LSP request is staged-and-sent /before/ the source's first yield,
+parallel parking sources overlap on the wire; only their installs
+serialize. This also closed CS-2's named auto-path gap by
+construction: the consult contains every yield inside inner
+coroutines, so the sweep's synchronous =__auto_consult= call is safe
+with parking sources registered.
+
+Deviations, discoveries, and named gaps:
+- *rust-analyzer withholds import completions from clients that defer
+  nothing.* Declaring =resolveSupport= for =additionalTextEdits=
+  alone leaves =resolveProvider: false= and no flyimport candidates
+  at all (measured against 2026-06 r-a with a raw-handshake probe);
+  it wants documentation or detail lazy too. Declared
+  =["documentation", "additionalTextEdits"]= — documentation is
+  unused until CP-12's docs panel (and resolve-at-selection is the
+  right shape for it anyway), while =detail= stays eager for the
+  panel column. The import path rides the label (=labelDetailsSupport=
+  stays undeclared). This is the codeActionLiteralSupport lesson
+  repeated: capability negotiation has load-bearing corners only real
+  servers reveal.
+- *=textEdit= handling is insert-shaped:* the range /start/ becomes a
+  per-candidate =extend_left= byte count computed at install against
+  the request-time anchor (sound while the session lives — CP-3 kills
+  on edits before the anchor; accept re-anchors the count through the
+  mark and compares the actual =before= text per cursor, so a
+  divergent secondary cursor degrades to a plain prefix replace). A
+  range /end/ past the request head (replace-mode word tails) is
+  ignored. =InsertReplaceEdit= is tolerated by taking its =insert=
+  half, though undeclared support means servers should not send it.
+- *Selection resets on every non-empty batch install*, extending the
+  CS-1 refilter rule: rows change identity under a landing batch, and
+  a =<cr>= racing a slow install must not accept a row that just
+  moved. The cost — re-selecting when a batch lands mid-browse — is
+  the honest half of the trade.
+- *A zero-match trigger with parked sources opens an invisible
+  session* (=allow_empty=): the panel appears when a batch lands; the
+  "No completion" verdict is deferred to the last returning gather
+  (=__total= = 0 → quiet close). CS-1's zero-match-opens-nothing rule
+  still holds for all-synchronous triggers.
+- *isIncomplete:* per-source batches replace
+  (=CandidateStore::replace_batch=) rather than append; the sweep's
+  =Refilter= verdict makes one error-isolated =__requery= policy call
+  when the session is armed, which re-consults only the incomplete
+  sources; an in-flight predecessor is superseded via the new
+  =iota.lsp.__cancel= (evict + best-effort =$/cancelRequest= + waiter
+  fired so the superseded trampoline resumes into a quiet =cancelled=
+  skip), and a per-source sequence guard drops a slow old batch that
+  would otherwise clobber its successor.
+- *Resolve-at-accept is stage_edit_summary reuse:* eager
+  =additionalTextEdits= stage and apply in the accept's own segment
+  (guard trivially current); a =data=-carrying item parks the accept
+  tail on =completionItem/resolve= with the single-buffer guard
+  pinned at the finish's flush — a buffer that moved during the round
+  trip drops the extras whole with a message (the L-9 degenerate case,
+  live-verified). Raw response items stay Rust-side in FIFO-capped
+  batch stashes (=MAX_COMPLETION_BATCHES= 8); an evicted stash
+  degrades accept to the main edit.
+- *The CP-8 stripper* covers tab stops, placeholders (nested),
+  =${n|choices|}= (first choice), and escapes; =$name=/=${VAR}= pass
+  through literally — with =insertTextFormat: 2= as the only entry
+  condition, mangling a legitimate =$= is impossible for conforming
+  plain-text payloads. =$0= becomes a per-candidate =caret_offset=;
+  accept pulls every cursor back /after/ the undo group closes (a
+  plain motion), so the whole accept still restores as one node.
+
+Verified: +1 store test (replace_batch), +3 engine tests (generation
+supersession + install-against-current-prefix at the =__install=
+seam, extend-left accept, caret pullback in one undo node), +10
+lsp-layer tests (the stripper grammar, and scripted-peer flows:
+moved-prefix install, isIncomplete re-query with batch replacement
+and disarm, eager extras same-segment, resolve auto-import, stale
+resolve drop, generation supersession across a re-trigger, C-g
+eviction with =$/cancelRequest= and a harmlessly late response,
+pre-anchor textEdit extension, snippet strip + caret, capability
+skip), +2 instance capability arms. Workspace green. Live smoke
+through the debug client against real rust-analyzer: =self.= +
+=C-n= → members with kind/detail columns ranked fields-first,
+select, accept; =zeta_hel= flyimport candidate → accept inserts the
+call /and/ =use crate::util::zeta_helper;= lands at the top via the
+parked resolve tail.

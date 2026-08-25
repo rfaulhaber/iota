@@ -1648,9 +1648,22 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     state-transition death, and the Unicode prefix anchor — two CS-1
     gaps closed. No wire change; corpus stays at 37 pins. Bench
     sample: 237 KB buffer, session re-ranking ~2.2 k candidates,
-    keystroke p50 283–314 µs vs 199 µs without (+~100 µs). Next: CS-3
-    (LSP source) and CS-4 (sites) — parallel-safe per the slice
-    dependency note.
+    keystroke p50 283–314 µs vs 199 µs without (+~100 µs). CS-3
+    landed 2026-08-25 — the LSP source on the §12 seam (*closes the
+    Phase 9 tie-off, AC-8's leftover*): parked gathers as spawned
+    trampoline commands (=iota.command.spawn= /
+    =Dispatcher::drain_spawns=; requests overlap on the wire, installs
+    land by generation against the /current/ prefix), =isIncomplete=
+    re-query with =$/cancelRequest= supersession, per-candidate
+    =textEdit= left-extension, the CP-8 stripper, and resolve-at-accept
+    through the L-9 single-buffer guard. Discovery: rust-analyzer
+    withholds import completions unless =resolveSupport= defers
+    documentation or detail — declared =["documentation",
+    "additionalTextEdits"]= (the codeActionLiteralSupport lesson
+    again). Live: =self.= members and a flyimport auto-import via the
+    parked resolve, through the debug client. No wire change; corpus
+    at 37 pins. As-builts in =docs/completion.org= §12. Next: CS-4
+    (sites), then CS-5 (gates).
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:

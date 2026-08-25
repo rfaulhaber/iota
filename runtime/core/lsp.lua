@@ -450,6 +450,49 @@ iota.command.define("lsp-code-action", function(ctx)
   end
 end)
 
+-- ── The completion source (docs/completion.org CP-9, CS-3) ──────────
+
+-- Phase 9's one deliberate leftover (AC-8): `textDocument/completion` as a
+-- source on the §12 seam — a thin rider on the L-3 request machinery. The
+-- park is the same yield every feature shim does; `filterText`/`sortText`
+-- and the `textEdit` range ride the candidate rows the engine take
+-- normalized; the resolve-at-accept tail lives in `iota.completion.accept`.
+local function lsp_complete(ctx)
+  if iota.lsp.__completion_caps == nil or iota.lsp.__request == nil then return nil end
+  if not iota.lsp.__completion_caps(ctx.buffer) then return nil end
+  local head = primary_cursor(ctx.view).head
+  local token, err = iota.lsp.__request(ctx.buffer, "completion", head, head - #ctx.prefix)
+  if not token then return nil, err end
+  -- Attribute the in-flight token so a re-query can supersede it (§9's
+  -- isIncomplete storm: best-effort `$/cancelRequest` on the predecessor).
+  if ctx.track then ctx.track(token) end
+  coroutine.yield({ __effect = "lsp", token = token })
+  local result, rerr = iota.lsp.__take(token)
+  if result == nil then return nil, rerr end
+  local items = result.items
+  items.incomplete = result.incomplete
+  items.batch = result.batch
+  return items
+end
+
+-- Registered statically (completion.lua loads first): the per-call
+-- capability probe gates it, so a buffer without a completion-capable
+-- server skips the source silently, and trigger characters resolve per
+-- attachment — rust-analyzer's `.`/`::` arm the CP-5 auto consult only
+-- where rust-analyzer is actually listening.
+if iota.completion and iota.completion.register then
+  iota.completion.register{
+    name = "lsp",
+    priority = 5,
+    sites = { "buffer" },
+    trigger_chars = function(buffer)
+      local caps = iota.lsp.__completion_caps and iota.lsp.__completion_caps(buffer)
+      return caps and caps.trigger_chars or {}
+    end,
+    complete = lsp_complete,
+  }
+end
+
 -- Observability first (docs/lsp.org §4): every debugging session starts
 -- at `:lsp-status`.
 iota.command.define("lsp-status", function()

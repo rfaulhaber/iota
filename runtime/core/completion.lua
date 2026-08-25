@@ -27,12 +27,18 @@ iota.settings.define{ name = "completion.path_hidden", type = "boolean", default
 
 -- Register a completion source (CP-2, the docs/lsp.org §12 seam):
 --   `spec` = { name, trigger_chars?, languages?, sites?, priority?, complete }
--- `complete(ctx)` receives `{ site, text, view, buffer }` where `text` is the
--- prefix being completed; it returns a list of candidates (strings or
--- `{ label = ... }` tables) or `nil, err` for an environmental failure
--- (DESIGN §9). It may yield — a parking source's batch lands when it resumes
--- (CS-3; CS-1 consumes synchronous batches only). Higher `priority` runs
--- earlier (default 0, ties by registration order).
+-- `complete(ctx)` receives `{ site, text, prefix, view, buffer, track }`
+-- where `prefix` is the span being completed and `text` the text before
+-- point; it returns a list of candidates (strings or `{ label = ... }`
+-- tables) or `nil, err` for an environmental failure (DESIGN §9). It may
+-- yield: a parking source runs on as its own spawned command and its batch
+-- installs when it resumes, re-filtered against the prefix current *then* —
+-- the panel never waits for the slowest source (CP-2/CP-3). The returned
+-- table may carry `incomplete = true` (re-query on the next prefix change,
+-- CP-9) and `batch` (an engine stash handle travelling with the batch).
+-- `trigger_chars` may be a function of the buffer — server-advertised
+-- characters resolve per attachment (CS-3). Higher `priority` runs earlier
+-- (default 0, ties by registration order).
 function iota.completion.register(spec)
   assert(type(spec) == "table", "completion.register: spec must be a table")
   assert(type(spec.name) == "string", "completion.register: `name` is required")
@@ -94,13 +100,38 @@ local function ensure_mode(view, buffer)
   iota.mode.enter(view, buffer, "completion")
 end
 
--- Consult every registered source matching the session's site and language,
--- in priority order, error-isolated (E-1: a failing source is skipped, never
--- a dead trigger). Returns the merged candidate list.
-local function gather(ctx)
-  local language = ctx.buffer:language()
+-- Per-view gather bookkeeping for the *current* session attempt: the
+-- generation the engine minted, the ctx, how many parked sources are still
+-- out, per-source isIncomplete flags, engine batch stashes, in-flight
+-- request tokens (for §9's supersession cancel), and a requery sequence so
+-- a slow re-query cannot install over a newer one. Replaced wholesale on
+-- every trigger; all uses re-check the live session, so a stale meta is
+-- inert.
+local metas = {}
+
+-- Stamp provenance for the engine's rank chain (CP-4): the source's
+-- registration priority ties scores, its name travels for messages.
+local function stamped(spec, candidates)
+  local out = {}
+  for _, c in ipairs(candidates) do
+    if type(c) == "string" then c = { label = c } end
+    c.source = c.source or spec.name
+    c.priority = c.priority or spec.priority
+    out[#out + 1] = c
+  end
+  return out
+end
+
+-- Consult sources matching the ctx's site and language in priority order,
+-- error-isolated (E-1: a failing source is skipped, never a dead trigger).
+-- Each source runs in its own inner coroutine: one that returns without
+-- yielding contributes to the merged synchronous batch; one that yields is
+-- handed back half-run for `spawn_gather` to drive as its own command
+-- (CP-2 — the panel opens with what is ready and never waits). `specs`
+-- narrows the consult (the requery path); default is every source.
+local function consult(ctx, meta, specs)
   local ordered = {}
-  for i, spec in ipairs(iota.completion.__sources) do
+  for i, spec in ipairs(specs or iota.completion.__sources) do
     ordered[#ordered + 1] = { spec = spec, order = i }
   end
   table.sort(ordered, function(a, b)
@@ -110,7 +141,8 @@ local function gather(ctx)
     return a.order < b.order
   end)
 
-  local merged = {}
+  local language = ctx.buffer and ctx.buffer:language()
+  local merged, parked = {}, {}
   for _, entry in ipairs(ordered) do
     local spec = entry.spec
     local site_ok = spec.sites == nil
@@ -126,33 +158,124 @@ local function gather(ctx)
       end
     end
     if site_ok and lang_ok then
-      local ok, candidates, err = pcall(spec.complete, ctx)
+      -- Each source sees the shared ctx through its own veneer so `track`
+      -- can attribute an in-flight request token to the right source.
+      local sctx = setmetatable({
+        track = function(token) meta.inflight[spec.name] = token end,
+      }, { __index = ctx })
+      local co = coroutine.create(spec.complete)
+      local ok, a, b = coroutine.resume(co, sctx)
       if not ok then
-        iota.message("completion: source '" .. spec.name .. "' failed: " .. tostring(candidates))
-      elseif candidates == nil then
-        if err then
-          iota.message("completion: " .. spec.name .. ": " .. tostring(err.message or err))
+        iota.message("completion: source '" .. spec.name .. "' failed: " .. tostring(a))
+      elseif coroutine.status(co) == "suspended" then
+        parked[#parked + 1] = { spec = spec, co = co, effect = a }
+      elseif a == nil then
+        if b then
+          iota.message("completion: " .. spec.name .. ": " .. tostring(b.message or b))
         end
       else
-        -- Stamp provenance for the engine's rank chain (CP-4): the source's
-        -- registration priority ties scores, its name travels for messages.
-        for _, c in ipairs(candidates) do
-          if type(c) == "string" then c = { label = c } end
-          c.source = c.source or spec.name
-          c.priority = c.priority or spec.priority
-          merged[#merged + 1] = c
-        end
+        meta.incomplete[spec.name] = a.incomplete or nil
+        if a.batch then meta.batches[spec.name] = a.batch end
+        local list = stamped(spec, a)
+        table.move(list, 1, #list, #merged + 1, merged)
       end
     end
   end
-  return merged
+  return merged, parked
+end
+
+-- Drop an engine batch stash nothing references any more.
+local function discard_stash(token)
+  if token and iota.lsp and iota.lsp.__completion_discard then
+    iota.lsp.__completion_discard(token)
+  end
+end
+
+-- A parked source's batch landing (CS-3): replace the source's previous
+-- contribution in the live session's store — the engine re-ranks against
+-- the *current* prefix and drops the whole install if `meta.gen` no longer
+-- names a live session (S-12). `seq` guards requery ordering: a batch from
+-- a superseded re-query discards instead of clobbering its successor.
+local function install_batch(view, meta, spec, result, seq)
+  if metas[view:id()] ~= meta or meta.gen == nil
+    or (seq and seq < (meta.seq[spec.name] or 0)) then
+    discard_stash(result.batch)
+    return
+  end
+  local old = meta.batches[spec.name]
+  if old and old ~= result.batch then discard_stash(old) end
+  meta.batches[spec.name] = result.batch
+  meta.incomplete[spec.name] = result.incomplete or nil
+  local total = iota.completion.__install(view, meta.gen, stamped(spec, result), {
+    source = spec.name,
+    replace = true,
+    incomplete = next(meta.incomplete) ~= nil,
+  })
+  if total == nil then
+    -- Superseded at the engine seam: the session died or was replaced.
+    discard_stash(result.batch)
+    meta.batches[spec.name] = nil
+  end
+end
+
+-- One parked gather finished (batch installed, empty, or failed): when the
+-- last one comes home to a session that never found anything, close the
+-- invisible `allow_empty` session rather than leaving it to haunt the
+-- keymap predicates.
+local function finish_pending(view, meta)
+  meta.pending = meta.pending - 1
+  if meta.pending > 0 or metas[view:id()] ~= meta or meta.gen == nil then return end
+  if iota.completion.__total(view) == 0 then
+    iota.completion.__close(view)
+    if not meta.quiet then iota.message("No completion") end
+  end
+end
+
+-- Hand a half-run source coroutine to its own spawned command (CS-3): the
+-- command re-yields the effect the source just yielded — parking itself on
+-- the source's park — and trampolines resume values back in until the
+-- source returns. The effect was already staged (an lsp request is on the
+-- wire before its yield), so parallel sources overlap on the wire; only
+-- their installs serialize. A `cancelled` failure ends quietly: it is the
+-- §9 supersession, not news.
+local function spawn_gather(view, meta, p)
+  local spec, co = p.spec, p.co
+  local seq = (meta.seq[spec.name] or 0) + 1
+  meta.seq[spec.name] = seq
+  local effect = p.effect
+  iota.command.spawn(function()
+    local result, err = nil, nil
+    while true do
+      local vals = table.pack(coroutine.yield(effect))
+      local ok, a, b = coroutine.resume(co, table.unpack(vals, 1, vals.n))
+      if not ok then
+        iota.message("completion: source '" .. spec.name .. "' failed: " .. tostring(a))
+        break
+      end
+      if coroutine.status(co) == "suspended" then
+        effect = a
+      else
+        result, err = a, b
+        break
+      end
+    end
+    meta.inflight[spec.name] = nil
+    if result ~= nil then
+      install_batch(view, meta, spec, result, seq)
+    elseif err and err.code ~= "cancelled" then
+      iota.message("completion: " .. spec.name .. ": " .. tostring(err.message or err))
+    end
+    finish_pending(view, meta)
+  end)
 end
 
 -- Manual entry (CP-5's always-available path; the `completion-trigger`
 -- command's body). Opens a session at the word boundary before the primary
 -- head (`__prefix_start`, the engine's Unicode-correct scan); a re-trigger
--- on an open session replaces it (CP-3). `opts.quiet` suppresses the "No
--- completion" report — the auto path must not narrate every keystroke.
+-- on an open session replaces it (CP-3). Synchronous sources are in the
+-- panel this segment; parking sources refine it as their batches land
+-- (CP-2). `opts.quiet` suppresses the "No completion" report — the auto
+-- path must not narrate every keystroke.
 function iota.completion.trigger(view, opts)
   opts = opts or {}
   local buffer = view:buffer()
@@ -160,26 +283,90 @@ function iota.completion.trigger(view, opts)
   if head == nil then return false end
   local anchor = iota.completion.__prefix_start(view)
   if anchor == nil then return false end
+  local prefix = buffer:slice(anchor, head)
+  local meta = {
+    quiet = opts.quiet,
+    incomplete = {}, batches = {}, inflight = {}, seq = {},
+    pending = 0,
+  }
   local ctx = {
     site = "buffer",
-    text = buffer:slice(anchor, head),
+    text = prefix,
+    prefix = prefix,
     view = view,
     buffer = buffer,
   }
-  local candidates = gather(ctx)
-  if #candidates == 0 then
+  meta.ctx = ctx
+  local merged, parked = consult(ctx, meta)
+  if #merged == 0 and #parked == 0 then
     if not opts.quiet then iota.message("No completion") end
     return false
   end
   ensure_mode(view, buffer)
-  local opened = iota.completion.__open(view, anchor, candidates, {
+  local gen = iota.completion.__open(view, anchor, merged, {
     max_height = iota.settings.get("completion.max_height", { buffer = buffer }),
     max_width = iota.settings.get("completion.max_width", { buffer = buffer }),
+    allow_empty = #parked > 0,
+    incomplete = next(meta.incomplete) ~= nil,
   })
-  if not opened and not opts.quiet then
-    iota.message("No completion")
+  if not gen then
+    if not opts.quiet then iota.message("No completion") end
+    return false
   end
-  return opened
+  meta.gen = gen
+  meta.pending = #parked
+  metas[view:id()] = meta
+  for _, p in ipairs(parked) do
+    spawn_gather(view, meta, p)
+  end
+  return true
+end
+
+-- The engine sweep's re-query consult (CP-9): a prefix change while some
+-- source's batch said `isIncomplete` re-asks *those* sources against the
+-- moved prefix. The predecessor's in-flight request is superseded — evicted
+-- with a best-effort `$/cancelRequest` (§9) — and `seq` keeps a slow old
+-- batch from installing over the new one.
+function iota.completion.__requery(view)
+  local meta = metas[view:id()]
+  if meta == nil or meta.gen == nil or not iota.completion.active(view) then return end
+  local buffer = view:buffer()
+  local head = primary_head(view)
+  local anchor = iota.completion.__prefix_start(view)
+  if head == nil or anchor == nil then return end
+  local prefix = buffer:slice(anchor, head)
+  local ctx = {
+    site = "buffer",
+    text = prefix,
+    prefix = prefix,
+    view = view,
+    buffer = buffer,
+  }
+  meta.ctx = ctx
+  for _, spec in ipairs(iota.completion.__sources) do
+    if meta.incomplete[spec.name] then
+      local inflight = meta.inflight[spec.name]
+      if inflight and iota.lsp and iota.lsp.__cancel then
+        iota.lsp.__cancel(inflight)
+        meta.inflight[spec.name] = nil
+      end
+      local merged, parked = consult(ctx, meta, { spec })
+      if #parked > 0 then
+        meta.pending = meta.pending + #parked
+        for _, p in ipairs(parked) do
+          spawn_gather(view, meta, p)
+        end
+      else
+        -- A synchronous re-query (or a source that now serves nothing):
+        -- replace its batch directly.
+        iota.completion.__install(view, meta.gen, merged, {
+          source = spec.name,
+          replace = true,
+          incomplete = next(meta.incomplete) ~= nil,
+        })
+      end
+    end
+  end
 end
 
 -- ── The automatic trigger (CP-5) ─────────────────────────────────────
@@ -205,9 +392,12 @@ function iota.completion.__auto_consult(view)
     return
   end
   -- Empty prefix: does a registered source's trigger character end here?
-  -- (Only the auto path consults trigger_chars — CP-5.)
+  -- (Only the auto path consults trigger_chars — CP-5.) A function form
+  -- resolves per buffer — server-advertised characters (CS-3).
   for _, spec in ipairs(iota.completion.__sources) do
-    for _, tc in ipairs(spec.trigger_chars or {}) do
+    local chars = spec.trigger_chars
+    if type(chars) == "function" then chars = chars(buffer) end
+    for _, tc in ipairs(chars or {}) do
       if #tc > 0 and head >= #tc then
         local ok, tail = pcall(buffer.slice, buffer, head - #tc, head)
         if ok and tail == tc then
@@ -243,20 +433,24 @@ iota.hook.add("setting-changed", function(ev)
 end, { id = "completion.auto-cache" })
 
 -- Accept the selected row (CP-7, MC §9): the same literal text at every
--- cursor as one reverse-positional batch under one undo node. A cursor whose
--- preceding text matches the prefix replaces it (the multi-cursor typing
--- case); any other cursor gets a plain insert.
+-- cursor as one reverse-positional batch under one undo node. A cursor
+-- whose preceding text matches the replaced span — the prefix, extended
+-- left when the candidate's edit reaches before the anchor (a server
+-- textEdit, a dot-file basename) — replaces it; any other cursor gets a
+-- plain insert. May park on the CP-9 resolve tail, so callers must be
+-- dispatched commands (every current one is).
 function iota.completion.accept(view)
   local info = iota.completion.__accept_info(view)
   if info == nil then return false end
   local buffer = view:buffer()
-  local prefix_len = #info.prefix
+  local replaced = (info.before or "") .. info.prefix
+  local rlen = #replaced
   local edits, carets = {}, {}
   for i, cursor in ipairs(view:cursors()) do
     local head = cursor.head
-    if prefix_len > 0 and head >= prefix_len
-      and buffer:slice(head - prefix_len, head) == info.prefix then
-      edits[#edits + 1] = { op = "delete", start = head - prefix_len, ["end"] = head }
+    if rlen > 0 and head >= rlen
+      and buffer:slice(head - rlen, head) == replaced then
+      edits[#edits + 1] = { op = "delete", start = head - rlen, ["end"] = head }
     end
     carets[i] = head
   end
@@ -264,7 +458,37 @@ function iota.completion.accept(view)
   view:apply_operator(edits, carets)
   view:insert(info.text)
   view:end_undo_group()
+  if info.caret_offset and info.caret_offset < #info.text then
+    -- A stripped snippet's `$0` (CP-8): pull every caret back inside the
+    -- inserted text. A plain motion after the undo group closes, so undo
+    -- still restores the whole accept as one node.
+    local back = #info.text - info.caret_offset
+    local sels, primary = {}, 1
+    for i, cursor in ipairs(view:cursors()) do
+      sels[i] = { anchor = cursor.head - back, head = cursor.head - back }
+      if cursor.primary then primary = i end
+    end
+    view:set_selections(sels, primary)
+  end
   iota.completion.__close(view)
+  -- The CP-9 tail: eager auto-import edits staged and applied now; a
+  -- resolve-worthy item parks on `completionItem/resolve` and applies what
+  -- comes back through the L-9 single-buffer guard — a buffer that moved
+  -- during the round trip drops the extras with a message, never a partial
+  -- surprise. The main insert above is already committed either way.
+  if info.data_batch and iota.lsp and iota.lsp.__completion_finish then
+    local step, err = iota.lsp.__completion_finish(buffer, info.data_batch, info.data_item)
+    if step and step.resolve then
+      coroutine.yield({ __effect = "lsp", token = step.resolve })
+      step, err = iota.lsp.__take(step.resolve)
+    end
+    if err then
+      iota.message("lsp: " .. err.message)
+    elseif step and step.edit then
+      local result, aerr = iota.lsp.apply_edit(step)
+      if not result then iota.message("lsp: " .. aerr.message) end
+    end
+  end
   return true
 end
 

@@ -295,6 +295,43 @@ impl Dispatcher {
         self.parked.len()
     }
 
+    /// Dispatch everything `iota.command.spawn` queued during the segment
+    /// (docs/completion.org CS-3): each entry runs as its own fresh-coroutine
+    /// command with ordinary yield demotion, so synchronous policy code can
+    /// hand off work that parks. Errors are isolated per entry (the E-1
+    /// rule — a failing spawned gather must not take the loop down) and a
+    /// spawned command may queue further spawns, drained in the same call
+    /// up to a defensive round bound.
+    pub fn drain_spawns(&mut self, lua: &Lua) {
+        for _ in 0..8 {
+            let batch: Vec<Function> = {
+                let Ok(queue) = spawn_queue(lua) else {
+                    return;
+                };
+                if queue.raw_len() == 0 {
+                    return;
+                }
+                let batch = queue.sequence_values::<Function>().flatten().collect();
+                let _ = queue.clear();
+                batch
+            };
+            for function in batch {
+                if let Err(error) = self.dispatch_function(lua, function, Value::Nil) {
+                    log::warn!("spawned command failed: {error}");
+                }
+            }
+        }
+        log::warn!("command.spawn: drain rounds exhausted — a spawn loop?");
+    }
+
+    /// Drop everything still queued by `iota.command.spawn` (the C-g
+    /// sweep's leg: queued-but-undispatched work is pending work).
+    pub fn clear_spawns(lua: &Lua) {
+        if let Ok(queue) = spawn_queue(lua) {
+            let _ = queue.clear();
+        }
+    }
+
     /// Cancel a parked command: drop its coroutine (it is simply never resumed)
     /// and signal its background job to stop (DESIGN §4.2 cancellation). A
     /// command parked on a client request (P4-21) has no job to cancel; a late
@@ -675,6 +712,14 @@ impl Dispatcher {
         };
         Ok(job)
     }
+}
+
+/// The `iota.command.__spawn_queue` table (created by `command.lua`;
+/// `Err` before `install` has run, which both callers tolerate).
+fn spawn_queue(lua: &Lua) -> mlua::Result<Table> {
+    let iota: Table = lua.globals().get("iota")?;
+    let command: Table = iota.get("command")?;
+    command.get("__spawn_queue")
 }
 
 /// Look up a registered command function by name.

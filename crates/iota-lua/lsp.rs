@@ -103,6 +103,9 @@ enum RequestKind {
     /// Follow-up minted by an action pick, never by `__request`.
     ExecuteCommand,
     WorkspaceSymbol,
+    Completion,
+    /// Follow-up minted by an accept's finish (CP-9), never by `__request`.
+    CompletionResolve,
 }
 
 impl RequestKind {
@@ -118,6 +121,8 @@ impl RequestKind {
             RequestKind::CodeActionResolve => "codeAction/resolve",
             RequestKind::ExecuteCommand => "workspace/executeCommand",
             RequestKind::WorkspaceSymbol => "workspace/symbol",
+            RequestKind::Completion => "textDocument/completion",
+            RequestKind::CompletionResolve => "completionItem/resolve",
         }
     }
 
@@ -156,10 +161,34 @@ struct PendingLspRequest {
     /// flushed version at request time — what the server computed against.
     /// "Last flushed" alone would race the debounce (an edit + flush landing
     /// mid-request re-equalizes the versions while the response is stale).
+    /// `CompletionResolve` uses it too: the single-buffer guard anchor
+    /// pinned when the accept's finish sent the resolve (CP-9).
     flushed: HashMap<BufferId, u64>,
+    /// `Completion` only: the session anchor's byte offset at request time,
+    /// the reference `take_response` computes each item's `textEdit`
+    /// left-extension against (CP-9).
+    anchor: usize,
     waiter: Option<RequestWaiter>,
     response: Option<Result<Value, ResponseError>>,
 }
+
+/// One completion response's raw items, stashed at take time (AL2-1: an
+/// item can carry documentation and edits Lua never needs) and consumed by
+/// the accept's finish — eager `additionalTextEdits` or the
+/// `completionItem/resolve` round trip (CP-9). Bounded by
+/// [`MAX_COMPLETION_BATCHES`]; an evicted batch degrades accept to the
+/// main edit only.
+struct CompletionBatch {
+    instance: u64,
+    buffer: BufferId,
+    utf16: bool,
+    items: Vec<Value>,
+}
+
+/// Retained completion batches (FIFO): a live session references at most
+/// one batch per source, so this bound only sheds batches of already-dead
+/// sessions that no discard reached.
+const MAX_COMPLETION_BATCHES: usize = 8;
 
 /// One `TextEdit` as it came off the wire: range in the negotiated
 /// encoding, converted to byte offsets only at apply time, against the
@@ -215,6 +244,9 @@ struct LspState {
     pending: HashMap<u64, PendingLspRequest>,
     staged_edits: HashMap<u64, StagedEdit>,
     staged_actions: HashMap<u64, StagedActions>,
+    completion_batches: HashMap<u64, CompletionBatch>,
+    /// Insertion order of `completion_batches`, for FIFO eviction.
+    batch_order: std::collections::VecDeque<u64>,
 }
 
 /// Install the LSP layer with the production child-process transport
@@ -251,6 +283,8 @@ pub fn install_with(
         pending: HashMap::new(),
         staged_edits: HashMap::new(),
         staged_actions: HashMap::new(),
+        completion_batches: HashMap::new(),
+        batch_order: std::collections::VecDeque::new(),
     });
     register_bindings(lua)
 }
@@ -937,6 +971,13 @@ fn request_for(
             };
             json!({ "query": query.to_str()?.to_owned() })
         }
+        // No `context`: trigger classification is optional and the response
+        // shape does not depend on it. The prefix the position implies was
+        // flushed by the L-4 barrier above.
+        RequestKind::Completion => json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line, "character": character },
+        }),
         _ => {
             let mut params = json!({
                 "textDocument": { "uri": uri },
@@ -947,6 +988,15 @@ fn request_for(
             }
             params
         }
+    };
+    // The completion source passes its session anchor's byte offset as
+    // `extra` — the reference each `textEdit`'s left-extension is computed
+    // against at take time (CP-9).
+    let anchor = match (kind, &extra) {
+        (RequestKind::Completion, Some(mlua::Value::Integer(offset))) if *offset >= 0 => {
+            *offset as usize
+        }
+        _ => 0,
     };
     let token = state.next_request;
     state.next_request += 1;
@@ -966,6 +1016,7 @@ fn request_for(
             utf16,
             buffer: Some(id),
             flushed,
+            anchor,
             waiter: None,
             response: None,
         },
@@ -1193,7 +1244,316 @@ fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
             table.set("executed", true)?;
             table.into_lua_multi(lua)
         }
+        RequestKind::Completion => {
+            // `CompletionItem[] | CompletionList | null`. An empty batch
+            // still crosses when `isIncomplete` is set — installing it
+            // clears the source's stale batch and arms the re-query (CP-9).
+            let (incomplete, items): (bool, Vec<Value>) = match &result {
+                Value::Array(items) => (false, items.clone()),
+                Value::Object(_) => (
+                    result["isIncomplete"].as_bool().unwrap_or(false),
+                    result["items"].as_array().cloned().unwrap_or_default(),
+                ),
+                _ => (false, Vec::new()),
+            };
+            if items.is_empty() && !incomplete {
+                return mlua::Value::Nil.into_lua_multi(lua);
+            }
+            completion_rows(
+                lua,
+                pending.instance,
+                pending.buffer,
+                pending.utf16,
+                pending.anchor,
+                incomplete,
+                items,
+            )
+        }
+        RequestKind::CompletionResolve => {
+            // The resolved item's contribution is its `additionalTextEdits`
+            // (CP-9: the auto-import); its main edit was applied at accept
+            // and is ignored here. The edits stage against the guard pinned
+            // when the finish sent the resolve — a buffer that moved since
+            // refuses whole ("stale …"), never a partial surprise.
+            let edits = normalize_text_edits(&result["additionalTextEdits"]);
+            let (Some(buffer_id), false) = (pending.buffer, edits.is_empty()) else {
+                return mlua::Value::Nil.into_lua_multi(lua);
+            };
+            let Some(path) = open_buffers
+                .iter()
+                .find_map(|(path, &id)| (id == buffer_id).then(|| path.clone()))
+            else {
+                return lsp_failure(lua, "no_server", "buffer detached mid-request".to_owned());
+            };
+            stage_edit_summary(lua, vec![(path, edits)], pending.utf16, &pending.flushed)
+        }
     }
+}
+
+/// Build the Lua row batch for a completion response and stash the raw
+/// items (CP-9). Each row carries what the candidate store holds (CP-4)
+/// plus `data_batch`/`data_item` back-references into the stash for the
+/// accept's finish. `replace_before` is the byte distance the server's
+/// `textEdit` reaches left of the session anchor — resolved against the
+/// current text, sound because text before the anchor cannot have changed
+/// while the session lives (CP-3).
+fn completion_rows(
+    lua: &Lua,
+    instance: u64,
+    buffer_id: Option<BufferId>,
+    utf16: bool,
+    anchor: usize,
+    incomplete: bool,
+    items: Vec<Value>,
+) -> mlua::Result<mlua::MultiValue> {
+    let batch_token = {
+        let Some(mut state) = lua.app_data_mut::<LspState>() else {
+            return lsp_failure(lua, "unavailable", "lsp unavailable".to_owned());
+        };
+        let token = state.next_request;
+        state.next_request += 1;
+        token
+    };
+    let rows = lua.create_table()?;
+    {
+        let editor = lua.app_data_ref::<Editor>();
+        let buffer = match (&editor, buffer_id) {
+            (Some(editor), Some(id)) => editor.buffer(id),
+            _ => None,
+        };
+        for (index, item) in items.iter().enumerate() {
+            let Some(label) = item["label"].as_str() else {
+                continue;
+            };
+            let row = lua.create_table()?;
+            row.set("label", label)?;
+            if let Some(kind) = item["kind"].as_u64().and_then(completion_kind_name) {
+                row.set("kind", kind)?;
+            }
+            if let Some(detail) = item["detail"].as_str() {
+                row.set("detail", detail)?;
+            }
+            if let Some(sort_text) = item["sortText"].as_str() {
+                row.set("sort_text", sort_text)?;
+            }
+            if let Some(filter_text) = item["filterText"].as_str() {
+                row.set("filter_text", filter_text)?;
+            }
+            // `textEdit` (plain, or the insert half of an undeclared
+            // InsertReplaceEdit) wins over `insertText` over the label.
+            let edit = &item["textEdit"];
+            let range = if edit["range"].is_object() {
+                &edit["range"]
+            } else {
+                &edit["insert"]
+            };
+            let insert = edit["newText"]
+                .as_str()
+                .or_else(|| item["insertText"].as_str())
+                .unwrap_or(label);
+            let (insert, caret) = if item["insertTextFormat"].as_u64() == Some(2) {
+                strip_snippet(insert)
+            } else {
+                (insert.to_owned(), None)
+            };
+            if insert != label {
+                row.set("insert_text", insert)?;
+            }
+            if let Some(caret) = caret {
+                row.set("caret_offset", caret)?;
+            }
+            if let (Some(buffer), Some(line), Some(character)) = (
+                buffer,
+                range["start"]["line"].as_u64(),
+                range["start"]["character"].as_u64(),
+            ) {
+                let start = position_to_offset(buffer, (line, character), utf16);
+                let extend = anchor.saturating_sub(start);
+                if extend > 0 {
+                    row.set("replace_before", extend)?;
+                }
+            }
+            row.set("data_batch", batch_token)?;
+            row.set("data_item", index)?;
+            rows.push(row)?;
+        }
+    }
+    if let Some(mut state) = lua.app_data_mut::<LspState>() {
+        let state = &mut *state;
+        state.completion_batches.insert(
+            batch_token,
+            CompletionBatch {
+                instance,
+                buffer: buffer_id.unwrap_or_default(),
+                utf16,
+                items,
+            },
+        );
+        state.batch_order.push_back(batch_token);
+        while state.batch_order.len() > MAX_COMPLETION_BATCHES {
+            if let Some(evicted) = state.batch_order.pop_front() {
+                state.completion_batches.remove(&evicted);
+            }
+        }
+    }
+    let table = lua.create_table()?;
+    table.set("batch", batch_token)?;
+    table.set("incomplete", incomplete)?;
+    table.set("items", rows)?;
+    table.into_lua_multi(lua)
+}
+
+/// Short column names for `CompletionItemKind` (the `completion.kind`
+/// paint) — deliberately terse, the panel is a menu not a reference.
+fn completion_kind_name(kind: u64) -> Option<&'static str> {
+    Some(match kind {
+        1 => "text",
+        2 => "method",
+        3 => "fn",
+        4 => "ctor",
+        5 => "field",
+        6 => "var",
+        7 => "class",
+        8 => "iface",
+        9 => "mod",
+        10 => "prop",
+        11 => "unit",
+        12 => "value",
+        13 => "enum",
+        14 => "kw",
+        15 => "snippet",
+        16 => "color",
+        17 => "file",
+        18 => "ref",
+        19 => "dir",
+        20 => "member",
+        21 => "const",
+        22 => "struct",
+        23 => "event",
+        24 => "op",
+        25 => "type",
+        _ => return None,
+    })
+}
+
+/// CP-8's tolerant snippet stripper, run only on `insertTextFormat: 2`
+/// payloads — the declared `snippetSupport: false` makes conforming
+/// servers send plain text, so this is defense in depth, not a feature.
+/// Tab stops (`$n`/`${n}`) collapse to nothing, `${n:placeholder}` to its
+/// placeholder (recursively), `${n|a,b|}` to its first choice; the first
+/// `$0` marks the final caret as a byte offset into the stripped text.
+/// `\` escapes the next character; anything unrecognized (variables,
+/// malformed forms) passes through literally.
+fn strip_snippet(text: &str) -> (String, Option<u32>) {
+    let mut out = String::new();
+    let mut caret = None;
+    strip_snippet_into(text, &mut out, &mut caret, 0);
+    (out, caret.map(|offset: usize| offset as u32))
+}
+
+fn strip_snippet_into(text: &str, out: &mut String, caret: &mut Option<usize>, depth: usize) {
+    if depth > 4 {
+        out.push_str(text);
+        return;
+    }
+    let mut rest = text;
+    while let Some(at) = rest.find(['\\', '$']) {
+        out.push_str(&rest[..at]);
+        let mut tail = rest[at..].chars();
+        match tail.next() {
+            Some('\\') => {
+                // Escaped character passes through (`\$`, `\}`, `\\`);
+                // a trailing lone backslash stays literal.
+                match tail.next() {
+                    Some(escaped) => {
+                        out.push(escaped);
+                        rest = &rest[at + 1 + escaped.len_utf8()..];
+                    }
+                    None => {
+                        out.push('\\');
+                        rest = "";
+                    }
+                }
+            }
+            _ => {
+                // A `$` form. `body` is what follows the dollar.
+                let body = &rest[at + 1..];
+                if let Some(stop) = strip_tab_stop(body, out, caret, depth) {
+                    rest = &body[stop..];
+                } else {
+                    out.push('$');
+                    rest = body;
+                }
+            }
+        }
+    }
+    out.push_str(rest);
+}
+
+/// Consume one tab-stop form at the start of `body`, appending its
+/// collapsed text. Returns the consumed byte length, or `None` when the
+/// form is not a tab stop (caller keeps the `$` literal).
+fn strip_tab_stop(
+    body: &str,
+    out: &mut String,
+    caret: &mut Option<usize>,
+    depth: usize,
+) -> Option<usize> {
+    let digits = body.chars().take_while(char::is_ascii_digit).count();
+    if digits > 0 {
+        // `$n`
+        if body[..digits].trim_start_matches('0').is_empty() && caret.is_none() {
+            *caret = Some(out.len());
+        }
+        return Some(digits);
+    }
+    let inner = body.strip_prefix('{')?;
+    let close = brace_end(inner)?;
+    let content = &inner[..close];
+    let digits = content.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 {
+        // `${VAR…}` — a variable, not a tab stop; passes through literally.
+        return None;
+    }
+    let is_final = content[..digits].trim_start_matches('0').is_empty();
+    let tail = &content[digits..];
+    if tail.is_empty() {
+        // `${n}`
+        if is_final && caret.is_none() {
+            *caret = Some(out.len());
+        }
+    } else if let Some(placeholder) = tail.strip_prefix(':') {
+        // `${n:placeholder}` — recursively strippable.
+        strip_snippet_into(placeholder, out, caret, depth + 1);
+    } else {
+        // `${n|first,…|}` — the first choice stands in.
+        let choices = tail.strip_prefix('|')?;
+        let first = choices.split([',', '|']).next().unwrap_or_default();
+        out.push_str(first);
+    }
+    // `{` + content + `}`.
+    Some(1 + close + 1)
+}
+
+/// Byte offset of the `}` closing the brace group opened just before
+/// `inner`, honoring nesting and `\` escapes. `None` when unclosed.
+fn brace_end(inner: &str) -> Option<usize> {
+    let mut level = 0usize;
+    let mut escaped = false;
+    for (at, c) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '{' => level += 1,
+            '}' if level == 0 => return Some(at),
+            '}' => level -= 1,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The C-g sweep's LSP leg (L-10, CG1-4/5): evict every pending request —
@@ -1221,6 +1581,8 @@ pub fn clear_requests(lua: &Lua) {
             }
         }
         state.staged_actions.clear();
+        state.completion_batches.clear();
+        state.batch_order.clear();
         state
             .staged_edits
             .drain()
@@ -1631,12 +1993,120 @@ fn send_follow_up(
             utf16,
             buffer: None,
             flushed: HashMap::new(),
+            anchor: 0,
             waiter: None,
             response: None,
         },
     );
     log::debug!("lsp: {method} sent as token {token}");
     Ok(token)
+}
+
+/// The accept's finish (CP-9): what a just-accepted candidate still owes
+/// beyond its main edit. `nil` when nothing (no extras, batch evicted,
+/// resolve unsupported, server gone) — the accept already succeeded, this
+/// only degrades. Eager `additionalTextEdits` stage immediately against
+/// the current version (same segment, guard trivially holds) and return
+/// the `{ edit, files }` summary for `iota.lsp.apply_edit`; a
+/// resolve-worthy item (`data`, no eager edits) sends
+/// `completionItem/resolve` and returns `{ resolve = token }` for the
+/// accept tail to park on, with the single-buffer guard pinned at the
+/// flush this send forced — the L-9 degenerate case.
+fn completion_finish(
+    lua: &Lua,
+    id: BufferId,
+    batch: u64,
+    index: usize,
+) -> mlua::Result<mlua::MultiValue> {
+    let nil = |lua: &Lua| mlua::Value::Nil.into_lua_multi(lua);
+    let (eager, resolve_item, instance, utf16) = {
+        let Some(state) = lua.app_data_ref::<LspState>() else {
+            return nil(lua);
+        };
+        let Some(stash) = state.completion_batches.get(&batch) else {
+            return nil(lua);
+        };
+        if stash.buffer != id {
+            return nil(lua);
+        }
+        let Some(item) = stash.items.get(index) else {
+            return nil(lua);
+        };
+        let eager = normalize_text_edits(&item["additionalTextEdits"]);
+        let needs_resolve = eager.is_empty() && !item["data"].is_null();
+        (
+            eager,
+            needs_resolve.then(|| item.clone()),
+            stash.instance,
+            stash.utf16,
+        )
+    };
+    if !eager.is_empty() {
+        let staged = {
+            let Some(state) = lua.app_data_ref::<LspState>() else {
+                return nil(lua);
+            };
+            let Some(editor) = lua.app_data_ref::<Editor>() else {
+                return nil(lua);
+            };
+            let (Some(entry), Some(buffer)) = (state.sync.get(&id), editor.buffer(id)) else {
+                return nil(lua);
+            };
+            uri_to_path(&entry.uri).map(|path| (path, buffer.version()))
+        };
+        let Some((path, version)) = staged else {
+            return nil(lua);
+        };
+        let flushed = HashMap::from([(id, version)]);
+        return stage_edit_summary(lua, vec![(path, eager)], utf16, &flushed);
+    }
+    let Some(item) = resolve_item else {
+        return nil(lua);
+    };
+    flush_before_request(lua, id);
+    let token = {
+        let Some(mut state) = lua.app_data_mut::<LspState>() else {
+            return nil(lua);
+        };
+        let state = &mut *state;
+        let flushed_version = state.sync.get(&id).map(|entry| entry.last_flushed_version);
+        let Some(inst) = state.instances.get_mut(&instance) else {
+            return nil(lua);
+        };
+        if inst.server.state() == Lifecycle::Dead || !inst.server.supports("completionItem/resolve")
+        {
+            return nil(lua);
+        }
+        let token = state.next_request;
+        state.next_request += 1;
+        let Ok(request_id) =
+            inst.server
+                .send_request("completionItem/resolve", item, RequestToken(token))
+        else {
+            return nil(lua);
+        };
+        state.pending.insert(
+            token,
+            PendingLspRequest {
+                instance,
+                request_id,
+                kind: RequestKind::CompletionResolve,
+                utf16,
+                buffer: Some(id),
+                flushed: flushed_version
+                    .map(|version| HashMap::from([(id, version)]))
+                    .unwrap_or_default(),
+                anchor: 0,
+                waiter: None,
+                response: None,
+            },
+        );
+        token
+    };
+    log::debug!("lsp: completionItem/resolve sent as token {token}");
+    let table = lua.create_table()?;
+    table.set("resolve", token)?;
+    table.into_lua_multi(lua)
 }
 
 /// A buffer is being closed from Lua: if the ledger holds it, detach —
@@ -2029,6 +2499,26 @@ fn initialize_params(root: &Utf8Path, settings: Option<&Value>) -> Value {
                 "signatureHelp": {},
                 "rename": {},
                 "formatting": {},
+                // `snippetSupport` declared false so conforming servers
+                // send plain-text inserts — the absence of a snippet engine
+                // is *correct*, not lossy (CP-8). `insertReplaceSupport`
+                // stays undeclared for the same reason: plain `TextEdit`
+                // only. `resolveSupport` is load-bearing the way
+                // codeActionLiteralSupport is: rust-analyzer withholds
+                // import-adding completions entirely unless the client
+                // defers some expensive property — and `additionalTextEdits`
+                // alone does not qualify (measured against 2026-06 r-a; it
+                // wants documentation or detail lazy too). `documentation`
+                // is the right sacrifice: unused until the CP-12 docs panel
+                // exists, while `detail` stays eager for the panel column.
+                "completion": {
+                    "completionItem": {
+                        "snippetSupport": false,
+                        "resolveSupport": {
+                            "properties": ["documentation", "additionalTextEdits"],
+                        },
+                    },
+                },
                 // Literal support is load-bearing: rust-analyzer withholds
                 // its assists entirely from clients that omit it.
                 "codeAction": {
@@ -2249,6 +2739,7 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                     "rename" => RequestKind::Rename,
                     "code_action" => RequestKind::CodeAction,
                     "symbols" => RequestKind::WorkspaceSymbol,
+                    "completion" => RequestKind::Completion,
                     other => {
                         return Err(mlua::Error::runtime(format!(
                             "unknown lsp request kind: {other}"
@@ -2318,6 +2809,102 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, token: u64| {
             if let Some(mut state) = lua.app_data_mut::<LspState>() {
                 state.staged_actions.remove(&token);
+            }
+            Ok(())
+        })?,
+    )?;
+
+    // The completion source's capability probe (CP-9/CS-3): `nil` until
+    // the buffer's instance is Ready and advertises `completionProvider`,
+    // else `{ trigger_chars, resolve }`. Cheap enough for the CP-5 auto
+    // consult to call per empty-prefix keystroke.
+    lsp.set(
+        "__completion_caps",
+        lua.create_function(|lua, buffer: mlua::AnyUserData| {
+            let id = buffer.borrow::<BufferHandle>()?.id();
+            let Some(state) = lua.app_data_ref::<LspState>() else {
+                return Ok(mlua::Value::Nil);
+            };
+            let Some(entry) = state.sync.get(&id) else {
+                return Ok(mlua::Value::Nil);
+            };
+            // `opened` implies `Ready` (the deferred didOpen wave), the
+            // same fail-fast gate `request_for` applies.
+            if !entry.opened {
+                return Ok(mlua::Value::Nil);
+            }
+            let Some(instance) = state.instances.get(&entry.instance) else {
+                return Ok(mlua::Value::Nil);
+            };
+            if !instance.server.supports("textDocument/completion") {
+                return Ok(mlua::Value::Nil);
+            }
+            let caps = lua.create_table()?;
+            caps.set(
+                "trigger_chars",
+                instance.server.completion_trigger_characters(),
+            )?;
+            caps.set(
+                "resolve",
+                instance.server.supports("completionItem/resolve"),
+            )?;
+            Ok(mlua::Value::Table(caps))
+        })?,
+    )?;
+
+    // The accept's finish (CP-9): eager extras staged now, or a resolve
+    // token for the accept tail to park on. See [`completion_finish`].
+    lsp.set(
+        "__completion_finish",
+        lua.create_function(
+            |lua, (buffer, batch, item): (mlua::AnyUserData, u64, usize)| {
+                let id = buffer.borrow::<BufferHandle>()?.id();
+                completion_finish(lua, id, batch, item)
+            },
+        )?,
+    )?;
+
+    // Drop a superseded batch stash (a re-query replaced it, or its
+    // session died with the trampoline watching).
+    lsp.set(
+        "__completion_discard",
+        lua.create_function(|lua, token: u64| {
+            if let Some(mut state) = lua.app_data_mut::<LspState>() {
+                state.completion_batches.remove(&token);
+                state.batch_order.retain(|&t| t != token);
+            }
+            Ok(())
+        })?,
+    )?;
+
+    // Best-effort cancellation of one in-flight request (§9's isIncomplete
+    // storm: a re-query supersedes its predecessor). The entry is evicted
+    // and `$/cancelRequest` sent; a parked waiter still fires so the
+    // superseded trampoline resumes into the `cancelled` failure instead
+    // of hanging.
+    lsp.set(
+        "__cancel",
+        lua.create_function(|lua, token: u64| {
+            let waiter = {
+                let Some(mut state) = lua.app_data_mut::<LspState>() else {
+                    return Ok(());
+                };
+                let state = &mut *state;
+                let Some(pending) = state.pending.remove(&token) else {
+                    return Ok(());
+                };
+                if pending.response.is_none()
+                    && let Some(instance) = state.instances.get_mut(&pending.instance)
+                {
+                    let _ = instance.server.send_notification(
+                        "$/cancelRequest",
+                        json!({ "id": pending.request_id.to_json() }),
+                    );
+                }
+                pending.waiter
+            };
+            if let Some(waiter) = waiter {
+                waiter();
             }
             Ok(())
         })?,
@@ -2532,6 +3119,7 @@ mod tests {
             "codeActionProvider": { "resolveProvider": true },
             "executeCommandProvider": { "commands": ["test.cmd"] },
             "workspaceSymbolProvider": true,
+            "completionProvider": { "triggerCharacters": ["."], "resolveProvider": true },
         })
     }
 
@@ -4515,5 +5103,500 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
             p50(&mut stage_us),
             p50(&mut resume_us),
         );
+    }
+
+    // ── CS-3: the completion source (docs/completion.org CP-9) ───────
+
+    #[test]
+    fn snippet_stripper_handles_the_cp8_grammar() {
+        let strip = |s: &str| strip_snippet(s);
+        assert_eq!(strip("plain"), ("plain".to_owned(), None));
+        assert_eq!(strip("foo($1)$0"), ("foo()".to_owned(), Some(5)));
+        assert_eq!(strip("foo($0)"), ("foo()".to_owned(), Some(4)));
+        assert_eq!(strip("${1:body}"), ("body".to_owned(), None));
+        assert_eq!(strip("${1:a${2:b}c}"), ("abc".to_owned(), None));
+        assert_eq!(strip("${0}x"), ("x".to_owned(), Some(0)));
+        assert_eq!(strip("${1|one,two|}"), ("one".to_owned(), None));
+        assert_eq!(strip("\\$1"), ("$1".to_owned(), None));
+        // Variables and malformed forms pass through literally — the
+        // stripper is tolerant, never lossy beyond the tab-stop grammar.
+        assert_eq!(strip("${VAR}"), ("${VAR}".to_owned(), None));
+        assert_eq!(strip("$name"), ("$name".to_owned(), None));
+        assert_eq!(strip("${1:unclosed"), ("${1:unclosed".to_owned(), None));
+        assert_eq!(strip("a$0b$0"), ("ab".to_owned(), Some(1)));
+    }
+
+    fn view_id_of(runtime: &LuaRuntime, name: &str) -> iota_core::view::ViewId {
+        let lua = runtime.lua();
+        let handle = lua
+            .globals()
+            .get::<mlua::UserDataRef<crate::view::ViewHandle>>(name)
+            .unwrap();
+        handle.view_id()
+    }
+
+    fn panel_labels(runtime: &LuaRuntime, name: &str) -> Vec<String> {
+        let view = view_id_of(runtime, name);
+        crate::completion::panel(runtime.lua(), view)
+            .map(|data| {
+                data.rows
+                    .iter()
+                    .map(|row| row.iter().map(|(text, _)| text.as_str()).collect())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Put a "se" word prefix under the caret of a fresh view `v1`.
+    fn seed_prefix(runtime: &LuaRuntime, id: BufferId) {
+        edit_buffer(runtime, id, "se");
+        open_view(runtime, id, "v1");
+        runtime
+            .exec("v1:set_selections({ { anchor = 2, head = 2 } })")
+            .unwrap();
+    }
+
+    /// Trigger completion on `v1` and walk the CS-3 choreography to the
+    /// wire: the trigger returns synchronously (sync sources opened the
+    /// panel this segment), the spawn drain parks the gather trampoline
+    /// on the already-sent request, and the peer sees the L-4 flush then
+    /// the completion request. Returns the request id to answer.
+    async fn completion_request(
+        runtime: &LuaRuntime,
+        dispatcher: &mut Dispatcher,
+        peer: &mut ScriptedPeer,
+    ) -> RequestId {
+        dispatch_probe(runtime, dispatcher, "opened = iota.completion.trigger(v1)");
+        runtime.exec("assert(opened == true)").unwrap();
+        assert_eq!(
+            dispatcher.parked_count(),
+            0,
+            "the trigger itself never parks"
+        );
+        dispatcher.drain_spawns(runtime.lua());
+        assert_eq!(dispatcher.parked_count(), 1, "the gather trampoline parked");
+        let Message::Notification { method, .. } = recv_msg(peer).await else {
+            panic!("expected the barrier didChange");
+        };
+        assert_eq!(method, "textDocument/didChange");
+        let Message::Request { id, method, params } = recv_msg(peer).await else {
+            panic!("expected the completion request");
+        };
+        assert_eq!(method, "textDocument/completion");
+        assert_eq!(params["position"]["line"], 0);
+        id
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn completion_batch_lands_against_the_moved_prefix() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        seed_prefix(&runtime, id);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+
+        // The user keeps typing while the server thinks: "se" → "sea".
+        runtime.exec("v1:insert('a')").unwrap();
+        crate::completion::sweep(runtime.lua(), None);
+        runtime.exec("assert(iota.completion.active(v1))").unwrap();
+
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([{ "label": "seat" }, { "label": "zzz_unrelated" }])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        // The batch filtered against the *current* prefix (CP-3 — the
+        // point of the mark-anchored design), not the one it was asked at.
+        let labels = panel_labels(&runtime, "v1");
+        assert!(labels.iter().any(|l| l.contains("seat")), "{labels:?}");
+        assert!(
+            !labels.iter().any(|l| l.contains("zzz_unrelated")),
+            "{labels:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn is_incomplete_arms_a_requery_on_the_next_prefix_change() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        seed_prefix(&runtime, id);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!({ "isIncomplete": true, "items": [{ "label": "seed_one" }] })),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        assert!(
+            panel_labels(&runtime, "v1")
+                .iter()
+                .any(|l| l.contains("seed_one"))
+        );
+
+        // A moved prefix cannot trust local re-filtering (CP-9): the sweep
+        // consults the source again, debounce-free (§9).
+        runtime.exec("v1:insert('e')").unwrap();
+        crate::completion::sweep(runtime.lua(), None);
+        dispatcher.drain_spawns(runtime.lua());
+        let Message::Notification { method, .. } = recv_msg(&mut peer).await else {
+            panic!("expected the requery's didChange");
+        };
+        assert_eq!(method, "textDocument/didChange");
+        let Message::Request {
+            id: rid2,
+            method,
+            params,
+        } = recv_msg(&mut peer).await
+        else {
+            panic!("expected the second completion request");
+        };
+        assert_eq!(method, "textDocument/completion");
+        assert_eq!(params["position"]["character"], 3);
+        peer.send(Message::Response {
+            id: rid2,
+            result: Ok(json!({ "isIncomplete": false, "items": [{ "label": "seen_two" }] })),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        // The re-query *replaced* the source's batch — no stale duplicates.
+        let labels = panel_labels(&runtime, "v1");
+        assert!(labels.iter().any(|l| l.contains("seen_two")), "{labels:?}");
+        assert!(!labels.iter().any(|l| l.contains("seed_one")), "{labels:?}");
+
+        // A complete batch disarms the consult: further typing re-filters
+        // locally, no request.
+        runtime.exec("v1:insert('n')").unwrap();
+        crate::completion::sweep(runtime.lua(), None);
+        dispatcher.drain_spawns(runtime.lua());
+        assert_eq!(dispatcher.parked_count(), 0);
+        expect_silence(&mut peer).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn accept_applies_eager_additional_text_edits_in_the_same_segment() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        seed_prefix(&runtime, id);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([{
+                "label": "sequence",
+                "additionalTextEdits": [{
+                    "range": { "start": { "line": 0, "character": 0 },
+                               "end": { "line": 0, "character": 0 } },
+                    "newText": "use q;\n",
+                }],
+            }])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        // Eager extras need no round trip: the accept applies them in its
+        // own segment and never parks.
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            "iota.completion.select(v1, 1); assert(iota.completion.accept(v1))",
+        );
+        assert_eq!(dispatcher.parked_count(), 0);
+        runtime
+            .exec(r#"assert(b1:text() == "use q;\nsequencefn main() {}\n", b1:text())"#)
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resolve_applies_the_auto_import_when_the_buffer_held_still() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        seed_prefix(&runtime, id);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([{ "label": "sequence", "data": { "id": 7 } }])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        // The accept applies its main edit synchronously, then the tail
+        // parks on completionItem/resolve (CP-9).
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            "iota.completion.select(v1, 1); assert(iota.completion.accept(v1))",
+        );
+        assert_eq!(dispatcher.parked_count(), 1);
+        let Message::Notification { method, .. } = recv_msg(&mut peer).await else {
+            panic!("expected the accept's didChange");
+        };
+        assert_eq!(method, "textDocument/didChange");
+        let Message::Request {
+            id: rid,
+            method,
+            params,
+        } = recv_msg(&mut peer).await
+        else {
+            panic!("expected the resolve request");
+        };
+        assert_eq!(method, "completionItem/resolve");
+        assert_eq!(params["label"], "sequence");
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!({
+                "label": "sequence",
+                "additionalTextEdits": [{
+                    "range": { "start": { "line": 0, "character": 0 },
+                               "end": { "line": 0, "character": 0 } },
+                    "newText": "use q;\n",
+                }],
+            })),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        runtime
+            .exec(r#"assert(b1:text() == "use q;\nsequencefn main() {}\n", b1:text())"#)
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stale_resolve_drops_the_extras_and_keeps_the_main_edit() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        seed_prefix(&runtime, id);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([{ "label": "sequence", "data": { "id": 7 } }])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            "iota.completion.select(v1, 1); assert(iota.completion.accept(v1))",
+        );
+        assert_eq!(dispatcher.parked_count(), 1);
+        let Message::Notification { .. } = recv_msg(&mut peer).await else {
+            panic!("expected the accept's didChange");
+        };
+        let Message::Request {
+            id: rid, method, ..
+        } = recv_msg(&mut peer).await
+        else {
+            panic!("expected the resolve request");
+        };
+        assert_eq!(method, "completionItem/resolve");
+
+        // The buffer moves during the round trip: the L-9 single-buffer
+        // guard drops the extras whole — never a partial surprise (CP-9).
+        edit_buffer(&runtime, id, "X");
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!({
+                "additionalTextEdits": [{
+                    "range": { "start": { "line": 0, "character": 0 },
+                               "end": { "line": 0, "character": 0 } },
+                    "newText": "use q;\n",
+                }],
+            })),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        runtime
+            .exec(r#"assert(b1:text() == "Xsequencefn main() {}\n", b1:text())"#)
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_for_a_replaced_session_is_dropped_by_generation() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        seed_prefix(&runtime, id);
+        let rid1 = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+
+        // A re-trigger replaces the session (CP-3) while the first gather
+        // is still parked: its eventual batch presents a dead generation.
+        dispatch_probe(&runtime, &mut dispatcher, "iota.completion.trigger(v1)");
+        dispatcher.drain_spawns(runtime.lua());
+        assert_eq!(dispatcher.parked_count(), 2);
+        let Message::Request {
+            id: rid2, method, ..
+        } = recv_msg(&mut peer).await
+        else {
+            panic!("expected the second completion request");
+        };
+        assert_eq!(method, "textDocument/completion");
+
+        peer.send(Message::Response {
+            id: rid1,
+            result: Ok(json!([{ "label": "seq_stale" }])),
+        })
+        .await
+        .unwrap();
+        for _ in 0..400 {
+            drain(runtime.lua());
+            let _ = dispatcher
+                .pump_blocking(runtime.lua(), Duration::from_millis(5))
+                .unwrap();
+            if dispatcher.parked_count() == 1 {
+                break;
+            }
+        }
+        assert_eq!(dispatcher.parked_count(), 1);
+        let labels = panel_labels(&runtime, "v1");
+        assert!(
+            !labels.iter().any(|l| l.contains("seq_stale")),
+            "{labels:?}"
+        );
+
+        peer.send(Message::Response {
+            id: rid2,
+            result: Ok(json!([{ "label": "seq_fresh" }])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        let labels = panel_labels(&runtime, "v1");
+        assert!(labels.iter().any(|l| l.contains("seq_fresh")), "{labels:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_mid_park_evicts_the_request_and_sends_cancel() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        seed_prefix(&runtime, id);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+
+        // The C-g sweep (CG1-4 order): parked commands die, then the
+        // registries evict — the in-flight id gets a best-effort cancel.
+        dispatcher.cancel_all();
+        Dispatcher::clear_spawns(runtime.lua());
+        clear_requests(runtime.lua());
+        assert_eq!(dispatcher.parked_count(), 0);
+        let Message::Notification { method, .. } = recv_msg(&mut peer).await else {
+            panic!("expected $/cancelRequest");
+        };
+        assert_eq!(method, "$/cancelRequest");
+
+        // A response racing past the sweep resolves nothing: the sync
+        // batch (two buffer words) is all the store ever holds.
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([{ "label": "seq_late" }])),
+        })
+        .await
+        .unwrap();
+        for _ in 0..20 {
+            drain(runtime.lua());
+            let _ = dispatcher
+                .pump_blocking(runtime.lua(), Duration::from_millis(2))
+                .unwrap();
+        }
+        runtime
+            .exec("assert(iota.completion.__total(v1) == 2, tostring(iota.completion.__total(v1)))")
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_text_edit_starting_before_the_anchor_extends_the_accept() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        // "x.se" — the anchor sits after the "." (not a word char); the
+        // server's textEdit replaces from the dot. Own line, so the seed
+        // does not concatenate into a buffer word that outranks the item.
+        edit_buffer(&runtime, id, "x.se\n");
+        open_view(&runtime, id, "v1");
+        runtime
+            .exec("v1:set_selections({ { anchor = 4, head = 4 } })")
+            .unwrap();
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([{
+                "label": ".select",
+                "textEdit": {
+                    "range": { "start": { "line": 0, "character": 1 },
+                               "end": { "line": 0, "character": 4 } },
+                    "newText": ".select",
+                },
+            }])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            "iota.completion.select(v1, 1); assert(iota.completion.accept(v1))",
+        );
+        runtime
+            .exec(r#"assert(b1:text() == "x.select\nfn main() {}\n", b1:text())"#)
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snippet_inserts_strip_and_place_the_caret() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        seed_prefix(&runtime, id);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        // Defense in depth (CP-8): snippetSupport is declared false, but a
+        // non-conforming payload still collapses instead of leaking `$0`.
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([{
+                "label": "seq_fn",
+                "insertText": "seq_fn($0)",
+                "insertTextFormat": 2,
+            }])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            "iota.completion.select(v1, 1); assert(iota.completion.accept(v1))",
+        );
+        runtime
+            .exec(
+                r#"
+                assert(b1:text() == "seq_fn()fn main() {}\n", b1:text())
+                local head = v1:cursors()[1].head
+                assert(head == 7, tostring(head))
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn completion_without_the_capability_skips_the_source_silently() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project_with(Duration::from_secs(60), json!({})).await;
+        seed_prefix(&runtime, id);
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            "opened = iota.completion.trigger(v1)",
+        );
+        runtime.exec("assert(opened == true)").unwrap();
+        // No completionProvider: the lsp source skipped before staging
+        // anything — no park, no flush, no wire traffic; buffer words
+        // carry the session alone (DESIGN §9's environmental skip).
+        dispatcher.drain_spawns(runtime.lua());
+        assert_eq!(dispatcher.parked_count(), 0);
+        expect_silence(&mut peer).await;
+        runtime.exec("assert(iota.completion.active(v1))").unwrap();
     }
 }
