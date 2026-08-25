@@ -68,6 +68,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // `iota.syntax` (engine accessors) must exist before core/syntax.lua
     // layers its policy onto it.
     crate::syntax::install(lua)?;
+    // The completion engine privates (`iota.completion.__*`, sessions +
+    // panel data): before CORE_COMPLETION wraps them. Self-contained (no
+    // scheduler, no transport), so it installs unconditionally.
+    crate::completion::register_bindings(lua)?;
     lua.load(CORE_KEYMAP).exec()?;
     // The hook bus is a neutral tool with no keymap dependency; it only needs
     // the `iota` global (and `iota.message` for error isolation, from
@@ -103,6 +107,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // window tree (CORE_WINDOW) above.
     lua.load(CORE_PROJECT).exec()?;
     lua.load(CORE_SYNTAX).exec()?;
+    // Completion policy (docs/completion.org): the source registry, session
+    // verbs, the completion-category keymap layer, and the buffer-word
+    // source. Needs `iota.mode` (the category slot), `iota.command`, and the
+    // engine privates installed above. Before CORE_LSP so the Phase 8 LSP
+    // source (CS-3) can register against it at load time.
+    lua.load(CORE_COMPLETION).exec()?;
     // LSP policy (docs/lsp.org LS-2): needs the hook bus (buffer-open /
     // buffer-save tails) and `iota.command`. Its engine layer
     // (`iota.lsp.__*`) is installed separately by the server via
@@ -755,6 +765,7 @@ const CORE_SEARCH: &str = include_str!("../../runtime/core/search.lua");
 const CORE_WINDOW: &str = include_str!("../../runtime/core/window.lua");
 const CORE_PROJECT: &str = include_str!("../../runtime/core/project.lua");
 const CORE_SYNTAX: &str = include_str!("../../runtime/core/syntax.lua");
+const CORE_COMPLETION: &str = include_str!("../../runtime/core/completion.lua");
 const CORE_LSP: &str = include_str!("../../runtime/core/lsp.lua");
 const BASE: &str = include_str!("../../runtime/base/init.lua");
 const BASE_MODES: &str = include_str!("../../runtime/base/modes.lua");

@@ -118,6 +118,14 @@ iota.syntax.theme = {
   ["diagnostic.warning"] = { underline = "curl", underline_color = "#e5c07b" },
   ["diagnostic.info"]    = { underline = "curl", underline_color = "#56b6c2" },
   ["diagnostic.hint"]    = { underline = "dotted", underline_color = "#5c6370" },
+  -- Completion panel groups (docs/completion.org §4): resolved by name once
+  -- per session open. Backgrounds, so panel rows read as a floating surface
+  -- over the buffer; the selected row inverts to the accent. `kind`/`detail`
+  -- are reserved for the CS-2 columns.
+  ["completion.label"]    = { fg = "#abb2bf", bg = "#3e4452" },
+  ["completion.selected"] = { fg = "#282c34", bg = "#61afef" },
+  ["completion.kind"]     = { fg = "#c678dd", bg = "#3e4452" },
+  ["completion.detail"]   = { fg = "#5c6370", bg = "#3e4452" },
 }
 
 -- Resolve one theme group *name* to its spec — the overlay path

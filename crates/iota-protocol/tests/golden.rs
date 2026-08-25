@@ -14,10 +14,10 @@
 use iota_protocol::{
     ClientNotification, ClientRequest, ClientResponse, CursorMarker, CursorShape, CursorStyle,
     FromClient, FromServer, HelloResult, KeyCode, KeyEvent, Layout, LineUpdate, Modifiers,
-    MouseButton, MouseEvent, MouseKind, PROTOCOL_VERSION, ProtocolError, ProtocolVersion,
-    RequestId, Rgb, ServerNotification, ServerRequest, ServerResponse, Style, StyleId,
-    StyleTableUpdate, StyledSpan, UnderlineKind, ViewDelta, ViewId, ViewInfo, ViewSnapshot, Window,
-    WindowId, decode, encode,
+    MouseButton, MouseEvent, MouseKind, PROTOCOL_VERSION, Panel, PanelAnchor, PanelRow,
+    ProtocolError, ProtocolVersion, RequestId, Rgb, ServerNotification, ServerRequest,
+    ServerResponse, Style, StyleId, StyleTableUpdate, StyledSpan, UnderlineKind, ViewDelta, ViewId,
+    ViewInfo, ViewSnapshot, Window, WindowId, decode, encode,
 };
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -57,7 +57,7 @@ fn hello_request() {
                 version: PROTOCOL_VERSION,
             },
         },
-        "81a752657175657374920181a548656c6c6f92a6676f6c64656e920200",
+        "81a752657175657374920181a548656c6c6f92a6676f6c64656e920201",
     );
 }
 
@@ -95,7 +95,7 @@ fn hello_response() {
                 version: PROTOCOL_VERSION,
             })),
         },
-        "81a8526573706f6e7365920181a24f6b81a548656c6c6f92a4696f7461920200",
+        "81a8526573706f6e7365920181a24f6b81a548656c6c6f92a4696f7461920201",
     );
 }
 
@@ -336,6 +336,64 @@ fn view_info_notification() {
     );
 }
 
+// The first post-freeze additions (CP-1, (2,0) → (2,1)): both anchor
+// variants pinned from day one — `EchoArea` is unused until the
+// commandline site (CS-4), but anchors encode positionally-adjacent enum
+// data and a late variant would break exhaustive clients (the GU-1
+// lesson).
+
+#[test]
+fn panel_update_notification() {
+    assert_golden(
+        &FromServer::Notification(ServerNotification::PanelUpdate(Panel {
+            view: ViewId(1),
+            anchor: PanelAnchor::Text { line: 4, col: 2 },
+            rows: vec![
+                PanelRow {
+                    spans: vec![StyledSpan {
+                        text: "hello".to_owned(),
+                        style: StyleId(7),
+                    }],
+                },
+                PanelRow {
+                    spans: vec![StyledSpan {
+                        text: "help".to_owned(),
+                        style: StyleId(8),
+                    }],
+                },
+            ],
+            selected: Some(1),
+        })),
+        "81ac4e6f74696669636174696f6e81ab50616e656c557064617465940181a45465787492040292919192a568656c6c6f07919192a468656c700801",
+    );
+}
+
+#[test]
+fn panel_update_echo_area_notification() {
+    assert_golden(
+        &FromServer::Notification(ServerNotification::PanelUpdate(Panel {
+            view: ViewId(0),
+            anchor: PanelAnchor::EchoArea,
+            rows: vec![PanelRow {
+                spans: vec![StyledSpan {
+                    text: "edit".to_owned(),
+                    style: StyleId(7),
+                }],
+            }],
+            selected: None,
+        })),
+        "81ac4e6f74696669636174696f6e81ab50616e656c5570646174659400a84563686f4172656191919192a46564697407c0",
+    );
+}
+
+#[test]
+fn panel_close_notification() {
+    assert_golden(
+        &FromServer::Notification(ServerNotification::PanelClose { view: ViewId(1) }),
+        "81ac4e6f74696669636174696f6e81aa50616e656c436c6f73659101",
+    );
+}
+
 #[test]
 fn shutdown_notification() {
     assert_golden(
@@ -549,7 +607,7 @@ fn incompatible_version_error_response() {
                 client: ProtocolVersion::new(1, 0),
             }),
         },
-        "81a8526573706f6e7365920181a345727281b3496e636f6d70617469626c6556657273696f6e92920200920100",
+        "81a8526573706f6e7365920181a345727281b3496e636f6d70617469626c6556657273696f6e92920201920100",
     );
 }
 

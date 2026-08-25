@@ -18,7 +18,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use iota_client::Client;
-use iota_protocol::{CursorShape, KeyCode, KeyEvent, Modifiers, Style, StyledSpan, UnderlineKind};
+use iota_protocol::{
+    CursorShape, KeyCode, KeyEvent, Modifiers, PanelAnchor, Style, StyledSpan, UnderlineKind,
+};
 
 /// Run the REPL until the user quits, the input ends, or the server shuts down.
 ///
@@ -528,6 +530,25 @@ fn render<W: Write>(client: &Client, output: &mut W) -> io::Result<()> {
                 "    caret: line {}, col {}{shape}",
                 c.line, c.column
             )?;
+        }
+        // The server-painted panel (CP-1), as plain rows — lossy rendering
+        // is always acceptable, and this is what makes every panel
+        // scriptable in tests.
+        if let Some(panel) = client.panel(view_id) {
+            let anchor = match panel.anchor {
+                PanelAnchor::Text { line, col } => format!("{line}:{col}"),
+                PanelAnchor::EchoArea => "echo".to_owned(),
+            };
+            writeln!(output, "panel ({anchor}):")?;
+            for (row, spans) in panel.rows.iter().enumerate() {
+                let marker = if panel.selected == Some(row as u32) {
+                    '*'
+                } else {
+                    ' '
+                };
+                let text: String = spans.spans.iter().map(|span| span.text.as_str()).collect();
+                writeln!(output, "  {marker} {text}")?;
+            }
         }
     } else {
         writeln!(output, "(no view)")?;

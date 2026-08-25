@@ -1633,6 +1633,13 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     completed", and the =EchoArea= anchor variant is pinned now
     because adding it later is breaking under positional encoding
     (the GU-1 lesson).
+    *Progress:* CS-1 landed 2026-08-25 — sessions, the (2,0)→(2,1)
+    panel addition (corpus 37 pins; the server now /retains/ the
+    negotiated minor, which it used to discard, and gates panel arms
+    on it), the completion keymap layer, sync buffer-word source,
+    literal multi-cursor accept. Scratch =:bench= p50 38 µs — the
+    no-session sweep is free. As-builts and named gaps in
+    =docs/completion.org= §12. Next: CS-2 (candidate engine).
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:

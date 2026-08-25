@@ -34,8 +34,8 @@ pub use message::{
     ProtocolError, ServerNotification, ServerRequest, ServerResponse, ViewInfo, Window,
 };
 pub use render::{
-    CursorMarker, CursorShape, CursorStyle, LineUpdate, Rgb, Style, StyleId, StyleTableUpdate,
-    StyledSpan, UnderlineKind, ViewDelta, ViewSnapshot,
+    CursorMarker, CursorShape, CursorStyle, LineUpdate, Panel, PanelAnchor, PanelRow, Rgb, Style,
+    StyleId, StyleTableUpdate, StyledSpan, UnderlineKind, ViewDelta, ViewSnapshot,
 };
 pub use socket::{
     SocketEnd, SocketListener, connect, current_uid, listen, resolve_socket_path, secure_socket_dir,

@@ -14,9 +14,9 @@ use crossbeam_channel::Receiver;
 use iota_protocol::{
     ClientNotification, ClientRequest, ClientResponse, ClientTransport, CursorMarker, CursorStyle,
     Disconnected, FromClient, FromServer, KeyEvent, Layout, Modifiers, MouseButton, MouseEvent,
-    MouseKind, PROTOCOL_VERSION, ProtocolError, ProtocolVersion, RequestId, ServerNotification,
-    ServerRequest, ServerResponse, Style, StyleId, StyledSpan, ViewDelta, ViewId, ViewInfo,
-    ViewSnapshot,
+    MouseKind, PROTOCOL_VERSION, Panel, ProtocolError, ProtocolVersion, RequestId,
+    ServerNotification, ServerRequest, ServerResponse, Style, StyleId, StyledSpan, ViewDelta,
+    ViewId, ViewInfo, ViewSnapshot,
 };
 
 /// Answers a [`ServerRequest::Prompt`]: the question and an optional default,
@@ -130,6 +130,9 @@ pub struct Client {
     modes: HashMap<ViewId, String>,
     /// Per-view caret appearance, read model over `CursorStyle` (P4-25).
     cursor_styles: HashMap<ViewId, CursorStyle>,
+    /// Per-view server-painted panel, read model over `PanelUpdate`/
+    /// `PanelClose` (CP-1). At most one panel per view.
+    panels: HashMap<ViewId, Panel>,
     /// The last `LayoutUpdate`, read model (P4-26).
     layout: Option<Layout>,
     on_prompt: Option<PromptHandler>,
@@ -185,6 +188,7 @@ impl Client {
             running: true,
             modes: HashMap::new(),
             cursor_styles: HashMap::new(),
+            panels: HashMap::new(),
             layout: None,
             on_prompt: None,
             on_clipboard_read: None,
@@ -502,6 +506,14 @@ impl Client {
             ServerNotification::CursorStyle { view, style } => {
                 self.cursor_styles.insert(view, style);
             }
+            // A panel replaces the view's previous one (CP-1: one panel per
+            // view; the wire needs no id until something can show two).
+            ServerNotification::PanelUpdate(panel) => {
+                self.panels.insert(panel.view, panel);
+            }
+            ServerNotification::PanelClose { view } => {
+                self.panels.remove(&view);
+            }
             // The layout names the focused view (G3-3) — authoritative over the
             // render-inferred focus, so a multi-window client tracks it even
             // when the next render targets a non-focused window.
@@ -622,6 +634,13 @@ impl Client {
     /// client has one after its initial render).
     pub fn layout(&self) -> Option<&Layout> {
         self.layout.as_ref()
+    }
+
+    /// `view`'s server-painted panel (CP-1), if one is currently shown —
+    /// read model over `PanelUpdate`/`PanelClose`. Placement (above/below
+    /// flip, clamping) is the caller's concern; rows arrive pre-styled.
+    pub fn panel(&self, view: ViewId) -> Option<&Panel> {
+        self.panels.get(&view)
     }
 }
 

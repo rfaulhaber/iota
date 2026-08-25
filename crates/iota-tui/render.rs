@@ -5,12 +5,12 @@
 //! inputs so a `TestBackend` can assert the result.
 
 use iota_client::{Client, ViewState};
-use iota_protocol::{Layout, Rgb, Style as ProtoStyle, StyleId, Window};
+use iota_protocol::{Layout, Panel, PanelAnchor, Rgb, Style as ProtoStyle, StyleId, Window};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Clear, Paragraph};
 
 use crate::width;
 
@@ -32,7 +32,14 @@ pub fn draw(frame: &mut Frame, client: &Client) {
     match client.layout().filter(|layout| !layout.windows.is_empty()) {
         Some(layout) => draw_layout(frame, area, client, layout, status),
         None => match client.primary_view() {
-            Some((_, view)) => draw_view(frame, area, view, |id| client.style(id), status),
+            Some((id, view)) => draw_view(
+                frame,
+                area,
+                view,
+                |id| client.style(id),
+                status,
+                client.panel(id),
+            ),
             None => {
                 let status_area = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
                 frame.render_widget(Paragraph::new(status), status_area);
@@ -66,7 +73,15 @@ fn draw_layout(frame: &mut Frame, area: Rect, client: &Client, layout: &Layout, 
             continue;
         };
         let focused = window.view == layout.focused;
-        let cursor = draw_window(frame, rect, view, |id| client.style(id), focused, split);
+        let cursor = draw_window(
+            frame,
+            rect,
+            view,
+            |id| client.style(id),
+            focused,
+            split,
+            client.panel(window.view),
+        );
         if focused {
             focused_cursor = cursor;
         }
@@ -107,6 +122,7 @@ fn clamp_to_frame(window: &Window, frame_area: Rect) -> Option<Rect> {
 /// covers its whole rect instead (see `draw_layout`). Returns the window's
 /// caret screen position (if visible), leaving it to the caller to apply it
 /// only for the layout's focused window.
+#[allow(clippy::too_many_arguments)]
 fn draw_window(
     frame: &mut Frame,
     rect: Rect,
@@ -114,6 +130,7 @@ fn draw_window(
     style_of: impl Fn(StyleId) -> ProtoStyle,
     focused: bool,
     split: bool,
+    panel: Option<&Panel>,
 ) -> Option<Position> {
     let text_height = if split {
         rect.height.saturating_sub(1)
@@ -122,7 +139,10 @@ fn draw_window(
     };
     let text_area = Rect::new(rect.x, rect.y, rect.width, text_height);
 
-    render_text(frame, text_area, view, style_of);
+    render_text(frame, text_area, view, &style_of);
+    if let Some(panel) = panel {
+        draw_panel(frame, text_area, view, panel, &style_of);
+    }
 
     if split {
         let status_area = Rect::new(rect.x, rect.y + text_height, rect.width, 1);
@@ -159,12 +179,16 @@ pub fn draw_view(
     view: &ViewState,
     style_of: impl Fn(StyleId) -> ProtoStyle,
     status: &str,
+    panel: Option<&Panel>,
 ) {
     let text_height = area.height.saturating_sub(1);
     let text_area = Rect::new(area.x, area.y, area.width, text_height);
     let status_area = Rect::new(area.x, area.y + text_height, area.width, 1);
 
-    render_text(frame, text_area, view, style_of);
+    render_text(frame, text_area, view, &style_of);
+    if let Some(panel) = panel {
+        draw_panel(frame, text_area, view, panel, &style_of);
+    }
     frame.render_widget(Paragraph::new(status.to_owned()), status_area);
 
     if let Some(position) = cursor_position(view, text_area) {
@@ -265,6 +289,105 @@ fn gutter_span(index: u64, present: bool, width: u16) -> Span<'static> {
     Span::styled(text, Style::default().fg(Color::DarkGray))
 }
 
+/// Paint `panel` over `text_area` (CP-1): the client's half is placement
+/// only — map the logical anchor to a screen cell the way `cursor_position`
+/// does, open below when the rows fit, flip above when they don't, and clamp
+/// to the window's own rect (a panel that fits nowhere renders truncated —
+/// lossy is legal). Rows arrive pre-paged and pre-styled; trailing pad
+/// inherits each row's last span style so the panel reads as a solid block.
+fn draw_panel(
+    frame: &mut Frame,
+    text_area: Rect,
+    view: &ViewState,
+    panel: &Panel,
+    style_of: &impl Fn(StyleId) -> ProtoStyle,
+) {
+    if panel.rows.is_empty() || text_area.height == 0 {
+        return;
+    }
+    let (anchor_x, anchor_row) = match panel.anchor {
+        PanelAnchor::Text { line, col } => {
+            let Some(row) = line.checked_sub(view.top_line) else {
+                return;
+            };
+            if row >= u64::from(text_area.height) {
+                return;
+            }
+            let full_gutter = gutter_width(view, text_area.height);
+            let gutter = if text_area.width > full_gutter {
+                full_gutter
+            } else {
+                0
+            };
+            let line_text = view.line_text(line);
+            let column = width::display_column(&line_text, col);
+            let max_col = text_area.width.saturating_sub(gutter).saturating_sub(1);
+            (text_area.x + gutter + column.min(max_col), row as u16)
+        }
+        // The commandline site (CS-4): adjacent to the echo/status area,
+        // which sits below the text — so the panel opens upward from the
+        // bottom row.
+        PanelAnchor::EchoArea => (text_area.x, text_area.height.saturating_sub(1)),
+    };
+
+    let width = panel
+        .rows
+        .iter()
+        .map(|row| {
+            row.spans
+                .iter()
+                .map(|span| width::display_column(&span.text, u64::MAX))
+                .sum::<u16>()
+        })
+        .max()
+        .unwrap_or(0)
+        .clamp(1, text_area.width);
+    let x = anchor_x.min(text_area.right().saturating_sub(width));
+
+    let below = text_area.height - anchor_row - 1;
+    let height = (panel.rows.len() as u16).min(text_area.height);
+    let (y, height) = if height <= below {
+        (text_area.y + anchor_row + 1, height)
+    } else if height <= anchor_row {
+        (text_area.y + anchor_row - height, height)
+    } else if below >= anchor_row {
+        (text_area.y + anchor_row + 1, below.max(1).min(height))
+    } else {
+        let clipped = height.min(anchor_row);
+        (text_area.y + anchor_row - clipped, clipped.max(1))
+    };
+    if height == 0 {
+        return;
+    }
+
+    let lines: Vec<Line> = panel
+        .rows
+        .iter()
+        .take(usize::from(height))
+        .map(|row| {
+            let mut spans: Vec<Span> = Vec::with_capacity(row.spans.len() + 1);
+            let mut used = 0u16;
+            let mut last_style = Style::default();
+            for span in &row.spans {
+                used = used.saturating_add(width::display_column(&span.text, u64::MAX));
+                last_style = to_ratatui(style_of(span.style));
+                spans.push(Span::styled(span.text.clone(), last_style));
+            }
+            if used < width {
+                spans.push(Span::styled(
+                    " ".repeat(usize::from(width - used)),
+                    last_style,
+                ));
+            }
+            Line::from(spans)
+        })
+        .collect();
+
+    let rect = Rect::new(x, y, width, height);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(lines), rect);
+}
+
 /// The screen position of the primary caret within `text_area`, or `None`
 /// when it is scrolled out of the vertical viewport. The column converts the
 /// wire's char-scalar cursor column to an actual display column (G4-2) over
@@ -333,8 +456,8 @@ mod tests {
     use super::*;
     use iota_protocol::{
         ClientRequest, CursorMarker, FromClient, FromServer, HelloResult, LineUpdate,
-        PROTOCOL_VERSION, ServerNotification, ServerResponse, StyledSpan, ViewId, ViewInfo,
-        ViewSnapshot, WindowId, in_process,
+        PROTOCOL_VERSION, PanelRow, ServerNotification, ServerResponse, StyledSpan, ViewId,
+        ViewInfo, ViewSnapshot, WindowId, in_process,
     };
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -407,6 +530,7 @@ mod tests {
                     &view,
                     |_| ProtoStyle::default(),
                     "-- INSERT --",
+                    None,
                 )
             })
             .unwrap();
@@ -700,7 +824,16 @@ mod tests {
         // Area height 4 → text_area height 3, one row per buffer line.
         let mut terminal = Terminal::new(TestBackend::new(20, 4)).unwrap();
         terminal
-            .draw(|frame| draw_view(frame, frame.area(), &view, |_| ProtoStyle::default(), ""))
+            .draw(|frame| {
+                draw_view(
+                    frame,
+                    frame.area(),
+                    &view,
+                    |_| ProtoStyle::default(),
+                    "",
+                    None,
+                )
+            })
             .unwrap();
 
         let backend = terminal.backend();
@@ -725,7 +858,16 @@ mod tests {
         let view = multi_line_view(&["only"], 0, 0, 0);
         let mut terminal = Terminal::new(TestBackend::new(20, 4)).unwrap();
         terminal
-            .draw(|frame| draw_view(frame, frame.area(), &view, |_| ProtoStyle::default(), ""))
+            .draw(|frame| {
+                draw_view(
+                    frame,
+                    frame.area(),
+                    &view,
+                    |_| ProtoStyle::default(),
+                    "",
+                    None,
+                )
+            })
             .unwrap();
 
         let backend = terminal.backend();
@@ -741,11 +883,108 @@ mod tests {
         let view = multi_line_view(&["日本"], 0, 0, 1);
         let mut terminal = Terminal::new(TestBackend::new(20, 3)).unwrap();
         terminal
-            .draw(|frame| draw_view(frame, frame.area(), &view, |_| ProtoStyle::default(), ""))
+            .draw(|frame| {
+                draw_view(
+                    frame,
+                    frame.area(),
+                    &view,
+                    |_| ProtoStyle::default(),
+                    "",
+                    None,
+                )
+            })
             .unwrap();
 
         // Gutter width 4 (only line 0 present) + display column 2.
         assert_eq!(terminal.get_cursor_position().unwrap(), Position::new(6, 0));
+    }
+
+    #[test]
+    fn panel_paints_below_its_anchor_and_pads_to_width() {
+        let view = multi_line_view(&["hello help he", "second", "third"], 0, 0, 13);
+        let panel = Panel {
+            view: iota_protocol::ViewId(0),
+            anchor: PanelAnchor::Text { line: 0, col: 11 },
+            rows: vec![
+                PanelRow {
+                    spans: vec![iota_protocol::StyledSpan {
+                        text: "hello".to_owned(),
+                        style: StyleId(0),
+                    }],
+                },
+                PanelRow {
+                    spans: vec![iota_protocol::StyledSpan {
+                        text: "help".to_owned(),
+                        style: StyleId(0),
+                    }],
+                },
+            ],
+            selected: None,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(30, 6)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_view(
+                    frame,
+                    frame.area(),
+                    &view,
+                    |_| ProtoStyle::default(),
+                    "",
+                    Some(&panel),
+                )
+            })
+            .unwrap();
+
+        // Anchor col 11 + gutter 4 = screen column 15; the panel opens on
+        // the rows below the anchor line, over the buffer text, padded to
+        // its widest row.
+        assert_eq!(&row_text(terminal.backend(), 1, 30)[15..20], "hello");
+        assert_eq!(&row_text(terminal.backend(), 2, 30)[15..20], "help ");
+    }
+
+    #[test]
+    fn panel_flips_above_when_below_does_not_fit() {
+        let view = multi_line_view(&["a", "b", "c he"], 0, 2, 4);
+        let panel = Panel {
+            view: iota_protocol::ViewId(0),
+            anchor: PanelAnchor::Text { line: 2, col: 2 },
+            rows: vec![
+                PanelRow {
+                    spans: vec![iota_protocol::StyledSpan {
+                        text: "x1".to_owned(),
+                        style: StyleId(0),
+                    }],
+                },
+                PanelRow {
+                    spans: vec![iota_protocol::StyledSpan {
+                        text: "x2".to_owned(),
+                        style: StyleId(0),
+                    }],
+                },
+            ],
+            selected: None,
+        };
+        // 4 rows total: 3 text + status. The anchor sits on the last text
+        // row, so the two panel rows flip above it.
+        let mut terminal = Terminal::new(TestBackend::new(20, 4)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_view(
+                    frame,
+                    frame.area(),
+                    &view,
+                    |_| ProtoStyle::default(),
+                    "",
+                    Some(&panel),
+                )
+            })
+            .unwrap();
+
+        // Anchor col 2 + gutter 4 = column 6; rows 0 and 1 carry the panel.
+        assert_eq!(&row_text(terminal.backend(), 0, 20)[6..8], "x1");
+        assert_eq!(&row_text(terminal.backend(), 1, 20)[6..8], "x2");
+        // The anchor row itself is untouched.
+        assert_eq!(row_text(terminal.backend(), 2, 20).trim_end(), "  3 c he");
     }
 
     #[test]
@@ -767,7 +1006,16 @@ mod tests {
         let view = multi_line_view(&["abcdef"], 0, 0, 0);
         let mut terminal = Terminal::new(TestBackend::new(4, 3)).unwrap();
         terminal
-            .draw(|frame| draw_view(frame, frame.area(), &view, |_| ProtoStyle::default(), ""))
+            .draw(|frame| {
+                draw_view(
+                    frame,
+                    frame.area(),
+                    &view,
+                    |_| ProtoStyle::default(),
+                    "",
+                    None,
+                )
+            })
             .unwrap();
 
         // No gutter: the text paints from the area's left edge, as before

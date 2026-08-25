@@ -26,6 +26,15 @@ impl ProtocolVersion {
     pub const fn is_compatible_with(self, other: ProtocolVersion) -> bool {
         self.major == other.major
     }
+
+    /// Whether this version includes the additive features introduced at
+    /// `(major, minor)` — the gate a server applies to its *negotiated*
+    /// per-connection version before emitting a notification a (major, m<minor)
+    /// client has no arm for (P4-20: minor-gated emission, not decode
+    /// tolerance).
+    pub const fn at_least(self, major: u16, minor: u16) -> bool {
+        self.major == major && self.minor >= minor
+    }
 }
 
 /// The protocol version this build speaks.
@@ -46,8 +55,20 @@ impl ProtocolVersion {
 /// positionally, so the widening is breaking on the wire; done under the
 /// beta waiver, before 1.0-final makes it a migration.
 ///
+/// Bumped to (2, 1) 2026-08-25 (CS-1): the anchored-panel addition —
+/// [`ServerNotification::PanelUpdate`]/[`PanelClose`] and the [`Panel`] /
+/// [`PanelAnchor`] / [`PanelRow`] vocabulary (docs/completion.org CP-1).
+/// Enum arms are name-keyed on the wire, so the addition is additive: the
+/// first exercise of the minor path since the freeze. The server suppresses
+/// panel messages on connections that negotiated (2, 0).
+///
 /// [`Style`]: crate::render::Style
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(2, 0);
+/// [`ServerNotification::PanelUpdate`]: crate::message::ServerNotification::PanelUpdate
+/// [`PanelClose`]: crate::message::ServerNotification::PanelClose
+/// [`Panel`]: crate::render::Panel
+/// [`PanelAnchor`]: crate::render::PanelAnchor
+/// [`PanelRow`]: crate::render::PanelRow
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(2, 1);
 
 /// FNV-1a 64 digest of every golden-corpus pin (`iota-protocol/tests/golden.rs`),
 /// in file order.
@@ -59,7 +80,7 @@ pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(2, 0);
 /// deliberate act the freeze requires: a post-freeze wire change must bump
 /// `PROTOCOL_VERSION`, regenerate the affected pins, and recompute this
 /// digest from the new corpus. There is no other way to make the test pass.
-pub const GOLDEN_CORPUS_DIGEST: u64 = 0x7e7c9dd5e6ca3e2c;
+pub const GOLDEN_CORPUS_DIGEST: u64 = 0x0baffdf3f491c02d;
 
 #[cfg(test)]
 mod tests {

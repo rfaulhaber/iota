@@ -121,6 +121,46 @@ pub struct ViewSnapshot {
     pub cursors: Vec<CursorMarker>,
 }
 
+/// One row of a server-painted panel: one line of styled spans against the
+/// style table, like [`LineUpdate`] without a line index — panel rows are
+/// dense and ordered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelRow {
+    pub spans: Vec<StyledSpan>,
+}
+
+/// Where a client places a panel. The anchor is logical — the client owns the
+/// logical→screen mapping (it already does for the caret), so it decides
+/// above/below flip and clamps to its own geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PanelAnchor {
+    /// At a text position: place adjacent to this (line, grapheme col) —
+    /// [`CursorMarker`]'s coordinate vocabulary.
+    Text { line: u64, col: u64 },
+    /// Adjacent to the client's echo/status area (the commandline completion
+    /// site). Pinned from the first panel message: a new anchor variant later
+    /// would break clients that match exhaustively.
+    EchoArea,
+}
+
+/// A server-painted floating panel for a view (docs/completion.org CP-1).
+///
+/// The server owns the menu entirely — which rows, their order, scrolling,
+/// truncation, the selection already styled in. Rows are presentation
+/// vocabulary, not semantics: a client that can only blit styled text rows
+/// renders them losslessly, and a plain-text rendering (the debug client) is
+/// always acceptable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Panel {
+    pub view: ViewId,
+    pub anchor: PanelAnchor,
+    /// Rows in display order, selection already highlighted.
+    pub rows: Vec<PanelRow>,
+    /// Which row is selected, for clients that can do better than the baked
+    /// highlight (screen readers); `None` = browsing not started.
+    pub selected: Option<u32>,
+}
+
 /// The shape a client should render the caret as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CursorShape {

@@ -29,6 +29,7 @@ use iota_core::editor::Editor;
 use iota_core::view::ViewId as CoreViewId;
 use iota_lua::client_request::{ClientRequestEffect, ClientRequests};
 use iota_lua::command::{CommandId, Dispatcher};
+use iota_lua::completion;
 use iota_lua::keymap::InputRouter;
 use iota_lua::lsp;
 use iota_lua::project_search;
@@ -661,6 +662,10 @@ impl ServeLoop {
         // segment here, so a version compare against the sync ledger is the
         // whole keystroke-path cost of document sync.
         lsp::note_edits(self.runtime.lua());
+        // The completion-session sweep (docs/completion.org CP-3): re-derive
+        // each live session's prefix and liveness. One map check when no
+        // session is open.
+        completion::sweep(self.runtime.lua());
         for id in self.dispatcher.take_newly_demoted() {
             if let Some(owner) = owner {
                 self.command_owners.insert(id, owner);
@@ -1425,6 +1430,12 @@ struct Connection {
     /// What was last rendered per view — the snapshot-vs-delta decision
     /// compares against it (DESIGN §6.3).
     last_render: HashMap<WireViewId, render::RenderState>,
+    /// The version this connection negotiated at `Hello` (P4-20): the minimum
+    /// of both minors under the shared major. Notifications a lower minor has
+    /// no arm for (panels, (2,1)) are suppressed against it — the client
+    /// would fail to decode them, not skip them. Starts at `(major, 0)`; a
+    /// pre-`Hello` connection receives no gated notification anyway.
+    negotiated: ProtocolVersion,
 }
 
 impl Connection {
@@ -1438,6 +1449,7 @@ impl Connection {
             width: 80,
             layout: None,
             last_render: HashMap::new(),
+            negotiated: ProtocolVersion::new(PROTOCOL_VERSION.major, 0),
         }
     }
 
@@ -1585,19 +1597,18 @@ fn handle_request(
             // before any `Resize`, this is the default height.
             set_view_height(runtime, core_view, conn.height);
 
+            // P4-20: agree to the lower minor under the shared major, the
+            // version the server actually speaks to this client — and keep
+            // it: minor-gated notifications (panels, (2,1)) check it at emit.
+            conn.negotiated = ProtocolVersion::new(
+                PROTOCOL_VERSION.major,
+                PROTOCOL_VERSION.minor.min(version.minor),
+            );
             transport.send(FromServer::Response {
                 id,
                 result: Ok(ServerResponse::Hello(HelloResult {
                     server_name: "iota".to_owned(),
-                    // P4-20: agree to the lower minor under the shared major, the
-                    // version the server actually speaks to this client. The
-                    // lint fires while our minor is 0 (1.0-beta), but the min
-                    // is the negotiation rule itself, not dead code.
-                    #[allow(clippy::unnecessary_min_or_max)]
-                    version: ProtocolVersion::new(
-                        PROTOCOL_VERSION.major,
-                        PROTOCOL_VERSION.minor.min(version.minor),
-                    ),
+                    version: conn.negotiated,
                 })),
             })?;
             transport.send(FromServer::Notification(ServerNotification::StyleTable(
@@ -1987,6 +1998,8 @@ fn render_view(
     let Some((message, state)) = rendered else {
         return Ok(());
     };
+    let prev_panel_epoch = previous.as_ref().map_or(0, |last| last.panel_epoch);
+    let panel_epoch = state.panel_epoch;
 
     // G5-3: a view's buffer identity rides ahead of its render message. An
     // absent map entry (never rendered for this connection) and a present one
@@ -2010,6 +2023,18 @@ fn render_view(
         transport.send(FromServer::Notification(ServerNotification::StyleTable(
             render::style_updates(new_styles),
         )))?;
+    }
+    // CP-1: a changed panel epoch re-emits the view's panel (or its close)
+    // ahead of the render message, so a lockstep client picks up both in one
+    // tick. Suppressed for connections that negotiated below (2,1) — an
+    // older client fails to decode the arm rather than skipping it.
+    if panel_epoch != prev_panel_epoch && conn.negotiated.at_least(2, 1) {
+        transport.send(FromServer::Notification(
+            match render::panel(runtime.lua(), core_view, wire_view) {
+                Some(panel) => ServerNotification::PanelUpdate(panel),
+                None => ServerNotification::PanelClose { view: wire_view },
+            },
+        ))?;
     }
     transport.send(FromServer::Notification(match message {
         render::Render::Snapshot(snapshot) => ServerNotification::ViewSnapshot(snapshot),
@@ -2061,6 +2086,11 @@ fn needs_resync(
     }
     let last = conn.last_render.get(&wire);
     if last.map(|state| state.version) != Some(view_buffer_version(runtime, core)) {
+        return true;
+    }
+    // A panel change bumps no buffer version; without this a mirror showing
+    // the session's view as a non-focused window would never learn of it.
+    if last.map_or(0, |state| state.panel_epoch) != completion::epoch(runtime.lua(), core) {
         return true;
     }
     match (last, view_viewport(runtime, core)) {
@@ -5751,6 +5781,225 @@ mod tests {
         client
             .send(FromClient::Notification(ClientNotification::Goodbye))
             .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    // ── Phase 8 CS-1: completion sessions and the anchored panel ─────────
+
+    /// Drain until the next render, returning the panel notifications seen on
+    /// the way — CP-1 orders a panel change ahead of its render message, so
+    /// one render's worth of messages always carries it.
+    fn recv_render_collecting_panels(
+        client: &iota_protocol::ClientTransport,
+    ) -> (Vec<ServerNotification>, FromServer) {
+        let mut panels = Vec::new();
+        loop {
+            let message = client.recv().unwrap();
+            if let FromServer::Notification(
+                notification @ (ServerNotification::PanelUpdate(_)
+                | ServerNotification::PanelClose { .. }),
+            ) = message
+            {
+                panels.push(notification);
+                continue;
+            }
+            if render_parts(&message).is_some() {
+                return (panels, message);
+            }
+        }
+    }
+
+    fn panel_row_text(panel: &iota_protocol::Panel) -> Vec<String> {
+        panel
+            .rows
+            .iter()
+            .map(|row| row.spans.iter().map(|span| span.text.as_str()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn completion_panel_opens_cycles_and_accepts() {
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+        hello(&client);
+
+        client
+            .send(FromClient::Notification(ClientNotification::TextInput {
+                text: "hello help he".to_owned(),
+            }))
+            .unwrap();
+        recv_render(&client);
+
+        // C-n with no session triggers (§8): the panel update precedes the
+        // render, rows are the "he"-prefixed words, browsing not started.
+        client.send(ctrl_key('n')).unwrap();
+        let (panels, _) = recv_render_collecting_panels(&client);
+        let panel = match panels.as_slice() {
+            [ServerNotification::PanelUpdate(panel)] => panel,
+            other => panic!("expected one PanelUpdate, got {other:?}"),
+        };
+        assert_eq!(panel_row_text(panel), ["hello", "help"]);
+        assert_eq!(panel.selected, None);
+        assert_eq!(
+            panel.anchor,
+            iota_protocol::PanelAnchor::Text { line: 0, col: 11 }
+        );
+
+        // C-n with the session open selects; the refreshed panel bakes the
+        // selection in and reports it.
+        client.send(ctrl_key('n')).unwrap();
+        let (panels, _) = recv_render_collecting_panels(&client);
+        match panels.as_slice() {
+            [ServerNotification::PanelUpdate(panel)] => {
+                assert_eq!(panel.selected, Some(0));
+            }
+            other => panic!("expected one PanelUpdate, got {other:?}"),
+        }
+
+        // Accepting replaces the prefix with the selected row, closes the
+        // panel, and the render carrying the new text follows it.
+        client.send(cr_key()).unwrap();
+        let (panels, render) = recv_render_collecting_panels(&client);
+        assert!(
+            matches!(panels.as_slice(), [ServerNotification::PanelClose { .. }]),
+            "accept closes the panel, got {panels:?}"
+        );
+        let (_, text, _) = render_parts(&render).unwrap();
+        assert!(text.contains("hello help hello"), "got {text:?}");
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn cr_without_selection_falls_through_to_newline() {
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+        hello(&client);
+
+        client
+            .send(FromClient::Notification(ClientNotification::TextInput {
+                text: "hello help he".to_owned(),
+            }))
+            .unwrap();
+        recv_render(&client);
+
+        client.send(ctrl_key('n')).unwrap();
+        let (panels, _) = recv_render_collecting_panels(&client);
+        assert!(matches!(
+            panels.as_slice(),
+            [ServerNotification::PanelUpdate(_)]
+        ));
+
+        // No row selected: `<cr>` is still a newline (CP-6). The caret leaves
+        // the anchor line, so the session dies and its panel closes.
+        client.send(cr_key()).unwrap();
+        let (panels, render) = recv_render_collecting_panels(&client);
+        assert!(
+            matches!(panels.as_slice(), [ServerNotification::PanelClose { .. }]),
+            "the newline killed the session, got {panels:?}"
+        );
+        let (_, _, column) = render_parts(&render).unwrap();
+        assert_eq!(column, 0, "the caret moved to the new line");
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn panels_are_suppressed_for_clients_that_negotiated_2_0() {
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        // A (2,0) handshake: the server agrees down and must never send a
+        // panel arm this client cannot decode — while the session itself
+        // still works blind (keys, accept).
+        client
+            .send(FromClient::Request {
+                id: RequestId(0),
+                request: ClientRequest::Hello {
+                    client_name: "old".to_owned(),
+                    version: ProtocolVersion::new(PROTOCOL_VERSION.major, 0),
+                },
+            })
+            .unwrap();
+        for _ in 0..5 {
+            client.recv().unwrap();
+        }
+
+        client
+            .send(FromClient::Notification(ClientNotification::TextInput {
+                text: "hello help he".to_owned(),
+            }))
+            .unwrap();
+        recv_render(&client);
+
+        for key in [ctrl_key('n'), ctrl_key('n')] {
+            client.send(key).unwrap();
+            let (panels, _) = recv_render_collecting_panels(&client);
+            assert!(panels.is_empty(), "suppressed for (2,0), got {panels:?}");
+        }
+        client.send(cr_key()).unwrap();
+        let (panels, render) = recv_render_collecting_panels(&client);
+        assert!(panels.is_empty(), "suppressed for (2,0), got {panels:?}");
+        let (_, text, _) = render_parts(&render).unwrap();
+        assert!(text.contains("hello help hello"), "got {text:?}");
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn panels_stay_with_their_view() {
+        // AL1-4's panel leg: A's session paints only where A's view renders.
+        // B holds its own view onto the shared scratch buffer, sees A's edits
+        // as renders, and must never see A's panel.
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            Server::new().unwrap().serve(None, vec![server_a, server_b])
+        });
+        hello(&client_a);
+        hello(&client_b);
+
+        client_a
+            .send(FromClient::Notification(ClientNotification::TextInput {
+                text: "hello help he".to_owned(),
+            }))
+            .unwrap();
+        recv_render(&client_a);
+        client_a.send(ctrl_key('n')).unwrap();
+        let (panels, _) = recv_render_collecting_panels(&client_a);
+        assert!(matches!(
+            panels.as_slice(),
+            [ServerNotification::PanelUpdate(_)]
+        ));
+
+        // B's backlog carries the broadcast renders of A's typing — and no
+        // panel arm.
+        let backlog = drain_pending(&client_b);
+        assert!(
+            backlog.iter().any(|m| render_parts(m).is_some()),
+            "B observed A's edits"
+        );
+        assert!(
+            !backlog.iter().any(|m| matches!(
+                m,
+                FromServer::Notification(
+                    ServerNotification::PanelUpdate(_) | ServerNotification::PanelClose { .. }
+                )
+            )),
+            "B never sees A's panel"
+        );
+
+        drop(client_a);
+        drop(client_b);
         handle.join().unwrap().unwrap();
     }
 }

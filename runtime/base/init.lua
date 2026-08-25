@@ -112,6 +112,11 @@ iota.keymap.base["<pageup>"] = { run = function(ctx)
   for _ = 1, ctx.view:viewport().height do ctx.view:move("up") end
 end }
 iota.keymap.base["C-s"]     = { run = "save" }
+-- Completion (docs/completion.org §8): trigger-or-cycle on one key. With a
+-- session open the completion-category layer claims these first; here they
+-- open the menu. Base stays manual — no auto-popup (CP-5).
+iota.keymap.base["C-n"]     = { run = "completion-next" }
+iota.keymap.base["C-p"]     = { run = "completion-prev" }
 -- Global cancel (async-loop.org §9): drop pending background commands. Which
 -- key means "cancel" is package policy (CG1-8); the neutral base picks C-g.
 iota.keymap.base["C-g"]     = { run = "cancel" }

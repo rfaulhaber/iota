@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{RequestId, ViewId, WindowId};
 use crate::input::{KeyEvent, MouseEvent};
-use crate::render::{CursorStyle, StyleTableUpdate, ViewDelta, ViewSnapshot};
+use crate::render::{CursorStyle, Panel, StyleTableUpdate, ViewDelta, ViewSnapshot};
 use crate::version::ProtocolVersion;
 
 // ── Client → Server ──────────────────────────────────────────────
@@ -100,6 +100,12 @@ pub enum ServerNotification {
     /// render message whenever it differs from what this connection was last
     /// told for that view — including the very first render.
     ViewInfo(ViewInfo),
+    /// Show or refresh a view's server-painted panel (docs/completion.org
+    /// CP-1). Added in (2, 1); suppressed on connections that negotiated an
+    /// earlier minor. One panel per view: an update replaces the previous.
+    PanelUpdate(Panel),
+    /// Remove a view's panel. Added in (2, 1).
+    PanelClose { view: ViewId },
     /// The server is shutting the session down.
     Shutdown,
 }

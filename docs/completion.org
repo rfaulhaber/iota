@@ -426,9 +426,10 @@ skipped source, never a raised error, never a dead session.
 - *Cap overflow*: highest-rank-first within =CANDIDATE_CAP=, panel
   footer row says =(clipped)= — the DIAGNOSTIC_CAP convention.
 
-* 10. Slice plan [/]
+* 10. Slice plan [1/5]
 
-** TODO CS-1 — session + panel + buffer-word, end to end
+** DONE CS-1 — session + panel + buffer-word, end to end
+CLOSED: [2026-08-25 Tue]
 The walking skeleton: session state machine (CP-3), the panel
 protocol addition + corpus pins + TUI/debug rendering (CP-1), the
 completion keymap layer (CP-6), naive Lua filtering (CS-2 replaces
@@ -497,3 +498,73 @@ CS-2 needs CS-1. CS-3 needs CS-2 (ranking consumes =sortText= /
 
 * 12. As-built notes
 /(Filled per slice, LS-style.)/
+
+*CS-1 (2026-08-25).* As designed, with the deviations named below. The
+wire half landed exactly as the §4 sketch: =Panel= / =PanelAnchor= /
+=PanelRow= in =iota-protocol/render.rs=, the two notification arms,
+=PROTOCOL_VERSION= (2,0) → (2,1), corpus 34 → 37 pins (both anchor
+variants and the close pinned; the three version-embedding pins —
+hello request/result, =IncompatibleVersion= — regenerated with the
+bump). Two pieces of negotiation infrastructure the design assumed
+turned out not to exist and were built here: the server used to
+compute the agreed minor at =Hello= and /discard/ it, so =Connection=
+gained a =negotiated= field, and =ProtocolVersion= gained =at_least=
+— the emit-side gate. Engine: =iota-lua/completion.rs= (sessions,
+sweep, panel data), state lazy-installed via the =DiagnosticStore=
+=with_store= idiom — no scheduler, no server wiring beyond the sweep
+call in =after_segment= and the render legs. Panel epoch is a fifth
+=RenderState= field; a panel change does *not* force a snapshot —
+the notification rides ahead of the focused view's always-emitted
+render (lockstep clients pick both up in one tick), and
+=needs_resync= gained the epoch leg for observer windows.
+
+Deviations and named gaps:
+- *Filtering is naive Rust, not naive Lua.* Candidates cross the
+  boundary once at =__open=; the sweep re-filters with a plain
+  =starts_with= in the engine. CS-2 replaces the /filter/, not its
+  location — the "gather in Lua, keystroke path engine-side" split is
+  already the CP-4 end state.
+- *The keymap layer is entered lazily and never exited.* First
+  trigger inserts the =completion= mode into the buffer's active set
+  (category-ordered); the =when= predicates keep it inert without a
+  session, so there is no lifecycle bookkeeping to get wrong.
+- *CP-3 death conditions, partial:* anchor-gone, buffer-swap
+  (=:e=), caret-before-anchor, caret-off-line, and non-word-prefix
+  all kill. Not yet: a /state transition/ (no Rust-visible state
+  name, no global transition hook; unreachable in modeless base —
+  CS-2 should add the hook), and "edit not at the session's cursors"
+  is approximated by prefix validity (a same-line word-preserving
+  edit by another client survives; the §11 property test tightens
+  this). MC-6's threshold prompt is not wired — the machinery does
+  not exist anywhere yet, and an accept batch is ≤ cursor-count
+  edits.
+- *Selection resets to =None= on refilter* (the rows under it
+  changed identity) and =select= cycles /through/ =None= at both
+  ends — that is how =<cr>= gets back to meaning newline.
+- *Trigger with zero matches opens nothing* (=false= + "No
+  completion") rather than an invisible session; zero matches after
+  open keeps the session per §9.
+- *Word characters are ASCII in the Lua half* (=%w_= byte
+  patterns: trigger anchor scan, buffer-word source) but Unicode in
+  the sweep's prefix check (=is_alphanumeric=) — a non-ASCII
+  identifier char keeps a session alive that a re-trigger would
+  anchor differently. Recorded, not fixed; candidates for the CS-2
+  engine.
+- *The GUI ignores panels* (cache-level support only via
+  =iota-client=); TUI and debug client render them, per the CS-1
+  proof line.
+- Base binds =C-n=/=C-p= as trigger-or-cycle commands
+  (=completion-next=/=completion-prev=); cua leaves all four popup
+  keys to fall through, so the layer works under the default config
+  unchanged.
+
+Verified: 9 engine tests (multi-cursor accept restores under one
+undo node; sweep liveness; cycling; mark hygiene on replace/close), 4
+server integration tests (open/cycle/accept over real key events;
+=<cr>= fallthrough killing the session; (2,0) suppression with blind
+accept still working; two-client attribution), 2 TUI paint tests
+(below-anchor pad-to-width, above-flip), corpus green at 37 pins +
+digest. Live smoke: trigger → refine-by-typing → accept and the
+newline fallthrough both correct through the debug client; scratch
+=:bench 2000= p50 38 µs — at the G5-4/LS-6 baseline, the no-session
+sweep is invisible (the §11 regression gate).
