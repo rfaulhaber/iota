@@ -60,6 +60,7 @@
             rust-analyzer
             cargo-nextest
             cargo-release
+            codegraph
           ];
           # parley/fontique links system fontconfig at build time (GC-0 spike
           # B finding); harmless for the rest of the workspace.
