@@ -210,18 +210,48 @@ sweep (CG1-4/5), candidate paint rides the style registry
   =InsertReplaceEdit= contributes its =insert= half.
   =isIncomplete= batches mark the source
   re-query-on-next-prefix-change instead of locally re-filterable.
-  Accept applies the main edit synchronously; if the item needs
-  =completionItem/resolve= (auto-import =additionalTextEdits=), the
-  command tail parks on it and applies the extra edits in the resumed
-  segment through the L-9 single-buffer guard — a stale buffer drops
-  them with a message, never a partial surprise. Documentation-on-
-  selection is /deferred/ (below): no resolve traffic while browsing.
+  Accept applies the main edit synchronously. An item's
+  =additionalTextEdits= (the auto-import) arrive by one of two routes,
+  and *the route decides the coordinate space* (CS-6):
+
+  - /Eager/ — the edits came with the response. They are in *request*
+    coordinates, resolved into byte triples against the request
+    snapshot at response time, and applied at accept /before/ the main
+    edit, inside its undo hold: the main edit is caret-relative and its
+    cursor marks remap across them, so the whole accept is one undo
+    node. Accept first proves the buffer only grew by what the user
+    typed at the caret since the request — the anchor offset is
+    unchanged, the length grew by exactly =head_now − request_head=,
+    and the live prefix still starts with the request-time one — and
+    shifts each offset past the request head by that delta. Anything
+    else refuses the set whole with the L-9 "stale … rerun" message;
+    the main edit still lands. A set that is inconsistent on arrival
+    (an edit off the document, inverted, overlapping another, or
+    overlapping the candidate's own replaced span) is dropped at
+    response time and the candidate keeps only its main edit.
+  - /Resolved/ — the item carried =data= and no eager edits, so the
+    command tail parks on =completionItem/resolve=, sent /after/ the
+    main insert and after the flush it forces. Those edits are
+    therefore in *post-insert* coordinates and convert against the
+    post-insert text, which is exactly what the L-9 single-buffer
+    guard pinned at that flush asserts is still there — a buffer that
+    moved during the round trip drops them with a message, never a
+    partial surprise. They are their own undo node, because the accept
+    was already complete when the round trip started.
+
+  Either way the extras are a *document* edit: applied once, never
+  once per cursor (multiple-cursor-semantics §9).
+  Documentation-on-selection is /deferred/ (below): no resolve traffic
+  while browsing.
 
   /Rationale:/ Everything here is an existing pattern: the park is
   L-3, the guard is L-9's degenerate case, the conversion confinement
   is L-5. Resolve-at-accept over resolve-on-selection keeps browsing
   free of request chatter at the cost of docs-in-popup — the right
-  alpha trade, and =lsp-hover= already answers "what is this".
+  alpha trade, and =lsp-hover= already answers "what is this". The two
+  coordinate spaces are not a wart but the honest reading of when each
+  set of edits was computed; naming them is what makes the remap
+  provable instead of hopeful.
 
 - CP-10 :: *Completion sites: the =ctx= abstracts "text being
   completed", and the command line is site two.* =ctx= carries
@@ -428,6 +458,20 @@ skipped source, never a raised error, never a dead session.
 - *Accept races an edit* (another client, same view family): the
   no-yield accept segment cannot race locally; the parked resolve tail
   can — L-9 guard drops with a message.
+- *Typing on while the response is in flight, then accepting*: the
+  main edit is caret-relative and needs no reconciliation, and eager
+  extras shift past the request head by the typed-ahead delta (CP-9).
+  An edit the delta does not explain — one from another view, or one
+  elsewhere in the buffer the CP-3 sweep has no reason to notice —
+  refuses the extras whole, with the accept itself unaffected.
+- *A cursor whose replaced span is not there* (a secondary next to a
+  wider scalar, at the buffer start, or with a different suffix): each
+  side of the span is probed independently and boundary-safely, and a
+  side that does not match is simply not replaced (MC §9). A probe is
+  never an error — one unservable cursor must not abandon the accept.
+- *A =textEdit= range the session cannot honour* (off the head's line,
+  starting after the anchor, ending before the head): its candidate is
+  dropped from the batch rather than clamped into a deletion (CP-9).
 - *Panel taller than the window / anchor at screen edge*: client
   clamps and flips; a panel that fits nowhere renders truncated —
   lossy is legal.
@@ -906,3 +950,82 @@ with a real server at real populations. Phase 8 complete; the CP-12
 "out" list (docs-on-selection, ghost text, the snippet engine, the
 semantic menu message, signature-help panels, frecency, the word
 index) stands untouched with its named triggers.
+
+*CS-6 (2026-09-08).* The accept path's coordinates, from the
+2026-09-08 review; no wire change, corpus at 37 pins, no Lua-surface
+break (=replace_after= is additive beside =replace_before=). Three
+defects with one root: the accept and the response handler each read
+positions in a space they did not name.
+
+- *A =textEdit= was read start-only.* The range /end/ was discarded,
+  so a replace-mode item on =foobar= with the caret after =fo=
+  inserted =format= and left =obar= stranded. =Candidate= gained
+  =extend_right= beside =extend_left= — a byte count each side of the
+  session's span, both re-derived at accept from live positions
+  (anchor mark, primary head), because typing between request and
+  accept is an insertion at the caret and moves neither end's
+  meaning.
+- *Response positions were converted against the live buffer.* A
+  =PendingLspRequest= for a completion now retains a
+  =CompletionSnapshot= — the flushed text (an O(1) =snapshot_store=
+  rope clone), the request head, the anchor — and every position in
+  the response resolves in it. This is what makes the rejection rule
+  possible at all: =position_to_offset= clamps, so a range naming a
+  line that no longer exists silently became a huge left extension.
+  Ranges off the head's line, starting after the anchor, ending
+  before the head, or inverted now drop their candidate with one
+  =log::warn!= per batch.
+- *Eager =additionalTextEdits= were converted against post-insert
+  text.* They were staged after the main edit and applied through
+  =apply_edit=, so a =(0,3)..(0,5)= auto-import edit on =fo xx=
+  landed inside the freshly inserted =format= — =foryyt xx=. They are
+  now resolved into request coordinates at response time (rejecting
+  the set whole if any edit is off the document, inverted,
+  overlapping another, or overlapping the candidate's own replaced
+  span), and applied at accept before the main edit under the S→A
+  guard, inside the accept's undo hold — so the auto-import and the
+  completion are one undo node.
+
+Deviations, discoveries, and named gaps:
+- *The eager apply goes through =Editor::transact=, not
+  =transact_buffer=.* A held undo group coalesces a transaction only
+  while the pending group is attributed to the holding view;
+  =transact_buffer= is view-less, so its edits left the group
+  unattributed and the next transaction broke a fresh node — the
+  accept undid in two steps. Passing the acting view is the fix, and
+  the reason the eager leg takes a view handle rather than a buffer
+  one.
+- *An offset exactly at the request head does not shift* in the
+  typed-ahead remap (=<=, not =<=). The alternative loses: an extra
+  whose /end/ sits at the head — a replacement of the text just
+  before the caret — would otherwise grow over the typed-ahead text
+  and delete it.
+- *An item whose eager set is refused does not fall through to a
+  resolve round trip.* The server already said what it wanted
+  applied; asking again for edits already known bad buys a request
+  and no information.
+- *The per-cursor probes are predicates now, not slices.*
+  =Buffer::matches_before= / =matches_after= (plus =is_char_boundary=
+  on the Lua handle) answer =false= for an out-of-bounds,
+  underflowing, or off-boundary span. The old =buffer:slice(head −
+  rlen, head)= raised =NotCharBoundary= whenever a secondary cursor
+  sat a byte past a wider scalar, which abandoned the whole accept —
+  primary included. These three are the only positional methods on
+  the Lua buffer handle that skip the staleness guard, since a
+  predicate that raises is precisely what was removed.
+
+Verified: +2 core primitives, +1 Lua-visible surface test, +3 engine
+(the multibyte secondary, one cursor per probe-failure class, the
+=replace_after= projection across four cursors), +8 lsp-layer (the
+=foobar= word tail; four rejected range forms; the
+=InsertReplaceEdit= insert half; eager extras right of the prefix,
+both sides plus an import line undoing as one node, remapped across
+typed-ahead, refused when the guard cannot explain the edit, and at
+Unicode positions under UTF-16), +1 store round trip, and the
+existing eager and resolve tests moved off offset 0 so their
+coordinate space is observable. The seeded interleaving fuzz gained a
+multibyte seed text and now asserts accept never raises. Every repro
+was run against the unfixed code first: =NotCharBoundary { offset: 9
+}= for the probes, =formatobar= for the word tail, =foryyt xx= /
+=seqyynce xx= / =αβ forΓΔt γδ= for the extras. Workspace green,
+clippy clean, gates re-run (=measure_completion= and the churn test).

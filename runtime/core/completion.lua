@@ -480,6 +480,19 @@ function iota.completion.accept(view)
   local replaced = (info.before or "") .. info.prefix
   local after = info.after or ""
   local rlen, alen = #replaced, #after
+  view:begin_undo_group()
+  -- The CP-9 eager leg, inside the hold and *ahead* of the main edit: the
+  -- server's extra edits are expressed against the text it was asked
+  -- about, so they are applied in those coordinates while they still mean
+  -- something, and the cursor marks the main edit rides remap across them.
+  -- A guard failure refuses them whole and says so once the accept has
+  -- landed; the completion itself is never held hostage to an auto-import.
+  local extras_err
+  if info.data_batch and iota.lsp and iota.lsp.__completion_extras then
+    local _, err = iota.lsp.__completion_extras(
+      view, info.data_batch, info.data_item, info.anchor, info.head)
+    extras_err = err
+  end
   local edits, carets = {}, {}
   for i, cursor in ipairs(view:cursors()) do
     local head = cursor.head
@@ -497,7 +510,6 @@ function iota.completion.accept(view)
     end
     carets[i] = head
   end
-  view:begin_undo_group()
   view:apply_operator(edits, carets)
   view:insert(info.text)
   view:end_undo_group()
@@ -514,11 +526,13 @@ function iota.completion.accept(view)
     view:set_selections(sels, primary)
   end
   iota.completion.__close(view)
-  -- The CP-9 tail: eager auto-import edits staged and applied now; a
-  -- resolve-worthy item parks on `completionItem/resolve` and applies what
-  -- comes back through the L-9 single-buffer guard — a buffer that moved
-  -- during the round trip drops the extras with a message, never a partial
-  -- surprise. The main insert above is already committed either way.
+  if extras_err then iota.message("lsp: " .. extras_err.message) end
+  -- The CP-9 resolve tail: a resolve-worthy item parks on
+  -- `completionItem/resolve` and applies what comes back through the L-9
+  -- single-buffer guard, pinned at the flush that send forced — so those
+  -- edits are in post-insert coordinates and land as their own undo node.
+  -- A buffer that moved during the round trip drops them with a message,
+  -- never a partial surprise. The main insert is committed either way.
   if info.data_batch and iota.lsp and iota.lsp.__completion_finish then
     local step, err = iota.lsp.__completion_finish(buffer, info.data_batch, info.data_item)
     if step and step.resolve then

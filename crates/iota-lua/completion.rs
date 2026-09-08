@@ -1110,6 +1110,10 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                 };
                 (candidate.clone(), site, session.last_prefix.clone())
             };
+            // The session's live offsets, read before the accept mutates
+            // anything: the reference an LSP item's eager extras are
+            // remapped onto (CP-9).
+            let mut offsets: Option<(usize, usize)> = None;
             let (site_name, prefix, before, after) = match site {
                 Some((buffer_id, anchor)) => {
                     let Some(editor) = lua.app_data_ref::<Editor>() else {
@@ -1146,6 +1150,7 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                     let right = (candidate.extend_right as usize)
                         .min(buffer.len_bytes().saturating_sub(head));
                     let after = buffer.slice(head, head + right).unwrap_or_default();
+                    offsets = Some((anchor_offset, head));
                     ("buffer", prefix, before, after)
                 }
                 // Commandline: the prefix is whatever the policy layer last
@@ -1165,6 +1170,10 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
             }
             if let Some(caret) = candidate.caret_offset {
                 info.set("caret_offset", caret)?;
+            }
+            if let Some((anchor_offset, head)) = offsets {
+                info.set("anchor", anchor_offset)?;
+                info.set("head", head)?;
             }
             if let Some((batch, item)) = candidate.data {
                 info.set("data_batch", batch)?;
