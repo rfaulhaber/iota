@@ -457,6 +457,11 @@ iota.hook.add("mode-defined", function()
   iota.completion.__set_auto(auto_enabled_anywhere())
 end, { id = "completion.auto-cache-mode" })
 
+-- Both subscriptions above only refresh the cache from here forward; a mode
+-- defined by a module loaded earlier than this one would otherwise sit
+-- invisible until one of those events happens to fire. Seed the baseline now.
+iota.completion.__set_auto(auto_enabled_anywhere())
+
 -- Accept the selected row (CP-7, MC §9): the same literal text at every
 -- cursor as one reverse-positional batch under one undo node. A cursor
 -- whose preceding text matches the replaced span — the prefix, extended

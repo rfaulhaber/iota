@@ -1690,15 +1690,16 @@ mod tests {
         // No `iota.settings.set` anywhere in this test: a mode's own
         // `settings` table is the only place `completion.auto` is written.
         // The mode must also be active on the buffer for its `settings` to
-        // resolve at all (S-2) — a caller's job per `iota.mode.define`'s
-        // contract, mimicked here as `on_buffer_open` would do it.
+        // resolve at all (S-2) — drive that through `buffer-open`, the real
+        // M-4 detection/enter path, rather than poking `__active` directly.
         runtime
             .exec(
                 r#"
-                iota.mode.define("test-lang",
-                  { settings = { ["completion.auto"] = true } })
-                iota.mode.__active[buf:id()] = { "test-lang" }
-                iota.mode.enter(view, buf, "test-lang")
+                iota.mode.define("test-lang", {
+                  activate = { extensions = { "tl" } },
+                  settings = { ["completion.auto"] = true },
+                })
+                iota.hook.run("buffer-open", { buffer = buf, view = view, path = "x.tl" })
                 "#,
             )
             .unwrap();
@@ -1736,10 +1737,11 @@ mod tests {
         runtime
             .exec(
                 r#"
-                iota.mode.define("test-lang",
-                  { settings = { ["completion.auto"] = true } })
-                iota.mode.__active[buf:id()] = { "test-lang" }
-                iota.mode.enter(view, buf, "test-lang")
+                iota.mode.define("test-lang", {
+                  activate = { extensions = { "tl" } },
+                  settings = { ["completion.auto"] = true },
+                })
+                iota.hook.run("buffer-open", { buffer = buf, view = view, path = "x.tl" })
                 "#,
             )
             .unwrap();

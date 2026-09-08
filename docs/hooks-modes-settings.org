@@ -157,7 +157,7 @@ mode keybinding through the walk, higher-category-wins, =mode-enter=/=mode-exit=
 events, and broken-hook isolation.
 
 *Addendum (2026-09-08, review B7): =mode-defined=.* =iota.mode.define= fires
-=mode-defined= (=`{ name, spec }`=) after writing the def, on both first
+=mode-defined= (={ name, spec }=) after writing the def, on both first
 definition and redefinition. =mode-enter=/=mode-exit= bracket a mode's
 /activation/ on a buffer; =mode-defined= is the earlier seam for a consumer
 that only cares about the /definition/ existing, regardless of whether or
