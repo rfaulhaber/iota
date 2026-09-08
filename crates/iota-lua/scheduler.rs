@@ -106,14 +106,17 @@ impl Scheduler {
         let mut jobs = self.jobs.lock();
         jobs.insert_with_key(move |key| {
             let cleanup_scheduler = Arc::clone(&scheduler);
+            // Built before the future exists, so it becomes part of the
+            // future's captured state rather than something the future
+            // would construct after starting. An abort delivered before the
+            // first poll still drops this guard.
+            let guard = JobGuard {
+                scheduler: cleanup_scheduler,
+                id: key,
+                error: None,
+            };
             let task = scheduler.handle.spawn(async move {
-                // Cleanup must run even if the task is aborted mid-`.await`.
-                // Drop runs whether we complete, error, or get cancelled.
-                let mut guard = JobGuard {
-                    scheduler: cleanup_scheduler,
-                    id: key,
-                    error: None,
-                };
+                let mut guard = guard;
                 let result = f(cancel).await;
                 if let Err(e) = result {
                     guard.error = Some(e);
@@ -154,9 +157,11 @@ impl Scheduler {
 
     /// Forcibly abort a job (also flips its cancellation token).
     ///
-    /// Returns `true` if the job was found. Aborting bypasses Drop on values
-    /// owned by the task, so prefer [`cancel`](Self::cancel) when the job is
-    /// known to cooperate.
+    /// Returns `true` if the job was found. The slot is always removed, even
+    /// when the abort lands before the task's first poll — [`JobGuard`] is
+    /// constructed as part of the future's captured state, not inside its
+    /// body, so its `Drop` still runs. Prefer [`cancel`](Self::cancel) when
+    /// the job is known to cooperate.
     pub fn abort(&self, id: JobId) -> bool {
         let jobs = self.jobs.lock();
         if let Some(slot) = jobs.get(id) {
@@ -184,12 +189,14 @@ impl Scheduler {
     }
 }
 
-/// RAII slot cleanup, alive for the duration of a spawned job's body.
+/// RAII slot cleanup, alive for the duration of a spawned job.
 ///
-/// Lives inside the spawned future; its `Drop` runs whether the future
-/// completed, returned an error, or was aborted mid-`.await`. This is what
-/// makes `Scheduler::abort` correct — without the guard, aborting a task
-/// stops it before any post-`.await` cleanup runs and the slot would leak.
+/// Constructed in [`Scheduler::spawn`] before the job's future is built, then
+/// moved into it — so it is part of the future's captured state rather than
+/// a value the future would create after starting. That is what makes
+/// `Drop` reach `finish_job` in every case: normal completion, an error
+/// return, an abort mid-`.await`, and an abort delivered before the future
+/// is ever polled. Without that ordering the last case would leak the slot.
 struct JobGuard {
     scheduler: Arc<Scheduler>,
     id: JobId,
@@ -337,6 +344,9 @@ mod tests {
         await_drain(&scheduler).await;
     }
 
+    /// Counterpart to `abort_before_first_poll_frees_the_slot`: aborting a
+    /// job already running (and ignoring its cancel handle) still reaches
+    /// `JobGuard::drop` on the ordinary post-`.await` path.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn abort_stops_uncooperative_job() {
         let scheduler = Arc::new(Scheduler::new(Handle::current()));
@@ -353,5 +363,55 @@ mod tests {
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(scheduler.abort(id));
         await_drain(&scheduler).await;
+    }
+
+    /// A single-threaded runtime lets us abort a job before tokio has ever
+    /// polled its future, which is exactly the window where `JobGuard`
+    /// must already be live for the slot to be freed.
+    #[tokio::test]
+    async fn abort_before_first_poll_frees_the_slot() {
+        let scheduler = Arc::new(Scheduler::new(Handle::current()));
+
+        let id = scheduler.spawn(move |cancel| async move {
+            cancel.cancelled().await;
+            Ok(())
+        });
+        scheduler.abort(id);
+
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert_eq!(scheduler.active_job_count(), 0);
+    }
+
+    /// An abort racing an already-completing job must not double-remove or
+    /// otherwise wedge the slot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abort_racing_completion_is_harmless() {
+        let scheduler = Arc::new(Scheduler::new(Handle::current()));
+        let id = scheduler.spawn(|_cancel| async { Ok(()) });
+        scheduler.abort(id);
+        await_drain(&scheduler).await;
+    }
+
+    /// Shutting down the runtime while a job is still parked on its cancel
+    /// token must neither panic nor hang, matching editor shutdown where
+    /// jobs may not have observed `cancel_all` yet.
+    #[test]
+    fn shutdown_with_pending_job_does_not_hang() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let scheduler = Arc::new(Scheduler::new(runtime.handle().clone()));
+        runtime.block_on(async {
+            scheduler.spawn(move |cancel| async move {
+                cancel.cancelled().await;
+                Ok(())
+            });
+        });
+
+        runtime.shutdown_timeout(Duration::from_secs(2));
     }
 }
