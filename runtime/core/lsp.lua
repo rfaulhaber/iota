@@ -199,16 +199,44 @@ function iota.lsp.format(buffer)
   return iota.lsp.__take(token)
 end
 
+-- How many kept buffers get a window of their own. A workspace-wide rename
+-- whose saves all fail must still report every file, but must not bury the
+-- screen in splits; the rest stay open and named in the caller's message.
+local SURFACE_CAP = 4
+
+-- Put each kept buffer on screen, because nothing else can reach it: a
+-- buffer with no view is unreachable — there is no buffer list, and `:e`
+-- reloads into the current view rather than switching to an open buffer.
+-- Needs a client's window tree, so callers without a real ctx (the
+-- completion tail) get the kept buffers and the report but no window.
+-- Error-isolated: the edits are already in the buffers by this point, and a
+-- window that cannot open must not turn a reported failure into a raised one.
+local function surface_kept(ctx, kept)
+  if not (ctx and ctx.client) then return end
+  for i = 1, math.min(#kept, SURFACE_CAP) do
+    local ok, why = pcall(iota.window.split, ctx, "h", kept[i])
+    if not ok then iota.message("lsp: could not show an unsaved buffer: " .. tostring(why)) end
+  end
+end
+
 -- The L-9 three-stage apply, from the Lua side. `summary` is what a
 -- mutating request staged: `{ edit = token, files = { { path, open,
--- edits } … } }`. Gather: each unopened target loads into a detached
--- buffer through the same io effect `:e` uses (every load parks; the
--- engine owns the buffers via `__adopt`, so C-g mid-gather leaks
--- nothing). Apply: one synchronous all-or-nothing call. Then the
--- detached buffers save (parking again) and close. Returns
--- `{ applied, buffers, loaded, saved }` or nil, err.
-function iota.lsp.apply_edit(summary)
-  local loaded = {}
+-- edits } … } }`; `ctx` is the acting command's context, used only to put
+-- kept buffers on screen. Gather: each unopened target loads into a
+-- detached buffer through the same io effect `:e` uses (every load parks;
+-- the engine owns the buffers via `__adopt`, so C-g mid-gather leaks
+-- nothing). Apply: one synchronous all-or-nothing call. Then the detached
+-- buffers save (parking again).
+--
+-- A detached buffer is closed only once its write is confirmed. Anything
+-- else — a refusal before the yield, a failed write, a commit against a
+-- closed buffer — keeps the buffer, opens a window on it, and records
+-- `{ path, code, message }` in `failed`: the buffer holds edits the user
+-- never typed and cannot retype, so discarding it loses work the editor
+-- was told to do. Returns `{ applied, buffers, loaded, saved, failed }`
+-- (`failed` always a table) or nil, err.
+function iota.lsp.apply_edit(summary, ctx)
+  local loaded, loaded_paths = {}, {}
   for _, file in ipairs(summary.files) do
     if not file.open then
       local buffer = iota.create_buffer("")
@@ -218,6 +246,7 @@ function iota.lsp.apply_edit(summary)
         return nil, aerr
       end
       loaded[#loaded + 1] = buffer
+      loaded_paths[#loaded_paths + 1] = file.path
       local token = buffer:stage_read(file.path)
       local ok, why = coroutine.yield({ __effect = "io", token = token })
       if not ok then
@@ -233,20 +262,45 @@ function iota.lsp.apply_edit(summary)
   end
   local applied, err = iota.lsp.__apply_edit(summary.edit)
   if not applied then return nil, err end
-  local saved = 0
-  for _, buffer in ipairs(loaded) do
-    local token = buffer:stage_save()
-    if token then
-      local ok = coroutine.yield({ __effect = "io", token = token })
-      if ok and buffer:commit_save(token) then saved = saved + 1 end
+  local saved, failed, kept = 0, {}, {}
+  -- The path comes from the apply summary, not `buffer:file_path()`: a
+  -- `no_buffer` commit_save means the handle is already closed, and asking
+  -- a closed buffer for its path raises rather than returning nil.
+  local function keep(path, buffer, code, message)
+    -- The lossy refusal is the one a user can lift themselves, so it says so.
+    if code == "lossy_load" then
+      message = message .. "; buffer:acknowledge_lossy_load() overrides"
     end
-    buffer:close()
+    failed[#failed + 1] = { path = path, code = code, message = message }
+    kept[#kept + 1] = buffer
   end
+  for i, buffer in ipairs(loaded) do
+    local path = loaded_paths[i]
+    local token, serr = buffer:stage_save()
+    if not token then
+      keep(path, buffer, serr.code, serr.message)
+    else
+      local ok, why = coroutine.yield({ __effect = "io", token = token })
+      if not ok then
+        keep(path, buffer, "io_write", why or "write failed")
+      else
+        local status, cerr = buffer:commit_save(token)
+        if status then
+          saved = saved + 1
+          buffer:close()
+        else
+          keep(path, buffer, cerr.code, cerr.message)
+        end
+      end
+    end
+  end
+  surface_kept(ctx, kept)
   return {
     applied = applied.applied,
     buffers = #summary.files,
     loaded = #loaded,
     saved = saved,
+    failed = failed,
   }
 end
 
@@ -382,14 +436,29 @@ iota.command.define("lsp-format", function(ctx)
   iota.message("formatted (" .. plural(result.applied, "edit") .. ")")
 end)
 
+-- Name every file the apply could not write, with the code that stopped it.
+-- Each one is still open and edited; only the first SURFACE_CAP also got a
+-- window (surface_kept) — the rest are reachable solely through this echo.
+local function unsaved_echo(failed)
+  local parts = {}
+  for _, entry in ipairs(failed) do
+    parts[#parts + 1] = (entry.path or "<unknown>") .. " (" .. entry.code .. ")"
+  end
+  return "not saved, kept open: " .. table.concat(parts, ", ")
+end
+
 -- The §8 echo reports scope honestly: "renamed in 3 buffers (1 loaded,
--- saved)" — the user learns unopened files were touched on disk.
+-- saved)" — the user learns unopened files were touched on disk, and which
+-- of them are still only in a buffer.
 local function rename_echo(result)
   local msg = "renamed in " .. plural(result.buffers, "buffer")
   if result.loaded > 0 then
     local saves = result.saved == result.loaded and "saved"
       or result.saved .. " of " .. result.loaded .. " saved"
     msg = msg .. " (" .. plural(result.loaded, "loaded") .. ", " .. saves .. ")"
+  end
+  if #result.failed > 0 then
+    msg = msg .. "; " .. unsaved_echo(result.failed)
   end
   return msg
 end
@@ -400,7 +469,7 @@ iota.command.define("lsp-rename", function(ctx)
   local summary, err = iota.lsp.rename(ctx.view, name)
   if err then iota.message("lsp: " .. err.message); return end
   if not summary then iota.message("nothing to rename"); return end
-  local result, aerr = iota.lsp.apply_edit(summary)
+  local result, aerr = iota.lsp.apply_edit(summary, ctx)
   if not result then iota.message("lsp: " .. aerr.message); return end
   iota.message(rename_echo(result))
 end)
@@ -428,9 +497,15 @@ iota.command.define("lsp-code-action", function(ctx)
   local step, perr = iota.lsp.__action_pick(outcome.pick, choice)
   while step do
     if step.edit then
-      local result, aerr = iota.lsp.apply_edit(step)
+      local result, aerr = iota.lsp.apply_edit(step, ctx)
       if not result then iota.message("lsp: " .. aerr.message); return end
-      iota.message(string.format("applied: %s (%s)", title, plural(result.applied, "edit")))
+      local edits = plural(result.applied, "edit")
+      if #result.failed > 0 then
+        iota.message(string.format("partly applied: %s (%s); %s", title, edits,
+          unsaved_echo(result.failed)))
+      else
+        iota.message(string.format("applied: %s (%s)", title, edits))
+      end
       return
     elseif step.executed then
       iota.message("executed: " .. title)
