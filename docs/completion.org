@@ -617,10 +617,15 @@ Deviations, closures, and named gaps:
   consult (the prefix threshold still gates); a deletion never
   re-opens. Exactness would need edit-shape attribution the sweep
   does not have; revisit only if dogfood complains.
-- *The auto cache tracks =settings.set= paths only*: a mode-carried
-  =completion.auto= in a mode definition's =settings= table is seen
-  by the per-buffer resolution but arms the engine flag only after
-  some =set= touches the name. Recorded, accepted at alpha.
+- *The auto cache tracked =settings.set= paths only, closed 2026-09-08
+  (review B7).* A mode-carried =completion.auto= in a mode
+  definition's =settings= table was seen by the per-buffer resolution
+  but armed the engine flag only after some =set= touched the name —
+  a mode defined with the setting and never followed by a =set= never
+  armed. =iota.mode.define= now fires =mode-defined=
+  (docs/hooks-modes-settings.org) on every definition and
+  redefinition; the auto cache re-scans on that event too, so
+  definition alone arms it. Tests in =iota-lua/completion.rs=.
 - *The auto consult is a plain synchronous call.* Fine for CS-2's
   sync sources; CS-3's parking sources cannot yield inside it — the
   auto path must stage parked gathers through the dispatcher when

@@ -30,6 +30,11 @@ iota.mode.categories = iota.mode.categories or {
 --   keybindings = a keymap table contributed as a candidate map when active
 --   hooks       = { enter = function(payload), exit = function(payload) }
 --   settings    = buffer-local settings (stored; resolved in E-3)
+--
+-- Fires `mode-defined` (`{ name, spec }`) after the def is written, on first
+-- definition and on redefinition — the seam for consumers that cache
+-- something derived from `spec.settings` (completion's auto gate) and would
+-- otherwise only refresh on the next unrelated `settings.set`.
 function iota.mode.define(name, spec)
   assert(type(name) == "string", "mode name must be a string")
   assert(type(spec) == "table", "mode definition must be a table")
@@ -38,6 +43,7 @@ function iota.mode.define(name, spec)
   iota.mode.__order = iota.mode.__order + 1
   spec.__order = iota.mode.__order
   iota.mode.__defs[name] = spec
+  iota.hook.run("mode-defined", { name = name, spec = spec })
 end
 
 local function priority_of(name)
