@@ -121,6 +121,62 @@ fn bump_epoch(state: &mut CompletionState, view: ViewId) {
     *state.epochs.entry(view).or_insert(0) += 1;
 }
 
+/// Tell the policy layer that `view`'s session is over, so it can drop the
+/// per-view gather bookkeeping it opened the session with. The engine owns
+/// a session's lifetime and most deaths are its own — the sweep's verdict,
+/// a supersession, the C-g clear — so without this seam Lua only ever hears
+/// about the deaths it caused itself and its table grows for the life of
+/// the process.
+///
+/// Error-isolated like the auto consult (E-1), and never called under an
+/// `app_data` borrow: the callee is arbitrary Lua.
+fn notify_session_end(lua: &Lua, view_id: ViewId) {
+    let func = lua
+        .globals()
+        .get::<Table>("iota")
+        .and_then(|iota| iota.get::<Table>("completion"))
+        .and_then(|completion| completion.get::<Function>("__session_ended"));
+    if let Ok(func) = func
+        && let Err(err) = func.call::<()>(ViewHandle::new(view_id))
+    {
+        log::warn!("completion: session-end notification failed: {err}");
+    }
+}
+
+/// Drop every trace of `view` — the session (through [`close`], so the
+/// policy layer hears about it), the panel epoch, and the auto-trigger
+/// bookkeeping — then let the rest of the runtime hear that the view is
+/// gone through the `view-closed` hook. Called by the server from both
+/// view-destruction sites: a view keys several per-view tables that would
+/// otherwise never be collected, and nothing above `Editor::close_view`
+/// notices a view disappearing.
+///
+/// Must not run under an `Editor` or `CompletionState` borrow: every leg
+/// calls Lua.
+pub fn forget_view(lua: &Lua, view_id: ViewId) {
+    close(lua, view_id);
+    with_state(lua, |state| {
+        // `close` bumps the epoch and may arm the auto suppression, so the
+        // per-view rows go after it, not before.
+        state.epochs.remove(&view_id);
+        state.auto_seen.remove(&view_id);
+        state.auto_suppressed.remove(&view_id);
+    });
+    crate::view::notify_view_closed(lua, view_id);
+}
+
+/// Whether any per-view completion state survives for `view` — the
+/// leak assertion behind the view-destruction tests.
+#[cfg(test)]
+fn has_view_state(lua: &Lua, view_id: ViewId) -> bool {
+    lua.app_data_ref::<CompletionState>().is_some_and(|state| {
+        state.sessions.contains_key(&view_id)
+            || state.epochs.contains_key(&view_id)
+            || state.auto_seen.contains_key(&view_id)
+            || state.auto_suppressed.contains(&view_id)
+    })
+}
+
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -386,13 +442,15 @@ pub fn sweep(lua: &Lua, acting: Option<ViewId>) {
             }
         }
 
-        let requery: Vec<ViewId> = with_state(lua, |state| {
-            let mut requery = Vec::new();
+        let (requery, ended): (Vec<ViewId>, Vec<ViewId>) = with_state(lua, |state| {
+            let (mut requery, mut ended) = (Vec::new(), Vec::new());
             for (view, verdict) in verdicts {
                 match verdict {
                     Verdict::Unchanged => {}
                     Verdict::Close => {
-                        state.sessions.remove(&view);
+                        if state.sessions.remove(&view).is_some() {
+                            ended.push(view);
+                        }
                         bump_epoch(state, view);
                     }
                     Verdict::Refilter(prefix) => {
@@ -407,8 +465,13 @@ pub fn sweep(lua: &Lua, acting: Option<ViewId>) {
                     }
                 }
             }
-            requery
+            (requery, ended)
         });
+        // The sweep is where most sessions die (CP-3), and its verdict is
+        // the one death the policy layer cannot see coming.
+        for view_id in ended {
+            notify_session_end(lua, view_id);
+        }
         // An isIncomplete source cannot be trusted to local re-filtering
         // (CP-9): one bounded policy call per moved prefix asks Lua to
         // re-consult it. Error-isolated like the auto consult (E-1).
@@ -643,6 +706,14 @@ fn open(
         (state.sessions.remove(&view_id), generation)
     });
     let had_old = old.is_some();
+    if had_old {
+        // The superseded session is dead before the successor exists: this
+        // runs inside `__open`, so the policy layer clears the old view
+        // entry here and writes the new one when `__open` returns. Reversing
+        // the order would have the notification eat the successor's own
+        // bookkeeping.
+        notify_session_end(lua, view_id);
+    }
 
     let minted: Option<(SessionSite, String, String)> = match lua.app_data_mut::<Editor>() {
         Some(mut editor) => {
@@ -721,6 +792,7 @@ fn close(lua: &Lua, view_id: ViewId) -> bool {
             state.auto_suppressed.insert(view_id);
         }
     });
+    notify_session_end(lua, view_id);
     true
 }
 
@@ -2209,6 +2281,130 @@ mod tests {
         drop(dir);
     }
 
+    // ── CS-7: session-state ownership ────────────────────────────────
+
+    /// Live per-view gather metas on the Lua side.
+    fn meta_count(runtime: &LuaRuntime) -> usize {
+        runtime
+            .lua()
+            .load("return iota.completion.__meta_count()")
+            .eval()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn dismiss_forgets_the_session_meta() {
+        let (runtime, _, _view) = setup("hello help he");
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        runtime
+            .exec("assert(iota.completion.trigger(view))")
+            .unwrap();
+        assert_eq!(meta_count(&runtime), 1);
+        runtime.exec("iota.completion.dismiss(view)").unwrap();
+        assert_eq!(meta_count(&runtime), 0);
+    }
+
+    #[tokio::test]
+    async fn a_swept_close_forgets_the_session_meta() {
+        let (runtime, _, view) = setup("hello help he");
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        runtime
+            .exec("assert(iota.completion.trigger(view))")
+            .unwrap();
+        assert_eq!(meta_count(&runtime), 1);
+        // The caret walks behind the anchor: a CP-3 death the policy layer
+        // never asked for and cannot observe from Lua.
+        runtime.exec("view:move('line_start')").unwrap();
+        sweep(runtime.lua(), None);
+        assert!(!is_active(runtime.lua(), view));
+        assert_eq!(meta_count(&runtime), 0);
+    }
+
+    #[tokio::test]
+    async fn a_retrigger_leaves_one_meta_behind() {
+        let (runtime, _, _view) = setup("hello help he");
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        // The superseded session's notification fires inside `__open`, so
+        // it cannot eat the successor's entry.
+        runtime
+            .exec(
+                r#"
+                assert(iota.completion.trigger(view))
+                assert(iota.completion.trigger(view))
+                assert(iota.completion.active(view))
+                "#,
+            )
+            .unwrap();
+        assert_eq!(meta_count(&runtime), 1);
+    }
+
+    #[tokio::test]
+    async fn view_destruction_forgets_completion_state() {
+        let (runtime, id, view) = setup("hello help he");
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        runtime
+            .exec("assert(iota.completion.trigger(view))")
+            .unwrap();
+        assert_eq!(meta_count(&runtime), 1);
+        assert!(has_view_state(runtime.lua(), view));
+        // The server's teardown order: the core view goes under the editor
+        // borrow, the state hanging off it once the borrow has dropped.
+        {
+            let lua = runtime.lua();
+            let mut editor = lua.app_data_mut::<Editor>().unwrap();
+            editor.close_view(view).unwrap();
+        }
+        forget_view(runtime.lua(), view);
+        assert_eq!(meta_count(&runtime), 0);
+        assert!(!has_view_state(runtime.lua(), view));
+        // The view released its own cursors; the session anchor is the one
+        // mark `close_view` knows nothing about, and it goes here.
+        assert_eq!(mark_count(&runtime, id), 0);
+    }
+
+    #[tokio::test]
+    async fn a_closed_view_clears_its_commandline_session() {
+        let (runtime, id, _view) = setup("hello");
+        let view2 = {
+            let lua = runtime.lua();
+            let mut editor = lua.app_data_mut::<Editor>().unwrap();
+            editor.open_view(id).unwrap()
+        };
+        runtime
+            .lua()
+            .globals()
+            .set("view2", ViewHandle::new(view2))
+            .unwrap();
+        runtime
+            .exec(
+                r#"
+                iota.commandline.enter({ view = view2 }, ':')
+                assert(iota.commandline.line(view2) == '')
+                "#,
+            )
+            .unwrap();
+        {
+            let lua = runtime.lua();
+            let mut editor = lua.app_data_mut::<Editor>().unwrap();
+            editor.close_view(view2).unwrap();
+        }
+        forget_view(runtime.lua(), view2);
+        // Reached through the general `view-closed` hook, not a completion
+        // seam: the entry holds the line, the prompt, and the resting state
+        // of a view that no longer exists.
+        runtime
+            .exec("assert(iota.commandline.line(view2) == nil)")
+            .unwrap();
+    }
+
     // ── CS-5: the C-g sweep leg and the §11 interleaving property ────
 
     fn mark_count(runtime: &LuaRuntime, id: BufferId) -> usize {
@@ -2246,6 +2442,7 @@ mod tests {
             .unwrap();
         let epoch_v1 = epoch(runtime.lua(), view);
         let epoch_v2 = epoch(runtime.lua(), view2);
+        assert_eq!(meta_count(&runtime), 2);
 
         clear(runtime.lua());
 
@@ -2264,6 +2461,9 @@ mod tests {
         assert!(epoch(runtime.lua(), view) > epoch_v1);
         assert!(epoch(runtime.lua(), view2) > epoch_v2);
         assert_eq!(mark_count(&runtime, id), marks_before);
+        // Both sites' gather bookkeeping goes with them: the C-g sweep
+        // kills sessions the policy layer never hears about otherwise.
+        assert_eq!(meta_count(&runtime), 0);
     }
 
     fn xorshift(state: &mut u64) -> u64 {
@@ -2347,9 +2547,17 @@ mod tests {
                         "seed {seed:#x} step {step}: panel for a dead session"
                     );
                 }
+                // The Lua half of the same invariant: a meta outlives no
+                // session, and a session opened straight through `__open`
+                // (op 10) has none at all.
+                assert!(
+                    meta_count(&runtime) <= usize::from(active),
+                    "seed {seed:#x} step {step}: meta residue"
+                );
             }
             clear(runtime.lua());
             assert_eq!(mark_count(&runtime, id), baseline, "seed {seed:#x}: final");
+            assert_eq!(meta_count(&runtime), 0, "seed {seed:#x}: final metas");
         }
     }
 

@@ -107,7 +107,34 @@ end
 -- a slow re-query cannot install over a newer one. Replaced wholesale on
 -- every trigger; all uses re-check the live session, so a stale meta is
 -- inert.
+--
+-- The engine owns a session's lifetime and calls `__session_ended` for
+-- every death, which is what keeps this table from being a per-view leak:
+-- most sessions die in the sweep or in the C-g clear, neither of which this
+-- module can see.
 local metas = {}
+
+-- The engine's end-of-session notification: this view's session is over,
+-- whatever ended it. Called from inside `__open` when a re-trigger
+-- supersedes a session, so the successor's meta — written when `__open`
+-- returns — is never the entry this clears.
+--
+-- The entry goes and nothing else does. `meta.batches` holds engine stash
+-- tokens that the accept path is still using at this point: it reads
+-- `data_batch` out of `__accept_info` *before* calling `__close` and
+-- consumes it in the resolve tail afterwards. Discarding them here would
+-- pull the stash out from under an accept in progress; the engine's FIFO
+-- evictor bounds them anyway.
+function iota.completion.__session_ended(view)
+  metas[view:id()] = nil
+end
+
+-- Live session metas — a test-only leak reader.
+function iota.completion.__meta_count()
+  local n = 0
+  for _ in pairs(metas) do n = n + 1 end
+  return n
+end
 
 -- Stamp provenance for the engine's rank chain (CP-4): the source's
 -- registration priority ties scores, its name travels for messages.
@@ -284,21 +311,29 @@ local function start_session(view, ctx, open_opts, opts)
     if not opts.quiet then iota.message("No completion") end
     return false
   end
+  meta.pending = #parked
   ensure_mode(view, ctx.buffer)
   open_opts.max_height = iota.settings.get("completion.max_height", { buffer = ctx.buffer })
   open_opts.max_width = iota.settings.get("completion.max_width", { buffer = ctx.buffer })
   open_opts.allow_empty = #parked > 0
   open_opts.incomplete = next(meta.incomplete) ~= nil
   local gen = iota.completion.__open(view, open_opts.anchor or 0, merged, open_opts)
+  if gen then
+    meta.gen = gen
+    metas[view:id()] = meta
+  end
+  -- The gathers are spawned even when the open failed. `consult` already
+  -- staged their effects — an lsp request is on the wire, a listing is
+  -- queued — so dropping the half-run coroutines here would strand those
+  -- tokens until a C-g sweep. A meta with no `gen` is detached: every
+  -- install it reaches is refused at the liveness gate and its stash is
+  -- discarded there.
+  for _, p in ipairs(parked) do
+    spawn_gather(view, meta, p)
+  end
   if not gen then
     if not opts.quiet then iota.message("No completion") end
     return false
-  end
-  meta.gen = gen
-  meta.pending = #parked
-  metas[view:id()] = meta
-  for _, p in ipairs(parked) do
-    spawn_gather(view, meta, p)
   end
   return true
 end
