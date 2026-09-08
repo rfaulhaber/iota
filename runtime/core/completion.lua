@@ -432,8 +432,9 @@ end
 -- Whether `completion.auto` is enabled at any settings scope — the coarse
 -- flag pushed down to the engine so the no-auto sweep never enters Lua.
 -- Mode-carried values (`settings` tables in mode definitions) are scanned
--- too, but only re-scanned when some `settings.set` touches the name; a
--- mode defined afterward is picked up on the next such set.
+-- too; the cache is re-scanned both on a `settings.set` touching the name
+-- and on `mode-defined`, so a mode carrying `completion.auto = true` arms
+-- the gate the moment it is registered, with no `settings.set` required.
 local function auto_enabled_anywhere()
   if iota.settings.__global["completion.auto"] then return true end
   if iota.settings.__workspace["completion.auto"] then return true end
@@ -451,6 +452,15 @@ iota.hook.add("setting-changed", function(ev)
     iota.completion.__set_auto(auto_enabled_anywhere())
   end
 end, { id = "completion.auto-cache" })
+
+iota.hook.add("mode-defined", function()
+  iota.completion.__set_auto(auto_enabled_anywhere())
+end, { id = "completion.auto-cache-mode" })
+
+-- Both subscriptions above only refresh the cache from here forward; a mode
+-- defined by a module loaded earlier than this one would otherwise sit
+-- invisible until one of those events happens to fire. Seed the baseline now.
+iota.completion.__set_auto(auto_enabled_anywhere())
 
 -- Accept the selected row (CP-7, MC §9): the same literal text at every
 -- cursor as one reverse-positional batch under one undo node. A cursor

@@ -1681,6 +1681,111 @@ mod tests {
         assert_eq!(panel_labels(runtime.lua(), view), ["dotted_one"]);
     }
 
+    #[tokio::test]
+    async fn mode_carried_auto_arms_on_definition_alone() {
+        let (runtime, _, view) = setup("alpha other\n");
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        // No `iota.settings.set` anywhere in this test: a mode's own
+        // `settings` table is the only place `completion.auto` is written.
+        // The mode must also be active on the buffer for its `settings` to
+        // resolve at all (S-2) — drive that through `buffer-open`, the real
+        // M-4 detection/enter path, rather than poking `__active` directly.
+        runtime
+            .exec(
+                r#"
+                iota.mode.define("test-lang", {
+                  activate = { extensions = { "tl" } },
+                  settings = { ["completion.auto"] = true },
+                })
+                iota.hook.run("buffer-open", { buffer = buf, view = view, path = "x.tl" })
+                "#,
+            )
+            .unwrap();
+        // First auto-on sweep records a baseline only — defining the mode
+        // must not fire on a stale delta.
+        sweep(runtime.lua(), Some(view));
+        runtime
+            .exec("assert(not iota.completion.active(view))")
+            .unwrap();
+
+        // Below auto_min_chars (2): the consult declines.
+        runtime.exec("view:insert('a')").unwrap();
+        sweep(runtime.lua(), Some(view));
+        runtime
+            .exec("assert(not iota.completion.active(view))")
+            .unwrap();
+
+        // The second char reaches the threshold: the mode-defined event
+        // armed the cache at definition time, with no setting-changed event
+        // ever firing.
+        runtime.exec("view:insert('l')").unwrap();
+        sweep(runtime.lua(), Some(view));
+        runtime
+            .exec("assert(iota.completion.active(view))")
+            .unwrap();
+        assert_eq!(panel_labels(runtime.lua(), view), ["alpha"]);
+    }
+
+    #[tokio::test]
+    async fn mode_redefinition_without_the_setting_disarms_it() {
+        let (runtime, _, view) = setup("alpha almost\n");
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        runtime
+            .exec(
+                r#"
+                iota.mode.define("test-lang", {
+                  activate = { extensions = { "tl" } },
+                  settings = { ["completion.auto"] = true },
+                })
+                iota.hook.run("buffer-open", { buffer = buf, view = view, path = "x.tl" })
+                "#,
+            )
+            .unwrap();
+        // First auto-on sweep records a baseline only.
+        sweep(runtime.lua(), Some(view));
+        runtime.exec("view:insert('al')").unwrap();
+        sweep(runtime.lua(), Some(view));
+        runtime
+            .exec("assert(iota.completion.active(view))")
+            .unwrap();
+
+        // Redefining the same mode without the setting drops the cache back
+        // down — no other scope carries `completion.auto`. Close the session
+        // the earlier typing opened so the disarm shows up as "does not
+        // reopen" rather than "the old session is still sitting there".
+        runtime
+            .exec(r#"iota.mode.define("test-lang", {})"#)
+            .unwrap();
+        runtime.exec("iota.completion.dismiss(view)").unwrap();
+        runtime.exec("view:insert('al')").unwrap();
+        sweep(runtime.lua(), Some(view));
+        runtime
+            .exec("assert(not iota.completion.active(view))")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn buffer_scoped_settings_set_still_arms() {
+        let (runtime, _, view) = setup("alpha almost\n");
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        runtime
+            .exec(r#"iota.settings.set("completion.auto", true, { buffer = buf })"#)
+            .unwrap();
+        // First auto-on sweep records a baseline only.
+        sweep(runtime.lua(), Some(view));
+        runtime.exec("view:insert('al')").unwrap();
+        sweep(runtime.lua(), Some(view));
+        runtime
+            .exec("assert(iota.completion.active(view))")
+            .unwrap();
+    }
+
     // ── CS-3: generations, installs, rich accepts ────────────────────
 
     #[tokio::test]

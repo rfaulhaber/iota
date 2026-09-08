@@ -156,6 +156,16 @@ swaps grammars (rust exits/detaches, lua enters/attaches). 7 tests in
 mode keybinding through the walk, higher-category-wins, =mode-enter=/=mode-exit=
 events, and broken-hook isolation.
 
+*Addendum (2026-09-08, review B7): =mode-defined=.* =iota.mode.define= fires
+=mode-defined= (={ name, spec }=) after writing the def, on both first
+definition and redefinition. =mode-enter=/=mode-exit= bracket a mode's
+/activation/ on a buffer; =mode-defined= is the earlier seam for a consumer
+that only cares about the /definition/ existing, regardless of whether or
+where it is ever activated — completion's auto-trigger cache (M-7's
+=spec.settings=) is the first subscriber, closing the gap where a mode
+carrying =completion.auto = true= only armed on the next unrelated
+=settings.set=. Tests in =iota-lua/completion.rs=.
+
 * Slice E-3: settings (design, expands DESIGN §10)
 Status: drafted 2026-07-07. The settings hierarchy —
 =iota.settings.define{ name, type, default, doc, scope }= and a get/resolve over
