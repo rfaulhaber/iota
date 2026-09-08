@@ -798,6 +798,7 @@ fn candidate_from_value(value: mlua::Value) -> mlua::Result<Option<Candidate>> {
                 priority: table.get::<Option<i64>>("priority")?.unwrap_or(0),
                 insert_text: table.get("insert_text")?,
                 extend_left: table.get::<Option<u32>>("replace_before")?.unwrap_or(0),
+                extend_right: table.get::<Option<u32>>("replace_after")?.unwrap_or(0),
                 caret_offset: table.get("caret_offset")?,
                 data,
             }))
@@ -1076,11 +1077,12 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // The accept handoff (CP-7/CP-9): what to insert, the current prefix
-    // (read through the anchor mark so it is current by construction), any
-    // pre-anchor text the candidate's edit also covers (`before`, the
-    // engine form of the server textEdit range winning over the anchor),
-    // the stripped-snippet caret, and the resolve back-reference. The edit
-    // itself is Lua policy (`iota.completion.accept`).
+    // (read through the anchor mark so it is current by construction), the
+    // text either side of it the candidate's edit also covers (`before` and
+    // `after` — the engine form of the server textEdit range winning over
+    // the session's own span), the stripped-snippet caret, and the resolve
+    // back-reference. The edit itself is Lua policy
+    // (`iota.completion.accept`).
     completion.set(
         "__accept_info",
         lua.create_function(|lua, view: UserDataRef<ViewHandle>| {
@@ -1108,7 +1110,11 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                 };
                 (candidate.clone(), site, session.last_prefix.clone())
             };
-            let (site_name, prefix, before) = match site {
+            // The session's live offsets, read before the accept mutates
+            // anything: the reference an LSP item's eager extras are
+            // remapped onto (CP-9).
+            let mut offsets: Option<(usize, usize)> = None;
+            let (site_name, prefix, before, after) = match site {
                 Some((buffer_id, anchor)) => {
                     let Some(editor) = lua.app_data_ref::<Editor>() else {
                         return Ok(mlua::Value::Nil);
@@ -1131,23 +1137,26 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                     let Ok(prefix) = buffer.slice(anchor_offset, head) else {
                         return Ok(mlua::Value::Nil);
                     };
-                    // The pre-anchor span the edit extends over, re-anchored
-                    // through the mark: a count pinned at install stays valid
-                    // because CP-3 kills the session on edits before the anchor.
-                    let extend = (candidate.extend_left as usize).min(anchor_offset);
-                    let before = if extend > 0 {
-                        buffer
-                            .slice(anchor_offset - extend, anchor_offset)
-                            .unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    ("buffer", prefix, before)
+                    // The spans either side of the prefix that the edit
+                    // extends over, re-anchored through live positions: the
+                    // left count from the anchor mark, the right count from
+                    // the head. Both are read as *text* so accept can test
+                    // each cursor against them rather than trusting a byte
+                    // count at a position it has not looked at.
+                    let left = (candidate.extend_left as usize).min(anchor_offset);
+                    let before = buffer
+                        .slice(anchor_offset - left, anchor_offset)
+                        .unwrap_or_default();
+                    let right = (candidate.extend_right as usize)
+                        .min(buffer.len_bytes().saturating_sub(head));
+                    let after = buffer.slice(head, head + right).unwrap_or_default();
+                    offsets = Some((anchor_offset, head));
+                    ("buffer", prefix, before, after)
                 }
                 // Commandline: the prefix is whatever the policy layer last
                 // pushed in (`__update_query`); the line surgery is its
                 // `ctx.replace` (CP-10), so no offsets cross here.
-                None => ("commandline", last_prefix, String::new()),
+                None => ("commandline", last_prefix, String::new(), String::new()),
             };
             let info = lua.create_table()?;
             info.set("site", site_name)?;
@@ -1156,8 +1165,15 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
             if !before.is_empty() {
                 info.set("before", before)?;
             }
+            if !after.is_empty() {
+                info.set("after", after)?;
+            }
             if let Some(caret) = candidate.caret_offset {
                 info.set("caret_offset", caret)?;
+            }
+            if let Some((anchor_offset, head)) = offsets {
+                info.set("anchor", anchor_offset)?;
+                info.set("head", head)?;
             }
             if let Some((batch, item)) = candidate.data {
                 info.set("data_batch", batch)?;
@@ -1852,6 +1868,84 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn accept_extends_right_of_the_caret_and_projects_each_side_apart() {
+        // "ab() ab() ab[] zz()" — the candidate replaces "ab" plus the "()"
+        // after the caret. The two sides are projected onto every cursor
+        // independently: cursor 3 keeps its "[]" while its "ab" goes, and
+        // cursor 4 loses its "()" while its "zz" stays.
+        let (runtime, _, _view) = setup("ab() ab() ab[] zz()");
+        runtime
+            .exec(
+                r#"
+                view:apply_operator({}, { 2 })
+                for _, at in ipairs({ 7, 12, 17 }) do view:add_cursor(at) end
+                iota.completion.register{
+                  name = "test-call",
+                  complete = function(ctx)
+                    return { { label = "absolute", replace_after = 2 } }
+                  end,
+                }
+                assert(iota.completion.trigger(view))
+                iota.completion.select(view, 1)
+                assert(iota.completion.accept(view))
+                assert(buf:text() == "absolute absolute absolute[] zzabsolute", buf:text())
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_secondary_cursor_inside_a_multibyte_char_falls_back_to_insertion() {
+        // "alpha a é" bytes: a0..a4, ' '5, 'a'6, ' '7, 'é'8..9. The primary
+        // completes the "a" at 6..7, so the replaced span is one byte — and
+        // one byte back from the second cursor at the buffer end lands
+        // *inside* 'é'. That span cannot match; it must not be an error
+        // either, or the accept dies at an unrelated cursor.
+        let (runtime, _, _view) = setup("alpha a é");
+        runtime
+            .exec(
+                r#"
+                view:apply_operator({}, { 7 })
+                view:add_cursor(10)
+                assert(iota.completion.trigger(view))
+                iota.completion.select(view, 1)
+                assert(iota.completion.accept(view))
+                assert(buf:text() == "alpha alpha éalpha", buf:text())
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn accept_probes_every_cursor_across_multibyte_neighbours() {
+        // One cursor per way the two-byte replaced span "wo" can fail to
+        // resolve behind a caret: under the buffer start (0 and 1), inside a
+        // CJK scalar (11), on a boundary whose text differs (15, the
+        // combining acute), and inside an emoji ZWJ sequence's last scalar
+        // (34). Only the primary's own span matches.
+        let text = "word 日本 e\u{301} \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F466} wo";
+        assert_eq!(text.len(), 37);
+        let (runtime, _, _view) = setup(text);
+        runtime
+            .exec(
+                r#"
+                view:apply_operator({}, { 37 })
+                for _, at in ipairs({ 0, 1, 11, 15, 34 }) do view:add_cursor(at) end
+                assert(iota.completion.trigger(view))
+                iota.completion.select(view, 1)
+                assert(iota.completion.accept(view))
+                local acute, zwj = utf8.char(0x301), utf8.char(0x200D)
+                local family = utf8.char(0x1F468) .. zwj .. utf8.char(0x1F469)
+                  .. zwj .. utf8.char(0x1F466)
+                local expected = "wordwwordord 日本" .. "word e" .. acute
+                  .. "word " .. family .. "word word"
+                assert(buf:text() == expected, buf:text())
+                "#,
+            )
+            .unwrap();
+    }
+
     // ── CS-4: sites and the remaining sources ────────────────────────
 
     /// Type into the open command line the way the router would: through
@@ -2188,12 +2282,20 @@ mod tests {
     /// anchor mark per live buffer session and none otherwise.
     #[tokio::test]
     async fn random_interleavings_leave_no_session_residue() {
-        for seed in [
-            0x9e37_79b9_7f4a_7c15_u64,
-            0xdead_beef_cafe_f00d,
-            0x0123_4567_89ab_cdef,
+        // The second seed text is deliberately multibyte: a random walk
+        // over it puts cursors and prefixes either side of scalars wider
+        // than the replaced span, which is where an accept probing raw byte
+        // ranges would raise instead of declining (the CP-7 per-cursor
+        // rule).
+        for (seed, text) in [
+            (0x9e37_79b9_7f4a_7c15_u64, "hello help hero herd he"),
+            (
+                0xdead_beef_cafe_f00d,
+                "h\u{e9}llo help \u{65e5}\u{672c}\u{8a9e} herd h\u{e9}",
+            ),
+            (0x0123_4567_89ab_cdef, "hello help hero herd he"),
         ] {
-            let (runtime, id, view) = setup("hello help hero herd he");
+            let (runtime, id, view) = setup(text);
             runtime
                 .exec("view:apply_operator({}, { buf:len_bytes() })")
                 .unwrap();
@@ -2212,7 +2314,12 @@ mod tests {
                     6 => "pcall(function() iota.completion.trigger(view) end)".to_owned(),
                     7 => "iota.completion.dismiss(view)".to_owned(),
                     8 => "iota.completion.select(view, 1)".to_owned(),
-                    9 => "pcall(function() iota.completion.accept(view) end)".to_owned(),
+                    // Accept is the one op held to "never raises": every
+                    // cursor probe it makes is a predicate, so a cursor it
+                    // cannot serve degrades to a literal insert.
+                    9 => "local ok, err = pcall(iota.completion.accept, view) \
+                          assert(ok, tostring(err))"
+                        .to_owned(),
                     10 => "last_gen = iota.completion.__open(view, \
                            iota.completion.__prefix_start(view) or 0, {}, \
                            { allow_empty = true })"

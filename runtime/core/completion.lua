@@ -463,12 +463,16 @@ end, { id = "completion.auto-cache-mode" })
 iota.completion.__set_auto(auto_enabled_anywhere())
 
 -- Accept the selected row (CP-7, MC §9): the same literal text at every
--- cursor as one reverse-positional batch under one undo node. A cursor
--- whose preceding text matches the replaced span — the prefix, extended
--- left when the candidate's edit reaches before the anchor (a server
--- textEdit, a dot-file basename) — replaces it; any other cursor gets a
--- plain insert. May park on the CP-9 resolve tail, so callers must be
--- dispatched commands (every current one is).
+-- cursor as one reverse-positional batch under one undo node. The span the
+-- candidate replaces is the prefix, extended left when its edit reaches
+-- before the anchor (a server textEdit, a dot-file basename) and right
+-- when it reaches past the caret (a replace-mode textEdit eating the word
+-- tail). Each side is projected onto every cursor by *text*, independently:
+-- a cursor takes the left replacement only where the bytes behind it are
+-- the primary's, the right one only where the bytes ahead of it are, and a
+-- cursor matching neither just gets the insert. May park on the CP-9
+-- resolve tail, so callers must be dispatched commands (every current one
+-- is).
 function iota.completion.accept(view)
   local info = iota.completion.__accept_info(view)
   if info == nil then return false end
@@ -484,17 +488,38 @@ function iota.completion.accept(view)
   end
   local buffer = view:buffer()
   local replaced = (info.before or "") .. info.prefix
-  local rlen = #replaced
+  local after = info.after or ""
+  local rlen, alen = #replaced, #after
+  view:begin_undo_group()
+  -- The CP-9 eager leg, inside the hold and *ahead* of the main edit: the
+  -- server's extra edits are expressed against the text it was asked
+  -- about, so they are applied in those coordinates while they still mean
+  -- something, and the cursor marks the main edit rides remap across them.
+  -- A guard failure refuses them whole and says so once the accept has
+  -- landed; the completion itself is never held hostage to an auto-import.
+  local extras_err
+  if info.data_batch and iota.lsp and iota.lsp.__completion_extras then
+    local _, err = iota.lsp.__completion_extras(
+      view, info.data_batch, info.data_item, info.anchor, info.head)
+    extras_err = err
+  end
   local edits, carets = {}, {}
   for i, cursor in ipairs(view:cursors()) do
     local head = cursor.head
-    if rlen > 0 and head >= rlen
-      and buffer:slice(head - rlen, head) == replaced then
-      edits[#edits + 1] = { op = "delete", start = head - rlen, ["end"] = head }
+    -- `matches_*` are the probes rather than slice comparisons because a
+    -- secondary cursor can sit anywhere: the span may run off either end of
+    -- the buffer or land inside a multi-byte character, and each of those is
+    -- a plain "no match" here, not an error that would abandon the accept.
+    local from = (rlen > 0 and buffer:matches_before(head, replaced)) and head - rlen or head
+    local to = (alen > 0 and buffer:matches_after(head, after)) and head + alen or head
+    if to > from then
+      -- One delete per cursor rather than two adjacent ones: a batch that
+      -- ties two ranges at the caret is exactly the shape `Buffer::apply`
+      -- resolves conservatively.
+      edits[#edits + 1] = { op = "delete", start = from, ["end"] = to }
     end
     carets[i] = head
   end
-  view:begin_undo_group()
   view:apply_operator(edits, carets)
   view:insert(info.text)
   view:end_undo_group()
@@ -511,11 +536,19 @@ function iota.completion.accept(view)
     view:set_selections(sels, primary)
   end
   iota.completion.__close(view)
-  -- The CP-9 tail: eager auto-import edits staged and applied now; a
-  -- resolve-worthy item parks on `completionItem/resolve` and applies what
-  -- comes back through the L-9 single-buffer guard — a buffer that moved
-  -- during the round trip drops the extras with a message, never a partial
-  -- surprise. The main insert above is already committed either way.
+  if extras_err then
+    -- A set the response handler already refused is not a transport
+    -- failure — the server answered, its extra edits were unusable — so it
+    -- reports as the completion layer's own.
+    local from = extras_err.code == "rejected" and "completion" or "lsp"
+    iota.message(from .. ": " .. extras_err.message)
+  end
+  -- The CP-9 resolve tail: a resolve-worthy item parks on
+  -- `completionItem/resolve` and applies what comes back through the L-9
+  -- single-buffer guard, pinned at the flush that send forced — so those
+  -- edits are in post-insert coordinates and land as their own undo node.
+  -- A buffer that moved during the round trip drops them with a message,
+  -- never a partial surprise. The main insert is committed either way.
   if info.data_batch and iota.lsp and iota.lsp.__completion_finish then
     local step, err = iota.lsp.__completion_finish(buffer, info.data_batch, info.data_item)
     if step and step.resolve then

@@ -182,6 +182,26 @@ mod tests {
     }
 
     #[test]
+    fn buffer_text_shape_predicates_never_raise() -> mlua::Result<()> {
+        let rt = runtime();
+        rt.exec(
+            r#"
+            -- "a é" bytes: a0 ' '1 é(2..4).
+            local buf = iota.create_buffer("a é")
+            assert(buf:is_char_boundary(2))
+            assert(not buf:is_char_boundary(3))
+            assert(buf:matches_before(1, "a"))
+            assert(buf:matches_after(2, "é"))
+            -- Off-boundary, underflowing and past-the-end spans are answers,
+            -- not errors: `slice` raises on each of these.
+            assert(not buf:matches_before(4, "a"))
+            assert(not buf:matches_before(0, "a"))
+            assert(not buf:matches_after(2, "ééé"))
+        "#,
+        )
+    }
+
+    #[test]
     fn buffer_line_access() -> mlua::Result<()> {
         let rt = runtime();
         rt.exec(

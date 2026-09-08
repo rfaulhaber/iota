@@ -215,6 +215,30 @@ impl UserData for BufferHandle {
             })
         });
 
+        // The text-shape predicates. Unlike every other positional method
+        // these do not consult the staleness guard and never raise: their
+        // whole value is answering "could this span be that text" for a
+        // position the caller is not sure about (a completion accept probing
+        // each cursor), where an exception is the wrong answer and `false`
+        // is the right one.
+        methods.add_method("is_char_boundary", |lua, this, offset: usize| {
+            this.with_buffer(lua, |buf| Ok(buf.is_char_boundary(offset)))
+        });
+
+        methods.add_method(
+            "matches_before",
+            |lua, this, (offset, text): (usize, String)| {
+                this.with_buffer(lua, |buf| Ok(buf.matches_before(offset, &text)))
+            },
+        );
+
+        methods.add_method(
+            "matches_after",
+            |lua, this, (offset, text): (usize, String)| {
+                this.with_buffer(lua, |buf| Ok(buf.matches_after(offset, &text)))
+            },
+        );
+
         // Character-boundary stepping, for Lua motions that must walk the text
         // without splitting a UTF-8 scalar. `nil` at the buffer's ends.
         methods.add_method("next_boundary", |lua, this, offset: usize| {

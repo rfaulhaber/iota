@@ -26,6 +26,8 @@ use camino::{Utf8Path, Utf8PathBuf};
 use iota_core::buffer::{Buffer, BufferId};
 use iota_core::edit::EditOp;
 use iota_core::editor::Editor;
+use iota_core::textstore::TextStore;
+use iota_core::view::ViewId;
 use iota_lsp::ResponseError;
 use iota_lsp::instance::{Event, Lifecycle, RequestToken, SERVER_DIED, ServerInstance};
 use iota_lsp::message::RequestId;
@@ -164,12 +166,57 @@ struct PendingLspRequest {
     /// `CompletionResolve` uses it too: the single-buffer guard anchor
     /// pinned when the accept's finish sent the resolve (CP-9).
     flushed: HashMap<BufferId, u64>,
-    /// `Completion` only: the session anchor's byte offset at request time,
-    /// the reference `take_response` computes each item's `textEdit`
-    /// left-extension against (CP-9).
-    anchor: usize,
+    /// `Completion` only: what the server was looking at (CP-9).
+    completion: Option<CompletionSnapshot>,
     waiter: Option<RequestWaiter>,
     response: Option<Result<Value, ResponseError>>,
+}
+
+/// The request-time picture a completion response's positions mean
+/// something against (CP-9's *S* coordinates): the text as it was flushed
+/// and the byte offsets the request named in it.
+///
+/// Every position in the response — a `textEdit` range, an
+/// `additionalTextEdits` range — is a position in *this* text, not in
+/// whatever the buffer holds when the response lands or when the user
+/// accepts. Keeping the snapshot is what makes converting them exact
+/// instead of clamped against text that has moved on. The rope clone is
+/// structural (`Buffer::snapshot_store`), so keeping one per in-flight
+/// request costs a pointer, not the file.
+struct CompletionSnapshot {
+    /// The buffer version the snapshot text is — equal to the entry's
+    /// `last_flushed_version`, since the L-4 barrier flushes immediately
+    /// before the send. Accept's guard short-circuits on it: an unchanged
+    /// version means nothing was typed and no remapping is needed.
+    version: u64,
+    /// The request position's byte offset.
+    head: usize,
+    /// The session anchor's byte offset — where the prefix starts.
+    anchor: usize,
+    text: Box<dyn TextStore>,
+}
+
+/// An item's eager `additionalTextEdits`, resolved at *response* time —
+/// the only moment their positions are unambiguous (CP-9).
+enum EagerExtras {
+    Ready {
+        /// `(start, end, text)` byte triples in the request snapshot's
+        /// coordinates, ordered and known not to overlap each other or the
+        /// candidate's own replaced span.
+        edits: Vec<ConvertedEdit>,
+        /// How far that replaced span reaches either side of the session's
+        /// anchor and head. The span itself is not kept: it travels with
+        /// the caret, so the accept re-derives it from the live offsets and
+        /// re-checks the overlap against *that*.
+        extends: (u32, u32),
+    },
+    /// The server's edit set could not be resolved into a coherent
+    /// non-overlapping batch; the string says why, for the response-time
+    /// log and for the message the accept surfaces. The candidate still
+    /// completes — its main edit is the user's actual request — but its
+    /// extras are gone, and it does not fall through to a resolve round
+    /// trip for edits already known bad.
+    Rejected(&'static str),
 }
 
 /// One completion response's raw items, stashed at take time (AL2-1: an
@@ -183,6 +230,11 @@ struct CompletionBatch {
     buffer: BufferId,
     utf16: bool,
     items: Vec<Value>,
+    /// By item index; absent means the item carried no `additionalTextEdits`.
+    eager: HashMap<usize, EagerExtras>,
+    /// The coordinates `eager` is expressed in, and the reference accept's
+    /// typed-ahead remap measures against.
+    snapshot: CompletionSnapshot,
 }
 
 /// Retained completion batches (FIFO): a live session references at most
@@ -989,14 +1041,30 @@ fn request_for(
             params
         }
     };
-    // The completion source passes its session anchor's byte offset as
-    // `extra` — the reference each `textEdit`'s left-extension is computed
-    // against at take time (CP-9).
-    let anchor = match (kind, &extra) {
-        (RequestKind::Completion, Some(mlua::Value::Integer(offset))) if *offset >= 0 => {
-            *offset as usize
+    // A completion request keeps the text it was computed against (CP-9):
+    // `offset` is the request head and the source passes its session
+    // anchor's byte offset as `extra`, so every position the response
+    // carries resolves in the same coordinates the server answered in. The
+    // L-4 barrier above just flushed, so the buffer version *is* the
+    // entry's `last_flushed_version` — the version the server holds.
+    let completion = match (kind, &extra) {
+        (RequestKind::Completion, extra) => {
+            // `anchor <= head <= len` is the invariant every reader of the
+            // snapshot relies on to slice it; clamp here rather than trust
+            // a caller, since `__request` is reachable from any Lua.
+            let head = offset.min(buffer.len_bytes());
+            let anchor = match extra {
+                Some(mlua::Value::Integer(anchor)) if *anchor >= 0 => (*anchor as usize).min(head),
+                _ => head,
+            };
+            Some(CompletionSnapshot {
+                version: buffer.version(),
+                head,
+                anchor,
+                text: buffer.snapshot_store(),
+            })
         }
-        _ => 0,
+        _ => None,
     };
     let token = state.next_request;
     state.next_request += 1;
@@ -1016,7 +1084,7 @@ fn request_for(
             utf16,
             buffer: Some(id),
             flushed,
-            anchor,
+            completion,
             waiter: None,
             response: None,
         },
@@ -1259,12 +1327,18 @@ fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
             if items.is_empty() && !incomplete {
                 return mlua::Value::Nil.into_lua_multi(lua);
             }
+            // Unreachable: `request_for` builds the snapshot for every
+            // completion request. Without it there are no coordinates to
+            // read the response in, so nothing is served.
+            let Some(snapshot) = pending.completion else {
+                return mlua::Value::Nil.into_lua_multi(lua);
+            };
             completion_rows(
                 lua,
                 pending.instance,
                 pending.buffer,
                 pending.utf16,
-                pending.anchor,
+                snapshot,
                 incomplete,
                 items,
             )
@@ -1290,19 +1364,130 @@ fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
     }
 }
 
+/// Resolve one item's `textEdit` range into the `(extend_left,
+/// extend_right)` byte counts a candidate carries (CP-9), in the request
+/// snapshot's coordinates.
+///
+/// `Ok(None)` means the item named no range and completes the session
+/// prefix as the anchor already describes it. `Err(())` means the range is
+/// not a span this session can honour — a different line, a start after
+/// the anchor, an end before the request head, or an inverted range — and
+/// the candidate is dropped rather than allowed to eat text the user never
+/// asked about. The line check runs on the *wire* values because
+/// [`position_to_offset_in`] clamps: a far-away line would otherwise
+/// convert to EOF and read as an enormous extension.
+fn edit_extensions(
+    snapshot: &CompletionSnapshot,
+    range: &Value,
+    head_line: u64,
+    utf16: bool,
+) -> Result<Option<(u32, u32)>, ()> {
+    let position = |key: &str| {
+        let p = range.get(key)?;
+        Some((p["line"].as_u64()?, p["character"].as_u64()?))
+    };
+    let Some(start_position) = position("start") else {
+        return Ok(None);
+    };
+    let Some(end_position) = position("end") else {
+        return Err(());
+    };
+    if start_position.0 != head_line || end_position.0 != head_line {
+        return Err(());
+    }
+    let start = position_to_offset_in(&*snapshot.text, start_position, utf16);
+    let end = position_to_offset_in(&*snapshot.text, end_position, utf16);
+    if start > end || start > snapshot.anchor || end < snapshot.head {
+        return Err(());
+    }
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    Ok(Some((
+        count(snapshot.anchor - start),
+        count(end - snapshot.head),
+    )))
+}
+
+/// Resolve one item's eager `additionalTextEdits` into the request
+/// snapshot's coordinates (CP-9), or refuse the set whole.
+///
+/// Response time is the only moment these positions are unambiguous, so
+/// this is where they become byte offsets. The set is refused — never
+/// partially kept — when an entry is unreadable, names a line outside the
+/// snapshot, comes back inverted, overlaps another edit, or overlaps the
+/// candidate's own replaced span — the session's span widened by
+/// `extends`, a byte count each side: the main edit owns that span, and a
+/// second edit inside it would be applied against text the first one has
+/// already changed.
+fn eager_extras(
+    snapshot: &CompletionSnapshot,
+    item: &Value,
+    extends: (u32, u32),
+    utf16: bool,
+) -> Option<EagerExtras> {
+    let raw = &item["additionalTextEdits"];
+    let edits = normalize_text_edits(raw);
+    // An auto-import is a set or it is nothing: `normalize_text_edits`
+    // skips what it cannot read, and applying the readable half of an
+    // import would leave a `use` line without the symbol it was paired
+    // with (or the reverse).
+    if edits.len() != raw.as_array().map_or(0, Vec::len) {
+        return Some(EagerExtras::Rejected(
+            "an edit is missing its range or newText",
+        ));
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let lines = snapshot.text.len_lines() as u64;
+    let mut converted: Vec<ConvertedEdit> = Vec::with_capacity(edits.len());
+    for edit in &edits {
+        if edit.start.0 >= lines || edit.end.0 >= lines {
+            return Some(EagerExtras::Rejected(
+                "an edit names a line off the document",
+            ));
+        }
+        let start = position_to_offset_in(&*snapshot.text, edit.start, utf16);
+        let end = position_to_offset_in(&*snapshot.text, edit.end, utf16);
+        if start > end {
+            return Some(EagerExtras::Rejected("an edit's range is inverted"));
+        }
+        converted.push((start, end, edit.text.clone()));
+    }
+    converted.sort_by_key(|&(start, end, _)| (start, end));
+    if converted.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Some(EagerExtras::Rejected("two edits overlap"));
+    }
+    let span = (
+        snapshot.anchor.saturating_sub(extends.0 as usize),
+        snapshot.head.saturating_add(extends.1 as usize),
+    );
+    if converted
+        .iter()
+        .any(|&(start, end, _)| start < span.1 && end > span.0)
+    {
+        return Some(EagerExtras::Rejected(
+            "an edit overlaps the completion's own span",
+        ));
+    }
+    Some(EagerExtras::Ready {
+        edits: converted,
+        extends,
+    })
+}
+
 /// Build the Lua row batch for a completion response and stash the raw
 /// items (CP-9). Each row carries what the candidate store holds (CP-4)
 /// plus `data_batch`/`data_item` back-references into the stash for the
-/// accept's finish. `replace_before` is the byte distance the server's
-/// `textEdit` reaches left of the session anchor — resolved against the
-/// current text, sound because text before the anchor cannot have changed
-/// while the session lives (CP-3).
+/// accept's finish. `replace_before` / `replace_after` are the byte
+/// distances the server's `textEdit` reaches either side of the session's
+/// own span — both resolved in the request snapshot, which is the only
+/// text those positions ever referred to.
 fn completion_rows(
     lua: &Lua,
     instance: u64,
     buffer_id: Option<BufferId>,
     utf16: bool,
-    anchor: usize,
+    snapshot: CompletionSnapshot,
     incomplete: bool,
     items: Vec<Value>,
 ) -> mlua::Result<mlua::MultiValue> {
@@ -1315,14 +1500,25 @@ fn completion_rows(
         token
     };
     let rows = lua.create_table()?;
+    let head_line = snapshot.text.byte_to_line(snapshot.head) as u64;
+    let mut refused: (usize, Option<String>) = (0, None);
+    let mut eager: HashMap<usize, EagerExtras> = HashMap::new();
     {
-        let editor = lua.app_data_ref::<Editor>();
-        let buffer = match (&editor, buffer_id) {
-            (Some(editor), Some(id)) => editor.buffer(id),
-            _ => None,
-        };
         for (index, item) in items.iter().enumerate() {
             let Some(label) = item["label"].as_str() else {
+                continue;
+            };
+            // `textEdit` (plain, or the insert half of an undeclared
+            // InsertReplaceEdit) wins over `insertText` over the label.
+            let edit = &item["textEdit"];
+            let range = if edit["range"].is_object() {
+                &edit["range"]
+            } else {
+                &edit["insert"]
+            };
+            let Ok(extensions) = edit_extensions(&snapshot, range, head_line, utf16) else {
+                refused.0 += 1;
+                refused.1.get_or_insert_with(|| label.to_owned());
                 continue;
             };
             let row = lua.create_table()?;
@@ -1339,14 +1535,6 @@ fn completion_rows(
             if let Some(filter_text) = item["filterText"].as_str() {
                 row.set("filter_text", filter_text)?;
             }
-            // `textEdit` (plain, or the insert half of an undeclared
-            // InsertReplaceEdit) wins over `insertText` over the label.
-            let edit = &item["textEdit"];
-            let range = if edit["range"].is_object() {
-                &edit["range"]
-            } else {
-                &edit["insert"]
-            };
             let insert = edit["newText"]
                 .as_str()
                 .or_else(|| item["insertText"].as_str())
@@ -1362,21 +1550,32 @@ fn completion_rows(
             if let Some(caret) = caret {
                 row.set("caret_offset", caret)?;
             }
-            if let (Some(buffer), Some(line), Some(character)) = (
-                buffer,
-                range["start"]["line"].as_u64(),
-                range["start"]["character"].as_u64(),
-            ) {
-                let start = position_to_offset(buffer, (line, character), utf16);
-                let extend = anchor.saturating_sub(start);
-                if extend > 0 {
-                    row.set("replace_before", extend)?;
+            let extensions = extensions.unwrap_or((0, 0));
+            if extensions.0 > 0 {
+                row.set("replace_before", extensions.0)?;
+            }
+            if extensions.1 > 0 {
+                row.set("replace_after", extensions.1)?;
+            }
+            if let Some(extras) = eager_extras(&snapshot, item, extensions, utf16) {
+                if let EagerExtras::Rejected(reason) = &extras {
+                    log::warn!(
+                        "lsp: refusing the additionalTextEdits of completion item \
+                         '{label}': {reason}"
+                    );
                 }
+                eager.insert(index, extras);
             }
             row.set("data_batch", batch_token)?;
             row.set("data_item", index)?;
             rows.push(row)?;
         }
+    }
+    if let (count, Some(first)) = &refused {
+        log::warn!(
+            "lsp: dropped {count} completion item(s) whose textEdit range does \
+             not span the completed word (first: {first})"
+        );
     }
     if let Some(mut state) = lua.app_data_mut::<LspState>() {
         let state = &mut *state;
@@ -1387,6 +1586,8 @@ fn completion_rows(
                 buffer: buffer_id.unwrap_or_default(),
                 utf16,
                 items,
+                eager,
+                snapshot,
             },
         );
         state.batch_order.push_back(batch_token);
@@ -1993,7 +2194,7 @@ fn send_follow_up(
             utf16,
             buffer: None,
             flushed: HashMap::new(),
-            anchor: 0,
+            completion: None,
             waiter: None,
             response: None,
         },
@@ -2002,16 +2203,200 @@ fn send_follow_up(
     Ok(token)
 }
 
+/// Apply a just-accepted candidate's eager `additionalTextEdits`, inside
+/// the accept's undo hold and *before* its main edit (CP-9).
+///
+/// The edits are in the request snapshot's coordinates (*S*); the buffer
+/// is at accept time (*A*). The two differ only by what the user typed
+/// while the response was in flight, which — while the session lives — is
+/// an insertion at the caret: the prefix grows, the anchor holds, nothing
+/// else moves. `anchor` and `head` are the session's live offsets, read
+/// before any mutation. The guard proves that shape and only then shifts
+/// each offset past the request head by the typed-ahead delta; anything
+/// else refuses the whole set, because an auto-import landing at a
+/// position derived from text that moved for some other reason is a silent
+/// corruption. An unchanged version skips the shift — the text is the text
+/// the offsets were resolved against — but no shape skips the overlap
+/// check against the span the accept replaces, which is redone here on the
+/// remapped offsets: that span follows the caret rather than the text, so
+/// it can walk over an edit with the version standing still, and it can
+/// grow right over one that begins at the request head and therefore does
+/// not shift.
+///
+/// Applied here rather than after the main edit because *these* are the
+/// coordinates the server sent: the main edit is caret-relative and its
+/// cursor marks remap across whatever this writes.
+fn completion_extras(
+    lua: &Lua,
+    view_id: ViewId,
+    batch: u64,
+    index: usize,
+    anchor: usize,
+    head: usize,
+) -> mlua::Result<mlua::MultiValue> {
+    let nil = |lua: &Lua| mlua::Value::Nil.into_lua_multi(lua);
+    let Some(editor) = lua.app_data_ref::<Editor>() else {
+        return nil(lua);
+    };
+    let Some(state) = lua.app_data_ref::<LspState>() else {
+        return nil(lua);
+    };
+    let Some(id) = editor.view(view_id).map(|view| view.buffer_id()) else {
+        return nil(lua);
+    };
+    let (Some(stash), Some(buffer)) = (state.completion_batches.get(&batch), editor.buffer(id))
+    else {
+        return nil(lua);
+    };
+    if stash.buffer != id {
+        return nil(lua);
+    }
+    let (edits, extends) = match stash.eager.get(&index) {
+        Some(EagerExtras::Ready { edits, extends }) => (edits, *extends),
+        // Refused back at response time. The accept itself is landing, so
+        // say once that the server's extra edits are not part of it —
+        // silently dropping an auto-import leaves a completion that does
+        // not compile and no account of why.
+        Some(EagerExtras::Rejected(reason)) => {
+            return lsp_failure(
+                lua,
+                "rejected",
+                format!(
+                    "auto-import edits from the server were rejected ({reason}); \
+                     only the completion was inserted"
+                ),
+            );
+        }
+        None => return nil(lua),
+    };
+    let snapshot = &stash.snapshot;
+    let stale = |lua: &Lua| {
+        let path = state
+            .sync
+            .get(&id)
+            .and_then(|entry| uri_to_path(&entry.uri))
+            .map_or_else(|| "the buffer".to_owned(), |path| path.to_string());
+        lsp_failure(
+            lua,
+            "stale",
+            format!("{path} changed since the completion request — rerun"),
+        )
+    };
+    let delta = if buffer.version() == snapshot.version {
+        // Nothing was typed, so every offset still names the text it was
+        // resolved against and the remap below is the identity.
+        0
+    } else {
+        let Some(delta) = head.checked_sub(snapshot.head) else {
+            return stale(lua);
+        };
+        let grew = buffer.len_bytes() == snapshot.text.len_bytes() + delta;
+        let typed = buffer
+            .slice(anchor, head)
+            .is_ok_and(|now| now.starts_with(&snapshot.text.slice(snapshot.anchor..snapshot.head)));
+        if anchor != snapshot.anchor || !grew || !typed {
+            return stale(lua);
+        }
+        delta
+    };
+    // An offset at or before the request head names text the typed-ahead
+    // insertion pushed nothing into; past it, everything moved by `delta`.
+    let shift = |offset: usize| {
+        if offset <= snapshot.head {
+            offset
+        } else {
+            offset + delta
+        }
+    };
+    let remapped: Vec<ConvertedEdit> = edits
+        .iter()
+        .map(|(start, end, text)| (shift(*start), shift(*end), text.clone()))
+        .collect();
+    // The response-time overlap check, redone on the remapped offsets
+    // against the span the accept is *now* about to replace. That span
+    // leaves the one the set was cleared against in two ways: a refilter
+    // walks the caret without touching the text, and typed-ahead carries
+    // the head right past an edit that begins at the head, which the shift
+    // holds still by design. Either way an edit that cleared the
+    // request-time span can sit inside the live one, and two edits into
+    // one span is the corruption this path exists to refuse.
+    let live = (
+        anchor.saturating_sub(extends.0 as usize),
+        head.saturating_add(extends.1 as usize)
+            .min(buffer.len_bytes()),
+    );
+    if remapped
+        .iter()
+        .any(|&(start, end, _)| start < live.1 && end > live.0)
+    {
+        return stale(lua);
+    }
+    drop(state);
+    drop(editor);
+
+    let Some(mut editor) = lua.app_data_mut::<Editor>() else {
+        return nil(lua);
+    };
+    // Through the *view*, not `transact_buffer`: the accept's undo hold
+    // coalesces a transaction only while the pending group belongs to the
+    // holding view, and a view-less transaction leaves it unattributed —
+    // which would break the main edit out into a second node.
+    let applied = editor.transact(view_id, |_view, buf| {
+        // Descending, one `apply` per edit: the same rule the L-9 apply
+        // follows, for the same reason — a batch that ties a replace and
+        // an unrelated insert is resolved conservatively.
+        for (start, end, text) in remapped.iter().rev() {
+            let mut ops = Vec::with_capacity(2);
+            if end > start {
+                ops.push(EditOp::Delete {
+                    range: *start..*end,
+                });
+            }
+            if !text.is_empty() {
+                ops.push(EditOp::Insert {
+                    at: *start,
+                    text: text.clone(),
+                });
+            }
+            if !ops.is_empty() {
+                buf.apply(&ops)?;
+            }
+        }
+        Ok(())
+    });
+    match applied {
+        Ok(()) => {
+            // The main edit follows in this same segment through positional
+            // APIs; the guard above is exactly the acknowledgement the
+            // staleness check wants (DESIGN §4.2).
+            let version = editor.buffer(id).map(Buffer::version).unwrap_or_default();
+            crate::stale::bless(lua, id, version);
+            let table = lua.create_table()?;
+            table.set("applied", remapped.len())?;
+            table.into_lua_multi(lua)
+        }
+        // Unreachable by construction (validated at response time); refuse
+        // rather than leave a half-applied set behind.
+        Err(err) => lsp_failure(lua, "lsp_error", format!("apply failed: {err}")),
+    }
+}
+
 /// The accept's finish (CP-9): what a just-accepted candidate still owes
-/// beyond its main edit. `nil` when nothing (no extras, batch evicted,
-/// resolve unsupported, server gone) — the accept already succeeded, this
-/// only degrades. Eager `additionalTextEdits` stage immediately against
-/// the current version (same segment, guard trivially holds) and return
-/// the `{ edit, files }` summary for `iota.lsp.apply_edit`; a
-/// resolve-worthy item (`data`, no eager edits) sends
-/// `completionItem/resolve` and returns `{ resolve = token }` for the
-/// accept tail to park on, with the single-buffer guard pinned at the
-/// flush this send forced — the L-9 degenerate case.
+/// beyond its main edit. `nil` when nothing (eager extras already applied,
+/// batch evicted, resolve unsupported, server gone) — the accept already
+/// succeeded, this only degrades.
+///
+/// This is the resolve leg alone: a `data`-carrying item with no eager
+/// `additionalTextEdits` sends `completionItem/resolve` and returns
+/// `{ resolve = token }` for the accept tail to park on, with the
+/// single-buffer guard pinned at the flush this send forced — the L-9
+/// degenerate case. Because the send happens after the main insert, a
+/// resolved item's edits are in *post-insert* coordinates and are
+/// converted against the post-insert text, which is what the pinned guard
+/// asserts is still there. Eager extras take the opposite path — request
+/// coordinates, applied before the main edit by
+/// [`completion_extras`] — because the server computed them before the
+/// insert existed.
 fn completion_finish(
     lua: &Lua,
     id: BufferId,
@@ -2019,7 +2404,7 @@ fn completion_finish(
     index: usize,
 ) -> mlua::Result<mlua::MultiValue> {
     let nil = |lua: &Lua| mlua::Value::Nil.into_lua_multi(lua);
-    let (eager, resolve_item, instance, utf16) = {
+    let (resolve_item, instance, utf16) = {
         let Some(state) = lua.app_data_ref::<LspState>() else {
             return nil(lua);
         };
@@ -2032,34 +2417,15 @@ fn completion_finish(
         let Some(item) = stash.items.get(index) else {
             return nil(lua);
         };
-        let eager = normalize_text_edits(&item["additionalTextEdits"]);
-        let needs_resolve = eager.is_empty() && !item["data"].is_null();
+        // An item whose eager set was refused does not fall through to a
+        // resolve: the server already said what it wanted applied.
+        let needs_resolve = !stash.eager.contains_key(&index) && !item["data"].is_null();
         (
-            eager,
             needs_resolve.then(|| item.clone()),
             stash.instance,
             stash.utf16,
         )
     };
-    if !eager.is_empty() {
-        let staged = {
-            let Some(state) = lua.app_data_ref::<LspState>() else {
-                return nil(lua);
-            };
-            let Some(editor) = lua.app_data_ref::<Editor>() else {
-                return nil(lua);
-            };
-            let (Some(entry), Some(buffer)) = (state.sync.get(&id), editor.buffer(id)) else {
-                return nil(lua);
-            };
-            uri_to_path(&entry.uri).map(|path| (path, buffer.version()))
-        };
-        let Some((path, version)) = staged else {
-            return nil(lua);
-        };
-        let flushed = HashMap::from([(id, version)]);
-        return stage_edit_summary(lua, vec![(path, eager)], utf16, &flushed);
-    }
     let Some(item) = resolve_item else {
         return nil(lua);
     };
@@ -2096,7 +2462,7 @@ fn completion_finish(
                 flushed: flushed_version
                     .map(|version| HashMap::from([(id, version)]))
                     .unwrap_or_default(),
-                anchor: 0,
+                completion: None,
                 waiter: None,
                 response: None,
             },
@@ -2368,29 +2734,77 @@ fn normalize_signature(result: &Value) -> Option<String> {
     signature["label"].as_str().map(str::to_owned)
 }
 
-/// Convert one LSP position to a byte offset against the buffer's current
-/// text. Publishes are gated on version equality and request-time
-/// conversions run against just-flushed text, so current text *is* the
-/// snapshot the position refers to — L-5's confinement without retaining
-/// one. Everything clamps: line past the end → EOF, column past the
-/// content → content end, column mid-codepoint → snapped to the boundary
-/// before it.
-pub(crate) fn position_to_offset(
-    buffer: &Buffer,
+/// The text-shaped reads position conversion needs, so one implementation
+/// serves both a live buffer and a retained request snapshot (CP-9's *S*
+/// coordinates, whose text is a bare [`TextStore`] with no buffer around
+/// it).
+trait PositionText {
+    fn len_lines(&self) -> usize;
+    fn len_bytes(&self) -> usize;
+    fn line_start(&self, line: usize) -> Option<usize>;
+    fn line_text(&self, line: usize) -> Option<String>;
+}
+
+impl PositionText for Buffer {
+    fn len_lines(&self) -> usize {
+        Buffer::len_lines(self)
+    }
+
+    fn len_bytes(&self) -> usize {
+        Buffer::len_bytes(self)
+    }
+
+    fn line_start(&self, line: usize) -> Option<usize> {
+        Buffer::line_to_byte(self, line).ok()
+    }
+
+    fn line_text(&self, line: usize) -> Option<String> {
+        Buffer::line(self, line).ok()
+    }
+}
+
+impl PositionText for dyn TextStore {
+    fn len_lines(&self) -> usize {
+        TextStore::len_lines(self)
+    }
+
+    fn len_bytes(&self) -> usize {
+        TextStore::len_bytes(self)
+    }
+
+    fn line_start(&self, line: usize) -> Option<usize> {
+        (line < TextStore::len_lines(self)).then(|| TextStore::line_to_byte(self, line))
+    }
+
+    fn line_text(&self, line: usize) -> Option<String> {
+        (line < TextStore::len_lines(self)).then(|| TextStore::line_text(self, line))
+    }
+}
+
+/// Convert one LSP position to a byte offset against `text`. Publishes are
+/// gated on version equality, request-time conversions run against
+/// just-flushed text, and response-time conversions run against the
+/// retained request snapshot — so `text` always *is* the text the position
+/// refers to (L-5's confinement). Everything clamps: line past the end →
+/// EOF, column past the content → content end, column mid-codepoint →
+/// snapped to the boundary before it. A caller that must not act on a
+/// clamped answer checks the wire line itself (`completion_rows`).
+fn position_to_offset_in<T: PositionText + ?Sized>(
+    text: &T,
     (line, character): (u64, u64),
     utf16: bool,
 ) -> usize {
     let line = line as usize;
-    if line >= buffer.len_lines() {
-        return buffer.len_bytes();
+    if line >= text.len_lines() {
+        return text.len_bytes();
     }
-    let Ok(start) = buffer.line_to_byte(line) else {
-        return buffer.len_bytes();
+    let Some(start) = text.line_start(line) else {
+        return text.len_bytes();
     };
-    let Ok(text) = buffer.line(line) else {
+    let Some(line_text) = text.line_text(line) else {
         return start;
     };
-    let content = text.trim_end_matches(['\n', '\r']);
+    let content = line_text.trim_end_matches(['\n', '\r']);
     let target = character as usize;
     let mut units = 0usize;
     let mut bytes = 0usize;
@@ -2406,6 +2820,10 @@ pub(crate) fn position_to_offset(
         }
     }
     start + bytes
+}
+
+pub(crate) fn position_to_offset(buffer: &Buffer, position: (u64, u64), utf16: bool) -> usize {
+    position_to_offset_in(buffer, position, utf16)
 }
 
 /// [`position_to_offset`]'s inverse, for request params: a byte offset
@@ -2860,6 +3278,27 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
             |lua, (buffer, batch, item): (mlua::AnyUserData, u64, usize)| {
                 let id = buffer.borrow::<BufferHandle>()?.id();
                 completion_finish(lua, id, batch, item)
+            },
+        )?,
+    )?;
+
+    // The eager half of the accept's finish (CP-9): apply the item's
+    // `additionalTextEdits` now, remapped from the request snapshot onto
+    // the session's live `anchor`/`head`. Called inside the accept's undo
+    // hold and before its main edit, so the whole accept is one node.
+    lsp.set(
+        "__completion_extras",
+        lua.create_function(
+            |lua,
+             (view, batch, item, anchor, head): (
+                mlua::AnyUserData,
+                u64,
+                usize,
+                usize,
+                usize,
+            )| {
+                let view_id = view.borrow::<crate::view::ViewHandle>()?.view_id();
+                completion_extras(lua, view_id, batch, item, anchor, head)
             },
         )?,
     )?;
@@ -5574,10 +6013,35 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
 
     /// Put a "se" word prefix under the caret of a fresh view `v1`.
     fn seed_prefix(runtime: &LuaRuntime, id: BufferId) {
-        edit_buffer(runtime, id, "se");
+        seed_line(runtime, id, "se", 2);
+    }
+
+    /// Prepend `text` and open `v1` with its caret at byte `caret` — the
+    /// [`seed_prefix`] shape for a scripted line of the test's own.
+    fn seed_line(runtime: &LuaRuntime, id: BufferId, text: &str, caret: usize) {
+        edit_buffer(runtime, id, text);
         open_view(runtime, id, "v1");
         runtime
-            .exec("v1:set_selections({ { anchor = 2, head = 2 } })")
+            .exec(&format!(
+                "v1:set_selections({{ {{ anchor = {caret}, head = {caret} }} }})"
+            ))
+            .unwrap();
+    }
+
+    /// Narrow the session to the LSP source alone, so a scripted item is
+    /// the only candidate and its rank is not a contest with buffer words
+    /// the seed line happens to contain.
+    fn lsp_only_sources(runtime: &LuaRuntime) {
+        runtime
+            .exec(
+                r#"
+                local only = {}
+                for _, s in ipairs(iota.completion.__sources) do
+                  if s.name == "lsp" then only[#only + 1] = s end
+                end
+                iota.completion.__sources = only
+                "#,
+            )
             .unwrap();
     }
 
@@ -5702,21 +6166,37 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         expect_silence(&mut peer).await;
     }
 
+    /// One `additionalTextEdits` entry in wire shape.
+    fn extra(from: (u64, u64), to: (u64, u64), text: &str) -> Value {
+        json!({
+            "range": { "start": { "line": from.0, "character": from.1 },
+                       "end": { "line": to.0, "character": to.1 } },
+            "newText": text,
+        })
+    }
+
+    /// Capture `iota.message` so a refusal can be asserted on rather than
+    /// inferred from the text not changing.
+    fn capture_messages(runtime: &LuaRuntime) {
+        runtime
+            .exec("messages = {}; iota.message = function(m) messages[#messages + 1] = m end")
+            .unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn accept_applies_eager_additional_text_edits_in_the_same_segment() {
         let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
-        seed_prefix(&runtime, id);
+        // The seed's own line, and the extra lands *after* the completed
+        // word: an extra at offset 0 is the one position where reading it
+        // in the wrong coordinates happens to be harmless.
+        seed_line(&runtime, id, "se xx\n", 2);
         let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
         peer.send(Message::Response {
             id: rid,
             result: Ok(json!([{
                 "label": "sequence",
-                "additionalTextEdits": [{
-                    "range": { "start": { "line": 0, "character": 0 },
-                               "end": { "line": 0, "character": 0 } },
-                    "newText": "use q;\n",
-                }],
+                "additionalTextEdits": [extra((0, 3), (0, 5), "yy")],
             }])),
         })
         .await
@@ -5732,7 +6212,350 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         );
         assert_eq!(dispatcher.parked_count(), 0);
         runtime
-            .exec(r#"assert(b1:text() == "use q;\nsequencefn main() {}\n", b1:text())"#)
+            .exec(r#"assert(b1:text() == "sequence yy\nfn main() {}\n", b1:text())"#)
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn eager_extras_land_right_of_the_prefix_in_request_coordinates() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        // "fo xx" with the caret after "fo". The extra names bytes 3..5 —
+        // "xx" — in the text the server was asked about. Read against the
+        // post-insert text instead, those same columns sit inside "format".
+        seed_line(&runtime, id, "fo xx\n", 2);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([{
+                "label": "format",
+                "additionalTextEdits": [extra((0, 3), (0, 5), "yy")],
+            }])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            "iota.completion.select(v1, 1); assert(iota.completion.accept(v1))",
+        );
+        runtime
+            .exec(r#"assert(b1:text() == "format yy\nfn main() {}\n", b1:text())"#)
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn eager_extras_span_both_sides_of_the_prefix_and_undo_as_one_node() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        // "aa fo bb": one extra before the prefix, one after, and an
+        // import-shaped insert that adds a line above them both.
+        seed_line(&runtime, id, "aa fo bb\n", 5);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([{
+                "label": "format",
+                "additionalTextEdits": [
+                    extra((0, 6), (0, 8), "BB"),
+                    extra((0, 0), (0, 2), "AA"),
+                    extra((0, 0), (0, 0), "use q;\n"),
+                ],
+            }])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            "iota.completion.select(v1, 1); assert(iota.completion.accept(v1))",
+        );
+        runtime
+            .exec(r#"assert(b1:text() == "use q;\nAA format BB\nfn main() {}\n", b1:text())"#)
+            .unwrap();
+        // The extras ran inside the accept's undo hold, so one undo takes
+        // the whole thing back — not the insert alone.
+        runtime.exec("v1:undo()").unwrap();
+        runtime
+            .exec(r#"assert(b1:text() == "aa fo bb\nfn main() {}\n", b1:text())"#)
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn eager_extras_remap_across_typed_ahead_and_refuse_anything_else() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        seed_line(&runtime, id, "fo xx\n", 2);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        // The user types on while the server thinks: "fo" → "foo". That is
+        // an insertion at the caret, so the extra's "xx" moved one byte
+        // right and the guard can say so exactly.
+        runtime.exec("v1:insert('o')").unwrap();
+        crate::completion::sweep(runtime.lua(), None);
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([{
+                "label": "foobar",
+                "additionalTextEdits": [extra((0, 3), (0, 5), "yy")],
+            }])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            "iota.completion.select(v1, 1); assert(iota.completion.accept(v1))",
+        );
+        runtime
+            .exec(r#"assert(b1:text() == "foobar yy\nfn main() {}\n", b1:text())"#)
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_edit_the_guard_cannot_explain_refuses_the_extras_not_the_accept() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        seed_line(&runtime, id, "fo xx\n", 2);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([{
+                "label": "format",
+                "additionalTextEdits": [extra((0, 3), (0, 5), "yy")],
+            }])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        // An edit past the caret: the session survives it (CP-3 only
+        // watches the anchor..head span) but the extras' coordinates no
+        // longer describe this buffer, and no delta explains the growth.
+        capture_messages(&runtime);
+        runtime.exec("b1:insert(5, 'Z')").unwrap();
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            "iota.completion.select(v1, 1); assert(iota.completion.accept(v1))",
+        );
+        runtime
+            .exec(r#"assert(b1:text() == "format xxZ\nfn main() {}\n", b1:text())"#)
+            .unwrap();
+        runtime
+            .exec(
+                r#"
+                assert(#messages == 1, tostring(#messages))
+                assert(messages[1]:find("rerun", 1, true), messages[1])
+                "#,
+            )
+            .unwrap();
+    }
+
+    /// Seed "foxx yy" with the caret after "fo" and answer with one eager
+    /// extra over `columns`, then walk the caret to the end of "foxx"
+    /// without touching the text. The prefix — and with it the span the
+    /// accept replaces — grows over "xx" while the buffer version stands
+    /// still, which is the one shape the delta guard cannot see.
+    async fn accept_after_the_caret_walked_over(columns: (u64, u64)) -> LuaRuntime {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        lsp_only_sources(&runtime);
+        seed_line(&runtime, id, "foxx yy\n", 2);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([{
+                "label": "foxxbar",
+                "additionalTextEdits": [extra((0, columns.0), (0, columns.1), "ZZ")],
+            }])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        capture_messages(&runtime);
+        runtime
+            .exec("v1:set_selections({ { anchor = 4, head = 4 } })")
+            .unwrap();
+        crate::completion::sweep(runtime.lua(), None);
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            "iota.completion.select(v1, 1); assert(iota.completion.accept(v1))",
+        );
+        runtime
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_caret_that_walked_over_an_extra_refuses_the_set() {
+        // The extra names "xx", which the accept is now about to replace
+        // itself: applying both would write two edits into one span.
+        let runtime = accept_after_the_caret_walked_over((2, 4)).await;
+        runtime
+            .exec(r#"assert(b1:text() == "foxxbar yy\nfn main() {}\n", b1:text())"#)
+            .unwrap();
+        runtime
+            .exec(
+                r#"
+                assert(#messages == 1, tostring(#messages))
+                assert(messages[1]:find("rerun", 1, true), messages[1])
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_caret_that_walked_clear_of_the_extras_still_applies_them() {
+        // The same walk, an extra over "yy": still clear of the replaced
+        // span, so the re-check clears it and the auto-import lands.
+        let runtime = accept_after_the_caret_walked_over((5, 7)).await;
+        runtime
+            .exec(r#"assert(b1:text() == "foxxbar ZZ\nfn main() {}\n", b1:text())"#)
+            .unwrap();
+        runtime.exec("assert(#messages == 0, messages[1])").unwrap();
+    }
+
+    /// Answer the "fo xx" seed with one eager extra over `columns`, then
+    /// type one byte on before accepting. The typed byte grows the prefix
+    /// — and with it the span the accept replaces — to the right, which
+    /// the delta remap deliberately does not carry an offset *at* the
+    /// request head across.
+    async fn accept_after_typing_one_byte_on(columns: (u64, u64), text: &str) -> LuaRuntime {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        lsp_only_sources(&runtime);
+        seed_line(&runtime, id, "fo xx\n", 2);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([{
+                "label": "format",
+                "additionalTextEdits": [extra((0, columns.0), (0, columns.1), text)],
+            }])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        capture_messages(&runtime);
+        runtime.exec("v1:insert('r')").unwrap();
+        crate::completion::sweep(runtime.lua(), None);
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            "iota.completion.select(v1, 1); assert(iota.completion.accept(v1))",
+        );
+        runtime
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn typed_ahead_that_grows_the_span_over_an_extra_refuses_the_set() {
+        // A zero-width insert exactly at the request head. The item has no
+        // `textEdit`, so at response time the span ended at that head and
+        // the edit sat just clear of it; the typed byte carries the head
+        // right while the edit — at the head, so unshifted — stays put,
+        // and it is now inside the bytes the accept is about to replace.
+        let runtime = accept_after_typing_one_byte_on((2, 2), "!").await;
+        runtime
+            .exec(r#"assert(b1:text() == "format xx\nfn main() {}\n", b1:text())"#)
+            .unwrap();
+        runtime
+            .exec(
+                r#"
+                assert(#messages == 1, tostring(#messages))
+                assert(messages[1]:find("rerun", 1, true), messages[1])
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn typed_ahead_leaves_an_extra_past_the_span_alone() {
+        // The same typed byte against an extra over the second "x", which
+        // the grown span still does not reach: the re-check runs on the
+        // remapped offsets, so shifting past the caret is not by itself a
+        // collision and the auto-import lands.
+        let runtime = accept_after_typing_one_byte_on((4, 5), "y").await;
+        runtime
+            .exec(r#"assert(b1:text() == "format xy\nfn main() {}\n", b1:text())"#)
+            .unwrap();
+        runtime.exec("assert(#messages == 0, messages[1])").unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unreadable_eager_edit_refuses_the_whole_set() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        lsp_only_sources(&runtime);
+        seed_line(&runtime, id, "fo xx\n", 2);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        // One good edit and one with no range end. Half an auto-import is
+        // worse than none: the readable edit alone must not land.
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([{
+                "label": "format",
+                "data": { "id": 7 },
+                "additionalTextEdits": [
+                    extra((0, 3), (0, 5), "yy"),
+                    { "range": { "start": { "line": 0, "character": 0 } },
+                      "newText": "use q;\n" },
+                ],
+            }])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        capture_messages(&runtime);
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            "iota.completion.select(v1, 1); assert(iota.completion.accept(v1))",
+        );
+        runtime
+            .exec(r#"assert(b1:text() == "format xx\nfn main() {}\n", b1:text())"#)
+            .unwrap();
+        // A refused set is reported once, and does not buy a resolve round
+        // trip for edits already known bad — `data` and all.
+        assert_eq!(dispatcher.parked_count(), 0);
+        runtime
+            .exec(
+                r#"
+                assert(#messages == 1, tostring(#messages))
+                assert(messages[1]:find("^completion: "), messages[1])
+                assert(messages[1]:find("rejected", 1, true), messages[1])
+                assert(messages[1]:find("only the completion was inserted", 1, true), messages[1])
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn eager_extras_convert_utf16_columns_at_unicode_positions() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        // Spec-default UTF-16 (the `positions_encode_per_the_negotiated_
+        // encoding` setup): "αβ" is two units for four bytes, so columns
+        // 6..8 name "γδ" — bytes 8..12 — and nothing else.
+        seed_line(&runtime, id, "αβ fo γδ\n", 7);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([{
+                "label": "format",
+                "additionalTextEdits": [extra((0, 6), (0, 8), "ΓΔ")],
+            }])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            "iota.completion.select(v1, 1); assert(iota.completion.accept(v1))",
+        );
+        runtime
+            .exec(r#"assert(b1:text() == "αβ format ΓΔ\nfn main() {}\n", b1:text())"#)
             .unwrap();
     }
 
@@ -5740,7 +6563,7 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
     async fn resolve_applies_the_auto_import_when_the_buffer_held_still() {
         let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
-        seed_prefix(&runtime, id);
+        seed_line(&runtime, id, "se xx\n", 2);
         let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
         peer.send(Message::Response {
             id: rid,
@@ -5772,22 +6595,25 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         };
         assert_eq!(method, "completionItem/resolve");
         assert_eq!(params["label"], "sequence");
+        // The resolve went out *after* the main insert and re-flushed, so
+        // its guard — and its coordinates — are the post-insert document:
+        // columns 9..11 are the "xx" that the insert pushed right, and
+        // would be past the end of the line the request was made against.
         peer.send(Message::Response {
             id: rid,
             result: Ok(json!({
                 "label": "sequence",
-                "additionalTextEdits": [{
-                    "range": { "start": { "line": 0, "character": 0 },
-                               "end": { "line": 0, "character": 0 } },
-                    "newText": "use q;\n",
-                }],
+                "additionalTextEdits": [
+                    extra((0, 0), (0, 0), "use q;\n"),
+                    extra((0, 9), (0, 11), "yy"),
+                ],
             })),
         })
         .await
         .unwrap();
         resolve_parked(&runtime, &mut dispatcher).await;
         runtime
-            .exec(r#"assert(b1:text() == "use q;\nsequencefn main() {}\n", b1:text())"#)
+            .exec(r#"assert(b1:text() == "use q;\nsequence yy\nfn main() {}\n", b1:text())"#)
             .unwrap();
     }
 
@@ -5967,6 +6793,119 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         );
         runtime
             .exec(r#"assert(b1:text() == "x.select\nfn main() {}\n", b1:text())"#)
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_text_edit_end_past_the_caret_replaces_the_word_tail() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        lsp_only_sources(&runtime);
+        // "foobar" with the caret after "fo": the server's replace-mode
+        // range covers the whole word, tail included (CP-9). Reading only
+        // its start would leave "obar" stranded after the insert.
+        seed_line(&runtime, id, "foobar\n", 2);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([{
+                "label": "format",
+                "textEdit": {
+                    "range": { "start": { "line": 0, "character": 0 },
+                               "end": { "line": 0, "character": 6 } },
+                    "newText": "format",
+                },
+            }])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            "iota.completion.select(v1, 1); assert(iota.completion.accept(v1))",
+        );
+        runtime
+            .exec(r#"assert(b1:text() == "format\nfn main() {}\n", b1:text())"#)
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn text_edit_ranges_outside_the_completed_word_drop_their_candidates() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        lsp_only_sources(&runtime);
+        seed_line(&runtime, id, "foobar\n", 2);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        // Anchor 0, head 2. Each of these ranges describes a replacement
+        // the session cannot honour, and honouring it anyway would delete
+        // text the user never asked about — the candidate goes instead.
+        let range = |sl, sc, el, ec| {
+            json!({ "start": { "line": sl, "character": sc },
+                    "end": { "line": el, "character": ec } })
+        };
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([
+                { "label": "fo_start",
+                  "textEdit": { "range": range(0, 1, 0, 6), "newText": "fo_start" } },
+                { "label": "fo_end",
+                  "textEdit": { "range": range(0, 0, 0, 1), "newText": "fo_end" } },
+                { "label": "fo_multiline",
+                  "textEdit": { "range": range(0, 0, 1, 0), "newText": "fo_multiline" } },
+                { "label": "fo_inverted",
+                  "textEdit": { "range": range(0, 4, 0, 1), "newText": "fo_inverted" } },
+                { "label": "format",
+                  "textEdit": { "range": range(0, 0, 0, 6), "newText": "format" } },
+            ])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        assert_eq!(panel_labels(&runtime, "v1"), ["format"]);
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            "iota.completion.select(v1, 1); assert(iota.completion.accept(v1))",
+        );
+        runtime
+            .exec(r#"assert(b1:text() == "format\nfn main() {}\n", b1:text())"#)
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_insert_replace_edit_takes_its_insert_half() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        lsp_only_sources(&runtime);
+        seed_line(&runtime, id, "foobar\n", 2);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        // `insertReplaceSupport` is undeclared, so this should not arrive —
+        // when it does, the insert half is the half that matches what the
+        // editor promised, and the replace half's word tail stays put.
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([{
+                "label": "format",
+                "textEdit": {
+                    "insert": { "start": { "line": 0, "character": 0 },
+                                "end": { "line": 0, "character": 2 } },
+                    "replace": { "start": { "line": 0, "character": 0 },
+                                 "end": { "line": 0, "character": 6 } },
+                    "newText": "format",
+                },
+            }])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            "iota.completion.select(v1, 1); assert(iota.completion.accept(v1))",
+        );
+        runtime
+            .exec(r#"assert(b1:text() == "formatobar\nfn main() {}\n", b1:text())"#)
             .unwrap();
     }
 

@@ -202,6 +202,15 @@ results buffers (SR-6), and the styled-span render bake (TS-3/SR-2).
   Any version mismatch aborts the whole apply with a message; no partial
   rename, no auto-retry.
 
+  Completion's eager =additionalTextEdits= are the one edit family that
+  does /not/ come through this staging: they are resolved into the
+  completion request's own snapshot coordinates at response time and
+  applied inside the accept's undo hold, before its main edit, under a
+  guard of their own (=docs/completion.org= CP-9) — staging them would
+  mean converting positions against text the main insert had already
+  changed. Resolve-at-accept extras still use the L-9 path, pinned at the
+  flush the resolve send forces.
+
   /Rationale:/ The §4.2 idiom, stretched to N buffers: because the apply
   segment cannot yield, version-check-then-apply is atomic by construction —
   all-or-nothing costs nothing extra and partial renames are the worst LSP UX
