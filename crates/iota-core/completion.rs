@@ -33,6 +33,100 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 /// baseline — and alone would have allowed nearly twice this cap.
 pub const CANDIDATE_CAP: usize = 4_000;
 
+/// The most distinct words one buffer-word scan serves, and the most it ever
+/// converts across the boundary (§6).
+///
+/// Named apart from [`CANDIDATE_CAP`] even at the same value, because it
+/// answers a different question. The cap is the store's *contention* policy —
+/// who survives a full store — and admission by priority already settles
+/// that. This limit bounds one source's own scan and the crossing it pays
+/// for: a buffer with a million distinct words must not cost a million
+/// allocations and a million Lua rows before admission drops all but a
+/// handful. Raising the cap therefore does not oblige the word source to
+/// offer more.
+pub const WORD_CANDIDATE_LIMIT: usize = 4_000;
+
+/// Words scanned between cancellation-token checks in
+/// [`collect_words_cancellable`] — the `find_all_cancellable` convention,
+/// batched because a word boundary costs a few nanoseconds and the token is
+/// a shared atomic.
+const WORDS_PER_CANCEL_CHECK: usize = 1_024;
+
+/// The word predicate a completion prefix anchors on (CP-3): what the
+/// engine's `__prefix_start` scan walks back over, so a session's prefix and
+/// the sweep's liveness check agree on where a word begins.
+pub fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The narrower class [`collect_words`] splits on: ASCII alphanumerics and
+/// `_`, the Lua `[%w_]` pattern the scan replaced.
+///
+/// It deliberately disagrees with [`is_word_char`] on non-ASCII text — the
+/// anchor takes `naïve` whole while the scan sees `na` and `ve` — because
+/// widening it changes which words every buffer offers, which is a change to
+/// make on its own evidence rather than as a side effect of moving the scan
+/// into Rust (docs/completion.org §12).
+fn is_scan_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Distinct words of `text` in buffer order — the buffer-word source's scan
+/// (§6), off the Lua boundary so a large buffer costs one pass and one
+/// crossing instead of a whole-rope materialization, a `gmatch` loop and a
+/// `seen` table in Lua.
+///
+/// Words under `min_len` bytes are skipped, as is the one equal to `exclude`
+/// (the prefix being typed — completing a token to itself is noise). At most
+/// `limit` words come back; the flag says a further distinct word existed,
+/// which is what the panel's `(clipped)` footer reports.
+pub fn collect_words(
+    text: &str,
+    min_len: usize,
+    exclude: Option<&str>,
+    limit: usize,
+) -> (Vec<String>, bool) {
+    // The token never fires, so the scan always reaches a result.
+    collect_words_cancellable(text, min_len, exclude, limit, || false).unwrap_or_default()
+}
+
+/// [`collect_words`] for a worker: `None` once `cancelled` says the gather's
+/// command is gone, so a scan over a large snapshot stops instead of running
+/// to completion for nobody (S-12).
+pub fn collect_words_cancellable(
+    text: &str,
+    min_len: usize,
+    exclude: Option<&str>,
+    limit: usize,
+    cancelled: impl Fn() -> bool,
+) -> Option<(Vec<String>, bool)> {
+    let mut words: Vec<String> = Vec::new();
+    // Borrows `text`, and holds at most `limit + 1` entries: the scan
+    // returns on the first distinct word past the limit.
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut scanned: usize = 0;
+    for word in text.split(|c: char| !is_scan_word_char(c)) {
+        if word.is_empty() {
+            continue;
+        }
+        scanned += 1;
+        if scanned.is_multiple_of(WORDS_PER_CANCEL_CHECK) && cancelled() {
+            return None;
+        }
+        if word.len() < min_len || Some(word) == exclude || !seen.insert(word) {
+            continue;
+        }
+        if words.len() == limit {
+            // One more than the limit can serve: the loss is real, so say
+            // so rather than reporting a clip for a scan that happened to
+            // end on the boundary.
+            return Some((words, true));
+        }
+        words.push(word.to_owned());
+    }
+    Some((words, false))
+}
+
 /// One completion candidate as a source produced it (CP-4). `label` is what
 /// the panel shows; matching runs against `filter_text | label`; ranking
 /// ties break on `sort_text | label`; accept inserts `insert_text | label`.
@@ -717,5 +811,75 @@ mod tests {
         // Equal scores, so the label-fallback sort key orders the pair.
         store.push_batch([labeled("almond"), labeled("beta")]);
         assert_eq!(ranked_labels(&store), ["almond", "alpha"]);
+    }
+
+    // ── The buffer-word scan ─────────────────────────────────────────
+
+    fn words(text: &str) -> Vec<String> {
+        collect_words(text, 3, None, WORD_CANDIDATE_LIMIT).0
+    }
+
+    #[test]
+    fn the_scan_keeps_buffer_order_and_dedupes() {
+        assert_eq!(
+            words("zebra apple zebra melon apple"),
+            ["zebra", "apple", "melon"]
+        );
+    }
+
+    #[test]
+    fn the_scan_splits_on_the_word_class_and_skips_short_words() {
+        // Punctuation, digits inside a word, and the two-character words
+        // the source has never offered.
+        assert_eq!(
+            words("fn main() { let x = to_owned(y2); }"),
+            ["main", "let", "to_owned"]
+        );
+    }
+
+    #[test]
+    fn the_scan_excludes_the_word_being_typed() {
+        let (found, clipped) = collect_words("render rendering render", 3, Some("render"), 100);
+        assert_eq!(found, ["rendering"]);
+        assert!(!clipped);
+    }
+
+    #[test]
+    fn the_scan_stops_at_the_limit_and_reports_the_loss() {
+        let (found, clipped) = collect_words("alpha bravo charlie delta", 3, None, 2);
+        assert_eq!(found, ["alpha", "bravo"]);
+        assert!(clipped, "two more words were there to serve");
+    }
+
+    #[test]
+    fn a_scan_that_ends_on_the_limit_is_not_clipped() {
+        // Exactly `limit` distinct words, then only repeats: nothing was
+        // lost, so the footer must not claim otherwise.
+        let (found, clipped) = collect_words("alpha bravo alpha bravo", 3, None, 2);
+        assert_eq!(found, ["alpha", "bravo"]);
+        assert!(!clipped);
+    }
+
+    #[test]
+    fn the_scan_splits_non_ascii_words_where_the_anchor_would_not() {
+        // The documented disagreement with `is_word_char`: the anchor takes
+        // "naïve" whole, the scan sees the ASCII runs either side of the
+        // scalar. Pinned so widening the class is a deliberate act.
+        assert!(is_word_char('ï'));
+        assert_eq!(words("naïve resume"), ["resume"]);
+    }
+
+    #[test]
+    fn a_cancelled_scan_returns_nothing() {
+        let text: String = (0..4_000)
+            .map(|i| format!("word{i:05} "))
+            .collect::<String>();
+        assert!(
+            collect_words_cancellable(&text, 3, None, WORD_CANDIDATE_LIMIT, || true).is_none(),
+            "the token is checked inside the scan, not only before it"
+        );
+        // The same scan with a token that never fires runs to completion.
+        let (found, _) = collect_words(&text, 3, None, WORD_CANDIDATE_LIMIT);
+        assert_eq!(found.len(), 4_000);
     }
 }

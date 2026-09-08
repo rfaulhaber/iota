@@ -21,12 +21,15 @@
 use std::collections::{HashMap, HashSet};
 
 use iota_core::buffer::BufferId;
-use iota_core::completion::{Candidate, CandidateStore};
+use iota_core::completion::{
+    CANDIDATE_CAP, Candidate, CandidateStore, WORD_CANDIDATE_LIMIT, collect_words, is_word_char,
+};
 use iota_core::editor::Editor;
 use iota_core::mark::{Bias, MarkId};
 use iota_core::view::ViewId;
 use mlua::{Function, Lua, Table, UserDataRef};
 
+use crate::buffer::BufferHandle;
 use crate::view::ViewHandle;
 
 /// Engine fallbacks when `__open` receives no geometry — the same numbers as
@@ -175,10 +178,6 @@ fn has_view_state(lua: &Lua, view_id: ViewId) -> bool {
             || state.auto_seen.contains_key(&view_id)
             || state.auto_suppressed.contains(&view_id)
     })
-}
-
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
 }
 
 /// The view's panel epoch, compared by `RenderState`s to notice a panel
@@ -667,6 +666,53 @@ struct Geometry {
     incomplete: bool,
 }
 
+/// What a batch lost before the store could ever see it — the other half of
+/// §9's footer, which the store alone cannot know.
+#[derive(Default)]
+struct ClipReport {
+    /// Sources serving less than they had (a scan that bounded itself).
+    /// Named, so that source's own next `replace_batch` retracts the claim.
+    sources: Vec<String>,
+    /// The batch overran [`CANDIDATE_CAP`] on the way across the boundary.
+    /// Unattributable — an opening batch is already merged across sources —
+    /// and unretractable, which is the truth of it: nothing re-serves a
+    /// merged batch.
+    truncated: bool,
+}
+
+impl ClipReport {
+    /// Record the losses against `store`, after the batch that suffered them
+    /// went in: a replacing batch retracts its source's previous claim on
+    /// the way, and would otherwise retract this one too.
+    fn apply(&self, store: &mut CandidateStore) {
+        for source in &self.sources {
+            store.mark_clipped(Some(source));
+        }
+        if self.truncated {
+            store.mark_clipped(None);
+        }
+    }
+}
+
+/// Convert a Lua candidate list, refusing to cross more than
+/// [`CANDIDATE_CAP`] rows. Past that the store could not seat them under any
+/// admission rule — a batch larger than the cap wins at most the whole
+/// store — and the per-row crossing is the cost that must not scale with
+/// what a source chose to offer.
+fn candidates_from(items: &Table) -> mlua::Result<(Vec<Candidate>, bool)> {
+    let mut candidates = Vec::new();
+    for entry in items.sequence_values::<mlua::Value>() {
+        if candidates.len() == CANDIDATE_CAP {
+            // Reached only with a row still unread, so the loss is real.
+            return Ok((candidates, true));
+        }
+        if let Some(candidate) = candidate_from_value(entry?)? {
+            candidates.push(candidate);
+        }
+    }
+    Ok((candidates, false))
+}
+
 /// What `__open` anchors the session to (CP-10): a buffer offset (the
 /// mark-anchored site) or the command line, whose prefix arrives by value.
 enum OpenTarget {
@@ -681,6 +727,7 @@ fn open(
     view_id: ViewId,
     target: OpenTarget,
     items: Vec<Candidate>,
+    clipped: &ClipReport,
     geometry: Geometry,
 ) -> Option<u64> {
     // Theme policy is arbitrary Lua and must not observe a held borrow:
@@ -747,6 +794,7 @@ fn open(
             styles,
         };
         session.store.push_batch(items);
+        clipped.apply(&mut session.store);
         refilter(&mut session, &prefix);
         if session.store.ranked().is_empty() && !geometry.allow_empty {
             // Nothing to show: free any mark and report failure rather than
@@ -879,6 +927,28 @@ fn candidate_from_value(value: mlua::Value) -> mlua::Result<Option<Candidate>> {
     }
 }
 
+/// Word length the buffer-word source offers from, when its options table
+/// does not say: two-character words are noise next to the prefix that
+/// selected them.
+const DEFAULT_WORD_MIN_LEN: usize = 3;
+
+/// Read a `__scan_words` / `__stage_words` options table. `limit` is clamped
+/// to [`WORD_CANDIDATE_LIMIT`]: the bound belongs to the engine, so no
+/// caller can ask a scan to cost more than the source is allowed to serve.
+fn scan_options(opts: Option<&Table>) -> mlua::Result<(usize, Option<String>, usize)> {
+    let Some(opts) = opts else {
+        return Ok((DEFAULT_WORD_MIN_LEN, None, WORD_CANDIDATE_LIMIT));
+    };
+    Ok((
+        opts.get::<Option<usize>>("min_len")?
+            .unwrap_or(DEFAULT_WORD_MIN_LEN),
+        opts.get::<Option<String>>("exclude")?,
+        opts.get::<Option<usize>>("limit")?
+            .unwrap_or(WORD_CANDIDATE_LIMIT)
+            .min(WORD_CANDIDATE_LIMIT),
+    ))
+}
+
 fn register_bindings_table(lua: &Lua) -> mlua::Result<Table> {
     let iota: Table = lua.globals().get("iota")?;
     match iota.get::<Option<Table>>("completion")? {
@@ -908,12 +978,20 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
             )| {
                 let view_id = view.view_id();
                 drop(view);
-                let mut candidates = Vec::new();
-                for entry in items.sequence_values::<mlua::Value>() {
-                    if let Some(candidate) = candidate_from_value(entry?)? {
-                        candidates.push(candidate);
-                    }
-                }
+                let (candidates, truncated) = candidates_from(&items)?;
+                // `opts.clipped_sources` names sources whose synchronous
+                // batch is already short of what they had — a scan that
+                // bounded itself. The merged batch cannot say so for them:
+                // it arrives with every source's rows in it.
+                let clipped = ClipReport {
+                    sources: match &opts {
+                        Some(opts) => opts
+                            .get::<Option<Vec<String>>>("clipped_sources")?
+                            .unwrap_or_default(),
+                        None => Vec::new(),
+                    },
+                    truncated,
+                };
                 let geometry = match &opts {
                     Some(opts) => Geometry {
                         max_height: opts
@@ -952,7 +1030,7 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                 };
                 // The generation (truthy) doubles as "opened"; parked
                 // gathers present it at `__install` (S-12).
-                Ok(open(lua, view_id, target, candidates, geometry))
+                Ok(open(lua, view_id, target, candidates, &clipped, geometry))
             },
         )?,
     )?;
@@ -987,12 +1065,7 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
             )| {
                 let view_id = view.view_id();
                 drop(view);
-                let mut candidates = Vec::new();
-                for entry in items.sequence_values::<mlua::Value>() {
-                    if let Some(candidate) = candidate_from_value(entry?)? {
-                        candidates.push(candidate);
-                    }
-                }
+                let (candidates, truncated) = candidates_from(&items)?;
                 let (source, incomplete, replace, clipped) = match &opts {
                     Some(opts) => (
                         opts.get::<Option<String>>("source")?,
@@ -1012,12 +1085,13 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                         (Some(source), true) => session.store.replace_batch(source, candidates),
                         _ => session.store.push_batch(candidates),
                     }
-                    if clipped {
+                    if clipped || truncated {
                         // The source lost candidates before the engine saw
-                        // them — a response truncated ahead of conversion,
-                        // a scan that bounded itself. Marked after the
-                        // install, since a replace retracts the source's
-                        // previous claim on the way in.
+                        // them — a response truncated ahead of conversion, a
+                        // scan that bounded itself, or a batch too long to
+                        // cross. One source's batch, so the loss is its own.
+                        // Marked after the install, since a replace retracts
+                        // the source's previous claim on the way in.
                         session.store.mark_clipped(source.as_deref());
                     }
                     session.incomplete = incomplete;
@@ -1140,6 +1214,34 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
             }
             Ok(Some(start))
         })?,
+    )?;
+
+    // The buffer-word scan (§6): one pass over the rope in Rust, with the
+    // dedup, the length filter and the typed-prefix exclusion done before
+    // anything crosses. `opts` = `{ min_len, exclude, limit }`. Returns the
+    // words and whether the limit cut the scan short — the source hands that
+    // flag on as its batch's `clipped`.
+    completion.set(
+        "__scan_words",
+        lua.create_function(
+            |lua, (buffer, opts): (UserDataRef<BufferHandle>, Option<Table>)| {
+                let buffer_id = buffer.id();
+                drop(buffer);
+                let (min_len, exclude, limit) = scan_options(opts.as_ref())?;
+                let Some(editor) = lua.app_data_ref::<Editor>() else {
+                    return Ok((Vec::new(), false));
+                };
+                let Some(buffer) = editor.buffer(buffer_id) else {
+                    return Ok((Vec::new(), false));
+                };
+                Ok(collect_words(
+                    &buffer.text(),
+                    min_len,
+                    exclude.as_deref(),
+                    limit,
+                ))
+            },
+        )?,
     )?;
 
     // The auto-gate cache (CP-5): Lua policy pushes "is completion.auto
@@ -2289,6 +2391,121 @@ mod tests {
             "{labels:?}"
         );
         drop(dir);
+    }
+
+    // ── CS-7: the bounded word scan ──────────────────────────────────
+
+    /// A buffer whose distinct-word count is one past what a scan may serve,
+    /// with the caret on a `wor` prefix every one of them matches.
+    fn over_limit_word_buffer() -> String {
+        let mut text = String::new();
+        for i in 0..=WORD_CANDIDATE_LIMIT {
+            text.push_str(&format!("word{i:05} "));
+        }
+        text.push_str("wor");
+        text
+    }
+
+    #[tokio::test]
+    async fn the_word_scan_item_limit_shows_the_clipped_footer() {
+        let (runtime, _, view) = setup(&over_limit_word_buffer());
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        // The bound is the source's own: the scan stops itself rather than
+        // building rows for the store to refuse after they have crossed.
+        let (served, clipped): (usize, bool) = runtime
+            .lua()
+            .load(
+                r#"
+                local words, clipped =
+                  iota.completion.__scan_words(buf, { min_len = 3, exclude = "wor" })
+                return #words, clipped
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(served, WORD_CANDIDATE_LIMIT);
+        assert!(clipped, "one more distinct word was there to serve");
+
+        runtime
+            .exec("assert(iota.completion.trigger(view))")
+            .unwrap();
+        let total: usize = runtime
+            .lua()
+            .load("return iota.completion.__total(view)")
+            .eval()
+            .unwrap();
+        assert_eq!(
+            total, WORD_CANDIDATE_LIMIT,
+            "nothing was refused at the store: the batch already fitted"
+        );
+        let labels = panel_labels(runtime.lua(), view);
+        assert_eq!(labels.len(), 11, "{labels:?}");
+        assert_eq!(
+            labels.last().unwrap(),
+            "(clipped)",
+            "a source that bounded its own scan owes the footer the truth"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_high_priority_source_lands_after_a_full_word_batch() {
+        // The review's repro end to end in Lua: a cheap local source fills
+        // the store in the trigger segment while the source the user is
+        // actually waiting for is still parked on a round trip.
+        let (runtime, _, view) = setup("zz wan");
+        let mut dispatcher = Dispatcher::new(Arc::new(Scheduler::new(Handle::current())));
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        runtime
+            .exec(&format!(
+                r#"
+                iota.completion.register{{
+                  name = "flood",
+                  complete = function()
+                    local t = {{}}
+                    for i = 1, {cap} do t[i] = string.format("w%05d", i) end
+                    return t
+                  end,
+                }}
+                iota.completion.register{{
+                  name = "late", priority = 5,
+                  complete = function()
+                    iota.async.sleep(1)
+                    return {{ "wanted_completion" }}
+                  end,
+                }}
+                iota.command.define('t-trig', function()
+                  ok = iota.completion.trigger(view)
+                end)
+                "#,
+                cap = CANDIDATE_CAP,
+            ))
+            .unwrap();
+        dispatcher.dispatch(runtime.lua(), "t-trig").unwrap();
+        runtime.exec("assert(ok == true)").unwrap();
+        let total: usize = runtime
+            .lua()
+            .load("return iota.completion.__total(view)")
+            .eval()
+            .unwrap();
+        assert_eq!(total, CANDIDATE_CAP, "the store is full before the park");
+        assert!(
+            panel_labels(runtime.lua(), view).is_empty(),
+            "nothing in the flood matches the prefix yet"
+        );
+
+        dispatcher.drain_spawns(runtime.lua());
+        assert_eq!(dispatcher.parked_count(), 1);
+        pump_all(&runtime, &mut dispatcher).await;
+
+        assert_eq!(
+            panel_labels(runtime.lua(), view),
+            ["wanted_completion", "(clipped)"],
+            "the ranked source must not be locked out by the cheap one"
+        );
     }
 
     // ── CS-7: session-state ownership ────────────────────────────────
