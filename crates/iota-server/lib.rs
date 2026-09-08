@@ -2536,6 +2536,11 @@ mod tests {
             }
         };
 
+        let referenced = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .any(|span| span.style.0 > 0);
+        assert!(referenced, "expected B's snapshot to carry a styled span");
         for line in &lines {
             for span in &line.spans {
                 assert!(

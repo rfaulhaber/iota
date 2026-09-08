@@ -61,10 +61,11 @@ const RANGE_TAIL_THRESHOLD: usize = 256;
 
 /// VM-wide style interner. Id 0 is reserved for the client-default style, so
 /// interned entries start at 1. The log is append-only — `all[i]` is id
-/// `i + 1` — so any connection can ask for everything interned since its own
-/// last look via [`styles_since`] rather than racing a single shared drain
-/// (HL-4). Growth is bounded in practice: styles come from theme policy
-/// resolving a fixed vocabulary of highlight captures, not from user input.
+/// `i + 1` — so each connection can track its own high-water mark and ask
+/// for everything interned since its last look via [`styles_since`],
+/// independently of what any other connection has already seen (HL-4).
+/// Growth is bounded in practice: styles come from theme policy resolving a
+/// fixed vocabulary of highlight captures, not from user input.
 #[derive(Debug, Default)]
 struct StyleRegistry {
     ids: HashMap<StyleDef, u32>,
@@ -425,12 +426,12 @@ pub fn line_spans(
 }
 
 /// Styles interned since `mark` (a prior call's returned high-water mark),
-/// plus the mark to pass next time — a per-connection replacement for a
-/// single shared drain, so a fresh connection can replay the whole backlog
-/// while an already-caught-up one gets only what's new (the server pushes
-/// these as a style-table update before the render message referencing
-/// them). `mark` is clamped defensively; it should never exceed the log's
-/// length, since it only ever comes from this function's own return value.
+/// plus the mark to pass next time. Each connection keeps its own mark, so a
+/// fresh connection (mark 0) replays the whole backlog while an
+/// already-caught-up one gets only what's new; the server pushes these as a
+/// style-table update before the render message referencing them. `mark` is
+/// clamped defensively; it should never exceed the log's length, since it
+/// only ever comes from this function's own return value.
 pub fn styles_since(lua: &Lua, mark: u32) -> (Vec<(u32, StyleDef)>, u32) {
     let Some(registry) = lua.app_data_ref::<StyleRegistry>() else {
         return (Vec::new(), mark);
