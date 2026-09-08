@@ -12,8 +12,8 @@ client of a frozen protocol.
 
 #+begin_quote
 *Status: alpha.* Daily-drivable for the brave: editing, syntax
-highlighting, structural navigation, search/replace, splits, vim and
-CUA keymaps. No LSP or completion yet. The gaps we ship knowingly are
+highlighting, structural navigation, search/replace, splits, LSP and
+completion, vim and CUA keymaps. The gaps we ship knowingly are
 in [[file:KNOWN-ISSUES.org][=KNOWN-ISSUES.org=]]; everything that breaks a
 config is recorded in [[file:CHANGELOG.org][=CHANGELOG.org=]].
 #+end_quote
@@ -28,10 +28,14 @@ config is recorded in [[file:CHANGELOG.org][=CHANGELOG.org=]].
   gets demoted, not your typing. =C-g= cancels everything pending,
   globally.
 - *Client/server with a frozen protocol.* The MessagePack-RPC wire
-  format is frozen at 1.0-beta and pinned by a golden-message corpus in
-  CI — tooling you build against it won't rot. Run in-process (the
-  default), or as a daemon with attached clients, including tmux-style
-  shared-view mirroring.
+  format is frozen at 1.0-beta: a golden-message corpus in CI turns any
+  accidental drift into a test failure. That's a discipline against
+  silent breakage, not a promise that nothing moves — editor maturity
+  and wire compatibility are tracked separately: the editor is alpha,
+  the wire protocol is at 2.1, having taken one breaking major bump and
+  one additive minor bump under the beta interoperability waiver. Run
+  in-process (the default), or as a daemon with attached clients,
+  including tmux-style shared-view mirroring.
 - *Tree-sitter as the structural model.* Incremental parsing,
   highlighting with language injections (markdown fences highlight in
   their own grammar), syntax-aware indentation. Bundled grammars:
@@ -43,17 +47,19 @@ config is recorded in [[file:CHANGELOG.org][=CHANGELOG.org=]].
   emacs/kakoune/helix styles. (No emacs package exists yet — planned.)
 
 * What works today, what doesn't
-| Editing, multiple cursors, tree undo              | ✅                       |
-| Syntax highlighting + injections, indentation     | ✅                       |
-| Incremental search, project search, replace       | ✅                       |
-| Splits/windows, mouse, clipboard, bracketed paste | ✅                       |
-| vim package (modal, counts, registers, ex basics) | ✅                       |
-| CUA default keymap                                | ✅                       |
-| Layout/window scripting from Lua                  | ✅                       |
-| LSP, completion                                   | ❌ planned (next phases) |
-| emacs keymap package                              | ❌ planned               |
-| =:s= in the vim package                           | ❌ deferred              |
-| Mouse-drag window resize                          | ❌ known issue           |
+Wire protocol: 2.1 (frozen discipline, see CHANGELOG) · Release stage: alpha
+| Editing, multiple cursors, tree undo                 | ✅             |
+| Syntax highlighting + injections, indentation        | ✅             |
+| Incremental search, project search, replace          | ✅             |
+| Splits/windows, mouse, clipboard, bracketed paste    | ✅             |
+| vim package (modal, counts, registers, ex basics)    | ✅             |
+| CUA default keymap                                   | ✅             |
+| Layout/window scripting from Lua                     | ✅             |
+| LSP (diagnostics, hover, refs, rename, actions, fmt) | ✅             |
+| Completion (buffer-word, path, command, LSP sources) | ✅             |
+| emacs keymap package                                 | ❌ planned     |
+| =:s= in the vim package                              | ❌ deferred    |
+| Mouse-drag window resize                             | ❌ known issue |
 
 * Install
 From source, with stable Rust (edition 2024):
@@ -93,7 +99,7 @@ change is listed in the changelog.
 * Documentation
 | [[file:ARCHITECTURE.org][=ARCHITECTURE.org=]]             | The shape: client/server, two-domain async, Rust/Lua boundary        |
 | [[file:DESIGN.org][=DESIGN.org=]]                         | Authoritative technical design                                       |
-| [[file:docs/][=docs/=]]                                 | Subsystem deep-dives (async loop, keymaps, tree-sitter, search, TUI) |
+| [[file:docs/][=docs/=]]                                 | Subsystem deep-dives (keymaps, tree-sitter, search, LSP, completion) |
 | [[file:CONTRIBUTING.org][=CONTRIBUTING.org=]]             | Building, testing, and how changes land                              |
 | [[file:iota-project-plan.org][=iota-project-plan.org=]] | Phase history and honest status                                      |
 
