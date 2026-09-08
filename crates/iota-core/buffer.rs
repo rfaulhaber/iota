@@ -395,6 +395,38 @@ impl Buffer {
         self.store.is_char_boundary(byte)
     }
 
+    /// Whether the `text.len()` bytes ending at `offset` are exactly `text`.
+    ///
+    /// A predicate, not a fallible read: an offset past the end, a span that
+    /// underflows the buffer start, and either end landing inside a
+    /// multi-byte character all answer `false`. Callers probing speculative
+    /// positions — testing what precedes each of a view's cursors — need
+    /// "no" for a position that cannot match, not an error to catch per
+    /// cursor.
+    pub fn matches_before(&self, offset: usize, text: &str) -> bool {
+        match offset.checked_sub(text.len()) {
+            Some(start) => self.matches_span(start, offset, text),
+            None => false,
+        }
+    }
+
+    /// Whether the `text.len()` bytes starting at `offset` are exactly
+    /// `text` — [`matches_before`](Buffer::matches_before) mirrored forward,
+    /// under the same non-raising contract.
+    pub fn matches_after(&self, offset: usize, text: &str) -> bool {
+        match offset.checked_add(text.len()) {
+            Some(end) => self.matches_span(offset, end, text),
+            None => false,
+        }
+    }
+
+    fn matches_span(&self, start: usize, end: usize, text: &str) -> bool {
+        end <= self.store.len_bytes()
+            && self.store.is_char_boundary(start)
+            && self.store.is_char_boundary(end)
+            && self.store.slice(start..end) == text
+    }
+
     /// Return the character whose first byte is at `byte`.
     pub fn char_at(&self, byte: usize) -> Result<char> {
         let len = self.store.len_bytes();
@@ -1296,6 +1328,38 @@ mod tests {
     fn char_at_out_of_bounds() {
         let buf = Buffer::from("hi");
         assert!(buf.char_at(2).is_err());
+    }
+
+    #[test]
+    fn is_char_boundary_covers_the_ends_and_the_interior_of_a_scalar() {
+        // "héllo" bytes: h0 é(1..3) l3 l4 o5
+        let buf = Buffer::from("héllo");
+        assert!(buf.is_char_boundary(0));
+        assert!(buf.is_char_boundary(1));
+        assert!(!buf.is_char_boundary(2));
+        assert!(buf.is_char_boundary(3));
+        assert!(buf.is_char_boundary(buf.len_bytes()));
+        assert!(!buf.is_char_boundary(buf.len_bytes() + 1));
+    }
+
+    #[test]
+    fn matches_before_and_after_answer_false_instead_of_failing() {
+        // "a é" bytes: a0 ' '1 é(2..4) — offset 3 splits 'é'.
+        let buf = Buffer::from("a é");
+        assert!(buf.matches_before(1, "a"));
+        assert!(buf.matches_after(0, "a "));
+        assert!(buf.matches_after(2, "é"));
+        assert!(buf.matches_before(4, "é"));
+        // Mismatch, underflow, past the end, and mid-scalar on either end
+        // are all just "no".
+        assert!(!buf.matches_before(1, "z"));
+        assert!(!buf.matches_before(0, "a"));
+        assert!(!buf.matches_after(4, "x"));
+        assert!(!buf.matches_before(3, "?"));
+        assert!(!buf.matches_after(3, "?"));
+        // The span the completion accept's B5 case probes: one byte back
+        // from the buffer end lands inside 'é'.
+        assert!(!buf.matches_before(buf.len_bytes(), "a"));
     }
 
     #[test]

@@ -1747,6 +1747,57 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn a_secondary_cursor_inside_a_multibyte_char_falls_back_to_insertion() {
+        // "alpha a é" bytes: a0..a4, ' '5, 'a'6, ' '7, 'é'8..9. The primary
+        // completes the "a" at 6..7, so the replaced span is one byte — and
+        // one byte back from the second cursor at the buffer end lands
+        // *inside* 'é'. That span cannot match; it must not be an error
+        // either, or the accept dies at an unrelated cursor.
+        let (runtime, _, _view) = setup("alpha a é");
+        runtime
+            .exec(
+                r#"
+                view:apply_operator({}, { 7 })
+                view:add_cursor(10)
+                assert(iota.completion.trigger(view))
+                iota.completion.select(view, 1)
+                assert(iota.completion.accept(view))
+                assert(buf:text() == "alpha alpha éalpha", buf:text())
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn accept_probes_every_cursor_across_multibyte_neighbours() {
+        // One cursor per way the two-byte replaced span "wo" can fail to
+        // resolve behind a caret: under the buffer start (0 and 1), inside a
+        // CJK scalar (11), on a boundary whose text differs (15, the
+        // combining acute), and inside an emoji ZWJ sequence's last scalar
+        // (34). Only the primary's own span matches.
+        let text = "word 日本 e\u{301} \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F466} wo";
+        assert_eq!(text.len(), 37);
+        let (runtime, _, _view) = setup(text);
+        runtime
+            .exec(
+                r#"
+                view:apply_operator({}, { 37 })
+                for _, at in ipairs({ 0, 1, 11, 15, 34 }) do view:add_cursor(at) end
+                assert(iota.completion.trigger(view))
+                iota.completion.select(view, 1)
+                assert(iota.completion.accept(view))
+                local acute, zwj = utf8.char(0x301), utf8.char(0x200D)
+                local family = utf8.char(0x1F468) .. zwj .. utf8.char(0x1F469)
+                  .. zwj .. utf8.char(0x1F466)
+                local expected = "wordwwordord 日本" .. "word e" .. acute
+                  .. "word " .. family .. "word word"
+                assert(buf:text() == expected, buf:text())
+                "#,
+            )
+            .unwrap();
+    }
+
     // ── CS-4: sites and the remaining sources ────────────────────────
 
     /// Type into the open command line the way the router would: through
@@ -2083,12 +2134,20 @@ mod tests {
     /// anchor mark per live buffer session and none otherwise.
     #[tokio::test]
     async fn random_interleavings_leave_no_session_residue() {
-        for seed in [
-            0x9e37_79b9_7f4a_7c15_u64,
-            0xdead_beef_cafe_f00d,
-            0x0123_4567_89ab_cdef,
+        // The second seed text is deliberately multibyte: a random walk
+        // over it puts cursors and prefixes either side of scalars wider
+        // than the replaced span, which is where an accept probing raw byte
+        // ranges would raise instead of declining (the CP-7 per-cursor
+        // rule).
+        for (seed, text) in [
+            (0x9e37_79b9_7f4a_7c15_u64, "hello help hero herd he"),
+            (
+                0xdead_beef_cafe_f00d,
+                "h\u{e9}llo help \u{65e5}\u{672c}\u{8a9e} herd h\u{e9}",
+            ),
+            (0x0123_4567_89ab_cdef, "hello help hero herd he"),
         ] {
-            let (runtime, id, view) = setup("hello help hero herd he");
+            let (runtime, id, view) = setup(text);
             runtime
                 .exec("view:apply_operator({}, { buf:len_bytes() })")
                 .unwrap();
@@ -2107,7 +2166,12 @@ mod tests {
                     6 => "pcall(function() iota.completion.trigger(view) end)".to_owned(),
                     7 => "iota.completion.dismiss(view)".to_owned(),
                     8 => "iota.completion.select(view, 1)".to_owned(),
-                    9 => "pcall(function() iota.completion.accept(view) end)".to_owned(),
+                    // Accept is the one op held to "never raises": every
+                    // cursor probe it makes is a predicate, so a cursor it
+                    // cannot serve degrades to a literal insert.
+                    9 => "local ok, err = pcall(iota.completion.accept, view) \
+                          assert(ok, tostring(err))"
+                        .to_owned(),
                     10 => "last_gen = iota.completion.__open(view, \
                            iota.completion.__prefix_start(view) or 0, {}, \
                            { allow_empty = true })"

@@ -478,8 +478,11 @@ function iota.completion.accept(view)
   local edits, carets = {}, {}
   for i, cursor in ipairs(view:cursors()) do
     local head = cursor.head
-    if rlen > 0 and head >= rlen
-      and buffer:slice(head - rlen, head) == replaced then
+    -- `matches_before` is the probe rather than a slice comparison because
+    -- a secondary cursor can sit anywhere: `head - rlen` may underflow the
+    -- buffer or land inside a multi-byte character, and either is a plain
+    -- "no match" here, not an error that would abandon the accept.
+    if rlen > 0 and buffer:matches_before(head, replaced) then
       edits[#edits + 1] = { op = "delete", start = head - rlen, ["end"] = head }
     end
     carets[i] = head
