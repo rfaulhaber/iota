@@ -236,6 +236,26 @@ Multi-cursor + LSP is where "apply to all cursors" is often wrong. Defaults
   completion text is inserted at all cursors (best-effort literal insert, one
   batch). Snippet/placeholder completions apply at the primary only when they
   carry multiple tab stops.
+
+  *Projection rule (CS-6).* The primary's replacement covers a span that
+  may reach either side of the caret: =[anchor − extend_left, head +
+  extend_right)=, where the counts come from the candidate (a server
+  =textEdit= range, a path source's dot basename). Each side projects onto
+  a secondary cursor /by text and independently/: the left span
+  =[head_i − (extend_left + #prefix), head_i)= is replaced only where its
+  bytes equal the primary's replaced string, the right span
+  =[head_i, head_i + extend_right)= is deleted only where its bytes equal
+  the primary's right-span bytes, and a cursor matching neither simply
+  takes the literal insert at its own head. Both tests are in-bounds and
+  UTF-8-boundary safe: a span running off the buffer or splitting a scalar
+  is "no match", never an error — one unservable cursor must not abandon
+  the accept. A cursor that matches one side and not the other gets that
+  side only, which is the honest reading of "the same edit where the same
+  text is there".
+
+  Server edits attached to a completion — =additionalTextEdits=, eager or
+  resolved — are single-buffer document edits and apply *once*, never per
+  cursor (the rename rule below, not this one).
 - *Hover / signature help / go-to-definition*: *primary only* — these are
   inherently single-location.
 - *Rename*: a workspace edit computed by the server; applied as-is regardless

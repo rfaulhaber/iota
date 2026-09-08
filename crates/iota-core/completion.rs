@@ -52,12 +52,21 @@ pub struct Candidate {
     /// `textEdit.newText` / `insertText`, snippet-stripped per CP-8).
     pub insert_text: Option<String>,
     /// Bytes immediately *before* the session anchor that accept's
-    /// replacement also covers — the engine form of CP-4's `edit_range`: a
-    /// server `textEdit` starting before the anchor (CP-9), or a path
-    /// source's dot-file basename (CS-4). Text before the anchor is stable
-    /// while a session lives (CP-3 kills on edits through it), so a byte
-    /// count re-anchored through the mark at accept time stays valid.
+    /// replacement also covers — half of the engine form of CP-4's
+    /// `edit_range`: a server `textEdit` starting before the anchor (CP-9),
+    /// or a path source's dot-file basename (CS-4).
     pub extend_left: u32,
+    /// Bytes immediately *after* the caret that accept's replacement also
+    /// covers — the other half: a replace-mode `textEdit` whose range ends
+    /// past the request head, which eats the word tail the caret sits in
+    /// (CP-9).
+    ///
+    /// The pair is a byte count, not a range, because both ends re-derive
+    /// from live positions at accept time: the left count from the session
+    /// anchor's mark, the right count from the primary head. Typing between
+    /// the request and the accept is an insertion at the caret, so it moves
+    /// the head and leaves both spans intact.
+    pub extend_right: u32,
     /// Byte offset into the accepted text where the caret lands (a stripped
     /// snippet's `$0`, CP-8); `None` means after the inserted text.
     pub caret_offset: Option<u32>,
@@ -257,6 +266,24 @@ mod tests {
             .iter()
             .map(|m| store.candidate(m.item).unwrap().label.as_str())
             .collect()
+    }
+
+    #[test]
+    fn candidate_defaults_carry_no_extension_on_either_side() {
+        let candidate = Candidate::default();
+        assert_eq!((candidate.extend_left, candidate.extend_right), (0, 0));
+        // Both ends survive the store round trip a session makes them take.
+        let mut store = CandidateStore::new();
+        store.push_batch([Candidate {
+            label: "format".to_owned(),
+            extend_left: 2,
+            extend_right: 4,
+            ..Candidate::default()
+        }]);
+        store.set_query("fo");
+        let item = store.ranked()[0].item;
+        let stored = store.candidate(item).unwrap();
+        assert_eq!((stored.extend_left, stored.extend_right), (2, 4));
     }
 
     #[test]

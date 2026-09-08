@@ -195,9 +195,20 @@ sweep (CG1-4/5), candidate paint rides the style registry
   =textDocument/completion= parks through the L-3 effect; the L-4
   barrier already guarantees the server sees the flushed prefix. The
   response maps to store candidates with =filterText=/=sortText=
-  honored per CP-4 and the server's =textEdit= range (converted
-  through the existing position machinery) winning over the session
-  anchor for the replaced span. =isIncomplete= batches mark the source
+  honored per CP-4 and the server's =textEdit= range winning over the
+  session's own span — /both/ ends of it (CS-6): the range start
+  becomes =replace_before= (bytes left of the anchor) and the range end
+  =replace_after= (bytes right of the request head, the replace-mode
+  word tail). Positions are converted against the *request snapshot* —
+  the text as the L-4 barrier flushed it, retained with the request —
+  because that is the only text they ever referred to; converting them
+  against text the user has since typed into is how a clamp becomes a
+  deletion. A range the session cannot honour — off the head's line,
+  starting after the anchor, ending before the head, inverted — drops
+  its candidate (one =log::warn!= per batch), because a completion that
+  eats text the user never asked about is worse than a missing row. An
+  =InsertReplaceEdit= contributes its =insert= half.
+  =isIncomplete= batches mark the source
   re-query-on-next-prefix-change instead of locally re-filterable.
   Accept applies the main edit synchronously; if the item needs
   =completionItem/resolve= (auto-import =additionalTextEdits=), the

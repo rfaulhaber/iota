@@ -453,12 +453,16 @@ iota.hook.add("setting-changed", function(ev)
 end, { id = "completion.auto-cache" })
 
 -- Accept the selected row (CP-7, MC §9): the same literal text at every
--- cursor as one reverse-positional batch under one undo node. A cursor
--- whose preceding text matches the replaced span — the prefix, extended
--- left when the candidate's edit reaches before the anchor (a server
--- textEdit, a dot-file basename) — replaces it; any other cursor gets a
--- plain insert. May park on the CP-9 resolve tail, so callers must be
--- dispatched commands (every current one is).
+-- cursor as one reverse-positional batch under one undo node. The span the
+-- candidate replaces is the prefix, extended left when its edit reaches
+-- before the anchor (a server textEdit, a dot-file basename) and right
+-- when it reaches past the caret (a replace-mode textEdit eating the word
+-- tail). Each side is projected onto every cursor by *text*, independently:
+-- a cursor takes the left replacement only where the bytes behind it are
+-- the primary's, the right one only where the bytes ahead of it are, and a
+-- cursor matching neither just gets the insert. May park on the CP-9
+-- resolve tail, so callers must be dispatched commands (every current one
+-- is).
 function iota.completion.accept(view)
   local info = iota.completion.__accept_info(view)
   if info == nil then return false end
@@ -474,16 +478,22 @@ function iota.completion.accept(view)
   end
   local buffer = view:buffer()
   local replaced = (info.before or "") .. info.prefix
-  local rlen = #replaced
+  local after = info.after or ""
+  local rlen, alen = #replaced, #after
   local edits, carets = {}, {}
   for i, cursor in ipairs(view:cursors()) do
     local head = cursor.head
-    -- `matches_before` is the probe rather than a slice comparison because
-    -- a secondary cursor can sit anywhere: `head - rlen` may underflow the
-    -- buffer or land inside a multi-byte character, and either is a plain
-    -- "no match" here, not an error that would abandon the accept.
-    if rlen > 0 and buffer:matches_before(head, replaced) then
-      edits[#edits + 1] = { op = "delete", start = head - rlen, ["end"] = head }
+    -- `matches_*` are the probes rather than slice comparisons because a
+    -- secondary cursor can sit anywhere: the span may run off either end of
+    -- the buffer or land inside a multi-byte character, and each of those is
+    -- a plain "no match" here, not an error that would abandon the accept.
+    local from = (rlen > 0 and buffer:matches_before(head, replaced)) and head - rlen or head
+    local to = (alen > 0 and buffer:matches_after(head, after)) and head + alen or head
+    if to > from then
+      -- One delete per cursor rather than two adjacent ones: a batch that
+      -- ties two ranges at the caret is exactly the shape `Buffer::apply`
+      -- resolves conservatively.
+      edits[#edits + 1] = { op = "delete", start = from, ["end"] = to }
     end
     carets[i] = head
   end

@@ -798,6 +798,7 @@ fn candidate_from_value(value: mlua::Value) -> mlua::Result<Option<Candidate>> {
                 priority: table.get::<Option<i64>>("priority")?.unwrap_or(0),
                 insert_text: table.get("insert_text")?,
                 extend_left: table.get::<Option<u32>>("replace_before")?.unwrap_or(0),
+                extend_right: table.get::<Option<u32>>("replace_after")?.unwrap_or(0),
                 caret_offset: table.get("caret_offset")?,
                 data,
             }))
@@ -1076,11 +1077,12 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // The accept handoff (CP-7/CP-9): what to insert, the current prefix
-    // (read through the anchor mark so it is current by construction), any
-    // pre-anchor text the candidate's edit also covers (`before`, the
-    // engine form of the server textEdit range winning over the anchor),
-    // the stripped-snippet caret, and the resolve back-reference. The edit
-    // itself is Lua policy (`iota.completion.accept`).
+    // (read through the anchor mark so it is current by construction), the
+    // text either side of it the candidate's edit also covers (`before` and
+    // `after` — the engine form of the server textEdit range winning over
+    // the session's own span), the stripped-snippet caret, and the resolve
+    // back-reference. The edit itself is Lua policy
+    // (`iota.completion.accept`).
     completion.set(
         "__accept_info",
         lua.create_function(|lua, view: UserDataRef<ViewHandle>| {
@@ -1108,7 +1110,7 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                 };
                 (candidate.clone(), site, session.last_prefix.clone())
             };
-            let (site_name, prefix, before) = match site {
+            let (site_name, prefix, before, after) = match site {
                 Some((buffer_id, anchor)) => {
                     let Some(editor) = lua.app_data_ref::<Editor>() else {
                         return Ok(mlua::Value::Nil);
@@ -1131,23 +1133,25 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                     let Ok(prefix) = buffer.slice(anchor_offset, head) else {
                         return Ok(mlua::Value::Nil);
                     };
-                    // The pre-anchor span the edit extends over, re-anchored
-                    // through the mark: a count pinned at install stays valid
-                    // because CP-3 kills the session on edits before the anchor.
-                    let extend = (candidate.extend_left as usize).min(anchor_offset);
-                    let before = if extend > 0 {
-                        buffer
-                            .slice(anchor_offset - extend, anchor_offset)
-                            .unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    ("buffer", prefix, before)
+                    // The spans either side of the prefix that the edit
+                    // extends over, re-anchored through live positions: the
+                    // left count from the anchor mark, the right count from
+                    // the head. Both are read as *text* so accept can test
+                    // each cursor against them rather than trusting a byte
+                    // count at a position it has not looked at.
+                    let left = (candidate.extend_left as usize).min(anchor_offset);
+                    let before = buffer
+                        .slice(anchor_offset - left, anchor_offset)
+                        .unwrap_or_default();
+                    let right = (candidate.extend_right as usize)
+                        .min(buffer.len_bytes().saturating_sub(head));
+                    let after = buffer.slice(head, head + right).unwrap_or_default();
+                    ("buffer", prefix, before, after)
                 }
                 // Commandline: the prefix is whatever the policy layer last
                 // pushed in (`__update_query`); the line surgery is its
                 // `ctx.replace` (CP-10), so no offsets cross here.
-                None => ("commandline", last_prefix, String::new()),
+                None => ("commandline", last_prefix, String::new(), String::new()),
             };
             let info = lua.create_table()?;
             info.set("site", site_name)?;
@@ -1155,6 +1159,9 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
             info.set("prefix", prefix)?;
             if !before.is_empty() {
                 info.set("before", before)?;
+            }
+            if !after.is_empty() {
+                info.set("after", after)?;
             }
             if let Some(caret) = candidate.caret_offset {
                 info.set("caret_offset", caret)?;
@@ -1742,6 +1749,33 @@ mod tests {
                 iota.completion.select(view, 1)
                 assert(iota.completion.accept(view))
                 assert(buf:text() == "x .gitignore", buf:text())
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn accept_extends_right_of_the_caret_and_projects_each_side_apart() {
+        // "ab() ab() ab[] zz()" — the candidate replaces "ab" plus the "()"
+        // after the caret. The two sides are projected onto every cursor
+        // independently: cursor 3 keeps its "[]" while its "ab" goes, and
+        // cursor 4 loses its "()" while its "zz" stays.
+        let (runtime, _, _view) = setup("ab() ab() ab[] zz()");
+        runtime
+            .exec(
+                r#"
+                view:apply_operator({}, { 2 })
+                for _, at in ipairs({ 7, 12, 17 }) do view:add_cursor(at) end
+                iota.completion.register{
+                  name = "test-call",
+                  complete = function(ctx)
+                    return { { label = "absolute", replace_after = 2 } }
+                  end,
+                }
+                assert(iota.completion.trigger(view))
+                iota.completion.select(view, 1)
+                assert(iota.completion.accept(view))
+                assert(buf:text() == "absolute absolute absolute[] zzabsolute", buf:text())
                 "#,
             )
             .unwrap();
