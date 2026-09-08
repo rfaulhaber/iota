@@ -36,3 +36,13 @@ switcher exists (Phase 11); fixing the cause and re-running the
 operation is the workaround. The same tail run from a completion accept
 (an auto-import that touches another file) has no client id to address
 a window tree with, so its kept buffers are reported but never shown.
+
+* TODO The buffer-word completion source splits words on ASCII only
+
+The word scan (=docs/completion.org= §6, CS-7) keeps the ASCII word
+class the original Lua =[%w_]= pattern had, while the session anchor
+uses Unicode word characters. On non-ASCII text the source therefore
+offers fragments (=na=, =ve= for =naïve=) that cannot match what was
+typed, and the typed-prefix exclusion never fires for a non-ASCII
+prefix. Pre-existing behaviour, now pinned by a test and named as the
+follow-up that makes both predicates one.

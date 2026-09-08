@@ -1248,9 +1248,10 @@ Measured (gate (d), =measure_completion=, release, p50, 2026-09-08):
 
 Parked tier over 1 MiB: trigger+stage 298 µs, resume+install 36 µs.
 Slope on the repetitive shape 4.5 µs/KiB, which is what sizes
-=COMPLETION_WORD_SYNC_MAX= at 64 KiB (≈ 0.35 ms, a third of the ~1 ms
-keystroke class the automatic trigger shares with its insertion
-segment; 256 KiB would spend the whole of it). Gates (a), (b) and (c)
+=COMPLETION_WORD_SYNC_MAX= at 64 KiB (≈ 0.35 ms of pass cost — small
+beside the per-candidate crossing that =WORD_CANDIDATE_LIMIT= bounds;
+a trigger's budget is the 16.7 ms frame, and 1 MiB scanned
+synchronously would spend ~5 ms of it). Gates (a), (b) and (c)
 re-run inside their CS-5 envelopes: re-rank slope 67.7 ns/candidate,
 sync trigger→panel at the cap 7.4 ms, LSP batch install 13.9 ms, plain
 accept 21 µs — all unchanged in kind, so neither the eviction pass nor

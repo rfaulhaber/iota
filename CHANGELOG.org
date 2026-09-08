@@ -112,6 +112,31 @@ source never blocks a keystroke.
 - A scheduler job aborted before its first poll no longer leaks its
   slot, and spawning onto a runtime that has already shut down neither
   deadlocks nor leaks. (Review B8.)
+- The completion candidate store admits by source priority at
+  =CANDIDATE_CAP= instead of by arrival, so a large local batch can no
+  longer lock the store shut against a higher-priority source that
+  parked on a round trip (the LSP completion the user was waiting for
+  was being refused by the words already in the buffer). The
+  =(clipped)= footer is per-source and truthful in both directions.
+  (=docs/completion.org= §9, CS-7; review B6.)
+- The buffer-word completion source no longer scans the whole buffer
+  in Lua. The scan is one Rust pass that stops at 4 000 distinct words
+  (=WORD_CANDIDATE_LIMIT=), buffers over 64 KiB
+  (=COMPLETION_WORD_SYNC_MAX=) scan in the background and their words
+  arrive when the scan lands, and no source — shipped or third-party —
+  can make the Lua/Rust crossing convert more than =CANDIDATE_CAP=
+  rows. Where the review measured 315 ms of synchronous work on a
+  966 KiB buffer, the synchronous worst case is now single-digit
+  milliseconds and a scan that stopped short says so in the footer.
+  An oversized =textDocument/completion= response is truncated before
+  conversion, and a response whose session died while the server was
+  thinking is never converted at all. (=docs/completion.org= §6, §12
+  CS-7; review P1.)
+- Completion sessions no longer leak their per-view Lua state: every
+  session death (the liveness sweep, a superseding re-trigger, the
+  C-g sweep, a dismiss) reaches the policy layer, and destroying a
+  view releases its session, panel epoch, auto-trigger rows and
+  anchor mark. (Review I2.)
 
 ** Changed (Lua surface — additive, nothing breaks)
 - =iota.lsp.apply_edit(summary)= is now =iota.lsp.apply_edit(summary,
@@ -130,6 +155,9 @@ source never blocks a keystroke.
 - A new hook event =mode-defined= (payload ={ name, spec }=) fires from
   =iota.mode.define= on first definition and on redefinition
   (=docs/hooks-modes-settings.org=).
+- A new hook event =view-closed= (payload ={ view }=) fires from the
+  server's two view-destruction sites; modules that key tables on
+  =view:id()= should subscribe (=runtime/core/commandline.lua= does).
 
 * [0.1.0] — unreleased (first public alpha)
 The initial release: a usable client/server terminal editor for brave
