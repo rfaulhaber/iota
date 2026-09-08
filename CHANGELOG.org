@@ -52,6 +52,85 @@ source never blocks a keystroke.
 - Both bumps done under the beta interoperability waiver and re-pinned
   in the golden-message corpus; neither is a Lua-surface break.
 
+** Fixed (2026-09-08 review remediation)
+- An atomic save no longer rewrites what it saves onto: an existing
+  file keeps its permission bits (=mode & 0o777=; setuid/setgid/sticky
+  are deliberately dropped), a symlink is followed to its referent
+  instead of being replaced by a regular file, and a new file is
+  created at =0o666= under the umask rather than the =0o600= a bare
+  temp file carried. A dangling or looping symlink, a directory, a fifo
+  or a device target is refused with a message, and the parent
+  directory is fsynced after the rename. Hard links are still not
+  preserved (the rename detaches other names sharing the inode), now
+  stated in the contract. Unix only; other platforms keep the previous
+  behaviour. (=docs/async-loop.org= AL2-8; review B1.)
+- An LSP workspace edit (rename, multi-file code action) whose save
+  fails no longer discards the edited buffer. A detached buffer is
+  closed only once its write is confirmed; a refusal, a failed write or
+  a failed commit keeps it, opens a window on it (up to four per apply)
+  and reports the path with its failure code. The rename and
+  code-action echoes name every file that did not save and never claim
+  an unqualified "renamed"/"applied" when one did not. (=docs/lsp.org=
+  L-9; review B2.)
+- Completion accept honours *both* ends of a language server's
+  =textEdit= range. A replace-mode item — the shape rust-analyzer sends
+  when the caret is inside a word — used to insert the completion and
+  leave the word tail behind; it now replaces the whole range. Ranges
+  the session cannot honour (multi-line, inverted, starting after the
+  anchor, ending before the caret) drop the candidate with a logged
+  warning instead of being silently narrowed. (=docs/completion.org=
+  CP-9, CS-6; review B4.)
+- Eager =additionalTextEdits= (auto-imports that arrive with the
+  completion response) are applied in the coordinates the server
+  computed them in — they were being resolved against the text /after/
+  the completion was inserted, so an edit elsewhere on the line landed
+  inside the inserted word — and they now share the accept's undo node.
+  Typed-ahead between response and accept is remapped; anything else
+  refuses the extras with a message and keeps the main edit. Resolved
+  (=completionItem/resolve=) extras keep their post-insert contract,
+  now written down. (Review B3.)
+- Completion accept no longer fails when a secondary cursor sits next
+  to a multi-byte character: the per-cursor text probe answers "no
+  match" instead of raising, so that cursor gets a literal insert and
+  the primary still replaces. (Review B5.)
+- A language mode defining =completion.auto = true= in its own
+  =settings= table now arms auto-completion the moment the mode is
+  (re)defined, instead of only after an unrelated =iota.settings.set=
+  touched the name. (Review B7.)
+- The style table now reaches every connection. Newly interned styles
+  were drained by whichever connection rendered first, so a
+  late-joining client or an observer resynced through a broadcast could
+  receive spans naming style ids it was never sent. Each connection
+  now carries a high-water mark into an append-only style log. No
+  protocol change. (Review K1; the former =KNOWN-ISSUES.org= entry.)
+- A client that stops reading its socket (=SIGSTOP=, =C-z=, a wedged
+  terminal) no longer freezes every other session. Socket sends are
+  non-blocking: each connection has a writer thread behind a bounded
+  outbound queue, and a peer that lets it overflow is disconnected
+  rather than allowed to stall the editor loop; reconnecting resyncs
+  from scratch. (=docs/protocol.org= Slice F-6; review P2.)
+- A scheduler job aborted before its first poll no longer leaks its
+  slot, and spawning onto a runtime that has already shut down neither
+  deadlocks nor leaks. (Review B8.)
+
+** Changed (Lua surface — additive, nothing breaks)
+- =iota.lsp.apply_edit(summary)= is now =iota.lsp.apply_edit(summary,
+  ctx)=; the optional second argument lets the apply put kept buffers
+  on screen through the caller's window tree. Its result gains a
+  =failed= field — always a table, empty on success — of
+  ={ path, code, message }= entries. The existing =applied=,
+  =buffers=, =loaded= and =saved= fields are unchanged.
+- Completion candidate rows accept =replace_after= beside
+  =replace_before=: bytes after the caret that accept's replacement
+  also covers. Sources that set neither are unaffected.
+- =buffer:is_char_boundary(offset)=, =buffer:matches_before(offset,
+  text)= and =buffer:matches_after(offset, text)= are new predicates on
+  the buffer handle; they answer =false= for an out-of-range,
+  underflowing or off-boundary span instead of raising.
+- A new hook event =mode-defined= (payload ={ name, spec }=) fires from
+  =iota.mode.define= on first definition and on redefinition
+  (=docs/hooks-modes-settings.org=).
+
 * [0.1.0] — unreleased (first public alpha)
 The initial release: a usable client/server terminal editor for brave
 early adopters. Syntax highlighting, structural navigation, and search

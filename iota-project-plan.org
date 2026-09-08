@@ -904,8 +904,8 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     changes; the frozen corpus is untouched. Deferred, named: async
     save / file-IO yield effects (*AL-2 candidate*: =__effect="io"=
     vocabulary; =ViewHandle:save= still blocks, =load_buffer= still
-    mlua-async), non-blocking socket sends (a stalled client's OS buffer
-    can block the loop — flagged in scouting), backgrounding the
+    mlua-async), non-blocking socket sends (/closed 2026-09-08, Slice
+    F-6 — =docs/protocol.org=, item 76/), backgrounding the
     overflow reparse, C-g wiring clearing =command_owners=.
 45. [X] (2026-07-10) *file-IO effects* (Slice AL-2, design:
     =docs/async-loop.org= §8, decisions AL2-1..AL2-7) — file IO joined the
@@ -1692,7 +1692,78 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     trampoline / spawn-queue gather under an invisible session / a
     dead session's late batch), engine =clear= coverage. No wire
     change; corpus at 37 pins. Verdict and as-builts in
-    =docs/completion.org= §12. *Phase 8 complete.*
+    =docs/completion.org= §12. *Phase 8 complete.* The 2026-09-08 code
+    review's accept-coordinate fixes landed as CS-6 and its source /
+    admission fixes as CS-7 without reopening the phase — item 77.
+76. [X] (2026-09-08): *Slice F-6 — non-blocking socket sends* (review
+    2026-09-08 finding P2; design: =docs/protocol.org= Slice F-6,
+    decisions P4-29..P4-32). =SocketEnd::write_frame= did a blocking
+    =write_all= on the caller's thread — the single serve/Lua thread —
+    so one suspended client froze every other session past the
+    measured 176 KiB kernel buffer. Each connection now has a writer
+    thread owning the send half behind a =bounded(QUEUE_FRAMES=1024)=
+    queue with an 8 MiB byte budget and two slots for frames larger
+    than the budget (bound: =QUEUE_BYTES + 2 × MAX_FRAME=); an
+    overflow *evicts* — mark dead, =shutdown(2)=, =Err(Disconnected)= —
+    landing on the existing =remove_session= teardown, so no message
+    is ever dropped individually and the G5-3/HL-4/CP-1 ordering
+    obligations hold. =Drop= gains a bounded 500 ms flush window so a
+    final =Shutdown= still reaches a healthy peer. In-process transport
+    intentionally unchanged (unbounded, cannot block). Twelve new tests
+    (protocol + server); no wire change, corpus untouched. Live smoke:
+    one debug client =SIGSTOP=ped, the other typed 60 × 16 KiB and
+    stayed responsive; the daemon logged the eviction. Deferred, named:
+    inbound queues (reader channel and merged event channel still
+    unbounded — a /flooding/ client still grows the daemon),
+    suspend-and-resync coalescing, client auto-reconnect, Windows
+    named-pipe teardown parity, the now-unused =parking_lot= dependency
+    of =iota-protocol= (removal changes =Cargo.lock=).
+77. [X] (2026-09-08): *Code review 2026-09-08 remediation* — the
+    findings of =docs/code_review_2026_09_08.org= landed as one branch
+    per independent cluster (=review-2026-09-08/*=), each checked by an
+    independent verification pass before merging:
+    - RV-B1 — the atomic-save contract (=iota_core::io::write_atomic=,
+      design =docs/async-loop.org= AL2-8): mode preserved for an
+      existing regular file, symlink followed to its referent, new
+      file at 0o666 & ~umask, non-regular targets refused, parent
+      directory fsynced, hard links explicitly not preserved.
+      Unix-gated with a =#[cfg(not(unix))]= twin body. Eight tests,
+      six of which reproduced the bug first.
+    - RV-B2 — the L-9 save tail's failure branch (=docs/lsp.org= L-9):
+      a detached gather buffer closes only on a confirmed write; every
+      other outcome keeps it, records ={ path, code, message }= in the
+      new =failed= list, and opens a window on it (SURFACE_CAP 4) so it
+      is reachable — there is no buffer list and =:e= cannot switch to
+      an open buffer. Named gap: completion's resolve tail has no
+      client id, so its kept buffers get the report but no window.
+    - CS-6 — the completion accept coordinate model
+      (=docs/completion.org= CP-9 + §12 CS-6 as-built): both ends of a
+      server =textEdit= honoured through =extend_left=/=extend_right=
+      re-derived from the live anchor and caret; eager
+      =additionalTextEdits= converted at response time against a
+      retained request snapshot and remapped across typed-ahead, then
+      applied inside the accept's undo hold and refused whenever a
+      remapped edit meets the live replaced span; resolved extras keep
+      their post-insert contract; unsupported range forms drop the
+      candidate with a warning; non-raising =matches_before= /
+      =matches_after= probes make a secondary cursor inside a
+      multibyte character a plain insert. CP-11 gates re-measured
+      inside their envelopes.
+    - RV-K1 — per-connection style-table high-water mark replacing the
+      global =take_new_styles= drain; the =KNOWN-ISSUES.org= entry is
+      closed and =docs/gui.org= §5 annotated.
+    - RV-B7 — =mode-defined= hook event so a mode-carried
+      =completion.auto= arms the engine cache; the cache is also
+      computed at load.
+    - RV-B8 — =JobGuard= built before =handle.spawn= and the jobs lock
+      released across the spawn (a shut-down runtime drops the future
+      inline), so an early abort leaves no slot and never deadlocks.
+    - RV-I1 — README/ARCHITECTURE status reconciled with shipped
+      Phase 8/9; CHANGELOG =[Unreleased]= back-filled; the wire
+      version (2.1) distinguished from the frozen discipline.
+    - CS-7 — see the =docs/completion.org= §12 CS-7 as-built (store
+      admission by priority, the bounded and tiered buffer-word source,
+      session-state ownership).
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:
