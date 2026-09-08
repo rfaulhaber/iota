@@ -818,6 +818,12 @@ daemon:
   connection); the third client found it within the hour — the
   walking-skeleton argument in miniature. Filed in =KNOWN-ISSUES.org=;
   LS-3 diagnostics paint across a mirror pair will need the fix.
+  *Closed 2026-09-08 (RV-K1):* the registry is append-only and
+  =take_new_styles= is gone; each connection replays everything
+  interned since its own style-table high-water mark on every render,
+  so a fresh or resynced connection never sees an undeclared =StyleId=
+  regardless of which connection interned it first. The
+  =KNOWN-ISSUES.org= entry is withdrawn.
 - The dev shell now carries the GUI runtime/build closure: wayland,
   libxkbcommon, vulkan-loader, libGL, X11 client libs on
   =LD_LIBRARY_PATH=, plus pkg-config/fontconfig (a stack-B build-time
@@ -912,7 +918,9 @@ client now drains and reprints before quitting; regression tests pin
 =TextInput= under a second connection, and the full mirror-smoke shape
 end-to-end; the =KNOWN-ISSUES.org= entry is withdrawn. GC-0's
 style-replay gap, which the mirror smoke re-confirmed (the
-late-joining GUI renders the mirrored buffer unstyled), stands. The
+late-joining GUI renders the mirrored buffer unstyled), stood until
+RV-K1 closed it (2026-09-08): each connection now tracks its own
+style-table high-water mark instead of racing a single drain. The
 investigation also closed a real GC-1 hole found on the way: a
 content-driven repaint that lost the surface (=get_current_texture=
 non-success) silently skipped the frame without re-requesting a

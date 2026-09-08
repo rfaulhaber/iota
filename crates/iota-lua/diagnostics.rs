@@ -550,7 +550,7 @@ mod tests {
         let span = map[&0][0];
         assert_eq!((span.start, span.end), (3, 7));
         drop(editor);
-        let styles = highlight::take_new_styles(runtime.lua());
+        let styles = highlight::styles_since(runtime.lua(), 0).0;
         let def = styles
             .iter()
             .find(|(sid, _)| *sid == span.style)
