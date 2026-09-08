@@ -462,6 +462,34 @@ The job bodies already exist: =iota_core::io::write_atomic= (temp + fsync
   now would be speculation. The leak is bounded, observable, and documented at
   the field.
 
+- AL2-8 :: *=write_atomic= reproduces the entry it replaces (Unix).* A rename
+  swaps a directory entry, so the write decides, before it starts, what the
+  finished entry must look like — one =symlink_metadata= at the top of the
+  blocking closure, and every save in the editor passes through it. An
+  existing regular file keeps =mode & 0o777= (setuid/setgid/sticky
+  deliberately dropped), applied to the temp file /before/ the rename so mode
+  and content land together. A symlink is *followed*: =canonicalize= gives the
+  referent, the temp file is created beside /it/ (same filesystem, no =EXDEV=),
+  the referent's mode is preserved, and the link survives — an unresolvable
+  link (dangling, loop) is refused with nothing written. A file that does not
+  exist is created at =0o666= filtered by the umask, like any other new file,
+  never the =0o600= a bare =NamedTempFile= carries. A directory, fifo, socket
+  or device target is refused; a metadata error propagates rather than
+  silently defaulting the mode. After the rename the parent directory is
+  fsynced, so the entry is as durable as the bytes. Hard links are *not*
+  preserved: the rename detaches other names sharing the inode, vim's default
+  trade. Refusals reach Lua through the existing generic =io_write= code —
+  the message carries the reason. Non-Unix keeps the plain temp-and-persist
+  body.
+
+  /Rationale:/ The permission bits and the symlink are part of what the user
+  saved; a save that quietly narrows a =0o755= script to =0o600=, or that
+  replaces a dotfile symlink with a regular file, has lost something the
+  editor never showed. Deciding at the choke point rather than per call site
+  is what makes the guarantee hold for the LSP's detached-buffer saves as well
+  as =:w=. The directory fsync is the one part no unit test can observe; it
+  lives in the contract instead.
+
 ** 8.2 Surfaces
 =runtime/core/command.lua= gains the shims (beside =iota.async.*= /
 =iota.prompt=):
@@ -489,6 +517,14 @@ synchronous, main-thread only.
   after the write lands); write failure (unwritable target) → =nil, err=
   with the staging entry cleaned; lossy-load and no-path refusals
   unchanged.
+- The AL2-8 contract, at =write_atomic= itself (unix-gated): =0o755= and
+  =0o640= survive a save; a new file matches a sibling written by an
+  ordinary create (never the process umask, which the test suite shares);
+  a save through a symlink leaves the link a link and updates the
+  referent, mode intact; a dangling link and a directory target are
+  refused with nothing created; a denied write leaves the target's bytes
+  /and/ mode alone; the hard-link pin (the other name keeps the old
+  inode, =nlink= back to 1).
 - Edit: content loads through the effect path (query after pump sees the
   file); NotFound → empty buffer + =[new file]= + path adopted;
   read-of-a-directory → =nil, err=, buffer untouched; prompt-then-read
