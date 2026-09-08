@@ -186,6 +186,18 @@ impl ServerTransport {
             Self::Socket(end) => end.receiver_clone(),
         }
     }
+
+    /// Whether this transport dropped the connection itself because the client
+    /// stopped draining its socket (F-6, P4-31), rather than the client hanging
+    /// up. Always `false` in process: that queue is unbounded by design (the
+    /// "peer" is this same process, so no eviction policy could rescue it) and
+    /// a send there never blocks.
+    pub fn evicted(&self) -> bool {
+        match self {
+            Self::InProcess { .. } => false,
+            Self::Socket(end) => end.evicted(),
+        }
+    }
 }
 
 #[cfg(test)]

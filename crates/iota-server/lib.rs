@@ -1328,6 +1328,10 @@ impl ServeLoop {
     /// P4-21 tail: any server request this connection still owes an answer to is
     /// resolved with `nil` first, so a command parked on a prompt/clipboard read
     /// resumes rather than waiting forever on a vanished client.
+    ///
+    /// F-6 routes slow-client *eviction* here too: a peer whose outbound queue
+    /// overflowed is torn down by exactly this path (P4-31), distinguished only
+    /// by the warning it logs.
     fn remove_session(&mut self, id: ConnId) {
         let owed: Vec<RequestId> = self
             .pending_requests
@@ -1343,6 +1347,15 @@ impl ServeLoop {
         let Some(session) = self.sessions.remove(&id) else {
             return;
         };
+        if session.transport.evicted() {
+            // F-6: this connection was dropped for not draining its socket, not
+            // by the user leaving — worth saying out loud, since from the
+            // client's side it looks like the server vanished.
+            log::warn!(
+                "evicted client {id}: it stopped reading and its outbound queue overflowed \
+                 (docs/protocol.org P4-31); reconnecting resyncs from scratch"
+            );
+        }
         let spared: HashSet<CoreViewId> = self
             .sessions
             .values()
@@ -3463,6 +3476,166 @@ mod tests {
         ))
         .unwrap();
         assert!(recv_until_shutdown(&c2));
+        handle.join().unwrap().unwrap();
+    }
+
+    // ── Slice F-6: non-blocking socket sends ──────────────────────────────
+
+    /// A client that completes `Hello` by hand and then *never reads*, so its
+    /// receive buffer fills and stays full — the stalled peer of F-6. Framed
+    /// directly (length prefix + `encode`) because a `ClientTransport` would
+    /// spawn a reader thread and drain the very buffer the test needs full.
+    #[cfg(unix)]
+    fn stalled_client(path: &str) -> std::os::unix::net::UnixStream {
+        use std::io::Write;
+
+        let mut stream = std::os::unix::net::UnixStream::connect(path).unwrap();
+        let hello = iota_protocol::encode(&FromClient::Request {
+            id: RequestId(0),
+            request: ClientRequest::Hello {
+                client_name: "stalled".to_owned(),
+                version: PROTOCOL_VERSION,
+            },
+        })
+        .unwrap();
+        let len = u32::try_from(hello.len()).unwrap();
+        stream.write_all(&len.to_be_bytes()).unwrap();
+        stream.write_all(&hello).unwrap();
+        stream.flush().unwrap();
+        stream
+    }
+
+    /// Type `rounds` blocks of `KILO_BLOCK` into `client`'s view, waiting for
+    /// each round's own render before typing the next. Every round re-renders
+    /// the whole (single, growing) line to every other session, so a session
+    /// that never drains accumulates quadratically.
+    #[cfg(unix)]
+    fn flood(
+        client: &iota_protocol::ClientTransport,
+        rx: &crossbeam_channel::Receiver<FromServer>,
+    ) {
+        let payload = "x".repeat(16 * 1024);
+        for round in 0..48 {
+            client
+                .send(FromClient::Notification(ClientNotification::TextInput {
+                    text: payload.clone(),
+                }))
+                .unwrap();
+            loop {
+                let message = rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap_or_else(|err| {
+                        panic!("round {round}: the acting client stopped hearing back ({err})")
+                    });
+                if render_parts(&message).is_some() {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stalled_client_does_not_block_the_others() {
+        // F-6: one client that stops reading must not freeze the single Lua
+        // thread. B's socket buffer fills (~176 KiB on Linux) and stays full;
+        // A must keep getting renders regardless.
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/run/s.sock", dir.path().display());
+        let listener = iota_protocol::listen(&path).unwrap();
+        let handle = std::thread::spawn(move || Server::new().unwrap().serve_socket(listener));
+
+        let a = iota_protocol::connect(&path).unwrap();
+        hello(&a);
+        let a_rx = a.receiver_clone();
+        let _b = stalled_client(&path);
+
+        flood(&a, &a_rx);
+
+        a.send(FromClient::Notification(
+            ClientNotification::ExecuteCommand {
+                command: "shutdown".to_owned(),
+                args: vec![],
+            },
+        ))
+        .unwrap();
+        loop {
+            let message = a_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            if matches!(
+                message,
+                FromServer::Notification(ServerNotification::Shutdown)
+            ) {
+                break;
+            }
+        }
+        handle.join().unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_evicted_client_is_torn_down_like_any_disconnect() {
+        // P4-31: overflowing the outbound queue drops the *connection*, and
+        // that lands on the server's ordinary `Disconnected` teardown — the
+        // evicted peer sees its buffered prefix and then EOF, exactly as if
+        // the server process had gone away, and the daemon stops cleanly.
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/run/s.sock", dir.path().display());
+        let listener = iota_protocol::listen(&path).unwrap();
+        let handle = std::thread::spawn(move || Server::new().unwrap().serve_socket(listener));
+
+        let a = iota_protocol::connect(&path).unwrap();
+        hello(&a);
+        let a_rx = a.receiver_clone();
+        let mut b = stalled_client(&path);
+
+        flood(&a, &a_rx);
+
+        // A is unharmed by B's eviction: one more edit, one more render.
+        a.send(FromClient::Notification(ClientNotification::TextInput {
+            text: "!".to_owned(),
+        }))
+        .unwrap();
+        loop {
+            let message = a_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            if render_parts(&message).is_some() {
+                break;
+            }
+        }
+
+        // B finally reads: whatever fit in the socket, then EOF.
+        b.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut buffered = 0usize;
+        loop {
+            match b.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => buffered += n,
+                Err(err) => panic!("the evicted client's socket never reached EOF: {err}"),
+            }
+        }
+        assert!(
+            buffered > 0,
+            "the evicted client should still see the prefix it was sent",
+        );
+
+        a.send(FromClient::Notification(
+            ClientNotification::ExecuteCommand {
+                command: "shutdown".to_owned(),
+                args: vec![],
+            },
+        ))
+        .unwrap();
+        loop {
+            let message = a_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            if matches!(
+                message,
+                FromServer::Notification(ServerNotification::Shutdown)
+            ) {
+                break;
+            }
+        }
         handle.join().unwrap().unwrap();
     }
 
