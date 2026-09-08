@@ -6166,6 +6166,79 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         expect_silence(&mut peer).await;
     }
 
+    /// Narrow the session to the lsp source plus a synchronous priority-0
+    /// source that serves `count` "sequence…" words — the CS-7 admission
+    /// repro: a cheap local source fills the store before the ranked source
+    /// it was gathered alongside can come home.
+    fn flood_and_lsp_sources(runtime: &LuaRuntime, count: usize) {
+        lsp_only_sources(runtime);
+        runtime
+            .exec(&format!(
+                r#"
+                local flood = {{}}
+                for i = 1, {count} do
+                  flood[i] = string.format("sequence%05d", i)
+                end
+                iota.completion.register{{
+                  name = "flood",
+                  complete = function() return flood end,
+                }}
+                "#
+            ))
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_full_word_store_still_admits_the_lsp_batch() {
+        use iota_core::completion::CANDIDATE_CAP;
+
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        seed_prefix(&runtime, id);
+        flood_and_lsp_sources(&runtime, CANDIDATE_CAP);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        let total: usize = runtime
+            .lua()
+            .load("return iota.completion.__total(v1)")
+            .eval()
+            .unwrap();
+        assert_eq!(total, CANDIDATE_CAP, "the flood filled the store");
+
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([{ "label": "seated_completion" }])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        // The store was full of priority-0 words when the priority-5 batch
+        // landed; arrival order used to decide admission, so the item the
+        // user was waiting for never entered.
+        let total: usize = runtime
+            .lua()
+            .load("return iota.completion.__total(v1)")
+            .eval()
+            .unwrap();
+        assert_eq!(total, CANDIDATE_CAP);
+        // The word the eviction paid for is gone, and the footer says so.
+        let labels = panel_labels(&runtime, "v1");
+        assert_eq!(
+            labels.last().map(String::as_str),
+            Some("(clipped)"),
+            "{labels:?}"
+        );
+
+        // "se" matches both sources; "sea" matches only the served item.
+        runtime.exec("v1:insert('a')").unwrap();
+        crate::completion::sweep(runtime.lua(), None);
+        let labels = panel_labels(&runtime, "v1");
+        assert!(
+            labels.iter().any(|l| l.contains("seated_completion")),
+            "{labels:?}"
+        );
+    }
+
     /// One `additionalTextEdits` entry in wire shape.
     fn extra(from: (u64, u64), to: (u64, u64), text: &str) -> Value {
         json!({

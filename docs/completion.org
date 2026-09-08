@@ -478,8 +478,25 @@ skipped source, never a raised error, never a dead session.
 - *Mirrors*: sessions are per-view, so both clients of a shared view
   see the same panel (it is view state, like the caret); each places
   it in its own geometry.
-- *Cap overflow*: highest-rank-first within =CANDIDATE_CAP=, panel
-  footer row says =(clipped)= — the DIAGNOSTIC_CAP convention.
+- *Cap overflow*: admission at =CANDIDATE_CAP= follows source
+  /priority/, not arrival. A batch takes the free slots, then evicts
+  incumbents of strictly lower priority — lowest priority first,
+  latest-inserted first within a priority — for whatever is left over;
+  the rest is refused. Equal priority is a stalemate the incumbent
+  wins, so a second batch at the same rank fills free slots only and
+  the store does not churn on ties. Rank-within-the-cap is not the
+  rule and never was: candidates are not scored until the prefix they
+  will be filtered against is known, and a batch arrives before its
+  successors do. Priority is the only ordering available at admission
+  time, and it is the one that matters — sources do not arrive in
+  priority order in wall-clock time, so first-come-first-served let a
+  large cheap batch lock the store shut against the ranked source it
+  was gathered alongside. The panel footer row says =(clipped)=
+  whenever any source's current contribution is short of what it
+  offered — refused, evicted, or clipped source-side before it reached
+  the store — and stops saying so when a re-query serves a batch that
+  fits (the DIAGNOSTIC_CAP convention, made truthful in both
+  directions).
 
 * 10. Slice plan [5/5]
 

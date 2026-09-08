@@ -13,6 +13,8 @@
 //! scoring 10 000 candidates is a per-keystroke cost, extracting indices for
 //! ten rows is a per-repaint one.
 
+use std::collections::HashSet;
+
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
@@ -97,9 +99,26 @@ pub struct RankedMatch {
 /// source priority, then `sort_text | label`, then insertion order — the
 /// last tiebreak makes the order total, so equal candidates keep their
 /// arrival (priority-ordered) positions.
+///
+/// *Admission* at [`CANDIDATE_CAP`] follows priority too, and must (§9):
+/// sources do not arrive in priority order in wall-clock time — the cheap
+/// local ones return synchronously and the ranked-first ones park on a
+/// round trip — so first-come-first-served would let a large low-priority
+/// batch lock the store shut before the batch the user actually wants
+/// arrives. A batch takes the free slots, then evicts incumbents of
+/// *strictly lower* priority (lowest first, latest-inserted first within a
+/// priority) for whatever is left over, and the remainder is refused.
+/// Equal priority is a stalemate the incumbent wins: a second batch at the
+/// same rank has no claim on slots already spent, and letting it evict
+/// would make the store churn on ties.
 pub struct CandidateStore {
     items: Vec<Candidate>,
-    clipped: bool,
+    /// Sources whose *current* contribution is short of what they offered —
+    /// refused at admission, evicted by a better batch, or clipped before
+    /// they ever reached the store ([`CandidateStore::mark_clipped`]).
+    /// Per-source, so `replace_batch` can retract its own claim: a source
+    /// that re-serves a batch that fits leaves no clip behind.
+    clipped: HashSet<Option<String>>,
     matcher: Matcher,
     pattern: Pattern,
     query: String,
@@ -117,7 +136,7 @@ impl Default for CandidateStore {
         config.prefer_prefix = true;
         CandidateStore {
             items: Vec::new(),
-            clipped: false,
+            clipped: HashSet::new(),
             matcher: Matcher::new(config),
             pattern: Pattern::default(),
             query: String::new(),
@@ -132,29 +151,99 @@ impl CandidateStore {
         Self::default()
     }
 
-    /// Append a source's batch, clipping at [`CANDIDATE_CAP`], and re-rank
-    /// against the current query. Batches are rare (session open, a parked
-    /// source resuming) next to queries (every popup-open keystroke), so the
-    /// full rescore here buys simplicity for nothing that is ever hot.
+    /// Admit a source's batch under the cap rule on [`CandidateStore`], and
+    /// re-rank against the current query. Batches are rare (session open, a
+    /// parked source resuming) next to queries (every popup-open keystroke),
+    /// so the full rescore here buys simplicity for nothing that is ever
+    /// hot; the selection below is one pass over the incumbents and one
+    /// `retain` for the same reason.
     pub fn push_batch(&mut self, batch: impl IntoIterator<Item = Candidate>) {
-        for candidate in batch {
-            if self.items.len() >= CANDIDATE_CAP {
-                self.clipped = true;
-                break;
-            }
-            self.items.push(candidate);
+        let incoming: Vec<Candidate> = batch.into_iter().collect();
+        let free = CANDIDATE_CAP.saturating_sub(self.items.len());
+        if incoming.len() <= free {
+            self.items.extend(incoming);
+            self.rescore();
+            return;
         }
+
+        // Everything past the free slots competes, best first, so an
+        // oversized mixed batch spends the evictions it wins on its own
+        // highest-ranked members; arrival order breaks ties.
+        let mut contenders: Vec<usize> = (free..incoming.len()).collect();
+        contenders.sort_by(|&a, &b| {
+            incoming[b]
+                .priority
+                .cmp(&incoming[a].priority)
+                .then_with(|| a.cmp(&b))
+        });
+        // Incumbents offered up worst first: lowest priority, and within a
+        // priority the latest arrival, which is the one that has been on
+        // screen for the least time.
+        let mut offered: Vec<usize> = (0..self.items.len()).collect();
+        let items = &self.items;
+        offered.sort_by(|&a, &b| {
+            items[a]
+                .priority
+                .cmp(&items[b].priority)
+                .then_with(|| b.cmp(&a))
+        });
+
+        let mut evicted = vec![false; self.items.len()];
+        let mut admitted = vec![false; incoming.len()];
+        admitted[..free].fill(true);
+        let mut lost: Vec<Option<String>> = Vec::new();
+        let mut next = 0;
+        for contender in contenders {
+            match offered.get(next) {
+                Some(&incumbent)
+                    if self.items[incumbent].priority < incoming[contender].priority =>
+                {
+                    evicted[incumbent] = true;
+                    lost.push(self.items[incumbent].source.clone());
+                    next += 1;
+                    admitted[contender] = true;
+                }
+                // `offered` runs worst-first, so once the best incumbent
+                // still standing outranks this contender it outranks every
+                // later (lower-priority) one too.
+                _ => lost.push(incoming[contender].source.clone()),
+            }
+        }
+
+        let mut index = 0;
+        self.items.retain(|_| {
+            let keep = !evicted[index];
+            index += 1;
+            keep
+        });
+        for (i, candidate) in incoming.into_iter().enumerate() {
+            if admitted[i] {
+                self.items.push(candidate);
+            }
+        }
+        self.clipped.extend(lost);
         self.rescore();
     }
 
     /// Replace `source`'s previous batch with `batch` and re-rank — the
     /// CP-9 `isIncomplete` re-query path, where appending would duplicate
     /// every re-served candidate. Candidates from other sources keep their
-    /// positions relative to each other; the cap check runs as on any push.
+    /// positions relative to each other; the admission rule runs as on any
+    /// push, over slots this source's own outgoing batch has just freed.
     pub fn replace_batch(&mut self, source: &str, batch: impl IntoIterator<Item = Candidate>) {
         self.items
             .retain(|candidate| candidate.source.as_deref() != Some(source));
+        self.clipped.retain(|lost| lost.as_deref() != Some(source));
         self.push_batch(batch);
+    }
+
+    /// Record that `source` lost candidates it would otherwise have served,
+    /// somewhere the store cannot see it — a source that bounded its own
+    /// scan, or a response truncated before conversion. Reads back through
+    /// [`CandidateStore::clipped`] like any admission loss, and is retracted
+    /// by that source's next `replace_batch`.
+    pub fn mark_clipped(&mut self, source: Option<&str>) {
+        self.clipped.insert(source.map(str::to_owned));
     }
 
     /// Re-rank against `query` — the sweep's per-keystroke call. Prefixes
@@ -235,10 +324,13 @@ impl CandidateStore {
         self.items.get(item)
     }
 
-    /// Whether any batch was clipped at [`CANDIDATE_CAP`] (§9: the panel
-    /// footer reports it — a silently partial menu would be a lie, S-6).
+    /// Whether any source's current contribution is short of what it
+    /// offered (§9: the panel footer reports it — a silently partial menu
+    /// would be a lie, S-6). Truthful in both directions: a source whose
+    /// re-served batch fits withdraws its own claim, so a menu that stops
+    /// being partial stops saying it is.
     pub fn clipped(&self) -> bool {
-        self.clipped
+        !self.clipped.is_empty()
     }
 
     /// Total stored candidates (not the matched count — that is
@@ -463,6 +555,126 @@ mod tests {
         assert_eq!(store.total(), CANDIDATE_CAP);
         store.set_query("word");
         assert_eq!(store.ranked().len(), CANDIDATE_CAP);
+    }
+
+    fn sourced(label: &str, source: &str, priority: i64) -> Candidate {
+        Candidate {
+            label: label.to_owned(),
+            source: Some(source.to_owned()),
+            priority,
+            ..Candidate::default()
+        }
+    }
+
+    #[test]
+    fn a_high_priority_batch_evicts_low_priority_incumbents_at_the_cap() {
+        let mut store = CandidateStore::new();
+        // The review's repro: the synchronous word source fills the store
+        // before the parked lsp gather comes home.
+        store.push_batch(
+            (0..CANDIDATE_CAP).map(|i| sourced(&format!("word_{i:05}"), "buffer-word", 0)),
+        );
+        store.replace_batch("lsp", [sourced("wanted_completion", "lsp", 5)]);
+        store.set_query("wanted");
+        assert_eq!(ranked_labels(&store), ["wanted_completion"]);
+        assert_eq!(store.total(), CANDIDATE_CAP);
+        assert!(store.clipped());
+    }
+
+    #[test]
+    fn equal_priority_arrivals_cannot_displace_incumbents() {
+        let mut store = CandidateStore::new();
+        store.push_batch((0..CANDIDATE_CAP).map(|i| sourced(&format!("first_{i:05}"), "a", 3)));
+        store.push_batch([sourced("second", "b", 3)]);
+        store.set_query("second");
+        assert!(store.ranked().is_empty());
+        assert!(store.clipped());
+    }
+
+    #[test]
+    fn eviction_drops_the_lowest_priority_incumbents_first() {
+        let mut store = CandidateStore::new();
+        // Half the store at priority 3, half at 0, interleaved so the
+        // choice cannot come out right by position.
+        store.push_batch((0..CANDIDATE_CAP).map(|i| {
+            let (source, priority) = if i.is_multiple_of(2) {
+                ("mid", 3)
+            } else {
+                ("low", 0)
+            };
+            sourced(&format!("word_{i:05}"), source, priority)
+        }));
+        store.push_batch((0..4).map(|i| sourced(&format!("top_{i}"), "top", 5)));
+        assert_eq!(store.total(), CANDIDATE_CAP);
+        let survivors = |source: &str| {
+            store
+                .items
+                .iter()
+                .filter(|c| c.source.as_deref() == Some(source))
+                .count()
+        };
+        assert_eq!(survivors("top"), 4);
+        assert_eq!(survivors("mid"), CANDIDATE_CAP / 2);
+        assert_eq!(survivors("low"), CANDIDATE_CAP / 2 - 4);
+    }
+
+    #[test]
+    fn a_partial_high_priority_batch_takes_only_what_it_outranks() {
+        let mut store = CandidateStore::new();
+        // A full store holding two candidates the batch outranks and a
+        // wall of peers it does not.
+        store.push_batch(
+            (0..CANDIDATE_CAP - 2).map(|i| sourced(&format!("peer_{i:05}"), "peer", 5)),
+        );
+        store.push_batch([sourced("low_a", "low", 0), sourced("low_b", "low", 0)]);
+        // Three want in and only two slots can be bought: the batch enters
+        // as far as it outranks and no further.
+        store.push_batch([
+            sourced("new_a", "new", 5),
+            sourced("new_b", "new", 5),
+            sourced("new_c", "new", 5),
+        ]);
+        assert_eq!(store.total(), CANDIDATE_CAP);
+        store.set_query("new_");
+        assert_eq!(ranked_labels(&store), ["new_a", "new_b"]);
+        store.set_query("low_");
+        assert!(store.ranked().is_empty());
+        assert!(store.clipped());
+    }
+
+    #[test]
+    fn replace_batch_frees_its_own_slots_before_readmitting() {
+        let mut store = CandidateStore::new();
+        store.push_batch((0..CANDIDATE_CAP).map(|i| sourced(&format!("old_{i:05}"), "lsp", 5)));
+        assert!(!store.clipped());
+        // A re-query at the same size fits exactly: the outgoing batch's
+        // slots are this batch's to take, and nothing is evicted or
+        // refused on the way.
+        store.replace_batch(
+            "lsp",
+            (0..CANDIDATE_CAP).map(|i| sourced(&format!("new_{i:05}"), "lsp", 5)),
+        );
+        assert_eq!(store.total(), CANDIDATE_CAP);
+        assert!(!store.clipped());
+        store.set_query("old_");
+        assert!(store.ranked().is_empty());
+    }
+
+    #[test]
+    fn clipped_reports_the_current_truth() {
+        let mut store = CandidateStore::new();
+        store
+            .push_batch((0..CANDIDATE_CAP + 5).map(|i| sourced(&format!("word_{i:05}"), "lsp", 0)));
+        assert!(store.clipped());
+        // The isIncomplete re-query serves a batch that fits: the menu is
+        // whole again and must stop claiming otherwise.
+        store.replace_batch("lsp", [sourced("narrowed", "lsp", 0)]);
+        assert!(!store.clipped());
+        // A clip a source reports for itself reads back the same way.
+        store.mark_clipped(Some("lsp"));
+        assert!(store.clipped());
+        store.replace_batch("lsp", [sourced("narrowed", "lsp", 0)]);
+        assert!(!store.clipped());
     }
 
     #[test]
