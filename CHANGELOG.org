@@ -10,6 +10,36 @@ extension lists the break in a *Breaking* subsection here — if it
 isn't listed, it shouldn't have broken, and that's a bug.
 
 * [Unreleased]
+Phase 8 (completion) and Phase 9 (LSP) land: a language server client
+and a completion framework, both built on the existing two-domain
+async model and yield-effect vocabulary — a slow server or a slow
+source never blocks a keystroke.
+
+** LSP
+- Server lifecycle: =iota.lsp.register=/=ensure=, spawn,
+  initialize/shutdown/crash, capability storage, debounced full-text
+  document sync, a =buffer-save= hook feeding =didSave=,
+  =:lsp-status=.
+- Diagnostics as mark-backed engine state: paint, theme groups,
+  counts, =]d=/=[d= navigation and echo, a results-buffer list.
+- Read-only requests, parked so they never block typing: hover,
+  goto-definition (including cross-file), references, signature help.
+- Mutating requests: buffer-wide formatting, rename (all-or-nothing
+  multi-buffer apply, including unopened files), code actions with a
+  numbered pick.
+- Workspace symbols.
+
+** Completion
+- A completion framework: per-view sessions anchored by a mark, an
+  anchored panel rendered by the TUI and debug client, a
+  =nucleo-matcher=-backed candidate store with ranking and
+  match-position highlighting.
+- Four sources: buffer-word, path, command, and LSP (park-aware,
+  =isIncomplete= re-query, resolve-at-accept with auto-import).
+- Both completion sites: mid-buffer and the command line.
+- Multi-cursor accept per the existing cursor policy; base keybindings
+  for triggering, cycling, and accepting.
+
 * [0.1.0] — unreleased (first public alpha)
 The initial release: a usable client/server terminal editor for brave
 early adopters. Syntax highlighting, structural navigation, and search

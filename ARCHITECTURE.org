@@ -42,8 +42,8 @@ slow.
 └─────────────────────────────────────────────────────────────────┘
 #+end_example
 
-(The diagram is the architecture's full intended shape — LSP and file
-watching are later phases, not yet built. See Status below.)
+(The diagram is the architecture's full intended shape — file watching
+is the one box not yet built. See Status below.)
 
 The client/server split is structural, not a feature flag. Clients send
 raw input events; all semantic meaning — what a keystroke does, what a
@@ -52,7 +52,11 @@ a real client of the same protocol any other client would use, and a
 deliberately crude line-oriented debug client is kept alive as the
 scriptable protocol harness. The protocol is *frozen at 1.0-beta*: a
 golden-message corpus in CI turns any accidental wire change into a
-test failure.
+test failure. The freeze is a discipline, not a promise that nothing
+moves — the wire is at version 2.1, having taken one breaking major
+bump and one additive minor bump since the freeze, each deliberate and
+golden-pinned under the beta interoperability waiver. That is a
+separate axis from editor release maturity, which is alpha.
 
 Client crates never link the core. =iota-client=, =iota-tui=, and
 =iota-debug-client= depend only on =iota-protocol= and =iota-client=,
@@ -124,7 +128,11 @@ is Lua; query execution is Rust. Design: =docs/treesitter.org=.
 | =iota-project-plan.org=             | Phase history and current status, decision ledgers                             |
 
 * Status
-Phases 1–7 are complete: the editor is a daily-drivable terminal
+Phases 1–9 are complete: the editor is a daily-drivable terminal
 editor with syntax highlighting, structural navigation, search, splits,
-and the vim/cua packages, at alpha quality. LSP and completion are the
-next major phases. =KNOWN-ISSUES.org= lists the gaps shipped knowingly.
+the vim/cua packages, LSP (diagnostics, goto/references, hover,
+signature help, rename, code actions, formatting, workspace symbols),
+and completion (buffer-word, path, command, and LSP sources, with a
+fuzzy panel at both the buffer and command-line sites) — all at alpha
+quality. The vim/emacs package parity and workspaces/sessions phases
+are next. =KNOWN-ISSUES.org= lists the gaps shipped knowingly.
