@@ -1090,3 +1090,86 @@ unfixed code first: =NotCharBoundary { offset: 9
 the walked caret, =fo!rformat xx= for the extra at the head, and
 =format yy= for the half-applied set. Workspace green, clippy clean,
 gates re-run (=measure_completion= and the churn test).
+
+*CS-7 (2026-09-08), part one.* Session ownership, store admission, and
+the LSP conversion cap, from the 2026-09-08 review; no wire change,
+corpus untouched, the panel footer still the single =(clipped)= row.
+The Lua surface gains only additions: a =view-closed= hook
+(docs/hooks-modes-settings.org), =iota.completion.__session_ended=, an
+=opts.clipped= flag on =__install=, and =ctx.alive()= on the source
+veneer. Three defects, two of them the same mistake in different
+places — state whose lifetime nobody owned.
+
+- *A session's Lua state had no owner.* =metas[view:id()]= was written
+  at =start_session= and removed nowhere, because the engine owns a
+  session's lifetime and most deaths never reach Lua: the sweep's CP-3
+  verdict, the supersession inside =__open=, the C-g clear. Each left a
+  ctx, a commandline =replace= closure and a stash table on a view id
+  that is never reused. The engine now calls
+  =iota.completion.__session_ended= from every one of those seams,
+  error-isolated and outside every =app_data= borrow. The supersession
+  notification fires /inside/ =__open=, which is what keeps the
+  ordering honest — the successor's meta is written when =__open=
+  returns, so the notification can only clear the predecessor's.
+- *Views were destroyed with no notification to any layer.*
+  =completion::forget_view= drops the session (through =close=, so the
+  policy layer hears it), the panel epoch and the auto-trigger rows,
+  and fires =view-closed= for everyone else; the server calls it from
+  both =Editor::close_view= sites once the editor borrow has dropped.
+  =runtime/core/commandline.lua= is the first subscriber. A destroyed
+  view with an open session was also leaking its anchor mark, which
+  =close_view= knows nothing about.
+- *Store admission ignored source priority.* =push_batch= admitted in
+  arrival order and clipped at =CANDIDATE_CAP=, so the buffer-word
+  source could fill the store synchronously and the parked LSP batch —
+  the one the user was waiting for — was refused entirely, its
+  =replace_batch= finding nothing of its own to retract. Admission now
+  follows priority (§9's rewritten cap-overflow bullet is the rule).
+  §9 had promised "highest-rank-first within =CANDIDATE_CAP=", which
+  was never built and is not buildable at that seam: candidates are not
+  scored until the prefix they will be filtered against is known, and a
+  batch arrives before its successors do. Priority is the only ordering
+  available at admission time, and it is the one that matters.
+- *An unbounded completion response was converted whole.* A server may
+  answer with any number of items; =completion_rows= built a Lua table,
+  validated a =textEdit= range and converted eager extras for every one
+  of them before the store clipped, on the interactive thread.
+  =take_response= truncates to =CANDIDATE_CAP= first — a suffix cut,
+  with the stash holding the truncated vector because =data_item= is a
+  position in it — and passes the loss through the batch table so the
+  footer stays honest.
+- *A dead session's response was converted anyway.* The park is where a
+  session most often dies, and the conversion ran before anything asked
+  whether it had. The source veneer grew =ctx.alive()=; =lsp_complete=
+  asks right after its yield and, when the answer is no, drops the
+  pending entry (=$/cancelRequest= if the answer has not landed,
+  discard if it has) and returns =cancelled= without calling =__take=.
+
+Deviations, discoveries, and named gaps:
+- *=clipped= had to become per-source to stay true.* A single bool was
+  set on the first refusal and never reset, so a menu that was whole
+  again still said it was partial — and with eviction in play the flag
+  had to name /whose/ candidates went, since =replace_batch= must
+  retract only its own source's claim. It is now a set of source names,
+  =clipped()= reads "is it non-empty", and =mark_clipped(source)= is the
+  seam for a loss the store cannot see (a truncated response, a source
+  that bounded its own scan).
+- *Equal priority is a stalemate the incumbent wins.* A later batch at
+  the same rank has no claim on slots already spent, and letting it
+  evict would make the store churn on ties between two sources
+  registered at the same priority.
+- *=start_session= had a latent leak at the same seam.* =consult=
+  stages a parked source's effect — an LSP request is on the wire —
+  before =__open= runs, so a failed open dropped half-run coroutines
+  whose tokens survived until a C-g sweep. The gathers are spawned
+  whether or not the open succeeded; a meta with no =gen= is detached,
+  and every install it reaches is refused at the liveness gate, which
+  discards the stash.
+- *=__session_ended= clears the meta entry and nothing else.* The
+  accept path reads =data_batch= out of =__accept_info= /before/
+  =__close= and consumes it in the resolve tail /after/, so discarding
+  stash tokens on session end would pull the stash out from under an
+  accept in flight. The engine's FIFO evictor bounds them already.
+- *Named follow-ups.* =search_jobs= and =project_search= keep per-view
+  tables of the same shape and are not pruned by =view-closed= yet; the
+  hook is the place to do it.

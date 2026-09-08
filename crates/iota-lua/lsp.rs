@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use iota_core::buffer::{Buffer, BufferId};
+use iota_core::completion::CANDIDATE_CAP;
 use iota_core::edit::EditOp;
 use iota_core::editor::Editor;
 use iota_core::textstore::TextStore;
@@ -241,6 +242,16 @@ struct CompletionBatch {
 /// one batch per source, so this bound only sheds batches of already-dead
 /// sessions that no discard reached.
 const MAX_COMPLETION_BATCHES: usize = 8;
+
+/// The batch-level facts of one completion response, beside its items:
+/// the server's `isIncomplete` (CP-9, which arms the re-query consult) and
+/// whether items were dropped off the end before conversion, which the
+/// policy layer forwards to the store so the panel footer stays honest.
+#[derive(Clone, Copy)]
+struct BatchFlags {
+    incomplete: bool,
+    clipped: bool,
+}
 
 /// One `TextEdit` as it came off the wire: range in the negotiated
 /// encoding, converted to byte offsets only at apply time, against the
@@ -1316,7 +1327,7 @@ fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
             // `CompletionItem[] | CompletionList | null`. An empty batch
             // still crosses when `isIncomplete` is set — installing it
             // clears the source's stale batch and arms the re-query (CP-9).
-            let (incomplete, items): (bool, Vec<Value>) = match &result {
+            let (incomplete, mut items): (bool, Vec<Value>) = match &result {
                 Value::Array(items) => (false, items.clone()),
                 Value::Object(_) => (
                     result["isIncomplete"].as_bool().unwrap_or(false),
@@ -1333,13 +1344,28 @@ fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
             let Some(snapshot) = pending.completion else {
                 return mlua::Value::Nil.into_lua_multi(lua);
             };
+            // A server under no obligation to bound its answer can send
+            // tens of thousands of items, and the row build is the
+            // expensive half of this segment — a Lua table, a range
+            // validation and an eager-extras conversion each. The store
+            // will not hold more than `CANDIDATE_CAP` of them anyway, so
+            // the surplus is converted only to be thrown away. Truncating
+            // is a *suffix* cut and the stash keeps the truncated vector,
+            // because `data_item` is an index into it.
+            let clipped = items.len() > CANDIDATE_CAP;
+            if clipped {
+                items.truncate(CANDIDATE_CAP);
+            }
             completion_rows(
                 lua,
                 pending.instance,
                 pending.buffer,
                 pending.utf16,
                 snapshot,
-                incomplete,
+                BatchFlags {
+                    incomplete,
+                    clipped,
+                },
                 items,
             )
         }
@@ -1481,14 +1507,15 @@ fn eager_extras(
 /// accept's finish. `replace_before` / `replace_after` are the byte
 /// distances the server's `textEdit` reaches either side of the session's
 /// own span — both resolved in the request snapshot, which is the only
-/// text those positions ever referred to.
+/// text those positions ever referred to. The [`BatchFlags`] ride the batch
+/// table beside the rows.
 fn completion_rows(
     lua: &Lua,
     instance: u64,
     buffer_id: Option<BufferId>,
     utf16: bool,
     snapshot: CompletionSnapshot,
-    incomplete: bool,
+    flags: BatchFlags,
     items: Vec<Value>,
 ) -> mlua::Result<mlua::MultiValue> {
     let batch_token = {
@@ -1599,7 +1626,10 @@ fn completion_rows(
     }
     let table = lua.create_table()?;
     table.set("batch", batch_token)?;
-    table.set("incomplete", incomplete)?;
+    table.set("incomplete", flags.incomplete)?;
+    if flags.clipped {
+        table.set("clipped", true)?;
+    }
     table.set("items", rows)?;
     table.into_lua_multi(lua)
 }
@@ -6167,17 +6197,17 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
     }
 
     /// Narrow the session to the lsp source plus a synchronous priority-0
-    /// source that serves `count` "sequence…" words — the CS-7 admission
-    /// repro: a cheap local source fills the store before the ranked source
-    /// it was gathered alongside can come home.
-    fn flood_and_lsp_sources(runtime: &LuaRuntime, count: usize) {
+    /// source that serves `count` words built from `stem` — the CS-7
+    /// admission repro: a cheap local source fills the store before the
+    /// ranked source it was gathered alongside can come home.
+    fn flood_and_lsp_sources(runtime: &LuaRuntime, stem: &str, count: usize) {
         lsp_only_sources(runtime);
         runtime
             .exec(&format!(
                 r#"
                 local flood = {{}}
                 for i = 1, {count} do
-                  flood[i] = string.format("sequence%05d", i)
+                  flood[i] = string.format("{stem}%05d", i)
                 end
                 iota.completion.register{{
                   name = "flood",
@@ -6195,7 +6225,7 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
         seed_prefix(&runtime, id);
-        flood_and_lsp_sources(&runtime, CANDIDATE_CAP);
+        flood_and_lsp_sources(&runtime, "sequence", CANDIDATE_CAP);
         let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
         let total: usize = runtime
             .lua()
@@ -6237,6 +6267,158 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
             labels.iter().any(|l| l.contains("seated_completion")),
             "{labels:?}"
         );
+    }
+
+    /// The store's candidate count for `v1`'s session.
+    fn store_total(runtime: &LuaRuntime) -> usize {
+        runtime
+            .lua()
+            .load("return iota.completion.__total(v1)")
+            .eval()
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_oversized_completion_response_is_capped_before_conversion() {
+        use iota_core::completion::CANDIDATE_CAP;
+
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        seed_prefix(&runtime, id);
+        lsp_only_sources(&runtime);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        // A server under no obligation to bound its answer.
+        let items: Vec<Value> = (0..CANDIDATE_CAP + 100)
+            .map(|i| json!({ "label": format!("se{i:06}") }))
+            .collect();
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(Value::Array(items)),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        assert_eq!(store_total(&runtime), CANDIDATE_CAP);
+        let labels = panel_labels(&runtime, "v1");
+        assert_eq!(
+            labels.last().map(String::as_str),
+            Some("(clipped)"),
+            "{labels:?}"
+        );
+        let lua = runtime.lua();
+        let state = lua.app_data_ref::<LspState>().unwrap();
+        let batch = state.completion_batches.values().next().unwrap();
+        // The surplus never became rows, and the stash holds exactly the
+        // vector the rows index into — a prefix of the response, because
+        // `data_item` is a position in it.
+        assert_eq!(batch.items.len(), CANDIDATE_CAP);
+        assert_eq!(batch.items[0]["label"], "se000000");
+        assert_eq!(
+            batch.items[CANDIDATE_CAP - 1]["label"],
+            format!("se{:06}", CANDIDATE_CAP - 1)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dead_session_never_converts_its_completion_response() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        seed_prefix(&runtime, id);
+        lsp_only_sources(&runtime);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        // The user gives up while the server thinks.
+        runtime.exec("iota.completion.dismiss(v1)").unwrap();
+        // `completion_rows` mints a batch token from this counter before it
+        // builds a single row, so it is the observable for "the response
+        // was normalized" — the stash itself is discarded either way, one
+        // seam further along, which is precisely the work being skipped.
+        let mint_before = {
+            let lua = runtime.lua();
+            let state = lua.app_data_ref::<LspState>().unwrap();
+            state.next_request
+        };
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([
+                { "label": "seated" }, { "label": "second" }, { "label": "select" }
+            ])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        runtime
+            .exec("assert(not iota.completion.active(v1))")
+            .unwrap();
+        assert!(panel_labels(&runtime, "v1").is_empty());
+        // Nothing was normalized: no rows, no batch token, and therefore
+        // no stash for the accept that is never coming.
+        let lua = runtime.lua();
+        let state = lua.app_data_ref::<LspState>().unwrap();
+        assert_eq!(state.next_request, mint_before);
+        assert!(state.completion_batches.is_empty());
+        assert!(state.pending.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_isincomplete_requery_does_not_starve_on_a_full_store() {
+        use iota_core::completion::CANDIDATE_CAP;
+
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        seed_prefix(&runtime, id);
+        // The flood words never match the prefix, so the panel shows the
+        // served items alone while the store stays full underneath.
+        flood_and_lsp_sources(&runtime, "sxxx", CANDIDATE_CAP);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        assert_eq!(store_total(&runtime), CANDIDATE_CAP);
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!({ "isIncomplete": true, "items": [{ "label": "seed_one" }] })),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        let labels = panel_labels(&runtime, "v1");
+        assert!(labels.iter().any(|l| l.contains("seed_one")), "{labels:?}");
+
+        // The re-query serves more than the batch it replaces, so the
+        // surplus has to be bought from the flood.
+        runtime.exec("v1:insert('e')").unwrap();
+        crate::completion::sweep(runtime.lua(), None);
+        dispatcher.drain_spawns(runtime.lua());
+        let rid2 = loop {
+            match recv_msg(&mut peer).await {
+                Message::Notification { method, .. } => {
+                    assert_eq!(method, "textDocument/didChange");
+                }
+                Message::Request { id, method, .. } => {
+                    assert_eq!(method, "textDocument/completion");
+                    break id;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        peer.send(Message::Response {
+            id: rid2,
+            result: Ok(json!({
+                "isIncomplete": false,
+                "items": [{ "label": "seen_two" }, { "label": "seen_three" }]
+            })),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        let labels = panel_labels(&runtime, "v1");
+        assert!(labels.iter().any(|l| l.contains("seen_two")), "{labels:?}");
+        assert!(
+            labels.iter().any(|l| l.contains("seen_three")),
+            "{labels:?}"
+        );
+        assert!(!labels.iter().any(|l| l.contains("seed_one")), "{labels:?}");
+        assert_eq!(store_total(&runtime), CANDIDATE_CAP);
     }
 
     /// One `additionalTextEdits` entry in wire shape.

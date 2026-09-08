@@ -186,9 +186,16 @@ local function consult(ctx, meta, specs)
     end
     if site_ok and lang_ok then
       -- Each source sees the shared ctx through its own veneer so `track`
-      -- can attribute an in-flight request token to the right source.
+      -- can attribute an in-flight request token to the right source, and
+      -- `alive` lets a parked source ask whether the session it is
+      -- gathering for still wants an answer — the check to make before
+      -- paying to normalize one (a dead session drops the batch anyway,
+      -- one seam further along).
       local sctx = setmetatable({
         track = function(token) meta.inflight[spec.name] = token end,
+        alive = function()
+          return ctx.view ~= nil and metas[ctx.view:id()] == meta and meta.gen ~= nil
+        end,
       }, { __index = ctx })
       local co = coroutine.create(spec.complete)
       local ok, a, b = coroutine.resume(co, sctx)
@@ -237,6 +244,7 @@ local function install_batch(view, meta, spec, result, seq)
     source = spec.name,
     replace = true,
     incomplete = next(meta.incomplete) ~= nil,
+    clipped = result.clipped,
   })
   if total == nil then
     -- Superseded at the engine seam: the session died or was replaced.

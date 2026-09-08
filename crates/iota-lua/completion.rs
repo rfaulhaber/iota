@@ -973,7 +973,8 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
     // the point of the mark-anchored design). Returns the store's total
     // candidate count, or nil when superseded. `opts.replace` swaps the
     // source's previous batch (the isIncomplete re-query); `opts.incomplete`
-    // arms the re-query-on-prefix-change consult (CP-9).
+    // arms the re-query-on-prefix-change consult (CP-9); `opts.clipped`
+    // says the source is serving less than it had (§9's footer).
     completion.set(
         "__install",
         lua.create_function(
@@ -992,13 +993,14 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                         candidates.push(candidate);
                     }
                 }
-                let (source, incomplete, replace) = match &opts {
+                let (source, incomplete, replace, clipped) = match &opts {
                     Some(opts) => (
                         opts.get::<Option<String>>("source")?,
                         opts.get::<Option<bool>>("incomplete")?.unwrap_or(false),
                         opts.get::<Option<bool>>("replace")?.unwrap_or(false),
+                        opts.get::<Option<bool>>("clipped")?.unwrap_or(false),
                     ),
-                    None => (None, false, false),
+                    None => (None, false, false, false),
                 };
                 Ok(with_state(lua, |state| {
                     let session = state.sessions.get_mut(&view_id)?;
@@ -1009,6 +1011,14 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                     match (&source, replace) {
                         (Some(source), true) => session.store.replace_batch(source, candidates),
                         _ => session.store.push_batch(candidates),
+                    }
+                    if clipped {
+                        // The source lost candidates before the engine saw
+                        // them — a response truncated ahead of conversion,
+                        // a scan that bounded itself. Marked after the
+                        // install, since a replace retracts the source's
+                        // previous claim on the way in.
+                        session.store.mark_clipped(source.as_deref());
                     }
                     session.incomplete = incomplete;
                     let total = session.store.total();
