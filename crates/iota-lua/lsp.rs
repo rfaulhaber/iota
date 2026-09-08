@@ -6243,8 +6243,8 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         resolve_parked(&runtime, &mut dispatcher).await;
 
         // The store was full of priority-0 words when the priority-5 batch
-        // landed; arrival order used to decide admission, so the item the
-        // user was waiting for never entered.
+        // landed: admission by arrival alone refuses the one item the user
+        // is actually waiting for.
         let total: usize = runtime
             .lua()
             .load("return iota.completion.__total(v1)")
