@@ -79,12 +79,191 @@ catalog* + protocol test suite.
   demotion machinery, =ModeChanged=/=CursorStyle=/=LayoutUpdate= emission,
   client-side handlers + protocol test suite and golden-corpus expansion.
 
+- *F-6* :: Non-blocking socket sends: a per-connection writer thread with a
+  bounded outbound queue, so a client that stops reading is *evicted* instead
+  of freezing the server's single Lua thread. Closes the AL-1 deferral.
+
 Multi-client (F-2) is the deep one: the Lua runtime is single-threaded (one Lua
 state on the main thread), so connections cannot be thread-per-client touching
 Lua. The intended model is *per-connection reader threads feeding one merged,
 connection-tagged inbound channel* that the single loop drains — an extension
 of F-1's reader-thread transport. F-1 deliberately lands the transport first so
 F-2 is "add an accept loop + a connection tag," not a rewrite.
+
+* Slice F-6: non-blocking socket sends
+The daemon's single Lua thread must never be held hostage by one client's
+kernel socket buffer. Today it can be: =SocketEnd::write_frame= locks a
+=Mutex<SendHalf>= and does a *blocking* =write_all= + =flush= on the caller's
+thread, and the caller is =ServeLoop::run_inner= — the one thread that owns
+Lua, the editor, the keymap ambiguity timeout and the AL1-2 wake doorbell.
+Measured on this host, a Unix stream socket absorbs *176 KiB* (180 224 bytes,
+=SO_SNDBUF= 212 992) before the writer blocks. So one client that stops
+reading — =SIGSTOP=, =C-z=, a terminal emulator wedged on a paused
+scrollback, a debugger stop — freezes *every other session*, every pending
+keychord timeout, every resumed command, and every background install. This
+slice makes sends non-blocking and turns a stalled peer into an ordinary
+disconnect. It closes the deferral named twice in =docs/async-loop.org=
+(§5 "async transports / non-blocking socket sends" and the AL-1 gap list) and
+retires "bounded-channel backpressure" from F-1's deferred list.
+
+** Decisions
+- *P4-29 (a per-connection writer thread; the send half leaves the caller).*
+  =SocketEnd= gains a =crossbeam_channel::bounded::<Vec<u8>>(QUEUE_FRAMES)=
+  feeding a *writer thread* that owns the =SendHalf= — the =Mutex<SendHalf>=
+  disappears, because exactly one thread ever touches it. The writer pops a
+  frame, does one =write_all= of the whole frame (length prefix and payload
+  are concatenated by the caller, so framing stays atomic without a lock),
+  =flush=es, and decrements a shared =queued_bytes: AtomicUsize=. On any I/O
+  error it sets =dead: AtomicBool=, =shutdown(2)=s the fd (Unix) so the
+  reader EOFs and the connection reports =Disconnected= through the *existing*
+  path, and exits. Both ends of a connection share the type — the server's
+  =accept= path and the client's =connect= path get the same treatment, which
+  is what keeps a wedged /server/ from blocking a client's input thread too.
+
+- *P4-30 (admission is the backpressure; the queue depth is the grace).*
+  =write_frame= still runs on the caller's thread up to the byte level: it
+  =encode=s (so an encode failure is still a synchronous =Disconnected=) and
+  builds the exact frame, which gives exact byte accounting. Then it admits:
+  =dead= ⇒ =Err(Disconnected)=; otherwise the frame is admitted iff the queue
+  is *empty* or =queued_bytes + frame ≤ QUEUE_BYTES=. The empty-queue
+  exception exists so a single frame larger than the whole budget — a
+  snapshot of a pathological long line — is still deliverable rather than
+  permanently unsendable. A rejected frame, or a =try_send= that finds the
+  channel full, *evicts*: mark =dead=, =shutdown(2)= the fd, return
+  =Err(Disconnected)=. There is **no grace wait** — waiting is exactly the
+  thing this slice removes; the queue depth /is/ the grace.
+
+  =QUEUE_FRAMES = 1024= and =QUEUE_BYTES = 8 MiB=, documented beside
+  =MAX_FRAME=. Derivation: the kernel already buffers 176 KiB, so the queue is
+  the deliberate slack on top of it — ~47× the kernel buffer, comfortably more
+  than the burst a resize/resync storm or a syntax-install repaint produces,
+  and small enough that a stalled client is evicted in well under a second of
+  ordinary editing rather than growing the daemon's RSS without bound.
+
+- *P4-31 (the slow-client policy is eviction, and the server needs no new
+  code path).* Individual messages are *never dropped*. The FIFO carries
+  ordering obligations — =ViewInfo= before a render (G5-3), =StyleTable=
+  before the spans that reference it (HL-4), =PanelUpdate= before a render
+  (CP-1) — and =conn.last_render= is updated *before* the final send, so a
+  dropped message desynchronizes the delta chain and hangs a lockstep client.
+  The only coherent policy at the queue boundary is therefore to drop the
+  *connection*. That costs the server nothing new: every one of its 30+ send
+  sites already treats =Err(Disconnected)= as "collect the id, call
+  =remove_session=", the same teardown the reader thread's EOF path reaches
+  (owed =pending_requests= resolved with =nil=, orphan views closed,
+  idempotent). An evicted client's user reconnects; =Hello= on a fresh
+  connection is a full resync, which is the recovery story F-4 already pinned.
+
+- *P4-32 (bounded flush window on drop).* =Drop= closes the frame channel so
+  the writer drains and exits. If the connection is not already =dead=, it
+  then waits a *bounded* window (a =bounded(1)= ack the writer sends once it
+  has drained cleanly, =recv_timeout= ≈ 500 ms) — otherwise a final
+  =Shutdown= notification or last render queued microseconds before teardown
+  would be truncated by the =shutdown(2)= that follows. Then the existing
+  P4-18 sequence: =shutdown(fd, SHUT_RDWR)= — which also unblocks a writer
+  parked in =write_all= against a stalled peer, so the join is bounded — then
+  join writer, join reader. A dead connection skips the wait entirely, so
+  tearing an evicted client down is prompt. Non-Unix has no way to interrupt
+  the blocked =write_all=, so the writer is *detached* exactly as the reader
+  already is (the documented P4-18 non-Unix gap, now covering both threads).
+
+- *The in-process transport stays unbounded, deliberately.* =in_process()= is
+  a =crossbeam= unbounded pair: =send= never blocks, so it cannot freeze the
+  loop, and both ends live in one process — a "peer that stops reading" is
+  the /same process/ failing to drain its own channel, which no eviction
+  policy could rescue. Bounding it would buy nothing and would break the
+  walking skeleton's lockstep. =ServerTransport::evicted()= answers =false=
+  for it.
+
+** Where code lives
+=iota-protocol/socket.rs=: the writer thread, the shared =WriterState=
+(=queued_bytes= / =dead= / =evicted= / the connection's descriptor), the
+=QUEUE_FRAMES= and =QUEUE_BYTES= constants beside =MAX_FRAME=, the rewritten
+=write_frame=, and the P4-32 =Drop=. =iota-protocol/transport.rs=: =ServerTransport::evicted()=,
+matching =false= on the in-process arm. =iota-server/lib.rs=: one
+=log::warn!= at =remove_session=, so an eviction is distinguishable in the log
+from a client that hung up — =iota-protocol= has no =log= dependency and
+gains none, so the telemetry surfaces as a flag the server reads. No wire
+change, no version bump, the golden corpus untouched; no new crates.
+
+** Tests
+Protocol (=socket.rs=, Unix-gated where the mechanism is): a stalled peer
+never blocks a send (every send returns inside a generous deadline and one
+eventually returns =Err(Disconnected)= — this *hangs* on the unfixed code);
+queued bytes stay bounded under a flood (a test accessor); 500 frames arrive
+in order over a real pair (runs everywhere, including the Windows check);
+dropping an end flushes what is queued to a healthy reader; dropping with a
+stalled peer returns promptly instead of joining a parked writer. Server
+(=lib.rs=, real socket daemon): =a_stalled_client_does_not_block_the_others=
+— client A connects normally, client B is a raw =UnixStream= that hand-frames
+its =Hello= and never reads; A floods the shared buffer and must keep
+receiving renders on a deadline — and
+=an_evicted_client_is_torn_down_like_any_disconnect= — after the flood A still
+edits, B's stream yields its buffered prefix then EOF, and =shutdown= joins
+cleanly. Live smoke: two debug clients on one daemon, =SIGSTOP= one, type in
+the other, =SIGCONT= and observe the eviction.
+
+** As-built (2026-09-08)
+Shipped as designed. =SocketEnd= now holds a =bounded(QUEUE_FRAMES)= frame
+queue, a shared =WriterState= (=queued_bytes= / =dead= / =evicted= / the
+descriptor), and both =JoinHandle=s; the =Mutex<SendHalf>= is gone, so
+=parking_lot= is no longer used anywhere in =iota-protocol=. =write_frame=
+encodes, concatenates prefix and payload into one =Vec<u8>= (the writer emits
+each frame with a single =write_all=, so framing stays atomic without a lock),
+admits via one =fetch_update= on =queued_bytes=, and =try_send=s; a rejected
+frame or a full channel calls =evict=. =ServerTransport::evicted()= (=false=
+on the in-process arm) is read once, at =remove_session=, which logs the
+=log::warn!=. No wire change, no version bump, golden corpus untouched at 34
+pins.
+
+*Two discoveries.* (1) Moving the send half onto the writer thread invalidated
+P4-18's stashed =RawFd=: the reasoning there was "a split half is still alive,
+so the fd is open", but either thread may now drop its half early (peer EOF, a
+write error), so =shutdown(2)= could reach a descriptor the OS had recycled.
+The fd is now a private =try_clone_to_owned= duplicate owned by =WriterState=,
+with the original kept only as a fallback if duplicating fails — strictly
+safer than what F-4 shipped, and the reason a small =SocketFd= type exists.
+(2) A socket connection now costs *three* threads (reader, writer, and F-2's
+forwarder), extending the F-2 as-built note; collapsing reader and forwarder
+remains the same future optimization.
+
+Tests: 7 new (5 protocol, 2 server), 1107 passing / 5 ignored, clippy + fmt
+clean. The three stalled-peer protocol tests run their work on a *detached*
+thread behind a 30 s deadline: the regression they guard is an unbounded
+block, and a scoped join would hang the suite where failing it is the point.
+Confirmed against the unfixed code first — both server tests failed at flood
+round 5 ("the acting client stopped hearing back"), and restoring a blocking
+send made all three protocol deadline tests fail; removing the P4-32 flush
+window alone made =dropping_an_end_flushes_queued_frames= fail with a
+truncated stream.
+
+Live smoke (one daemon, two =--mode connect --debug= clients): with B
+=SIGSTOP=ped, A typed 60 × 16 KiB and its marker line rendered *within the
+same second* — pre-F-6 the loop wedged at ~176 KiB, five rounds in. The daemon
+logged =evicted client 0: it stopped reading and its outbound queue
+overflowed=, A kept editing afterwards, and =:cmd shutdown= exited the daemon
+and removed the socket file. =SIGCONT=ed, B did not notice until its next
+input — it drained its backlog, then printed =bye= and exited on the first
+line typed after the eviction, which is the no-reconnect client behaviour
+F-1 shipped rather than anything this slice changes.
+
+** Deferred
+- *Inbound queues stay unbounded.* The socket reader channel and the server's
+  merged event channel are both unbounded: a client that *floods* the server
+  faster than Lua drains grows the daemon. Symmetric to this slice and a
+  natural follow-up, but it needs a different policy — dropping input is not
+  eviction — and no observed pressure yet.
+- *Suspend-and-resync coalescing.* A client that stalls briefly (a =C-z= the
+  user undoes in a second) is evicted like a dead one. Collapsing a queued
+  backlog into a single fresh snapshot per view would let it survive; it needs
+  render state the transport does not have, so it belongs above
+  =iota-protocol=, not in it.
+- *Client auto-reconnect.* =run_connect= connects once; an evicted client's
+  user reruns it. =Hello= already makes a fresh connection a full resync, so
+  this is client-side ergonomics.
+- Windows: the writer is detached on drop exactly as the reader is, and the
+  eviction tests are =#[cfg(unix)]= — the same open named-pipe-teardown item
+  P4-18 recorded.
 
 * Slice F-5: completing the message catalog
 Every message DESIGN §6.2 promised now has a producer and a consumer. The deep
@@ -674,5 +853,5 @@ Multi-client accept loop + session multiplexing (F-2); shared/mirrored +
 per-client views (F-3); detach/reconnect + lifecycle incl. shutdown-on-drop
 (F-4); the remaining message catalog + protocol test suite / golden expansion
 (F-5). Also: auth, Windows named-pipe /testing/ (=interprocess= supports it;
-unexercised here), bounded-channel backpressure, and a socket-transport
-golden/round-trip fuzz.
+unexercised here), bounded-channel backpressure (/landed 2026-09-08, Slice
+F-6/), and a socket-transport golden/round-trip fuzz.

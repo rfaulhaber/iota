@@ -243,7 +243,9 @@ rides the same machinery and is deferred until it is observed to matter.
   =SocketEnd::write_frame= blocks the loop thread on a stalled client's
   socket buffer. Real, transport-specific, and orthogonal to the wake and
   attribution work; local trusted clients drain promptly. Deferred with
-  the remote-client non-goal (=CLAUDE.md=).
+  the remote-client non-goal (=CLAUDE.md=). /(Closed 2026-09-08 by Slice
+  F-6, =docs/protocol.org=: a per-connection writer thread behind a
+  bounded queue evicts a client that stops reading.)/
 - *Async save / file-IO yield effects.* Production =:w= still blocks on
   =fs_err::write= (the acknowledged view.rs stopgap), and =iota.load_buffer=
   still uses the mlua-async path flagged in D7. Fixing both means adding
@@ -347,7 +349,8 @@ Landed as designed, with these deviations and measurements:
 - File-IO yield effects (async atomic save, =load_buffer= migration) — the
   AL-2 candidate; =ViewHandle:save= still blocks the loop on =fs_err::write=.
 - Non-blocking socket sends (a stalled client's OS buffer can block the
-  loop thread; local trusted clients drain promptly).
+  loop thread; local trusted clients drain promptly) — /closed 2026-09-08,
+  Slice F-6 (=docs/protocol.org=)/.
 - Backgrounding the overflow full reparse (=Syntax::sync='s
   =SyntaxDrain::Overflowed= arm still parses inline; the machinery to move
   it now exists).

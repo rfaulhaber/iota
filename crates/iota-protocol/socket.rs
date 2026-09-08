@@ -9,24 +9,37 @@
 //! inbound frames into a crossbeam channel, so `recv`/`recv_deadline`/`try_recv`
 //! reduce to channel operations — identical to the in-process transport, and the
 //! keymap ambiguity timeout (`recv_deadline`) works over sockets for free
-//! (P4-2). Writes go straight to a locked send half.
+//! (P4-2).
 //!
-//! Dropping a [`SocketEnd`] tears down its reader thread instead of leaking it
-//! (P4-18): on Unix, `Drop` `shutdown(2)`s the fd shared by both split
-//! halves, which unblocks the reader's `read(2)` with EOF *and* signals the
-//! peer — whose own reader sees EOF and reports `Disconnected` to its
-//! consumers — then joins the now-bounded reader thread. Non-Unix targets
-//! keep the pre-P4-18 status quo: the reader thread cannot be interrupted, so
-//! it is simply detached rather than joined.
+//! Sends are symmetric and equally non-blocking (F-6): a **writer thread** owns
+//! the send half, and `send` encodes the frame on the caller's thread and hands
+//! it to a *bounded* queue. A peer that stops draining therefore cannot stall
+//! the caller — for the server that caller is the single Lua thread, so one
+//! suspended client would otherwise freeze every other session. Overflowing the
+//! queue **evicts** the connection (`Disconnected`); no individual message is
+//! ever dropped, because the stream carries ordering obligations a gap would
+//! corrupt (P4-30/31, `docs/protocol.org` Slice F-6).
+//!
+//! Dropping a [`SocketEnd`] tears down both threads instead of leaking them
+//! (P4-18, P4-32): `Drop` closes the outbound queue, waits a bounded window for
+//! a healthy peer to receive what is still queued, then on Unix `shutdown(2)`s
+//! the connection — which unblocks the reader's `read(2)` with EOF and any
+//! parked write *and* signals the peer, whose own reader sees EOF and reports
+//! `Disconnected` to its consumers — and joins both now-bounded threads.
+//! Non-Unix targets keep the pre-P4-18 status quo: neither thread can be
+//! interrupted, so both are detached rather than joined.
 
 use std::io::{self, Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, unbounded};
+use crossbeam_channel::{
+    Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError, bounded, unbounded,
+};
 use interprocess::local_socket::traits::{Listener as _, Stream as _};
 use interprocess::local_socket::{GenericFilePath, ListenerOptions, Stream, ToFsName};
-use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -38,21 +51,114 @@ use crate::transport::{ClientTransport, Disconnected, ServerTransport};
 /// corrupt or hostile peer cannot make us reserve gigabytes (P4-3).
 const MAX_FRAME: u32 = 64 * 1024 * 1024;
 
-/// One end of a framed socket connection: a locked send half for writes and a
-/// reader-thread-fed channel of decoded `In` messages for reads. The reader
-/// thread's `JoinHandle` is held so `Drop` can reap it (P4-18) instead of
-/// leaking it.
+/// Outbound queue depth in frames (P4-30). Together with [`QUEUE_BYTES`] this
+/// is the slack a peer may fall behind by before it is evicted; the frame count
+/// additionally caps a flood of tiny messages.
+pub const QUEUE_FRAMES: usize = 1024;
+
+/// Outbound queue depth in bytes (P4-30) — memory this end will hold for a peer
+/// that is not keeping up. Derived from what the kernel already buffers: a Unix
+/// stream socket absorbs ~176 KiB before the writer blocks (measured on Linux —
+/// 180 224 bytes, `SO_SNDBUF` 208 KiB), so 8 MiB is ~47× that: far more than a
+/// resize storm or a syntax-install repaint bursts, and small enough that a peer
+/// which has stopped reading is evicted within a second of ordinary editing
+/// instead of growing this process without bound.
+pub const QUEUE_BYTES: usize = 8 * 1024 * 1024;
+
+/// How long `Drop` waits for the writer to drain a *healthy* peer before the
+/// `shutdown(2)` that would truncate it (P4-32). Bounded, because a peer that
+/// stopped reading must not be able to delay teardown.
+const FLUSH_GRACE: Duration = Duration::from_millis(500);
+
+/// The connection's descriptor, kept as a private duplicate. `shutdown(2)` is
+/// the only way to interrupt a blocked `read(2)`/`write(2)` on the socket, and
+/// the split halves are owned by the reader and writer threads — either may
+/// drop its half early (peer EOF, a write error), so the original descriptor is
+/// not guaranteed to outlive this end and shutting it down could reach an fd
+/// the OS has since recycled.
+#[cfg(unix)]
+struct SocketFd {
+    owned: Option<std::os::unix::io::OwnedFd>,
+    /// Used only if duplicating the descriptor failed (fd exhaustion), which
+    /// leaves teardown with the weaker pre-F-6 guarantee.
+    fallback: std::os::unix::io::RawFd,
+}
+
+#[cfg(unix)]
+impl SocketFd {
+    /// Capture `stream`'s descriptor before `split()` consumes it — the split
+    /// halves expose none.
+    fn capture(stream: &Stream) -> Self {
+        use std::os::unix::io::{AsFd, AsRawFd};
+
+        let borrowed = match stream {
+            Stream::UdSocket(inner) => inner.as_fd(),
+        };
+        Self {
+            owned: borrowed.try_clone_to_owned().ok(),
+            fallback: borrowed.as_raw_fd(),
+        }
+    }
+
+    fn raw(&self) -> std::os::unix::io::RawFd {
+        use std::os::unix::io::AsRawFd;
+
+        self.owned
+            .as_ref()
+            .map_or(self.fallback, |fd| fd.as_raw_fd())
+    }
+}
+
+/// What a [`SocketEnd`] and its writer thread share: how many queued bytes are
+/// not yet on the socket, whether the connection has been declared dead, and
+/// the descriptor either side uses to break the other out of a blocking call.
+struct WriterState {
+    queued_bytes: AtomicUsize,
+    dead: AtomicBool,
+    /// Set when *this* end dropped the connection because the peer stopped
+    /// draining (P4-31), as opposed to the peer hanging up. `iota-protocol` has
+    /// no logger, so the distinction reaches the server as a flag it reads at
+    /// teardown.
+    evicted: AtomicBool,
+    #[cfg(unix)]
+    fd: SocketFd,
+}
+
+impl WriterState {
+    /// Declare the connection dead and break both threads out of any blocking
+    /// call on it. Idempotent.
+    fn kill(&self) {
+        self.dead.store(true, Ordering::Release);
+        #[cfg(unix)]
+        {
+            // SAFETY: `fd` is an owned duplicate of the socket descriptor (or,
+            // if duplicating it failed, the original, which the reader thread
+            // still holds a half of), open for as long as this state is
+            // reachable — so `shutdown` cannot reach an unrelated fd. The
+            // return value is ignored: it only fails if the socket is already
+            // unconnected, which just means there is nothing left to unblock.
+            unsafe { libc::shutdown(self.fd.raw(), libc::SHUT_RDWR) };
+        }
+    }
+}
+
+/// One end of a framed socket connection: a bounded outbound queue feeding a
+/// writer thread, and a reader-thread-fed channel of decoded `In` messages.
+/// Neither direction blocks the caller (F-6) — a peer that stops draining fills
+/// the queue and is evicted, which its consumer sees as an ordinary
+/// `Disconnected`. Both `JoinHandle`s are held so `Drop` can reap them (P4-18)
+/// instead of leaking them.
 pub struct SocketEnd<In> {
-    send: Mutex<SendHalf>,
+    /// Frames awaiting the writer thread. `None` only from `Drop`, which drops
+    /// the sender to make the writer drain the queue and exit.
+    frames: Option<Sender<Vec<u8>>>,
+    /// Signalled once by the writer after it drains a closed queue with no
+    /// error — the bounded flush window `Drop` waits on (P4-32).
+    drained: Receiver<()>,
+    state: Arc<WriterState>,
+    writer: Option<JoinHandle<()>>,
     rx: Receiver<In>,
     reader: Option<JoinHandle<()>>,
-    /// The stream's raw fd, captured before `split()`. Both split halves
-    /// share one underlying fd and keep it open until they both drop, so this
-    /// stays valid for the lifetime of `self`. `Drop` uses it to
-    /// `shutdown(2)` the socket directly, since neither split half exposes a
-    /// way to interrupt a peer's in-flight `read(2)`.
-    #[cfg(unix)]
-    fd: std::os::unix::io::RawFd,
 }
 
 /// The write half of a split [`Stream`]. Named once here so [`SocketEnd`] does
@@ -60,43 +166,94 @@ pub struct SocketEnd<In> {
 type SendHalf = <Stream as interprocess::local_socket::traits::Stream>::SendHalf;
 
 impl<In: DeserializeOwned + Send + 'static> SocketEnd<In> {
-    /// Split `stream`, spawn the reader thread over the recv half, and keep the
-    /// send half for framed writes.
+    /// Split `stream` and spawn its two threads: the reader over the recv half,
+    /// the writer over the send half.
     fn new(stream: Stream) -> Self {
-        // Captured before `split()` consumes `stream`: both halves are backed
-        // by the same fd (see the `fd` field doc), so grabbing it now is the
-        // only chance to do so without an extra `AsRawFd` seam on the split
-        // halves themselves.
+        // Captured before `split()` consumes `stream`, the only chance to do so
+        // without an extra `AsFd` seam on the split halves themselves.
         #[cfg(unix)]
-        let fd = {
-            use std::os::unix::io::{AsFd, AsRawFd};
-            match &stream {
-                Stream::UdSocket(inner) => inner.as_fd().as_raw_fd(),
-            }
-        };
+        let fd = SocketFd::capture(&stream);
         let (recv, send) = stream.split();
         let (tx, rx) = unbounded();
         let reader = thread::spawn(move || read_loop(recv, &tx));
-        Self {
-            send: Mutex::new(send),
-            rx,
-            reader: Some(reader),
+
+        let state = Arc::new(WriterState {
+            queued_bytes: AtomicUsize::new(0),
+            dead: AtomicBool::new(false),
+            evicted: AtomicBool::new(false),
             #[cfg(unix)]
             fd,
+        });
+        let (frames, outbound) = bounded::<Vec<u8>>(QUEUE_FRAMES);
+        let (report_drained, drained) = bounded::<()>(1);
+        let writer = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || write_loop(send, &outbound, &state, &report_drained))
+        };
+
+        Self {
+            frames: Some(frames),
+            drained,
+            state,
+            writer: Some(writer),
+            rx,
+            reader: Some(reader),
         }
     }
 
-    /// Encode `msg` and write it as one length-prefixed frame. Any I/O or encode
-    /// failure is terminal for the connection (`Disconnected`).
+    /// Encode `msg` and queue it as one length-prefixed frame for the writer
+    /// thread. Never blocks (P4-29): an encode failure, a dead connection, or a
+    /// queue the peer has let fill up are all terminal (`Disconnected`).
     fn write_frame<T: Serialize>(&self, msg: &T) -> Result<(), Disconnected> {
+        if self.state.dead.load(Ordering::Acquire) {
+            return Err(Disconnected);
+        }
+        // Encoding stays on the caller's thread: encode failures surface
+        // synchronously, and the finished frame is what the queue budget is
+        // accounted in. Prefix and payload are concatenated here so the writer
+        // emits each frame with a single `write_all` — framing stays atomic
+        // without a lock now that one thread owns the send half.
         let bytes = encode(msg).map_err(|_| Disconnected)?;
         let len = u32::try_from(bytes.len()).map_err(|_| Disconnected)?;
-        let mut send = self.send.lock();
-        send.write_all(&len.to_be_bytes())
-            .map_err(|_| Disconnected)?;
-        send.write_all(&bytes).map_err(|_| Disconnected)?;
-        send.flush().map_err(|_| Disconnected)?;
-        Ok(())
+        let mut frame = Vec::with_capacity(4 + bytes.len());
+        frame.extend_from_slice(&len.to_be_bytes());
+        frame.extend_from_slice(&bytes);
+        let size = frame.len();
+
+        let Some(frames) = self.frames.as_ref() else {
+            return Err(Disconnected);
+        };
+        // Admitted when the queue is empty — one frame larger than the entire
+        // budget (a snapshot of a pathological long line) must still be
+        // deliverable — or when it fits the budget. Anything else means the
+        // peer has stopped draining, and the policy there is eviction, not a
+        // wait and not a dropped message (P4-30/31).
+        if self
+            .state
+            .queued_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+                (queued == 0 || queued + size <= QUEUE_BYTES).then_some(queued + size)
+            })
+            .is_err()
+        {
+            return Err(self.evict());
+        }
+        match frames.try_send(frame) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                self.state.queued_bytes.fetch_sub(size, Ordering::AcqRel);
+                Err(self.evict())
+            }
+        }
+    }
+
+    /// Drop this connection because the peer stopped draining (P4-31): later
+    /// sends fail fast, and the socket shuts down so both ends reach their
+    /// ordinary disconnect teardown.
+    fn evict(&self) -> Disconnected {
+        self.state.evicted.store(true, Ordering::Release);
+        self.state.kill();
+        Disconnected
     }
 
     fn recv(&self) -> Result<In, Disconnected> {
@@ -128,25 +285,46 @@ impl<In: DeserializeOwned + Send + 'static> SocketEnd<In> {
     }
 }
 
+impl<In> SocketEnd<In> {
+    /// Whether this end dropped the connection itself because the peer stopped
+    /// draining (P4-31), rather than the peer hanging up. The server reads it
+    /// at teardown so an eviction is distinguishable in the log.
+    pub(crate) fn evicted(&self) -> bool {
+        self.state.evicted.load(Ordering::Acquire)
+    }
+
+    /// Bytes queued for the writer thread but not yet on the socket — the
+    /// quantity [`QUEUE_BYTES`] bounds.
+    #[cfg(test)]
+    fn queued_bytes(&self) -> usize {
+        self.state.queued_bytes.load(Ordering::Acquire)
+    }
+}
+
 impl<In> Drop for SocketEnd<In> {
-    /// Reaps the reader thread instead of leaking it (P4-18). On Unix,
-    /// `shutdown(2)` on the shared fd unblocks the reader's in-flight
-    /// `read(2)` with EOF — the thread then exits on its next syscall, so the
-    /// join below is bounded — and simultaneously signals the peer, whose own
-    /// reader sees EOF and reports `Disconnected` to its consumers. Non-Unix
-    /// has no equivalent way to interrupt the blocked read, so the thread is
-    /// left detached (the pre-P4-18 status quo, documented in the module
-    /// doc).
+    /// Reaps both threads instead of leaking them (P4-18, P4-32). Closing the
+    /// outbound queue makes the writer drain and exit; a *healthy* peer then
+    /// gets a bounded window to receive what was still queued — a final
+    /// `Shutdown` notification or last render — before the `shutdown(2)` that
+    /// would truncate it. A connection already declared dead skips that wait,
+    /// so tearing an evicted peer down stays prompt. On Unix `shutdown(2)`
+    /// unblocks the reader's in-flight `read(2)` with EOF and any parked write
+    /// with an error — so both joins below are bounded — and simultaneously
+    /// signals the peer, whose own reader sees EOF and reports `Disconnected`
+    /// to its consumers. Non-Unix has no equivalent way to interrupt a blocked
+    /// call, so both threads are left detached (the pre-P4-18 status quo,
+    /// documented in the module doc).
     fn drop(&mut self) {
+        self.frames = None;
+        if !self.state.dead.load(Ordering::Acquire) {
+            let _ = self.drained.recv_timeout(FLUSH_GRACE);
+        }
         #[cfg(unix)]
         {
-            // SAFETY: `self.fd` was captured from the live `Stream` before
-            // `split()`, and the send half held by `self.send` keeps the
-            // underlying fd open until this struct drops — so it is still a
-            // valid, open socket fd here. The return value is ignored:
-            // `shutdown` only fails if the fd is already unconnected, which
-            // just means there is nothing left to unblock.
-            unsafe { libc::shutdown(self.fd, libc::SHUT_RDWR) };
+            self.state.kill();
+            if let Some(handle) = self.writer.take() {
+                let _ = handle.join();
+            }
             if let Some(handle) = self.reader.take() {
                 let _ = handle.join();
             }
@@ -181,6 +359,33 @@ fn read_loop<In: DeserializeOwned, R: Read>(mut recv: R, tx: &Sender<In>) {
             Err(_) => return,
         }
     }
+}
+
+/// Write queued frames to `send` until the queue closes or the socket breaks.
+/// Owns the send half outright — being the only thread that touches it is what
+/// lets [`SocketEnd::write_frame`] be a channel push instead of a blocking
+/// write (P4-29). `queued_bytes` is decremented only once a frame has actually
+/// reached the socket, so the budget measures memory this end is still holding
+/// for the peer. A write error kills the connection: the reader then sees EOF
+/// and the consumer learns through its ordinary `Disconnected` path.
+fn write_loop(
+    mut send: SendHalf,
+    outbound: &Receiver<Vec<u8>>,
+    state: &WriterState,
+    drained: &Sender<()>,
+) {
+    while let Ok(frame) = outbound.recv() {
+        let size = frame.len();
+        let written = send.write_all(&frame).and_then(|()| send.flush());
+        state.queued_bytes.fetch_sub(size, Ordering::AcqRel);
+        if written.is_err() {
+            state.kill();
+            return;
+        }
+    }
+    // The queue closed with everything written: release `Drop`'s flush window
+    // (P4-32). `try_send` because nobody may be waiting.
+    let _ = drained.try_send(());
 }
 
 // ── Transport method plumbing (called by the enum in `transport.rs`) ────────
@@ -544,5 +749,199 @@ mod tests {
         let client = handle.join().unwrap();
         drop(client);
         assert_eq!(server.recv(), Err(Disconnected));
+    }
+
+    // ── Slice F-6: non-blocking sends ─────────────────────────────────────
+
+    /// A bound listener, the server-side [`SocketEnd`] its `accept` produced,
+    /// and a connected peer that *never reads* — so the peer's receive buffer
+    /// and the sender's socket buffer fill and stay full. The peer is a bare
+    /// `Stream` built the same way `peer_close_disconnects_the_transport`
+    /// builds one, because a `SocketEnd` peer would spawn a reader thread that
+    /// drains the very buffer these tests need full.
+    #[cfg(unix)]
+    fn stalled_pair() -> (
+        tempfile::TempDir,
+        SocketListener,
+        SocketEnd<FromClient>,
+        Stream,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/run/s.sock", dir.path().display());
+        let listener = listen(&path).unwrap();
+        let handle = std::thread::spawn(move || {
+            let bind_name = platform_socket_name(&path);
+            let name = bind_name.as_ref().to_fs_name::<GenericFilePath>().unwrap();
+            Stream::connect(name).unwrap()
+        });
+        let ServerTransport::Socket(server) = listener.accept().unwrap() else {
+            panic!("accept yields a socket transport")
+        };
+        let peer = handle.join().unwrap();
+        (dir, listener, server, peer)
+    }
+
+    /// One notification carrying `text`, the payload these tests measure in.
+    fn status(text: &str) -> FromServer {
+        FromServer::Notification(ServerNotification::StatusUpdate {
+            text: text.to_owned(),
+        })
+    }
+
+    /// Run `work` on a *detached* thread and return its value, failing the test
+    /// if it does not finish in time. Detached rather than scoped because the
+    /// regression these tests guard is an unbounded block: joining would hang
+    /// the suite where failing it is the whole point.
+    #[cfg(unix)]
+    fn off_thread<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (report, done) = bounded::<T>(1);
+        std::thread::spawn(move || {
+            let _ = report.send(work());
+        });
+        done.recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("{what} did not finish within 30s"))
+    }
+
+    /// Enough 64 KiB frames to exhaust both queue budgets several times over.
+    #[cfg(unix)]
+    const FLOOD_FRAMES: usize = 2 * QUEUE_BYTES / (64 * 1024) + QUEUE_FRAMES;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stalled_peer_never_blocks_a_send() {
+        // The caller of `send` is the server's single Lua thread, so a peer
+        // that stops reading must not be able to park it: sends keep returning
+        // and one of them evicts (P4-29/30). Pre-F-6 this blocked in
+        // `write_all` forever once the ~176 KiB kernel buffer filled.
+        let (_dir, _listener, server, peer) = stalled_pair();
+        let result = off_thread("the send loop against a stalled peer", move || {
+            let text = "x".repeat(64 * 1024);
+            let mut result = Ok(());
+            for _ in 0..FLOOD_FRAMES {
+                result = server.send(status(&text));
+                if result.is_err() {
+                    break;
+                }
+            }
+            drop(peer);
+            result
+        });
+        assert_eq!(
+            result,
+            Err(Disconnected),
+            "a peer that never drains must eventually be evicted",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queued_bytes_stay_bounded_under_a_flood() {
+        // What a stalled peer costs this process is exactly the queue (P4-30):
+        // flooding it with many times the budget must never accumulate past it.
+        let (_dir, _listener, server, peer) = stalled_pair();
+        let (accepted, peak, evicted) = off_thread("the flood", move || {
+            let text = "x".repeat(64 * 1024);
+            let (mut accepted, mut peak) = (0usize, 0usize);
+            for _ in 0..FLOOD_FRAMES {
+                if server.send(status(&text)).is_err() {
+                    break;
+                }
+                accepted += text.len();
+                peak = peak.max(server.queued_bytes());
+            }
+            let evicted = server.evicted();
+            drop(peer);
+            (accepted, peak, evicted)
+        });
+        assert!(
+            peak <= QUEUE_BYTES,
+            "queued {peak} bytes against a {QUEUE_BYTES}-byte budget",
+        );
+        assert!(evicted, "the flood must have evicted the peer");
+        assert!(
+            accepted > 1024 * 1024,
+            "only {accepted} bytes were accepted — the queue is not absorbing \
+             past the ~176 KiB the kernel buffers",
+        );
+    }
+
+    #[test]
+    fn frames_arrive_in_order() {
+        // The writer thread is one FIFO doing one `write_all` per frame: a
+        // long run must arrive complete and in order, with no interleaving.
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/run/s.sock", dir.path().display());
+        let listener = listen(&path).unwrap();
+        let client_path = path.clone();
+        let handle = std::thread::spawn(move || connect(&client_path).unwrap());
+        let server = listener.accept().unwrap();
+        let client = handle.join().unwrap();
+
+        for i in 0..500u32 {
+            server.send(status(&i.to_string())).unwrap();
+        }
+        for i in 0..500u32 {
+            match client.recv().unwrap() {
+                FromServer::Notification(ServerNotification::StatusUpdate { text }) => {
+                    assert_eq!(text, i.to_string(), "frame {i} arrived out of order");
+                }
+                other => panic!("expected a status update, got {other:?}"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_an_end_flushes_queued_frames() {
+        // P4-32: `Drop`'s `shutdown(2)` would truncate whatever the writer has
+        // not pushed yet, so it first gives a healthy peer a bounded window to
+        // receive it — this is what carries a final `Shutdown` or last render
+        // across teardown. 800 KiB queued in a tight loop is well past what
+        // the kernel takes, so frames really are in flight at the drop.
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/run/s.sock", dir.path().display());
+        let listener = listen(&path).unwrap();
+        let client_path = path.clone();
+        let handle = std::thread::spawn(move || connect(&client_path).unwrap());
+        let server = listener.accept().unwrap();
+        let client = handle.join().unwrap();
+
+        let filler = "y".repeat(4 * 1024);
+        for i in 0..200u32 {
+            server.send(status(&format!("{i}:{filler}"))).unwrap();
+        }
+        drop(server);
+
+        for i in 0..200u32 {
+            match client.recv().unwrap() {
+                FromServer::Notification(ServerNotification::StatusUpdate { text }) => {
+                    assert!(
+                        text.starts_with(&format!("{i}:")),
+                        "frame {i} was truncated away by teardown",
+                    );
+                }
+                other => panic!("expected a status update, got {other:?}"),
+            }
+        }
+        assert_eq!(client.recv(), Err(Disconnected));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_with_a_stalled_peer_returns_promptly() {
+        // Teardown must not join a writer parked in `write_all`: an evicted
+        // connection is already dead, so `Drop` skips the flush window, and
+        // the `shutdown(2)` precedes both joins (P4-32).
+        let (_dir, _listener, server, peer) = stalled_pair();
+        off_thread("teardown against a stalled peer", move || {
+            let text = "x".repeat(64 * 1024);
+            for _ in 0..FLOOD_FRAMES {
+                if server.send(status(&text)).is_err() {
+                    break;
+                }
+            }
+            drop(server);
+            drop(peer);
+        });
     }
 }
