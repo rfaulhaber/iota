@@ -526,7 +526,13 @@ function iota.completion.accept(view)
     view:set_selections(sels, primary)
   end
   iota.completion.__close(view)
-  if extras_err then iota.message("lsp: " .. extras_err.message) end
+  if extras_err then
+    -- A set the response handler already refused is not a transport
+    -- failure — the server answered, its extra edits were unusable — so it
+    -- reports as the completion layer's own.
+    local from = extras_err.code == "rejected" and "completion" or "lsp"
+    iota.message(from .. ": " .. extras_err.message)
+  end
   -- The CP-9 resolve tail: a resolve-worthy item parks on
   -- `completionItem/resolve` and applies what comes back through the L-9
   -- single-buffer guard, pinned at the flush that send forced — so those

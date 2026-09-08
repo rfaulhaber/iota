@@ -199,16 +199,24 @@ struct CompletionSnapshot {
 /// An item's eager `additionalTextEdits`, resolved at *response* time —
 /// the only moment their positions are unambiguous (CP-9).
 enum EagerExtras {
-    /// `(start, end, text)` byte triples in the request snapshot's
-    /// coordinates, ordered and known not to overlap each other or the
-    /// candidate's own replaced span.
-    Ready(Vec<ConvertedEdit>),
+    Ready {
+        /// `(start, end, text)` byte triples in the request snapshot's
+        /// coordinates, ordered and known not to overlap each other or the
+        /// candidate's own replaced span.
+        edits: Vec<ConvertedEdit>,
+        /// How far that replaced span reaches either side of the session's
+        /// anchor and head. The span itself is not kept: it travels with
+        /// the caret, so the accept re-derives it from the live offsets and
+        /// re-checks the overlap against *that*.
+        extends: (u32, u32),
+    },
     /// The server's edit set could not be resolved into a coherent
-    /// non-overlapping batch. The candidate still completes — its main
-    /// edit is the user's actual request — but its extras are gone, and it
-    /// does not fall through to a resolve round trip for edits already
-    /// known bad.
-    Rejected,
+    /// non-overlapping batch; the string says why, for the response-time
+    /// log and for the message the accept surfaces. The candidate still
+    /// completes — its main edit is the user's actual request — but its
+    /// extras are gone, and it does not fall through to a resolve round
+    /// trip for edits already known bad.
+    Rejected(&'static str),
 }
 
 /// One completion response's raw items, stashed at take time (AL2-1: an
@@ -1404,18 +1412,29 @@ fn edit_extensions(
 ///
 /// Response time is the only moment these positions are unambiguous, so
 /// this is where they become byte offsets. The set is refused — never
-/// partially kept — when an edit names a line outside the snapshot, comes
-/// back inverted, overlaps another edit, or overlaps the candidate's own
-/// replaced span `[anchor - before, head + after)`: the main edit owns
-/// that span, and a second edit inside it would be applied against text
-/// the first one has already changed.
+/// partially kept — when an entry is unreadable, names a line outside the
+/// snapshot, comes back inverted, overlaps another edit, or overlaps the
+/// candidate's own replaced span — the session's span widened by
+/// `extends`, a byte count each side: the main edit owns that span, and a
+/// second edit inside it would be applied against text the first one has
+/// already changed.
 fn eager_extras(
     snapshot: &CompletionSnapshot,
     item: &Value,
-    (before, after): (u32, u32),
+    extends: (u32, u32),
     utf16: bool,
 ) -> Option<EagerExtras> {
-    let edits = normalize_text_edits(&item["additionalTextEdits"]);
+    let raw = &item["additionalTextEdits"];
+    let edits = normalize_text_edits(raw);
+    // An auto-import is a set or it is nothing: `normalize_text_edits`
+    // skips what it cannot read, and applying the readable half of an
+    // import would leave a `use` line without the symbol it was paired
+    // with (or the reverse).
+    if edits.len() != raw.as_array().map_or(0, Vec::len) {
+        return Some(EagerExtras::Rejected(
+            "an edit is missing its range or newText",
+        ));
+    }
     if edits.is_empty() {
         return None;
     }
@@ -1423,30 +1442,37 @@ fn eager_extras(
     let mut converted: Vec<ConvertedEdit> = Vec::with_capacity(edits.len());
     for edit in &edits {
         if edit.start.0 >= lines || edit.end.0 >= lines {
-            return Some(EagerExtras::Rejected);
+            return Some(EagerExtras::Rejected(
+                "an edit names a line off the document",
+            ));
         }
         let start = position_to_offset_in(&*snapshot.text, edit.start, utf16);
         let end = position_to_offset_in(&*snapshot.text, edit.end, utf16);
         if start > end {
-            return Some(EagerExtras::Rejected);
+            return Some(EagerExtras::Rejected("an edit's range is inverted"));
         }
         converted.push((start, end, edit.text.clone()));
     }
     converted.sort_by_key(|&(start, end, _)| (start, end));
     if converted.windows(2).any(|pair| pair[0].1 > pair[1].0) {
-        return Some(EagerExtras::Rejected);
+        return Some(EagerExtras::Rejected("two edits overlap"));
     }
     let span = (
-        snapshot.anchor.saturating_sub(before as usize),
-        snapshot.head.saturating_add(after as usize),
+        snapshot.anchor.saturating_sub(extends.0 as usize),
+        snapshot.head.saturating_add(extends.1 as usize),
     );
     if converted
         .iter()
         .any(|&(start, end, _)| start < span.1 && end > span.0)
     {
-        return Some(EagerExtras::Rejected);
+        return Some(EagerExtras::Rejected(
+            "an edit overlaps the completion's own span",
+        ));
     }
-    Some(EagerExtras::Ready(converted))
+    Some(EagerExtras::Ready {
+        edits: converted,
+        extends,
+    })
 }
 
 /// Build the Lua row batch for a completion response and stash the raw
@@ -1532,6 +1558,12 @@ fn completion_rows(
                 row.set("replace_after", extensions.1)?;
             }
             if let Some(extras) = eager_extras(&snapshot, item, extensions, utf16) {
+                if let EagerExtras::Rejected(reason) = &extras {
+                    log::warn!(
+                        "lsp: refusing the additionalTextEdits of completion item \
+                         '{label}': {reason}"
+                    );
+                }
                 eager.insert(index, extras);
             }
             row.set("data_batch", batch_token)?;
@@ -2179,11 +2211,13 @@ fn send_follow_up(
 /// while the response was in flight, which — while the session lives — is
 /// an insertion at the caret: the prefix grows, the anchor holds, nothing
 /// else moves. `anchor` and `head` are the session's live offsets, read
-/// before any mutation. The guard proves that shape (or that nothing
-/// changed at all) and only then shifts each offset past the request head
-/// by the typed-ahead delta; anything else refuses the whole set, because
-/// an auto-import landing at a position derived from text that moved for
-/// some other reason is a silent corruption.
+/// before any mutation. The guard proves that shape and only then shifts
+/// each offset past the request head by the typed-ahead delta; anything
+/// else refuses the whole set, because an auto-import landing at a
+/// position derived from text that moved for some other reason is a silent
+/// corruption. An unchanged version skips the shift — the text is the text
+/// the offsets were resolved against — but not the overlap check against
+/// the span the accept replaces, which follows the caret and not the text.
 ///
 /// Applied here rather than after the main edit because *these* are the
 /// coordinates the server sent: the main edit is caret-relative and its
@@ -2213,8 +2247,23 @@ fn completion_extras(
     if stash.buffer != id {
         return nil(lua);
     }
-    let Some(EagerExtras::Ready(edits)) = stash.eager.get(&index) else {
-        return nil(lua);
+    let (edits, extends) = match stash.eager.get(&index) {
+        Some(EagerExtras::Ready { edits, extends }) => (edits, *extends),
+        // Refused back at response time. The accept itself is landing, so
+        // say once that the server's extra edits are not part of it —
+        // silently dropping an auto-import leaves a completion that does
+        // not compile and no account of why.
+        Some(EagerExtras::Rejected(reason)) => {
+            return lsp_failure(
+                lua,
+                "rejected",
+                format!(
+                    "auto-import edits from the server were rejected ({reason}); \
+                     only the completion was inserted"
+                ),
+            );
+        }
+        None => return nil(lua),
     };
     let snapshot = &stash.snapshot;
     let stale = |lua: &Lua| {
@@ -2230,6 +2279,22 @@ fn completion_extras(
         )
     };
     let delta = if buffer.version() == snapshot.version {
+        // Nothing was typed, so every offset still names the text it was
+        // resolved against. The caret is the part that can still have moved
+        // (a refilter walks it without editing), and the span the accept is
+        // about to replace moves with it — so the response-time overlap
+        // check is redone against the live span before trusting the set.
+        let live = (
+            anchor.saturating_sub(extends.0 as usize),
+            head.saturating_add(extends.1 as usize)
+                .min(buffer.len_bytes()),
+        );
+        if edits
+            .iter()
+            .any(|&(start, end, _)| start < live.1 && end > live.0)
+        {
+            return stale(lua);
+        }
         0
     } else {
         let Some(delta) = head.checked_sub(snapshot.head) else {
@@ -5849,6 +5914,117 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
                 r#"
                 assert(#messages == 1, tostring(#messages))
                 assert(messages[1]:find("rerun", 1, true), messages[1])
+                "#,
+            )
+            .unwrap();
+    }
+
+    /// Seed "foxx yy" with the caret after "fo" and answer with one eager
+    /// extra over `columns`, then walk the caret to the end of "foxx"
+    /// without touching the text. The prefix — and with it the span the
+    /// accept replaces — grows over "xx" while the buffer version stands
+    /// still, which is the one shape the delta guard cannot see.
+    async fn accept_after_the_caret_walked_over(columns: (u64, u64)) -> LuaRuntime {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        lsp_only_sources(&runtime);
+        seed_line(&runtime, id, "foxx yy\n", 2);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([{
+                "label": "foxxbar",
+                "additionalTextEdits": [extra((0, columns.0), (0, columns.1), "ZZ")],
+            }])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        capture_messages(&runtime);
+        runtime
+            .exec("v1:set_selections({ { anchor = 4, head = 4 } })")
+            .unwrap();
+        crate::completion::sweep(runtime.lua(), None);
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            "iota.completion.select(v1, 1); assert(iota.completion.accept(v1))",
+        );
+        runtime
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_caret_that_walked_over_an_extra_refuses_the_set() {
+        // The extra names "xx", which the accept is now about to replace
+        // itself: applying both would write two edits into one span.
+        let runtime = accept_after_the_caret_walked_over((2, 4)).await;
+        runtime
+            .exec(r#"assert(b1:text() == "foxxbar yy\nfn main() {}\n", b1:text())"#)
+            .unwrap();
+        runtime
+            .exec(
+                r#"
+                assert(#messages == 1, tostring(#messages))
+                assert(messages[1]:find("rerun", 1, true), messages[1])
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_caret_that_walked_clear_of_the_extras_still_applies_them() {
+        // The same walk, an extra over "yy": still clear of the replaced
+        // span, so the re-check clears it and the auto-import lands.
+        let runtime = accept_after_the_caret_walked_over((5, 7)).await;
+        runtime
+            .exec(r#"assert(b1:text() == "foxxbar ZZ\nfn main() {}\n", b1:text())"#)
+            .unwrap();
+        runtime.exec("assert(#messages == 0, messages[1])").unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unreadable_eager_edit_refuses_the_whole_set() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        lsp_only_sources(&runtime);
+        seed_line(&runtime, id, "fo xx\n", 2);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        // One good edit and one with no range end. Half an auto-import is
+        // worse than none: the readable edit alone must not land.
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([{
+                "label": "format",
+                "data": { "id": 7 },
+                "additionalTextEdits": [
+                    extra((0, 3), (0, 5), "yy"),
+                    { "range": { "start": { "line": 0, "character": 0 } },
+                      "newText": "use q;\n" },
+                ],
+            }])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        capture_messages(&runtime);
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            "iota.completion.select(v1, 1); assert(iota.completion.accept(v1))",
+        );
+        runtime
+            .exec(r#"assert(b1:text() == "format xx\nfn main() {}\n", b1:text())"#)
+            .unwrap();
+        // A refused set is reported once, and does not buy a resolve round
+        // trip for edits already known bad — `data` and all.
+        assert_eq!(dispatcher.parked_count(), 0);
+        runtime
+            .exec(
+                r#"
+                assert(#messages == 1, tostring(#messages))
+                assert(messages[1]:find("^completion: "), messages[1])
+                assert(messages[1]:find("rejected", 1, true), messages[1])
+                assert(messages[1]:find("only the completion was inserted", 1, true), messages[1])
                 "#,
             )
             .unwrap();
