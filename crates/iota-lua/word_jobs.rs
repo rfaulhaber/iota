@@ -27,20 +27,26 @@ use parking_lot::Mutex;
 /// Buffers at or under this byte size have their words scanned synchronously
 /// inside the trigger segment; larger ones park on a background scan.
 ///
-/// A byte size, because that is the only thing the source can test *before*
-/// scanning — but the scan itself stops at whichever comes first, the end of
-/// the buffer or `WORD_CANDIDATE_LIMIT` distinct words. Repetitive text
-/// never reaches the limit and so pays for its whole length, which makes it
-/// the shape this is sized against. Measured 2026-09-08
-/// (`measure_completion` gate (d), release, p50): 4.5 µs/KiB over
-/// 64 → 1024 KiB, so 64 KiB costs ≈ 0.35 ms — about a third of the ~1 ms
-/// keystroke class the automatic trigger shares with the insertion segment
-/// it rides on — while 256 KiB would cost 1.2 ms and spend the whole of it.
+/// Sized from the per-byte *pass* cost alone, because a byte size is the
+/// only thing the source can test *before* scanning — but the scan itself
+/// stops at whichever comes first, the end of the buffer or
+/// `WORD_CANDIDATE_LIMIT` distinct words, and repetitive text never reaches
+/// the limit and so pays for its whole length, which makes it the shape
+/// this is sized against. Measured 2026-09-08 (`measure_completion`
+/// gate (d), release, p50): 4.5 µs/KiB over 64 → 1024 KiB, so 64 KiB of
+/// repeated words costs ≈ 0.35 ms.
 ///
-/// Parking moves more than the scan. A word-dense buffer's batch costs
-/// frame-class time crossing the boundary at the limit (gate (b): ≈ 7 ms for
-/// `WORD_CANDIDATE_LIMIT` candidates), and past this threshold that crossing
-/// lands on the gather's own background segment rather than on a keystroke.
+/// The pass is rarely the larger cost, and this threshold does not bound
+/// the other one. Every distinct word the scan keeps still crosses the
+/// boundary (JSON → Lua → Rust) at ≈ 2 µs each, so a buffer well under this
+/// threshold but dense enough to approach `WORD_CANDIDATE_LIMIT` pays up to
+/// ≈ 8 ms of crossing on top of a near-nothing pass (gate (d): 2.1 ms at
+/// 1 000 distinct words in 10 KiB, 7.9 ms at 10 000 in 107 KiB) —
+/// frame-class, not keystroke-class, and bounded by `WORD_CANDIDATE_LIMIT`,
+/// not by this threshold; lowering `COMPLETION_WORD_SYNC_MAX` would not
+/// touch it. Bringing the automatic trigger inside the ~1 ms keystroke
+/// class it shares with its insertion segment is a named follow-up — it
+/// means bounding or moving that crossing, not resizing this threshold.
 pub const COMPLETION_WORD_SYNC_MAX: usize = 64 * 1024;
 
 /// What the scan job needs, moved out of the entry at spawn (the

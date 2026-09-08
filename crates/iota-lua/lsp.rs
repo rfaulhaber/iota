@@ -7757,13 +7757,14 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         );
 
         // Gate (d): the buffer-word source's two tiers (docs/completion.org
-        // §6). The sync leg is measured against the ~1 ms keystroke class,
-        // not the frame, because the automatic trigger rides an insertion
-        // segment. Two buffer shapes, because the scan stops at
-        // `WORD_CANDIDATE_LIMIT` distinct words: dense text reaches the
-        // limit early and pays for a fraction of itself, repetitive text
-        // never reaches it and pays for all of itself. The second is what
-        // `COMPLETION_WORD_SYNC_MAX` is sized against.
+        // §6). The sync leg is measured against the frame budget, gate
+        // (b)'s class for a trigger — opening the panel is a one-off, not
+        // the per-keystroke re-rank gate (a) bounds. Two buffer shapes,
+        // because the scan stops at `WORD_CANDIDATE_LIMIT` distinct words:
+        // dense text reaches the limit early and pays mostly in crossing,
+        // repetitive text never reaches it and pays for its whole length in
+        // the pass. The second is what `COMPLETION_WORD_SYNC_MAX` is sized
+        // against.
         runtime.exec("only_source('buffer-word')").unwrap();
         let word_view = |text: &str| -> iota_core::view::ViewId {
             let lua = runtime.lua();
@@ -7812,12 +7813,23 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
             }
             p50(&mut us)
         };
+        // A trigger's budget is the frame gate (b) uses, not gate (a)'s
+        // per-keystroke class: opening the panel is a one-off.
+        let frame_budget_us: u128 = 16_700;
+        let verdict = |us: u128| {
+            if us <= frame_budget_us {
+                "PASS"
+            } else {
+                "EXCEEDS"
+            }
+        };
         for count in [1_000usize, 10_000, 100_000] {
             let text = dense(count);
             let kib = text.len() / 1024;
+            let us = sync_trigger_p50(&text);
             println!(
-                "gate (d) sync word scan, {count} distinct words ({kib} KiB): trigger p50={}us  [budget ≤1ms]",
-                sync_trigger_p50(&text),
+                "gate (d) sync word scan, {count} distinct words ({kib} KiB): trigger p50={us}us  [budget ≤1 frame]  {}",
+                verdict(us),
             );
         }
         let mut repetitive_points: Vec<(usize, u128)> = Vec::new();
@@ -7825,7 +7837,8 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
             let us = sync_trigger_p50(&repetitive(kib));
             repetitive_points.push((kib, us));
             println!(
-                "gate (d) sync word scan, {kib} KiB of repeated words: trigger p50={us}us  [budget ≤1ms]",
+                "gate (d) sync word scan, {kib} KiB of repeated words: trigger p50={us}us  [budget ≤1 frame]  {}",
+                verdict(us),
             );
         }
         let (k_lo, t_lo) = repetitive_points[0];

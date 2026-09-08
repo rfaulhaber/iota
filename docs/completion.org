@@ -399,17 +399,18 @@ epochs, and the bulk =page()= crossing.
 * 6. Sources (the four)
 - *buffer-word* :: words ≥3 chars from the session's buffer, deduped,
   current-word excluded. The scan is Rust
-  (=iota_core::completion::collect_words=), bounded at
-  =WORD_CANDIDATE_LIMIT= (4 000 distinct words) so neither the pass nor
-  the crossing scales with what the buffer happens to hold; a scan that
-  stops short marks its own batch clipped and the footer says so.
-  Tiered by S-2's rule at =COMPLETION_WORD_SYNC_MAX= (64 KiB): under it
-  the scan runs in the trigger segment, over it the source parks on a
-  background scan over an O(1) snapshot (the =replace_jobs= park shape,
-  staged in =iota-lua/word_jobs.rs=) — so the source demonstrates both
-  legs of the seam. Its word class is ASCII =[%w_]=, deliberately
-  narrower than the Unicode class the prefix anchor uses (§12). No
-  persistent index at alpha (CP-12).
+  (=iota_core::completion::collect_words=): the pass walks the
+  buffer's full text, so it scales with what the buffer holds, but
+  the crossing — what actually converts to Lua rows — is bounded at
+  =WORD_CANDIDATE_LIMIT= (4 000 distinct words); a scan that stops
+  short marks its own batch clipped and the footer says so. Tiered
+  by S-2's rule at =COMPLETION_WORD_SYNC_MAX= (64 KiB): under it the
+  pass runs in the trigger segment, over it the source parks on a
+  background scan over an O(1) snapshot (the =replace_jobs= park
+  shape, staged in =iota-lua/word_jobs.rs=) — so the source
+  demonstrates both legs of the seam. Its word class is ASCII
+  =[%w_]=, deliberately narrower than the Unicode class the prefix
+  anchor uses (§12). No persistent index at alpha (CP-12).
 - *path* :: triggered by =/= or explicit; completes the path token
   before point via a =list_dir= io effect (a small new arm in the
   AL2 io family — stage, park, resume with entries). Serves both
