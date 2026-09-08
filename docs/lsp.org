@@ -212,6 +212,34 @@ results buffers (SR-6), and the styled-span render bake (TS-3/SR-2).
   the human, not replayed by the editor (the SR-7 bounded-retry precedent is
   for /mechanical/ re-gathers; rename is semantic).
 
+  *The save tail's failure branch.* "Closes them on commit" is exact: a
+  detached buffer is closed only once =commit_save= confirms the write. A
+  refusal before the yield (=lossy_load=, =no_path=, =save_in_flight=), a
+  failed write, or a commit against a closed buffer /keeps/ the buffer,
+  records ={ path, code, message }= in the apply's =failed= list, and opens a
+  window on it (=iota.window.split=, capped at four per apply — beyond that
+  the buffers are kept and named but not shown). =apply_edit= therefore
+  returns ={ applied, buffers, loaded, saved, failed }=, =failed= always a
+  table, and takes the acting =ctx= as a second argument so it can reach the
+  client's window tree; a caller without one (the completion tail) still gets
+  the kept buffers and the report. =rename_echo= and the code-action echo name
+  every failed path with its code and never claim an unqualified
+  "renamed"/"applied" while =#failed > 0=; the =lossy_load= message names
+  =acknowledge_lossy_load= as the way out. =lsp-format= never loads, so its
+  =failed= is always empty.
+
+  /Rationale:/ The buffer holds edits the user never typed and cannot retype
+  — the whole point of a workspace rename is that the editor did the work.
+  Closing it on a refusal threw that away silently, and the surrounding echo
+  ("2 of 3 saved") was the only trace. Keeping the buffer is only half an
+  answer while a buffer with no view is unreachable — there is no buffer list
+  or switcher, and =:e= reloads into the current view rather than switching —
+  so the window is part of the fix, not a nicety. The cap exists because a
+  workspace-wide rename against a read-only checkout would otherwise open one
+  split per file. C-g inside the save tail keeps LS-5's accepted bounded leak
+  unchanged: the coroutine is dropped mid-loop, the remaining buffers stay
+  open, and the write job — which never cancels — lands or fails on its own.
+
 - L-10 :: *Cancellation and lifecycle join the existing rules; nothing new is
   invented.* C-g: parked LSP commands drop with =cancel_all= as any parked
   command; =LspStaging= joins the CG1-4 sweep order with the CG1-5 uniform

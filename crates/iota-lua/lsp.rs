@@ -4182,6 +4182,24 @@ mod tests {
         panic!("the gather never staged its edit");
     }
 
+    /// Pump until the apply is behind us and the command has parked again:
+    /// the save tail. `__apply_edit` consumes the staging, so an empty
+    /// staging under a still-parked command can only be a save's io park.
+    /// Call after [`pump_until_gathering`], whose postcondition is the
+    /// opposite pair.
+    async fn pump_until_save_tail(runtime: &LuaRuntime, dispatcher: &mut Dispatcher) {
+        for _ in 0..400 {
+            drain(runtime.lua());
+            let _ = dispatcher
+                .pump_blocking(runtime.lua(), Duration::from_millis(5))
+                .unwrap();
+            if staged_counts(runtime).0 == 0 && dispatcher.parked_count() == 1 {
+                return;
+            }
+        }
+        panic!("the command never reached its save tail");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn formatting_applies_the_servers_edits_as_one_undo_node() {
         let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
@@ -4364,6 +4382,220 @@ mod tests {
         );
     }
 
+    /// The buffer bound to `path`, if one is still open.
+    fn buffer_for_path(runtime: &LuaRuntime, path: &Utf8Path) -> Option<BufferId> {
+        let lua = runtime.lua();
+        let editor = lua.app_data_ref::<Editor>().unwrap();
+        editor
+            .buffer_ids()
+            .find(|id| editor.buffer(*id).and_then(|buf| buf.file_path()) == Some(path))
+    }
+
+    fn views_on(runtime: &LuaRuntime, id: BufferId) -> usize {
+        let lua = runtime.lua();
+        let editor = lua.app_data_ref::<Editor>().unwrap();
+        editor.views_of(id).count()
+    }
+
+    /// Rename through a real ctx — a client, so retained buffers can reach a
+    /// window — reporting the save tally as `saved/loaded/#failed/first code`.
+    const RENAME_PROBE: &str = r#"
+        local ctx = { view = v1, buffer = v1:buffer(), client = 1 }
+        local s, e = iota.lsp.rename(v1, "new_name")
+        if e then got = e.code return end
+        local r, ae = iota.lsp.apply_edit(s, ctx)
+        if not r then got = ae.code return end
+        got = string.format("%d/%d/%d/%s", r.saved, r.loaded, #r.failed,
+          r.failed[1] and r.failed[1].code or "none")
+        first_path = r.failed[1] and r.failed[1].path or ""
+        first_message = r.failed[1] and r.failed[1].message or ""
+    "#;
+
+    /// Answer a pending `textDocument/rename` with one edit per entry of
+    /// `files`: the range `(line, from..to)` becomes `new_name`.
+    async fn answer_rename(peer: &mut ScriptedPeer, files: &[(&Utf8Path, u32, u32, u32)]) {
+        let Message::Request {
+            id: rid, method, ..
+        } = recv_msg(peer).await
+        else {
+            panic!("expected the rename request");
+        };
+        assert_eq!(method, "textDocument/rename");
+        let mut changes = serde_json::Map::new();
+        for (path, line, from, to) in files {
+            changes.insert(
+                file_uri(path),
+                json!([{"range": {"start": {"line": line, "character": from},
+                                  "end": {"line": line, "character": to}},
+                        "newText": "new_name"}]),
+            );
+        }
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!({ "changes": changes })),
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A gather target that is not valid UTF-8: its load is lossy, so the
+    /// save refuses — and the buffer holding the rename must survive that
+    /// refusal, reachable, rather than being closed with the edit inside it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_save_keeps_the_renamed_buffer_and_shows_it() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let lib = root.join("src/lib.rs");
+        fs_err::write(lib.as_std_path(), b"pub fn old_name() {}\n\xFF").unwrap();
+        open_view(&runtime, id, "v1");
+        let baseline = buffer_count(&runtime);
+        dispatch_body(&runtime, &mut dispatcher, RENAME_PROBE);
+        answer_rename(
+            &mut peer,
+            &[(&root.join("src/main.rs"), 0, 3, 7), (&lib, 0, 7, 15)],
+        )
+        .await;
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        runtime
+            .exec(r#"assert(got == "0/1/1/lossy_load", tostring(got))"#)
+            .unwrap();
+        runtime
+            .exec(&format!(
+                "assert(first_path == {}, first_path)",
+                lua_str(lib.as_str())
+            ))
+            .unwrap();
+        // The refusal points at the way out of it.
+        assert!(
+            runtime
+                .eval::<String>("first_message")
+                .unwrap()
+                .contains("acknowledge_lossy_load"),
+            "the lossy refusal must name its acknowledgment path"
+        );
+        // The edit is still in the editor, in a buffer with a window on it.
+        assert_eq!(buffer_count(&runtime), baseline + 1, "the buffer was kept");
+        let kept = buffer_for_path(&runtime, &lib).expect("the target buffer is still open");
+        assert!(text_of(&runtime, kept).contains("new_name"));
+        assert_eq!(views_on(&runtime, kept), 1, "the kept buffer got a window");
+        // Nothing reached disk, so the file's own bytes are intact.
+        assert_eq!(
+            fs_err::read(lib.as_std_path()).unwrap(),
+            b"pub fn old_name() {}\n\xFF"
+        );
+        assert_eq!(staged_counts(&runtime), (0, 0));
+    }
+
+    /// The same refusal through the real command: the §8 echo may not stop
+    /// at "renamed in 2 buffers" when one of them is only in a buffer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_rename_echo_names_the_file_it_could_not_save() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let lib = root.join("src/lib.rs");
+        fs_err::write(lib.as_std_path(), b"pub fn old_name() {}\n\xFF").unwrap();
+        open_view(&runtime, id, "v1");
+        dispatch_body(
+            &runtime,
+            &mut dispatcher,
+            r#"iota.command.run({ view = v1, buffer = v1:buffer(), client = 1 },
+                                "lsp-rename")"#,
+        );
+        let (cid, _) = take_prompt(&runtime);
+        dispatcher.resolve(cid, Some("new_name".to_owned()));
+        dispatcher.pump(runtime.lua()).unwrap();
+        answer_rename(
+            &mut peer,
+            &[(&root.join("src/main.rs"), 0, 3, 7), (&lib, 0, 7, 15)],
+        )
+        .await;
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        let texts = ui_texts(&runtime);
+        assert!(
+            texts.iter().any(|m| *m
+                == format!(
+                    "renamed in 2 buffers (1 loaded, 0 of 1 saved); \
+                     not saved, kept open: {lib} (lossy_load)"
+                )),
+            "the echo must name the file that did not save: {texts:?}"
+        );
+    }
+
+    /// The same rule for a write that actually fails: the target sits under
+    /// a directory that does not exist, so `write_atomic` errs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_write_keeps_the_renamed_buffer() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let unwritable = root.join("no-such-dir/gone.rs");
+        open_view(&runtime, id, "v1");
+        let baseline = buffer_count(&runtime);
+        dispatch_body(&runtime, &mut dispatcher, RENAME_PROBE);
+        answer_rename(
+            &mut peer,
+            &[
+                (&root.join("src/main.rs"), 0, 3, 7),
+                // The file does not exist, so the gather loads it empty (the
+                // G5-2 new-file rule) and the edit inserts into nothing.
+                (&unwritable, 0, 0, 0),
+            ],
+        )
+        .await;
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        runtime
+            .exec(r#"assert(got == "0/1/1/io_write", tostring(got))"#)
+            .unwrap();
+        assert_eq!(buffer_count(&runtime), baseline + 1);
+        let kept = buffer_for_path(&runtime, &unwritable).expect("the buffer is still open");
+        assert_eq!(text_of(&runtime, kept), "new_name");
+        assert!(!unwritable.exists(), "the write never landed");
+        assert_eq!(staged_counts(&runtime), (0, 0));
+    }
+
+    /// Three files, one of each kind: already open, saved and closed, and
+    /// refused — only the one that reached disk may be closed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_partly_saved_rename_closes_only_what_it_wrote() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let util = root.join("src/util.rs");
+        fs_err::write(util.as_std_path(), "pub fn old_name() {}\n").unwrap();
+        let unwritable = root.join("no-such-dir/gone.rs");
+        open_view(&runtime, id, "v1");
+        let baseline = buffer_count(&runtime);
+        dispatch_body(&runtime, &mut dispatcher, RENAME_PROBE);
+        answer_rename(
+            &mut peer,
+            &[
+                (&root.join("src/main.rs"), 0, 3, 7),
+                (&util, 0, 7, 15),
+                (&unwritable, 0, 0, 0),
+            ],
+        )
+        .await;
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        runtime
+            .exec(r#"assert(got == "1/2/1/io_write", tostring(got))"#)
+            .unwrap();
+        assert_eq!(
+            fs_err::read_to_string(util.as_std_path()).unwrap(),
+            "pub fn new_name() {}\n"
+        );
+        assert!(
+            buffer_for_path(&runtime, &util).is_none(),
+            "the saved buffer closed"
+        );
+        assert!(
+            buffer_for_path(&runtime, &unwritable).is_some(),
+            "the refused buffer stayed"
+        );
+        assert_eq!(buffer_count(&runtime), baseline + 1);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_edit_after_the_request_fails_the_stage_with_stale() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
@@ -4469,7 +4701,8 @@ mod tests {
         dispatch_body(
             runtime,
             dispatcher,
-            r#"iota.command.run({ view = v1, buffer = v1:buffer() }, "lsp-code-action")"#,
+            r#"iota.command.run({ view = v1, buffer = v1:buffer(), client = 1 },
+                                "lsp-code-action")"#,
         );
         let Message::Request {
             id: rid,
@@ -4627,6 +4860,46 @@ mod tests {
         );
     }
 
+    /// An action whose second file cannot be written: the echo must say so
+    /// rather than claim the action was applied.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_code_action_reports_the_save_it_could_not_make() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        open_view(&runtime, id, "v1");
+        let unwritable = root.join("no-such-dir/gone.rs");
+        let main_uri = file_uri(&root.join("src/main.rs"));
+        let bad_uri = file_uri(&unwritable);
+        let actions = json!([{"title": "fix it", "edit": {"changes": {
+            main_uri: [{"range": {"start": {"line": 0, "character": 3},
+                                  "end": {"line": 0, "character": 7}},
+                        "newText": "fixed"}],
+            bad_uri: [{"range": {"start": {"line": 0, "character": 0},
+                                 "end": {"line": 0, "character": 0}},
+                       "newText": "fixed"}],
+        }}}]);
+        let (cid, _) = code_action_to_prompt(&runtime, &mut dispatcher, &mut peer, actions).await;
+        dispatcher.resolve(cid, Some("1".to_owned()));
+        dispatcher.pump(runtime.lua()).unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        assert_eq!(text_of(&runtime, id), "fn fixed() {}\n");
+        let texts = ui_texts(&runtime);
+        assert!(
+            texts.iter().any(|m| m
+                == &format!(
+                    "partly applied: fix it (2 edits); \
+                     not saved, kept open: {unwritable} (io_write)"
+                )),
+            "the echo must name the file that did not save: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|m| m.starts_with("applied:")),
+            "no unqualified success while a save failed: {texts:?}"
+        );
+        assert!(buffer_for_path(&runtime, &unwritable).is_some());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_sweep_mid_gather_closes_adopted_buffers_and_staging() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
@@ -4677,6 +4950,48 @@ mod tests {
             "pub fn old_name() {}\n"
         );
         assert_eq!(text_of(&runtime, id), "fn main() {}\n");
+    }
+
+    /// LS-5's accepted bounded leak, pinned one stage later: C-g while the
+    /// save tail is parked drops the command mid-loop. Nothing crashes,
+    /// nothing closes twice, and the edit stays in the buffer that holds it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sweep_in_the_save_tail_leaves_the_edit_in_its_buffer() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        // A target the write can never reach, so the disk assertion below
+        // holds however far the uncancellable write job got.
+        let unwritable = root.join("no-such-dir/gone.rs");
+        open_view(&runtime, id, "v1");
+        let baseline = buffer_count(&runtime);
+        dispatch_body(&runtime, &mut dispatcher, RENAME_PROBE);
+        answer_rename(
+            &mut peer,
+            &[(&root.join("src/main.rs"), 0, 3, 7), (&unwritable, 0, 0, 0)],
+        )
+        .await;
+        pump_until_gathering(&runtime, &mut dispatcher).await;
+        pump_until_save_tail(&runtime, &mut dispatcher).await;
+
+        dispatcher.cancel_all();
+        crate::io_effects::clear(runtime.lua());
+        clear_requests(runtime.lua());
+
+        assert_eq!(dispatcher.parked_count(), 0);
+        assert_eq!(staged_counts(&runtime), (0, 0));
+        assert_eq!(
+            buffer_count(&runtime),
+            baseline + 1,
+            "the tail never ran, so its buffer is still here"
+        );
+        let kept = buffer_for_path(&runtime, &unwritable).expect("the gather buffer survived");
+        assert_eq!(text_of(&runtime, kept), "new_name");
+        assert!(!unwritable.exists());
+        // The editor keeps running: the next command dispatches normally.
+        dispatch_body(&runtime, &mut dispatcher, r#"after = "ok""#);
+        runtime
+            .exec(r#"assert(after == "ok", tostring(after))"#)
+            .unwrap();
     }
 
     /// The LS-6 churn form of the sweep tests above: every kind of
