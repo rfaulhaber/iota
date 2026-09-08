@@ -1012,13 +1012,16 @@ Deviations, discoveries, and named gaps:
   refilter walks it without touching the text — and the span the
   accept replaces travels with it, so the response-time overlap check
   is redone against the /live/ =[anchor − extend_left, head +
-  extend_right)= before the set is trusted. An extra the request-time
-  span cleared can sit inside the live one: caret after =fo= in =foxx
-  yy= with an extra over =xx=, then two rights, and both edits want
-  the same bytes. It refuses with the same stale message and the
-  accept lands. This is why =EagerExtras::Ready= keeps the two
-  extents beside the edits rather than the span it checked them
-  against.
+  extend_right)= before the set is trusted. The re-check runs on the
+  /remapped/ offsets and in both branches, because typed-ahead grows
+  the live span right past an extra that begins at the request head —
+  the one offset the shift deliberately leaves where it is. An extra
+  the request-time span cleared can sit inside the live one: caret
+  after =fo= in =foxx yy= with an extra over =xx=, then two rights,
+  and both edits want the same bytes. It refuses with the same stale
+  message and the accept lands. This is why =EagerExtras::Ready=
+  keeps the two extents beside the edits rather than the span it
+  checked them against.
 - *A refused set is reported twice, and an unreadable entry refuses
   the set.* =normalize_text_edits= skips entries missing a range end
   or a string =newText=, so a =[good, malformed]= set used to apply
@@ -1046,20 +1049,22 @@ Deviations, discoveries, and named gaps:
 
 Verified: +2 core primitives, +1 Lua-visible surface test, +3 engine
 (the multibyte secondary, one cursor per probe-failure class, the
-=replace_after= projection across four cursors), +11 lsp-layer (the
+=replace_after= projection across four cursors), +13 lsp-layer (the
 =foobar= word tail; four rejected range forms; the
 =InsertReplaceEdit= insert half; eager extras right of the prefix,
 both sides plus an import line undoing as one node, remapped across
 typed-ahead, refused when the guard cannot explain the edit, and at
 Unicode positions under UTF-16; a caret walked over an extra refusing
-the set and walked clear of it still applying it; an unreadable entry
-refusing the whole set), +1 store round trip, and the existing eager
-and resolve tests moved off offset 0 so their coordinate space is
+the set and walked clear of it still applying it; typed-ahead growing
+the span over an extra at the request head refusing the set, and
+leaving one past the span alone; an unreadable entry refusing the
+whole set), +1 store round trip, and the existing eager and resolve
+tests moved off offset 0 so their coordinate space is
 observable. The seeded interleaving fuzz gained a multibyte seed text
 and now asserts accept never raises. Every repro was run against the
 unfixed code first: =NotCharBoundary { offset: 9
 }= for the probes, =formatobar= for the word tail, =foryyt xx= /
 =seqyynce xx= / =αβ forΓΔt γδ= for the extras, =foZZfoxxbar yy= for
-the walked caret, and =format yy= for the half-applied set. Workspace
-green, clippy clean, gates re-run (=measure_completion= and the churn
-test).
+the walked caret, =fo!rformat xx= for the extra at the head, and
+=format yy= for the half-applied set. Workspace green, clippy clean,
+gates re-run (=measure_completion= and the churn test).

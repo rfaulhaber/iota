@@ -2216,8 +2216,12 @@ fn send_follow_up(
 /// else refuses the whole set, because an auto-import landing at a
 /// position derived from text that moved for some other reason is a silent
 /// corruption. An unchanged version skips the shift — the text is the text
-/// the offsets were resolved against — but not the overlap check against
-/// the span the accept replaces, which follows the caret and not the text.
+/// the offsets were resolved against — but no shape skips the overlap
+/// check against the span the accept replaces, which is redone here on the
+/// remapped offsets: that span follows the caret rather than the text, so
+/// it can walk over an edit with the version standing still, and it can
+/// grow right over one that begins at the request head and therefore does
+/// not shift.
 ///
 /// Applied here rather than after the main edit because *these* are the
 /// coordinates the server sent: the main edit is caret-relative and its
@@ -2280,21 +2284,7 @@ fn completion_extras(
     };
     let delta = if buffer.version() == snapshot.version {
         // Nothing was typed, so every offset still names the text it was
-        // resolved against. The caret is the part that can still have moved
-        // (a refilter walks it without editing), and the span the accept is
-        // about to replace moves with it — so the response-time overlap
-        // check is redone against the live span before trusting the set.
-        let live = (
-            anchor.saturating_sub(extends.0 as usize),
-            head.saturating_add(extends.1 as usize)
-                .min(buffer.len_bytes()),
-        );
-        if edits
-            .iter()
-            .any(|&(start, end, _)| start < live.1 && end > live.0)
-        {
-            return stale(lua);
-        }
+        // resolved against and the remap below is the identity.
         0
     } else {
         let Some(delta) = head.checked_sub(snapshot.head) else {
@@ -2322,6 +2312,25 @@ fn completion_extras(
         .iter()
         .map(|(start, end, text)| (shift(*start), shift(*end), text.clone()))
         .collect();
+    // The response-time overlap check, redone on the remapped offsets
+    // against the span the accept is *now* about to replace. That span
+    // leaves the one the set was cleared against in two ways: a refilter
+    // walks the caret without touching the text, and typed-ahead carries
+    // the head right past an edit that begins at the head, which the shift
+    // holds still by design. Either way an edit that cleared the
+    // request-time span can sit inside the live one, and two edits into
+    // one span is the corruption this path exists to refuse.
+    let live = (
+        anchor.saturating_sub(extends.0 as usize),
+        head.saturating_add(extends.1 as usize)
+            .min(buffer.len_bytes()),
+    );
+    if remapped
+        .iter()
+        .any(|&(start, end, _)| start < live.1 && end > live.0)
+    {
+        return stale(lua);
+    }
     drop(state);
     drop(editor);
 
@@ -5978,6 +5987,72 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         let runtime = accept_after_the_caret_walked_over((5, 7)).await;
         runtime
             .exec(r#"assert(b1:text() == "foxxbar ZZ\nfn main() {}\n", b1:text())"#)
+            .unwrap();
+        runtime.exec("assert(#messages == 0, messages[1])").unwrap();
+    }
+
+    /// Answer the "fo xx" seed with one eager extra over `columns`, then
+    /// type one byte on before accepting. The typed byte grows the prefix
+    /// — and with it the span the accept replaces — to the right, which
+    /// the delta remap deliberately does not carry an offset *at* the
+    /// request head across.
+    async fn accept_after_typing_one_byte_on(columns: (u64, u64), text: &str) -> LuaRuntime {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        lsp_only_sources(&runtime);
+        seed_line(&runtime, id, "fo xx\n", 2);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([{
+                "label": "format",
+                "additionalTextEdits": [extra((0, columns.0), (0, columns.1), text)],
+            }])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        capture_messages(&runtime);
+        runtime.exec("v1:insert('r')").unwrap();
+        crate::completion::sweep(runtime.lua(), None);
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            "iota.completion.select(v1, 1); assert(iota.completion.accept(v1))",
+        );
+        runtime
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn typed_ahead_that_grows_the_span_over_an_extra_refuses_the_set() {
+        // A zero-width insert exactly at the request head. The item has no
+        // `textEdit`, so at response time the span ended at that head and
+        // the edit sat just clear of it; the typed byte carries the head
+        // right while the edit — at the head, so unshifted — stays put,
+        // and it is now inside the bytes the accept is about to replace.
+        let runtime = accept_after_typing_one_byte_on((2, 2), "!").await;
+        runtime
+            .exec(r#"assert(b1:text() == "format xx\nfn main() {}\n", b1:text())"#)
+            .unwrap();
+        runtime
+            .exec(
+                r#"
+                assert(#messages == 1, tostring(#messages))
+                assert(messages[1]:find("rerun", 1, true), messages[1])
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn typed_ahead_leaves_an_extra_past_the_span_alone() {
+        // The same typed byte against an extra over the second "x", which
+        // the grown span still does not reach: the re-check runs on the
+        // remapped offsets, so shifting past the caret is not by itself a
+        // collision and the auto-import lands.
+        let runtime = accept_after_typing_one_byte_on((4, 5), "y").await;
+        runtime
+            .exec(r#"assert(b1:text() == "format xy\nfn main() {}\n", b1:text())"#)
             .unwrap();
         runtime.exec("assert(#messages == 0, messages[1])").unwrap();
     }
