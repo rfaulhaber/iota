@@ -4120,6 +4120,12 @@ mod tests {
         editor.buffer(id).unwrap().text()
     }
 
+    fn is_modified(runtime: &LuaRuntime, id: BufferId) -> bool {
+        let lua = runtime.lua();
+        let editor = lua.app_data_ref::<Editor>().unwrap();
+        editor.buffer(id).unwrap().is_modified()
+    }
+
     fn buffer_count(runtime: &LuaRuntime) -> usize {
         let lua = runtime.lua();
         let editor = lua.app_data_ref::<Editor>().unwrap();
@@ -4594,6 +4600,110 @@ mod tests {
             "the refused buffer stayed"
         );
         assert_eq!(buffer_count(&runtime), baseline + 1);
+    }
+
+    /// A kept buffer is not a dead end: once the cause of the refusal is
+    /// gone, the ordinary `:w` path saves it straight out of the window
+    /// `surface_kept` gave it, the same as any other buffer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_surfaced_kept_buffer_saves_from_its_own_window() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let unwritable = root.join("no-such-dir/gone.rs");
+        open_view(&runtime, id, "v1");
+        dispatch_body(&runtime, &mut dispatcher, RENAME_PROBE);
+        answer_rename(
+            &mut peer,
+            &[(&root.join("src/main.rs"), 0, 3, 7), (&unwritable, 0, 0, 0)],
+        )
+        .await;
+        resolve_parked(&runtime, &mut dispatcher).await;
+        runtime
+            .exec(r#"assert(got == "0/1/1/io_write", tostring(got))"#)
+            .unwrap();
+        let kept = buffer_for_path(&runtime, &unwritable).expect("the buffer is still open");
+        assert_eq!(views_on(&runtime, kept), 1, "the kept buffer got a window");
+
+        let view_id = {
+            let lua = runtime.lua();
+            let editor = lua.app_data_ref::<Editor>().unwrap();
+            editor
+                .views_of(kept)
+                .next()
+                .expect("the surfaced window has a view")
+        };
+        runtime
+            .lua()
+            .globals()
+            .set("kept_view", crate::view::ViewHandle::new(view_id))
+            .unwrap();
+
+        // The cause of the earlier refusal is gone: the directory now exists.
+        fs_err::create_dir(root.join("no-such-dir").as_std_path()).unwrap();
+        dispatch_body(
+            &runtime,
+            &mut dispatcher,
+            r#"
+            local ok, err = iota.io.save(kept_view)
+            got2 = ok and "saved" or err.code
+            "#,
+        );
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        runtime
+            .exec(r#"assert(got2 == "saved", tostring(got2))"#)
+            .unwrap();
+        assert_eq!(
+            fs_err::read_to_string(unwritable.as_std_path()).unwrap(),
+            "new_name"
+        );
+        assert!(!is_modified(&runtime, kept), "the save cleared modified");
+    }
+
+    /// SURFACE_CAP (runtime/core/lsp.lua) caps the windows a mass failure
+    /// opens at 4; one target past that is enough to prove both halves at
+    /// once through the real command: the cap holds, and the echo still
+    /// names every file the cap left windowless.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rename_past_the_surface_cap_windows_only_the_cap() {
+        const SURFACE_CAP: usize = 4;
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        open_view(&runtime, id, "v1");
+        let targets: Vec<Utf8PathBuf> = (0..SURFACE_CAP + 1)
+            .map(|n| root.join(format!("no-such-dir/gone{n}.rs")))
+            .collect();
+        dispatch_body(
+            &runtime,
+            &mut dispatcher,
+            r#"iota.command.run({ view = v1, buffer = v1:buffer(), client = 1 },
+                                "lsp-rename")"#,
+        );
+        let (cid, _) = take_prompt(&runtime);
+        dispatcher.resolve(cid, Some("new_name".to_owned()));
+        dispatcher.pump(runtime.lua()).unwrap();
+        let answers: Vec<(&Utf8Path, u32, u32, u32)> =
+            targets.iter().map(|p| (p.as_path(), 0, 0, 0)).collect();
+        answer_rename(&mut peer, &answers).await;
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        let mut windows = 0;
+        for (i, target) in targets.iter().enumerate() {
+            let kept = buffer_for_path(&runtime, target)
+                .unwrap_or_else(|| panic!("target {i} should still be open"));
+            windows += views_on(&runtime, kept);
+        }
+        assert_eq!(windows, SURFACE_CAP, "only the cap gets a window");
+
+        let texts = ui_texts(&runtime);
+        for target in &targets {
+            assert!(
+                texts
+                    .iter()
+                    .any(|m| m.contains(&format!("{target} (io_write)"))),
+                "the echo must name every failed file, cap or no cap: {texts:?}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

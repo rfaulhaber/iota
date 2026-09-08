@@ -236,7 +236,7 @@ end
 -- was told to do. Returns `{ applied, buffers, loaded, saved, failed }`
 -- (`failed` always a table) or nil, err.
 function iota.lsp.apply_edit(summary, ctx)
-  local loaded = {}
+  local loaded, loaded_paths = {}, {}
   for _, file in ipairs(summary.files) do
     if not file.open then
       local buffer = iota.create_buffer("")
@@ -246,6 +246,7 @@ function iota.lsp.apply_edit(summary, ctx)
         return nil, aerr
       end
       loaded[#loaded + 1] = buffer
+      loaded_paths[#loaded_paths + 1] = file.path
       local token = buffer:stage_read(file.path)
       local ok, why = coroutine.yield({ __effect = "io", token = token })
       if not ok then
@@ -262,29 +263,33 @@ function iota.lsp.apply_edit(summary, ctx)
   local applied, err = iota.lsp.__apply_edit(summary.edit)
   if not applied then return nil, err end
   local saved, failed, kept = 0, {}, {}
-  local function keep(buffer, code, message)
+  -- The path comes from the apply summary, not `buffer:file_path()`: a
+  -- `no_buffer` commit_save means the handle is already closed, and asking
+  -- a closed buffer for its path raises rather than returning nil.
+  local function keep(path, buffer, code, message)
     -- The lossy refusal is the one a user can lift themselves, so it says so.
     if code == "lossy_load" then
       message = message .. "; buffer:acknowledge_lossy_load() overrides"
     end
-    failed[#failed + 1] = { path = buffer:file_path(), code = code, message = message }
+    failed[#failed + 1] = { path = path, code = code, message = message }
     kept[#kept + 1] = buffer
   end
-  for _, buffer in ipairs(loaded) do
+  for i, buffer in ipairs(loaded) do
+    local path = loaded_paths[i]
     local token, serr = buffer:stage_save()
     if not token then
-      keep(buffer, serr.code, serr.message)
+      keep(path, buffer, serr.code, serr.message)
     else
       local ok, why = coroutine.yield({ __effect = "io", token = token })
       if not ok then
-        keep(buffer, "io_write", why or "write failed")
+        keep(path, buffer, "io_write", why or "write failed")
       else
         local status, cerr = buffer:commit_save(token)
         if status then
           saved = saved + 1
           buffer:close()
         else
-          keep(buffer, cerr.code, cerr.message)
+          keep(path, buffer, cerr.code, cerr.message)
         end
       end
     end
@@ -432,11 +437,12 @@ iota.command.define("lsp-format", function(ctx)
 end)
 
 -- Name every file the apply could not write, with the code that stopped it.
--- Each one is still open, edited, in a window: the echo says where to look.
+-- Each one is still open and edited; only the first SURFACE_CAP also got a
+-- window (surface_kept) — the rest are reachable solely through this echo.
 local function unsaved_echo(failed)
   local parts = {}
   for _, entry in ipairs(failed) do
-    parts[#parts + 1] = entry.path .. " (" .. entry.code .. ")"
+    parts[#parts + 1] = (entry.path or "<unknown>") .. " (" .. entry.code .. ")"
   end
   return "not saved, kept open: " .. table.concat(parts, ", ")
 end
