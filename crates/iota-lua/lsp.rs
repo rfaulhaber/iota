@@ -7755,6 +7755,119 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
             p50(&mut rstage_us),
             p50(&mut rresume_us),
         );
+
+        // Gate (d): the buffer-word source's two tiers (docs/completion.org
+        // §6). The sync leg is measured against the ~1 ms keystroke class,
+        // not the frame, because the automatic trigger rides an insertion
+        // segment. Two buffer shapes, because the scan stops at
+        // `WORD_CANDIDATE_LIMIT` distinct words: dense text reaches the
+        // limit early and pays for a fraction of itself, repetitive text
+        // never reaches it and pays for all of itself. The second is what
+        // `COMPLETION_WORD_SYNC_MAX` is sized against.
+        runtime.exec("only_source('buffer-word')").unwrap();
+        let word_view = |text: &str| -> iota_core::view::ViewId {
+            let lua = runtime.lua();
+            let (buffer, view) = {
+                let mut editor = lua.app_data_mut::<Editor>().unwrap();
+                let buffer = editor.create_buffer_from_text(text);
+                let view = editor.open_view(buffer).unwrap();
+                (buffer, view)
+            };
+            lua.globals().set("wb", BufferHandle::new(buffer)).unwrap();
+            lua.globals()
+                .set("wv", crate::view::ViewHandle::new(view))
+                .unwrap();
+            runtime
+                .exec("wv:set_selections({ { anchor = wb:len_bytes(), head = wb:len_bytes() } })")
+                .unwrap();
+            view
+        };
+        let dense = |count: usize| {
+            let mut text = String::with_capacity(count * 11 + 4);
+            for i in 0..count {
+                text.push_str(&format!("word{i:06} "));
+            }
+            text.push_str("wor");
+            text
+        };
+        let repetitive = |kib: usize| {
+            let mut text = String::with_capacity(kib * 1024 + 4);
+            while text.len() < kib * 1024 {
+                text.push_str("alpha bravo charlie delta echo foxtrot golf hotel ");
+            }
+            text.push_str("alp");
+            text
+        };
+        let sync_trigger_p50 = |text: &str| -> u128 {
+            let _ = word_view(text);
+            runtime
+                .exec("iota.completion.__word_sync_max = math.maxinteger")
+                .unwrap();
+            let mut us = Vec::new();
+            for _ in 0..20u32 {
+                let t = std::time::Instant::now();
+                runtime.exec("assert(iota.completion.trigger(wv))").unwrap();
+                us.push(t.elapsed().as_micros());
+                runtime.exec("iota.completion.dismiss(wv)").unwrap();
+            }
+            p50(&mut us)
+        };
+        for count in [1_000usize, 10_000, 100_000] {
+            let text = dense(count);
+            let kib = text.len() / 1024;
+            println!(
+                "gate (d) sync word scan, {count} distinct words ({kib} KiB): trigger p50={}us  [budget ≤1ms]",
+                sync_trigger_p50(&text),
+            );
+        }
+        let mut repetitive_points: Vec<(usize, u128)> = Vec::new();
+        for kib in [64usize, 256, 1_024] {
+            let us = sync_trigger_p50(&repetitive(kib));
+            repetitive_points.push((kib, us));
+            println!(
+                "gate (d) sync word scan, {kib} KiB of repeated words: trigger p50={us}us  [budget ≤1ms]",
+            );
+        }
+        let (k_lo, t_lo) = repetitive_points[0];
+        let (k_hi, t_hi) = repetitive_points[repetitive_points.len() - 1];
+        println!(
+            "gate (d) sync word scan slope: {:.2}us/KiB over {k_lo}→{k_hi} KiB (derives COMPLETION_WORD_SYNC_MAX)",
+            (t_hi.saturating_sub(t_lo)) as f64 / (k_hi - k_lo) as f64,
+        );
+
+        // The parked tier's main-thread halves: the trigger segment that
+        // snapshots and stages, and the resumed segment that takes the words
+        // and installs them. The scan itself is off-thread and deliberately
+        // absent from both.
+        let _ = word_view(&repetitive(1_024));
+        runtime.exec("iota.completion.__word_sync_max = 0").unwrap();
+        let (mut wstage_us, mut wresume_us) = (Vec::new(), Vec::new());
+        for _ in 0..20u32 {
+            let t = std::time::Instant::now();
+            dispatch_probe(
+                &runtime,
+                &mut dispatcher,
+                "opened = iota.completion.trigger(wv)",
+            );
+            wstage_us.push(t.elapsed().as_micros());
+            runtime.exec("assert(opened == true)").unwrap();
+            dispatcher.drain_spawns(runtime.lua());
+            while crate::word_jobs::results_ready(runtime.lua()) == 0 {
+                tokio::time::sleep(Duration::from_micros(200)).await;
+            }
+            let t = std::time::Instant::now();
+            dispatcher
+                .pump_blocking(runtime.lua(), Duration::from_millis(500))
+                .unwrap();
+            wresume_us.push(t.elapsed().as_micros());
+            assert_eq!(dispatcher.parked_count(), 0);
+            runtime.exec("iota.completion.dismiss(wv)").unwrap();
+        }
+        println!(
+            "gate (d) parked word scan, 1024 KiB: trigger+stage p50={}us  resume+install p50={}us  [budget ≤1ms]",
+            p50(&mut wstage_us),
+            p50(&mut wresume_us),
+        );
         let _ = edits;
     }
 }

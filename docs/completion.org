@@ -398,10 +398,18 @@ epochs, and the bulk =page()= crossing.
 
 * 6. Sources (the four)
 - *buffer-word* :: words ≥3 chars from the session's buffer, deduped,
-  current-word excluded. Tiered by S-2's rule: whole-buffer scan under
-  a measured sync ceiling, else a background scan job over a snapshot
-  (SR-5 shape) — the source demonstrates both the sync and parking
-  legs of the seam. No persistent index at alpha (CP-12).
+  current-word excluded. The scan is Rust
+  (=iota_core::completion::collect_words=), bounded at
+  =WORD_CANDIDATE_LIMIT= (4 000 distinct words) so neither the pass nor
+  the crossing scales with what the buffer happens to hold; a scan that
+  stops short marks its own batch clipped and the footer says so.
+  Tiered by S-2's rule at =COMPLETION_WORD_SYNC_MAX= (64 KiB): under it
+  the scan runs in the trigger segment, over it the source parks on a
+  background scan over an O(1) snapshot (the =replace_jobs= park shape,
+  staged in =iota-lua/word_jobs.rs=) — so the source demonstrates both
+  legs of the seam. Its word class is ASCII =[%w_]=, deliberately
+  narrower than the Unicode class the prefix anchor uses (§12). No
+  persistent index at alpha (CP-12).
 - *path* :: triggered by =/= or explicit; completes the path token
   before point via a =list_dir= io effect (a small new arm in the
   AL2 io family — stage, park, resume with entries). Serves both
@@ -498,7 +506,7 @@ skipped source, never a raised error, never a dead session.
   fits (the DIAGNOSTIC_CAP convention, made truthful in both
   directions).
 
-* 10. Slice plan [5/5]
+* 10. Slice plan [6/6]
 
 ** DONE CS-1 — session + panel + buffer-word, end to end
 CLOSED: [2026-08-25 Tue]
@@ -552,6 +560,21 @@ recorded here.
 
 /Proof:/ Gates (a)/(b)/(c) numbers in §12; composed =:bench= on the
 LS-6 dogfood buffer with a session open.
+
+** DONE CS-7 — the 2026-09-08 review repairs
+CLOSED: [2026-09-08 Tue]
+Not a feature slice: the five completion findings of the 2026-09-08
+code review, landed on top of CS-1..CS-6. Session state gets an owner
+(=__session_ended=, =forget_view=, the =view-closed= hook); store
+admission follows source priority at the cap and =clipped= becomes
+per-source and retractable; the LSP response is truncated and
+liveness-checked before conversion; the buffer-word scan moves into
+Rust bounded by =WORD_CANDIDATE_LIMIT=, gains its S-2 parked tier, and
+=__open=/=__install= refuse to convert past =CANDIDATE_CAP= rows.
+
+/Proof:/ §12's two as-built notes; gate (d) added to
+=measure_completion= and gates (a)/(b)/(c) re-run unchanged; no wire
+change, corpus untouched.
 
 ** Dependencies
 CS-2 needs CS-1. CS-3 needs CS-2 (ranking consumes =sortText= /
@@ -1173,3 +1196,101 @@ Deviations, discoveries, and named gaps:
 - *Named follow-ups.* =search_jobs= and =project_search= keep per-view
   tables of the same shape and are not pruned by =view-closed= yet; the
   hook is the place to do it.
+
+*CS-7 (2026-09-08), part two.* The buffer-word source, from the same
+review: P1, unbounded synchronous work ahead of the cap. No wire
+change, corpus untouched. The Lua surface gains
+=iota.completion.__scan_words= / =__stage_words= / =__take_words= and
+the =__word_sync_max= threshold, all engine privates, plus an
+=opts.clipped_sources= list on =__open=; the =word_scan= effect joins
+the dispatcher's arms beside =replace_gather=.
+
+- *The scan was Lua's, and unbounded.* =ctx.buffer:text()= materialised
+  the whole rope into a Lua string, =gmatch= walked it with a =seen=
+  table, =stamped= copied the list, =consult= copied it into =merged=,
+  and =__open= converted every row before the store clipped: 315 ms on
+  a 966 KiB buffer, in one segment, which under =completion.auto= is an
+  insertion segment. =collect_words= now does the pass in Rust with the
+  dedup over borrowed slices, stopping at =WORD_CANDIDATE_LIMIT=.
+- *The limit is the source's, not the store's.* =WORD_CANDIDATE_LIMIT=
+  is named apart from =CANDIDATE_CAP= at the same value because it
+  answers a different question: the cap is the store's contention
+  policy, which priority admission settles, while the limit bounds one
+  source's scan and the crossing it pays for. Raising one does not
+  oblige the other.
+- *Nothing else may be unbounded either.* =__open= and =__install= stop
+  converting after =CANDIDATE_CAP= rows and mark the batch clipped, so
+  a third-party source cannot make the crossing scale with what it
+  chose to offer. At =__install= the loss is the named source's; at
+  =__open= it is unattributed and unretractable, which is the truth of
+  it — an opening batch is already merged across sources and nothing
+  re-serves it.
+- *The parked tier (S-2).* Over =COMPLETION_WORD_SYNC_MAX= the source
+  stages an O(1) store snapshot in =word_jobs= and yields a =word_scan=
+  effect; the job scans off-thread with periodic cancellation checks
+  and stashes the words back; the resumed segment takes them and
+  returns them as an ordinary parked batch, so =spawn_gather= and
+  =install_batch= needed no change at all. A cancelled scan drops its
+  entry and never resumes; =word_jobs::clear= joins the C-g sweep
+  beside =replace_jobs::clear=.
+
+Measured (gate (d), =measure_completion=, release, p50, 2026-09-08):
+
+| shape                           | trigger p50 |
+|---------------------------------+-------------|
+| 1 000 distinct words (10 KiB)   |      2.1 ms |
+| 10 000 distinct words (107 KiB) |      7.9 ms |
+| 100 000 distinct words (1 MiB)  |      8.3 ms |
+| 64 KiB repeated words           |     0.35 ms |
+| 256 KiB repeated words          |      1.2 ms |
+| 1 MiB repeated words            |      4.7 ms |
+
+Parked tier over 1 MiB: trigger+stage 298 µs, resume+install 36 µs.
+Slope on the repetitive shape 4.5 µs/KiB, which is what sizes
+=COMPLETION_WORD_SYNC_MAX= at 64 KiB (≈ 0.35 ms, a third of the ~1 ms
+keystroke class the automatic trigger shares with its insertion
+segment; 256 KiB would spend the whole of it). Gates (a), (b) and (c)
+re-run inside their CS-5 envelopes: re-rank slope 67.7 ns/candidate,
+sync trigger→panel at the cap 7.4 ms, LSP batch install 13.9 ms, plain
+accept 21 µs — all unchanged in kind, so neither the eviction pass nor
+the bounded scan moved the phase gate.
+
+Deviations, discoveries, and named gaps:
+- *The distinct-word count, not the byte count, is what costs.* The two
+  buffer shapes in the table differ by 20× in bytes and 4× in time,
+  and the dense shapes are dominated not by the scan but by the
+  candidates crossing the boundary — ≈ 2 µs each, the same term gate
+  (b) measures. The threshold is a byte size because bytes are the only
+  thing testable before scanning, and it is sized against the
+  repetitive shape, where the limit never binds and the buffer is paid
+  for whole.
+- *Parking moves the crossing too, and that is half its value.* A
+  word-dense buffer's batch costs frame-class time crossing at the
+  limit whichever tier it takes; past the threshold that cost lands on
+  the gather's own background segment instead of on a keystroke.
+- *A small but word-dense buffer still pays on the keystroke.* 10 KiB
+  of distinct words is 2.1 ms of crossing inside the trigger — far
+  inside the review's 315 ms and bounded now, but outside the ~1 ms
+  class the automatic trigger rides. Lowering the threshold does not
+  help (the scan is not the cost); lowering =WORD_CANDIDATE_LIMIT= or
+  moving the crossing itself off the segment would. Named, not fixed.
+- *The scan's word class stayed ASCII.* The Lua pattern =[%w_]= was
+  ASCII-only under Lua's default locale, and =collect_words= keeps it
+  so, while =is_word_char= — the prefix anchor's predicate, moved into
+  core beside the scan — remains Unicode-aware. They therefore disagree
+  in one place: the anchor takes =naïve= whole, the scan sees =na= and
+  =ve=. Widening the scan is a change to which words every buffer
+  offers and belongs on its own evidence, so it is a named follow-up
+  rather than a side effect of moving the scan into Rust.
+- *A clip from a synchronous source needs a channel of its own.* One
+  merged batch, several sources: the flag cannot ride inside the list,
+  so it travels as =opts.clipped_sources= — the channel =incomplete=
+  already rides — and stays per-source and therefore retractable.
+- *=word_jobs= carries no version guard*, unlike =replace_jobs=. Words
+  are position-independent, so a buffer that moved during the scan
+  invalidates nothing; the session generation at =__install= is the
+  only staleness question and it was already asked there.
+- *Named follow-ups.* The Unicode word class above; an incrementally
+  maintained word index only if measurement demands it (CP-12 stands —
+  it does not yet); and =search_jobs= / =project_search=' per-view
+  tables, still unpruned by =view-closed=.

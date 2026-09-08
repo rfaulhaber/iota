@@ -40,6 +40,7 @@ use iota_lua::search_jobs;
 use iota_lua::state::ModeChanges;
 use iota_lua::syntax_jobs;
 use iota_lua::ui::{self, LayoutWindow, UiEffect, UiEffects};
+use iota_lua::word_jobs;
 use iota_lua::{keymap, register};
 use iota_protocol::{
     ClientNotification, ClientRequest, ClientResponse, CursorShape, CursorStyle, Disconnected,
@@ -740,6 +741,7 @@ impl ServeLoop {
         let lua = self.runtime.lua();
         project_search::clear(lua);
         replace_jobs::clear(lua);
+        word_jobs::clear(lua);
         iota_lua::io_effects::clear(lua);
         lsp::clear_requests(lua);
         // Sessions last: their parked gathers died with `cancel_all` above and

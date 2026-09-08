@@ -700,15 +700,33 @@ iota.mode.define("completion", {
 
 -- Words ≥ 3 chars from the session's buffer, deduped, in buffer order, the
 -- word being typed excluded (completing a token to itself is noise). The
--- scan itself is `__scan_words` (docs/completion.org §6): one Rust pass
--- bounded by the engine's word limit, so neither the work nor the crossing
--- scales with what the buffer happens to contain.
+-- scan itself is Rust (docs/completion.org §6): one pass bounded by the
+-- engine's word limit, so neither the work nor the crossing scales with
+-- what the buffer happens to contain.
+--
+-- Tiered by S-2's rule. A buffer inside `__word_sync_max` scans in this
+-- segment and its words are in the panel the trigger opens; a larger one
+-- parks on a background scan over an O(1) snapshot and installs when it
+-- lands, which is the ordinary parked-source path — the panel opens with
+-- whatever else was ready and never waits.
 iota.completion.register({
   name = "buffer-word",
   complete = function(ctx)
     if ctx.site ~= "buffer" then return nil end
     local opts = { min_len = 3, exclude = ctx.prefix }
-    local words, clipped = iota.completion.__scan_words(ctx.buffer, opts)
+    local max = iota.completion.__word_sync_max
+    if not max or ctx.buffer:len_bytes() <= max then
+      local words, clipped = iota.completion.__scan_words(ctx.buffer, opts)
+      words.clipped = clipped or nil
+      return words
+    end
+    local token = iota.completion.__stage_words(ctx.buffer, opts)
+    coroutine.yield({ __effect = "word_scan", token = token })
+    local words, clipped = iota.completion.__take_words(token)
+    if words == nil then
+      -- Swept or cancelled: the §9 supersession, not news.
+      return nil, { code = "cancelled", message = "word scan cancelled" }
+    end
     words.clipped = clipped or nil
     return words
   end,

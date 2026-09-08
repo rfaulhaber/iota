@@ -1244,6 +1244,44 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
         )?,
     )?;
 
+    // The parked half of the same scan (§6): snapshot the buffer's store
+    // under the editor borrow, stage it after the borrow drops, and hand
+    // back the token the source yields a `word_scan` effect with.
+    completion.set(
+        "__stage_words",
+        lua.create_function(
+            |lua, (buffer, opts): (UserDataRef<BufferHandle>, Option<Table>)| {
+                let buffer_id = buffer.id();
+                drop(buffer);
+                let (min_len, exclude, limit) = scan_options(opts.as_ref())?;
+                let store = {
+                    let editor = lua
+                        .app_data_ref::<Editor>()
+                        .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+                    let buffer = editor
+                        .buffer(buffer_id)
+                        .ok_or_else(|| mlua::Error::external("buffer closed"))?;
+                    buffer.snapshot_store()
+                };
+                crate::word_jobs::stage(lua, store, min_len, exclude, limit)
+            },
+        )?,
+    )?;
+
+    // Consume a landed word scan on the resumed segment. `words` is nil when
+    // the token names no completed scan — swept by C-g, or cancelled with
+    // the gather — which the source reports as a cancellation rather than an
+    // empty batch.
+    completion.set(
+        "__take_words",
+        lua.create_function(|lua, token: u64| {
+            Ok(match crate::word_jobs::take_result(lua, token) {
+                Some((words, clipped)) => (Some(words), clipped),
+                None => (None, false),
+            })
+        })?,
+    )?;
+
     // The auto-gate cache (CP-5): Lua policy pushes "is completion.auto
     // enabled anywhere" down so the sweep's check never enters Lua.
     completion.set(
@@ -2506,6 +2544,111 @@ mod tests {
             ["wanted_completion", "(clipped)"],
             "the ranked source must not be locked out by the cheap one"
         );
+    }
+
+    // ── CS-7: the parked word-scan tier ──────────────────────────────
+
+    /// A threshold small enough that a word or two of fixture text takes the
+    /// background path (the `search_jobs::TINY` convention).
+    const WORD_TINY: usize = 8;
+
+    /// A runtime whose buffer-word source is tiered at `threshold`, with a
+    /// dispatcher to drive the park and the caret at the end of the text.
+    fn word_fixture(text: &str, threshold: usize) -> (LuaRuntime, ViewId, Dispatcher) {
+        let (runtime, _, view) = setup(text);
+        crate::word_jobs::install_with_threshold(runtime.lua(), threshold).unwrap();
+        let dispatcher = Dispatcher::new(Arc::new(Scheduler::new(Handle::current())));
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        runtime
+            .exec(
+                "iota.command.define('t-trig', function() ok = iota.completion.trigger(view) end)",
+            )
+            .unwrap();
+        (runtime, view, dispatcher)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn word_source_parks_over_the_threshold_and_installs_its_batch() {
+        let (runtime, view, mut dispatcher) = word_fixture("alpha almond beta al", WORD_TINY);
+        dispatcher.dispatch(runtime.lua(), "t-trig").unwrap();
+        runtime.exec("assert(ok == true)").unwrap();
+        // buffer-word is the only source with anything to say and it parked,
+        // so the trigger's own segment opens an empty session.
+        assert!(panel_labels(runtime.lua(), view).is_empty());
+
+        dispatcher.drain_spawns(runtime.lua());
+        assert_eq!(dispatcher.parked_count(), 1);
+        pump_all(&runtime, &mut dispatcher).await;
+
+        let labels = panel_labels(runtime.lua(), view);
+        assert!(labels.iter().any(|l| l == "alpha"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "almond"), "{labels:?}");
+        assert!(!labels.iter().any(|l| l == "beta"), "{labels:?}");
+        assert!(
+            !crate::word_jobs::has_pending(runtime.lua()),
+            "the landed scan was consumed"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn word_source_stays_synchronous_under_the_threshold() {
+        let (runtime, view, mut dispatcher) = word_fixture("alpha almond beta al", 64 * 1024);
+        dispatcher.dispatch(runtime.lua(), "t-trig").unwrap();
+        runtime.exec("assert(ok == true)").unwrap();
+        let labels = panel_labels(runtime.lua(), view);
+        assert!(labels.iter().any(|l| l == "alpha"), "{labels:?}");
+        dispatcher.drain_spawns(runtime.lua());
+        assert_eq!(
+            dispatcher.parked_count(),
+            0,
+            "a buffer inside the threshold never leaves the trigger segment"
+        );
+        assert!(!crate::word_jobs::has_pending(runtime.lua()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_mid_word_scan_leaves_nothing_behind() {
+        let (runtime, view, mut dispatcher) = word_fixture("alpha almond beta al", WORD_TINY);
+        dispatcher.dispatch(runtime.lua(), "t-trig").unwrap();
+        dispatcher.drain_spawns(runtime.lua());
+        assert_eq!(dispatcher.parked_count(), 1);
+        // The C-g sweep, mid-scan: the gather dies, the staged snapshot
+        // sweeps, and a job that outran the sweep stashes into nothing.
+        dispatcher.cancel_all();
+        Dispatcher::clear_spawns(runtime.lua());
+        crate::word_jobs::clear(runtime.lua());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = dispatcher
+            .pump_blocking(runtime.lua(), Duration::from_millis(20))
+            .unwrap();
+        assert!(panel_labels(runtime.lua(), view).is_empty());
+        assert!(!crate::word_jobs::has_pending(runtime.lua()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stale_word_scan_does_not_install() {
+        let (runtime, view, mut dispatcher) = word_fixture("alpha almond beta al", WORD_TINY);
+        dispatcher.dispatch(runtime.lua(), "t-trig").unwrap();
+        dispatcher.drain_spawns(runtime.lua());
+        assert_eq!(dispatcher.parked_count(), 1);
+        // The session dies while the scan is out: its words belong to
+        // nothing by the time they land.
+        runtime.exec("iota.completion.dismiss(view)").unwrap();
+        pump_all(&runtime, &mut dispatcher).await;
+
+        runtime
+            .exec("assert(not iota.completion.active(view))")
+            .unwrap();
+        let total: Option<usize> = runtime
+            .lua()
+            .load("return iota.completion.__total(view)")
+            .eval()
+            .unwrap();
+        assert_eq!(total, None, "no session was resurrected to install into");
+        assert!(panel_labels(runtime.lua(), view).is_empty());
+        assert!(!crate::word_jobs::has_pending(runtime.lua()));
     }
 
     // ── CS-7: session-state ownership ────────────────────────────────

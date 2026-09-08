@@ -22,4 +22,5 @@ pub mod syntax_jobs;
 pub mod task;
 pub mod ui;
 pub mod view;
+pub mod word_jobs;
 pub mod workspace;
