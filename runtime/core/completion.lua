@@ -559,7 +559,18 @@ function iota.completion.accept(view)
       iota.message("lsp: " .. err.message)
     elseif step and step.edit then
       local result, aerr = iota.lsp.apply_edit(step)
-      if not result then iota.message("lsp: " .. aerr.message) end
+      if not result then
+        iota.message("lsp: " .. aerr.message)
+      elseif #result.failed > 0 then
+        -- A resolved auto-import can touch another file. This site has no
+        -- client id to open a window on a kept buffer, so the echo is the
+        -- only trace of an edit that landed in memory but not on disk.
+        local parts = {}
+        for _, entry in ipairs(result.failed) do
+          parts[#parts + 1] = (entry.path or "<unknown>") .. " (" .. entry.code .. ")"
+        end
+        iota.message("lsp: not saved, kept open: " .. table.concat(parts, ", "))
+      end
     end
   end
   return true
