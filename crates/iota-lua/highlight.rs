@@ -60,12 +60,16 @@ pub struct StyleDef {
 const RANGE_TAIL_THRESHOLD: usize = 256;
 
 /// VM-wide style interner. Id 0 is reserved for the client-default style, so
-/// interned entries start at 1. Newly interned entries queue for the server
-/// to push as a style-table update before any span references them (HL-4).
+/// interned entries start at 1. The log is append-only — `all[i]` is id
+/// `i + 1` — so each connection can track its own high-water mark and ask
+/// for everything interned since its last look via [`styles_since`],
+/// independently of what any other connection has already seen (HL-4).
+/// Growth is bounded in practice: styles come from theme policy resolving a
+/// fixed vocabulary of highlight captures, not from user input.
 #[derive(Debug, Default)]
 struct StyleRegistry {
     ids: HashMap<StyleDef, u32>,
-    pending: Vec<(u32, StyleDef)>,
+    all: Vec<StyleDef>,
 }
 
 impl StyleRegistry {
@@ -75,7 +79,7 @@ impl StyleRegistry {
         }
         let id = self.ids.len() as u32 + 1;
         self.ids.insert(def, id);
-        self.pending.push((id, def));
+        self.all.push(def);
         id
     }
 }
@@ -421,13 +425,24 @@ pub fn line_spans(
     Some(out)
 }
 
-/// Drain the styles interned since the last drain — the server pushes these
-/// as a style-table update before the render message referencing them.
-pub fn take_new_styles(lua: &Lua) -> Vec<(u32, StyleDef)> {
-    match lua.app_data_mut::<StyleRegistry>() {
-        Some(mut registry) => std::mem::take(&mut registry.pending),
-        None => Vec::new(),
-    }
+/// Styles interned since `mark` (a prior call's returned high-water mark),
+/// plus the mark to pass next time. Each connection keeps its own mark, so a
+/// fresh connection (mark 0) replays the whole backlog while an
+/// already-caught-up one gets only what's new; the server pushes these as a
+/// style-table update before the render message referencing them. `mark` is
+/// clamped defensively; it should never exceed the log's length, since it
+/// only ever comes from this function's own return value.
+pub fn styles_since(lua: &Lua, mark: u32) -> (Vec<(u32, StyleDef)>, u32) {
+    let Some(registry) = lua.app_data_ref::<StyleRegistry>() else {
+        return (Vec::new(), mark);
+    };
+    let start = (mark as usize).min(registry.all.len());
+    let new = registry.all[start..]
+        .iter()
+        .enumerate()
+        .map(|(i, &def)| ((start + i) as u32 + 1, def))
+        .collect();
+    (new, registry.all.len() as u32)
 }
 
 /// Spans for the missing lines: the root's captures first, then each injected
@@ -671,7 +686,7 @@ mod tests {
             .expect("span over `main`");
         assert_ne!(name.style, keyword.style);
 
-        let new = take_new_styles(runtime.lua());
+        let (new, _) = styles_since(runtime.lua(), 0);
         assert!(
             new.iter().any(|(sid, _)| *sid == keyword.style),
             "keyword style must be queued for the style table"
@@ -756,7 +771,7 @@ mod tests {
         assert_eq!(extra.from, Some(0));
         let spans = line_spans(runtime.lua(), id, &[0]).expect("highlighter still attaches");
         assert!(spans[&0].is_empty(), "no theme → no styled spans");
-        assert!(take_new_styles(runtime.lua()).is_empty());
+        assert!(styles_since(runtime.lua(), 0).0.is_empty());
     }
 
     // ── TS-7: injection layer highlighting ───────────────────────────────
@@ -833,7 +848,8 @@ mod tests {
         refresh(runtime.lua(), id, &damage);
         let spans = line_spans(runtime.lua(), id, &[0]).unwrap();
 
-        let italic: HashSet<u32> = take_new_styles(runtime.lua())
+        let italic: HashSet<u32> = styles_since(runtime.lua(), 0)
+            .0
             .iter()
             .filter(|(_, def)| def.italic)
             .map(|(sid, _)| *sid)
@@ -944,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn registry_interns_once_and_queues_new_entries() {
+    fn registry_interns_once_and_appends_new_entries() {
         let mut registry = StyleRegistry::default();
         let def = StyleDef {
             bold: true,
@@ -954,7 +970,34 @@ mod tests {
         let b = registry.intern(def);
         assert_eq!(a, b);
         assert_eq!(a, 1, "interned ids start after the default id 0");
-        assert_eq!(registry.pending.len(), 1);
+        assert_eq!(registry.all.len(), 1);
+    }
+
+    #[test]
+    fn styles_since_returns_only_the_entries_above_the_mark() {
+        let lua = Lua::new();
+        let first = StyleDef {
+            bold: true,
+            ..StyleDef::default()
+        };
+        let second = StyleDef {
+            italic: true,
+            ..StyleDef::default()
+        };
+        intern(&lua, first);
+        intern(&lua, second);
+
+        let (since_0, mark) = styles_since(&lua, 0);
+        assert_eq!(since_0, vec![(1, first), (2, second)]);
+        assert_eq!(mark, 2);
+
+        let (since_1, mark) = styles_since(&lua, 1);
+        assert_eq!(since_1, vec![(2, second)]);
+        assert_eq!(mark, 2);
+
+        let (since_2, mark) = styles_since(&lua, 2);
+        assert!(since_2.is_empty());
+        assert_eq!(mark, 2);
     }
 
     /// One measurement pass for [`measure_highlight_phases`]: per-keystroke

@@ -1451,6 +1451,11 @@ struct Connection {
     /// would fail to decode them, not skip them. Starts at `(major, 0)`; a
     /// pre-`Hello` connection receives no gated notification anyway.
     negotiated: ProtocolVersion,
+    /// This connection's high-water mark into the VM-wide style registry
+    /// (RV-K1): `render_view` sends everything interned since this mark
+    /// before the render that references it, so a fresh connection replays
+    /// the whole backlog and an already-caught-up one gets only the delta.
+    style_mark: u32,
 }
 
 impl Connection {
@@ -1465,6 +1470,7 @@ impl Connection {
             layout: None,
             last_render: HashMap::new(),
             negotiated: ProtocolVersion::new(PROTOCOL_VERSION.major, 0),
+            style_mark: 0,
         }
     }
 
@@ -2031,9 +2037,11 @@ fn render_view(
         )))?;
     }
     conn.last_render.insert(wire_view, state);
-    // Any styles the render interned must reach the client before the spans
-    // that reference them (docs/treesitter.org §6, HL-4).
-    let new_styles = iota_lua::highlight::take_new_styles(runtime.lua());
+    // Any styles interned since this connection last looked must reach it
+    // before the spans that reference them (docs/treesitter.org §6, HL-4) —
+    // a fresh connection replays the whole backlog here.
+    let (new_styles, mark) = iota_lua::highlight::styles_since(runtime.lua(), conn.style_mark);
+    conn.style_mark = mark;
     if !new_styles.is_empty() {
         transport.send(FromServer::Notification(ServerNotification::StyleTable(
             render::style_updates(new_styles),
@@ -2455,6 +2463,203 @@ mod tests {
         );
 
         client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    /// A client attaching after styles are already interned (RV-K1) opens a
+    /// fresh view onto the shared scratch buffer (P4-9) and so gets a full
+    /// snapshot on its first render — which must not reference any style id
+    /// its own `StyleTable` stream hasn't announced yet. Pre-fix, the
+    /// registry's drain was global and one-shot: A's earlier render had
+    /// already emptied it, so B's snapshot styled spans with ids B never saw.
+    #[test]
+    fn late_joining_client_receives_the_style_backlog() {
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            Server::new().unwrap().serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+
+        client_a
+            .send(FromClient::Notification(ClientNotification::TextInput {
+                text: "fn main() {}".to_owned(),
+            }))
+            .unwrap();
+        client_a.recv().unwrap(); // the insert's (unstyled) delta
+
+        client_a
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "set-language".to_owned(),
+                    args: vec!["rust".to_owned()],
+                },
+            ))
+            .unwrap();
+        // Drain A's own StyleTable and render by type so the registry has
+        // settled before B joins.
+        loop {
+            if let FromServer::Notification(
+                ServerNotification::ViewDelta(_) | ServerNotification::ViewSnapshot(_),
+            ) = client_a.recv().unwrap()
+            {
+                break;
+            }
+        }
+
+        client_b
+            .send(FromClient::Request {
+                id: RequestId(0),
+                request: ClientRequest::Hello {
+                    client_name: "test".to_owned(),
+                    version: PROTOCOL_VERSION,
+                },
+            })
+            .unwrap();
+
+        let mut known_ids = HashSet::new();
+        let lines = loop {
+            match client_b.recv().unwrap() {
+                FromServer::Notification(ServerNotification::StyleTable(update)) => {
+                    known_ids.extend(update.entries.iter().map(|(id, _)| id.0));
+                }
+                FromServer::Notification(ServerNotification::ViewDelta(delta)) => {
+                    break delta.lines;
+                }
+                FromServer::Notification(ServerNotification::ViewSnapshot(snap)) => {
+                    break snap.lines;
+                }
+                _ => {}
+            }
+        };
+
+        let referenced = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .any(|span| span.style.0 > 0);
+        assert!(referenced, "expected B's snapshot to carry a styled span");
+        for line in &lines {
+            for span in &line.spans {
+                assert!(
+                    span.style.0 == 0 || known_ids.contains(&span.style.0),
+                    "B's render references style {} before any StyleTable announced it",
+                    span.style.0
+                );
+            }
+        }
+
+        client_a
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        client_b
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    /// A client that attached before any style existed must still learn about
+    /// styles interned afterward by another connection: B's next render,
+    /// reached through `broadcast_to_observers` rather than its own input,
+    /// must carry a `StyleTable` covering every id its spans reference.
+    /// Pre-fix, the registry's one-shot drain belonged to whichever
+    /// connection rendered first (A here), leaving B's later resync — which
+    /// carries the already-attached highlighting but finds the shared
+    /// `pending` queue already emptied — with undeclared ids. Attaching a
+    /// language alone bumps no buffer version, so B is only resynced once A
+    /// edits again after the attach; that resync is the one under test.
+    #[test]
+    fn a_second_client_receives_styles_interned_after_it_attached() {
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            Server::new().unwrap().serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        hello(&client_b);
+
+        client_a
+            .send(FromClient::Notification(ClientNotification::TextInput {
+                text: "fn main() {}".to_owned(),
+            }))
+            .unwrap();
+        client_a.recv().unwrap(); // A's own (unstyled) delta
+        // B's resync from that same edit, still unstyled (no language yet) —
+        // drained here so the assertion below cannot pass against it by accident.
+        loop {
+            if let FromServer::Notification(
+                ServerNotification::ViewDelta(_) | ServerNotification::ViewSnapshot(_),
+            ) = client_b.recv().unwrap()
+            {
+                break;
+            }
+        }
+
+        client_a
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "set-language".to_owned(),
+                    args: vec!["rust".to_owned()],
+                },
+            ))
+            .unwrap();
+        // Drain A's own StyleTable and render by type.
+        loop {
+            if let FromServer::Notification(
+                ServerNotification::ViewDelta(_) | ServerNotification::ViewSnapshot(_),
+            ) = client_a.recv().unwrap()
+            {
+                break;
+            }
+        }
+
+        // B never typed or set a language; only A's next edit gives it a
+        // version bump to resync on, and that resync is reached purely
+        // through `broadcast_to_observers`.
+        client_a
+            .send(FromClient::Notification(ClientNotification::TextInput {
+                text: "!".to_owned(),
+            }))
+            .unwrap();
+
+        let mut known_ids = HashSet::new();
+        let lines = loop {
+            match client_b.recv().unwrap() {
+                FromServer::Notification(ServerNotification::StyleTable(update)) => {
+                    known_ids.extend(update.entries.iter().map(|(id, _)| id.0));
+                }
+                FromServer::Notification(ServerNotification::ViewDelta(delta)) => {
+                    break delta.lines;
+                }
+                FromServer::Notification(ServerNotification::ViewSnapshot(snap)) => {
+                    break snap.lines;
+                }
+                _ => {}
+            }
+        };
+
+        let referenced = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .any(|span| span.style.0 > 0);
+        assert!(referenced, "expected B's resync to carry a styled span");
+        for line in &lines {
+            for span in &line.spans {
+                assert!(
+                    span.style.0 == 0 || known_ids.contains(&span.style.0),
+                    "B's render references style {} before any StyleTable announced it",
+                    span.style.0
+                );
+            }
+        }
+
+        client_a
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        client_b
             .send(FromClient::Notification(ClientNotification::Goodbye))
             .unwrap();
         handle.join().unwrap().unwrap();
