@@ -108,12 +108,13 @@ retires "bounded-channel backpressure" from F-1's deferred list.
 
 ** Decisions
 - *P4-29 (a per-connection writer thread; the send half leaves the caller).*
-  =SocketEnd= gains a =crossbeam_channel::bounded::<Vec<u8>>(QUEUE_FRAMES)=
-  feeding a *writer thread* that owns the =SendHalf= — the =Mutex<SendHalf>=
-  disappears, because exactly one thread ever touches it. The writer pops a
-  frame, does one =write_all= of the whole frame (length prefix and payload
-  are concatenated by the caller, so framing stays atomic without a lock),
-  =flush=es, and decrements a shared =queued_bytes: AtomicUsize=. On any I/O
+  =SocketEnd= gains a =crossbeam_channel::bounded= frame queue =QUEUE_FRAMES=
+  deep feeding a *writer thread* that owns the =SendHalf= — the
+  =Mutex<SendHalf>= disappears, because exactly one thread ever touches it.
+  The writer pops a frame, does one =write_all= of the whole frame (length
+  prefix and payload are concatenated by the caller, so framing stays atomic
+  without a lock), =flush=es, and releases the admission budget that frame was
+  charged to (P4-30). On any I/O
   error it sets =dead: AtomicBool=, =shutdown(2)=s the fd (Unix) so the
   reader EOFs and the connection reports =Disconnected= through the *existing*
   path, and exits. Both ends of a connection share the type — the server's
@@ -124,21 +125,39 @@ retires "bounded-channel backpressure" from F-1's deferred list.
   =write_frame= still runs on the caller's thread up to the byte level: it
   =encode=s (so an encode failure is still a synchronous =Disconnected=) and
   builds the exact frame, which gives exact byte accounting. Then it admits:
-  =dead= ⇒ =Err(Disconnected)=; otherwise the frame is admitted iff the queue
-  is *empty* or =queued_bytes + frame ≤ QUEUE_BYTES=. The empty-queue
-  exception exists so a single frame larger than the whole budget — a
-  snapshot of a pathological long line — is still deliverable rather than
-  permanently unsendable. A rejected frame, or a =try_send= that finds the
-  channel full, *evicts*: mark =dead=, =shutdown(2)= the fd, return
-  =Err(Disconnected)=. There is **no grace wait** — waiting is exactly the
-  thing this slice removes; the queue depth /is/ the grace.
+  =dead= ⇒ =Err(Disconnected)=; otherwise the frame must satisfy one of *two*
+  budgets. An *ordinary* frame (=frame ≤ QUEUE_BYTES=) is charged bytes and
+  admitted iff =queued_bytes + frame ≤ QUEUE_BYTES=. A frame larger than the
+  entire budget is *oversized* — a snapshot of a pathological long line — and
+  is charged no bytes at all: it takes one of =OVERSIZED_SLOTS= and is
+  admitted iff a slot is free. Both halves of that split are load-bearing.
+  Charging an oversized frame against the byte budget would refuse every
+  ordinary frame queued behind it for as long as it took to drain through the
+  kernel's ~176 KiB buffer — evicting a peer that was reading perfectly well,
+  which is the failure the slice exists to prevent. Exempting it without a cap
+  would leave the queue unbounded. =QUEUE_FRAMES= caps the two kinds together.
+  A rejected frame, or a =try_send= that finds the channel full, *evicts*:
+  mark =dead=, =shutdown(2)= the fd, return =Err(Disconnected)=. There is
+  **no grace wait** — waiting is exactly the thing this slice removes; the
+  queue depth /is/ the grace.
 
-  =QUEUE_FRAMES = 1024= and =QUEUE_BYTES = 8 MiB=, documented beside
-  =MAX_FRAME=. Derivation: the kernel already buffers 176 KiB, so the queue is
-  the deliberate slack on top of it — ~47× the kernel buffer, comfortably more
-  than the burst a resize/resync storm or a syntax-install repaint produces,
-  and small enough that a stalled client is evicted in well under a second of
-  ordinary editing rather than growing the daemon's RSS without bound.
+  =QUEUE_FRAMES = 1024=, =QUEUE_BYTES = 8 MiB= and =OVERSIZED_SLOTS = 2=,
+  documented beside =MAX_FRAME=. What this end will hold for one peer is
+  therefore bounded by =QUEUE_BYTES + OVERSIZED_SLOTS × MAX_FRAME=; that bound
+  is why =write_frame= also refuses a frame past =MAX_FRAME= outright, which
+  costs nothing since the peer's reader would refuse to allocate for it
+  anyway. Derivations: the kernel already buffers 176 KiB, so the byte budget
+  is the deliberate slack on top of it — ~47× the kernel buffer, comfortably
+  more than the burst a resize/resync storm or a syntax-install repaint
+  produces, and small enough that a stalled client is evicted in well under a
+  second of ordinary editing rather than growing the daemon's RSS without
+  bound. The frame count catches what bytes cannot: a render tick emits a
+  handful of frames per view and a healthy peer's reader thread drains the
+  socket continuously into its own channel, so 1024 frames still outstanding
+  means the peer has stopped reading — and a flood of tiny messages, which the
+  byte budget would barely register, is capped there too. Two oversized slots
+  because a second long line queued behind the first is an ordinary editing
+  sequence, while a third against a peer that has drained neither is not.
 
 - *P4-31 (the slow-client policy is eviction, and the server needs no new
   code path).* Individual messages are *never dropped*. The FIFO carries
@@ -156,11 +175,14 @@ retires "bounded-channel backpressure" from F-1's deferred list.
 
 - *P4-32 (bounded flush window on drop).* =Drop= closes the frame channel so
   the writer drains and exits. If the connection is not already =dead=, it
-  then waits a *bounded* window (a =bounded(1)= ack the writer sends once it
-  has drained cleanly, =recv_timeout= ≈ 500 ms) — otherwise a final
-  =Shutdown= notification or last render queued microseconds before teardown
-  would be truncated by the =shutdown(2)= that follows. Then the existing
-  P4-18 sequence: =shutdown(fd, SHUT_RDWR)= — which also unblocks a writer
+  then waits a *bounded* window (a =bounded(1)= ack, =recv_timeout= ≈ 500 ms)
+  — otherwise a final =Shutdown= notification or last render queued
+  microseconds before teardown would be truncated by the =shutdown(2)= that
+  follows. The writer sends that ack whenever it stops writing: after
+  draining cleanly, and equally on its way out after a write error, so a peer
+  that vanished with frames still queued ends the window at once instead of
+  costing the serve thread the whole grace. Then the existing P4-18 sequence:
+  =shutdown(fd, SHUT_RDWR)= — which also unblocks a writer
   parked in =write_all= against a stalled peer, so the join is bounded — then
   join writer, join reader. A dead connection skips the wait entirely, so
   tearing an evicted client down is prompt. Non-Unix has no way to interrupt
@@ -177,9 +199,10 @@ retires "bounded-channel backpressure" from F-1's deferred list.
 
 ** Where code lives
 =iota-protocol/socket.rs=: the writer thread, the shared =WriterState=
-(=queued_bytes= / =dead= / =evicted= / the connection's descriptor), the
-=QUEUE_FRAMES= and =QUEUE_BYTES= constants beside =MAX_FRAME=, the rewritten
-=write_frame=, and the P4-32 =Drop=. =iota-protocol/transport.rs=: =ServerTransport::evicted()=,
+(=queued_bytes= / =oversized= / =dead= / =evicted= / the connection's
+descriptor), the =QUEUE_FRAMES=, =QUEUE_BYTES= and =OVERSIZED_SLOTS= constants
+beside =MAX_FRAME=, the rewritten =write_frame=, and the P4-32 =Drop=.
+=iota-protocol/transport.rs=: =ServerTransport::evicted()=,
 matching =false= on the in-process arm. =iota-server/lib.rs=: one
 =log::warn!= at =remove_session=, so an eviction is distinguishable in the log
 from a client that hung up — =iota-protocol= has no =log= dependency and
@@ -193,8 +216,17 @@ eventually returns =Err(Disconnected)= — this *hangs* on the unfixed code);
 queued bytes stay bounded under a flood (a test accessor); 500 frames arrive
 in order over a real pair (runs everywhere, including the Windows check);
 dropping an end flushes what is queued to a healthy reader; dropping with a
-stalled peer returns promptly instead of joining a parked writer. Server
-(=lib.rs=, real socket daemon): =a_stalled_client_does_not_block_the_others=
+stalled peer returns promptly instead of joining a parked writer. The
+oversized budget gets three of its own: an oversized frame followed
+immediately by 200 ordinary ones reaches a reading peer in order and evicts
+nobody; two oversized frames back to back are both delivered; a third, against
+a peer that has drained neither, is refused with =evicted()= set. Two more pin
+teardown and the flag: dropping an end whose peer has already hung up with a
+frame queued returns far inside =FLUSH_GRACE= (measured with an =Instant=),
+and an ordinary peer hangup leaves =evicted()= false, so a client that simply
+left is never logged as a slow one.
+
+Server (=lib.rs=, real socket daemon): =a_stalled_client_does_not_block_the_others=
 — client A connects normally, client B is a raw =UnixStream= that hand-frames
 its =Hello= and never reads; A floods the shared buffer and must keep
 receiving renders on a deadline — and
@@ -205,18 +237,23 @@ the other, =SIGCONT= and observe the eviction.
 
 ** As-built (2026-09-08)
 Shipped as designed. =SocketEnd= now holds a =bounded(QUEUE_FRAMES)= frame
-queue, a shared =WriterState= (=queued_bytes= / =dead= / =evicted= / the
-descriptor), and both =JoinHandle=s; the =Mutex<SendHalf>= is gone, so
-=parking_lot= is no longer used anywhere in =iota-protocol=. =write_frame=
-encodes, concatenates prefix and payload into one =Vec<u8>= (the writer emits
-each frame with a single =write_all=, so framing stays atomic without a lock),
-admits via one =fetch_update= on =queued_bytes=, and =try_send=s; a rejected
-frame or a full channel calls =evict=. =ServerTransport::evicted()= (=false=
-on the in-process arm) is read once, at =remove_session=, which logs the
-=log::warn!=. No wire change, no version bump, golden corpus untouched at 34
-pins.
+queue, a shared =WriterState= (=queued_bytes= / =oversized= / =dead= /
+=evicted= / the descriptor), and both =JoinHandle=s; the =Mutex<SendHalf>= is
+gone, so =parking_lot= is no longer used anywhere in =iota-protocol=.
+=write_frame= encodes, refuses anything past =MAX_FRAME=, concatenates prefix
+and payload into one =Vec<u8>= (the writer emits each frame with a single
+=write_all=, so framing stays atomic without a lock), admits via one
+=fetch_update= — on =queued_bytes= for an ordinary frame, on =oversized= for
+one past the budget — and =try_send=s a =Queued= tagged with which budget took
+it, so the writer releases the same one. A rejected frame or a *full* channel
+calls =evict=; a =try_send= that finds the channel *disconnected* does not,
+because that means the writer had already exited on a write error — the peer
+hung up, which is a plain =Disconnected= and not this end's doing.
+=ServerTransport::evicted()= (=false= on the in-process arm) is read once, at
+=remove_session=, which logs the =log::warn!=. No wire change, no version
+bump, golden corpus untouched at 34 pins.
 
-*Two discoveries.* (1) Moving the send half onto the writer thread invalidated
+*Three discoveries.* (1) Moving the send half onto the writer thread invalidated
 P4-18's stashed =RawFd=: the reasoning there was "a split half is still alive,
 so the fd is open", but either thread may now drop its half early (peer EOF, a
 write error), so =shutdown(2)= could reach a descriptor the OS had recycled.
@@ -225,17 +262,32 @@ with the original kept only as a fallback if duplicating fails — strictly
 safer than what F-4 shipped, and the reason a small =SocketFd= type exists.
 (2) A socket connection now costs *three* threads (reader, writer, and F-2's
 forwarder), extending the F-2 as-built note; collapsing reader and forwarder
-remains the same future optimization.
+remains the same future optimization. (3) The flush window is released by the
+ack, not by channel teardown. The writer's =Sender<()>= is dropped when its
+thread exits, which disconnects =drained= and wakes =recv_timeout= on its own
+— but only as an incidental consequence of drop order, one refactor away from
+silently costing the serve thread 500 ms per vanished peer. The writer sends
+the ack explicitly on its error exit, so promptness is a property of the two
+threads' protocol rather than of who owns which channel end.
 
-Tests: 7 new (5 protocol, 2 server), 1107 passing / 5 ignored, clippy + fmt
-clean. The three stalled-peer protocol tests run their work on a *detached*
-thread behind a 30 s deadline: the regression they guard is an unbounded
-block, and a scoped join would hang the suite where failing it is the point.
+Tests: 12 new (10 protocol, 2 server), 1112 passing / 5 ignored, clippy + fmt
+clean. The stalled-peer protocol tests run their work on a *detached* thread
+behind a 30 s deadline: the regression they guard is an unbounded block, and a
+scoped join would hang the suite where failing it is the point.
 Confirmed against the unfixed code first — both server tests failed at flood
 round 5 ("the acting client stopped hearing back"), and restoring a blocking
 send made all three protocol deadline tests fail; removing the P4-32 flush
 window alone made =dropping_an_end_flushes_queued_frames= fail with a
-truncated stream.
+truncated stream. The oversized tests were written the same way against the
+single-budget rule they replace: charging an 8 MiB frame to the byte budget
+refused the very next ordinary frame and evicted a peer that was reading, and
+refused the *second* oversized frame outright against a stalled one.
+
+The two honesty tests — prompt teardown after a peer hangup, and =evicted()=
+staying false through one — pass on either rule, because both defects they
+pin are races (the writer's exit ordering, and a =try_send= that observes the
+channel disconnected before it observes =dead=) that a test cannot schedule.
+They are regression guards on a contract, not reproductions.
 
 Live smoke (one daemon, two =--mode connect --debug= clients): with B
 =SIGSTOP=ped, A typed 60 × 16 KiB and its marker line rendered *within the

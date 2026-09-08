@@ -53,7 +53,12 @@ const MAX_FRAME: u32 = 64 * 1024 * 1024;
 
 /// Outbound queue depth in frames (P4-30). Together with [`QUEUE_BYTES`] this
 /// is the slack a peer may fall behind by before it is evicted; the frame count
-/// additionally caps a flood of tiny messages.
+/// additionally caps a flood of tiny messages the byte budget would never
+/// notice. 1024 is far past anything a peer that is reading can accumulate: a
+/// render tick emits a handful of frames per view, and the peer's reader thread
+/// drains the socket continuously into its own channel, so a thousand frames
+/// still outstanding here means it has stopped reading — not that it is
+/// momentarily behind.
 pub const QUEUE_FRAMES: usize = 1024;
 
 /// Outbound queue depth in bytes (P4-30) — memory this end will hold for a peer
@@ -64,6 +69,17 @@ pub const QUEUE_FRAMES: usize = 1024;
 /// which has stopped reading is evicted within a second of ordinary editing
 /// instead of growing this process without bound.
 pub const QUEUE_BYTES: usize = 8 * 1024 * 1024;
+
+/// How many frames *larger* than the whole byte budget may be queued at once
+/// (P4-30). Such a frame — a snapshot of a pathological long line — cannot be
+/// charged against [`QUEUE_BYTES`] without refusing every ordinary frame behind
+/// it for as long as it takes to drain through the kernel's ~176 KiB buffer,
+/// which would evict a peer that is reading perfectly well. It takes one of
+/// these slots and no bytes instead, so what this end will hold for a peer is
+/// bounded by `QUEUE_BYTES + OVERSIZED_SLOTS * MAX_FRAME`. Two, so a second
+/// long line queued behind the first is still deliverable while the count stays
+/// a cap rather than a licence.
+pub const OVERSIZED_SLOTS: usize = 2;
 
 /// How long `Drop` waits for the writer to drain a *healthy* peer before the
 /// `shutdown(2)` that would truncate it (P4-32). Bounded, because a peer that
@@ -109,11 +125,24 @@ impl SocketFd {
     }
 }
 
-/// What a [`SocketEnd`] and its writer thread share: how many queued bytes are
-/// not yet on the socket, whether the connection has been declared dead, and
-/// the descriptor either side uses to break the other out of a blocking call.
+/// A frame on its way to the writer thread, tagged with which of the two
+/// admission budgets let it in so the writer releases the same one (P4-30).
+struct Queued {
+    bytes: Vec<u8>,
+    /// `true` when the frame was charged to [`WriterState::queued_bytes`];
+    /// `false` when it was outsized and took an [`OVERSIZED_SLOTS`] slot.
+    counted: bool,
+}
+
+/// What a [`SocketEnd`] and its writer thread share: how much of each admission
+/// budget is not yet on the socket, whether the connection has been declared
+/// dead, and the descriptor either side uses to break the other out of a
+/// blocking call.
 struct WriterState {
     queued_bytes: AtomicUsize,
+    /// Queued frames larger than [`QUEUE_BYTES`], which are admitted against
+    /// [`OVERSIZED_SLOTS`] rather than the byte budget.
+    oversized: AtomicUsize,
     dead: AtomicBool,
     /// Set when *this* end dropped the connection because the peer stopped
     /// draining (P4-31), as opposed to the peer hanging up. `iota-protocol` has
@@ -140,6 +169,17 @@ impl WriterState {
             unsafe { libc::shutdown(self.fd.raw(), libc::SHUT_RDWR) };
         }
     }
+
+    /// Give back whatever admitting `frame` took: its bytes, or its oversized
+    /// slot.
+    fn release(&self, frame: &Queued) {
+        if frame.counted {
+            self.queued_bytes
+                .fetch_sub(frame.bytes.len(), Ordering::AcqRel);
+        } else {
+            self.oversized.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 /// One end of a framed socket connection: a bounded outbound queue feeding a
@@ -151,7 +191,7 @@ impl WriterState {
 pub struct SocketEnd<In> {
     /// Frames awaiting the writer thread. `None` only from `Drop`, which drops
     /// the sender to make the writer drain the queue and exit.
-    frames: Option<Sender<Vec<u8>>>,
+    frames: Option<Sender<Queued>>,
     /// Signalled once by the writer after it drains a closed queue with no
     /// error — the bounded flush window `Drop` waits on (P4-32).
     drained: Receiver<()>,
@@ -179,12 +219,13 @@ impl<In: DeserializeOwned + Send + 'static> SocketEnd<In> {
 
         let state = Arc::new(WriterState {
             queued_bytes: AtomicUsize::new(0),
+            oversized: AtomicUsize::new(0),
             dead: AtomicBool::new(false),
             evicted: AtomicBool::new(false),
             #[cfg(unix)]
             fd,
         });
-        let (frames, outbound) = bounded::<Vec<u8>>(QUEUE_FRAMES);
+        let (frames, outbound) = bounded::<Queued>(QUEUE_FRAMES);
         let (report_drained, drained) = bounded::<()>(1);
         let writer = {
             let state = Arc::clone(&state);
@@ -215,6 +256,11 @@ impl<In: DeserializeOwned + Send + 'static> SocketEnd<In> {
         // without a lock now that one thread owns the send half.
         let bytes = encode(msg).map_err(|_| Disconnected)?;
         let len = u32::try_from(bytes.len()).map_err(|_| Disconnected)?;
+        // A frame the peer's reader would refuse to allocate for is already
+        // undeliverable, and admitting it would blow the queue's memory bound.
+        if len > MAX_FRAME {
+            return Err(Disconnected);
+        }
         let mut frame = Vec::with_capacity(4 + bytes.len());
         frame.extend_from_slice(&len.to_be_bytes());
         frame.extend_from_slice(&bytes);
@@ -223,26 +269,49 @@ impl<In: DeserializeOwned + Send + 'static> SocketEnd<In> {
         let Some(frames) = self.frames.as_ref() else {
             return Err(Disconnected);
         };
-        // Admitted when the queue is empty — one frame larger than the entire
-        // budget (a snapshot of a pathological long line) must still be
-        // deliverable — or when it fits the budget. Anything else means the
-        // peer has stopped draining, and the policy there is eviction, not a
-        // wait and not a dropped message (P4-30/31).
-        if self
-            .state
-            .queued_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
-                (queued == 0 || queued + size <= QUEUE_BYTES).then_some(queued + size)
-            })
-            .is_err()
-        {
+        // Two budgets, because a single frame larger than the whole budget — a
+        // snapshot of a pathological long line — must stay deliverable without
+        // making every ordinary frame behind it unsendable for as long as it
+        // takes to drain. An outsized frame takes one of `OVERSIZED_SLOTS` and
+        // is charged no bytes; everything else is charged against
+        // `QUEUE_BYTES`. Either budget refusing means the peer has stopped
+        // draining, and the policy there is eviction, not a wait and not a
+        // dropped message (P4-30/31).
+        let counted = size <= QUEUE_BYTES;
+        let admitted = if counted {
+            self.state
+                .queued_bytes
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+                    (queued + size <= QUEUE_BYTES).then_some(queued + size)
+                })
+                .is_ok()
+        } else {
+            self.state
+                .oversized
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |slots| {
+                    (slots < OVERSIZED_SLOTS).then_some(slots + 1)
+                })
+                .is_ok()
+        };
+        if !admitted {
             return Err(self.evict());
         }
-        match frames.try_send(frame) {
+        match frames.try_send(Queued {
+            bytes: frame,
+            counted,
+        }) {
             Ok(()) => Ok(()),
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                self.state.queued_bytes.fetch_sub(size, Ordering::AcqRel);
+            // The frame count is the other half of the same backpressure: a
+            // full channel is a peer that is not draining.
+            Err(TrySendError::Full(frame)) => {
+                self.state.release(&frame);
                 Err(self.evict())
+            }
+            // The writer has already exited after a write error, so the peer
+            // hung up on us — an ordinary disconnect, not this end's doing.
+            Err(TrySendError::Disconnected(frame)) => {
+                self.state.release(&frame);
+                Err(Disconnected)
             }
         }
     }
@@ -364,22 +433,25 @@ fn read_loop<In: DeserializeOwned, R: Read>(mut recv: R, tx: &Sender<In>) {
 /// Write queued frames to `send` until the queue closes or the socket breaks.
 /// Owns the send half outright — being the only thread that touches it is what
 /// lets [`SocketEnd::write_frame`] be a channel push instead of a blocking
-/// write (P4-29). `queued_bytes` is decremented only once a frame has actually
-/// reached the socket, so the budget measures memory this end is still holding
+/// write (P4-29). A frame's budget is released only once it has actually
+/// reached the socket, so the budgets measure memory this end is still holding
 /// for the peer. A write error kills the connection: the reader then sees EOF
 /// and the consumer learns through its ordinary `Disconnected` path.
 fn write_loop(
     mut send: SendHalf,
-    outbound: &Receiver<Vec<u8>>,
+    outbound: &Receiver<Queued>,
     state: &WriterState,
     drained: &Sender<()>,
 ) {
     while let Ok(frame) = outbound.recv() {
-        let size = frame.len();
-        let written = send.write_all(&frame).and_then(|()| send.flush());
-        state.queued_bytes.fetch_sub(size, Ordering::AcqRel);
+        let written = send.write_all(&frame.bytes).and_then(|()| send.flush());
+        state.release(&frame);
         if written.is_err() {
             state.kill();
+            // Nothing more will reach a peer that has gone: end `Drop`'s flush
+            // window now rather than let teardown sit out the whole grace on
+            // an acknowledgement that can never come (P4-32).
+            let _ = drained.try_send(());
             return;
         }
     }
@@ -943,5 +1015,176 @@ mod tests {
             drop(server);
             drop(peer);
         });
+    }
+
+    /// A bound listener and a *healthy* peer: a real [`SocketEnd`] whose
+    /// reader thread drains the socket continuously — the counterpart to
+    /// [`stalled_pair`].
+    fn healthy_pair() -> (
+        tempfile::TempDir,
+        SocketListener,
+        ServerTransport,
+        ClientTransport,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/run/s.sock", dir.path().display());
+        let listener = listen(&path).unwrap();
+        let client_path = path.clone();
+        let handle = std::thread::spawn(move || connect(&client_path).unwrap());
+        let server = listener.accept().unwrap();
+        let client = handle.join().unwrap();
+        (dir, listener, server, client)
+    }
+
+    /// A payload past the whole byte budget: the pathological long line the
+    /// oversized allowance exists for.
+    fn oversized(fill: &str) -> String {
+        fill.repeat(QUEUE_BYTES + 64 * 1024)
+    }
+
+    #[test]
+    fn an_oversized_frame_does_not_poison_the_queue() {
+        // An outsized frame takes a slot rather than the byte budget, so the
+        // ordinary frames queued behind it — while it is still draining
+        // through the ~176 KiB the kernel buffers — are admitted against an
+        // empty budget. Charging it would refuse all of them and evict a peer
+        // that is reading perfectly well (P4-30).
+        let (_dir, _listener, server, client) = healthy_pair();
+
+        let long_line = oversized("h");
+        server.send(status(&long_line)).unwrap();
+        for i in 0..200u32 {
+            server
+                .send(status(&i.to_string()))
+                .unwrap_or_else(|_| panic!("frame {i} behind an oversized frame was refused"));
+        }
+        assert!(
+            !server.evicted(),
+            "a peer that is reading must not be evicted",
+        );
+
+        match client.recv().unwrap() {
+            FromServer::Notification(ServerNotification::StatusUpdate { text }) => {
+                assert!(
+                    text == long_line,
+                    "the oversized frame did not arrive intact"
+                );
+            }
+            other => panic!("expected a status update, got {other:?}"),
+        }
+        for i in 0..200u32 {
+            match client.recv().unwrap() {
+                FromServer::Notification(ServerNotification::StatusUpdate { text }) => {
+                    assert_eq!(text, i.to_string(), "frame {i} arrived out of order");
+                }
+                other => panic!("expected a status update, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn two_oversized_frames_are_both_delivered() {
+        // The allowance is two slots deep, so an outsized frame queued behind
+        // another is still admitted to a reading peer.
+        let (_dir, _listener, server, client) = healthy_pair();
+
+        let first = oversized("a");
+        let second = oversized("b");
+        server.send(status(&first)).unwrap();
+        server.send(status(&second)).unwrap();
+        assert!(
+            !server.evicted(),
+            "two oversized frames are within the allowance",
+        );
+
+        for expected in [&first, &second] {
+            match client.recv().unwrap() {
+                FromServer::Notification(ServerNotification::StatusUpdate { text }) => {
+                    assert!(
+                        &text == expected,
+                        "an oversized frame did not arrive intact"
+                    );
+                }
+                other => panic!("expected a status update, got {other:?}"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_third_oversized_frame_evicts_a_stalled_peer() {
+        // The allowance is a fixed slot count, not licence to queue without
+        // bound: a peer that never drains parks the writer on the first frame,
+        // so the third finds both slots still taken (P4-30).
+        let (_dir, _listener, server, peer) = stalled_pair();
+        let (results, evicted) = off_thread("three oversized sends", move || {
+            let long_line = oversized("h");
+            let results = [
+                server.send(status(&long_line)),
+                server.send(status(&long_line)),
+                server.send(status(&long_line)),
+            ];
+            let evicted = server.evicted();
+            drop(peer);
+            (results, evicted)
+        });
+        assert_eq!(results[0], Ok(()), "the first frame fits an empty queue");
+        assert_eq!(results[1], Ok(()), "the second fills the allowance");
+        assert_eq!(results[2], Err(Disconnected), "the third must be refused");
+        assert!(evicted, "exhausting the allowance is an eviction");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_an_end_whose_peer_vanished_returns_promptly() {
+        // The flush window exists for a peer that is still reading; when the
+        // peer has gone the writer's own error is the answer, and it releases
+        // the window on its way out rather than leaving teardown — on the
+        // server, the single Lua thread — to sit out the whole grace (P4-32).
+        let (_dir, _listener, server, peer) = stalled_pair();
+        drop(peer);
+        let elapsed = off_thread("teardown against a vanished peer", move || {
+            // Queued and torn down without a pause in between, so the writer
+            // has typically not discovered the broken pipe yet and `Drop`
+            // still sees a live connection worth flushing.
+            let _ = server.send(status("orphan"));
+            let start = Instant::now();
+            drop(server);
+            start.elapsed()
+        });
+        assert!(
+            elapsed < FLUSH_GRACE / 2,
+            "teardown waited {elapsed:?} on a peer that had already hung up",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_peer_hangup_is_not_an_eviction() {
+        // `evicted()` is the server's cue to log a slow client, so it has to
+        // mean exactly that: a peer that hung up on us is an ordinary
+        // disconnect, whichever way the failing send discovers it (P4-31).
+        let (_dir, _listener, server, peer) = stalled_pair();
+        drop(peer);
+        assert_eq!(
+            server.recv(),
+            Err(Disconnected),
+            "the reader must see the hangup",
+        );
+
+        let mut result = Ok(());
+        for _ in 0..500 {
+            result = server.send(status("after the hangup"));
+            if result.is_err() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            result,
+            Err(Disconnected),
+            "sends must fail once the peer is gone",
+        );
+        assert!(!server.evicted(), "an ordinary hangup is not an eviction");
     }
 }
