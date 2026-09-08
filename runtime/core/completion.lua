@@ -107,7 +107,34 @@ end
 -- a slow re-query cannot install over a newer one. Replaced wholesale on
 -- every trigger; all uses re-check the live session, so a stale meta is
 -- inert.
+--
+-- The engine owns a session's lifetime and calls `__session_ended` for
+-- every death, which is what keeps this table from being a per-view leak:
+-- most sessions die in the sweep or in the C-g clear, neither of which this
+-- module can see.
 local metas = {}
+
+-- The engine's end-of-session notification: this view's session is over,
+-- whatever ended it. Called from inside `__open` when a re-trigger
+-- supersedes a session, so the successor's meta — written when `__open`
+-- returns — is never the entry this clears.
+--
+-- The entry goes and nothing else does. `meta.batches` holds engine stash
+-- tokens that the accept path is still using at this point: it reads
+-- `data_batch` out of `__accept_info` *before* calling `__close` and
+-- consumes it in the resolve tail afterwards. Discarding them here would
+-- pull the stash out from under an accept in progress; the engine's FIFO
+-- evictor bounds them anyway.
+function iota.completion.__session_ended(view)
+  metas[view:id()] = nil
+end
+
+-- Live session metas — a test-only leak reader.
+function iota.completion.__meta_count()
+  local n = 0
+  for _ in pairs(metas) do n = n + 1 end
+  return n
+end
 
 -- Stamp provenance for the engine's rank chain (CP-4): the source's
 -- registration priority ties scores, its name travels for messages.
@@ -159,9 +186,16 @@ local function consult(ctx, meta, specs)
     end
     if site_ok and lang_ok then
       -- Each source sees the shared ctx through its own veneer so `track`
-      -- can attribute an in-flight request token to the right source.
+      -- can attribute an in-flight request token to the right source, and
+      -- `alive` lets a parked source ask whether the session it is
+      -- gathering for still wants an answer — the check to make before
+      -- paying to normalize one (a dead session drops the batch anyway,
+      -- one seam further along).
       local sctx = setmetatable({
         track = function(token) meta.inflight[spec.name] = token end,
+        alive = function()
+          return ctx.view ~= nil and metas[ctx.view:id()] == meta and meta.gen ~= nil
+        end,
       }, { __index = ctx })
       local co = coroutine.create(spec.complete)
       local ok, a, b = coroutine.resume(co, sctx)
@@ -175,6 +209,7 @@ local function consult(ctx, meta, specs)
         end
       else
         meta.incomplete[spec.name] = a.incomplete or nil
+        meta.clipped[spec.name] = a.clipped or nil
         if a.batch then meta.batches[spec.name] = a.batch end
         local list = stamped(spec, a)
         table.move(list, 1, #list, #merged + 1, merged)
@@ -182,6 +217,20 @@ local function consult(ctx, meta, specs)
     end
   end
   return merged, parked
+end
+
+-- Sources whose synchronous batch is already short of what they had — a
+-- scan that bounded itself. The merged opening batch cannot carry the fact
+-- per source (every source's rows are in it), so the names travel beside it
+-- and the engine marks each one after the install. nil when nothing clipped,
+-- so the common open passes no list at all.
+local function clipped_sources(meta)
+  local out = nil
+  for name in pairs(meta.clipped) do
+    out = out or {}
+    out[#out + 1] = name
+  end
+  return out
 end
 
 -- Drop an engine batch stash nothing references any more.
@@ -206,10 +255,12 @@ local function install_batch(view, meta, spec, result, seq)
   if old and old ~= result.batch then discard_stash(old) end
   meta.batches[spec.name] = result.batch
   meta.incomplete[spec.name] = result.incomplete or nil
+  meta.clipped[spec.name] = result.clipped or nil
   local total = iota.completion.__install(view, meta.gen, stamped(spec, result), {
     source = spec.name,
     replace = true,
     incomplete = next(meta.incomplete) ~= nil,
+    clipped = result.clipped,
   })
   if total == nil then
     -- Superseded at the engine seam: the session died or was replaced.
@@ -276,7 +327,7 @@ end
 local function start_session(view, ctx, open_opts, opts)
   local meta = {
     quiet = opts.quiet,
-    incomplete = {}, batches = {}, inflight = {}, seq = {},
+    incomplete = {}, clipped = {}, batches = {}, inflight = {}, seq = {},
     pending = 0, ctx = ctx,
   }
   local merged, parked = consult(ctx, meta)
@@ -284,21 +335,30 @@ local function start_session(view, ctx, open_opts, opts)
     if not opts.quiet then iota.message("No completion") end
     return false
   end
+  meta.pending = #parked
   ensure_mode(view, ctx.buffer)
   open_opts.max_height = iota.settings.get("completion.max_height", { buffer = ctx.buffer })
   open_opts.max_width = iota.settings.get("completion.max_width", { buffer = ctx.buffer })
   open_opts.allow_empty = #parked > 0
   open_opts.incomplete = next(meta.incomplete) ~= nil
+  open_opts.clipped_sources = clipped_sources(meta)
   local gen = iota.completion.__open(view, open_opts.anchor or 0, merged, open_opts)
+  if gen then
+    meta.gen = gen
+    metas[view:id()] = meta
+  end
+  -- The gathers are spawned even when the open failed. `consult` already
+  -- staged their effects — an lsp request is on the wire, a listing is
+  -- queued — so dropping the half-run coroutines here would strand those
+  -- tokens until a C-g sweep. A meta with no `gen` is detached: every
+  -- install it reaches is refused at the liveness gate and its stash is
+  -- discarded there.
+  for _, p in ipairs(parked) do
+    spawn_gather(view, meta, p)
+  end
   if not gen then
     if not opts.quiet then iota.message("No completion") end
     return false
-  end
-  meta.gen = gen
-  meta.pending = #parked
-  metas[view:id()] = meta
-  for _, p in ipairs(parked) do
-    spawn_gather(view, meta, p)
   end
   return true
 end
@@ -383,6 +443,7 @@ function iota.completion.__requery(view)
           source = spec.name,
           replace = true,
           incomplete = next(meta.incomplete) ~= nil,
+          clipped = meta.clipped[spec.name],
         })
       end
     end
@@ -638,21 +699,36 @@ iota.mode.define("completion", {
 -- ── The buffer-word source ───────────────────────────────────────────
 
 -- Words ≥ 3 chars from the session's buffer, deduped, in buffer order, the
--- word being typed excluded (completing a token to itself is noise). CS-1
--- ships the synchronous leg only; S-2 tiering for large buffers is a later
--- slice (docs/completion.org §6).
+-- word being typed excluded (completing a token to itself is noise). The
+-- scan itself is Rust (docs/completion.org §6): one pass bounded by the
+-- engine's word limit, so neither the work nor the crossing scales with
+-- what the buffer happens to contain.
+--
+-- Tiered by S-2's rule. A buffer inside `__word_sync_max` scans in this
+-- segment and its words are in the panel the trigger opens; a larger one
+-- parks on a background scan over an O(1) snapshot and installs when it
+-- lands, which is the ordinary parked-source path — the panel opens with
+-- whatever else was ready and never waits.
 iota.completion.register({
   name = "buffer-word",
   complete = function(ctx)
     if ctx.site ~= "buffer" then return nil end
-    local seen, out = {}, {}
-    for word in ctx.buffer:text():gmatch("[%w_]+") do
-      if #word >= 3 and word ~= ctx.prefix and not seen[word] then
-        seen[word] = true
-        out[#out + 1] = word
-      end
+    local opts = { min_len = 3, exclude = ctx.prefix }
+    local max = iota.completion.__word_sync_max
+    if not max or ctx.buffer:len_bytes() <= max then
+      local words, clipped = iota.completion.__scan_words(ctx.buffer, opts)
+      words.clipped = clipped or nil
+      return words
     end
-    return out
+    local token = iota.completion.__stage_words(ctx.buffer, opts)
+    coroutine.yield({ __effect = "word_scan", token = token })
+    local words, clipped = iota.completion.__take_words(token)
+    if words == nil then
+      -- Swept or cancelled: the §9 supersession, not news.
+      return nil, { code = "cancelled", message = "word scan cancelled" }
+    end
+    words.clipped = clipped or nil
+    return words
   end,
 })
 

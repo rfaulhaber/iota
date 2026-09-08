@@ -39,6 +39,7 @@ use crate::replace_jobs;
 use crate::scheduler::{JobId, Scheduler};
 use crate::stale::{self, StaleGuard};
 use crate::task::JobError;
+use crate::word_jobs;
 
 /// Identifies a parked (demoted) command awaiting resumption.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -610,6 +611,51 @@ impl Dispatcher {
                     // Defensive: no staged payload (a stale or double-spawned
                     // token). Resume so the command cannot hang;
                     // `commit_replace` reports the missing entry.
+                    None => {
+                        gate.send(Resumption {
+                            id,
+                            value: ResumeValue::Unit,
+                        });
+                        None
+                    }
+                }
+            }
+            // Buffer-word scan (docs/completion.org §6): the store snapshot
+            // was taken on the main thread; the job traverses it off-thread
+            // with periodic cancellation checks and stashes the words back
+            // for `__take_words` on the resumed segment. Only the words
+            // cross into Lua, and only once.
+            "word_scan" => {
+                let token: u64 = table.get("token")?;
+                let staging = word_jobs::handle(lua)?;
+                match word_jobs::begin_job(lua, token) {
+                    Some(payload) => Some(self.scheduler.spawn(move |cancel| async move {
+                        let text = payload.store.slice(0..payload.store.len_bytes());
+                        let scanned = iota_core::completion::collect_words_cancellable(
+                            &text,
+                            payload.min_len,
+                            payload.exclude.as_deref(),
+                            payload.limit,
+                            || cancel.is_cancelled(),
+                        );
+                        match scanned {
+                            // Cancelled with its source's gather: nobody will
+                            // take the words, so the entry goes too. No
+                            // resume — the parked coroutine is already gone.
+                            None => word_jobs::drop_entry(&staging, token),
+                            Some(result) => {
+                                word_jobs::stash_result(&staging, token, result);
+                                gate.send(Resumption {
+                                    id,
+                                    value: ResumeValue::Unit,
+                                });
+                            }
+                        }
+                        Ok::<(), JobError>(())
+                    })),
+                    // Defensive: no staged payload (a stale or double-spawned
+                    // token). Resume so the source cannot hang; `__take_words`
+                    // reports the missing entry as a cancellation.
                     None => {
                         gate.send(Resumption {
                             id,

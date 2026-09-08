@@ -40,6 +40,7 @@ use iota_lua::search_jobs;
 use iota_lua::state::ModeChanges;
 use iota_lua::syntax_jobs;
 use iota_lua::ui::{self, LayoutWindow, UiEffect, UiEffects};
+use iota_lua::word_jobs;
 use iota_lua::{keymap, register};
 use iota_protocol::{
     ClientNotification, ClientRequest, ClientResponse, CursorShape, CursorStyle, Disconnected,
@@ -740,6 +741,7 @@ impl ServeLoop {
         let lua = self.runtime.lua();
         project_search::clear(lua);
         replace_jobs::clear(lua);
+        word_jobs::clear(lua);
         iota_lua::io_effects::clear(lua);
         lsp::clear_requests(lua);
         // Sessions last: their parked gathers died with `cancel_all` above and
@@ -1309,12 +1311,13 @@ impl ServeLoop {
                 unregister_views(&mut session.conn, &to_close);
             }
             if let Some(mut editor) = runtime.lua().app_data_mut::<Editor>() {
-                for core in to_close {
+                for &core in &to_close {
                     if let Err(err) = editor.close_view(core) {
                         log::warn!("closing an orphaned window's view failed (G3-4): {err}");
                     }
                 }
             }
+            forget_view_state(runtime, &to_close);
         }
         gone
     }
@@ -1369,14 +1372,17 @@ impl ServeLoop {
         if to_close.is_empty() {
             return;
         }
-        let Some(mut editor) = self.runtime.lua().app_data_mut::<Editor>() else {
-            return;
-        };
-        for core in to_close {
-            if let Err(err) = editor.close_view(core) {
-                log::warn!("closing a departed session's view failed: {err}");
+        {
+            let Some(mut editor) = self.runtime.lua().app_data_mut::<Editor>() else {
+                return;
+            };
+            for &core in &to_close {
+                if let Err(err) = editor.close_view(core) {
+                    log::warn!("closing a departed session's view failed: {err}");
+                }
             }
         }
+        forget_view_state(&self.runtime, &to_close);
     }
 
     /// Notify every session the server is stopping (P4-19 `shutdown`).
@@ -1414,6 +1420,16 @@ fn views_to_close(
         }
     }
     to_close
+}
+
+/// Release the per-view state that lives outside the `Editor` for views the
+/// server has just destroyed: the completion session and its bookkeeping
+/// directly, everything else through the `view-closed` hook. Runs after the
+/// `Editor` borrow drops — both legs call Lua.
+fn forget_view_state<'a>(runtime: &LuaRuntime, closed: impl IntoIterator<Item = &'a CoreViewId>) {
+    for &core in closed {
+        completion::forget_view(runtime.lua(), core);
+    }
 }
 
 /// The current version of the buffer a view shows (0 if the view or buffer is

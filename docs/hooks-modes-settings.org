@@ -166,6 +166,21 @@ where it is ever activated — completion's auto-trigger cache (M-7's
 carrying =completion.auto = true= only armed on the next unrelated
 =settings.set=. Tests in =iota-lua/completion.rs=.
 
+*Addendum (2026-09-08, review I2): =view-closed=.* The server fires
+=view-closed= (={ view }=) from both =Editor::close_view= sites — the G3-4
+orphaned-window teardown and the F-4 session removal — after the editor
+borrow drops, carrying a =ViewHandle= for the view that has just gone. A
+view id keys per-view tables all over the Lua layer (the command line's
+entry state, completion's gather metas) and ids are never reused, so
+without an event those tables only ever grow; every module that keys on
+=view:id()= is expected to subscribe. The handle is a tombstone: =view:id()=
+still answers, every method that reaches the editor raises =view closed=, so
+a subscriber may key on it and nothing else. Completion's own session state
+is released by the same server entry through =completion::forget_view=
+rather than through the hook, because it must be gone before any subscriber
+observes the view. Subscribers: =runtime/core/commandline.lua=. Tests in
+=iota-lua/completion.rs=.
+
 * Slice E-3: settings (design, expands DESIGN §10)
 Status: drafted 2026-07-07. The settings hierarchy —
 =iota.settings.define{ name, type, default, doc, scope }= and a get/resolve over

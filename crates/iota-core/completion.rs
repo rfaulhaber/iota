@@ -13,6 +13,8 @@
 //! scoring 10 000 candidates is a per-keystroke cost, extracting indices for
 //! ten rows is a per-repaint one.
 
+use std::collections::HashSet;
+
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
@@ -30,6 +32,100 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 /// composed ≤1 ms keystroke class with ~30% headroom on the dogfood
 /// baseline — and alone would have allowed nearly twice this cap.
 pub const CANDIDATE_CAP: usize = 4_000;
+
+/// The most distinct words one buffer-word scan serves, and the most it ever
+/// converts across the boundary (§6).
+///
+/// Named apart from [`CANDIDATE_CAP`] even at the same value, because it
+/// answers a different question. The cap is the store's *contention* policy —
+/// who survives a full store — and admission by priority already settles
+/// that. This limit bounds one source's own scan and the crossing it pays
+/// for: a buffer with a million distinct words must not cost a million
+/// allocations and a million Lua rows before admission drops all but a
+/// handful. Raising the cap therefore does not oblige the word source to
+/// offer more.
+pub const WORD_CANDIDATE_LIMIT: usize = 4_000;
+
+/// Words scanned between cancellation-token checks in
+/// [`collect_words_cancellable`] — the `find_all_cancellable` convention,
+/// batched because a word boundary costs a few nanoseconds and the token is
+/// a shared atomic.
+const WORDS_PER_CANCEL_CHECK: usize = 1_024;
+
+/// The word predicate a completion prefix anchors on (CP-3): what the
+/// engine's `__prefix_start` scan walks back over, so a session's prefix and
+/// the sweep's liveness check agree on where a word begins.
+pub fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The narrower class [`collect_words`] splits on: ASCII alphanumerics and
+/// `_`, the Lua `[%w_]` pattern the scan replaced.
+///
+/// It deliberately disagrees with [`is_word_char`] on non-ASCII text — the
+/// anchor takes `naïve` whole while the scan sees `na` and `ve` — because
+/// widening it changes which words every buffer offers, which is a change to
+/// make on its own evidence rather than as a side effect of moving the scan
+/// into Rust (docs/completion.org §12).
+fn is_scan_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Distinct words of `text` in buffer order — the buffer-word source's scan
+/// (§6), off the Lua boundary so a large buffer costs one pass and one
+/// crossing instead of a whole-rope materialization, a `gmatch` loop and a
+/// `seen` table in Lua.
+///
+/// Words under `min_len` bytes are skipped, as is the one equal to `exclude`
+/// (the prefix being typed — completing a token to itself is noise). At most
+/// `limit` words come back; the flag says a further distinct word existed,
+/// which is what the panel's `(clipped)` footer reports.
+pub fn collect_words(
+    text: &str,
+    min_len: usize,
+    exclude: Option<&str>,
+    limit: usize,
+) -> (Vec<String>, bool) {
+    // The token never fires, so the scan always reaches a result.
+    collect_words_cancellable(text, min_len, exclude, limit, || false).unwrap_or_default()
+}
+
+/// [`collect_words`] for a worker: `None` once `cancelled` says the gather's
+/// command is gone, so a scan over a large snapshot stops instead of running
+/// to completion for nobody (S-12).
+pub fn collect_words_cancellable(
+    text: &str,
+    min_len: usize,
+    exclude: Option<&str>,
+    limit: usize,
+    cancelled: impl Fn() -> bool,
+) -> Option<(Vec<String>, bool)> {
+    let mut words: Vec<String> = Vec::new();
+    // Borrows `text`, and holds at most `limit + 1` entries: the scan
+    // returns on the first distinct word past the limit.
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut scanned: usize = 0;
+    for word in text.split(|c: char| !is_scan_word_char(c)) {
+        if word.is_empty() {
+            continue;
+        }
+        scanned += 1;
+        if scanned.is_multiple_of(WORDS_PER_CANCEL_CHECK) && cancelled() {
+            return None;
+        }
+        if word.len() < min_len || Some(word) == exclude || !seen.insert(word) {
+            continue;
+        }
+        if words.len() == limit {
+            // One more than the limit can serve: the loss is real, so say
+            // so rather than reporting a clip for a scan that happened to
+            // end on the boundary.
+            return Some((words, true));
+        }
+        words.push(word.to_owned());
+    }
+    Some((words, false))
+}
 
 /// One completion candidate as a source produced it (CP-4). `label` is what
 /// the panel shows; matching runs against `filter_text | label`; ranking
@@ -97,9 +193,26 @@ pub struct RankedMatch {
 /// source priority, then `sort_text | label`, then insertion order — the
 /// last tiebreak makes the order total, so equal candidates keep their
 /// arrival (priority-ordered) positions.
+///
+/// *Admission* at [`CANDIDATE_CAP`] follows priority too, and must (§9):
+/// sources do not arrive in priority order in wall-clock time — the cheap
+/// local ones return synchronously and the ranked-first ones park on a
+/// round trip — so first-come-first-served would let a large low-priority
+/// batch lock the store shut before the batch the user actually wants
+/// arrives. A batch takes the free slots, then evicts incumbents of
+/// *strictly lower* priority (lowest first, latest-inserted first within a
+/// priority) for whatever is left over, and the remainder is refused.
+/// Equal priority is a stalemate the incumbent wins: a second batch at the
+/// same rank has no claim on slots already spent, and letting it evict
+/// would make the store churn on ties.
 pub struct CandidateStore {
     items: Vec<Candidate>,
-    clipped: bool,
+    /// Sources whose *current* contribution is short of what they offered —
+    /// refused at admission, evicted by a better batch, or clipped before
+    /// they ever reached the store ([`CandidateStore::mark_clipped`]).
+    /// Per-source, so `replace_batch` can retract its own claim: a source
+    /// that re-serves a batch that fits leaves no clip behind.
+    clipped: HashSet<Option<String>>,
     matcher: Matcher,
     pattern: Pattern,
     query: String,
@@ -117,7 +230,7 @@ impl Default for CandidateStore {
         config.prefer_prefix = true;
         CandidateStore {
             items: Vec::new(),
-            clipped: false,
+            clipped: HashSet::new(),
             matcher: Matcher::new(config),
             pattern: Pattern::default(),
             query: String::new(),
@@ -132,29 +245,99 @@ impl CandidateStore {
         Self::default()
     }
 
-    /// Append a source's batch, clipping at [`CANDIDATE_CAP`], and re-rank
-    /// against the current query. Batches are rare (session open, a parked
-    /// source resuming) next to queries (every popup-open keystroke), so the
-    /// full rescore here buys simplicity for nothing that is ever hot.
+    /// Admit a source's batch under the cap rule on [`CandidateStore`], and
+    /// re-rank against the current query. Batches are rare (session open, a
+    /// parked source resuming) next to queries (every popup-open keystroke),
+    /// so the full rescore here buys simplicity for nothing that is ever
+    /// hot; the selection below is one pass over the incumbents and one
+    /// `retain` for the same reason.
     pub fn push_batch(&mut self, batch: impl IntoIterator<Item = Candidate>) {
-        for candidate in batch {
-            if self.items.len() >= CANDIDATE_CAP {
-                self.clipped = true;
-                break;
-            }
-            self.items.push(candidate);
+        let incoming: Vec<Candidate> = batch.into_iter().collect();
+        let free = CANDIDATE_CAP.saturating_sub(self.items.len());
+        if incoming.len() <= free {
+            self.items.extend(incoming);
+            self.rescore();
+            return;
         }
+
+        // Everything past the free slots competes, best first, so an
+        // oversized mixed batch spends the evictions it wins on its own
+        // highest-ranked members; arrival order breaks ties.
+        let mut contenders: Vec<usize> = (free..incoming.len()).collect();
+        contenders.sort_by(|&a, &b| {
+            incoming[b]
+                .priority
+                .cmp(&incoming[a].priority)
+                .then_with(|| a.cmp(&b))
+        });
+        // Incumbents offered up worst first: lowest priority, and within a
+        // priority the latest arrival, which is the one that has been on
+        // screen for the least time.
+        let mut offered: Vec<usize> = (0..self.items.len()).collect();
+        let items = &self.items;
+        offered.sort_by(|&a, &b| {
+            items[a]
+                .priority
+                .cmp(&items[b].priority)
+                .then_with(|| b.cmp(&a))
+        });
+
+        let mut evicted = vec![false; self.items.len()];
+        let mut admitted = vec![false; incoming.len()];
+        admitted[..free].fill(true);
+        let mut lost: Vec<Option<String>> = Vec::new();
+        let mut next = 0;
+        for contender in contenders {
+            match offered.get(next) {
+                Some(&incumbent)
+                    if self.items[incumbent].priority < incoming[contender].priority =>
+                {
+                    evicted[incumbent] = true;
+                    lost.push(self.items[incumbent].source.clone());
+                    next += 1;
+                    admitted[contender] = true;
+                }
+                // `offered` runs worst-first, so once the best incumbent
+                // still standing outranks this contender it outranks every
+                // later (lower-priority) one too.
+                _ => lost.push(incoming[contender].source.clone()),
+            }
+        }
+
+        let mut index = 0;
+        self.items.retain(|_| {
+            let keep = !evicted[index];
+            index += 1;
+            keep
+        });
+        for (i, candidate) in incoming.into_iter().enumerate() {
+            if admitted[i] {
+                self.items.push(candidate);
+            }
+        }
+        self.clipped.extend(lost);
         self.rescore();
     }
 
     /// Replace `source`'s previous batch with `batch` and re-rank — the
     /// CP-9 `isIncomplete` re-query path, where appending would duplicate
     /// every re-served candidate. Candidates from other sources keep their
-    /// positions relative to each other; the cap check runs as on any push.
+    /// positions relative to each other; the admission rule runs as on any
+    /// push, over slots this source's own outgoing batch has just freed.
     pub fn replace_batch(&mut self, source: &str, batch: impl IntoIterator<Item = Candidate>) {
         self.items
             .retain(|candidate| candidate.source.as_deref() != Some(source));
+        self.clipped.retain(|lost| lost.as_deref() != Some(source));
         self.push_batch(batch);
+    }
+
+    /// Record that `source` lost candidates it would otherwise have served,
+    /// somewhere the store cannot see it — a source that bounded its own
+    /// scan, or a response truncated before conversion. Reads back through
+    /// [`CandidateStore::clipped`] like any admission loss, and is retracted
+    /// by that source's next `replace_batch`.
+    pub fn mark_clipped(&mut self, source: Option<&str>) {
+        self.clipped.insert(source.map(str::to_owned));
     }
 
     /// Re-rank against `query` — the sweep's per-keystroke call. Prefixes
@@ -235,10 +418,13 @@ impl CandidateStore {
         self.items.get(item)
     }
 
-    /// Whether any batch was clipped at [`CANDIDATE_CAP`] (§9: the panel
-    /// footer reports it — a silently partial menu would be a lie, S-6).
+    /// Whether any source's current contribution is short of what it
+    /// offered (§9: the panel footer reports it — a silently partial menu
+    /// would be a lie, S-6). Truthful in both directions: a source whose
+    /// re-served batch fits withdraws its own claim, so a menu that stops
+    /// being partial stops saying it is.
     pub fn clipped(&self) -> bool {
-        self.clipped
+        !self.clipped.is_empty()
     }
 
     /// Total stored candidates (not the matched count — that is
@@ -465,6 +651,126 @@ mod tests {
         assert_eq!(store.ranked().len(), CANDIDATE_CAP);
     }
 
+    fn sourced(label: &str, source: &str, priority: i64) -> Candidate {
+        Candidate {
+            label: label.to_owned(),
+            source: Some(source.to_owned()),
+            priority,
+            ..Candidate::default()
+        }
+    }
+
+    #[test]
+    fn a_high_priority_batch_evicts_low_priority_incumbents_at_the_cap() {
+        let mut store = CandidateStore::new();
+        // The review's repro: the synchronous word source fills the store
+        // before the parked lsp gather comes home.
+        store.push_batch(
+            (0..CANDIDATE_CAP).map(|i| sourced(&format!("word_{i:05}"), "buffer-word", 0)),
+        );
+        store.replace_batch("lsp", [sourced("wanted_completion", "lsp", 5)]);
+        store.set_query("wanted");
+        assert_eq!(ranked_labels(&store), ["wanted_completion"]);
+        assert_eq!(store.total(), CANDIDATE_CAP);
+        assert!(store.clipped());
+    }
+
+    #[test]
+    fn equal_priority_arrivals_cannot_displace_incumbents() {
+        let mut store = CandidateStore::new();
+        store.push_batch((0..CANDIDATE_CAP).map(|i| sourced(&format!("first_{i:05}"), "a", 3)));
+        store.push_batch([sourced("second", "b", 3)]);
+        store.set_query("second");
+        assert!(store.ranked().is_empty());
+        assert!(store.clipped());
+    }
+
+    #[test]
+    fn eviction_drops_the_lowest_priority_incumbents_first() {
+        let mut store = CandidateStore::new();
+        // Half the store at priority 3, half at 0, interleaved so the
+        // choice cannot come out right by position.
+        store.push_batch((0..CANDIDATE_CAP).map(|i| {
+            let (source, priority) = if i.is_multiple_of(2) {
+                ("mid", 3)
+            } else {
+                ("low", 0)
+            };
+            sourced(&format!("word_{i:05}"), source, priority)
+        }));
+        store.push_batch((0..4).map(|i| sourced(&format!("top_{i}"), "top", 5)));
+        assert_eq!(store.total(), CANDIDATE_CAP);
+        let survivors = |source: &str| {
+            store
+                .items
+                .iter()
+                .filter(|c| c.source.as_deref() == Some(source))
+                .count()
+        };
+        assert_eq!(survivors("top"), 4);
+        assert_eq!(survivors("mid"), CANDIDATE_CAP / 2);
+        assert_eq!(survivors("low"), CANDIDATE_CAP / 2 - 4);
+    }
+
+    #[test]
+    fn a_partial_high_priority_batch_takes_only_what_it_outranks() {
+        let mut store = CandidateStore::new();
+        // A full store holding two candidates the batch outranks and a
+        // wall of peers it does not.
+        store.push_batch(
+            (0..CANDIDATE_CAP - 2).map(|i| sourced(&format!("peer_{i:05}"), "peer", 5)),
+        );
+        store.push_batch([sourced("low_a", "low", 0), sourced("low_b", "low", 0)]);
+        // Three want in and only two slots can be bought: the batch enters
+        // as far as it outranks and no further.
+        store.push_batch([
+            sourced("new_a", "new", 5),
+            sourced("new_b", "new", 5),
+            sourced("new_c", "new", 5),
+        ]);
+        assert_eq!(store.total(), CANDIDATE_CAP);
+        store.set_query("new_");
+        assert_eq!(ranked_labels(&store), ["new_a", "new_b"]);
+        store.set_query("low_");
+        assert!(store.ranked().is_empty());
+        assert!(store.clipped());
+    }
+
+    #[test]
+    fn replace_batch_frees_its_own_slots_before_readmitting() {
+        let mut store = CandidateStore::new();
+        store.push_batch((0..CANDIDATE_CAP).map(|i| sourced(&format!("old_{i:05}"), "lsp", 5)));
+        assert!(!store.clipped());
+        // A re-query at the same size fits exactly: the outgoing batch's
+        // slots are this batch's to take, and nothing is evicted or
+        // refused on the way.
+        store.replace_batch(
+            "lsp",
+            (0..CANDIDATE_CAP).map(|i| sourced(&format!("new_{i:05}"), "lsp", 5)),
+        );
+        assert_eq!(store.total(), CANDIDATE_CAP);
+        assert!(!store.clipped());
+        store.set_query("old_");
+        assert!(store.ranked().is_empty());
+    }
+
+    #[test]
+    fn clipped_reports_the_current_truth() {
+        let mut store = CandidateStore::new();
+        store
+            .push_batch((0..CANDIDATE_CAP + 5).map(|i| sourced(&format!("word_{i:05}"), "lsp", 0)));
+        assert!(store.clipped());
+        // The isIncomplete re-query serves a batch that fits: the menu is
+        // whole again and must stop claiming otherwise.
+        store.replace_batch("lsp", [sourced("narrowed", "lsp", 0)]);
+        assert!(!store.clipped());
+        // A clip a source reports for itself reads back the same way.
+        store.mark_clipped(Some("lsp"));
+        assert!(store.clipped());
+        store.replace_batch("lsp", [sourced("narrowed", "lsp", 0)]);
+        assert!(!store.clipped());
+    }
+
     #[test]
     fn replace_batch_swaps_one_sources_candidates_and_keeps_the_rest() {
         let mut store = CandidateStore::new();
@@ -505,5 +811,75 @@ mod tests {
         // Equal scores, so the label-fallback sort key orders the pair.
         store.push_batch([labeled("almond"), labeled("beta")]);
         assert_eq!(ranked_labels(&store), ["almond", "alpha"]);
+    }
+
+    // ── The buffer-word scan ─────────────────────────────────────────
+
+    fn words(text: &str) -> Vec<String> {
+        collect_words(text, 3, None, WORD_CANDIDATE_LIMIT).0
+    }
+
+    #[test]
+    fn the_scan_keeps_buffer_order_and_dedupes() {
+        assert_eq!(
+            words("zebra apple zebra melon apple"),
+            ["zebra", "apple", "melon"]
+        );
+    }
+
+    #[test]
+    fn the_scan_splits_on_the_word_class_and_skips_short_words() {
+        // Punctuation, digits inside a word, and the two-character words
+        // the source has never offered.
+        assert_eq!(
+            words("fn main() { let x = to_owned(y2); }"),
+            ["main", "let", "to_owned"]
+        );
+    }
+
+    #[test]
+    fn the_scan_excludes_the_word_being_typed() {
+        let (found, clipped) = collect_words("render rendering render", 3, Some("render"), 100);
+        assert_eq!(found, ["rendering"]);
+        assert!(!clipped);
+    }
+
+    #[test]
+    fn the_scan_stops_at_the_limit_and_reports_the_loss() {
+        let (found, clipped) = collect_words("alpha bravo charlie delta", 3, None, 2);
+        assert_eq!(found, ["alpha", "bravo"]);
+        assert!(clipped, "two more words were there to serve");
+    }
+
+    #[test]
+    fn a_scan_that_ends_on_the_limit_is_not_clipped() {
+        // Exactly `limit` distinct words, then only repeats: nothing was
+        // lost, so the footer must not claim otherwise.
+        let (found, clipped) = collect_words("alpha bravo alpha bravo", 3, None, 2);
+        assert_eq!(found, ["alpha", "bravo"]);
+        assert!(!clipped);
+    }
+
+    #[test]
+    fn the_scan_splits_non_ascii_words_where_the_anchor_would_not() {
+        // The documented disagreement with `is_word_char`: the anchor takes
+        // "naïve" whole, the scan sees the ASCII runs either side of the
+        // scalar. Pinned so widening the class is a deliberate act.
+        assert!(is_word_char('ï'));
+        assert_eq!(words("naïve resume"), ["resume"]);
+    }
+
+    #[test]
+    fn a_cancelled_scan_returns_nothing() {
+        let text: String = (0..4_000)
+            .map(|i| format!("word{i:05} "))
+            .collect::<String>();
+        assert!(
+            collect_words_cancellable(&text, 3, None, WORD_CANDIDATE_LIMIT, || true).is_none(),
+            "the token is checked inside the scan, not only before it"
+        );
+        // The same scan with a token that never fires runs to completion.
+        let (found, _) = collect_words(&text, 3, None, WORD_CANDIDATE_LIMIT);
+        assert_eq!(found.len(), 4_000);
     }
 }

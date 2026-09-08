@@ -542,11 +542,23 @@ local function lsp_complete(ctx)
   -- isIncomplete storm: best-effort `$/cancelRequest` on the predecessor).
   if ctx.track then ctx.track(token) end
   coroutine.yield({ __effect = "lsp", token = token })
+  -- `__take` is where the response stops being JSON and becomes candidate
+  -- rows — one Lua table, one range validation and one eager-extras
+  -- conversion per item, all of it on the interactive thread. A session
+  -- that died while the server thought will drop the batch a seam later,
+  -- so ask first and skip the conversion entirely. Dropping the pending
+  -- entry sends `$/cancelRequest` when the answer has not landed yet and
+  -- discards it when it has.
+  if ctx.alive and not ctx.alive() then
+    if iota.lsp.__cancel then iota.lsp.__cancel(token) end
+    return nil, { code = "cancelled", message = "completion session ended" }
+  end
   local result, rerr = iota.lsp.__take(token)
   if result == nil then return nil, rerr end
   local items = result.items
   items.incomplete = result.incomplete
   items.batch = result.batch
+  items.clipped = result.clipped
   return items
 end
 

@@ -740,6 +740,32 @@ pub(crate) fn io_refusal(lua: &mlua::Lua, code: &str, message: String) -> mlua::
     (Value::Nil, table).into_lua_multi(lua)
 }
 
+/// Fire the typed `view-closed` event for a view the editor has just
+/// destroyed. A view id is a table key all over the Lua layer — command-line
+/// entries, per-view session bookkeeping — and `Editor::close_view` is
+/// invisible from up there, so this is the seam that lets those tables
+/// shrink. Hook policy being absent (headless embeddings) is fine, and a
+/// broken subscriber must not take the teardown down with it.
+///
+/// Runs Lua: the caller must hold no `app_data` borrow.
+pub fn notify_view_closed(lua: &mlua::Lua, view: ViewId) {
+    let run = lua
+        .globals()
+        .get::<Table>("iota")
+        .and_then(|iota| iota.get::<Table>("hook"))
+        .and_then(|hook| hook.get::<mlua::Function>("run"));
+    let Ok(run) = run else {
+        return;
+    };
+    let fired = lua.create_table().and_then(|payload| {
+        payload.set("view", lua.create_userdata(ViewHandle::new(view))?)?;
+        run.call::<()>(("view-closed", payload))
+    });
+    if let Err(err) = fired {
+        log::warn!("view-closed hook failed: {err}");
+    }
+}
+
 fn view_closed() -> mlua::Error {
     mlua::Error::external("view closed")
 }

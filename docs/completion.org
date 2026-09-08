@@ -398,10 +398,19 @@ epochs, and the bulk =page()= crossing.
 
 * 6. Sources (the four)
 - *buffer-word* :: words ≥3 chars from the session's buffer, deduped,
-  current-word excluded. Tiered by S-2's rule: whole-buffer scan under
-  a measured sync ceiling, else a background scan job over a snapshot
-  (SR-5 shape) — the source demonstrates both the sync and parking
-  legs of the seam. No persistent index at alpha (CP-12).
+  current-word excluded. The scan is Rust
+  (=iota_core::completion::collect_words=): the pass walks the
+  buffer's full text, so it scales with what the buffer holds, but
+  the crossing — what actually converts to Lua rows — is bounded at
+  =WORD_CANDIDATE_LIMIT= (4 000 distinct words); a scan that stops
+  short marks its own batch clipped and the footer says so. Tiered
+  by S-2's rule at =COMPLETION_WORD_SYNC_MAX= (64 KiB): under it the
+  pass runs in the trigger segment, over it the source parks on a
+  background scan over an O(1) snapshot (the =replace_jobs= park
+  shape, staged in =iota-lua/word_jobs.rs=) — so the source
+  demonstrates both legs of the seam. Its word class is ASCII
+  =[%w_]=, deliberately narrower than the Unicode class the prefix
+  anchor uses (§12). No persistent index at alpha (CP-12).
 - *path* :: triggered by =/= or explicit; completes the path token
   before point via a =list_dir= io effect (a small new arm in the
   AL2 io family — stage, park, resume with entries). Serves both
@@ -478,10 +487,27 @@ skipped source, never a raised error, never a dead session.
 - *Mirrors*: sessions are per-view, so both clients of a shared view
   see the same panel (it is view state, like the caret); each places
   it in its own geometry.
-- *Cap overflow*: highest-rank-first within =CANDIDATE_CAP=, panel
-  footer row says =(clipped)= — the DIAGNOSTIC_CAP convention.
+- *Cap overflow*: admission at =CANDIDATE_CAP= follows source
+  /priority/, not arrival. A batch takes the free slots, then evicts
+  incumbents of strictly lower priority — lowest priority first,
+  latest-inserted first within a priority — for whatever is left over;
+  the rest is refused. Equal priority is a stalemate the incumbent
+  wins, so a second batch at the same rank fills free slots only and
+  the store does not churn on ties. Rank-within-the-cap is not the
+  rule and never was: candidates are not scored until the prefix they
+  will be filtered against is known, and a batch arrives before its
+  successors do. Priority is the only ordering available at admission
+  time, and it is the one that matters — sources do not arrive in
+  priority order in wall-clock time, so first-come-first-served let a
+  large cheap batch lock the store shut against the ranked source it
+  was gathered alongside. The panel footer row says =(clipped)=
+  whenever any source's current contribution is short of what it
+  offered — refused, evicted, or clipped source-side before it reached
+  the store — and stops saying so when a re-query serves a batch that
+  fits (the DIAGNOSTIC_CAP convention, made truthful in both
+  directions).
 
-* 10. Slice plan [5/5]
+* 10. Slice plan [6/6]
 
 ** DONE CS-1 — session + panel + buffer-word, end to end
 CLOSED: [2026-08-25 Tue]
@@ -535,6 +561,21 @@ recorded here.
 
 /Proof:/ Gates (a)/(b)/(c) numbers in §12; composed =:bench= on the
 LS-6 dogfood buffer with a session open.
+
+** DONE CS-7 — the 2026-09-08 review repairs
+CLOSED: [2026-09-08 Tue]
+Not a feature slice: the five completion findings of the 2026-09-08
+code review, landed on top of CS-1..CS-6. Session state gets an owner
+(=__session_ended=, =forget_view=, the =view-closed= hook); store
+admission follows source priority at the cap and =clipped= becomes
+per-source and retractable; the LSP response is truncated and
+liveness-checked before conversion; the buffer-word scan moves into
+Rust bounded by =WORD_CANDIDATE_LIMIT=, gains its S-2 parked tier, and
+=__open=/=__install= refuse to convert past =CANDIDATE_CAP= rows.
+
+/Proof:/ §12's two as-built notes; gate (d) added to
+=measure_completion= and gates (a)/(b)/(c) re-run unchanged; no wire
+change, corpus untouched.
 
 ** Dependencies
 CS-2 needs CS-1. CS-3 needs CS-2 (ranking consumes =sortText= /
@@ -1073,3 +1114,184 @@ unfixed code first: =NotCharBoundary { offset: 9
 the walked caret, =fo!rformat xx= for the extra at the head, and
 =format yy= for the half-applied set. Workspace green, clippy clean,
 gates re-run (=measure_completion= and the churn test).
+
+*CS-7 (2026-09-08), part one.* Session ownership, store admission, and
+the LSP conversion cap, from the 2026-09-08 review; no wire change,
+corpus untouched, the panel footer still the single =(clipped)= row.
+The Lua surface gains only additions: a =view-closed= hook
+(docs/hooks-modes-settings.org), =iota.completion.__session_ended=, an
+=opts.clipped= flag on =__install=, and =ctx.alive()= on the source
+veneer. Three defects, two of them the same mistake in different
+places — state whose lifetime nobody owned.
+
+- *A session's Lua state had no owner.* =metas[view:id()]= was written
+  at =start_session= and removed nowhere, because the engine owns a
+  session's lifetime and most deaths never reach Lua: the sweep's CP-3
+  verdict, the supersession inside =__open=, the C-g clear. Each left a
+  ctx, a commandline =replace= closure and a stash table on a view id
+  that is never reused. The engine now calls
+  =iota.completion.__session_ended= from every one of those seams,
+  error-isolated and outside every =app_data= borrow. The supersession
+  notification fires /inside/ =__open=, which is what keeps the
+  ordering honest — the successor's meta is written when =__open=
+  returns, so the notification can only clear the predecessor's.
+- *Views were destroyed with no notification to any layer.*
+  =completion::forget_view= drops the session (through =close=, so the
+  policy layer hears it), the panel epoch and the auto-trigger rows,
+  and fires =view-closed= for everyone else; the server calls it from
+  both =Editor::close_view= sites once the editor borrow has dropped.
+  =runtime/core/commandline.lua= is the first subscriber. A destroyed
+  view with an open session was also leaking its anchor mark, which
+  =close_view= knows nothing about.
+- *Store admission ignored source priority.* =push_batch= admitted in
+  arrival order and clipped at =CANDIDATE_CAP=, so the buffer-word
+  source could fill the store synchronously and the parked LSP batch —
+  the one the user was waiting for — was refused entirely, its
+  =replace_batch= finding nothing of its own to retract. Admission now
+  follows priority (§9's rewritten cap-overflow bullet is the rule).
+  §9 had promised "highest-rank-first within =CANDIDATE_CAP=", which
+  was never built and is not buildable at that seam: candidates are not
+  scored until the prefix they will be filtered against is known, and a
+  batch arrives before its successors do. Priority is the only ordering
+  available at admission time, and it is the one that matters.
+- *An unbounded completion response was converted whole.* A server may
+  answer with any number of items; =completion_rows= built a Lua table,
+  validated a =textEdit= range and converted eager extras for every one
+  of them before the store clipped, on the interactive thread.
+  =take_response= truncates to =CANDIDATE_CAP= first — a suffix cut,
+  with the stash holding the truncated vector because =data_item= is a
+  position in it — and passes the loss through the batch table so the
+  footer stays honest.
+- *A dead session's response was converted anyway.* The park is where a
+  session most often dies, and the conversion ran before anything asked
+  whether it had. The source veneer grew =ctx.alive()=; =lsp_complete=
+  asks right after its yield and, when the answer is no, drops the
+  pending entry (=$/cancelRequest= if the answer has not landed,
+  discard if it has) and returns =cancelled= without calling =__take=.
+
+Deviations, discoveries, and named gaps:
+- *=clipped= had to become per-source to stay true.* A single bool was
+  set on the first refusal and never reset, so a menu that was whole
+  again still said it was partial — and with eviction in play the flag
+  had to name /whose/ candidates went, since =replace_batch= must
+  retract only its own source's claim. It is now a set of source names,
+  =clipped()= reads "is it non-empty", and =mark_clipped(source)= is the
+  seam for a loss the store cannot see (a truncated response, a source
+  that bounded its own scan).
+- *Equal priority is a stalemate the incumbent wins.* A later batch at
+  the same rank has no claim on slots already spent, and letting it
+  evict would make the store churn on ties between two sources
+  registered at the same priority.
+- *=start_session= had a latent leak at the same seam.* =consult=
+  stages a parked source's effect — an LSP request is on the wire —
+  before =__open= runs, so a failed open dropped half-run coroutines
+  whose tokens survived until a C-g sweep. The gathers are spawned
+  whether or not the open succeeded; a meta with no =gen= is detached,
+  and every install it reaches is refused at the liveness gate, which
+  discards the stash.
+- *=__session_ended= clears the meta entry and nothing else.* The
+  accept path reads =data_batch= out of =__accept_info= /before/
+  =__close= and consumes it in the resolve tail /after/, so discarding
+  stash tokens on session end would pull the stash out from under an
+  accept in flight. The engine's FIFO evictor bounds them already.
+- *Named follow-ups.* =search_jobs= and =project_search= keep per-view
+  tables of the same shape and are not pruned by =view-closed= yet; the
+  hook is the place to do it.
+
+*CS-7 (2026-09-08), part two.* The buffer-word source, from the same
+review: P1, unbounded synchronous work ahead of the cap. No wire
+change, corpus untouched. The Lua surface gains
+=iota.completion.__scan_words= / =__stage_words= / =__take_words= and
+the =__word_sync_max= threshold, all engine privates, plus an
+=opts.clipped_sources= list on =__open=; the =word_scan= effect joins
+the dispatcher's arms beside =replace_gather=.
+
+- *The scan was Lua's, and unbounded.* =ctx.buffer:text()= materialised
+  the whole rope into a Lua string, =gmatch= walked it with a =seen=
+  table, =stamped= copied the list, =consult= copied it into =merged=,
+  and =__open= converted every row before the store clipped: 315 ms on
+  a 966 KiB buffer, in one segment, which under =completion.auto= is an
+  insertion segment. =collect_words= now does the pass in Rust with the
+  dedup over borrowed slices, stopping at =WORD_CANDIDATE_LIMIT=.
+- *The limit is the source's, not the store's.* =WORD_CANDIDATE_LIMIT=
+  is named apart from =CANDIDATE_CAP= at the same value because it
+  answers a different question: the cap is the store's contention
+  policy, which priority admission settles, while the limit bounds one
+  source's scan and the crossing it pays for. Raising one does not
+  oblige the other.
+- *Nothing else may be unbounded either.* =__open= and =__install= stop
+  converting after =CANDIDATE_CAP= rows and mark the batch clipped, so
+  a third-party source cannot make the crossing scale with what it
+  chose to offer. At =__install= the loss is the named source's; at
+  =__open= it is unattributed and unretractable, which is the truth of
+  it — an opening batch is already merged across sources and nothing
+  re-serves it.
+- *The parked tier (S-2).* Over =COMPLETION_WORD_SYNC_MAX= the source
+  stages an O(1) store snapshot in =word_jobs= and yields a =word_scan=
+  effect; the job scans off-thread with periodic cancellation checks
+  and stashes the words back; the resumed segment takes them and
+  returns them as an ordinary parked batch, so =spawn_gather= and
+  =install_batch= needed no change at all. A cancelled scan drops its
+  entry and never resumes; =word_jobs::clear= joins the C-g sweep
+  beside =replace_jobs::clear=.
+
+Measured (gate (d), =measure_completion=, release, p50, 2026-09-08):
+
+| shape                           | trigger p50 |
+|---------------------------------+-------------|
+| 1 000 distinct words (10 KiB)   |      2.1 ms |
+| 10 000 distinct words (107 KiB) |      7.9 ms |
+| 100 000 distinct words (1 MiB)  |      8.3 ms |
+| 64 KiB repeated words           |     0.35 ms |
+| 256 KiB repeated words          |      1.2 ms |
+| 1 MiB repeated words            |      4.7 ms |
+
+Parked tier over 1 MiB: trigger+stage 298 µs, resume+install 36 µs.
+Slope on the repetitive shape 4.5 µs/KiB, which is what sizes
+=COMPLETION_WORD_SYNC_MAX= at 64 KiB (≈ 0.35 ms, a third of the ~1 ms
+keystroke class the automatic trigger shares with its insertion
+segment; 256 KiB would spend the whole of it). Gates (a), (b) and (c)
+re-run inside their CS-5 envelopes: re-rank slope 67.7 ns/candidate,
+sync trigger→panel at the cap 7.4 ms, LSP batch install 13.9 ms, plain
+accept 21 µs — all unchanged in kind, so neither the eviction pass nor
+the bounded scan moved the phase gate.
+
+Deviations, discoveries, and named gaps:
+- *The distinct-word count, not the byte count, is what costs.* The two
+  buffer shapes in the table differ by 20× in bytes and 4× in time,
+  and the dense shapes are dominated not by the scan but by the
+  candidates crossing the boundary — ≈ 2 µs each, the same term gate
+  (b) measures. The threshold is a byte size because bytes are the only
+  thing testable before scanning, and it is sized against the
+  repetitive shape, where the limit never binds and the buffer is paid
+  for whole.
+- *Parking moves the crossing too, and that is half its value.* A
+  word-dense buffer's batch costs frame-class time crossing at the
+  limit whichever tier it takes; past the threshold that cost lands on
+  the gather's own background segment instead of on a keystroke.
+- *A small but word-dense buffer still pays on the keystroke.* 10 KiB
+  of distinct words is 2.1 ms of crossing inside the trigger — far
+  inside the review's 315 ms and bounded now, but outside the ~1 ms
+  class the automatic trigger rides. Lowering the threshold does not
+  help (the scan is not the cost); lowering =WORD_CANDIDATE_LIMIT= or
+  moving the crossing itself off the segment would. Named, not fixed.
+- *The scan's word class stayed ASCII.* The Lua pattern =[%w_]= was
+  ASCII-only under Lua's default locale, and =collect_words= keeps it
+  so, while =is_word_char= — the prefix anchor's predicate, moved into
+  core beside the scan — remains Unicode-aware. They therefore disagree
+  in one place: the anchor takes =naïve= whole, the scan sees =na= and
+  =ve=. Widening the scan is a change to which words every buffer
+  offers and belongs on its own evidence, so it is a named follow-up
+  rather than a side effect of moving the scan into Rust.
+- *A clip from a synchronous source needs a channel of its own.* One
+  merged batch, several sources: the flag cannot ride inside the list,
+  so it travels as =opts.clipped_sources= — the channel =incomplete=
+  already rides — and stays per-source and therefore retractable.
+- *=word_jobs= carries no version guard*, unlike =replace_jobs=. Words
+  are position-independent, so a buffer that moved during the scan
+  invalidates nothing; the session generation at =__install= is the
+  only staleness question and it was already asked there.
+- *Named follow-ups.* The Unicode word class above; an incrementally
+  maintained word index only if measurement demands it (CP-12 stands —
+  it does not yet); and =search_jobs= / =project_search=' per-view
+  tables, still unpruned by =view-closed=.

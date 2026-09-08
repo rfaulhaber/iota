@@ -72,6 +72,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // panel data): before CORE_COMPLETION wraps them. Self-contained (no
     // scheduler, no transport), so it installs unconditionally.
     crate::completion::register_bindings(lua)?;
+    // The parked buffer-word scan's staging map, and the byte threshold the
+    // source reads to pick its tier (docs/completion.org §6). Like the
+    // engine bindings it needs no scheduler of its own — the dispatcher's
+    // `word_scan` arm owns the job — so it too installs unconditionally.
+    crate::word_jobs::install(lua)?;
     lua.load(CORE_KEYMAP).exec()?;
     // The hook bus is a neutral tool with no keymap dependency; it only needs
     // the `iota` global (and `iota.message` for error isolation, from

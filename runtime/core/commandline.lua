@@ -22,6 +22,13 @@ iota.commandline = iota.commandline or {}
 -- prefix, and the state to return to on submit/cancel.
 local sessions = {}
 
+-- A destroyed view takes its entry with it. Submit and cancel are the
+-- ordinary exits, but a client that disconnects mid-entry — or a window
+-- that closes under one — leaves neither, and the id is never reused.
+iota.hook.add("view-closed", function(ev)
+  if ev and ev.view then sessions[ev.view:id()] = nil end
+end, { id = "commandline.view-closed" })
+
 local function echo(session)
   iota.status(session.prefix .. session.line)
 end
