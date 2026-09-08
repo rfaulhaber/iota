@@ -42,8 +42,9 @@ slow.
 └─────────────────────────────────────────────────────────────────┘
 #+end_example
 
-(The diagram is the architecture's full intended shape — file watching
-is the one box not yet built. See Status below.)
+(The diagram is the architecture's full intended shape, not an
+as-built map — file watching and the diff service are not yet built.
+See Status below.)
 
 The client/server split is structural, not a feature flag. Clients send
 raw input events; all semantic meaning — what a keystroke does, what a
@@ -123,6 +124,8 @@ is Lua; query execution is Rust. Design: =docs/treesitter.org=.
 | =docs/multiple-cursor-semantics.org= | Cursors × operators × counts × registers × undo × views × clients              |
 | =docs/treesitter.org=                | Tree-sitter integration, injections, indentation                               |
 | =docs/search.org=                    | Incremental search, replace, project search                                    |
+| =docs/lsp.org=                       | LSP lifecycle, document sync, diagnostics, request effects, workspace edits    |
+| =docs/completion.org=                | Completion sessions, the anchored-panel protocol, candidate engine, sources    |
 | =docs/tui.org=                       | The terminal client and window management                                      |
 | =docs/divergences.org=               | Where code and design currently disagree                                       |
 | =iota-project-plan.org=             | Phase history and current status, decision ledgers                             |

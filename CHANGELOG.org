@@ -40,6 +40,18 @@ source never blocks a keystroke.
 - Multi-cursor accept per the existing cursor policy; base keybindings
   for triggering, cycling, and accepting.
 
+** Protocol
+- Wire 1.x → 2.0 (GC-P), breaking: the GU-1 =Style= widening
+  (=underline= kind enum, =underline_color=, =strikethrough=) — structs
+  encode positionally, so a field addition breaks the wire.
+- Wire 2.0 → 2.1 (CS-1), additive: the anchored-panel vocabulary
+  (=PanelUpdate=/=PanelClose=, =Panel=/=PanelAnchor=/=PanelRow=) backing
+  completion's popup. Enum arms are name-keyed, so the addition is
+  additive; the server suppresses panel messages on connections that
+  negotiated (2, 0).
+- Both bumps done under the beta interoperability waiver and re-pinned
+  in the golden-message corpus; neither is a Lua-surface break.
+
 * [0.1.0] — unreleased (first public alpha)
 The initial release: a usable client/server terminal editor for brave
 early adopters. Syntax highlighting, structural navigation, and search
