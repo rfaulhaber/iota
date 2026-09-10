@@ -16,6 +16,17 @@
 //! design, deliberately *not* live positions: a jump re-resolves at jump time
 //! and tolerates drift (grep-buffer semantics, S-10). There is nothing to go
 //! stale, so `E_STALE` does not apply and the handle is version-less.
+//!
+//! Contract: the open-buffer overlay's identity is the canonical path — a
+//! disk entry and an open buffer only match when both resolve to the same
+//! form, which requires the root `search_async` is called with to already be
+//! canonical (nothing here re-canonicalizes it). What the walk bounds, and
+//! at what granularity: entries across the whole walk ([`PROJECT_ENTRY_CAP`]),
+//! matches within one file (`MATCH_CAP`), bytes materialized for one file
+//! ([`PROJECT_FILE_BYTE_CAP`]), text materialized per entry
+//! ([`ENTRY_TEXT_CAP`]), and cancellation latency — checked between
+//! files, between chunks of one file's read, and between matches within one
+//! file. What it does not bound: total bytes read across the whole walk.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -30,7 +41,6 @@ use mlua::{IntoLuaMulti, Lua, UserData, Value};
 use parking_lot::Mutex;
 
 use crate::scheduler::{JobId, Scheduler};
-use crate::task::JobCancel;
 
 /// Total entry (matching-line) cap across the whole walk, kin to the engine's
 /// per-buffer [`MATCH_CAP`]: bounded enumeration over a degenerate query (a
@@ -41,10 +51,83 @@ pub const PROJECT_ENTRY_CAP: usize = 100_000;
 /// A file whose first bytes contain a NUL is binary and skipped.
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 
+/// Cancellation granularity for a chunked file read: the probe is checked
+/// between chunks, not only between files, so a scan of one huge file can't
+/// hold up a cancel.
+const READ_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Per-file cap on what one search materializes in memory. The walk runs
+/// entirely off the interactive thread (`spawn_blocking`), so this bounds
+/// the *worker's* memory — a searched file becomes one `String` — never the
+/// interactive thread, which never sees the file at all. A file whose
+/// metadata length exceeds the cap, or whose read crosses it (a file growing
+/// under the walk), is skipped and the search is marked `clipped` — the same
+/// incomplete-results signal as the entry and match caps. The open-buffer
+/// overlay is exempt: it is already resident, not memory the walk adds.
+pub const PROJECT_FILE_BYTE_CAP: u64 = 32 * 1024 * 1024;
+
+/// Bound on how much of a matching line one [`Entry`] carries into `text` —
+/// a single minified-JS line with one match must not hand multiple
+/// megabytes to Lua for one result. Clipped at a char boundary; a match
+/// entirely past the clip point is dropped from `ranges` rather than kept
+/// with no text to point at. This is a preview truncation, never the
+/// walk's `clipped` signal — nothing was missed, only shortened.
+const ENTRY_TEXT_CAP: usize = 1024;
+
+/// Walk-tunable limits, split out of the constants above so tests exercise a
+/// byte cap in the kilobytes instead of multi-megabyte fixtures.
+struct Limits {
+    file_byte_cap: u64,
+    read_chunk_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            file_byte_cap: PROJECT_FILE_BYTE_CAP,
+            read_chunk_bytes: READ_CHUNK_BYTES,
+        }
+    }
+}
+
+impl Limits {
+    /// The one non-default construction path (tests exercising a smaller
+    /// byte cap or chunk size), so a `read_chunk_bytes` of 0 — which would
+    /// read every file as empty — cannot slip in.
+    #[cfg(test)]
+    fn new(file_byte_cap: u64, read_chunk_bytes: usize) -> Self {
+        Self {
+            file_byte_cap,
+            read_chunk_bytes: read_chunk_bytes.max(1),
+        }
+    }
+}
+
+/// The read loop's cancellation arm: distinguishes "the read was
+/// interrupted" from an ordinary skip ([`FileRead::Skip`]/[`FileRead::OverCap`])
+/// so the walk breaks instead of moving on to the next file.
+struct Cancelled;
+
+/// Outcome of reading one file's searchable text.
+enum FileRead {
+    /// The text to search — from the open-buffer overlay or the file's own
+    /// bytes.
+    Text(String),
+    /// Not eligible for search (binary, unreadable, vanished mid-walk) — an
+    /// ordinary skip, not a signal of incomplete results.
+    Skip,
+    /// Over [`Limits::file_byte_cap`], up front or discovered mid-read —
+    /// skipped, and unlike `Skip`, this narrows the results: the walk
+    /// reports `clipped`.
+    OverCap,
+}
+
 /// One matching line, display-ready. `line`/`col` are 1-based (`col` in
-/// chars, what `position_to_offset` clamps over on the jump); `ranges` are
-/// byte offsets *within* `text` for each match on the line, for a future
-/// results-buffer paint.
+/// chars, what `position_to_offset` clamps over on the jump); `text` is the
+/// matching line, clipped at a char boundary to [`ENTRY_TEXT_CAP`] bytes;
+/// `ranges` are byte offsets *within* `text` for each match on the line, for
+/// a future results-buffer paint, holding only the matches that land
+/// entirely inside the clipped text.
 pub(crate) struct Entry {
     pub path: String,
     pub line: usize,
@@ -66,6 +149,10 @@ struct Search {
     job: Option<JobId>,
     entries: Vec<Entry>,
     done: bool,
+    /// Set once any of the walk's three caps trip — [`PROJECT_ENTRY_CAP`],
+    /// the per-file `MATCH_CAP`, or a file skipped over
+    /// [`PROJECT_FILE_BYTE_CAP`] — meaning the results may be incomplete.
+    /// Never cleared once set.
     clipped: bool,
     waiter: Option<Waiter>,
 }
@@ -107,6 +194,17 @@ pub(crate) fn spawn(
     root: Utf8PathBuf,
     spec: &SearchSpec,
 ) -> mlua::Result<Result<u64, CoreError>> {
+    spawn_with_limits(lua, root, spec, Limits::default())
+}
+
+/// [`spawn`] with explicit [`Limits`] — tests use a tiny byte cap instead of
+/// multi-megabyte fixtures.
+fn spawn_with_limits(
+    lua: &Lua,
+    root: Utf8PathBuf,
+    spec: &SearchSpec,
+    limits: Limits,
+) -> mlua::Result<Result<u64, CoreError>> {
     let query = match SearchQuery::compile(spec) {
         Ok(query) => query,
         Err(err) => return Ok(Err(err)),
@@ -141,7 +239,12 @@ pub(crate) fn spawn(
         jobs.scheduler.spawn(move |cancel| async move {
             let walk_inner = Arc::clone(&inner);
             let walked = tokio::task::spawn_blocking(move || {
-                walk_project(&root, &query, overlay, &walk_inner, token, &cancel)
+                // Canonicalizing is a filesystem call; it runs here, beside
+                // the walk itself, so the calling thread never pays for it.
+                let overlay = canonicalize_overlay(overlay);
+                walk_project(&root, &query, overlay, &walk_inner, token, &limits, || {
+                    cancel.is_cancelled()
+                })
             })
             .await;
             // Done lands regardless of how the walk ended, so a parked
@@ -157,15 +260,15 @@ pub(crate) fn spawn(
     Ok(Ok(token))
 }
 
-/// Snapshot every open buffer with a file path, keyed by canonical path so
-/// walker paths (canonical root + relative components) find them. A buffer
-/// whose path does not resolve (deleted or never-saved file) is skipped —
-/// the walker would not visit it either.
-fn snapshot_open_buffers(lua: &Lua) -> mlua::Result<HashMap<Utf8PathBuf, Box<dyn TextStore>>> {
+/// Snapshot every open buffer with a file path, under the `Editor` borrow —
+/// paths as recorded on the buffers, not yet canonical. Canonicalizing is a
+/// filesystem call, deferred to [`canonicalize_overlay`] inside the walker's
+/// `spawn_blocking` closure so it never runs on the calling thread.
+fn snapshot_open_buffers(lua: &Lua) -> mlua::Result<Vec<(Utf8PathBuf, Box<dyn TextStore>)>> {
     let editor = lua
         .app_data_ref::<Editor>()
         .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
-    let mut overlay = HashMap::new();
+    let mut overlay = Vec::new();
     for id in editor.buffer_ids() {
         let Some(buffer) = editor.buffer(id) else {
             continue;
@@ -173,31 +276,44 @@ fn snapshot_open_buffers(lua: &Lua) -> mlua::Result<HashMap<Utf8PathBuf, Box<dyn
         let Some(path) = buffer.file_path() else {
             continue;
         };
-        let Ok(canonical) = fs_err::canonicalize(path) else {
-            continue;
-        };
-        let Ok(canonical) = Utf8PathBuf::from_path_buf(canonical) else {
-            continue;
-        };
-        overlay.insert(canonical, buffer.snapshot_store());
+        overlay.push((path.to_owned(), buffer.snapshot_store()));
     }
     Ok(overlay)
 }
 
+/// Key the overlay by canonical path so walker paths (canonical root +
+/// relative components) find it. A buffer whose path does not resolve
+/// (deleted or never-saved file) drops out — the walker would not visit it
+/// either. Runs inside `spawn_blocking`, beside the walk.
+fn canonicalize_overlay(
+    snapshot: Vec<(Utf8PathBuf, Box<dyn TextStore>)>,
+) -> HashMap<Utf8PathBuf, Box<dyn TextStore>> {
+    snapshot
+        .into_iter()
+        .filter_map(|(path, store)| {
+            let canonical = fs_err::canonicalize(&path).ok()?;
+            let canonical = Utf8PathBuf::from_path_buf(canonical).ok()?;
+            Some((canonical, store))
+        })
+        .collect()
+}
+
 /// The serial walk (S-10): one file at a time, cancellation observed between
-/// files and between matches. Returns whether any enumeration was clipped.
+/// files, between chunks of one file's read, and between matches. Returns
+/// whether any enumeration was clipped.
 fn walk_project(
     root: &Utf8Path,
     query: &SearchQuery,
     mut overlay: HashMap<Utf8PathBuf, Box<dyn TextStore>>,
     inner: &Arc<Mutex<Inner>>,
     token: u64,
-    cancel: &JobCancel,
+    limits: &Limits,
+    mut cancelled: impl FnMut() -> bool,
 ) -> bool {
     let mut emitted = 0usize;
     let mut clipped = false;
     for dirent in ignore::WalkBuilder::new(root.as_std_path()).build() {
-        if cancel.is_cancelled() {
+        if cancelled() {
             break;
         }
         let Ok(dirent) = dirent else { continue };
@@ -207,12 +323,19 @@ fn walk_project(
         let Some(path) = Utf8Path::from_path(dirent.path()) else {
             continue;
         };
-        let Some(text) = read_searchable(&mut overlay, path) else {
-            continue;
+        // The walker's own dirent metadata, not a second stat — `None` when
+        // unavailable defers the cap entirely to the read's own growth check.
+        let len = dirent.metadata().map(|m| m.len()).ok();
+        let text = match read_searchable(&mut overlay, path, len, limits, &mut cancelled) {
+            Ok(FileRead::Text(text)) => text,
+            Ok(FileRead::Skip) => continue,
+            Ok(FileRead::OverCap) => {
+                clipped = true;
+                continue;
+            }
+            Err(Cancelled) => break,
         };
-        let Some(matches) =
-            query.find_all_cancellable(&text, 0, MATCH_CAP, || cancel.is_cancelled())
-        else {
+        let Some(matches) = query.find_all_cancellable(&text, 0, MATCH_CAP, &mut cancelled) else {
             break;
         };
         if matches.ranges.is_empty() {
@@ -246,39 +369,93 @@ fn walk_project(
 }
 
 /// The text to scan for `path`: an open buffer's snapshot when one exists
-/// (consumed — the walk visits each path once), otherwise the file's bytes,
-/// skipped as binary on a NUL in the head, decoded lossily like the load
-/// pipeline (search sees what an open would).
+/// (consumed — the walk visits each path once, and this path is exempt from
+/// `limits.file_byte_cap` — it is already resident), otherwise the file's
+/// bytes, read in `limits.read_chunk_bytes` chunks with `cancelled` checked
+/// between each. The head is read and sniffed for a NUL *before* the byte
+/// cap is ever consulted — a checked-in binary well over the cap is an
+/// ordinary skip, not a `clipped` walk, no matter its size. Only once the
+/// sniff is clean does `len` (the walker's own dirent metadata, `None` when
+/// unavailable) get to rule the file `OverCap` up front; the read's own
+/// growth past the cap is still caught as it goes, for a file that grows
+/// under the walk or whose length was unknown. Decoded lossily like the
+/// load pipeline otherwise (search sees what an open would).
 fn read_searchable(
     overlay: &mut HashMap<Utf8PathBuf, Box<dyn TextStore>>,
     path: &Utf8Path,
-) -> Option<String> {
+    len: Option<u64>,
+    limits: &Limits,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<FileRead, Cancelled> {
     if let Some(store) = overlay.remove(path) {
-        return Some(store.slice(0..store.len_bytes()));
+        return Ok(FileRead::Text(store.slice(0..store.len_bytes())));
     }
-    let mut file = fs_err::File::open(path).ok()?;
-    let mut bytes = vec![0u8; BINARY_SNIFF_BYTES];
-    let mut filled = 0;
-    while filled < bytes.len() {
-        match file.read(&mut bytes[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(_) => return None,
+    let Ok(mut file) = fs_err::File::open(path) else {
+        return Ok(FileRead::Skip);
+    };
+    // Sized for the common case so a multi-megabyte file doesn't grow the
+    // buffer by repeated doubling, and capped at the byte cap so a file well
+    // over it doesn't reserve more than the walk will ever keep.
+    let capacity = len.map_or(0, |len| len.min(limits.file_byte_cap)) as usize;
+    let mut bytes = Vec::with_capacity(capacity);
+    let mut chunk = vec![0u8; limits.read_chunk_bytes];
+    loop {
+        if bytes.len() >= BINARY_SNIFF_BYTES {
+            break;
         }
+        if cancelled() {
+            return Err(Cancelled);
+        }
+        let n = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return Ok(FileRead::Skip),
+        };
+        bytes.extend_from_slice(&chunk[..n]);
     }
-    bytes.truncate(filled);
     if bytes.contains(&0) {
-        return None;
+        return Ok(FileRead::Skip);
     }
-    file.read_to_end(&mut bytes).ok()?;
+    if len.is_some_and(|len| len > limits.file_byte_cap) {
+        return Ok(FileRead::OverCap);
+    }
+    loop {
+        if cancelled() {
+            return Err(Cancelled);
+        }
+        let n = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return Ok(FileRead::Skip),
+        };
+        if bytes.len() as u64 + n as u64 > limits.file_byte_cap {
+            return Ok(FileRead::OverCap);
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+    }
     match String::from_utf8(bytes) {
-        Ok(text) => Some(text),
-        Err(err) => Some(String::from_utf8_lossy(err.as_bytes()).into_owned()),
+        Ok(text) => Ok(FileRead::Text(text)),
+        Err(err) => Ok(FileRead::Text(
+            String::from_utf8_lossy(err.as_bytes()).into_owned(),
+        )),
     }
+}
+
+/// The largest char-boundary offset at or before `start + ENTRY_TEXT_CAP`,
+/// clamped to `end` — where [`Entry::text`] gets clipped.
+fn clip_at_cap(text: &str, start: usize, end: usize) -> usize {
+    let mut clip = start.saturating_add(ENTRY_TEXT_CAP).min(end);
+    while clip > start && !text.is_char_boundary(clip) {
+        clip -= 1;
+    }
+    clip
 }
 
 /// Fold sorted match ranges into one [`Entry`] per line. A match spanning
 /// lines belongs to the line it starts on, its in-line range clamped there.
+/// `text` itself is clipped to [`ENTRY_TEXT_CAP`]; a match that lands past
+/// the clip is dropped from `ranges` rather than kept with nothing to
+/// highlight.
 fn group_by_line(path: &str, text: &str, ranges: &[std::ops::Range<usize>]) -> Vec<Entry> {
     let mut starts = vec![0usize];
     for (i, b) in text.bytes().enumerate() {
@@ -288,6 +465,7 @@ fn group_by_line(path: &str, text: &str, ranges: &[std::ops::Range<usize>]) -> V
     }
     let mut out: Vec<Entry> = Vec::new();
     let mut current_line = usize::MAX;
+    let mut current_clip = 0usize;
     for range in ranges {
         let line = starts.partition_point(|&s| s <= range.start) - 1;
         let line_start = starts[line];
@@ -304,18 +482,26 @@ fn group_by_line(path: &str, text: &str, ranges: &[std::ops::Range<usize>]) -> V
             range.end.min(line_end).max(range.start) - line_start,
         );
         if line == current_line {
-            if let Some(entry) = out.last_mut() {
+            if rel.1 <= current_clip
+                && let Some(entry) = out.last_mut()
+            {
                 entry.ranges.push(rel);
             }
             continue;
         }
         current_line = line;
+        let clip = clip_at_cap(text, line_start, line_end);
+        current_clip = clip - line_start;
         out.push(Entry {
             path: path.to_owned(),
             line: line + 1,
             col: text[line_start..range.start].chars().count() + 1,
-            text: text[line_start..line_end].to_owned(),
-            ranges: vec![rel],
+            text: text[line_start..clip].to_owned(),
+            ranges: if rel.1 <= current_clip {
+                vec![rel]
+            } else {
+                Vec::new()
+            },
         });
     }
     out
@@ -358,7 +544,9 @@ fn finish(inner: &Arc<Mutex<Inner>>, token: u64, clipped: bool) {
 /// Drain the accumulator: `(entries, done, clipped)` with `entries` `None`
 /// when nothing is queued. A finished search retires its slot on the take
 /// that drains it; an unknown token reports done so no consumer can hang on
-/// a retired (or never-spawned) search.
+/// a retired (or never-spawned) search. `clipped` covers all three caps —
+/// entries, per-file matches, and the per-file byte cap
+/// ([`PROJECT_FILE_BYTE_CAP`]) — so it means only "incomplete", never which.
 pub(crate) fn take(lua: &Lua, token: u64) -> (Option<Vec<Entry>>, bool, bool) {
     let Some(jobs) = lua.app_data_ref::<ProjectSearches>() else {
         return (None, true, false);
@@ -532,7 +720,7 @@ mod tests {
 
     /// The tempdir's root, canonicalized: the walker's dirents and the
     /// open-buffer overlay's keys must agree on the same canonical form
-    /// (`snapshot_open_buffers` canonicalizes its keys) or a same-file match
+    /// (`canonicalize_overlay` canonicalizes its keys) or a same-file match
     /// silently misses.
     fn canon_root(dir: &tempfile::TempDir) -> Utf8PathBuf {
         Utf8PathBuf::from_path_buf(fs_err::canonicalize(dir.path()).unwrap()).unwrap()
@@ -824,6 +1012,223 @@ mod tests {
         let (entries, clipped) = drain_all(rt.lua(), token).await;
         assert!(clipped, "over the per-file MATCH_CAP must report clipped");
         assert_eq!(entries.len(), MATCH_CAP, "enumeration stops at the cap");
+    }
+
+    #[tokio::test]
+    async fn an_entry_text_is_clipped_and_an_out_of_window_match_is_dropped() {
+        let (rt, _scheduler) = setup();
+        let dir = tempdir();
+        let root = canon_root(&dir);
+        let mut content = vec![b'x'; 5000];
+        content[10..16].copy_from_slice(b"needle");
+        content[4000..4006].copy_from_slice(b"needle");
+        write_file(&root, "big_line.txt", &String::from_utf8(content).unwrap());
+
+        let spec = SearchSpec {
+            pattern: "needle".to_owned(),
+            ..Default::default()
+        };
+        let token = spawn(rt.lua(), root, &spec).unwrap().unwrap();
+        let (entries, clipped) = drain_all(rt.lua(), token).await;
+        assert!(
+            !clipped,
+            "a clipped preview is not the same as an incomplete walk"
+        );
+        assert_eq!(entries.len(), 1, "one line, one entry");
+        assert!(
+            entries[0].text.len() <= ENTRY_TEXT_CAP,
+            "text must not exceed the per-entry cap"
+        );
+        assert_eq!(
+            entries[0].ranges,
+            vec![(10, 16)],
+            "only the match inside the clipped text survives"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_file_is_skipped_and_clipped() {
+        let (rt, _scheduler) = setup();
+        let dir = tempdir();
+        let root = canon_root(&dir);
+        write_file(&root, "big.txt", &"cat\n".repeat(100));
+        write_file(&root, "small.txt", "cat\n");
+
+        let spec = SearchSpec {
+            pattern: "cat".to_owned(),
+            ..Default::default()
+        };
+        let limits = Limits::new(8, 4);
+        let token = spawn_with_limits(rt.lua(), root, &spec, limits)
+            .unwrap()
+            .unwrap();
+        let (entries, clipped) = drain_all(rt.lua(), token).await;
+        assert!(clipped, "a file over the byte cap must report clipped");
+        assert_eq!(entries.len(), 1, "only the file under the cap is searched");
+        assert_eq!(entries[0].path, "small.txt");
+    }
+
+    #[tokio::test]
+    async fn a_file_exactly_at_the_cap_is_searched() {
+        let (rt, _scheduler) = setup();
+        let dir = tempdir();
+        let root = canon_root(&dir);
+        let content = "cat";
+        write_file(&root, "exact.txt", content);
+
+        let spec = SearchSpec {
+            pattern: "cat".to_owned(),
+            ..Default::default()
+        };
+        let limits = Limits::new(content.len() as u64, 4);
+        let token = spawn_with_limits(rt.lua(), root, &spec, limits)
+            .unwrap()
+            .unwrap();
+        let (entries, clipped) = drain_all(rt.lua(), token).await;
+        assert!(!clipped, "a file exactly at the cap must not be clipped");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "exact.txt");
+    }
+
+    #[tokio::test]
+    async fn a_binary_file_over_the_cap_is_skipped_not_clipped() {
+        let (rt, _scheduler) = setup();
+        let dir = tempdir();
+        let root = canon_root(&dir);
+        let mut binary = vec![0u8; 4];
+        binary.extend_from_slice(b"cat cat cat cat");
+        fs_err::write(root.join("binary.dat"), &binary).unwrap();
+
+        let spec = SearchSpec {
+            pattern: "cat".to_owned(),
+            ..Default::default()
+        };
+        let limits = Limits::new(8, 4);
+        let token = spawn_with_limits(rt.lua(), root, &spec, limits)
+            .unwrap()
+            .unwrap();
+        let (entries, clipped) = drain_all(rt.lua(), token).await;
+        assert!(
+            !clipped,
+            "a binary file well over the byte cap is an ordinary skip, \
+             not a clipped walk — the sniff runs before the cap ever does"
+        );
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn read_searchable_stops_at_the_cancellation_probe() {
+        let dir = tempdir();
+        let root = canon_root(&dir);
+        // Five 4-byte chunks under a 4-byte read_chunk_bytes.
+        write_file(&root, "chunked.txt", "aaaabbbbccccddddeeee");
+        let path = root.join("chunked.txt");
+        let mut overlay = HashMap::new();
+        let limits = Limits::new(u64::MAX, 4);
+
+        let mut calls = 0usize;
+        let mut cancelled = move || {
+            calls += 1;
+            calls > 2
+        };
+        let result = read_searchable(&mut overlay, &path, None, &limits, &mut cancelled);
+        assert!(
+            matches!(result, Err(Cancelled)),
+            "the probe must be consulted between chunks, not only once per file"
+        );
+    }
+
+    /// Builds the two-file fixture shared by the cancellation test below and
+    /// its inverse control: each file is one line, spanning several 4-byte
+    /// chunks under a matching `read_chunk_bytes`, with one match apiece.
+    fn two_matching_files_fixture(root: &Utf8Path) -> (SearchQuery, Limits) {
+        write_file(root, "a.txt", "needle line\n");
+        write_file(root, "b.txt", "needle line\n");
+        let query = SearchQuery::compile(&SearchSpec {
+            pattern: "needle".to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        (query, Limits::new(u64::MAX, 4))
+    }
+
+    #[test]
+    fn a_walk_cancelled_mid_read_completes_with_no_entries() {
+        let dir = tempdir();
+        let root = canon_root(&dir);
+        let (query, limits) = two_matching_files_fixture(&root);
+        let inner = Arc::new(Mutex::new(Inner::default()));
+        inner.lock().searches.insert(
+            0,
+            Search {
+                job: None,
+                entries: Vec::new(),
+                done: false,
+                clipped: false,
+                waiter: None,
+            },
+        );
+
+        // False through the walk's own per-file check and the first chunk
+        // read of whichever file is visited first, true from the check
+        // gating that file's second chunk onward: cancellation lands inside
+        // `read_searchable`'s chunk loop, never reaching a match, and the
+        // walk stops there rather than moving on to the second file.
+        let mut calls = 0usize;
+        let cancelled = move || {
+            calls += 1;
+            calls > 3
+        };
+
+        let clipped = walk_project(&root, &query, HashMap::new(), &inner, 0, &limits, cancelled);
+        finish(&inner, 0, clipped);
+
+        let mut guard = inner.lock();
+        let search = guard.searches.get_mut(&0).unwrap();
+        assert!(
+            search.done,
+            "the walk must report done even when cut short by cancellation"
+        );
+        assert!(
+            search.entries.is_empty(),
+            "cancellation mid-read of the first file must leave nothing for a \
+             consumer to take — the second file, which would also have \
+             matched, is never reached"
+        );
+    }
+
+    /// The inverse control for the test above: the identical fixture, run
+    /// to completion, must actually produce a match in both files — proof
+    /// that the cancelled run above found nothing *because* of the
+    /// cancellation, not because the fixture never matches.
+    #[test]
+    fn an_uncancelled_walk_of_the_same_fixture_matches_both_files() {
+        let dir = tempdir();
+        let root = canon_root(&dir);
+        let (query, limits) = two_matching_files_fixture(&root);
+        let inner = Arc::new(Mutex::new(Inner::default()));
+        inner.lock().searches.insert(
+            0,
+            Search {
+                job: None,
+                entries: Vec::new(),
+                done: false,
+                clipped: false,
+                waiter: None,
+            },
+        );
+
+        let clipped = walk_project(&root, &query, HashMap::new(), &inner, 0, &limits, || false);
+        finish(&inner, 0, clipped);
+
+        let mut guard = inner.lock();
+        let search = guard.searches.get_mut(&0).unwrap();
+        assert!(search.done);
+        assert_eq!(
+            search.entries.len(),
+            2,
+            "without cancellation both files are walked and matched"
+        );
     }
 
     #[tokio::test]
