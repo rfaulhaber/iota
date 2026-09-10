@@ -2544,32 +2544,54 @@ pub(crate) fn buffer_closed(lua: &Lua, id: BufferId) {
 /// whole batch rather than dropping just that entry: applying the
 /// readable remainder would apply a fragment of an edit set the server
 /// never intended to be split, the same reasoning that already refuses a
-/// workspace edit whole over an unsupported resource operation. The
-/// validation that matters beyond readability (ranges, overlap) still
-/// runs against the buffer at apply time.
+/// workspace edit whole over an unsupported resource operation. A
+/// container that is present but not an array (an object, a string, a
+/// number) is refused the same way; `null` and an absent key are the
+/// legitimate "no edits" cases and pass through as empty. The validation
+/// that matters beyond readability (ranges, overlap) still runs against
+/// the buffer at apply time.
 fn normalize_text_edits(result: &Value) -> Result<Vec<WireEdit>, String> {
-    let Some(edits) = result.as_array() else {
-        return Ok(Vec::new());
+    let edits = match result {
+        Value::Null => return Ok(Vec::new()),
+        Value::Array(edits) => edits,
+        _ => {
+            return Err("the edit list is not an array, \
+                         so the edit set was rejected"
+                .to_owned());
+        }
     };
-    edits
-        .iter()
-        .map(|edit| {
-            let position = |key: &str| {
-                let p = edit.get("range")?.get(key)?;
-                Some((p["line"].as_u64()?, p["character"].as_u64()?))
-            };
-            match (position("start"), position("end"), edit["newText"].as_str()) {
-                (Some(start), Some(end), Some(text)) => Ok(WireEdit {
-                    start,
-                    end,
-                    text: text.to_owned(),
-                }),
-                _ => Err("an edit is missing its range or newText, \
-                          so the edit set was rejected"
-                    .to_owned()),
-            }
-        })
-        .collect()
+    edits.iter().map(normalize_text_edit).collect()
+}
+
+fn normalize_text_edit(edit: &Value) -> Result<WireEdit, String> {
+    fn missing() -> String {
+        "an edit is missing its range or newText, so the edit set was rejected".to_owned()
+    }
+    fn position(point: &Value) -> Result<(u64, u64), String> {
+        let line = point.get("line").ok_or_else(missing)?;
+        let character = point.get("character").ok_or_else(missing)?;
+        match (line.as_u64(), character.as_u64()) {
+            (Some(line), Some(character)) => Ok((line, character)),
+            _ => Err(
+                "an edit's line or character is not a non-negative integer, \
+                      so the edit set was rejected"
+                    .to_owned(),
+            ),
+        }
+    }
+
+    let range = edit.get("range").ok_or_else(missing)?;
+    let start = position(range.get("start").ok_or_else(missing)?)?;
+    let end = position(range.get("end").ok_or_else(missing)?)?;
+    let text = edit
+        .get("newText")
+        .and_then(Value::as_str)
+        .ok_or_else(missing)?;
+    Ok(WireEdit {
+        start,
+        end,
+        text: text.to_owned(),
+    })
 }
 
 /// A `WorkspaceEdit` flattened to per-path edit lists. Both encodings
@@ -4763,7 +4785,11 @@ mod tests {
             &mut dispatcher,
             r#"
             local s, e = iota.lsp.format(v1:buffer())
-            if e then got = e.message return end
+            if e then
+              got = e.message
+              iota.message("lsp: " .. e.message)
+              return
+            end
             got = "no error"
             "#,
         );
@@ -4793,6 +4819,10 @@ mod tests {
             .exec(r#"assert(got:find("rejected", 1, true), got)"#)
             .unwrap();
         assert_eq!(text_of(&runtime, id), "fn main() {}\n");
+        let texts = ui_texts(&runtime);
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(texts[0].starts_with("lsp: "), "{texts:?}");
+        assert!(texts[0].contains("rejected"), "{texts:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5605,6 +5635,30 @@ mod tests {
         assert!(buffer_for_path(&runtime, &unwritable).is_some());
     }
 
+    /// A picked action's workspace edit with a malformed TextEdit: half an
+    /// action is worse than none, same as formatting and rename.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_code_action_refuses_a_malformed_edit_and_leaves_the_buffer_untouched() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        open_view(&runtime, id, "v1");
+        let uri = file_uri(&root.join("src/main.rs"));
+        let actions = json!([{"title": "fix it", "edit": {"changes": {
+            uri: [{"range": {"start": {"line": 0, "character": 3},
+                             "end": {"line": 0, "character": 7}}}],
+        }}}]);
+        let (cid, _) = code_action_to_prompt(&runtime, &mut dispatcher, &mut peer, actions).await;
+        dispatcher.resolve(cid, Some("1".to_owned()));
+        dispatcher.pump(runtime.lua()).unwrap();
+
+        assert_eq!(text_of(&runtime, id), "fn main() {}\n");
+        let texts = ui_texts(&runtime);
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(texts[0].starts_with("lsp: "), "{texts:?}");
+        assert!(texts[0].contains("rejected"), "{texts:?}");
+        assert_eq!(staged_counts(&runtime), (0, 0));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_sweep_mid_gather_closes_adopted_buffers_and_staging() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
@@ -5885,6 +5939,47 @@ mod tests {
             {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 1}}},
         ]);
         assert!(normalize_text_edits(&mixed).is_err());
+    }
+
+    #[test]
+    fn normalize_text_edits_refuses_a_wrong_typed_container() {
+        // Null and an absent key are the legitimate "no edits" cases; an
+        // `edits` value that is present but not an array — here, an
+        // object — is a distinct defect and must not be swallowed as empty.
+        let err = normalize_workspace_edit(&json!({"documentChanges": [
+            {"textDocument": {"uri": "file:///a.rs"}, "edits": {"not": "an array"}},
+        ]}))
+        .err()
+        .unwrap();
+        assert!(err.contains("is not an array"), "{err}");
+    }
+
+    #[test]
+    fn normalize_text_edits_pins_the_missing_field_message() {
+        let missing_new_text = json!([
+            {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}},
+        ]);
+        assert_eq!(
+            normalize_text_edits(&missing_new_text).err().unwrap(),
+            "an edit is missing its range or newText, so the edit set was rejected"
+        );
+    }
+
+    #[test]
+    fn normalize_text_edits_pins_the_bad_number_message() {
+        for line in [json!(-1), json!(1.5), json!("0")] {
+            let edit = json!([
+                {"range": {"start": {"line": line, "character": 0},
+                           "end": {"line": 0, "character": 1}},
+                 "newText": "a"},
+            ]);
+            assert_eq!(
+                normalize_text_edits(&edit).err().unwrap(),
+                "an edit's line or character is not a non-negative integer, \
+                 so the edit set was rejected",
+                "line = {line}"
+            );
+        }
     }
 
     #[test]

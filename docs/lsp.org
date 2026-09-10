@@ -887,13 +887,14 @@ Findings:
   reads like a bug in the status line.
 
 *RR-2 (2026-09-10).* A malformed =TextEdit= — missing range or
-=newText=, or a line/character that isn't a non-negative integer —
-now refuses the whole batch it belongs to, the same L-9 policy
-resource operations already got: rename and code-action workspace
-edits, formatting, and completion's eager and resolved
-=additionalTextEdits= all normalize through =normalize_text_edits=,
-which returns a =Result= instead of dropping the bad entry, so one
-unreadable edit reads as one user-visible refusal rather than a
-silently half-applied change. Navigation (=position_to_offset_in=)
-keeps clamping — that path was never the one an LSP response is
-trusted to be internally consistent for.
+=newText=, a line/character that isn't a non-negative integer, or an
+edit-list container that is present but not an array (=null= and an
+absent key still mean "no edits") — now refuses the whole batch it
+belongs to, the same L-9 policy resource operations already got:
+rename and code-action workspace edits, formatting, and completion's
+eager and resolved =additionalTextEdits= all normalize through
+=normalize_text_edits=, which returns a =Result= instead of dropping
+the bad entry, so one unreadable edit reads as one user-visible
+refusal rather than a silently half-applied change. Navigation
+(=position_to_offset_in=) keeps clamping — that path was never the
+one an LSP response is trusted to be internally consistent for.
