@@ -3607,6 +3607,11 @@ mod tests {
         hello(&a);
         let a_rx = a.receiver_clone();
         let mut b = stalled_client(&path);
+        // Set while B's socket is still healthy: once the server has evicted
+        // and closed the connection, macOS refuses `setsockopt(2)` on a socket
+        // shut down in both directions with EINVAL (xnu `sosetoptlock`), where
+        // Linux still accepts it.
+        b.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
 
         flood(&a, &a_rx);
 
@@ -3623,7 +3628,6 @@ mod tests {
         }
 
         // B finally reads: whatever fit in the socket, then EOF.
-        b.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut buf = vec![0u8; 64 * 1024];
         let mut buffered = 0usize;
         loop {
