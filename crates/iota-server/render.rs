@@ -61,6 +61,14 @@ pub(crate) struct RenderState {
     /// of the render message; it does not force a snapshot, since the
     /// panel rides its own notification.
     pub(crate) panel_epoch: u64,
+    /// A signature of the view's non-collapsed cursors — every `(anchor,
+    /// head)` pair, hashed; `0` when every cursor is collapsed
+    /// (docs/keybinding_packages.org K-10). Selections are painted from the
+    /// cursors at render time and no epoch tracks cursor motion, so this is
+    /// what tells a connection the painted region moved: a mismatch
+    /// re-snapshots, while a collapsed caret moving keeps the signature at
+    /// `0` and costs nothing.
+    pub(crate) selection_sig: u64,
 }
 
 /// One render message: a full snapshot or a damaged-line delta.
@@ -79,7 +87,17 @@ pub(crate) fn render(
     wire_view: WireViewId,
     last: Option<RenderState>,
 ) -> Option<(Render, RenderState)> {
-    let (buffer_id, mut top_line, height, version, caret, path, mut damage, overlay_epoch) = {
+    let (
+        buffer_id,
+        mut top_line,
+        height,
+        version,
+        caret,
+        path,
+        mut damage,
+        overlay_epoch,
+        selection_sig,
+    ) = {
         let mut editor = lua.app_data_mut::<Editor>()?;
         let view = editor.view(core_view)?;
         let buffer_id = view.buffer_id();
@@ -87,13 +105,14 @@ pub(crate) fn render(
         // wins), read here in place of the per-connection height.
         let height = view.viewport_height() as u64;
         let scroll_top = view.scroll_top();
-        let (top_line, version, caret, path) = {
+        let (top_line, version, caret, path, selection_sig) = {
             let buffer = editor.buffer(buffer_id)?;
             (
                 buffer.byte_to_line(scroll_top).unwrap_or(0) as u64,
                 buffer.version(),
                 primary_caret(view, buffer),
                 buffer.file_path().map(|p| p.to_string()),
+                selection_signature(view, buffer),
             )
         };
         let damage = editor.buffer_mut(buffer_id)?.take_damage();
@@ -114,6 +133,7 @@ pub(crate) fn render(
             path,
             damage,
             overlay_epoch,
+            selection_sig,
         )
     };
 
@@ -151,11 +171,13 @@ pub(crate) fn render(
         overlay_epoch,
         diag_epoch,
         panel_epoch: completion::epoch(lua, core_view),
+        selection_sig,
     };
     // Snapshot on a viewport change (resize / scroll), on — the multi-client
     // observer case (P4-10) — a buffer that advanced while a sibling view
-    // already drained the damage, or on an overlay change (set/clear/stale
-    // drop), which damages no lines but restyles any it covered.
+    // already drained the damage, on an overlay change (set/clear/stale
+    // drop), which damages no lines but restyles any it covered, or on a
+    // selection change, which restyles lines the same way (K-10).
     let viewport_changed = last
         .as_ref()
         .is_none_or(|l| l.top_line != top_line || l.height != height);
@@ -165,7 +187,15 @@ pub(crate) fn render(
         .as_ref()
         .is_some_and(|l| l.overlay_epoch != overlay_epoch);
     let diagnostics_changed = last.as_ref().is_some_and(|l| l.diag_epoch != diag_epoch);
-    if viewport_changed || stale_without_damage || overlay_changed || diagnostics_changed {
+    let selection_changed = last
+        .as_ref()
+        .is_some_and(|l| l.selection_sig != selection_sig);
+    if viewport_changed
+        || stale_without_damage
+        || overlay_changed
+        || diagnostics_changed
+        || selection_changed
+    {
         return Some((
             Render::Snapshot(snapshot(lua, core_view, wire_view)?),
             state,
@@ -183,14 +213,17 @@ pub(crate) fn render(
         (total, indices)
     };
     let spans = highlight::line_spans(lua, buffer_id, &indices);
+    let selection_style = selection_style(lua, selection_sig);
 
     let editor = lua.app_data_ref::<Editor>()?;
     let view = editor.view(core_view)?;
     let buffer = editor.buffer(buffer_id)?;
-    // Paint order (docs/lsp.org §6): syntax, then diagnostics, then view
-    // overlays — search highlights win over squiggles by later paint.
+    // Paint order (docs/lsp.org §6, K-10): syntax, then diagnostics, then
+    // view overlays, then selections — search highlights win over squiggles
+    // and a region wins over both, by later paint.
     let spans = diagnostics::merge_spans(lua, buffer, buffer_id, spans, &indices);
     let spans = merge_overlays(view, buffer, spans, &indices);
+    let spans = merge_selections(view, buffer, spans, &indices, selection_style);
     let lines = indices
         .iter()
         .map(|&index| line_update(buffer, index, spans_for(&spans, index)))
@@ -286,7 +319,7 @@ pub(crate) fn snapshot(
     core_view: CoreViewId,
     wire_view: WireViewId,
 ) -> Option<ViewSnapshot> {
-    let (buffer_id, top_line, indices, version) = {
+    let (buffer_id, top_line, indices, version, selection_sig) = {
         let editor = lua.app_data_ref::<Editor>()?;
         let view = editor.view(core_view)?;
         let buffer_id = view.buffer_id();
@@ -296,16 +329,25 @@ pub(crate) fn snapshot(
         let top_line = buffer.byte_to_line(view.scroll_top()).unwrap_or(0);
         let end = (top_line + height).min(buffer.len_lines());
         let indices: Vec<usize> = (top_line..end).collect();
-        (buffer_id, top_line, indices, buffer.version())
+        (
+            buffer_id,
+            top_line,
+            indices,
+            buffer.version(),
+            selection_signature(view, buffer),
+        )
     };
     let spans = highlight::line_spans(lua, buffer_id, &indices);
+    let selection_style = selection_style(lua, selection_sig);
 
     let editor = lua.app_data_ref::<Editor>()?;
     let view = editor.view(core_view)?;
     let buffer = editor.buffer(buffer_id)?;
-    // Same paint order as the delta path: diagnostics under overlays.
+    // Same paint order as the delta path: diagnostics under overlays under
+    // selections.
     let spans = diagnostics::merge_spans(lua, buffer, buffer_id, spans, &indices);
     let spans = merge_overlays(view, buffer, spans, &indices);
+    let spans = merge_selections(view, buffer, spans, &indices, selection_style);
     let lines = indices
         .iter()
         .map(|&index| line_update(buffer, index, spans_for(&spans, index)))
@@ -355,9 +397,70 @@ fn merge_overlays(
     }
     names.sort_unstable();
 
-    // Line extents once; `indices` ascend at both call sites, which the
-    // two-pointer walk below relies on.
-    let mut lines: Vec<(usize, usize, usize)> = Vec::with_capacity(indices.len());
+    let lines = line_extents(buffer, indices);
+    let mut map = spans.unwrap_or_default();
+    for name in names {
+        paint_ranges(&mut map, &lines, &view.overlays()[name].spans);
+    }
+    sort_painted(&mut map);
+    Some(map)
+}
+
+/// The interned `selection` style, resolved only when the view has a region
+/// (`selection_sig != 0`) and — this matters — while no app data is borrowed:
+/// interning may create the style registry with `set_app_data`, which panics
+/// under any live app-data borrow, so the lookup runs between the render's
+/// editor borrows rather than inside the merge. `None` when the theme has no
+/// such group.
+fn selection_style(lua: &Lua, selection_sig: u64) -> Option<u32> {
+    if selection_sig == 0 {
+        return None;
+    }
+    highlight::style_for_group(lua, "selection").ok().flatten()
+}
+
+/// Paint every non-collapsed cursor's `[min(anchor, head), max)` in the
+/// `selection` theme group, last in the paint order (K-10). A view whose
+/// cursors are all collapsed — the common case — adds nothing; an unthemed
+/// group (`style` is `None`) paints nothing.
+fn merge_selections(
+    view: &View,
+    buffer: &Buffer,
+    spans: Option<std::collections::HashMap<usize, Vec<LineSpan>>>,
+    indices: &[usize],
+    style: Option<u32>,
+) -> Option<std::collections::HashMap<usize, Vec<LineSpan>>> {
+    let Some(style) = style else {
+        return spans;
+    };
+    let mut ranges: Vec<std::ops::Range<usize>> = view
+        .cursors()
+        .iter()
+        .filter_map(|cursor| {
+            let anchor = cursor.anchor_offset(buffer)?;
+            let head = cursor.head_offset(buffer)?;
+            (anchor != head).then(|| anchor.min(head)..anchor.max(head))
+        })
+        .collect();
+    if ranges.is_empty() {
+        return spans;
+    }
+    ranges.sort_by_key(|range| range.start);
+    let ranges: Vec<(std::ops::Range<usize>, u32)> =
+        ranges.into_iter().map(|range| (range, style)).collect();
+
+    let lines = line_extents(buffer, indices);
+    let mut map = spans.unwrap_or_default();
+    paint_ranges(&mut map, &lines, &ranges);
+    sort_painted(&mut map);
+    Some(map)
+}
+
+/// The `(line, start, end)` byte extents of `indices` — content only, no
+/// line ending. Computed once per merge; `indices` ascend at every call site,
+/// which the two-pointer walk in [`paint_ranges`] relies on.
+fn line_extents(buffer: &Buffer, indices: &[usize]) -> Vec<(usize, usize, usize)> {
+    let mut lines = Vec::with_capacity(indices.len());
     for &line in indices {
         let Ok(start) = buffer.line_to_byte(line) else {
             continue;
@@ -368,42 +471,69 @@ fn merge_overlays(
             .unwrap_or(0);
         lines.push((line, start, start + content));
     }
+    lines
+}
 
-    let mut map = spans.unwrap_or_default();
-    for name in names {
-        let overlay = &view.overlays()[name];
-        // Spans sorted by start + ascending lines: `base` only ever moves
-        // forward, so the walk is O(lines + spans) per namespace.
-        let mut base = 0;
-        for &(line, start, end) in &lines {
-            while base < overlay.spans.len() && overlay.spans[base].0.end <= start {
-                base += 1;
+/// Paint buffer-offset `ranges` (sorted by start) onto the per-line spans,
+/// clamped to each line's content. Ascending lines against sorted ranges:
+/// `base` only ever moves forward, so the walk is O(lines + ranges).
+fn paint_ranges(
+    map: &mut std::collections::HashMap<usize, Vec<LineSpan>>,
+    lines: &[(usize, usize, usize)],
+    ranges: &[(std::ops::Range<usize>, u32)],
+) {
+    let mut base = 0;
+    for &(line, start, end) in lines {
+        while base < ranges.len() && ranges[base].0.end <= start {
+            base += 1;
+        }
+        for (range, style) in &ranges[base..] {
+            if range.start >= end {
+                break;
             }
-            for (range, style) in &overlay.spans[base..] {
-                if range.start >= end {
-                    break;
-                }
-                if range.end <= start {
-                    continue;
-                }
-                let spans = map.entry(line).or_default();
-                highlight::paint(
-                    spans,
-                    LineSpan {
-                        start: range.start.max(start) - start,
-                        end: range.end.min(end) - start,
-                        style: *style,
-                    },
-                );
+            if range.end <= start {
+                continue;
             }
+            let spans = map.entry(line).or_default();
+            highlight::paint(
+                spans,
+                LineSpan {
+                    start: range.start.max(start) - start,
+                    end: range.end.min(end) - start,
+                    style: *style,
+                },
+            );
         }
     }
-    // `paint` appends the winning span; downstream baking expects start
-    // order (the highlight path restores it via its own coalesce pass).
+}
+
+/// `paint` appends the winning span; downstream baking expects start order
+/// (the highlight path restores it via its own coalesce pass).
+fn sort_painted(map: &mut std::collections::HashMap<usize, Vec<LineSpan>>) {
     for spans in map.values_mut() {
         spans.sort_by_key(|span| span.start);
     }
-    Some(map)
+}
+
+/// The K-10 selection signature: a hash of every non-collapsed cursor's
+/// `(anchor, head)`, in cursor order; `0` when all are collapsed. Two renders
+/// with equal signatures paint the same region, so the render decision can
+/// treat a mismatch like an overlay-epoch change.
+fn selection_signature(view: &View, buffer: &Buffer) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    let mut any = false;
+    for cursor in view.cursors() {
+        let (Some(anchor), Some(head)) = (cursor.anchor_offset(buffer), cursor.head_offset(buffer))
+        else {
+            continue;
+        };
+        if anchor != head {
+            any = true;
+            (anchor, head).hash(&mut hasher);
+        }
+    }
+    if any { hasher.finish().max(1) } else { 0 }
 }
 
 /// The full styled content of one logical line: highlight spans over the
@@ -519,7 +649,7 @@ fn strip_eol(line: &str) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -767,6 +897,182 @@ mod tests {
                 end: 2,
                 style: 7
             }]
+        );
+    }
+
+    // ── Selection paint (docs/keybinding_packages.org K-10) ──────────────
+
+    /// A runtime with the neutral install (the theme included), one buffer
+    /// of `text`, and a core view on it with a five-row viewport.
+    async fn runtime_with_view(
+        text: &str,
+    ) -> (iota_lua::runtime::LuaRuntime, BufferId, CoreViewId) {
+        use iota_lua::runtime::LuaRuntime;
+        let mut editor = Editor::new();
+        let id = editor.create_buffer_from_text(text);
+        let core_view = editor.open_view(id).unwrap();
+        editor.view_mut(core_view).unwrap().set_viewport_height(5);
+        let runtime = LuaRuntime::new(editor).unwrap();
+        iota_lua::ui::install(runtime.lua()).unwrap();
+        iota_lua::register::install(runtime.lua()).unwrap();
+        let dispatcher = iota_lua::command::Dispatcher::new(std::sync::Arc::new(
+            iota_lua::scheduler::Scheduler::new(tokio::runtime::Handle::current()),
+        ));
+        dispatcher.install(runtime.lua()).unwrap();
+        iota_lua::keymap::install(runtime.lua()).unwrap();
+        (runtime, id, core_view)
+    }
+
+    /// The selection is the last paint: it wins over the overlay it covers,
+    /// the rest of the overlay survives, and a view whose cursors are all
+    /// collapsed leaves the spans untouched.
+    #[tokio::test]
+    async fn selections_paint_last_and_collapsed_cursors_paint_nothing() {
+        let (runtime, id, core_view) = runtime_with_view("cat dog\n").await;
+        let selection = highlight::style_for_group(runtime.lua(), "selection")
+            .unwrap()
+            .unwrap();
+        assert_ne!(selection, 7);
+
+        // Overlay 0..5, selection 0..3 on the editor's own view.
+        {
+            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+            let (view, buffer) = editor.view_and_buffer_mut(core_view).unwrap();
+            let version = buffer.version();
+            view.set_overlay(
+                "search",
+                Overlay {
+                    version,
+                    spans: vec![(0..5, 7)],
+                },
+            );
+            view.primary().extend_to(buffer, 3).unwrap();
+        }
+        let editor = runtime.lua().app_data_ref::<Editor>().unwrap();
+        let view = editor.view(core_view).unwrap();
+        let buffer = editor.buffer(id).unwrap();
+        let spans = merge_overlays(view, buffer, None, &[0]);
+        let map = merge_selections(view, buffer, spans, &[0], Some(selection)).unwrap();
+        assert_eq!(
+            map[&0],
+            vec![
+                LineSpan {
+                    start: 0,
+                    end: 3,
+                    style: selection
+                },
+                LineSpan {
+                    start: 3,
+                    end: 5,
+                    style: 7
+                },
+            ]
+        );
+
+        // A detached view with a collapsed cursor: nothing added.
+        let collapsed = {
+            drop(editor);
+            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+            let buffer = editor.buffer_mut(id).unwrap();
+            View::new(BufferId::default(), buffer).unwrap()
+        };
+        let editor = runtime.lua().app_data_ref::<Editor>().unwrap();
+        let buffer = editor.buffer(id).unwrap();
+        let before = Some(std::collections::HashMap::from([(
+            0,
+            vec![LineSpan {
+                start: 0,
+                end: 5,
+                style: 7,
+            }],
+        )]));
+        assert_eq!(
+            merge_selections(&collapsed, buffer, before.clone(), &[0], Some(selection)),
+            before
+        );
+    }
+
+    /// Through the real render decision: a plain caret move is a lineless
+    /// delta, extending the selection re-snapshots with the region painted,
+    /// moving its head re-snapshots again, and collapsing re-snapshots once
+    /// more to clear the paint (the signature returns to zero).
+    #[tokio::test]
+    async fn a_selection_change_re_snapshots_and_a_plain_caret_move_does_not() {
+        let (runtime, _id, core_view) = runtime_with_view("cat dog\nfish\n").await;
+        let wire = WireViewId(0);
+        let selection = highlight::style_for_group(runtime.lua(), "selection")
+            .unwrap()
+            .unwrap();
+        let lua = runtime.lua();
+
+        let (first, state) = render(lua, core_view, wire, None).unwrap();
+        assert!(matches!(first, Render::Snapshot(_)));
+        assert_eq!(state.selection_sig, 0);
+
+        let move_to = |offset: usize| {
+            let mut editor = lua.app_data_mut::<Editor>().unwrap();
+            let (view, buffer) = editor.view_and_buffer_mut(core_view).unwrap();
+            view.primary().move_to(buffer, offset).unwrap();
+        };
+        let extend_to = |offset: usize| {
+            let mut editor = lua.app_data_mut::<Editor>().unwrap();
+            let (view, buffer) = editor.view_and_buffer_mut(core_view).unwrap();
+            view.primary().extend_to(buffer, offset).unwrap();
+        };
+
+        move_to(4);
+        let (second, state) = render(lua, core_view, wire, Some(state)).unwrap();
+        match second {
+            Render::Delta(delta) => {
+                assert!(delta.lines.is_empty(), "a caret move repaints nothing");
+                assert_eq!(delta.cursors[0].column, 4);
+            }
+            Render::Snapshot(_) => panic!("a collapsed caret move must not snapshot"),
+        }
+        assert_eq!(state.selection_sig, 0);
+
+        extend_to(7);
+        let (third, state) = render(lua, core_view, wire, Some(state)).unwrap();
+        let Render::Snapshot(snapshot) = third else {
+            panic!("a new selection must snapshot");
+        };
+        assert_ne!(state.selection_sig, 0);
+        let painted: Vec<(String, u32)> = snapshot.lines[0]
+            .spans
+            .iter()
+            .filter(|span| span.style == StyleId(selection))
+            .map(|span| (span.text.clone(), span.style.0))
+            .collect();
+        assert_eq!(painted, vec![("dog".to_owned(), selection)]);
+        assert!(
+            snapshot.lines[1]
+                .spans
+                .iter()
+                .all(|span| span.style != StyleId(selection)),
+            "the second line is outside the region"
+        );
+
+        extend_to(5);
+        let (fourth, state) = render(lua, core_view, wire, Some(state)).unwrap();
+        assert!(
+            matches!(fourth, Render::Snapshot(_)),
+            "a moved head repaints"
+        );
+        let sig_after_move = state.selection_sig;
+        assert_ne!(sig_after_move, 0);
+
+        move_to(5);
+        let (fifth, state) = render(lua, core_view, wire, Some(state)).unwrap();
+        let Render::Snapshot(snapshot) = fifth else {
+            panic!("collapsing must repaint the region away");
+        };
+        assert_eq!(state.selection_sig, 0);
+        assert!(
+            snapshot
+                .lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .all(|span| span.style != StyleId(selection))
         );
     }
 }

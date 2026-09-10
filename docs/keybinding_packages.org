@@ -537,10 +537,10 @@ clears the highlight; =:3= lands on line 3.
 
 ** TODO KS-6 — the emacs package
 =runtime/emacs/init.lua= per §5, registered as =require("emacs")=;
-K-9, K-11, K-12; the neutral additions it needs — K-10 selection
-paint (server render + a =selection= theme group),
+K-9, K-11, K-12; the neutral additions it needs —
 =iota.window.close_others=, =kill-buffer=; the =search= state's
-=C-s=/=C-r= bindings.
+=C-s=/=C-r= bindings. (K-10 selection paint landed ahead of this
+slice — §13.)
 /Proof:/ the §6 emacs column; =C-u 3 C-f=; =C-k C-k C-y= restores both
 lines; =M-y= rotates; =C-SPC M-f C-w= kills the word and the region
 painted while active (a render test on the styled spans); =C-x 2 C-x
@@ -653,6 +653,35 @@ C-w s= and the interactive =:cmd describe-key= + =:ctrl w= + =:key s=
 under =require("vim")= (trace in the split, chord not run), =:cmd
 describe-key C-s= under the cua default (=save= with its description),
 =:cmd list-commands list= and =:cmd list-settings indent=.
+
+*K-10 (2026-09-10, landed ahead of KS-6 as its own commit).* Selections
+are painted by the server as designed, with one mechanism the decision
+left open: /when/ to repaint. No epoch tracks cursor motion, so the
+render record carries a *selection signature* — a hash of every
+non-collapsed cursor's =(anchor, head)=, =0= when all are collapsed —
+and a mismatch re-snapshots exactly as an overlay-epoch change does. A
+collapsed caret moving keeps the signature at =0=: the common case adds
+no span and no repaint. The merge is a fourth step after overlays,
+sharing the overlay walk (=line_extents=/=paint_ranges=, extracted);
+the =selection= theme group (a background, =#4b5263=) lives beside
+=search.match= in =runtime/core/syntax.lua= and resolves through
+=style_for_group= only when a region exists. No wire change. Two
+render tests: the region wins over the overlay it covers and a
+collapsed view adds nothing; through =render()= a caret move is a
+lineless delta, a new selection / a moved head / a collapse each
+re-snapshot, and the region's =StyledSpan= carries the group's style.
+cua's shift-selection and vim's visual mode are visible in every
+client from this commit; the emacs region (KS-6) inherits it.
+
+The live smoke caught what the tests had not: in a fresh session with
+no highlighter, the first style ever interned was the selection's, and
+=intern= creates the style registry lazily with =set_app_data= — a
+container-wide panic under the render's live editor borrow (the very
+hazard K-4 names). Two fixes, both kept: the style is resolved between
+the render's editor borrows, never inside the merge, and the registry
+is created eagerly at =syntax::install= so no intern path can reach
+the lazy creation in a served runtime (pinned by
+=install_creates_the_registry_so_interning_never_runs_under_a_borrow=).
 
 *KS-2 (2026-09-10).* As designed. =iota.completion.accept= fires
 =completion-accepted= ={ view, replaced, text }= right after

@@ -110,6 +110,12 @@ iota.syntax.theme = {
   -- (dark text on the accent) so it reads apart from its siblings.
   ["search.match"]   = { bg = "#3e4452" },
   ["search.current"] = { fg = "#282c34", bg = "#e5c07b" },
+  -- The selection group (docs/keybinding_packages.org K-10): the server
+  -- paints every non-collapsed cursor's span with it, last in the paint
+  -- order, so a region reads the same in every client and over any search
+  -- match it covers. A background, like the overlays, so syntax colour
+  -- survives inside it.
+  ["selection"]      = { bg = "#4b5263" },
   -- Diagnostic groups (docs/lsp.org §6): severity styles resolved once per
   -- publish through `iota.lsp.diagnostic_groups`. Underlines, not
   -- backgrounds — squiggles must coexist with syntax color, and search

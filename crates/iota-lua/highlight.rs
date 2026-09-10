@@ -213,6 +213,18 @@ fn policy_style_for_group(lua: &Lua) -> Option<Function> {
     syntax_table.get::<Function>("style_for_group").ok()
 }
 
+/// Create the VM-wide style registry ahead of any interning. Every intern
+/// path below can still create it lazily, but a lazy creation runs
+/// `set_app_data`, which panics while *any* app data is borrowed — and a
+/// render resolves styles between editor borrows. Installing the registry at
+/// bootstrap makes that path unreachable in a served runtime; the lazy
+/// fallback remains for bare fixtures that skip the install.
+pub fn install(lua: &Lua) {
+    if lua.app_data_ref::<StyleRegistry>().is_none() {
+        lua.set_app_data(StyleRegistry::default());
+    }
+}
+
 /// Intern one style through the VM-wide registry, creating it on first use
 /// (the same lazy-init dance `resolve_styles` performs for its batch).
 fn intern(lua: &Lua, def: StyleDef) -> u32 {
@@ -1135,5 +1147,30 @@ pub fn frobnicate(registry: &mut Registry) -> Result<(), Error> {
         }
         measure_source("rust", "rust", &rust_source).await;
         measure_source("fenced markdown", "markdown", &md_source).await;
+    }
+
+    /// The registry exists from install, so an intern that runs while
+    /// another app-data value is borrowed (a render resolving a style
+    /// between its editor borrows) never reaches the lazy `set_app_data`,
+    /// which would panic under that borrow.
+    #[test]
+    fn install_creates_the_registry_so_interning_never_runs_under_a_borrow() {
+        let lua = Lua::new();
+        install(&lua);
+        assert!(lua.app_data_ref::<StyleRegistry>().is_some());
+        let bold = || StyleDef {
+            fg: None,
+            bg: None,
+            bold: true,
+            italic: false,
+            underline: None,
+            underline_color: None,
+            strikethrough: false,
+        };
+        lua.set_app_data(7u8);
+        let guard = lua.app_data_ref::<u8>().unwrap();
+        let id = intern(&lua, bold());
+        drop(guard);
+        assert_eq!(id, intern(&lua, bold()), "the same style interns once");
     }
 }

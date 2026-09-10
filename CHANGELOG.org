@@ -56,6 +56,11 @@ source never blocks a keystroke.
 - vim's =.= now repeats an insert session that accepted a completion
   with the accepted text, not the prefix that had been typed before the
   popup (KS-2). The =".= register follows.
+- Selections are visible: the server paints every non-collapsed
+  cursor's span in a =selection= theme group, last in the paint order,
+  so cua's shift-selection, vim's visual mode and any future region
+  read the same in every client. Nothing was painted before. No wire
+  change; a collapsed caret costs nothing extra (K-10).
 
 ** Protocol
 - Wire 1.x → 2.0 (GC-P), breaking: the GU-1 =Style= widening
@@ -274,6 +279,8 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
   text }=) fires from =iota.completion.accept= once per buffer-site
   accept, after the accept's undo group closes and before the LSP
   resolve tail.
+- A new theme group, =selection= (=iota.syntax.theme=), styles the
+  painted region; a theme that omits it paints no region.
 
 * [0.1.0] — unreleased (first public alpha)
 The initial release: a usable client/server terminal editor for brave

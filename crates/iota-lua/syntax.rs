@@ -204,6 +204,10 @@ pub(crate) fn cached_query(
 /// Register the `iota.syntax` table: engine-side accessors the Lua policy
 /// layer (runtime/core/syntax.lua) builds on.
 pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
+    // The style registry first: every later intern (a language attach, an
+    // overlay, a rendered selection) then finds it, so none of them creates
+    // it lazily under a live app-data borrow.
+    crate::highlight::install(lua);
     let iota: Table = lua.globals().get("iota")?;
     let syntax = lua.create_table()?;
     // The bundled highlights query source for a compiled-in language; `nil`

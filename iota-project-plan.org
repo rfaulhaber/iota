@@ -1907,7 +1907,12 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     =completion-accepted= fired once per buffer-site accept; vim's
     recorder rewrites the open insert session (or dirties it when the
     replaced span predates the session), so =.= replays the accepted
-    candidate; the CS-4 parity gap closes. Two tests.
+    candidate; the CS-4 parity gap closes. Two tests. K-10 landed
+    2026-09-10 ahead of KS-6 — the server paints every non-collapsed
+    cursor's span in a =selection= theme group, repainting on a
+    signature of the cursors' spans (no wire change; a collapsed
+    caret adds nothing); cua's shift-selection and vim's visual mode
+    are visible in every client for the first time.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:
