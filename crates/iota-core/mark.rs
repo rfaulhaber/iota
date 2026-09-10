@@ -102,9 +102,13 @@ impl MarkStore {
     /// A small batch, or a small store, walks every mark per change. A large
     /// batch over many marks — a `replace_all` at `MATCH_CAP` under a full
     /// diagnostic set, and its undo — goes through the sorted index, which is
-    /// O((marks + changes) · log² marks) rather than O(marks × changes): at
-    /// 10 000 marks × 10 000 changes the walk costs ~160 ms of a synchronous
-    /// command, the index a few ms (DESIGN §4.3).
+    /// O((marks + changes) · log² marks) rather than O(marks × changes) as
+    /// long as each mark collapses at most once — what a reverse-positional
+    /// disjoint batch and an undo replay both guarantee, since a collapsed
+    /// mark sits on the cut point and every later deletion is disjoint from
+    /// it. At 10 000 marks × 10 000 changes the walk costs 60–80 ms in
+    /// isolation (~180 ms inside a `:replace` with its undo records), the
+    /// index 2–3 ms (DESIGN §4.3).
     pub fn remap(&mut self, changes: &[Edit]) {
         if changes.is_empty() || self.marks.is_empty() {
             return;
@@ -166,19 +170,13 @@ impl MarkStore {
                     let hi = partition(&slots, &shifts, |current| current <= pos);
                     let mut split = lo;
                     if lo < hi {
-                        let (before, after): (Vec<Slot>, Vec<Slot>) = slots[lo..hi]
-                            .iter()
-                            .copied()
-                            .partition(|slot| slot.bias == Bias::Before);
-                        split = lo + before.len();
-                        for (k, slot) in before.into_iter().chain(after).enumerate() {
-                            let k = lo + k;
-                            // The lazy shift belongs to the index, so a slot
-                            // that moved within the run re-bases against it.
-                            slots[k] = Slot {
-                                base: pos - shifts.prefix(k),
-                                ..slot
-                            };
+                        let run = &mut slots[lo..hi];
+                        run.sort_by_key(|slot| slot.bias == Bias::After);
+                        split = lo + run.partition_point(|slot| slot.bias == Bias::Before);
+                        // The lazy shift belongs to the index, so a slot that
+                        // moved within the run re-bases against its new one.
+                        for (k, slot) in slots.iter_mut().enumerate().take(hi).skip(lo) {
+                            slot.base = pos - shifts.prefix(k);
                         }
                     }
                     shifts.add_suffix(split, len);
@@ -197,9 +195,13 @@ impl MarkStore {
             }
         }
         for (k, slot) in slots.iter().enumerate() {
-            let offset = (slot.base + shifts.prefix(k)).max(0) as usize;
+            let shifted = slot.base + shifts.prefix(k);
+            // A deletion only moves marks at or beyond its end, by its own
+            // length, so no fold can drive an offset negative; the clamp is
+            // belt and braces for release, the assertion the loud form.
+            debug_assert!(shifted >= 0, "mark remapped below zero: {shifted}");
             if let Some(mark) = self.marks.get_mut(slot.id) {
-                mark.offset = offset;
+                mark.offset = shifted.max(0) as usize;
             }
         }
     }
@@ -601,6 +603,438 @@ mod tests {
         chosen.remap(&batch);
         for id in ids {
             assert_eq!(walk.offset(id), chosen.offset(id));
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // RR-6 adversarial verification (uncommitted scratch tests)
+    // ---------------------------------------------------------------
+
+    /// A generator independent of `Lcg`: xorshift64*.
+    struct Xs(u64);
+
+    impl Xs {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// Build the two stores with an identical mark population.
+    fn twin_stores(offsets: &[(usize, Bias)]) -> (MarkStore, MarkStore, Vec<MarkId>) {
+        let mut walk = MarkStore::new();
+        let mut indexed = MarkStore::new();
+        let mut ids = Vec::with_capacity(offsets.len());
+        for &(offset, bias) in offsets {
+            let id = walk.insert(offset, bias);
+            assert_eq!(indexed.insert(offset, bias), id);
+            ids.push(id);
+        }
+        (walk, indexed, ids)
+    }
+
+    fn check_batch(offsets: &[(usize, Bias)], batch: &[Edit]) {
+        let (mut walk, mut indexed, ids) = twin_stores(offsets);
+        walk.remap_walk(batch);
+        indexed.remap_indexed(batch);
+        for &id in &ids {
+            assert_eq!(
+                walk.offset(id),
+                indexed.offset(id),
+                "mark {:?} diverged\n  population {offsets:?}\n  batch {batch:?}",
+                id,
+            );
+        }
+    }
+
+    /// Every (offset, bias) in a small span, three copies of each, so the
+    /// index has real depth and every tie group is populated in both biases.
+    fn dense_population(span: usize, copies: usize) -> Vec<(usize, Bias)> {
+        let mut out = Vec::new();
+        for _ in 0..copies {
+            for offset in 0..=span {
+                out.push((offset, Bias::Before));
+                out.push((offset, Bias::After));
+            }
+        }
+        out
+    }
+
+    /// The alphabet of single changes an exhaustive search draws from:
+    /// every position in `0..=span`, every length in `0..=maxlen`
+    /// (**including zero**), both kinds.
+    fn change_alphabet(span: usize, maxlen: usize) -> Vec<Edit> {
+        let mut out = Vec::new();
+        for pos in 0..=span {
+            for len in 0..=maxlen {
+                out.push(Edit::Insert {
+                    pos,
+                    text: "w".repeat(len),
+                });
+                out.push(Edit::Delete {
+                    pos,
+                    text: "w".repeat(len),
+                });
+            }
+        }
+        out
+    }
+
+    fn exhaustive(depth: usize, span: usize, maxlen: usize) {
+        let alphabet = change_alphabet(span, maxlen);
+        let population = dense_population(span + maxlen, 3);
+        let n = alphabet.len();
+        let total = n.pow(depth as u32);
+        let mut batch: Vec<Edit> = Vec::with_capacity(depth);
+        for code in 0..total {
+            batch.clear();
+            let mut rest = code;
+            for _ in 0..depth {
+                batch.push(alphabet[rest % n].clone());
+                rest /= n;
+            }
+            check_batch(&population, &batch);
+        }
+    }
+
+    /// Exhaustive over every batch of `depth` changes drawn from a tiny
+    /// alphabet, against a population holding both biases at every offset.
+    #[test]
+    fn exhaustive_depth_three() {
+        exhaustive(3, 4, 2);
+    }
+
+    /// Randomized differential. `adaptive` draws each change's position from
+    /// a *live* mark offset (tracked through the fold), so changes land
+    /// exactly on marks — including marks a previous deletion collapsed.
+    fn differential(
+        cases: usize,
+        marks: usize,
+        changes: usize,
+        span: u64,
+        seed: u64,
+        adaptive: bool,
+    ) {
+        let mut rng = Xs(seed);
+        for case in 0..cases {
+            let mut population: Vec<(usize, Bias)> = Vec::with_capacity(marks);
+            for _ in 0..marks {
+                let offset = rng.below(span) as usize;
+                let bias = if rng.below(2) == 0 {
+                    Bias::Before
+                } else {
+                    Bias::After
+                };
+                population.push((offset, bias));
+            }
+            let mut shadow = population.clone();
+            let mut batch: Vec<Edit> = Vec::with_capacity(changes);
+            for _ in 0..changes {
+                let pos = if adaptive && !shadow.is_empty() {
+                    let anchor = shadow[rng.below(shadow.len() as u64) as usize].0 as i64;
+                    (anchor + rng.below(5) as i64 - 2).max(0) as usize
+                } else {
+                    rng.below(span) as usize
+                };
+                let text = "w".repeat(rng.below(5) as usize);
+                let change = if rng.below(2) == 0 {
+                    Edit::Insert { pos, text }
+                } else {
+                    Edit::Delete { pos, text }
+                };
+                for entry in shadow.iter_mut() {
+                    entry.0 = remap_offset(entry.0, entry.1, &change);
+                }
+                batch.push(change);
+            }
+            let (mut walk, mut indexed, ids) = twin_stores(&population);
+            walk.remap_walk(&batch);
+            indexed.remap_indexed(&batch);
+            for &id in &ids {
+                assert_eq!(
+                    walk.offset(id),
+                    indexed.offset(id),
+                    "case {case} seed {seed}\n  population {population:?}\n  batch {batch:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn differential_small() {
+        differential(400, 40, 60, 12, 0x1234_5678_9abc_def1, false);
+        differential(400, 40, 60, 12, 0x0fed_cba9_8765_4321, true);
+    }
+
+    /// The heuristic must not change the answer: for the same batch, whatever
+    /// `remap` picks equals the walk.
+    #[test]
+    fn remap_agrees_with_walk_across_the_heuristic() {
+        let mut rng = Xs(0xa5a5_0000_1111_2222);
+        for marks in [1usize, 2, 7, 64, 300, 2000] {
+            for changes in [1usize, 3, 17, 200, 3000] {
+                let mut population = Vec::with_capacity(marks);
+                for _ in 0..marks {
+                    let offset = rng.below(40) as usize;
+                    let bias = if rng.below(2) == 0 {
+                        Bias::Before
+                    } else {
+                        Bias::After
+                    };
+                    population.push((offset, bias));
+                }
+                let batch: Vec<Edit> = (0..changes)
+                    .map(|_| {
+                        let pos = rng.below(40) as usize;
+                        let text = "w".repeat(rng.below(4) as usize);
+                        if rng.below(2) == 0 {
+                            Edit::Insert { pos, text }
+                        } else {
+                            Edit::Delete { pos, text }
+                        }
+                    })
+                    .collect();
+                let (mut walk, mut chosen, ids) = twin_stores(&population);
+                walk.remap_walk(&batch);
+                chosen.remap(&batch);
+                for &id in &ids {
+                    assert_eq!(
+                        walk.offset(id),
+                        chosen.offset(id),
+                        "marks {marks} changes {changes}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Named edge cases the generators would only hit by luck.
+    #[test]
+    fn named_edge_cases() {
+        let pop_at_zero = vec![
+            (0, Bias::Before),
+            (0, Bias::After),
+            (0, Bias::Before),
+            (1, Bias::After),
+        ];
+        // Zero-length edits, at 0 and elsewhere.
+        check_batch(
+            &pop_at_zero,
+            &[
+                Edit::Insert {
+                    pos: 0,
+                    text: String::new(),
+                },
+                Edit::Delete {
+                    pos: 0,
+                    text: String::new(),
+                },
+                Edit::Delete {
+                    pos: 1,
+                    text: String::new(),
+                },
+                Edit::Insert {
+                    pos: 0,
+                    text: "ab".to_owned(),
+                },
+            ],
+        );
+        // Every change strictly above every mark: the Fenwick add at
+        // index == len.
+        check_batch(
+            &pop_at_zero,
+            &[
+                Edit::Insert {
+                    pos: 50,
+                    text: "abc".to_owned(),
+                },
+                Edit::Delete {
+                    pos: 50,
+                    text: "abc".to_owned(),
+                },
+            ],
+        );
+        // Insert then delete at the same position, and the reverse, over a
+        // run that already shares an offset in both biases.
+        let shared = vec![
+            (5, Bias::After),
+            (5, Bias::Before),
+            (5, Bias::After),
+            (5, Bias::Before),
+        ];
+        check_batch(
+            &shared,
+            &[
+                Edit::Insert {
+                    pos: 5,
+                    text: "XY".to_owned(),
+                },
+                Edit::Delete {
+                    pos: 5,
+                    text: "XY".to_owned(),
+                },
+                Edit::Insert {
+                    pos: 5,
+                    text: "Z".to_owned(),
+                },
+            ],
+        );
+        check_batch(
+            &shared,
+            &[
+                Edit::Delete {
+                    pos: 4,
+                    text: "ab".to_owned(),
+                },
+                Edit::Insert {
+                    pos: 4,
+                    text: "cd".to_owned(),
+                },
+                Edit::Insert {
+                    pos: 4,
+                    text: "e".to_owned(),
+                },
+                Edit::Delete {
+                    pos: 3,
+                    text: "fghi".to_owned(),
+                },
+            ],
+        );
+        // A deletion whose end lands exactly on a mark, then an insertion
+        // there: the collapsed run and the survivor now share an offset with
+        // different lazy shifts.
+        let mixed = vec![
+            (2, Bias::After),
+            (4, Bias::Before),
+            (6, Bias::After),
+            (8, Bias::Before),
+            (8, Bias::After),
+        ];
+        check_batch(
+            &mixed,
+            &[
+                Edit::Delete {
+                    pos: 2,
+                    text: "abcdef".to_owned(),
+                },
+                Edit::Insert {
+                    pos: 2,
+                    text: "Q".to_owned(),
+                },
+                Edit::Insert {
+                    pos: 2,
+                    text: "R".to_owned(),
+                },
+                Edit::Delete {
+                    pos: 0,
+                    text: "z".to_owned(),
+                },
+            ],
+        );
+    }
+
+    /// The two premises the index rests on, checked step by step against the
+    /// reference `remap_offset` alone:
+    ///
+    /// 1. each single change is a *weakly* monotone map on current offsets —
+    ///    if two marks are strictly ordered before a change they are ordered
+    ///    or equal after it, so an array sorted by current offset stays
+    ///    sorted;
+    /// 2. the one thing offset alone does not determine — two marks sharing
+    ///    a current offset — can only separate `Before` first, `After`
+    ///    second, which is what the bias partition assumes.
+    fn assert_step_premises(population: &[(usize, Bias)], batch: &[Edit]) {
+        let mut cur: Vec<usize> = population.iter().map(|p| p.0).collect();
+        for (step, change) in batch.iter().enumerate() {
+            let next: Vec<usize> = population
+                .iter()
+                .zip(&cur)
+                .map(|(p, &o)| remap_offset(o, p.1, change))
+                .collect();
+            for a in 0..population.len() {
+                for b in 0..population.len() {
+                    if cur[a] < cur[b] {
+                        assert!(
+                            next[a] <= next[b],
+                            "step {step} broke monotonicity: {} -> {} vs {} -> {}\n  \
+                             change {change:?}\n  batch {batch:?}",
+                            cur[a],
+                            next[a],
+                            cur[b],
+                            next[b],
+                        );
+                    } else if cur[a] == cur[b]
+                        && population[a].1 == Bias::Before
+                        && population[b].1 == Bias::After
+                    {
+                        assert!(
+                            next[a] <= next[b],
+                            "step {step} separated a tie the wrong way: \
+                             Before {} -> {}, After {} -> {}\n  \
+                             change {change:?}\n  batch {batch:?}",
+                            cur[a],
+                            next[a],
+                            cur[b],
+                            next[b],
+                        );
+                    }
+                }
+            }
+            cur = next;
+        }
+    }
+
+    #[test]
+    fn walk_is_monotone_exhaustively() {
+        let alphabet = change_alphabet(4, 2);
+        let population = dense_population(6, 2);
+        let n = alphabet.len();
+        let mut batch: Vec<Edit> = Vec::with_capacity(3);
+        for code in 0..n.pow(3) {
+            batch.clear();
+            let mut rest = code;
+            for _ in 0..3 {
+                batch.push(alphabet[rest % n].clone());
+                rest /= n;
+            }
+            assert_step_premises(&population, &batch);
+        }
+    }
+
+    #[test]
+    fn walk_is_monotone_randomly() {
+        let mut rng = Xs(0x7777_1111_2222_3333);
+        for _ in 0..150 {
+            let mut population = Vec::new();
+            for _ in 0..60 {
+                let offset = rng.below(14) as usize;
+                let bias = if rng.below(2) == 0 {
+                    Bias::Before
+                } else {
+                    Bias::After
+                };
+                population.push((offset, bias));
+            }
+            let batch: Vec<Edit> = (0..80)
+                .map(|_| {
+                    let pos = rng.below(14) as usize;
+                    let text = "w".repeat(rng.below(5) as usize);
+                    if rng.below(2) == 0 {
+                        Edit::Insert { pos, text }
+                    } else {
+                        Edit::Delete { pos, text }
+                    }
+                })
+                .collect();
+            assert_step_premises(&population, &batch);
         }
     }
 }
