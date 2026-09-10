@@ -188,6 +188,14 @@ pub(crate) fn scan(
 /// back to the sync path. The job's token flips so a running enumeration
 /// stops at its next between-match check.
 pub(crate) fn cancel(lua: &Lua, view: ViewId) {
+    forget_view(lua, view);
+}
+
+/// Release `view`'s pending scan, if any, when the view itself is destroyed
+/// (the server's `forget_view_state` seam). Same body as [`cancel`] — a
+/// destroyed view has no session left to fall back to the sync path, but the
+/// slot it might be occupying is exactly the one `cancel` clears.
+pub fn forget_view(lua: &Lua, view: ViewId) {
     let Some(jobs) = lua.app_data_ref::<SearchJobs>() else {
         return;
     };
@@ -567,6 +575,25 @@ mod tests {
         }
         assert_nothing_installs(&runtime).await;
         assert!(!has_pending(runtime.lua(), view), "orphan slot cleared");
+    }
+
+    #[tokio::test]
+    async fn forget_view_retires_the_slot_without_draining() {
+        let (runtime, view, _buffer) = setup("cat dog cat");
+        runtime
+            .exec(r#"assert(v:search_scan({ pattern = "cat" }, 0))"#)
+            .unwrap();
+        assert!(has_pending(runtime.lua(), view));
+        {
+            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+            editor.close_view(view).unwrap();
+        }
+        forget_view(runtime.lua(), view);
+        assert!(
+            !has_pending(runtime.lua(), view),
+            "retired immediately, not on the next drain"
+        );
+        assert!(install_next(runtime.lua()).is_none());
     }
 
     #[tokio::test]

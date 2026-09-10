@@ -611,6 +611,28 @@ end)
 
 local rsessions = {}  -- view id → interactive-replace session
 
+-- A destroyed view takes both session kinds with it. Rust already cancelled
+-- any background scan the incremental session had pending (search_jobs's own
+-- view-lifetime seam), so this is bookkeeping only — no view method calls,
+-- since the view is gone.
+iota.hook.add("view-closed", function(ev)
+  if ev and ev.view then
+    local id = ev.view:id()
+    sessions[id] = nil
+    rsessions[id] = nil
+  end
+end, { id = "search.view-closed" })
+
+-- Whether a session survives for `id` — test observability only, the leak
+-- assertion behind the view-destruction tests.
+function iota.search.__has_session(id)
+  return sessions[id] ~= nil
+end
+
+function iota.search.__has_rsession(id)
+  return rsessions[id] ~= nil
+end
+
 local rp_leave  -- forward: rp_advance ends the session on exhaustion/error
 
 -- Find the next candidate at or after `session.at`, refresh the overlay

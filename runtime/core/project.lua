@@ -13,6 +13,31 @@ iota.project = iota.project or {}
 
 local sessions = {}  -- client id → results session
 
+-- A destroyed view retires the session it belonged to (the walker's parked
+-- consumer wakes from the cancel and exits, `quit`'s own exit path) or, if
+-- it was only the session's origin, leaves the session live but jump-less —
+-- `jump` already falls back to the results window when it cannot focus the
+-- origin, so a nil one just takes that path.
+iota.hook.add("view-closed", function(ev)
+  if not (ev and ev.view) then return end
+  local id = ev.view:id()
+  for client, session in pairs(sessions) do
+    if session.view:id() == id then
+      session.generation = session.generation + 1
+      if session.handle then session.handle:cancel() end
+      sessions[client] = nil
+    elseif session.origin_view and session.origin_view:id() == id then
+      session.origin_view = nil
+      session.origin_buffer = nil
+    end
+  end
+end, { id = "project.view-closed" })
+
+-- Whether a results session survives for `client` — test observability only.
+function iota.project.__has_session(client)
+  return sessions[client] ~= nil
+end
+
 -- Pull the next batch off the walker, parking until the job's next push.
 -- Returns `entries|nil, done, clipped`; loops so a resume that races another
 -- take can never return empty-handed before completion.
@@ -110,7 +135,7 @@ local function jump(ctx)
     if root then target = root .. "/" .. path end
   end
   local dest_view, dest_buffer = ctx.view, ctx.buffer
-  if session and iota.window.focus_view(ctx, session.origin_view:id()) then
+  if session and session.origin_view and iota.window.focus_view(ctx, session.origin_view:id()) then
     dest_view, dest_buffer = session.origin_view, session.origin_buffer
   end
   local status, err = iota.io.edit(dest_view, target)

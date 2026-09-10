@@ -1194,9 +1194,10 @@ Deviations, discoveries, and named gaps:
   =__close= and consumes it in the resolve tail /after/, so discarding
   stash tokens on session end would pull the stash out from under an
   accept in flight. The engine's FIFO evictor bounds them already.
-- *Named follow-ups.* =search_jobs= and =project_search= keep per-view
-  tables of the same shape and are not pruned by =view-closed= yet; the
-  hook is the place to do it.
+- *Named follow-up, closed.* =search_jobs= and =project.lua='s results
+  sessions kept per-view tables of the same shape, unpruned by
+  =view-closed=; RR-1 (2026-09-10) wired both into the hook, =search_jobs='s
+  leg running in Rust ahead of the completion one.
 
 *CS-7 (2026-09-08), part two.* The buffer-word source, from the same
 review: P1, unbounded synchronous work ahead of the cap. No wire
@@ -1294,5 +1295,5 @@ Deviations, discoveries, and named gaps:
   only staleness question and it was already asked there.
 - *Named follow-ups.* The Unicode word class above; an incrementally
   maintained word index only if measurement demands it (CP-12 stands —
-  it does not yet); and =search_jobs= / =project_search=' per-view
-  tables, still unpruned by =view-closed=.
+  it does not yet); =search_jobs= / =project.lua='s per-view tables were
+  pruned by RR-1 (2026-09-10).

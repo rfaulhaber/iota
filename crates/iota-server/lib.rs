@@ -1423,11 +1423,13 @@ fn views_to_close(
 }
 
 /// Release the per-view state that lives outside the `Editor` for views the
-/// server has just destroyed: the completion session and its bookkeeping
-/// directly, everything else through the `view-closed` hook. Runs after the
-/// `Editor` borrow drops — both legs call Lua.
+/// server has just destroyed: the background search scan and the completion
+/// session (plus its bookkeeping) directly, everything else through the
+/// `view-closed` hook `completion::forget_view` fires last. Runs after the
+/// `Editor` borrow drops — every leg but the search one calls Lua.
 fn forget_view_state<'a>(runtime: &LuaRuntime, closed: impl IntoIterator<Item = &'a CoreViewId>) {
     for &core in closed {
+        search_jobs::forget_view(runtime.lua(), core);
         completion::forget_view(runtime.lua(), core);
     }
 }
@@ -4980,6 +4982,43 @@ mod tests {
         drop(client_a);
         drop(client_b);
         handle.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_a_view_forgets_its_pending_search_scan() {
+        // SEARCH_SYNC_MAX (512 KiB) makes forcing an in-flight background
+        // scan through the full-protocol harness above impractically slow
+        // and racy; this drives `forget_view_state` directly against a
+        // `LuaRuntime`, the construction `search_jobs`'s own tests use, to
+        // prove the wiring: the seam calls `search_jobs::forget_view` before
+        // it ever runs Lua.
+        let editor = Editor::new();
+        let runtime = LuaRuntime::new(editor).unwrap();
+        let scheduler = Arc::new(Scheduler::new(tokio::runtime::Handle::current()));
+        search_jobs::install_with_threshold(runtime.lua(), scheduler, 8).unwrap();
+        runtime
+            .exec(r#"buf = iota.create_buffer("cat dog cat"); view = iota.open_view(buf)"#)
+            .unwrap();
+        runtime
+            .exec(r#"assert(view:search_scan({ pattern = "cat" }, 0))"#)
+            .unwrap();
+
+        let view_id = {
+            let editor = runtime.lua().app_data_ref::<Editor>().unwrap();
+            let buffer_id = editor.buffer_ids().next().unwrap();
+            editor.views_of(buffer_id).next().unwrap()
+        };
+        {
+            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+            editor.close_view(view_id).unwrap();
+        }
+        forget_view_state(&runtime, std::iter::once(&view_id));
+
+        // The scan's slot is gone with the view, so nothing ever lands for it.
+        for _ in 0..25 {
+            assert!(search_jobs::install_next(runtime.lua()).is_none());
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
     }
 
     #[test]
