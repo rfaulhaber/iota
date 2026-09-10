@@ -6411,4 +6411,215 @@ mod tests {
         drop(client_b);
         handle.join().unwrap().unwrap();
     }
+
+    // ── RR-5: the measure_render_observers harness (P3) ────────────────────
+
+    /// Classify one render message into the P4-10 accounting: bytes and a
+    /// count, bucketed by whether it is a full `ViewSnapshot` or a
+    /// damaged-line `ViewDelta`. Anything else (a status line, a panel) is
+    /// not a render and is ignored — `recv_render` never hands one back.
+    fn tally_render(
+        msg: &FromServer,
+        snap_bytes: &mut u64,
+        snap_n: &mut u64,
+        delta_bytes: &mut u64,
+        delta_n: &mut u64,
+    ) {
+        let len = iota_protocol::encode(msg).unwrap().len() as u64;
+        match msg {
+            FromServer::Notification(ServerNotification::ViewSnapshot(_)) => {
+                *snap_n += 1;
+                *snap_bytes += len;
+            }
+            FromServer::Notification(ServerNotification::ViewDelta(_)) => {
+                *delta_n += 1;
+                *delta_bytes += len;
+            }
+            _ => {}
+        }
+    }
+
+    /// The P3 scaling harness for P4-10: the cost of one keystroke's own
+    /// render (`render_acting`) plus the observer resync loop
+    /// (`broadcast_to_observers`), as a function of how many other views on
+    /// the buffer are watching. Each observer is a genuinely separate
+    /// connection — `Server::serve` opens every `Hello` its own view onto
+    /// the shared buffer (F-2) — rather than a same-session split, so each
+    /// pays the P4-10 version-mismatch path: its damage was already
+    /// drained by the acting render, so it re-syncs with a full
+    /// `ViewSnapshot` rather than a `ViewDelta`. Timing spans the
+    /// in-process channel round trip (send the keystroke, receive every
+    /// session's render); that channel is a microsecond-class addition
+    /// next to the render costs under measurement. Results live in
+    /// `docs/async-loop.org` §4.3. Run:
+    /// `cargo test -p iota-server --release measure_render_observers -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    #[allow(clippy::print_stdout)]
+    fn measure_render_observers() {
+        let unit = "fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span>, Error> {\n    registry.apply(plan)\n}\n";
+        let mut text = String::new();
+        while text.len() < 200 * 1024 {
+            text.push_str(unit);
+        }
+
+        println!(
+            "{:>9}  {:>15}  {:>14}  {:>10}  {:>14}  {:>10}  {:>15}",
+            "observers",
+            "keystroke p50us",
+            "snap B/key",
+            "snap n/key",
+            "delta B/key",
+            "delta n/key",
+            "total B/key"
+        );
+
+        for &observers in &[0usize, 1, 7] {
+            let (client_a, server_a) = in_process();
+            let mut initial = vec![server_a];
+            let mut obs_clients = Vec::new();
+            for _ in 0..observers {
+                let (c, s) = in_process();
+                initial.push(s);
+                obs_clients.push(c);
+            }
+            let handle = std::thread::spawn(move || Server::new().unwrap().serve(None, initial));
+
+            hello(&client_a);
+            for c in &obs_clients {
+                hello(c);
+            }
+
+            // One load carries the ~200 KiB buffer to every session already
+            // watching.
+            client_a.send(text_input(&text)).unwrap();
+            recv_render(&client_a);
+            for c in &obs_clients {
+                recv_render(c);
+            }
+
+            let runs = 30usize;
+            let mut times_us = Vec::with_capacity(runs);
+            let (mut snap_bytes, mut snap_n, mut delta_bytes, mut delta_n) =
+                (0u64, 0u64, 0u64, 0u64);
+            for i in 0..runs {
+                let ch = char::from(b'a' + (i % 26) as u8);
+                let t = Instant::now();
+                client_a.send(text_input(&ch.to_string())).unwrap();
+                let acting = recv_render(&client_a);
+                tally_render(
+                    &acting,
+                    &mut snap_bytes,
+                    &mut snap_n,
+                    &mut delta_bytes,
+                    &mut delta_n,
+                );
+                for c in &obs_clients {
+                    let msg = recv_render(c);
+                    tally_render(
+                        &msg,
+                        &mut snap_bytes,
+                        &mut snap_n,
+                        &mut delta_bytes,
+                        &mut delta_n,
+                    );
+                }
+                times_us.push(t.elapsed().as_micros());
+            }
+            times_us.sort_unstable();
+            println!(
+                "{observers:>9}  {:>15}  {:>14}  {:>10}  {:>14}  {:>10}  {:>15}",
+                times_us[times_us.len() / 2],
+                snap_bytes / runs as u64,
+                snap_n / runs as u64,
+                delta_bytes / runs as u64,
+                delta_n / runs as u64,
+                (snap_bytes + delta_bytes) / runs as u64,
+            );
+
+            drop(client_a);
+            for c in obs_clients {
+                drop(c);
+            }
+            handle.join().unwrap().unwrap();
+        }
+    }
+
+    /// H3(a) of the P3 scaling harness: `line_update` (render.rs) sends a
+    /// damaged line's whole text with no column clipping, so a single
+    /// logical line materializes and re-serializes in full on every
+    /// keystroke that damages it, however long the line is. One client, no
+    /// observers, so the round trip measured is `render_acting` alone —
+    /// the "before" this branch ships; a later slice moves the save-path
+    /// encode off-thread but not this one. Results live in
+    /// `docs/async-loop.org` §4.3. Run:
+    /// `cargo test -p iota-server --release measure_long_line -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    #[allow(clippy::print_stdout)]
+    fn measure_long_line() {
+        /// `bytes` of filler, either one logical line (`wrap: None`) or
+        /// wrapped to `wrap` columns with newlines.
+        fn filled(bytes: usize, wrap: Option<usize>) -> String {
+            let unit = "the quick brown fox jumps over the lazy dog and then trots home ";
+            let mut out = String::with_capacity(bytes);
+            let mut col = 0usize;
+            'fill: loop {
+                for ch in unit.chars() {
+                    if out.len() >= bytes {
+                        break 'fill;
+                    }
+                    out.push(ch);
+                    col += 1;
+                    if let Some(w) = wrap
+                        && col >= w
+                    {
+                        out.push('\n');
+                        col = 0;
+                    }
+                }
+            }
+            out
+        }
+
+        println!(
+            "{:>15}  {:>10}  {:>15}",
+            "shape", "bytes", "keystroke p50us"
+        );
+
+        for &(label, bytes, wrap) in &[
+            ("64KiB one-line", 64 * 1024, None),
+            ("64KiB wrapped", 64 * 1024, Some(80usize)),
+            ("1MiB one-line", 1024 * 1024, None),
+            ("1MiB wrapped", 1024 * 1024, Some(80usize)),
+        ] {
+            let text = filled(bytes, wrap);
+            let (client, server) = in_process();
+            let handle =
+                std::thread::spawn(move || Server::new().unwrap().serve(None, vec![server]));
+
+            hello(&client);
+            client.send(text_input(&text)).unwrap();
+            recv_render(&client);
+
+            let runs = 20usize;
+            let mut times_us = Vec::with_capacity(runs);
+            for i in 0..runs {
+                let ch = char::from(b'a' + (i % 26) as u8);
+                let t = Instant::now();
+                client.send(text_input(&ch.to_string())).unwrap();
+                recv_render(&client);
+                times_us.push(t.elapsed().as_micros());
+            }
+            times_us.sort_unstable();
+            println!(
+                "{label:>15}  {:>10}  {:>15}",
+                text.len(),
+                times_us[times_us.len() / 2],
+            );
+
+            drop(client);
+            handle.join().unwrap().unwrap();
+        }
+    }
 }

@@ -1869,4 +1869,62 @@ mod tests {
         assert!(runtime.eval::<bool>("EDIT_ERR == nil").unwrap());
         assert_eq!(buffer_text(&runtime), "prompted content\n");
     }
+
+    // ── RR-5: the measure_long_line harness, H3(c) (P3) ──────────────────
+
+    /// H3(c) of the P3 scaling harness (docs/async-loop.org §4.3):
+    /// `stage_save`'s synchronous segment on this branch — the encode
+    /// (`encoding::encode`), version capture, and write registration —
+    /// before a later slice moves the encode off-thread; this number is
+    /// that slice's "before". Every iteration stages to its own path so
+    /// none refuses as already in flight, and no write is ever spawned
+    /// (that only happens through `iota.io.save`'s yield), so nothing
+    /// needs draining. Run:
+    /// `cargo test -p iota-lua --release measure_long_line -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    #[allow(clippy::print_stdout)]
+    async fn measure_long_line() {
+        let p50 = |v: &mut Vec<u128>| {
+            v.sort_unstable();
+            v[v.len() / 2]
+        };
+
+        println!("{:>10}  {:>16}", "bytes", "stage_save p50us");
+
+        for &bytes in &[64 * 1024usize, 1024 * 1024] {
+            let text: String = "the quick brown fox jumps over the lazy dog\n"
+                .chars()
+                .cycle()
+                .take(bytes)
+                .collect();
+            let (runtime, _dispatcher) = setup();
+            open_test_view(&runtime);
+            runtime
+                .lua()
+                .globals()
+                .set("LONG_TEXT", text.as_str())
+                .unwrap();
+            runtime.exec("TEST_BUFFER:insert(0, LONG_TEXT)").unwrap();
+            let dir = io_tempdir();
+
+            let runs = 15usize;
+            let mut times_us = Vec::with_capacity(runs);
+            for i in 0..runs {
+                let path = io_path(&dir, &format!("bench{i}.txt"));
+                runtime
+                    .lua()
+                    .globals()
+                    .set("TEST_PATH", path.as_str())
+                    .unwrap();
+                let t = std::time::Instant::now();
+                let ty = runtime
+                    .eval::<String>("type(TEST_VIEW:stage_save(TEST_PATH))")
+                    .unwrap();
+                times_us.push(t.elapsed().as_micros());
+                assert_eq!(ty, "number", "stage_save must not refuse a fresh path");
+            }
+            println!("{bytes:>10}  {:>16}", p50(&mut times_us));
+        }
+    }
 }

@@ -1825,4 +1825,117 @@ mod tests {
             }
         }
     }
+
+    // ── RR-5: the measure_marks harness (P3) ───────────────────────────
+
+    /// The P3 scaling harness: `MarkStore::remap` is `O(marks × changes)`
+    /// (mark.rs), so the two axes are swept together against a third —
+    /// cursor count — because a cursor's anchor and head are themselves
+    /// marks (view.rs), and a multi-cursor session grows the mark set the
+    /// same way a pile of LSP-diagnostic marks would. `changes` is applied
+    /// as one batch the way a multi-cursor command or a `replace_all`
+    /// would (`Buffer::apply`), evenly spaced so no batch member drops to
+    /// the overlap rule. "Total" times the whole `apply` (store mutation,
+    /// damage, syntax log, undo record, remap); "remap" isolates
+    /// `MarkStore::remap` alone against an equal-sized store built from
+    /// `MarkStore`'s own public API, so no production seam is needed to
+    /// separate the two. Grounds the D4 offset-ordered-index question
+    /// (docs/divergences.org) on evidence. Results live in
+    /// `docs/async-loop.org` §4.3. Run:
+    /// `cargo test -p iota-core --release measure_marks -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    #[allow(clippy::print_stdout)]
+    fn measure_marks() {
+        use crate::editor::Editor;
+        use crate::mark::MarkStore;
+
+        let unit = "fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span>, Error> {\n    registry.apply(plan)\n}\n";
+        let mut text = String::new();
+        while text.len() < 1024 * 1024 {
+            text.push_str(unit);
+        }
+        let len = text.len();
+
+        println!(
+            "{:>6}  {:>7}  {:>7}  {:>11}  {:>12}  {:>12}",
+            "marks", "cursors", "changes", "total-marks", "apply p50us", "remap p50us"
+        );
+
+        // 10 000 = MATCH_CAP, the worst single-batch `replace_all` permits;
+        // 10 000 marks = two per diagnostic at DIAGNOSTIC_CAP 5000.
+        for &extra_marks in &[0usize, 2000, 10_000] {
+            for &cursor_count in &[1usize, 50, 500] {
+                let mut editor = Editor::new();
+                let id = editor.create_buffer_from_text(&text);
+                let view_id = editor.open_view(id).unwrap();
+
+                let buffer = editor.buffer_mut(id).unwrap();
+                for i in 0..extra_marks {
+                    buffer.create_mark(i % len, Bias::Before).unwrap();
+                }
+                // The view opens with one cursor already; top up to the
+                // target count.
+                let (view, buffer) = editor.view_and_buffer_mut(view_id).unwrap();
+                for i in 1..cursor_count {
+                    view.add_cursor(buffer, i % len).unwrap();
+                }
+                let total_marks = editor.buffer(id).unwrap().mark_count();
+
+                for &n_changes in &[1usize, 100, 1000, MATCH_CAP] {
+                    let spacing = len / (n_changes + 1);
+                    let offsets: Vec<usize> = (0..n_changes).map(|i| (i + 1) * spacing).collect();
+                    let insert_ops: Vec<EditOp> = offsets
+                        .iter()
+                        .map(|&at| EditOp::Insert {
+                            at,
+                            text: "x".to_owned(),
+                        })
+                        .collect();
+                    // Mirrors where each inserted byte lands after the
+                    // batch shifts everything at a lower offset — the
+                    // pairing that lets a delete batch restore the buffer
+                    // exactly so every iteration starts from the same text.
+                    let delete_ops: Vec<EditOp> = offsets
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &at)| EditOp::Delete {
+                            range: (at + i)..(at + i + 1),
+                        })
+                        .collect();
+
+                    // The worst corner (11 000 marks × 10 000 changes) is
+                    // ~100M remap steps per apply; fewer runs there still
+                    // pins a p50 without a multi-minute sweep.
+                    let runs = if n_changes >= 1000 { 5 } else { 15 };
+
+                    let mut apply_us = Vec::with_capacity(runs);
+                    let mut remap_us = Vec::with_capacity(runs);
+                    for _ in 0..runs {
+                        let buffer = editor.buffer_mut(id).unwrap();
+                        let t = Instant::now();
+                        let applied = buffer.apply(&insert_ops).unwrap();
+                        apply_us.push(t.elapsed().as_micros());
+
+                        let mut parallel = MarkStore::new();
+                        for _ in 0..total_marks {
+                            parallel.insert(0, Bias::Before);
+                        }
+                        let t = Instant::now();
+                        parallel.remap(&applied.changes);
+                        remap_us.push(t.elapsed().as_micros());
+
+                        buffer.apply(&delete_ops).unwrap();
+                    }
+                    apply_us.sort_unstable();
+                    remap_us.sort_unstable();
+                    println!(
+                        "{extra_marks:>6}  {cursor_count:>7}  {n_changes:>7}  {total_marks:>11}  {:>12}  {:>12}",
+                        apply_us[apply_us.len() / 2],
+                        remap_us[remap_us.len() / 2],
+                    );
+                }
+            }
+        }
+    }
 }
