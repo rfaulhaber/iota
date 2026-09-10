@@ -26,8 +26,35 @@ end
 iota.keymap = iota.keymap or {}
 iota.keymap.base = iota.keymap.base or {}
 
--- Walk the candidate maps (the active state's keymap, then the base map) for the
--- full token sequence and report facts for the Rust router to act on:
+-- The candidate maps for a key in `ctx`, highest priority first: the active
+-- state's keymap, then each active mode's map in category order (DESIGN §8.1
+-- step 2), then base. A state marked `exclusive = true` consults only its own
+-- map, so every unbound key reaches its fallback — the shape a state that
+-- reads raw keys (`describe-key`'s capture) needs, since modes and base would
+-- otherwise claim keys like <tab> out from under it. Guarded so a runtime
+-- without the mode framework loaded still walks (the base install always
+-- loads it).
+local function candidate_maps(ctx)
+  local state = iota.state.__defs[ctx.state]
+  local candidates = {}
+  if state and state.keymaps then candidates[#candidates + 1] = state.keymaps end
+  if state and state.exclusive then return candidates end
+  if iota.mode then
+    for _, map in ipairs(iota.mode.candidate_keymaps(ctx.buffer)) do
+      candidates[#candidates + 1] = map
+    end
+  end
+  candidates[#candidates + 1] = iota.keymap.base
+  return candidates
+end
+
+-- Binding metadata keys: everything else on a node is a continuation token.
+local function is_metadata(key)
+  return key == "run" or key == "when" or key == "desc" or key == "capture"
+end
+
+-- Walk the candidate maps for the full token sequence and report facts for the
+-- Rust router to act on:
 --   run      = the complete binding at this node, resolved through `when`
 --              fallthrough (highest-priority map whose predicate passes), or nil
 --   more     = whether some candidate has a longer binding (a continuation)
@@ -38,17 +65,7 @@ iota.keymap.base = iota.keymap.base or {}
 -- vs `dd`): then `run` and `more` are both set and the router arms the timeout.
 function iota.keymap.walk(ctx, tokens)
   local state = iota.state.__defs[ctx.state]
-  local candidates = {}
-  if state and state.keymaps then candidates[#candidates + 1] = state.keymaps end
-  -- Active modes contribute keymaps below the state map and above base, in
-  -- category-priority order (DESIGN §8.1 step 2). Guarded so a runtime without
-  -- the mode framework loaded still walks (the base install always loads it).
-  if iota.mode then
-    for _, map in ipairs(iota.mode.candidate_keymaps(ctx.buffer)) do
-      candidates[#candidates + 1] = map
-    end
-  end
-  candidates[#candidates + 1] = iota.keymap.base
+  local candidates = candidate_maps(ctx)
 
   local run, more, capture = nil, false, false
   for _, map in ipairs(candidates) do
@@ -64,7 +81,7 @@ function iota.keymap.walk(ctx, tokens)
     elseif type(node) == "table" then
       -- `capture` is metadata like `run`/`when`/`desc`, not a continuation key.
       for k in pairs(node) do
-        if k ~= "run" and k ~= "when" and k ~= "desc" and k ~= "capture" then more = true break end
+        if not is_metadata(k) then more = true break end
       end
       if run == nil and node.run ~= nil then
         local r, guard = node.run, node.when
@@ -79,6 +96,123 @@ function iota.keymap.walk(ctx, tokens)
     end
   end
   return { run = run, more = more, capture = capture, fallback = state and state.fallback or nil }
+end
+
+-- Label each candidate map for a trace, in `candidate_maps` order: the state
+-- map, each contributing mode (paired index-for-index with `iota.mode.active`
+-- under the same "has keybindings" filter `candidate_keymaps` applies), then
+-- base.
+local function candidate_origins(ctx)
+  local state = iota.state.__defs[ctx.state]
+  local out = {}
+  if state and state.keymaps then out[#out + 1] = "state:" .. tostring(ctx.state) end
+  if state and state.exclusive then return out end
+  if iota.mode and ctx.buffer then
+    for _, name in ipairs(iota.mode.active(ctx.buffer)) do
+      local spec = iota.mode.__defs[name]
+      if spec and spec.keybindings then
+        out[#out + 1] = "mode:" .. name .. " (" .. tostring(spec.category) .. ")"
+      end
+    end
+  end
+  out[#out + 1] = "base"
+  return out
+end
+
+-- The explain variant of `walk` (docs/keybinding_packages.org K-2): the same
+-- candidates in the same order, but every candidate is reported rather than
+-- the first winner short-circuiting. Per candidate: `origin`, `reached` (the
+-- token path led to a node), `has_run`, `run` (the command name, or
+-- "<function>"), `more` (this map continues past the sequence), `when` (true /
+-- false when evaluated, "skipped" for a predicate the real walk would not
+-- have reached, "error: …" for one that raised), `winner`, `capture`, and the
+-- binding's `desc`. Predicates run only where `walk` would run them, under
+-- `pcall`. The result also carries the sequence-level facts (`winner` index,
+-- `run`, `more`, `capture`, whether the state has a `fallback`) and the
+-- view's live pending state.
+function iota.keymap.explain(ctx, tokens)
+  local state = iota.state.__defs[ctx.state]
+  local maps = candidate_maps(ctx)
+  local origins = candidate_origins(ctx)
+  local rows, winner, run_name, more, capture = {}, nil, nil, false, false
+  for i, map in ipairs(maps) do
+    local row = {
+      origin = origins[i] or "?", reached = false, has_run = false,
+      more = false, winner = false, capture = false,
+    }
+    local node = map
+    for _, tok in ipairs(tokens) do
+      if type(node) ~= "table" then node = nil break end
+      node = node[tok]
+      if node == nil then break end
+    end
+    if type(node) == "function" then
+      row.reached, row.has_run, row.run = true, true, "<function>"
+      if winner == nil then
+        winner, run_name, row.winner = i, row.run, true
+      end
+    elseif type(node) == "table" then
+      row.reached = true
+      for k in pairs(node) do
+        if not is_metadata(k) then row.more, more = true, true break end
+      end
+      row.desc = node.desc
+      if node.run ~= nil then
+        row.has_run = true
+        local r = node.run
+        if type(r) == "string" then
+          row.run = r
+          r = iota.command.__defs[r]
+          if r == nil then row.run = row.run .. " (unknown command)" end
+        else
+          row.run = "<function>"
+        end
+        if winner ~= nil or type(r) ~= "function" then
+          if node.when ~= nil then row.when = "skipped" end
+        else
+          local pass = true
+          if node.when ~= nil then
+            local ok, verdict = pcall(node.when, ctx)
+            if ok then
+              pass = verdict and true or false
+              row.when = pass
+            else
+              pass = false
+              row.when = "error: " .. tostring(verdict)
+            end
+          end
+          if pass then
+            winner, run_name, row.winner = i, row.run, true
+            row.capture = node.capture == true
+            capture = row.capture
+          end
+        end
+      end
+    end
+    rows[#rows + 1] = row
+  end
+  return {
+    tokens = tokens,
+    state = ctx.state,
+    candidates = rows,
+    winner = winner,
+    run = run_name,
+    more = more,
+    capture = capture,
+    fallback = state ~= nil and state.fallback ~= nil,
+    pending = iota.keymap.pending(ctx.view),
+  }
+end
+
+-- The router's live pending input for `view` (K-4): nil when idle, else
+-- `{ tokens, count?, register?, awaiting? }` — `awaiting` is "register"
+-- between `"` and its name, "arg" while a capture binding waits for its key.
+-- A command reads the sequence that invoked it here, since `ctx.key` carries
+-- only the last token. Read-only: the router owns every transition.
+function iota.keymap.pending(view)
+  assert(view ~= nil, "iota.keymap.pending: need a view")
+  if iota.keymap.__pending == nil then return nil end
+  return iota.keymap.__pending(view)
 end
 
 -- Committed text bypasses key resolution and self-inserts as one batch (§3).

@@ -6,10 +6,36 @@
 
 iota.command = iota.command or {}
 iota.command.__defs = iota.command.__defs or {}
-function iota.command.define(name, fn)
+-- Descriptions live beside the registry, never inside it: `__defs` stays a
+-- flat name → function table because the trie walk, the completion command
+-- source and vim's ex aliases all read a bare callable there
+-- (docs/keybinding_packages.org K-3).
+iota.command.__meta = iota.command.__meta or {}   -- name → { desc }
+
+-- Register `fn` as command `name`. `opts` (optional): `{ desc = "one line" }`,
+-- the user-facing description `list-commands` and `describe-key` show.
+-- Redefining a command replaces its description too, so a stale one never
+-- outlives its body.
+function iota.command.define(name, fn, opts)
   assert(type(name) == "string", "command name must be a string")
   assert(type(fn) == "function", "command body must be a function")
+  assert(opts == nil or type(opts) == "table", "command options must be a table")
   iota.command.__defs[name] = fn
+  iota.command.__meta[name] = opts and opts.desc and { desc = opts.desc } or nil
+end
+
+-- Introspection, mirroring `iota.settings.describe`/`definitions`: a command's
+-- metadata (`{ desc }`, or nil when it has none or is unknown) and the sorted
+-- list of every registered name.
+function iota.command.describe(name)
+  return iota.command.__meta[name]
+end
+
+function iota.command.names()
+  local names = {}
+  for n in pairs(iota.command.__defs) do names[#names + 1] = n end
+  table.sort(names)
+  return names
 end
 
 -- Look up and run a registered command by name, mirroring the Rust
@@ -52,7 +78,7 @@ iota.command.define("cancel", function(ctx)
   end
   iota.cancel_pending()
   iota.status("Quit")
-end)
+end, { desc = "Cancel the pending operator and every background command" })
 
 iota.async = iota.async or {}
 function iota.async.sleep(ms)

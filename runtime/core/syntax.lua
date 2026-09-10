@@ -9,7 +9,7 @@ iota.command.define("set-language", function(ctx)
   local name = ctx.args and ctx.args[1]
   ctx.buffer:set_language(name)
   iota.status(name and ("language: " .. name) or "language: none")
-end)
+end, { desc = "Attach a language to the buffer: set-language <name>" })
 
 -- ── Capture → group mapping (TS-2) ─────────────────────────────────────
 --
@@ -376,7 +376,7 @@ end
 
 iota.command.define("indent-line", function(ctx)
   reindent_cursor_lines(ctx)
-end)
+end, { desc = "Reindent every cursor's line" })
 
 -- Insert a newline, then reindent the lines the carets landed on (IN-6).
 -- Reindenting *after* the newline lands means the branch rule sees the
@@ -391,7 +391,7 @@ end
 
 iota.command.define("newline-and-indent", function(ctx)
   iota.syntax.newline_and_indent(ctx)
-end)
+end, { desc = "Insert a newline and reindent" })
 
 -- Report the caret line's computed indent on the status line — the indent
 -- layer's sibling of `describe-node` / `describe-captures`.
@@ -408,7 +408,7 @@ iota.command.define("describe-indent", function(ctx)
   end
   iota.status(string.format("indent: level %d, unit %q",
     level, iota.syntax.indent_unit(ctx.buffer)))
-end)
+end, { desc = "Show the computed indent level at the cursor" })
 
 -- Report the named-node chain at the primary caret (innermost first) on the
 -- status line — the `treesit-inspect` / `:InspectTree` debugging lineage.
@@ -425,7 +425,7 @@ iota.command.define("describe-node", function(ctx)
   local parts = {}
   for i, node in ipairs(chain) do parts[i] = node.kind end
   iota.status(table.concat(parts, " > "))
-end)
+end, { desc = "Show the syntax node chain at the cursor" })
 
 -- Report the highlight captures covering the primary caret with their
 -- resolved groups — the query layer's sibling of `describe-node`.
@@ -451,4 +451,4 @@ iota.command.define("describe-captures", function(ctx)
   end
   iota.status(#parts > 0 and table.concat(parts, ", ")
     or "describe-captures: none at caret")
-end)
+end, { desc = "Show highlight captures at the cursor" })

@@ -160,7 +160,7 @@ iota.command.define("set-option", function(ctx)
   local ok, set_err = pcall(iota.settings.set, name, value, { buffer = ctx.buffer })
   if not ok then iota.message("set-option: " .. tostring(set_err)); return end
   iota.status(string.format("%s = %s (buffer)", name, tostring(value)))
-end)
+end, { desc = "Set a buffer-local setting: set-option <name> <value>" })
 
 -- Report a setting's resolved value at the primary caret's buffer, plus its
 -- definition — the settings layer's `describe-*` sibling.
@@ -172,4 +172,4 @@ iota.command.define("describe-setting", function(ctx)
   local value = iota.settings.get(name, { buffer = ctx.buffer })
   iota.status(string.format("%s = %s (type %s, default %s)",
     name, tostring(value), tostring(def.type), tostring(def.default)))
-end)
+end, { desc = "Show a setting's value and definition: describe-setting <name>" })

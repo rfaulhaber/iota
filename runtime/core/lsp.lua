@@ -119,8 +119,8 @@ local function jump_diagnostic(ctx, dir)
   iota.message(headline(target.severity, target.message))
 end
 
-iota.command.define("lsp-next-diagnostic", function(ctx) jump_diagnostic(ctx, 1) end)
-iota.command.define("lsp-prev-diagnostic", function(ctx) jump_diagnostic(ctx, -1) end)
+iota.command.define("lsp-next-diagnostic", function(ctx) jump_diagnostic(ctx, 1) end, { desc = "Jump to the next diagnostic" })
+iota.command.define("lsp-prev-diagnostic", function(ctx) jump_diagnostic(ctx, -1) end, { desc = "Jump to the previous diagnostic" })
 
 -- The diagnostics list (§6): every buffer's diagnostics as
 -- `path:line:col: severity: message` rows in the shared results window —
@@ -149,7 +149,7 @@ iota.command.define("lsp-diagnostics", function(ctx)
   buf:insert(0, table.concat(lines, "\n") .. "\n")
   session.view:set_selections({ { anchor = 0, head = 0 } })
   iota.status(#rows .. (#rows == 1 and " diagnostic" or " diagnostics"))
-end)
+end, { desc = "List all diagnostics in the shared results window" })
 
 -- ── Requests (docs/lsp.org §7/§9, LS-4) ─────────────────────────────
 
@@ -364,7 +364,7 @@ iota.command.define("lsp-hover", function(ctx)
   else
     iota.message(first)
   end
-end)
+end, { desc = "Show hover info for the symbol under the cursor" })
 
 -- The rest of the last hover, in the shared results window (one results
 -- surface per client, whichever command filled it last — SR-6).
@@ -378,7 +378,7 @@ iota.command.define("lsp-hover-doc", function(ctx)
   buf:sync()
   buf:insert(0, last_hover .. "\n")
   session.view:set_selections({ { anchor = 0, head = 0 } })
-end)
+end, { desc = "Show the full text of the last hover" })
 
 iota.command.define("lsp-definition", function(ctx)
   local result, err = iota.lsp.definition(ctx.view)
@@ -390,7 +390,7 @@ iota.command.define("lsp-definition", function(ctx)
     -- Multiple targets fall through to the list (§7).
     fill_locations(ctx, result.locations, "definitions")
   end
-end)
+end, { desc = "Jump to the definition under the cursor" })
 
 iota.command.define("lsp-references", function(ctx)
   local result, err = iota.lsp.references(ctx.view)
@@ -398,7 +398,7 @@ iota.command.define("lsp-references", function(ctx)
   if not result then iota.message("no references"); return end
   fill_locations(ctx, result.locations,
     #result.locations == 1 and "reference" or "references")
-end)
+end, { desc = "List references to the symbol under the cursor" })
 
 -- Workspace symbols: prompt for the query, rows into the shared results
 -- window in the server's relevance order. The row text is the symbol
@@ -412,14 +412,14 @@ iota.command.define("lsp-symbols", function(ctx)
   if not result then iota.message("no symbols found"); return end
   fill_locations(ctx, result.locations,
     #result.locations == 1 and "symbol" or "symbols")
-end)
+end, { desc = "Search workspace symbols, prompting for a query" })
 
 iota.command.define("lsp-signature", function(ctx)
   local sig, err = iota.lsp.signature(ctx.view)
   if err then iota.message("lsp: " .. err.message); return end
   if not sig then iota.message("no signature help"); return end
   iota.message(sig.label:match("[^\n]*"))
-end)
+end, { desc = "Show signature help at the cursor" })
 
 -- ── Mutating commands (docs/lsp.org §8, LS-5) ───────────────────────
 
@@ -434,7 +434,7 @@ iota.command.define("lsp-format", function(ctx)
   local result, aerr = iota.lsp.apply_edit(summary)
   if not result then iota.message("lsp: " .. aerr.message); return end
   iota.message("formatted (" .. plural(result.applied, "edit") .. ")")
-end)
+end, { desc = "Format the buffer via the language server" })
 
 -- Name every file the apply could not write, with the code that stopped it.
 -- Each one is still open and edited; only the first SURFACE_CAP also got a
@@ -472,7 +472,7 @@ iota.command.define("lsp-rename", function(ctx)
   local result, aerr = iota.lsp.apply_edit(summary, ctx)
   if not result then iota.message("lsp: " .. aerr.message); return end
   iota.message(rename_echo(result))
-end)
+end, { desc = "Rename the symbol under the cursor across the workspace" })
 
 -- Code actions (§8): titles as a numbered message-area prompt; the pick
 -- either stages an edit (applied via L-9), executes a command, or parks
@@ -523,7 +523,7 @@ iota.command.define("lsp-code-action", function(ctx)
   else
     iota.message("nothing to apply")
   end
-end)
+end, { desc = "Choose and apply a code action at the cursor" })
 
 -- ── The completion source (docs/completion.org CP-9, CS-3) ──────────
 
@@ -595,7 +595,7 @@ iota.command.define("lsp-status", function()
       it.name, it.root, it.state, it.buffers, it.buffers == 1 and "" or "s")
   end
   iota.message("lsp: " .. table.concat(parts, "; "))
-end)
+end, { desc = "List running language servers" })
 
 -- Manual recovery (L-10: no auto-restart): drop the current buffer's
 -- instance — killing it if it still lives — and re-ensure every buffer
@@ -611,4 +611,4 @@ iota.command.define("lsp-restart", function(ctx)
   else
     iota.message("lsp: restarted " .. name)
   end
-end)
+end, { desc = "Restart the buffer's language server" })

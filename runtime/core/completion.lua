@@ -644,7 +644,7 @@ end
 
 iota.command.define("completion-trigger", function(ctx)
   iota.completion.trigger(ctx.view)
-end)
+end, { desc = "Open the completion menu" })
 
 -- Trigger-or-cycle (§8): one key both opens the menu and walks it, without
 -- claiming any paradigm's name for it.
@@ -654,7 +654,7 @@ iota.command.define("completion-next", function(ctx)
   else
     iota.completion.trigger(ctx.view)
   end
-end)
+end, { desc = "Open the completion menu, or select the next item" })
 
 iota.command.define("completion-prev", function(ctx)
   if iota.completion.active(ctx.view) then
@@ -662,15 +662,15 @@ iota.command.define("completion-prev", function(ctx)
   else
     iota.completion.trigger(ctx.view)
   end
-end)
+end, { desc = "Open the completion menu, or select the previous item" })
 
 iota.command.define("completion-accept", function(ctx)
   iota.completion.accept(ctx.view)
-end)
+end, { desc = "Accept the selected completion candidate" })
 
 iota.command.define("completion-dismiss", function(ctx)
   iota.completion.dismiss(ctx.view)
-end)
+end, { desc = "Close the completion menu" })
 
 local function when_active(ctx)
   return iota.completion.active(ctx.view)

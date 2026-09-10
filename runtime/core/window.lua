@@ -390,11 +390,11 @@ end
 
 -- Neutral window commands (G3-7, G4-4). Packages bind keys to these (or call
 -- the functions directly); `:sp`/`:vs` etc. are package aliases over them.
-iota.command.define("split", function(ctx) iota.window.split(ctx, "h") end)
-iota.command.define("vsplit", function(ctx) iota.window.split(ctx, "v") end)
-iota.command.define("close-window", function(ctx) iota.window.close(ctx) end)
-iota.command.define("focus-next", function(ctx) iota.window.focus_next(ctx) end)
-iota.command.define("mouse-click", iota.window.mouse_click)
+iota.command.define("split", function(ctx) iota.window.split(ctx, "h") end, { desc = "Split the window horizontally" })
+iota.command.define("vsplit", function(ctx) iota.window.split(ctx, "v") end, { desc = "Split the window vertically" })
+iota.command.define("close-window", function(ctx) iota.window.close(ctx) end, { desc = "Close the focused window" })
+iota.command.define("focus-next", function(ctx) iota.window.focus_next(ctx) end, { desc = "Focus the next window" })
+iota.command.define("mouse-click", iota.window.mouse_click, { desc = "Move the caret to where the mouse clicked" })
 -- `resize-window width|height <delta>` (W1-6): the command-line spelling of
 -- the resize primitive. Args are user input, so nonsense messages rather
 -- than raising.
@@ -408,4 +408,4 @@ iota.command.define("resize-window", function(ctx)
   if not iota.window.resize(ctx, dim, delta) then
     iota.message("cannot resize: no split along " .. dim)
   end
-end)
+end, { desc = "Resize the focused window: resize-window width|height <delta>" })

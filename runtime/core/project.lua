@@ -63,7 +63,12 @@ end
 -- clearing its lines), otherwise split a fresh view onto a new scratch
 -- buffer. The `search-results` mode activates by hand — scratch buffers
 -- never fire `buffer-open`, so the detection diff never sees them.
-local function begin_session(ctx)
+-- `opts.on_select` (optional) replaces the `<cr>` action for this fill: the
+-- command and settings browsers select a row rather than jump to a
+-- location. It is reset on every fill, so a reused window never keeps a
+-- stale handler.
+local function begin_session(ctx, opts)
+  local on_select = opts and opts.on_select or nil
   local previous = sessions[ctx.client]
   if previous then
     previous.generation = previous.generation + 1
@@ -75,6 +80,7 @@ local function begin_session(ctx)
       previous.origin_view = ctx.view
       previous.origin_buffer = ctx.buffer
       previous.handle = nil
+      previous.on_select = on_select
       return previous
     end
     sessions[ctx.client] = nil
@@ -96,6 +102,7 @@ local function begin_session(ctx)
     origin_buffer = ctx.buffer,
     generation = 1,
     handle = nil,
+    on_select = on_select,
   }
   sessions[ctx.client] = session
   return session
@@ -104,8 +111,21 @@ end
 -- The SR-6 results surface, shared: the diagnostics list (docs/lsp.org §6)
 -- reuses the same per-client session, split window, and `search-results`
 -- mode — one results window per client, whichever command filled it last.
-function iota.project.results_session(ctx)
-  return begin_session(ctx)
+-- `opts.on_select(ctx, session, line)` makes `<cr>` a row selection instead
+-- of the location jump (docs/keybinding_packages.org §3.3).
+function iota.project.results_session(ctx, opts)
+  return begin_session(ctx, opts)
+end
+
+-- The text of the line under the primary caret — what a row handler acts on.
+local function current_line(ctx)
+  local cursors = ctx.view:cursors()
+  local primary = cursors[1]
+  for _, cur in ipairs(cursors) do
+    if cur.primary then primary = cur end
+  end
+  local line_idx = ctx.buffer:byte_to_line(math.min(primary.anchor, primary.head))
+  return ctx.buffer:line(line_idx)
 end
 
 -- Jump to the entry under the cursor: parse its `path:line:col:` prefix,
@@ -117,13 +137,7 @@ end
 -- an error.
 local function jump(ctx)
   local session = session_for_buffer(ctx.buffer:id())
-  local cursors = ctx.view:cursors()
-  local primary = cursors[1]
-  for _, cur in ipairs(cursors) do
-    if cur.primary then primary = cur end
-  end
-  local line_idx = ctx.buffer:byte_to_line(math.min(primary.anchor, primary.head))
-  local text = ctx.buffer:line(line_idx)
+  local text = current_line(ctx)
   local path, line, col = text:match("^(.-):(%d+):(%d+): ")
   if not path then
     iota.message("no search result on this line")
@@ -167,12 +181,23 @@ local function quit(ctx)
   iota.status("")
 end
 
+-- `<cr>`: the session's row handler when the fill installed one, else the
+-- location jump.
+local function select(ctx)
+  local session = session_for_buffer(ctx.buffer:id())
+  if session and session.on_select then
+    session.on_select(ctx, session, current_line(ctx))
+  else
+    jump(ctx)
+  end
+end
+
 iota.mode.define("search-results", {
   category = "ui",
   keybindings = {
-    ["<cr>"]    = { run = jump },
-    ["<enter>"] = { run = jump },
-    ["q"]       = { run = quit },
+    ["<cr>"]    = { run = select, desc = "Open the entry under the caret" },
+    ["<enter>"] = { run = select, desc = "Open the entry under the caret" },
+    ["q"]       = { run = quit, desc = "Close the results window" },
   },
 })
 
@@ -246,4 +271,4 @@ iota.command.define("project-search", function(ctx)
       return
     end
   end
-end)
+end, { desc = "Search the workspace for a pattern: project-search <pattern>" })

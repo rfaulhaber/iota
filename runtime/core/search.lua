@@ -430,11 +430,11 @@ end
 
 iota.command.define("search-forward", function(ctx)
   iota.search.start(ctx, { direction = "forward" })
-end)
+end, { desc = "Start an incremental search forward" })
 
 iota.command.define("search-backward", function(ctx)
   iota.search.start(ctx, { direction = "backward" })
-end)
+end, { desc = "Start an incremental search backward" })
 
 -- ── Repeat, toggles, select-all (docs/search.org §6) ─────────────────────
 
@@ -499,8 +499,8 @@ local function repeat_search(ctx, reverse)
   iota.status(index .. "/" .. total .. (wrapped and "  (wrapped)" or ""))
 end
 
-iota.command.define("search-next", function(ctx) repeat_search(ctx, false) end)
-iota.command.define("search-prev", function(ctx) repeat_search(ctx, true) end)
+iota.command.define("search-next", function(ctx) repeat_search(ctx, false) end, { desc = "Jump to the next search match" })
+iota.command.define("search-prev", function(ctx) repeat_search(ctx, true) end, { desc = "Jump to the previous search match" })
 
 local function toggle(ctx, key)
   local session = sessions[ctx.view:id()]
@@ -509,9 +509,9 @@ local function toggle(ctx, key)
   refresh(ctx, session)
 end
 
-iota.command.define("search-toggle-regex", function(ctx) toggle(ctx, "regex") end)
-iota.command.define("search-toggle-case", function(ctx) toggle(ctx, "case_insensitive") end)
-iota.command.define("search-toggle-word", function(ctx) toggle(ctx, "whole_word") end)
+iota.command.define("search-toggle-regex", function(ctx) toggle(ctx, "regex") end, { desc = "Toggle regex matching in the active search" })
+iota.command.define("search-toggle-case", function(ctx) toggle(ctx, "case_insensitive") end, { desc = "Toggle case sensitivity in the active search" })
+iota.command.define("search-toggle-word", function(ctx) toggle(ctx, "whole_word") end, { desc = "Toggle whole-word matching in the active search" })
 
 -- Turn the matches of the active (or last) search into the cursor set — the
 -- kakoune/helix bridge (§6): one selection per match, zero-width matches
@@ -545,13 +545,13 @@ iota.command.define("search-select-all", function(ctx)
   end
   ctx.view:set_selections(sels)
   iota.status(#sels .. " selections")
-end)
+end, { desc = "Select every match of the current search" })
 
 -- Take down a kept match overlay (vim's :noh analog).
 iota.command.define("search-clear", function(ctx)
   ctx.view:clear_overlay("search")
   iota.status("")
-end)
+end, { desc = "Clear the search match highlight" })
 
 -- ── Replace (docs/search.org §8) ─────────────────────────────────────────
 
@@ -599,7 +599,7 @@ iota.command.define("replace", function(ctx)
     return
   end
   iota.status(count .. " replacement" .. (count == 1 and "" or "s"))
-end)
+end, { desc = "Replace all matches of a pattern: replace <pat> <rep>" })
 
 -- ── Interactive replace (docs/search.org §8.3) ───────────────────────────
 --
@@ -789,4 +789,4 @@ end
 
 iota.command.define("replace-interactive", function(ctx)
   iota.search.replace_interactive(ctx, ctx.args[1], ctx.args[2])
-end)
+end, { desc = "Replace matches one at a time: replace-interactive <pat> <rep>" })

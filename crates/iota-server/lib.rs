@@ -413,7 +413,7 @@ impl ServeLoop {
         }
 
         loop {
-            let event = match self.input.next_deadline() {
+            let event = match self.input.next_deadline(self.runtime.lua()) {
                 Some(deadline) => match events_rx.recv_deadline(deadline) {
                     Ok(event) => Some(event),
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,

@@ -40,6 +40,20 @@ source never blocks a keystroke.
 - Multi-cursor accept per the existing cursor policy; base keybindings
   for triggering, cycling, and accepting.
 
+** Keybinding packages (Phase 10, in progress)
+- Explainable keys (=docs/keybinding_packages.org= KS-1): =describe-key
+  [keys…]= renders how a sequence resolves — every candidate map in
+  walk order (the state's, each active mode's by name and category,
+  base), each =when= verdict, the winner, fallthrough, capture and
+  continuation, plus the router's live pending state — into the shared
+  results window with a one-line status summary; with no arguments it
+  reads the sequence live (a capture state, the emacs =C-h k= shape)
+  and explains it without running it.
+- Commands carry a description: every core command has one, and
+  =list-commands [filter]= / =list-settings [filter]= browse the two
+  registries in the results window — =<cr>= runs the command in the
+  window you came from, or prompts for a new setting value.
+
 ** Protocol
 - Wire 1.x → 2.0 (GC-P), breaking: the GU-1 =Style= widening
   (=underline= kind enum, =underline_color=, =strikethrough=) — structs
@@ -239,6 +253,20 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
 - A new hook event =view-closed= (payload ={ view }=) fires from the
   server's two view-destruction sites; modules that key tables on
   =view:id()= should subscribe (=runtime/core/commandline.lua= does).
+- =iota.command.define(name, fn, opts)= accepts an optional third
+  argument, ={ desc = "…" }=; =iota.command.describe(name)= returns
+  ={ desc }= or =nil= and =iota.command.names()= the sorted registry.
+  =iota.command.__defs= keeps its shape (bare functions).
+- =iota.keymap.explain(ctx, tokens)= is the trace-producing twin of
+  =walk=; =iota.keymap.pending(view)= reads the router's live pending
+  state (=nil= when idle, else ={ tokens, count?, register?,
+  awaiting? }=). A binding's =desc= field, reserved since Slice B, is
+  now read by the trace.
+- A state definition may set =exclusive = true=: the walk consults only
+  that state's own keymap, so every unbound key reaches its =fallback=.
+- =iota.project.results_session(ctx, opts)= takes an optional
+  =opts.on_select(ctx, session, line)= that replaces the =<cr>= location
+  jump for that fill; callers passing nothing are unchanged.
 
 * [0.1.0] — unreleased (first public alpha)
 The initial release: a usable client/server terminal editor for brave

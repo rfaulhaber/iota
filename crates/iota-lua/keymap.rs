@@ -7,7 +7,10 @@
 //!
 //! - **Rust owns the cross-keystroke machine** ([`InputRouter`]): the per-view
 //!   pending token sequence, the accumulated count, and the timeout deadline.
-//!   These outlive a single key, so they live here beside the [`Dispatcher`].
+//!   These outlive a single key, so they live here beside the [`Dispatcher`] —
+//!   in the VM's app data ([`RouterState`]), where the read-only
+//!   `iota.keymap.pending` accessor can see them (docs/keybinding_packages.org
+//!   K-4).
 //! - **Lua owns the trie walk** (`iota.keymap.walk`): given the candidate maps
 //!   (the active state's keymap, then the base map) and the pending tokens, it
 //!   reports *facts* — is there a complete binding here (`run`), is there a
@@ -78,6 +81,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // `word_scan` arm owns the job — so it too installs unconditionally.
     crate::word_jobs::install(lua)?;
     lua.load(CORE_KEYMAP).exec()?;
+    // The per-view pending map and its read-only Lua accessor (K-4): after
+    // CORE_KEYMAP created `iota.keymap`, before anything can feed a key.
+    install_router_state(lua)?;
     // The hook bus is a neutral tool with no keymap dependency; it only needs
     // the `iota` global (and `iota.message` for error isolation, from
     // ui::install). Load it before BASE, whose `edit` command fires `buffer-open`.
@@ -111,6 +117,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // mode framework (CORE_MODE), the search config (CORE_SEARCH), and the
     // window tree (CORE_WINDOW) above.
     lua.load(CORE_PROJECT).exec()?;
+    // Explainable keys and the registry browsers (docs/keybinding_packages.org
+    // §3): over the results session (CORE_PROJECT), the settings registry and
+    // the command registry, all loaded above.
+    lua.load(CORE_INTROSPECT).exec()?;
     lua.load(CORE_SYNTAX).exec()?;
     // Completion policy (docs/completion.org): the source registry, session
     // verbs, the completion-category keymap layer, and the buffer-word
@@ -199,6 +209,23 @@ impl Pending {
     }
 }
 
+/// Every view's pending input, kept in the Lua VM's app data (K-4) so the
+/// read-only `iota.keymap.pending` accessor can see the same map the router
+/// writes. The router borrows it only in short scopes that call no Lua — never
+/// across the trie walk, a dispatch, or a state hook — because app data is a
+/// per-type `RefCell`: a Lua function reading the map while the router held a
+/// mutable borrow would panic. Every method below reads what it needs under
+/// one borrow, drops it, then calls Lua.
+#[derive(Default)]
+pub struct RouterState {
+    pending: HashMap<ViewId, Pending>,
+}
+
+fn router_state(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, RouterState>> {
+    lua.app_data_mut::<RouterState>()
+        .ok_or_else(|| mlua::Error::external("router state not installed"))
+}
+
 /// Multiply the counts on either side of a register prefix (§9.4). Absent
 /// factors are 1, but if *both* are absent the result stays `None` so
 /// "no count was given" remains distinguishable from an explicit `1`.
@@ -209,10 +236,10 @@ fn combine_counts(before: Option<u32>, after: Option<u32>) -> Option<u32> {
     }
 }
 
-/// The cross-keystroke input state machine: owns each view's pending sequence
-/// and drives resolution through the Lua trie walk and the [`Dispatcher`].
+/// The cross-keystroke input state machine: drives resolution of each view's
+/// pending sequence (in [`RouterState`]) through the Lua trie walk and the
+/// [`Dispatcher`]. The router itself holds only policy (the timeout window).
 pub struct InputRouter {
-    pending: HashMap<ViewId, Pending>,
     timeout: Duration,
 }
 
@@ -231,7 +258,6 @@ impl InputRouter {
     /// one).
     pub fn with_timeout_ms(ms: u64) -> Self {
         Self {
-            pending: HashMap::new(),
             timeout: Duration::from_millis(ms),
         }
     }
@@ -257,16 +283,22 @@ impl InputRouter {
         // dispatch that binding, carrying any accumulated count (`3rx`). A
         // special multi-char token (`<esc>`, …) aborts. Checked first, so the
         // argument key is taken literally — even `"` or a digit.
-        let captured = self.pending.get_mut(&view).and_then(|pending| {
-            pending.awaiting_arg.take().map(|run| {
-                (
-                    run,
-                    combine_counts(pending.count_before_register, pending.count),
-                )
-            })
-        });
+        let captured = {
+            let mut router = router_state(lua)?;
+            let taken = router.pending.get_mut(&view).and_then(|pending| {
+                pending.awaiting_arg.take().map(|run| {
+                    (
+                        run,
+                        combine_counts(pending.count_before_register, pending.count),
+                    )
+                })
+            });
+            if taken.is_some() {
+                router.pending.remove(&view);
+            }
+            taken
+        };
         if let Some((run, count)) = captured {
-            self.pending.remove(&view);
             if token.chars().count() == 1 {
                 let ctx = build_context(lua, client, view, Some(token), text, count, None, &[])?;
                 ctx.set("arg", token)?;
@@ -281,7 +313,8 @@ impl InputRouter {
         // register names (`"2p`). A special key while awaiting aborts the whole
         // pending state (vim's `"<esc>`).
         if register_rule_is_prefix(lua, &state)? {
-            let pending = self.pending.entry(view).or_default();
+            let mut router = router_state(lua)?;
+            let pending = router.pending.entry(view).or_default();
             if pending.awaiting_register {
                 pending.awaiting_register = false;
                 if token.chars().count() == 1 {
@@ -290,7 +323,7 @@ impl InputRouter {
                     // after it (§9.4): stash it and let later digits start fresh.
                     pending.count_before_register = pending.count.take();
                 } else {
-                    self.pending.remove(&view);
+                    router.pending.remove(&view);
                 }
                 return Ok(());
             }
@@ -304,7 +337,8 @@ impl InputRouter {
         // than resolving. `0` is a count digit only after a non-zero digit;
         // otherwise it is an ordinary key (e.g. line-start). §6.
         if count_rule_is_prefix(lua, &state)? {
-            let pending = self.pending.entry(view).or_default();
+            let mut router = router_state(lua)?;
+            let pending = router.pending.entry(view).or_default();
             if pending.tokens.is_empty()
                 && let Some(digit) = count_digit(token)
                 && (digit != 0 || pending.count.is_some())
@@ -316,7 +350,8 @@ impl InputRouter {
         }
 
         let (tokens, count, register) = {
-            let pending = self.pending.entry(view).or_default();
+            let mut router = router_state(lua)?;
+            let pending = router.pending.entry(view).or_default();
             pending.tokens.push(token.to_owned());
             pending.texts.push(text.map(str::to_owned));
             (
@@ -346,7 +381,8 @@ impl InputRouter {
             // acting client (G3-2) so the timeout dispatch carries it.
             let deadline =
                 state_timeout(lua, &state, self.timeout)?.map(|window| Instant::now() + window);
-            let pending = self.pending.entry(view).or_default();
+            let mut router = router_state(lua)?;
+            let pending = router.pending.entry(view).or_default();
             pending.deadline = deadline;
             pending.client = client;
             Ok(())
@@ -355,7 +391,8 @@ impl InputRouter {
                 // The binding wants one more key as its argument (§6.1): park it
                 // and wait, keeping count/register for the captured command. The
                 // resolved tokens are consumed, so drop them (and any deadline).
-                if let Some(pending) = self.pending.get_mut(&view) {
+                let mut router = router_state(lua)?;
+                if let Some(pending) = router.pending.get_mut(&view) {
                     pending.tokens.clear();
                     pending.texts.clear();
                     pending.deadline = None;
@@ -363,12 +400,14 @@ impl InputRouter {
                 }
                 return Ok(());
             }
+            // The entry outlives the dispatch on purpose: a command may read
+            // the sequence that invoked it through `iota.keymap.pending`.
             self.dispatch_and_fire(lua, dispatcher, client, run, Value::Table(ctx))?;
-            self.pending.remove(&view);
+            router_state(lua)?.pending.remove(&view);
             Ok(())
         } else {
             self.flush_to_fallback(lua, dispatcher, client, view, outcome.fallback.as_ref())?;
-            self.pending.remove(&view);
+            router_state(lua)?.pending.remove(&view);
             Ok(())
         }
     }
@@ -384,7 +423,7 @@ impl InputRouter {
         view: ViewId,
         text: &str,
     ) -> mlua::Result<()> {
-        self.pending.remove(&view);
+        router_state(lua)?.pending.remove(&view);
         let ctx = build_context(lua, client, view, None, Some(text), None, None, &[])?;
         let commit = keymap_fn(lua, "commit_text")?;
         self.dispatch_and_fire(lua, dispatcher, client, commit, Value::Table(ctx))?;
@@ -469,8 +508,9 @@ impl InputRouter {
 
     /// The earliest armed timeout deadline across all views, if any. The server
     /// passes this to `recv_deadline` so the loop wakes to service it.
-    pub fn next_deadline(&self) -> Option<Instant> {
-        self.pending.values().filter_map(|p| p.deadline).min()
+    pub fn next_deadline(&self, lua: &Lua) -> Option<Instant> {
+        lua.app_data_ref::<RouterState>()
+            .and_then(|router| router.pending.values().filter_map(|p| p.deadline).min())
     }
 
     /// Fire the single earliest-due pending sequence as of `now`, returning the
@@ -484,12 +524,15 @@ impl InputRouter {
         dispatcher: &mut Dispatcher,
         now: Instant,
     ) -> mlua::Result<Option<u64>> {
-        let next = self
-            .pending
-            .iter()
-            .filter(|(_, p)| p.deadline.is_some_and(|d| d <= now))
-            .min_by_key(|(_, p)| p.deadline)
-            .map(|(&view, p)| (view, p.client));
+        let next = {
+            let router = router_state(lua)?;
+            router
+                .pending
+                .iter()
+                .filter(|(_, p)| p.deadline.is_some_and(|d| d <= now))
+                .min_by_key(|(_, p)| p.deadline)
+                .map(|(&view, p)| (view, p.client))
+        };
         let Some((view, client)) = next else {
             return Ok(None);
         };
@@ -506,15 +549,22 @@ impl InputRouter {
         dispatcher: &mut Dispatcher,
         view: ViewId,
     ) -> mlua::Result<()> {
-        let Some(pending) = self.pending.get(&view) else {
+        let snapshot = {
+            let router = router_state(lua)?;
+            router.pending.get(&view).map(|pending| {
+                (
+                    pending.tokens.clone(),
+                    combine_counts(pending.count_before_register, pending.count),
+                    pending.register.clone(),
+                    pending.client,
+                    pending.texts.last().cloned().flatten(),
+                )
+            })
+        };
+        let Some((tokens, count, register, client, last_text)) = snapshot else {
             return Ok(());
         };
-        let tokens = pending.tokens.clone();
-        let count = combine_counts(pending.count_before_register, pending.count);
-        let register = pending.register.clone();
-        let client = pending.client;
         let last_token = tokens.last().cloned();
-        let last_text = pending.texts.last().cloned().flatten();
 
         let ctx = build_context(
             lua,
@@ -532,7 +582,7 @@ impl InputRouter {
         } else {
             self.flush_to_fallback(lua, dispatcher, client, view, outcome.fallback.as_ref())?;
         }
-        self.pending.remove(&view);
+        router_state(lua)?.pending.remove(&view);
         Ok(())
     }
 
@@ -550,14 +600,17 @@ impl InputRouter {
         let Some(fallback) = fallback else {
             return Ok(());
         };
-        let buffered: Vec<(String, Option<String>)> = match self.pending.get(&view) {
-            Some(pending) => pending
-                .tokens
-                .iter()
-                .cloned()
-                .zip(pending.texts.iter().cloned())
-                .collect(),
-            None => return Ok(()),
+        let buffered: Vec<(String, Option<String>)> = {
+            let router = router_state(lua)?;
+            match router.pending.get(&view) {
+                Some(pending) => pending
+                    .tokens
+                    .iter()
+                    .cloned()
+                    .zip(pending.texts.iter().cloned())
+                    .collect(),
+                None => return Ok(()),
+            }
         };
         for (token, text) in buffered {
             let ctx = build_context(
@@ -574,13 +627,58 @@ impl InputRouter {
         }
         Ok(())
     }
+}
 
-    // ── Test / introspection accessors ────────────────────────────────
+// ── Introspection ─────────────────────────────────────────────────
 
-    /// Whether `view` has a non-empty pending sequence or count.
-    pub fn has_pending(&self, view: ViewId) -> bool {
-        self.pending.get(&view).is_some_and(|p| !p.is_idle())
-    }
+/// Whether `view` has a non-empty pending sequence, count, register, or
+/// capture — the test hook, beside its `word_jobs`/`search_jobs` siblings.
+pub fn has_pending(lua: &Lua, view: ViewId) -> bool {
+    lua.app_data_ref::<RouterState>()
+        .is_some_and(|router| router.pending.get(&view).is_some_and(|p| !p.is_idle()))
+}
+
+/// Install [`RouterState`] and the raw accessor behind `iota.keymap.pending`
+/// (K-4): `nil` when the view is idle, else `{ tokens, count?, register?,
+/// awaiting? }` with `awaiting` one of `"register"` / `"arg"`. Reads through
+/// `try_app_data_ref`, so a call that somehow overlaps a router borrow yields
+/// `nil` instead of a panic.
+fn install_router_state(lua: &Lua) -> mlua::Result<()> {
+    lua.set_app_data(RouterState::default());
+    let keymap: Table = lua.globals().get::<Table>("iota")?.get("keymap")?;
+    keymap.set(
+        "__pending",
+        lua.create_function(|lua, view: mlua::UserDataRef<ViewHandle>| {
+            let Ok(Some(router)) = lua.try_app_data_ref::<RouterState>() else {
+                return Ok(Value::Nil);
+            };
+            let Some(pending) = router.pending.get(&view.view_id()) else {
+                return Ok(Value::Nil);
+            };
+            if pending.is_idle() {
+                return Ok(Value::Nil);
+            }
+            let out = lua.create_table()?;
+            let tokens = lua.create_table()?;
+            for (i, token) in pending.tokens.iter().enumerate() {
+                tokens.set(i + 1, token.as_str())?;
+            }
+            out.set("tokens", tokens)?;
+            if let Some(count) = combine_counts(pending.count_before_register, pending.count) {
+                out.set("count", count)?;
+            }
+            if let Some(register) = &pending.register {
+                out.set("register", register.as_str())?;
+            }
+            if pending.awaiting_register {
+                out.set("awaiting", "register")?;
+            } else if pending.awaiting_arg.is_some() {
+                out.set("awaiting", "arg")?;
+            }
+            Ok(Value::Table(out))
+        })?,
+    )?;
+    Ok(())
 }
 
 /// The outcome of a Lua trie walk: the resolved complete binding at the current
@@ -769,6 +867,7 @@ const CORE_HISTORY: &str = include_str!("../../runtime/core/history.lua");
 const CORE_SEARCH: &str = include_str!("../../runtime/core/search.lua");
 const CORE_WINDOW: &str = include_str!("../../runtime/core/window.lua");
 const CORE_PROJECT: &str = include_str!("../../runtime/core/project.lua");
+const CORE_INTROSPECT: &str = include_str!("../../runtime/core/introspect.lua");
 const CORE_SYNTAX: &str = include_str!("../../runtime/core/syntax.lua");
 const CORE_COMPLETION: &str = include_str!("../../runtime/core/completion.lua");
 const CORE_LSP: &str = include_str!("../../runtime/core/lsp.lua");
@@ -924,7 +1023,7 @@ mod tests {
         key(&mut r, &rt, &mut d, v, "a");
         key(&mut r, &rt, &mut d, v, "b");
         assert_eq!(view_text(&rt, v), "ab");
-        assert!(!r.has_pending(v));
+        assert!(!has_pending(rt.lua(), v));
     }
 
     #[tokio::test]
@@ -1286,9 +1385,9 @@ mod tests {
         key(&mut r, &rt, &mut d, v, "0"); // line start (0 is not a count here)
         // 3l → right three times.
         key(&mut r, &rt, &mut d, v, "3");
-        assert!(r.has_pending(v)); // count accumulating
+        assert!(has_pending(rt.lua(), v)); // count accumulating
         key(&mut r, &rt, &mut d, v, "l");
-        assert!(!r.has_pending(v));
+        assert!(!has_pending(rt.lua(), v));
 
         // Verify the caret landed at column 3 by inserting a marker there.
         set_state(&rt, v, "insert");
@@ -1324,15 +1423,15 @@ mod tests {
         );
         set_state(&rt, v, "nav");
         key(&mut r, &rt, &mut d, v, "g");
-        assert!(r.has_pending(v));
-        let deadline = r.next_deadline().unwrap();
+        assert!(has_pending(rt.lua(), v));
+        let deadline = r.next_deadline(rt.lua()).unwrap();
 
         // Fire the timeout: `g` alone resolves to nothing (flush to no-op).
         let fired = r
             .fire_next_due(rt.lua(), &mut d, deadline + Duration::from_millis(1))
             .unwrap();
         assert!(fired.is_some());
-        assert!(!r.has_pending(v));
+        assert!(!has_pending(rt.lua(), v));
         assert!(rt.eval::<Option<String>>("FIRED").unwrap().is_none());
     }
 
@@ -1351,16 +1450,16 @@ mod tests {
         set_state(&rt, v, "emacsish");
         r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "C-x", None)
             .unwrap();
-        assert!(r.has_pending(v));
+        assert!(has_pending(rt.lua(), v));
         assert!(
-            r.next_deadline().is_none(),
+            r.next_deadline(rt.lua()).is_none(),
             "disabled timeout should not arm"
         );
         // The sequence still completes on the next key.
         r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "C-s", None)
             .unwrap();
         assert!(rt.eval::<bool>("SAVED").unwrap());
-        assert!(!r.has_pending(v));
+        assert!(!has_pending(rt.lua(), v));
     }
 
     #[tokio::test]
@@ -1381,11 +1480,11 @@ mod tests {
         );
         set_state(&rt, v, "op");
         key(&mut r, &rt, &mut d, v, "d");
-        let deadline = r.next_deadline().unwrap();
+        let deadline = r.next_deadline(rt.lua()).unwrap();
         r.fire_next_due(rt.lua(), &mut d, deadline + Duration::from_millis(1))
             .unwrap();
         assert_eq!(rt.eval::<String>("FIRED").unwrap(), "d");
-        assert!(!r.has_pending(v));
+        assert!(!has_pending(rt.lua(), v));
     }
 
     #[tokio::test]
@@ -1428,8 +1527,8 @@ mod tests {
 
         // v1 starts a `g` prefix (InputRouter pending); v2 is untouched.
         key(&mut r, &rt, &mut d, v1, "g");
-        assert!(r.has_pending(v1));
-        assert!(!r.has_pending(v2));
+        assert!(has_pending(rt.lua(), v1));
+        assert!(!has_pending(rt.lua(), v2));
     }
 
     #[tokio::test]
@@ -4478,7 +4577,7 @@ mod tests {
         key(&mut r, &rt, &mut d, v, "m"); // await the mark name
         r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
             .unwrap(); // abort
-        assert!(!r.has_pending(v));
+        assert!(!has_pending(rt.lua(), v));
         key(&mut r, &rt, &mut d, v, "x"); // a plain command, not swallowed by `m`
         assert_eq!(view_text(&rt, v), "bc");
     }
@@ -6646,10 +6745,10 @@ mod tests {
         set_state(&rt, v, "normal");
 
         key(&mut r, &rt, &mut d, v, "C-w");
-        assert!(r.has_pending(v));
+        assert!(has_pending(rt.lua(), v));
         key(&mut r, &rt, &mut d, v, "C-g");
         assert!(
-            !r.has_pending(v),
+            !has_pending(rt.lua(), v),
             "the failed continuation must abort the chord"
         );
         let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
@@ -6684,7 +6783,7 @@ mod tests {
         );
         set_state(&rt, v, "navc");
         r.feed_key(rt.lua(), &mut d, 42, v, "g", None).unwrap();
-        let deadline = r.next_deadline().unwrap();
+        let deadline = r.next_deadline(rt.lua()).unwrap();
         assert_eq!(
             r.fire_next_due(rt.lua(), &mut d, deadline + Duration::from_millis(1))
                 .unwrap(),
@@ -6728,14 +6827,14 @@ mod tests {
         );
 
         // Both are due; each call fires exactly one, earliest deadline first.
-        let now = r.next_deadline().unwrap() + Duration::from_millis(50);
+        let now = r.next_deadline(rt.lua()).unwrap() + Duration::from_millis(50);
         assert_eq!(
             r.fire_next_due(rt.lua(), &mut d, now).unwrap(),
             Some(1),
             "the earlier-armed view fires first, under its own client"
         );
         assert_eq!(
-            u8::from(r.has_pending(v1)) + u8::from(r.has_pending(v2)),
+            u8::from(has_pending(rt.lua(), v1)) + u8::from(has_pending(rt.lua(), v2)),
             1,
             "exactly one pending fired"
         );
@@ -6853,5 +6952,432 @@ mod tests {
         assert_eq!(view_text(&rt, v), "ab");
         assert!(undo(&rt, v));
         assert_eq!(view_text(&rt, v), "");
+    }
+
+    // ── Slice KS-1: explainable keys (docs/keybinding_packages.org §3) ──
+
+    /// The results window after a browser or `describe-key` fills it (the
+    /// split focuses the new window): its view, the window count, and its
+    /// text. One drain of the layout queue, so call it once per fill.
+    fn results_window(rt: &LuaRuntime) -> (ViewId, usize, String) {
+        let (_, focused, windows) = last_layout(rt);
+        let text = view_text(rt, focused);
+        (focused, windows.len(), text)
+    }
+
+    /// K-4: `iota.keymap.pending` is nil when the view is idle and reports the
+    /// count, the register selection (and its awaiting phase) and the pending
+    /// tokens mid-sequence, then goes back to nil once the sequence resolves.
+    #[tokio::test]
+    async fn pending_accessor_is_nil_when_idle_and_tracks_count_register_and_tokens() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        rt.exec(r#"iota.command.define("probe", function(ctx) _G.pv = ctx.view end)"#)
+            .unwrap();
+        cmd(&mut r, &rt, &mut d, v, "probe", &[]);
+        assert!(
+            rt.eval::<bool>("return iota.keymap.pending(pv) == nil")
+                .unwrap()
+        );
+        key(&mut r, &rt, &mut d, v, "3");
+        assert_eq!(
+            rt.eval::<i64>("return iota.keymap.pending(pv).count")
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            rt.eval::<i64>("return #iota.keymap.pending(pv).tokens")
+                .unwrap(),
+            0
+        );
+        key(&mut r, &rt, &mut d, v, "\"");
+        assert_eq!(
+            rt.eval::<String>("return iota.keymap.pending(pv).awaiting")
+                .unwrap(),
+            "register"
+        );
+        key(&mut r, &rt, &mut d, v, "a");
+        assert_eq!(
+            rt.eval::<String>("return iota.keymap.pending(pv).register")
+                .unwrap(),
+            "a"
+        );
+        assert!(
+            rt.eval::<bool>("return iota.keymap.pending(pv).awaiting == nil")
+                .unwrap()
+        );
+        // `C-w` is a pure prefix in vim's normal map: the sequence waits.
+        key(&mut r, &rt, &mut d, v, "C-w");
+        assert_eq!(
+            rt.eval::<String>("return iota.keymap.pending(pv).tokens[1]")
+                .unwrap(),
+            "C-w"
+        );
+        assert_eq!(
+            rt.eval::<i64>("return iota.keymap.pending(pv).count")
+                .unwrap(),
+            3
+        );
+        // No binding for `C-w <esc>`: the sequence flushes and the view idles.
+        key(&mut r, &rt, &mut d, v, "<esc>");
+        assert!(
+            rt.eval::<bool>("return iota.keymap.pending(pv) == nil")
+                .unwrap()
+        );
+        assert!(!has_pending(rt.lua(), v));
+    }
+
+    /// K-4's borrow discipline: the accessor is callable from inside a
+    /// dispatched command (the router's entry outlives the dispatch, so the
+    /// command sees the sequence that invoked it) and from a state hook, with
+    /// no app-data borrow held across either.
+    #[tokio::test]
+    async fn pending_is_readable_inside_a_dispatched_command_and_a_state_hook() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        rt.exec(
+            r#"
+            iota.state.__defs.normal.keymaps["Z"] = { run = function(ctx)
+              local p = iota.keymap.pending(ctx.view)
+              _G.seen = { count = p and p.count, first = p and p.tokens[1] }
+            end }
+            iota.state.define("probe-state", {
+              on_enter = function(ctx)
+                _G.hook_ran = true
+                _G.hook_saw = iota.keymap.pending(ctx.view)
+              end,
+            })
+            iota.state.__defs.normal.keymaps["Y"] = { run = function(ctx)
+              ctx.view:set_state("probe-state")
+            end }
+            "#,
+        )
+        .unwrap();
+        key(&mut r, &rt, &mut d, v, "2");
+        key(&mut r, &rt, &mut d, v, "Z");
+        assert_eq!(rt.eval::<i64>("return seen.count").unwrap(), 2);
+        assert_eq!(rt.eval::<String>("return seen.first").unwrap(), "Z");
+        assert!(
+            !has_pending(rt.lua(), v),
+            "the entry is dropped after the dispatch"
+        );
+
+        key(&mut r, &rt, &mut d, v, "Y");
+        assert!(rt.eval::<bool>("return hook_ran == true").unwrap());
+        // The hook fires inside the same dispatch cycle, while the entry is
+        // still live: it sees the invoking token rather than nil.
+        assert_eq!(rt.eval::<String>("return hook_saw.tokens[1]").unwrap(), "Y");
+    }
+
+    /// K-2: the explain walk reports every candidate in walk order — a state
+    /// map whose `when` declines (fallthrough to base), a mode map by name and
+    /// category, a pure prefix (`more`, no winner), a capture binding — and
+    /// never evaluates a predicate the real walk would not reach.
+    #[tokio::test]
+    async fn explain_reports_fallthrough_mode_candidates_capture_and_continuation() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        rt.exec(
+            r#"
+            iota.command.define("probe-base", function() end, { desc = "Base probe" })
+            iota.keymap.base["Q"] = { run = "probe-base" }
+            iota.state.__defs.normal.keymaps["Q"] = {
+              run = function() end, when = function() return false end, desc = "Declines",
+            }
+            iota.mode.define("probe-mode", {
+              category = "ui",
+              keybindings = { ["R"] = { run = "probe-base" } },
+            })
+            iota.command.define("probe", function(ctx)
+              iota.mode.__active[ctx.buffer:id()] = { "probe-mode" }
+              _G.ctx = ctx
+            end)
+            "#,
+        )
+        .unwrap();
+        cmd(&mut r, &rt, &mut d, v, "probe", &[]);
+
+        rt.exec(r#"_G.t = iota.keymap.explain(ctx, { "Q" })"#)
+            .unwrap();
+        assert_eq!(rt.eval::<i64>("return #t.candidates").unwrap(), 3);
+        assert_eq!(rt.eval::<i64>("return t.winner").unwrap(), 3);
+        assert_eq!(rt.eval::<String>("return t.run").unwrap(), "probe-base");
+        assert!(
+            rt.eval::<bool>(
+                "return t.candidates[1].origin == 'state:normal' and t.candidates[1].when == false \
+                 and t.candidates[1].has_run and not t.candidates[1].winner \
+                 and t.candidates[1].desc == 'Declines'"
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            rt.eval::<String>("return t.candidates[2].origin").unwrap(),
+            "mode:probe-mode (ui)"
+        );
+        assert!(
+            rt.eval::<bool>("return t.candidates[3].winner and t.candidates[3].origin == 'base'")
+                .unwrap()
+        );
+
+        rt.exec(r#"_G.t = iota.keymap.explain(ctx, { "R" })"#)
+            .unwrap();
+        assert_eq!(rt.eval::<i64>("return t.winner").unwrap(), 2);
+
+        rt.exec(r#"_G.t = iota.keymap.explain(ctx, { "C-w" })"#)
+            .unwrap();
+        assert!(
+            rt.eval::<bool>("return t.winner == nil and t.more == true and t.fallback == true")
+                .unwrap()
+        );
+
+        rt.exec(r#"_G.t = iota.keymap.explain(ctx, { "m" })"#)
+            .unwrap();
+        assert!(
+            rt.eval::<bool>("return t.winner == 1 and t.capture == true")
+                .unwrap()
+        );
+
+        // A predicate below the winner is reported as skipped, not run.
+        rt.exec(
+            r#"
+            iota.state.__defs.normal.keymaps["S"] = { run = function() end }
+            _G.evaluated = false
+            iota.keymap.base["S"] = {
+              run = "probe-base", when = function() _G.evaluated = true return true end,
+            }
+            _G.t = iota.keymap.explain(ctx, { "S" })
+            "#,
+        )
+        .unwrap();
+        assert!(
+            rt.eval::<bool>(
+                "return t.winner == 1 and t.candidates[3].when == 'skipped' and evaluated == false"
+            )
+            .unwrap()
+        );
+
+        // A raising predicate is reported, never propagated.
+        rt.exec(
+            r#"
+            iota.state.__defs.normal.keymaps["U"] = {
+              run = function() end, when = function() error("boom") end,
+            }
+            _G.t = iota.keymap.explain(ctx, { "U" })
+            "#,
+        )
+        .unwrap();
+        assert!(
+            rt.eval::<bool>(
+                "return t.winner == nil and tostring(t.candidates[1].when):match('^error:') ~= nil"
+            )
+            .unwrap()
+        );
+    }
+
+    /// K-5, argument form: `describe-key C-w s` fills the results window with
+    /// the trace and echoes a one-line summary, without running the binding.
+    #[tokio::test]
+    async fn describe_key_with_arguments_fills_the_results_window() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        cmd(&mut r, &rt, &mut d, v, "describe-key", &["C-w", "s"]);
+        // One drain carries both the summary status and the results layout.
+        let effects = ui_effects(&rt);
+        let summary = effects.iter().find_map(|e| match e {
+            crate::ui::UiEffect::Status(s) if s.starts_with("C-w s →") => Some(s.clone()),
+            _ => None,
+        });
+        assert!(summary.is_some(), "no summary status line in {effects:?}");
+        let (focused, windows) = effects
+            .iter()
+            .find_map(|e| match e {
+                ui::UiEffect::Layout {
+                    focused, windows, ..
+                } => Some((*focused, windows.len())),
+                _ => None,
+            })
+            .unwrap();
+        let text = view_text(&rt, focused);
+        assert!(text.starts_with("C-w s  in state normal\n"), "{text}");
+        assert!(
+            text.contains("state:normal") && text.contains("← winner"),
+            "{text}"
+        );
+        assert!(text.contains("pending: none"), "{text}");
+        assert_eq!(
+            windows, 2,
+            "one results split, the chord itself did not run"
+        );
+        assert_ne!(focused, v);
+    }
+
+    /// K-5, interactive form: with no arguments the view enters the
+    /// `describe-key` capture state, keeps reading while the sequence is a
+    /// proper prefix, then reports and returns to the resting state — the
+    /// sequence is explained, not executed.
+    #[tokio::test]
+    async fn describe_key_interactive_reads_a_sequence_and_returns_to_the_resting_state() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        cmd(&mut r, &rt, &mut d, v, "describe-key", &[]);
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "describe-key");
+        key(&mut r, &rt, &mut d, v, "C-w");
+        assert_eq!(
+            view_state(rt.lua(), v).unwrap(),
+            "describe-key",
+            "a proper prefix keeps reading"
+        );
+        key(&mut r, &rt, &mut d, v, "s");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+        let (_, windows, text) = results_window(&rt);
+        assert!(text.starts_with("C-w s  in state normal\n"), "{text}");
+        assert!(text.contains("← winner"), "{text}");
+        assert_eq!(windows, 2, "only the results split; `C-w s` did not run");
+    }
+
+    /// The capture state is `exclusive`: a key a mode map binds (a bundled
+    /// language mode's `<tab>`) still reaches the capture fallback and is
+    /// explained against the resting state rather than dispatched.
+    #[tokio::test]
+    async fn describe_key_capture_is_not_shadowed_by_mode_or_base_maps() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        rt.exec(
+            r#"
+            iota.mode.define("probe-mode", {
+              category = "ui",
+              keybindings = { ["<tab>"] = { run = function() _G.tab_ran = true end } },
+            })
+            iota.command.define("probe", function(ctx)
+              iota.mode.__active[ctx.buffer:id()] = { "probe-mode" }
+            end)
+            "#,
+        )
+        .unwrap();
+        cmd(&mut r, &rt, &mut d, v, "probe", &[]);
+        cmd(&mut r, &rt, &mut d, v, "describe-key", &[]);
+        key(&mut r, &rt, &mut d, v, "<tab>");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+        assert!(
+            rt.eval::<bool>("return tab_ran == nil").unwrap(),
+            "the binding ran"
+        );
+        let (_, _, text) = results_window(&rt);
+        assert!(
+            text.contains("mode:probe-mode (ui)") && text.contains("← winner"),
+            "{text}"
+        );
+    }
+
+    /// §3.3: `list-commands` rows carry the K-3 descriptions, the filter is a
+    /// substring, and `<cr>` on a row runs that command in the origin view's
+    /// context rather than on the results buffer.
+    #[tokio::test]
+    async fn list_commands_rows_carry_descriptions_and_enter_runs_the_row_in_the_origin_view() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        rt.exec(
+            r#"
+            iota.command.define("probe-run", function(ctx) _G.ran_in = ctx.view:id() end,
+              { desc = "Probe row" })
+            iota.command.define("probe-origin", function(ctx) _G.origin_id = ctx.view:id() end)
+            "#,
+        )
+        .unwrap();
+        cmd(&mut r, &rt, &mut d, v, "probe-origin", &[]);
+        cmd(&mut r, &rt, &mut d, v, "list-commands", &["probe-r"]);
+        let (results, _, text) = results_window(&rt);
+        assert_eq!(text, "probe-run — Probe row\n");
+        assert_ne!(results, v);
+        key(&mut r, &rt, &mut d, results, "<cr>");
+        assert!(
+            rt.eval::<bool>("return ran_in ~= nil and ran_in == origin_id")
+                .unwrap(),
+            "the row ran, and in the origin view"
+        );
+
+        // The unfiltered list carries the core backfill.
+        cmd(&mut r, &rt, &mut d, v, "list-commands", &[]);
+        // The reused results window emits no new layout (same tree), so read
+        // the buffer directly.
+        let text = view_text(&rt, results);
+        assert!(text.contains("save — Save the buffer"), "{text}");
+        assert!(
+            text.contains("describe-key — Explain how a key sequence resolves"),
+            "{text}"
+        );
+    }
+
+    /// §3.3: `list-settings` rows show the resolved value, type, default and
+    /// doc; `<cr>` prompts (pre-filled with the current value) and sets the
+    /// answer buffer-locally on the origin buffer through `set-option`.
+    #[tokio::test]
+    async fn list_settings_enter_prompts_for_a_value_and_sets_it_on_the_origin_buffer() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        rt.exec(
+            r#"iota.settings.define({ name = "probe_width", type = "integer", default = 2, doc = "A probe" })"#,
+        )
+        .unwrap();
+        cmd(&mut r, &rt, &mut d, v, "list-settings", &["probe_w"]);
+        let (results, _, text) = results_window(&rt);
+        assert_eq!(text, "probe_width = 2 (integer, default 2) — A probe\n");
+        key(&mut r, &rt, &mut d, results, "<cr>");
+        let id = client_requests(&rt)
+            .iter()
+            .find_map(|e| match e {
+                crate::client_request::ClientRequestEffect::Prompt {
+                    message,
+                    default,
+                    command,
+                } if message.starts_with("Set probe_width") => {
+                    assert_eq!(default.as_deref(), Some("2"));
+                    Some(*command)
+                }
+                _ => None,
+            })
+            .unwrap();
+        d.resolve(id, Some("7".to_owned()));
+        d.pump(rt.lua()).unwrap();
+        rt.exec(
+            r#"iota.command.define("probe-get", function(ctx)
+                 _G.got = iota.settings.get("probe_width", { buffer = ctx.buffer })
+               end)"#,
+        )
+        .unwrap();
+        cmd(&mut r, &rt, &mut d, v, "probe-get", &[]);
+        assert_eq!(rt.eval::<i64>("return got").unwrap(), 7);
+    }
+
+    /// K-3: descriptions live beside the registry — `__defs` values stay bare
+    /// callables (vim's ex aliases still copy them), `describe`/`names` expose
+    /// the metadata, and redefining a command drops a stale description.
+    #[tokio::test]
+    async fn command_desc_lives_beside_the_registry_and_follows_redefinition() {
+        let (rt, _d, _r, _v) = setup();
+        rt.exec(
+            r#"
+            iota.command.define("probe", function() end, { desc = "First" })
+            _G.callable = type(iota.command.__defs.probe) == "function"
+            _G.first = iota.command.describe("probe").desc
+            iota.command.define("probe", function() end)
+            _G.second = iota.command.describe("probe")
+            _G.listed = false
+            for _, n in ipairs(iota.command.names()) do if n == "probe" then _G.listed = true end end
+            _G.sorted = iota.command.names()[1] <= iota.command.names()[2]
+            "#,
+        )
+        .unwrap();
+        assert!(rt.eval::<bool>("return callable").unwrap());
+        assert_eq!(rt.eval::<String>("return first").unwrap(), "First");
+        assert!(rt.eval::<bool>("return second == nil").unwrap());
+        assert!(rt.eval::<bool>("return listed and sorted").unwrap());
+        let err = rt
+            .exec(r#"iota.command.define("bad", function() end, "not a table")"#)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("command options must be a table"),
+            "{err}"
+        );
     }
 }

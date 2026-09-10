@@ -45,13 +45,13 @@ iota.command.define("save", function(ctx)
       path = ctx.buffer:file_path(),
     })
   end
-end)
+end, { desc = "Save the buffer, prompting for a path if needed" })
 
 -- Session lifecycle (P4-19). `quit` leaves this client (the server shuts its
 -- session down); `shutdown` stops the whole server. Both enqueue a session
 -- effect the server turns into flow control after the command runs.
-iota.command.define("quit", function() iota.quit() end)
-iota.command.define("shutdown", function() iota.shutdown() end)
+iota.command.define("quit", function() iota.quit() end, { desc = "Close this client, ending its session" })
+iota.command.define("shutdown", function() iota.shutdown() end, { desc = "Stop the whole server" })
 
 -- Load a file into the current view, replacing its content. On success the
 -- caret returns to the top (like every editor's open); a failure (missing file,
@@ -86,7 +86,7 @@ iota.command.define("edit", function(ctx)
   -- The seam modes hang activation off (E-2): a real file was loaded, so its
   -- type can now be detected and its language attached.
   iota.hook.run("buffer-open", { view = ctx.view, buffer = ctx.buffer, path = path })
-end)
+end, { desc = "Open a file into the current view: edit <path>" })
 
 -- Auto-indents when a language is attached; a plain newline otherwise
 -- (docs/treesitter.org §8, IN-6) — still paradigm-neutral either way.
