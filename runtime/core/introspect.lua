@@ -206,7 +206,7 @@ end
 iota.command.define("list-commands", function(ctx)
   local filter = ctx.args and ctx.args[1]
   local lines = {}
-  for _, name in ipairs(iota.command.names()) do
+  for _, name in ipairs(iota.command.definitions()) do
     if matches(name, filter) then
       local meta = iota.command.describe(name)
       lines[#lines + 1] = meta and meta.desc and (name .. " — " .. meta.desc) or name

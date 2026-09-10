@@ -255,7 +255,7 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
   =view:id()= should subscribe (=runtime/core/commandline.lua= does).
 - =iota.command.define(name, fn, opts)= accepts an optional third
   argument, ={ desc = "…" }=; =iota.command.describe(name)= returns
-  ={ desc }= or =nil= and =iota.command.names()= the sorted registry.
+  ={ desc }= or =nil= and =iota.command.definitions()= the sorted registry.
   =iota.command.__defs= keeps its shape (bare functions).
 - =iota.keymap.explain(ctx, tokens)= is the trace-producing twin of
   =walk=; =iota.keymap.pending(view)= reads the router's live pending

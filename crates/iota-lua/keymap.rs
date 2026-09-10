@@ -371,7 +371,15 @@ impl InputRouter {
             register.as_deref(),
             &[],
         )?;
-        let outcome = walk(lua, &ctx, &tokens)?;
+        // A walk that raised (a `when` predicate erroring) must not leave the
+        // sequence pending: every later key would re-walk and re-raise.
+        let outcome = match walk(lua, &ctx, &tokens) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                router_state(lua)?.pending.remove(&view);
+                return Err(err);
+            }
+        };
 
         if outcome.more {
             // Incomplete prefix: keep waiting. Arm the timeout so a complete
@@ -401,14 +409,16 @@ impl InputRouter {
                 return Ok(());
             }
             // The entry outlives the dispatch on purpose: a command may read
-            // the sequence that invoked it through `iota.keymap.pending`.
-            self.dispatch_and_fire(lua, dispatcher, client, run, Value::Table(ctx))?;
+            // the sequence that invoked it through `iota.keymap.pending`. It is
+            // dropped whether or not the dispatch raised.
+            let result = self.dispatch_and_fire(lua, dispatcher, client, run, Value::Table(ctx));
             router_state(lua)?.pending.remove(&view);
-            Ok(())
+            result
         } else {
-            self.flush_to_fallback(lua, dispatcher, client, view, outcome.fallback.as_ref())?;
+            let result =
+                self.flush_to_fallback(lua, dispatcher, client, view, outcome.fallback.as_ref());
             router_state(lua)?.pending.remove(&view);
-            Ok(())
+            result
         }
     }
 
@@ -576,14 +586,18 @@ impl InputRouter {
             register.as_deref(),
             &[],
         )?;
-        let outcome = walk(lua, &ctx, &tokens)?;
-        if let Some(run) = outcome.run {
-            self.dispatch_and_fire(lua, dispatcher, client, run, Value::Table(ctx))?;
-        } else {
-            self.flush_to_fallback(lua, dispatcher, client, view, outcome.fallback.as_ref())?;
-        }
+        // Drop the entry however the re-walk and the dispatch end: a raise
+        // here would otherwise leave a past-due deadline armed, and the loop
+        // would wake to re-fire it until the next C-g.
+        let result = walk(lua, &ctx, &tokens).and_then(|outcome| {
+            if let Some(run) = outcome.run {
+                self.dispatch_and_fire(lua, dispatcher, client, run, Value::Table(ctx))
+            } else {
+                self.flush_to_fallback(lua, dispatcher, client, view, outcome.fallback.as_ref())
+            }
+        });
         router_state(lua)?.pending.remove(&view);
-        Ok(())
+        result
     }
 
     /// Replay each buffered token through the state fallback (self-insert in the
@@ -633,7 +647,8 @@ impl InputRouter {
 
 /// Whether `view` has a non-empty pending sequence, count, register, or
 /// capture — the test hook, beside its `word_jobs`/`search_jobs` siblings.
-pub fn has_pending(lua: &Lua, view: ViewId) -> bool {
+#[cfg(test)]
+pub(crate) fn has_pending(lua: &Lua, view: ViewId) -> bool {
     lua.app_data_ref::<RouterState>()
         .is_some_and(|router| router.pending.get(&view).is_some_and(|p| !p.is_idle()))
 }
@@ -7363,8 +7378,8 @@ mod tests {
             iota.command.define("probe", function() end)
             _G.second = iota.command.describe("probe")
             _G.listed = false
-            for _, n in ipairs(iota.command.names()) do if n == "probe" then _G.listed = true end end
-            _G.sorted = iota.command.names()[1] <= iota.command.names()[2]
+            for _, n in ipairs(iota.command.definitions()) do if n == "probe" then _G.listed = true end end
+            _G.sorted = iota.command.definitions()[1] <= iota.command.definitions()[2]
             "#,
         )
         .unwrap();
@@ -7378,6 +7393,60 @@ mod tests {
         assert!(
             err.to_string().contains("command options must be a table"),
             "{err}"
+        );
+    }
+
+    /// A `when` predicate that raises must not wedge the view: the sequence is
+    /// dropped (the next key resolves normally) and, on the timeout re-walk, so
+    /// is the armed deadline — otherwise the loop would re-fire it forever.
+    #[tokio::test]
+    async fn a_raising_when_predicate_does_not_leave_the_sequence_pending() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        rt.exec(
+            r#"
+            iota.state.__defs.normal.keymaps["W"] = {
+              run = function() end, when = function() error("boom") end,
+            }
+            _G.calls = 0
+            iota.state.__defs.normal.keymaps["g"]["Q"] = { run = function() end }
+            iota.state.__defs.normal.keymaps["g"].run = function() end
+            iota.state.__defs.normal.keymaps["g"].when = function()
+              _G.calls = _G.calls + 1
+              if _G.calls > 1 then error("boom") end
+              return true
+            end
+            "#,
+        )
+        .unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abc")
+            .unwrap();
+        set_state(&rt, v, "normal");
+
+        assert!(
+            r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "W", Some("W"))
+                .is_err()
+        );
+        assert!(
+            !has_pending(rt.lua(), v),
+            "the raising walk left the sequence pending"
+        );
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "x");
+        assert_eq!(view_text(&rt, v), "bc", "the next keys resolve normally");
+
+        // `g` is now both a binding and a prefix: the first walk passes and
+        // arms the timeout; the re-walk on expiry raises.
+        key(&mut r, &rt, &mut d, v, "g");
+        let deadline = r.next_deadline(rt.lua()).unwrap();
+        assert!(
+            r.fire_next_due(rt.lua(), &mut d, deadline + Duration::from_millis(1))
+                .is_err()
+        );
+        assert!(!has_pending(rt.lua(), v));
+        assert!(
+            r.next_deadline(rt.lua()).is_none(),
+            "a past-due deadline survived the raise"
         );
     }
 }

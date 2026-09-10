@@ -1900,7 +1900,10 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     and base maps from claiming its keys); =results_session= gained a
     per-fill =on_select=; =list-commands= and =list-settings=. Nine
     tests, 1257 green, live in the debug client under vim and cua.
-    As-built in =docs/keybinding_packages.org= §13.
+    As-built in =docs/keybinding_packages.org= §13. Verified by one
+    independent pass: three doc claims corrected, and a pre-existing
+    defect fixed — a raising =when= predicate left the sequence
+    pending and an armed deadline re-firing.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:
@@ -2567,6 +2570,7 @@ community contributions once the Lua API is stable.
 - Vim and emacs packages (Phase 10) are independent of each other.
 - Documentation accrues continuously; Phase 12 is the editing pass.
 - Aspirational design work may start once the core stabilizes (post-alpha).
-- Item 79's three slices are independent of each other and of Phase
-  10. Phase 10's F3 slices gate the parity work rather than running
-  beside it.
+- Item 79's three slices are independent of each other; Phase 10's
+  jump list (KS-8) waits on its navigation contract, and Phase 10's
+  BETA bar requires all three. Phase 10's F3 slice gates the parity
+  work rather than running beside it.

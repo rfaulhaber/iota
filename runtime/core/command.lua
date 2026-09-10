@@ -7,8 +7,9 @@
 iota.command = iota.command or {}
 iota.command.__defs = iota.command.__defs or {}
 -- Descriptions live beside the registry, never inside it: `__defs` stays a
--- flat name → function table because the trie walk, the completion command
--- source and vim's ex aliases all read a bare callable there
+-- flat name → function table because its consumers call the stored value
+-- directly — `iota.command.run` below, the trie walk's string-run lookup,
+-- vim's ex aliases, and the Rust `command_def`/`command_function` lookups
 -- (docs/keybinding_packages.org K-3).
 iota.command.__meta = iota.command.__meta or {}   -- name → { desc }
 
@@ -31,7 +32,7 @@ function iota.command.describe(name)
   return iota.command.__meta[name]
 end
 
-function iota.command.names()
+function iota.command.definitions()
   local names = {}
   for n in pairs(iota.command.__defs) do names[#names + 1] = n end
   table.sort(names)
