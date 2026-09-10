@@ -1172,16 +1172,21 @@ mod tests {
             "the reader must see the hangup",
         );
 
-        let mut result = Ok(());
-        for _ in 0..500 {
-            result = server.send(status("after the hangup"));
-            if result.is_err() {
-                break;
-            }
-            std::thread::yield_now();
-        }
+        // The reader seeing EOF says nothing about the writer, which is
+        // blocked on an empty queue until a frame gives it something to fail
+        // on — so queue exactly one (on a fresh pair it is always admitted,
+        // so its own result proves nothing yet) and wait for the writer's
+        // report instead of spinning. That report is the only event that
+        // makes the *next* send observe the death; a fixed retry count just
+        // races the scheduler, which is what flaked under CI load.
+        let _ = server.send(status("after the hangup"));
         assert_eq!(
-            result,
+            server.drained.recv_timeout(Duration::from_secs(5)),
+            Ok(()),
+            "the writer must report the failed write",
+        );
+        assert_eq!(
+            server.send(status("again")),
             Err(Disconnected),
             "sends must fail once the peer is gone",
         );
