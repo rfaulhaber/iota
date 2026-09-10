@@ -6454,7 +6454,7 @@ mod tests {
     /// message kind) is taken after the timed region: this transport is
     /// in-process, so no protocol encoding happens on it; a socket
     /// transport would add a per-observer encode this number omits.
-    /// Results live in DESIGN §4.3. Run:
+    /// Results live in DESIGN §6.3. Run:
     /// `cargo test -p iota-server --release measure_render_observers -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -6555,7 +6555,7 @@ mod tests {
     /// keystroke that damages it, however long the line is. One client, no
     /// observers, so the round trip measured is `render_acting` alone, with
     /// no observer resync (H2) or save-path encode (H3(c), command.rs)
-    /// mixed in. Results live in DESIGN §4.3.
+    /// mixed in. Results live in DESIGN §6.3.
     /// Run: `cargo test -p iota-server --release measure_long_line -- --ignored --nocapture`
     #[test]
     #[ignore]

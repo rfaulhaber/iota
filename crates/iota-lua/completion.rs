@@ -592,6 +592,13 @@ fn session_verdict(editor: &Editor, probe: &SessionProbe) -> Verdict {
     if head < anchor_offset {
         return Verdict::Close;
     }
+    // A bracketed paste arrives as one TextInput (DESIGN §5) and can land an
+    // arbitrarily long word-char run at the head; bound it the same way
+    // `bounded_prefix_start` does rather than slicing out the whole run to
+    // find out it isn't a prefix.
+    if head - anchor_offset > PREFIX_SCAN_MAX {
+        return Verdict::Close;
+    }
     let (Ok(anchor_line), Ok(head_line)) = (
         buffer.byte_to_line(anchor_offset),
         buffer.byte_to_line(head),
@@ -962,7 +969,11 @@ fn scan_options(opts: Option<&Table>) -> mlua::Result<(usize, Option<String>, us
 /// one that exceeds it, without scanning further than that to find out. A
 /// run longer than the cap is reported as no prefix rather than truncated to
 /// a partial, possibly-misleading one; a run of exactly the cap length is
-/// still found whole.
+/// still found whole. The in-loop cap check, not a window-exhausted guard,
+/// is what enforces this: whenever the window was clamped by the `+4`
+/// padding rather than by `line_start`, it is already wide enough that an
+/// all-word run trips the cap before the loop can run out of window, so
+/// falling through to the end always means the window reached `line_start`.
 fn bounded_prefix_start(buffer: &iota_core::buffer::Buffer, head: usize) -> Option<usize> {
     let line = buffer.byte_to_line(head).ok()?;
     let line_start = buffer.line_to_byte(line).ok()?;
@@ -983,7 +994,7 @@ fn bounded_prefix_start(buffer: &iota_core::buffer::Buffer, head: usize) -> Opti
         }
         start -= c.len_utf8();
     }
-    (window_start == line_start).then_some(start)
+    Some(start)
 }
 
 fn register_bindings_table(lua: &Lua) -> mlua::Result<Table> {
@@ -1893,6 +1904,31 @@ mod tests {
         runtime
             .exec("assert(iota.completion.__prefix_start(view) == 6)")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn paste_of_an_over_cap_word_run_closes_the_session_without_a_re_slice() {
+        // A bracketed paste lands as one TextInput (DESIGN §5), so a session
+        // left open must handle the pasted run arriving whole, not char by
+        // char. Before session_verdict is bounded, an all-word run of any
+        // length re-slices anchor..head and passes `is_word_char` — the
+        // session stays open and the cost of the next sweep scales with the
+        // paste. Closing here (rather than refiltering, slowly, on a still
+        // valid word-char prefix) is the observable signature of the cap
+        // firing ahead of the slice.
+        let (runtime, _, view) = setup("hello help he");
+        runtime
+            .exec("view:apply_operator({}, { buf:len_bytes() })")
+            .unwrap();
+        runtime
+            .exec("assert(iota.completion.trigger(view))")
+            .unwrap();
+        assert!(is_active(runtime.lua(), view));
+
+        runtime.exec("view:insert(string.rep('a', 600))").unwrap();
+        sweep(runtime.lua(), None);
+        assert!(!is_active(runtime.lua(), view));
+        assert!(panel(runtime.lua(), view).is_none());
     }
 
     // ── CS-2: the auto trigger (CP-5) ────────────────────────────────
@@ -3067,13 +3103,17 @@ mod tests {
         Some(start)
     }
 
-    /// H3(b) of the P3 scaling harness (DESIGN §4.3): `__prefix_start`
-    /// with the caret at the end of one unbroken word-char run — the
-    /// minified-line shape F1 bounds — versus the same characters wrapped
-    /// at 80 columns, where every line was always short enough that the
-    /// unbounded scan cost nothing extra. Both scans are bounded by the
+    /// H3(b) of the P3 scaling harness (docs/completion.org §12):
+    /// `__prefix_start` with the caret at the end of one unbroken word-char
+    /// run — the minified-line shape F1 bounds — versus the same characters
+    /// wrapped at 80 columns, where every line was always short enough that
+    /// the unbounded scan cost nothing extra. Both scans are bounded by the
     /// line start regardless of overall buffer size, so only line *length*
-    /// moves this number. Run:
+    /// moves this number. Nanosecond resolution: the bounded scan never
+    /// reads more than `PREFIX_SCAN_MAX + 4` bytes, so on a short line its
+    /// p50 can land under a microsecond — truncating to microseconds would
+    /// make it read no faster (or, once rounding ties, slower) than the
+    /// unbounded scan it exists to beat. Run:
     /// `cargo test -p iota-lua --release measure_long_line_prefix_scan -- --ignored --nocapture`
     #[tokio::test]
     #[ignore]
@@ -3104,7 +3144,7 @@ mod tests {
 
         println!(
             "{:>15}  {:>10}  {:>14}  {:>16}",
-            "shape", "bytes", "bounded p50us", "unbounded p50us"
+            "shape", "bytes", "bounded p50ns", "unbounded p50ns"
         );
 
         for &(label, bytes, wrap) in &[
@@ -3125,7 +3165,7 @@ mod tests {
             // `LuaRuntime::exec` (which recompiles the chunk every
             // iteration) and the other through raw Rust would measure chunk
             // compilation, not the scan.
-            let mut bounded_us = Vec::new();
+            let mut bounded_ns = Vec::new();
             for _ in 0..30 {
                 let head = {
                     let lua = runtime.lua();
@@ -3139,10 +3179,10 @@ mod tests {
                 let buffer = editor.buffer(id).unwrap();
                 let t = std::time::Instant::now();
                 let _ = bounded_prefix_start(buffer, head);
-                bounded_us.push(t.elapsed().as_micros());
+                bounded_ns.push(t.elapsed().as_nanos());
             }
 
-            let mut unbounded_us = Vec::new();
+            let mut unbounded_ns = Vec::new();
             for _ in 0..30 {
                 let head = {
                     let lua = runtime.lua();
@@ -3156,14 +3196,14 @@ mod tests {
                 let buffer = editor.buffer(id).unwrap();
                 let t = std::time::Instant::now();
                 let _ = unbounded_prefix_start(buffer, head);
-                unbounded_us.push(t.elapsed().as_micros());
+                unbounded_ns.push(t.elapsed().as_nanos());
             }
 
             println!(
                 "{label:>15}  {:>10}  {:>14}  {:>16}",
                 text.len(),
-                p50(&mut bounded_us),
-                p50(&mut unbounded_us),
+                p50(&mut bounded_ns),
+                p50(&mut unbounded_ns),
             );
         }
     }

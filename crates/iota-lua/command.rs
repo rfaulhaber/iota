@@ -1872,14 +1872,18 @@ mod tests {
 
     // ── RR-5: the measure_long_line_stage_save harness, H3(c) (P3) ───────
 
-    /// H3(c) of the P3 scaling harness (DESIGN §4.3): `stage_save`'s
-    /// synchronous segment — the encode (`encoding::encode`), version
-    /// capture, and write registration. Swept against one logical line as
-    /// well as the same bytes wrapped at 80 columns, since the encode walks
-    /// the rope's line structure and a single-line shape was otherwise
-    /// unmeasured. Every iteration stages to its own path so none refuses
-    /// as already in flight, and no write is ever spawned (that only
-    /// happens through `iota.io.save`'s yield), so nothing needs draining.
+    /// H3(c) of the P3 scaling harness (docs/async-loop.org AL2-3):
+    /// `stage_save`'s synchronous segment — the encode (`encoding::encode`),
+    /// version capture, and write registration. Swept against one logical
+    /// line as well as the same bytes wrapped at 80 columns, since the
+    /// encode walks the rope's line structure and a single-line shape was
+    /// otherwise unmeasured. Every iteration stages to its own path so none
+    /// refuses as already in flight, and no write is ever spawned (that
+    /// only happens through `iota.io.save`'s yield), so nothing needs
+    /// draining. Unlike H3(b) (completion.rs), this times through
+    /// `runtime.eval`, which recompiles the chunk every iteration — a few
+    /// percent of the total at 64 KiB, negligible at 1 MiB, so it does not
+    /// skew the shape comparison the way it would a sub-microsecond one.
     /// Run:
     /// `cargo test -p iota-lua --release measure_long_line_stage_save -- --ignored --nocapture`
     #[tokio::test]
