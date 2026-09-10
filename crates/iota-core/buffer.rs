@@ -1839,7 +1839,12 @@ mod tests {
     /// damage, syntax log, undo record, remap); "remap" isolates
     /// `MarkStore::remap` alone against an equal-sized store built from
     /// `MarkStore`'s own public API, so no production seam is needed to
-    /// separate the two. Grounds the D4 offset-ordered-index question
+    /// separate the two — every mark in that parallel store sits at offset
+    /// 0 rather than the buffer's real distribution, which is sound only
+    /// because `remap`'s cost is a function of mark and change *counts*,
+    /// not positions; "total" minus a markless floor tracks "remap" at
+    /// every corner, which is the check that the substitution holds.
+    /// Grounds the D4 offset-ordered-index question
     /// (docs/divergences.org) on evidence — including that the worst
     /// corner (10 000 marks x 10 000 changes) is reachable today, not
     /// merely hypothetical: `iota-lua/diagnostics.rs`'s

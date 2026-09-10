@@ -6451,9 +6451,10 @@ mod tests {
     /// in-process channel round trip (send the keystroke, receive every
     /// session's render); that channel is a microsecond-class addition
     /// next to the render costs under measurement. The tally (bytes and
-    /// message kind) is taken after the timed region — protocol encoding
-    /// happens on the transport, never inside the render path itself, so
-    /// it must not count against it. Results live in DESIGN §4.3. Run:
+    /// message kind) is taken after the timed region: this transport is
+    /// in-process, so no protocol encoding happens on it; a socket
+    /// transport would add a per-observer encode this number omits.
+    /// Results live in DESIGN §4.3. Run:
     /// `cargo test -p iota-server --release measure_render_observers -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -6552,9 +6553,9 @@ mod tests {
     /// damaged line's whole text with no column clipping, so a single
     /// logical line materializes and re-serializes in full on every
     /// keystroke that damages it, however long the line is. One client, no
-    /// observers, so the round trip measured is `render_acting` alone —
-    /// the "before" this branch ships; a later slice moves the save-path
-    /// encode off-thread but not this one. Results live in DESIGN §4.3.
+    /// observers, so the round trip measured is `render_acting` alone, with
+    /// no observer resync (H2) or save-path encode (H3(c), command.rs)
+    /// mixed in. Results live in DESIGN §4.3.
     /// Run: `cargo test -p iota-server --release measure_long_line -- --ignored --nocapture`
     #[test]
     #[ignore]

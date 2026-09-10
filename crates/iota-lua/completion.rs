@@ -1861,8 +1861,8 @@ mod tests {
     #[tokio::test]
     async fn prefix_scan_accepts_a_run_of_exactly_the_cap_length() {
         // A run of exactly PREFIX_SCAN_MAX (512) bytes is not longer than
-        // the cap, so it must still be found whole — the boundary F1's
-        // window-based check originally missed.
+        // the cap, so it must still be found whole: the scan has to tell
+        // "exactly at cap" from "over cap" apart, not conflate the two.
         let mut text = "#".repeat(200);
         text.push_str(&"a".repeat(512));
         let (runtime, _, _view) = setup(&text);
@@ -1876,23 +1876,22 @@ mod tests {
 
     #[tokio::test]
     async fn prefix_scan_window_snaps_off_a_split_scalar() {
-        // The em dash at byte 87 spans [87, 90); the raw cutoff
-        // (head - 512 = 600 - 512 = 88) lands on its middle byte. The scan
-        // must snap forward to a boundary rather than fail to slice there,
-        // and the split character sits well outside the real prefix so the
-        // five-byte word run at the end is still found whole.
-        let mut text = "#".repeat(87);
-        text.push('\u{2014}');
-        text.push_str(&"#".repeat(505));
-        text.push_str("abcde");
-        assert_eq!(text.len(), 600);
+        // The 4-byte scalar at bytes [0, 4) is what the raw window start
+        // (head - (512 + 4) = 518 - 516 = 2) lands inside. The scan must
+        // snap forward to a boundary rather than fail to slice there, and
+        // the split character sits well outside the real prefix so the
+        // 512-byte word run at the end is still found whole.
+        let mut text = String::from("\u{1F600}");
+        text.push_str("##");
+        text.push_str(&"a".repeat(512));
+        assert_eq!(text.len(), 518);
 
         let (runtime, _, _view) = setup(&text);
         runtime
             .exec("view:apply_operator({}, { buf:len_bytes() })")
             .unwrap();
         runtime
-            .exec("assert(iota.completion.__prefix_start(view) == 595)")
+            .exec("assert(iota.completion.__prefix_start(view) == 6)")
             .unwrap();
     }
 
@@ -3048,11 +3047,11 @@ mod tests {
             .unwrap();
     }
 
-    // ── RR-5: the measure_long_line harness, H3(b) (P3) ─────────────────
+    // ── RR-5: the measure_long_line_prefix_scan harness, H3(b) (P3) ─────
 
-    /// The pre-F1 scan: unbounded back to the line start, exactly as
-    /// `__prefix_start` read before the PREFIX_SCAN_MAX window — kept here
-    /// only as the harness's "before" comparison.
+    /// The naive comparison baseline for H3(b): scans back to the line
+    /// start unconditionally, with no window and no cap, so the harness can
+    /// show what bounding the scan saves.
     fn unbounded_prefix_start(buffer: &iota_core::buffer::Buffer, head: usize) -> Option<usize> {
         let line = buffer.byte_to_line(head).ok()?;
         let line_start = buffer.line_to_byte(line).ok()?;
@@ -3072,14 +3071,14 @@ mod tests {
     /// with the caret at the end of one unbroken word-char run — the
     /// minified-line shape F1 bounds — versus the same characters wrapped
     /// at 80 columns, where every line was always short enough that the
-    /// pre-F1 scan cost nothing extra. Both scans are bounded by the line
-    /// start regardless of overall buffer size, so only line *length*
+    /// unbounded scan cost nothing extra. Both scans are bounded by the
+    /// line start regardless of overall buffer size, so only line *length*
     /// moves this number. Run:
-    /// `cargo test -p iota-lua --release measure_long_line -- --ignored --nocapture`
+    /// `cargo test -p iota-lua --release measure_long_line_prefix_scan -- --ignored --nocapture`
     #[tokio::test]
     #[ignore]
     #[allow(clippy::print_stdout)]
-    async fn measure_long_line() {
+    async fn measure_long_line_prefix_scan() {
         fn word_run(bytes: usize, wrap: Option<usize>) -> String {
             let mut out = String::with_capacity(bytes);
             let mut col = 0usize;
