@@ -4989,13 +4989,23 @@ mod tests {
         // SEARCH_SYNC_MAX (512 KiB) makes forcing an in-flight background
         // scan through the full-protocol harness above impractically slow
         // and racy; this drives `forget_view_state` directly against a
-        // `LuaRuntime`, the construction `search_jobs`'s own tests use, to
-        // prove the wiring: the seam calls `search_jobs::forget_view` before
-        // it ever runs Lua.
+        // `LuaRuntime`, the construction `search_jobs`'s own tests use.
+        // `install_next` returning `None` doesn't discriminate the wiring
+        // under test from the pre-existing lazy `Fate::Dead` path (both
+        // leave a closed view's scan uninstalled), so the assertion instead
+        // watches the doorbell: a job that ran to completion rings it, one
+        // cancelled before its match loop starts never does.
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let editor = Editor::new();
         let runtime = LuaRuntime::new(editor).unwrap();
         let scheduler = Arc::new(Scheduler::new(tokio::runtime::Handle::current()));
         search_jobs::install_with_threshold(runtime.lua(), scheduler, 8).unwrap();
+        let rang = Arc::new(AtomicBool::new(false));
+        search_jobs::set_waker(runtime.lua(), {
+            let rang = Arc::clone(&rang);
+            Arc::new(move || rang.store(true, Ordering::SeqCst))
+        });
         runtime
             .exec(r#"buf = iota.create_buffer("cat dog cat"); view = iota.open_view(buf)"#)
             .unwrap();
@@ -5014,11 +5024,13 @@ mod tests {
         }
         forget_view_state(&runtime, std::iter::once(&view_id));
 
-        // The scan's slot is gone with the view, so nothing ever lands for it.
         for _ in 0..25 {
-            assert!(search_jobs::install_next(runtime.lua()).is_none());
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+        assert!(
+            !rang.load(Ordering::SeqCst),
+            "the scan job was never cancelled: it completed and rang the doorbell"
+        );
     }
 
     #[test]

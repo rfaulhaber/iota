@@ -1194,8 +1194,8 @@ Deviations, discoveries, and named gaps:
   =__close= and consumes it in the resolve tail /after/, so discarding
   stash tokens on session end would pull the stash out from under an
   accept in flight. The engine's FIFO evictor bounds them already.
-- *Named follow-up, closed.* =search_jobs= and =project.lua='s results
-  sessions kept per-view tables of the same shape, unpruned by
+- *Named follow-up, closed.* =search_jobs= kept a per-view table and
+  =project.lua='s results sessions a per-client one, both unpruned by
   =view-closed=; RR-1 (2026-09-10) wired both into the hook, =search_jobs='s
   leg running in Rust ahead of the completion one.
 
@@ -1295,5 +1295,5 @@ Deviations, discoveries, and named gaps:
   only staleness question and it was already asked there.
 - *Named follow-ups.* The Unicode word class above; an incrementally
   maintained word index only if measurement demands it (CP-12 stands —
-  it does not yet); =search_jobs= / =project.lua='s per-view tables were
-  pruned by RR-1 (2026-09-10).
+  it does not yet); =search_jobs='s per-view table and =project.lua='s
+  per-client one were pruned by RR-1 (2026-09-10).

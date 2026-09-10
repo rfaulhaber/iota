@@ -192,7 +192,7 @@ pub(crate) fn cancel(lua: &Lua, view: ViewId) {
 }
 
 /// Release `view`'s pending scan, if any, when the view itself is destroyed
-/// (the server's `forget_view_state` seam). Same body as [`cancel`] — a
+/// (the server's `forget_view_state` seam). [`cancel`] delegates here — a
 /// destroyed view has no session left to fall back to the sync path, but the
 /// slot it might be occupying is exactly the one `cancel` clears.
 pub fn forget_view(lua: &Lua, view: ViewId) {

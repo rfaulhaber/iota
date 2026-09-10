@@ -697,6 +697,10 @@ fmt, live smoke) and reconciles this doc + the project plan.
   =*=/=#= word chars are ASCII =[%w_]= v1, like the word motions.
 - cua's F3/S-F3 ride the existing =<f3>= key tokens; the debug client
   can't synthesize F-keys, so the live smoke covered them via vim's =n=.
+- RR-1 (2026-09-10) gave the =view-closed= hook a =search.lua= subscriber:
+  a closed view's =sessions=/=rsessions= entries (this section's session,
+  and the replace-interactive state of §8.3) are dropped outright rather
+  than sitting stale until that view id is reused.
 
 *SR-4 (2026-07-13).* As designed, with one implementation trick worth
 recording: an accepted candidate is applied as a *scoped =replace_all=
