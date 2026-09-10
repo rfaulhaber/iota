@@ -740,24 +740,38 @@ iota.completion.register({
 -- Completes the path token before point via the `list_dir` io effect
 -- (docs/completion.org §6): both sites, triggered by `/` under auto or by
 -- any explicit trigger when the token is path-shaped. Directory labels get
--- a trailing `/` so accepting one tees up the next segment. Relative paths
--- resolve like `:e` does (the server's working directory); `~/` expands.
--- Dot-files hide behind `completion.path_hidden` unless the basename
--- being typed already starts with a dot.
+-- a trailing separator so accepting one tees up the next segment. Relative
+-- paths resolve like `:e` does (the server's working directory); `~/`
+-- expands. Dot-files hide behind `completion.path_hidden` unless the
+-- basename being typed already starts with a dot.
+--
+-- The separator class, the token/dirname patterns, and the trigger set are
+-- derived once at load from `package.config` (whose first character is the
+-- host's directory separator), because a Windows path token carries
+-- backslash separators and a drive-letter colon that a Unix token never
+-- does — and on Unix a backslash is an ordinary file-name character, so
+-- the Unix patterns must stay exactly as they were.
+local path_is_windows = package.config:sub(1, 1) == "\\"
+local path_sep_class = path_is_windows and "[/\\]" or "/"
+local path_token_pattern = path_is_windows and "[%w%._%-~/\\:]+$" or "[%w%._%-~/]+$"
+local path_dirname_pattern = "^(.*" .. path_sep_class .. ")"
+local path_trigger_chars = path_is_windows and { "/", "\\" } or { "/" }
+
 iota.completion.register({
   name = "path",
   priority = 3,
-  trigger_chars = { "/" },
+  trigger_chars = path_trigger_chars,
   complete = function(ctx)
-    local token = (ctx.text or ""):match("[%w%._%-~/]+$")
+    local token = (ctx.text or ""):match(path_token_pattern)
     if token == nil then return nil end
-    if not (token:find("/", 1, true) or token:match("^~")) then return nil end
-    local dirname = token:match("^(.*/)") or ""
+    if not (token:find(path_sep_class) or token:match("^~")) then return nil end
+    local dirname = token:match(path_dirname_pattern) or ""
     if dirname == "" then return nil end
     local basename = token:sub(#dirname + 1)
     local dir = dirname
-    if dir:match("^~/") then
+    if dir:match("^~" .. path_sep_class) then
       local home = os.getenv("HOME")
+      if home == nil and path_is_windows then home = os.getenv("USERPROFILE") end
       if home then dir = home .. dir:sub(2) end
     end
     local entries, err = iota.io.list_dir(dir)
@@ -769,11 +783,14 @@ iota.completion.register({
     -- basename bytes (a leading dot) ride `replace_before` so accept
     -- replaces the whole basename (the CP-9 extension, source-side).
     local extend = math.max(0, #basename - #(ctx.prefix or ""))
+    -- Mirror back whichever separator the user actually typed, so a
+    -- mixed-separator Windows token keeps its own style on accept.
+    local label_sep = dirname:match(path_sep_class .. "$") or "/"
     local out = {}
     for _, entry in ipairs(entries) do
       if show_hidden or entry.name:sub(1, 1) ~= "." then
         out[#out + 1] = {
-          label = entry.dir and (entry.name .. "/") or entry.name,
+          label = entry.dir and (entry.name .. label_sep) or entry.name,
           kind = entry.dir and "dir" or "file",
           filter_text = entry.name,
           sort_text = entry.name,
