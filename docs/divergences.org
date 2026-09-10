@@ -107,8 +107,10 @@ captures, and scroll anchors.
   a deterministic LCG fuzz over insert/delete with multibyte text asserts
   every mark stays in bounds and on a character boundary.
 - [X] Rebuild =Cursor= on marks — done in D5 (cursors are mark pairs).
-- [ ] Perf: remap is O(marks × changes); an offset-ordered index would make it
-  O(marks affected). Deferred (DESIGN §4.3) — correctness first.
+- [X] Perf: remap was O(marks × changes). Landed 2026-09-10 (RR-6): large
+  batches remap over an offset-sorted index with lazy Fenwick shifts,
+  O((marks + changes) · log² marks); 10 000 marks × 10 000 changes went
+  from ~120 ms to 1.9 ms (DESIGN §4.3).
 - [ ] Consider migrating the invariant test to =proptest= for shrinking (the
   deterministic LCG covers the invariant today without a new dependency).
 

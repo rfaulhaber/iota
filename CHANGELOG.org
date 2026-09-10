@@ -138,6 +138,68 @@ source never blocks a keystroke.
   view releases its session, panel epoch, auto-trigger rows and
   anchor mark. (Review I2.)
 
+** Fixed (2026-09-10 review residue)
+The outstanding items of =docs/code_review_2026_09_08.org= after the
+first remediation — the I2/I3 residue, the P3 measurements and the
+bounds they called for, and I4 — landed as slices RR-1 to RR-6.
+
+- The =view-closed= hook's other subscribers now match completion's: a
+  background whole-buffer search scan is cancelled the moment its view
+  closes instead of waiting for the next lazy drain (=search_jobs='s
+  =forget_view=, called from =forget_view_state= ahead of the completion
+  leg), =search.lua='s incremental and replace sessions are dropped, and
+  =project.lua='s results session is retired with its walker when the
+  results view closes; closing only the origin view clears the jump
+  target so =jump= falls back to the results window instead of indexing
+  a dead handle. (=docs/search.org= §7, §9; RR-1, review I2.)
+- A malformed LSP =TextEdit= — a missing range or =newText=, a line or
+  character that is not a non-negative integer, or an edit list that is
+  not an array — refuses the whole edit it belongs to: rename, code
+  action, formatting, and completion's eager and resolved
+  =additionalTextEdits= alike, surfaced as an =lsp: … rejected= message
+  instead of silently applying the readable remainder. Navigation keeps
+  its tolerant conversion. (=docs/lsp.org= L-9; RR-2, review I3.)
+- Project search's walker no longer does unbounded per-file work: reads
+  are chunked (64 KiB) with the cancellation probe between chunks, a
+  file over =PROJECT_FILE_BYTE_CAP= (32 MiB) is skipped and marks the
+  search =clipped= — after the binary sniff, so an oversized checked-in
+  blob is an ordinary skip — each result line is clipped to
+  =ENTRY_TEXT_CAP= (1 KiB) before it reaches Lua, and the open-buffer
+  overlay is canonicalized inside the walker's blocking task rather than
+  on the thread about to return to the keystroke loop.
+  (=docs/search.org= §9; RR-3, review P3.)
+- A save no longer materializes and encodes the whole buffer on the
+  interactive segment: =stage_save= (view and buffer handle) stages a
+  rope snapshot, and the background write job slices and encodes it
+  right before the atomic write — 470–490 µs of synchronous work per
+  save of a 1 MiB buffer moves off the keystroke path. The version-gated
+  =commit_save= contract and the one-writer-per-path refusal are
+  unchanged. (=docs/async-loop.org= AL2-3; RR-4, review P3.)
+- Completion's prefix scan is bounded: =__prefix_start= reads at most
+  =PREFIX_SCAN_MAX= (512 bytes) before the caret and reports no prefix
+  for a longer unbroken word run, and an open session closes rather than
+  re-slicing a pasted run over the cap — where a 1 MiB single-line
+  buffer cost ~2.5 ms per keystroke the scan is now ~2 µs regardless of
+  line length. (=docs/completion.org= §12; RR-5, review P3.)
+- Mark remapping over a large batch no longer costs marks × changes:
+  =MarkStore::remap= takes an offset-sorted index for large batches, so
+  a =:replace= at =MATCH_CAP= on a buffer holding a full diagnostic set
+  (two marks per diagnostic at =DIAGNOSTIC_CAP=) costs 21 ms instead of 150–180 ms — the remap itself 1.9 ms
+  instead of ~120 ms at 10 000 marks × 10 000 changes, and its
+  undo takes the same path. Exact for any batch order, pinned against
+  the per-mark walk by differential and exhaustive tests.
+  (=DESIGN.org= §4.3; RR-6, divergence D4.)
+- Four ignored release harnesses now measure the composed costs the
+  isolated caps did not — marks × changes, render fan-out per observing
+  view, and one 64 KiB / 1 MiB logical line through render, prefix
+  detection and save staging; results and the decisions they settled
+  are in =DESIGN.org= §4.3 and §6.3. (RR-5, review P3.)
+- The wire's column unit is stated as what it is: Unicode scalar counts
+  from the line start, the documented approximation of grapheme
+  columns, in =DESIGN.org= §6.3 and the protocol's doc comments, with
+  the gap inside combining and ZWJ sequences recorded in
+  =KNOWN-ISSUES.org=. No wire change. (Review I4.)
+
 ** Changed (Lua surface — additive, nothing breaks)
 - =iota.lsp.apply_edit(summary)= is now =iota.lsp.apply_edit(summary,
   ctx)=; the optional second argument lets the apply put kept buffers

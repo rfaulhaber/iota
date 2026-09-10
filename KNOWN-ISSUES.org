@@ -62,3 +62,18 @@ visible. Pinned as the intended contract (review I4, 2026-09-10): the
 field's meaning is frozen with the wire, so grapheme columns would
 arrive as a negotiated vocabulary of their own, not a reinterpretation
 — deferred until a client needs them.
+
+* TODO A damaged line reaches the client whole, however long
+
+=LineUpdate= carries the full logical line each time a keystroke damages
+it, and nothing on the render path caps that length
+(=crates/iota-server/render.rs=, =DESIGN.org= §6.3). Measured 2026-09-10
+(RR-5, =measure_long_line=): a single 1 MiB logical line — a minified
+bundle, a generated data file — costs 450–480 µs of server time per
+keystroke against 25–30 µs for the same bytes wrapped, and the client
+re-parses that line on every update; a multi-MiB line crosses the
+keystroke budget. Every other per-keystroke path is capped (=MATCH_CAP=,
+=CANDIDATE_CAP=, =DIAGNOSTIC_CAP=, =PREFIX_SCAN_MAX=). The fix is a
+column-clipped =LineUpdate=, which needs a window vocabulary the frozen
+wire does not carry yet and belongs with horizontal scrolling
+(=docs/tui.org=, still open).

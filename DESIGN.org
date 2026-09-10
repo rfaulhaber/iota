@@ -195,8 +195,24 @@ Every command invocation runs in a fresh Lua coroutine.
 A mark is a Rust-side position that the core remaps on every applied edit
 batch (bias: before/after, configurable per mark). Marks are the foundation
 for cursors, saved positions, demoted-coroutine captures, and view scroll
-anchors. Mark maintenance is O(marks affected) per batch; marks live in a
-per-buffer ordered structure to keep remapping cheap.
+anchors. Remapping folds each recorded change over each mark; for a
+small batch that fold is a plain walk, and for a large batch over many
+marks (=MarkStore::remap= estimates the two costs) it runs over marks
+sorted by current offset with the shifts kept lazy in a Fenwick tree —
+O((marks + changes) · log² marks) as long as each mark collapses at most
+once, which an apply batch and an undo replay both guarantee. The index
+computes exactly the walk's fold for any batch order (RR-6, 2026-09-10).
+
+*Measured (2026-09-10, RR-5/RR-6, =measure_marks= and
+=measure_replace_all_with_diagnostics=, release).* Single-cursor edits
+cost tens of µs at any mark count; 500 cursors with a 100-change batch
+about 1.2 ms. The compound corner the review named is reachable today —
+a =:replace= at =MATCH_CAP= on a buffer holding a full diagnostic set
+(two marks per diagnostic at =DIAGNOSTIC_CAP=) — and cost 152–178 ms
+with the walk against 19–21 ms without the marks; with the index the
+same replace costs 21.5 ms against 20.7 ms, the remap itself 1.9 ms
+rather than ~120 ms at 10 000 marks × 10 000 changes. The remaining
+~20 ms is the apply and its undo records, independent of marks.
 
 Lua surface: =buffer:create_mark(offset, bias?)= (bias ="before"=/="after"=,
 default ="before"=) returns a mark handle; =mark:position()= reads the
@@ -292,6 +308,20 @@ Neovim's UI-protocol history:
 A keystroke that inserts one character should produce a =ViewDelta= of one
 damaged line, a few hundred bytes. This is a tested invariant (golden-message
 corpus).
+
+*Measured (2026-09-10, RR-5).* Two composed costs the model leaves unbounded
+were measured with the ignored =measure_render_observers= and
+=measure_long_line= harnesses in =crates/iota-server/lib.rs= (release build,
+200 KiB buffer). Each additional view observing an edited buffer costs
+15–24 µs and one ~1 KiB =ViewSnapshot= per keystroke — the P4-10 re-sync,
+since the first render drains the buffer's damage — so seven observers add
+about 200 µs and 7.5 KB; a tick-scoped shared damage record is not justified
+until observer counts are two orders of magnitude higher. A damaged line
+goes out whole: one logical line of 1 MiB costs 450–480 µs per keystroke
+server-side against 25–30 µs for the same bytes wrapped at 80 columns —
+inside the keystroke budget, but the one per-keystroke path with no cap
+(=KNOWN-ISSUES.org=); a column-clipped =LineUpdate= is the fix, and a wire
+vocabulary question.
 
 ** 6.4 Versioning and Freeze
 =Hello= negotiates =(protocol_major, protocol_minor)=. Until the end of
