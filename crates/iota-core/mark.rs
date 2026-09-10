@@ -121,8 +121,10 @@ impl MarkStore {
             .saturating_add(changes.len().saturating_mul(log * log));
         // The walk's inner step is a couple of compares on a hot cache line;
         // the index sorts, allocates and probes a tree, so it must win by a
-        // wide margin before it is worth building.
-        if walk > indexed.saturating_mul(8) {
+        // margin before it is worth building. Measured (RR-5/RR-6): at
+        // 10 000 marks the index is already ahead at 100 changes, which this
+        // factor puts on the index side of the crossover.
+        if walk > indexed.saturating_mul(4) {
             self.remap_indexed(changes);
         } else {
             self.remap_walk(changes);
