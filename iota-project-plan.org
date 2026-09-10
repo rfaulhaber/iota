@@ -1804,6 +1804,70 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     50 ms settle assertion under a full-workspace run and passed 5/5
     whole-crate reruns including two under CPU stress — a
     load-sensitive settle window to watch, not a CI failure yet.
+79. [ ] (opened 2026-09-10): *Review avenues F1–F7 — disposition.* [/]
+    The seven feature avenues of =docs/code_review_2026_09_08.org=
+    ("Feature avenues to explore"), assessed against the code on
+    2026-09-10 — one read-only research pass per avenue, the
+    load-bearing claims re-read in the source. None is infeasible and
+    none is one slice: each cuts into pieces the current code supports
+    outright, pieces a scheduled phase already owns, and pieces that
+    need a design decision first. The later pieces are folded into the
+    Phase 10–12 paragraphs and the demand-gated list below, each tagged
+    with its avenue. Three pieces earn a slice before Phase 10 opens —
+    each closes a shipped known issue or prevents data loss, and needs
+    no decision beyond its own slice:
+    - [ ] /F2 — the navigation contract and a buffer switcher/ (Lua
+      only, ~2 slices). =iota.io.edit= reloads the target into the
+      view's /current/ buffer as one undo node (=apply_load=,
+      =crates/iota-lua/view.rs=), so the buffer shown before is not
+      kept open — every cross-file LSP jump and project-search jump
+      goes through it, and =:e= in a split flips both windows (item
+      72). The primitive exists: =iota.buffers()= (W1-5), and
+      =iota.window.restore= already resolves a path to an open buffer
+      and opens a fresh view on it. The slice: =edit= resolves to an
+      open buffer first (=:e= on the file already shown becomes a
+      switch, not a reload — a reload needs its own spelling, =:e!=);
+      a neutral =iota.window= leaf-swap helper (a new view on the
+      target buffer, the old view left to the G3-4 visibility diff,
+      which keeps a session's primary view alive; the old buffer's
+      caret kept as a buffer mark so switching back lands where it
+      left — and since =Editor::undo= restores the caret only on the
+      node's acting view, a swapped-away view's edits undo without the
+      caret jump, in scope with that bookkeeping); a buffer list
+      command plus a =buffer= source on the commandline completion
+      site (=:b <Tab>= — the F5 picker, cheap once the list exists);
+      an alternate-buffer toggle. Closes the =KNOWN-ISSUES.org=
+      "windows only four" entry (its "Phase 11" is superseded —
+      amended): kept buffers become reachable through the list, so the
+      failure tail can stop opening splits for them (=SURFACE_CAP=
+      exists as much to keep the screen from filling with splits as to
+      reach the buffers). The =keymap.rs= tests pinning reload-in-place
+      change deliberately.
+    - [ ] /F1 — save-time conflict detection/ (~1 slice, core + Lua,
+      no wire). Nothing records file identity at load (=load_buffer=,
+      =crates/iota-core/io.rs=) and nothing checks it at save, so a
+      file another program edited since it was opened is overwritten
+      silently. Record mtime + size (+ inode on Unix) at load and after
+      each successful write; the write job compares before
+      =write_atomic= and fails with a =changed_on_disk= code; the
+      =save= command prompts to overwrite and retries with =force=.
+      The watcher-driven /reload/ prompt is Phase 11 (below); this is
+      the cheap half, the one that prevents the loss.
+    - [ ] /F7 — grapheme boundaries as a motion unit/ (~1 slice, core
+      + Lua, no wire). =prev_boundary_in=/=next_boundary_in=
+      (=crates/iota-lua/view.rs=) and the =buffer.rs= pair step one
+      Unicode scalar, so backspace over a combining sequence or a ZWJ
+      emoji deletes one scalar of it and =left=/=right= stop inside
+      the glyph; no grapheme primitive exists in the workspace (no
+      direct =unicode-segmentation= dependency — the crate is already
+      in the lock via ratatui and the GUI stack). Add one in core and
+      expose a =grapheme= unit beside =char= for motions and deletes;
+      base/cua adopt it, vim keeps its own unit (a base character plus
+      its composing marks — package policy, not a core default). Ship
+      with a shared combining/ZWJ/CJK fixture set run against both
+      clients' column math (=iota-tui/width.rs=, =iota-gui/paint.rs=),
+      which have one combining-mark test between them today. Distinct
+      from the wire column unit I4 pinned — that pin stands.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:
@@ -2333,18 +2397,110 @@ Both packages built purely on core primitives (scope as v1 plan: vim
 states/operators/motions/text-objects/registers/=:= commands; emacs
 movement/kill-ring/mark/=C-x= prefix). Parity integration tests.
 *Release: BETA.*
+/Pulled in from the 2026-09-08 review's avenues (item 79):/
+- F3 — explainable keys and discovery, as the phase's /opening/
+  slices: =describe-key= (an explain variant of =iota.keymap.walk=
+  reporting the candidate maps in order, each =when= result, the
+  winner, capture and fallthrough, plus the router's live pending
+  tokens/count/register through a new read-only accessor — only the
+  =has_pending= test hook exists today); a =desc= field on
+  =iota.command.define= and on bindings (reserved in
+  =docs/keymap-state-mode.org= §12, set nowhere yet), backfilled per
+  package; command and settings browsers on the results-buffer pattern
+  (=iota.settings.describe=/=definitions= already carry
+  type/default/doc; commands carry nothing). Parity work needs the
+  trace more than users do, which is why it opens the phase rather
+  than waiting for Phase 12's help system.
+- F2 — a neutral position ring (jump list): a short addendum to
+  =docs/keymap-state-mode.org= §9.5 (named marks) first — per-view or
+  per-client scope, entries whose buffer closed, a cap — then one
+  slice; vim's =C-o=/=C-i= and emacs's mark ring are
+  package policy over it. Marks die with their buffer, which is why
+  item 79's navigation contract lands first.
+- F6 — record completion-accept text into vim's open =.=-repeat
+  session (the CS-4 gap, =runtime/vim/init.lua=; half a slice). The
+  snippet engine keeps CP-8's trigger — parity work that needs it, or
+  user demand — and gets a design doc first: a field/region
+  abstraction over point marks, Tab/S-Tab as a neutral state,
+  cancellation, the LSP snippet grammar, MC §9's still-speculative
+  multi-cursor rule.
 
 ** TODO Phase 11: Workspaces and Sessions (1-2 months)
 Workspace management UI over the already-plural settings API; switching;
 session persistence (incl. detached-view cursor snapshots); project
 detection. Un-ignore the Phase 1 two-workspace test — it must pass without
 API changes.
+/Pulled in from the 2026-09-08 review's avenues (item 79):/ one
+persistence design doc before the code — sessions, crash recovery,
+external change — since all three own the same on-disk state:
+- F2 — session reopen: =iota.window.save=/=restore= tables are already
+  plain and userdata-free (W-1); the phase adds the file, the
+  load-at-startup policy, and the detached-view cursor snapshots
+  =DESIGN.org= §3.2 names, which supersede the buffer-mark bookkeeping
+  item 79's switcher uses.
+- F1 — crash recovery (an autosave journal: format, cadence, cleanup,
+  its interaction with =lossy_load= and the undo tree) and
+  watcher-driven external-change detection (=notify= is in the
+  suggested-dependency table and in no =Cargo.toml=; a new wake source
+  per =docs/async-loop.org=; reload prompts over the file identity item
+  79's save-time check records).
+- F1 — a workspace-edit preview, last in the phase: a touched-file
+  list on the results buffer is cheap and is the deliverable; a diff
+  preview needs a diff engine core does not have, so it waits for
+  demand.
 
 ** TODO Phase 12: Documentation and Polish (2-3 months)
 Guides (getting started, configuration, mode authoring, both keybinding
 references, Lua API reference, contributor architecture overview); built-in
 searchable help, keybinding introspection, command discovery; profiling,
 memory/startup audits, dogfooding fixes. *Release: 1.0.*
+/Pulled in from the 2026-09-08 review's avenues (item 79):/
+- F5 — a generic anchored-panel API. Today =render::panel= consults
+  only =completion::panel= and the re-emit is keyed to completion's
+  epoch alone (=crates/iota-server/render.rs=, =lib.rs=), so a second
+  surface needs a producer list and a merged epoch, plus its own small
+  keymap category for selection. Signature help (a one-line echo
+  today), hover (a one-line echo plus an overflow results buffer, L-2)
+  and the code-action pick (a numbered prompt) migrate onto it. First
+  cut: one panel per view, completion wins; two at once is CP-1's named
+  wire revisit (a panel id).
+- F3 — which-key pending-prefix candidates on that panel, once =desc=
+  is backfilled (Phase 10) and =walk= can enumerate continuations.
+- F7 — tab stops: a client-local display width (=\t= counts one cell
+  in =width.rs=; the GUI has no tab code) and a Lua =expandtab=
+  setting; a server-authoritative width shares the settings-on-the-wire
+  gap with the line-number toggle (=docs/tui.org= G-4).
+- F7 — horizontal scroll and soft wrap, designed together: the
+  column-clipped =LineUpdate= that closes the long-line known issue is
+  a /new/ message (structs encode positionally, so a field on
+  =LineUpdate= would break the wire; the (2,1)→(2,2) minor bump follows
+  CP-1's precedent), and soft wrap is D5's deferred =View= state — both
+  redefine "one viewport row". The one F7 piece to pull forward on the
+  first long-line dogfood complaint: today a caret past the window
+  width is clipped, not scrolled.
+
+** Demand-gated slices (unphased)
+Named by their own design records as "when demand shows", not
+scheduled; each gets a design pass before code.
+- F4 — injection-aware structural editing (=KNOWN-ISSUES.org=
+  "Injections highlight — but only highlight", TS7-7). The forest has
+  the lookup — =Layer::node_at=/=ancestors_at= exist under
+  =#[cfg(test)]= in =crates/iota-treesitter/lib.rs= — but the public
+  =Syntax= API and the retained =SyntaxNode= handle (no layer
+  discriminant) resolve against the root tree only, and the Lua text
+  objects and =indent_at= built over them inherit that.
+  Design first (a =docs/treesitter.org= TS-8 section): handle
+  staleness when a region drops and rebuilds (TS7-4), node identity at
+  a fence delimiter, cursors in different layers (absent from the MC
+  doc), and how a fence's indent composes with its host's. Then three
+  slices in order — layered lookup, text objects, indentation
+  (selection expansion is a new command family, not an extension).
+  Grammar growth for silently-skipped fence languages (TS7-2) is
+  independent and can land any time.
+- F7 — GUI accessibility actions: =ActionRequested= is a
+  contract-sanctioned no-op (GU-13); =SetTextSelection= → the =Mouse=
+  path is the recorded mapping. GU-13 says never to front-run an AT
+  workflow, so this waits for one.
 
 * Timeline Summary
 
@@ -2376,3 +2532,6 @@ community contributions once the Lua API is stable.
 - Vim and emacs packages (Phase 10) are independent of each other.
 - Documentation accrues continuously; Phase 12 is the editing pass.
 - Aspirational design work may start once the core stabilizes (post-alpha).
+- Item 79's three slices are independent of each other and of Phase
+  10. Phase 10's F3 slices gate the parity work rather than running
+  beside it.
