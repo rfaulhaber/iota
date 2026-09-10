@@ -2018,4 +2018,97 @@ mod tests {
         assert!(runtime.eval::<bool>("EDIT_ERR == nil").unwrap());
         assert_eq!(buffer_text(&runtime), "prompted content\n");
     }
+
+    // ── RR-5: the measure_long_line_stage_save harness, H3(c) (P3) ───────
+
+    /// H3(c) of the P3 scaling harness (docs/async-loop.org AL2-3):
+    /// `stage_save`'s synchronous segment — the encode (`encoding::encode`),
+    /// version capture, and write registration. Swept against one logical
+    /// line as well as the same bytes wrapped at 80 columns, since the
+    /// encode walks the rope's line structure and a single-line shape was
+    /// otherwise unmeasured. Every iteration stages to its own path so none
+    /// refuses as already in flight, and no write is ever spawned (that
+    /// only happens through `iota.io.save`'s yield), so nothing needs
+    /// draining. Unlike H3(b) (completion.rs), this times through
+    /// `runtime.eval`, which recompiles the chunk every iteration — a few
+    /// percent of the total at 64 KiB, negligible at 1 MiB, so it does not
+    /// skew the shape comparison the way it would a sub-microsecond one.
+    /// Run:
+    /// `cargo test -p iota-lua --release measure_long_line_stage_save -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    #[allow(clippy::print_stdout)]
+    async fn measure_long_line_stage_save() {
+        fn filled(bytes: usize, wrap: Option<usize>) -> String {
+            let unit = "the quick brown fox jumps over the lazy dog and then trots home ";
+            let mut out = String::with_capacity(bytes);
+            let mut col = 0usize;
+            'fill: loop {
+                for ch in unit.chars() {
+                    if out.len() >= bytes {
+                        break 'fill;
+                    }
+                    out.push(ch);
+                    col += 1;
+                    if let Some(w) = wrap
+                        && col >= w
+                    {
+                        out.push('\n');
+                        col = 0;
+                    }
+                }
+            }
+            out
+        }
+
+        let p50 = |v: &mut Vec<u128>| {
+            v.sort_unstable();
+            v[v.len() / 2]
+        };
+
+        println!(
+            "{:>15}  {:>10}  {:>16}",
+            "shape", "bytes", "stage_save p50us"
+        );
+
+        for &(label, bytes, wrap) in &[
+            ("64KiB one-line", 64 * 1024usize, None),
+            ("64KiB wrapped", 64 * 1024, Some(80usize)),
+            ("1MiB one-line", 1024 * 1024, None),
+            ("1MiB wrapped", 1024 * 1024, Some(80usize)),
+        ] {
+            let text = filled(bytes, wrap);
+            let (runtime, _dispatcher) = setup();
+            open_test_view(&runtime);
+            runtime
+                .lua()
+                .globals()
+                .set("LONG_TEXT", text.as_str())
+                .unwrap();
+            runtime.exec("TEST_BUFFER:insert(0, LONG_TEXT)").unwrap();
+            let dir = io_tempdir();
+
+            let runs = 15usize;
+            let mut times_us = Vec::with_capacity(runs);
+            for i in 0..runs {
+                let path = io_path(&dir, &format!("bench{i}.txt"));
+                runtime
+                    .lua()
+                    .globals()
+                    .set("TEST_PATH", path.as_str())
+                    .unwrap();
+                let t = std::time::Instant::now();
+                let ty = runtime
+                    .eval::<String>("type(TEST_VIEW:stage_save(TEST_PATH))")
+                    .unwrap();
+                times_us.push(t.elapsed().as_micros());
+                assert_eq!(ty, "number", "stage_save must not refuse a fresh path");
+            }
+            println!(
+                "{label:>15}  {:>10}  {:>16}",
+                text.len(),
+                p50(&mut times_us)
+            );
+        }
+    }
 }

@@ -397,7 +397,10 @@ function iota.completion.trigger(view, opts)
     return iota.commandline.complete(view, opts)
   end
   local ctx, anchor = buffer_ctx(view)
-  if ctx == nil then return false end
+  if ctx == nil then
+    if not opts.quiet then iota.message("No completion") end
+    return false
+  end
   return start_session(view, ctx, { anchor = anchor }, opts)
 end
 
