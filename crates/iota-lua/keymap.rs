@@ -2155,10 +2155,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_results_view_closed_mid_walk_wakes_the_parked_consumer() {
-        // Unlike the test above, no `drive_io` runs before the close: the
-        // consumer is still parked on `search_wait`, so this is the only
-        // test exercising the cancel actually reaching a live handle rather
-        // than one `done` has already retired.
+        // No `drive_io` runs before the close, so the consumer is still
+        // parked on `search_wait` when the results view goes: the cancel
+        // must reach a live handle, not one `done` has already retired.
         let (rt, mut d, mut r, v) = setup();
         let dir = tempfile::tempdir().unwrap();
         let root = fixture_root(&dir);
@@ -2237,10 +2236,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_origin_view_closed_mid_walk_leaves_the_session_running() {
-        // Mirrors the test above but closes the origin before `drive_io`
-        // runs, so the walker is still parked when the close lands — only
-        // that ordering exercises `origin_view`'s clear path rather than
-        // finding it already nil from a completed walk.
+        // Closes the origin view while the walker is still parked, before
+        // `drive_io` runs: the session survives an origin close mid-walk,
+        // and the walk keeps streaming results into the results view.
         let (rt, mut d, mut r, v) = setup();
         let dir = tempfile::tempdir().unwrap();
         let root = fixture_root(&dir);

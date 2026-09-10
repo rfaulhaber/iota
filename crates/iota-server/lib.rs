@@ -3176,8 +3176,8 @@ mod tests {
 
     #[test]
     fn key_self_insert_applies_while_a_second_client_is_connected() {
-        // The Key twin of the test above, scoping the same bug: is it the
-        // TextInput path specifically, or any edit under two live sessions?
+        // GC-1 was diagnosed against `TextInput`; self-insert via `Key`
+        // events must also commit with a second client connected.
         let (client_a, server_a) = in_process();
         let (client_b, server_b) = in_process();
         let handle = std::thread::spawn(move || {

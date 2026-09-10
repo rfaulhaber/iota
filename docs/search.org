@@ -796,6 +796,11 @@ bg =#3e4452= through the full pipeline and clearing on
   results session its own release on =view-closed=, cancelling the walk
   and retiring the session when its results view closes, or clearing a
   gone origin view so =jump= falls back to the results window instead.
+  Two residues stay open by design of this slice: the results table is
+  keyed by client id, and nothing prunes an entry on client disconnect
+  while another connection still shows that results view. =begin_session='s
+  =iota.mode.__active= entry for the scratch results buffer is also never
+  cleared — both are the next lifetimes follow-up.
 - *No batch timer.* §9's "every N entries or M ms" fell away: the walker
   pushes per file, and a waiter exists only while the consumer is parked —
   so pushes accumulate while a batch is being appended and batch size adapts
