@@ -666,18 +666,31 @@ impl Dispatcher {
                 }
             }
             // File IO (AL2-1): the payload was staged on the main thread; the
-            // job carries only a handle to the staging map, moving bytes across
-            // the boundary exactly once inside Rust.
+            // job carries only a handle to the staging map, moving the payload
+            // across the boundary exactly once inside Rust.
             "io" => {
                 let token: u64 = table.get("token")?;
                 let staging = io_effects::handle(lua)?;
                 match io_effects::begin_job(lua, token) {
-                    IoJobStart::Write { path, bytes } => {
+                    IoJobStart::Write { path, content } => {
                         Some(self.scheduler.spawn(move |_cancel| async move {
                             // An atomic write must run to completion: its
                             // temp+rename lands wholly or not at all, and a
                             // resumed `commit_save` depends on the completion
                             // signal — so the job ignores its cancel handle.
+                            //
+                            // Materializing and encoding a snapshot here,
+                            // rather than on the segment that staged it, is
+                            // the whole point of the snapshot form: a
+                            // multi-MiB buffer no longer pays for its own
+                            // `text()` + `encode` on the keystroke path.
+                            let bytes = match content {
+                                io_effects::PendingContent::Bytes(bytes) => bytes,
+                                io_effects::PendingContent::Snapshot { store, encoding } => {
+                                    let text = store.slice(0..store.len_bytes());
+                                    encoding::encode(&text, encoding)
+                                }
+                            };
                             let result: Result<(), String> = io::write_atomic(&path, bytes)
                                 .await
                                 .map_err(|e| e.to_string());
@@ -1722,6 +1735,80 @@ mod tests {
             .eval::<String>(r#"type(TEST_VIEW:stage_save(TEST_PATH))"#)
             .unwrap();
         assert_eq!(ty, "number", "a failed write frees the path");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn save_pins_the_snapshot_taken_at_stage_time() {
+        // AL2-3, as amended: `stage_save` takes a rope snapshot rather than
+        // encoding eagerly, deferring materialize+encode to the background
+        // job. An edit landing after the snapshot but before the job runs
+        // must not leak into what gets written — the snapshot, not the live
+        // buffer, is what the job encodes.
+        let (runtime, mut dispatcher) = setup();
+        open_test_view(&runtime);
+        let dir = io_tempdir();
+        let path = io_path(&dir, "pinned.txt");
+        runtime
+            .lua()
+            .globals()
+            .set("TEST_PATH", path.as_str())
+            .unwrap();
+        runtime
+            .exec(r#"TEST_BUFFER:insert(0, "staged\n")"#)
+            .unwrap();
+        define_save_command(&runtime);
+
+        let outcome = dispatcher.dispatch(runtime.lua(), "io_save").unwrap();
+        assert!(matches!(outcome, Dispatch::Demoted(_)));
+        runtime
+            .exec(r#"TEST_BUFFER:insert(0, "LATE EDIT\n")"#)
+            .unwrap();
+        pump_to_completion(&runtime, &mut dispatcher);
+
+        // Disk holds exactly the snapshot taken at stage time...
+        assert_eq!(fs_err::read(&path).unwrap(), b"staged\n");
+        // ...which now differs from the live buffer, so the version gate
+        // (AL2-3) correctly leaves it modified.
+        assert_eq!(buffer_text(&runtime), "LATE EDIT\nstaged\n");
+        assert!(
+            runtime.eval::<bool>("TEST_BUFFER:is_modified()").unwrap(),
+            "a post-snapshot edit must leave the buffer modified"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn save_round_trips_a_non_utf8_encoding_through_the_background_encode() {
+        // `Utf8Bom` is the one non-default encoding `iota_core::encoding`
+        // supports; this pins that the background job's encode step (not the
+        // interactive segment, which no longer encodes at all) reproduces it.
+        let (runtime, mut dispatcher) = setup();
+        open_test_view(&runtime);
+        {
+            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+            let id = editor.buffer_ids().next().unwrap();
+            editor
+                .buffer_mut(id)
+                .unwrap()
+                .set_encoding(encoding::Encoding::Utf8Bom);
+        }
+        let dir = io_tempdir();
+        let path = io_path(&dir, "bom.txt");
+        runtime
+            .lua()
+            .globals()
+            .set("TEST_PATH", path.as_str())
+            .unwrap();
+        runtime.exec(r#"TEST_BUFFER:insert(0, "héllo\n")"#).unwrap();
+        define_save_command(&runtime);
+
+        let outcome = dispatcher.dispatch(runtime.lua(), "io_save").unwrap();
+        assert!(matches!(outcome, Dispatch::Demoted(_)));
+        pump_to_completion(&runtime, &mut dispatcher);
+
+        let mut expected = encoding::UTF8_BOM.to_vec();
+        expected.extend_from_slice("héllo\n".as_bytes());
+        assert_eq!(fs_err::read(&path).unwrap(), expected);
+        assert!(!runtime.eval::<bool>("TEST_BUFFER:is_modified()").unwrap());
     }
 
     #[tokio::test]

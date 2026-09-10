@@ -21,7 +21,6 @@ use iota_core::buffer::Buffer;
 use iota_core::cursor::{CursorKind, CursorSnapshot, ResolvedCursor};
 use iota_core::edit::EditOp;
 use iota_core::editor::{DEFAULT_COALESCE_IDLE, Editor};
-use iota_core::encoding;
 use iota_core::view::{Overlay, View, ViewId};
 use mlua::{IntoLuaMulti, MultiValue, Table, UserData, Value};
 use slotmap::Key;
@@ -587,9 +586,14 @@ impl UserData for ViewHandle {
         // here on resume; the atomic write / read runs in between, off-thread.
 
         // Stage a save (AL2-3): adopt an explicit `path`, refuse a lossy-loaded
-        // or pathless buffer and a path already being written, encode the text,
-        // record the buffer version, and register the write. Returns the token,
-        // or `nil, { code, message }` on refusal.
+        // or pathless buffer and a path already being written, snapshot the
+        // store, record the buffer version, and register the write. Returns
+        // the token, or `nil, { code, message }` on refusal. The snapshot and
+        // version are read under this one borrow so they describe the same
+        // instant: `commit_save` compares `version`, not bytes, against the
+        // buffer at commit time, so the version at snapshot time is the whole
+        // staleness contract. Materializing and encoding the snapshot happens
+        // in the background job, off the keystroke path (AL2-3).
         methods.add_method("stage_save", |lua, this, path: Option<String>| {
             let prepared = Self::with_editor_mut(lua, |editor| {
                 let buffer_id = editor
@@ -611,14 +615,17 @@ impl UserData for ViewHandle {
                 let Some(save_path) = buffer.file_path().map(|p| p.to_owned()) else {
                     return Ok(Err(("no_path", "buffer has no file path".to_owned())));
                 };
-                let bytes = encoding::encode(&buffer.text(), buffer.encoding());
+                let content = io_effects::PendingContent::Snapshot {
+                    store: buffer.snapshot_store(),
+                    encoding: buffer.encoding(),
+                };
                 let version = buffer.version();
-                Ok(Ok((buffer_id, save_path, version, bytes)))
+                Ok(Ok((buffer_id, save_path, version, content)))
             })?;
             match prepared {
                 Err((code, message)) => io_refusal(lua, code, message),
-                Ok((buffer_id, save_path, version, bytes)) => {
-                    match io_effects::stage_write(lua, buffer_id, save_path, version, bytes)? {
+                Ok((buffer_id, save_path, version, content)) => {
+                    match io_effects::stage_write(lua, buffer_id, save_path, version, content)? {
                         Some(token) => token.into_lua_multi(lua),
                         None => io_refusal(
                             lua,

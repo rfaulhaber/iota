@@ -2,9 +2,10 @@
 //! §8).
 //!
 //! A save or open is *staged* here so Lua only ever sees an opaque token, never
-//! the bytes (AL2-1): a save's encoded content moves *into* the background job
-//! at spawn, and an open's decoded text is stashed *back* by the job for an
-//! apply primitive to consume on the main thread. The resumption channel stays a
+//! the bytes (AL2-1): a save's content — ordinarily a rope snapshot, encoded by
+//! the job rather than the caller — moves *into* the background job at spawn,
+//! and an open's decoded text is stashed *back* by the job for an apply
+//! primitive to consume on the main thread. The resumption channel stays a
 //! control channel — payloads cross the thread boundary once, inside Rust.
 //!
 //! The map lives in the Lua VM's `app_data` as [`IoStaging`]; its inner state is
@@ -25,19 +26,40 @@ use std::time::{Duration, Instant};
 use camino::{Utf8Path, Utf8PathBuf};
 use iota_core::buffer::BufferId;
 use iota_core::encoding::Encoding;
+use iota_core::textstore::TextStore;
 use mlua::{Lua, Table, Value};
 use parking_lot::{Condvar, Mutex};
 
+/// A save's not-yet-written content, staged at `stage_save` time.
+///
+/// `Snapshot` is the common case (AL2-3, as amended): the interactive segment
+/// takes a cheap rope clone rather than paying for `buffer.text()` + `encode`
+/// on the keystroke path, and the job materializes and encodes it off-thread,
+/// right before `write_atomic`. `Bytes` remains for a caller that already
+/// holds encoded bytes (tests, and any future staging path that has no
+/// buffer-shaped source to snapshot).
+pub(crate) enum PendingContent {
+    // No production caller stages pre-encoded bytes today (both `stage_save`
+    // methods snapshot); kept live for tests and any future caller with no
+    // buffer-shaped source to snapshot.
+    #[allow(dead_code)]
+    Bytes(Vec<u8>),
+    Snapshot {
+        store: Box<dyn TextStore>,
+        encoding: Encoding,
+    },
+}
+
 /// One staged file operation, keyed by token in [`Inner::entries`].
 enum Staged {
-    /// A pending or in-flight save. `bytes` is `Some` until the job takes them
+    /// A pending or in-flight save. `content` is `Some` until the job takes it
     /// at spawn; the entry itself outlives the write so `commit_save` can read
     /// `buffer`/`version`/`path` on the resumed segment.
     Write {
         buffer: BufferId,
         path: Utf8PathBuf,
         version: u64,
-        bytes: Option<Vec<u8>>,
+        content: Option<PendingContent>,
     },
     /// An open whose read has not completed: the job reads `path`, then replaces
     /// this with [`Staged::Loaded`].
@@ -78,8 +100,12 @@ pub(crate) struct StagedWrite {
 
 /// The job to spawn for a yielded `io` effect, resolved from its token.
 pub(crate) enum IoJobStart {
-    /// Run `write_atomic(path, bytes)`; `bytes` were taken from the entry.
-    Write { path: Utf8PathBuf, bytes: Vec<u8> },
+    /// Materialize (if `content` is a snapshot) and encode, then
+    /// `write_atomic(path, bytes)`; `content` was taken from the entry.
+    Write {
+        path: Utf8PathBuf,
+        content: PendingContent,
+    },
     /// Read and decode `path`, staging the result back.
     Read { path: Utf8PathBuf },
     /// List `path`'s entries, staging the result back (CS-4).
@@ -170,15 +196,15 @@ pub(crate) fn handle(lua: &Lua) -> mlua::Result<IoStaging> {
     }
 }
 
-/// Register a save: record the encoded `bytes`, the buffer `version` at encode
-/// time, and mark `path` in flight. Returns the token, or `None` if a write to
-/// `path` is already pending — one writer per path (AL2-3).
+/// Register a save: record the staged `content`, the buffer `version` at
+/// snapshot time, and mark `path` in flight. Returns the token, or `None` if
+/// a write to `path` is already pending — one writer per path (AL2-3).
 pub(crate) fn stage_write(
     lua: &Lua,
     buffer: BufferId,
     path: Utf8PathBuf,
     version: u64,
-    bytes: Vec<u8>,
+    content: PendingContent,
 ) -> mlua::Result<Option<u64>> {
     let staging = lua.app_data_ref::<IoStaging>().ok_or_else(not_installed)?;
     let mut inner = staging.inner.lock();
@@ -194,7 +220,7 @@ pub(crate) fn stage_write(
             buffer,
             path,
             version,
-            bytes: Some(bytes),
+            content: Some(content),
         },
     );
     Ok(Some(token))
@@ -220,7 +246,7 @@ pub(crate) fn stage_list(lua: &Lua, path: Utf8PathBuf) -> mlua::Result<u64> {
     Ok(token)
 }
 
-/// Resolve a yielded token into the job to spawn (AL2-1). A write's bytes are
+/// Resolve a yielded token into the job to spawn (AL2-1). A write's content is
 /// *taken* (the entry stays for `commit_save`); a read yields its path.
 pub(crate) fn begin_job(lua: &Lua, token: u64) -> IoJobStart {
     let Some(staging) = lua.app_data_ref::<IoStaging>() else {
@@ -228,12 +254,12 @@ pub(crate) fn begin_job(lua: &Lua, token: u64) -> IoJobStart {
     };
     let mut inner = staging.inner.lock();
     match inner.entries.get_mut(&token) {
-        Some(Staged::Write { path, bytes, .. }) => match bytes.take() {
-            Some(bytes) => IoJobStart::Write {
+        Some(Staged::Write { path, content, .. }) => match content.take() {
+            Some(content) => IoJobStart::Write {
                 path: path.clone(),
-                bytes,
+                content,
             },
-            // Bytes already taken: a token spawned twice. Defensive only.
+            // Content already taken: a token spawned twice. Defensive only.
             None => IoJobStart::Unknown,
         },
         Some(Staged::PendingRead { path }) => IoJobStart::Read { path: path.clone() },
@@ -529,7 +555,7 @@ mod tests {
             BufferId::default(),
             Utf8PathBuf::from("/w"),
             0,
-            vec![1, 2, 3],
+            PendingContent::Bytes(vec![1, 2, 3]),
         )
         .unwrap()
         .unwrap();
@@ -554,7 +580,7 @@ mod tests {
             BufferId::default(),
             Utf8PathBuf::from("/w"),
             0,
-            vec![1],
+            PendingContent::Bytes(vec![1]),
         )
         .unwrap()
         .unwrap();
@@ -576,7 +602,7 @@ mod tests {
             BufferId::default(),
             Utf8PathBuf::from("/w"),
             0,
-            vec![],
+            PendingContent::Bytes(vec![]),
         )
         .unwrap();
         assert!(first.is_some());
@@ -585,7 +611,7 @@ mod tests {
             BufferId::default(),
             Utf8PathBuf::from("/w"),
             0,
-            vec![],
+            PendingContent::Bytes(vec![]),
         )
         .unwrap();
         assert!(second.is_none(), "one writer per path");
@@ -598,9 +624,34 @@ mod tests {
             BufferId::default(),
             Utf8PathBuf::from("/w"),
             0,
-            vec![],
+            PendingContent::Bytes(vec![]),
         )
         .unwrap();
         assert!(third.is_some(), "path reusable once the write lands");
+    }
+
+    #[test]
+    fn begin_job_returns_pre_encoded_bytes_unchanged() {
+        // A caller with no buffer-shaped source to snapshot stages already-
+        // encoded bytes directly; the job must see them back untouched rather
+        // than requiring every staged write to be a snapshot.
+        let lua = lua_with_staging();
+        let token = stage_write(
+            &lua,
+            BufferId::default(),
+            Utf8PathBuf::from("/w"),
+            0,
+            PendingContent::Bytes(vec![1, 2, 3]),
+        )
+        .unwrap()
+        .unwrap();
+
+        let IoJobStart::Write { content, .. } = begin_job(&lua, token) else {
+            panic!("expected a write job");
+        };
+        let PendingContent::Bytes(bytes) = content else {
+            panic!("expected the Bytes variant to pass through unencoded");
+        };
+        assert_eq!(bytes, vec![1, 2, 3]);
     }
 }
