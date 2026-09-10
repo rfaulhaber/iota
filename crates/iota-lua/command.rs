@@ -679,11 +679,11 @@ impl Dispatcher {
                             // resumed `commit_save` depends on the completion
                             // signal — so the job ignores its cancel handle.
                             //
-                            // Materializing and encoding a snapshot here,
-                            // rather than on the segment that staged it, is
-                            // the whole point of the snapshot form: a
-                            // multi-MiB buffer no longer pays for its own
-                            // `text()` + `encode` on the keystroke path.
+                            // The snapshot staged on the keystroke segment is
+                            // a cheap rope clone; materializing it to a
+                            // string and encoding that to bytes are the parts
+                            // that scale with buffer size, so both happen
+                            // here, off the interactive path.
                             let bytes = match content {
                                 io_effects::PendingContent::Bytes(bytes) => bytes,
                                 io_effects::PendingContent::Snapshot { store, encoding } => {
@@ -1757,6 +1757,68 @@ mod tests {
             .exec(r#"TEST_BUFFER:insert(0, "staged\n")"#)
             .unwrap();
         define_save_command(&runtime);
+
+        let outcome = dispatcher.dispatch(runtime.lua(), "io_save").unwrap();
+        assert!(matches!(outcome, Dispatch::Demoted(_)));
+        runtime
+            .exec(r#"TEST_BUFFER:insert(0, "LATE EDIT\n")"#)
+            .unwrap();
+        pump_to_completion(&runtime, &mut dispatcher);
+
+        // Disk holds exactly the snapshot taken at stage time...
+        assert_eq!(fs_err::read(&path).unwrap(), b"staged\n");
+        // ...which now differs from the live buffer, so the version gate
+        // (AL2-3) correctly leaves it modified.
+        assert_eq!(buffer_text(&runtime), "LATE EDIT\nstaged\n");
+        assert!(
+            runtime.eval::<bool>("TEST_BUFFER:is_modified()").unwrap(),
+            "a post-snapshot edit must leave the buffer modified"
+        );
+    }
+
+    /// A save command driven by `BufferHandle::stage_save` directly — no
+    /// view — the shape `runtime/core/lsp.lua` uses to flush a detached
+    /// LSP-edit buffer, since `iota.io.save` is view-shaped.
+    fn define_buffer_save_command(runtime: &Rt) {
+        runtime
+            .exec(
+                r#"iota.command.define("io_save", function()
+                       local token, err = TEST_BUFFER:stage_save()
+                       if not token then
+                           SAVE_STATUS, SAVE_ERR = nil, err
+                           return
+                       end
+                       local ok, why = coroutine.yield({ __effect = "io", token = token })
+                       if not ok then
+                           SAVE_STATUS, SAVE_ERR = nil, { code = "io_write", message = why }
+                           return
+                       end
+                       SAVE_STATUS, SAVE_ERR = TEST_BUFFER:commit_save(token)
+                   end)"#,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn buffer_stage_save_pins_the_snapshot_taken_at_stage_time() {
+        // Same snapshot contract as the view-shaped save, exercised through
+        // the buffer-handle primitive: an edit landing after the snapshot
+        // but before the job runs must not leak into what gets written.
+        let (runtime, mut dispatcher) = setup();
+        let dir = io_tempdir();
+        let path = io_path(&dir, "buffer_pinned.txt");
+        {
+            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+            let id = editor.buffer_ids().next().unwrap();
+            editor
+                .buffer_mut(id)
+                .unwrap()
+                .set_file_path(Some(path.clone()));
+        }
+        runtime
+            .exec(r#"TEST_BUFFER:insert(0, "staged\n")"#)
+            .unwrap();
+        define_buffer_save_command(&runtime);
 
         let outcome = dispatcher.dispatch(runtime.lua(), "io_save").unwrap();
         assert!(matches!(outcome, Dispatch::Demoted(_)));

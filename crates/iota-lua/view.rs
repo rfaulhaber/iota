@@ -637,9 +637,10 @@ impl UserData for ViewHandle {
             }
         });
 
-        // Commit a completed save (AL2-3): clear `modified` only if the buffer
-        // is byte-identical to what was written — an edit landing mid-write
-        // leaves disk holding the older content, so the buffer stays dirty.
+        // Commit a completed save (AL2-3): clear `modified` only if the
+        // buffer's version is unchanged since `stage_save` read it — an edit
+        // landing between stage and commit bumps the version, so the buffer
+        // stays dirty even though the write itself succeeded.
         // `_this` is unused: the token names its own buffer.
         methods.add_method("commit_save", |lua, _this, token: u64| {
             let Some(staged) = io_effects::consume_write(lua, token) else {

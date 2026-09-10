@@ -32,16 +32,12 @@ use parking_lot::{Condvar, Mutex};
 
 /// A save's not-yet-written content, staged at `stage_save` time.
 ///
-/// `Snapshot` is the common case (AL2-3, as amended): the interactive segment
-/// takes a cheap rope clone rather than paying for `buffer.text()` + `encode`
-/// on the keystroke path, and the job materializes and encodes it off-thread,
-/// right before `write_atomic`. `Bytes` remains for a caller that already
-/// holds encoded bytes (tests, and any future staging path that has no
-/// buffer-shaped source to snapshot).
+/// `Snapshot` is the common case (AL2-3): the interactive segment takes a
+/// cheap rope clone rather than paying for `buffer.text()` + `encode` on the
+/// keystroke path, and the job materializes and encodes it off-thread, right
+/// before `write_atomic`. `Bytes` serves a caller that already holds encoded
+/// content.
 pub(crate) enum PendingContent {
-    // No production caller stages pre-encoded bytes today (both `stage_save`
-    // methods snapshot); kept live for tests and any future caller with no
-    // buffer-shaped source to snapshot.
     #[allow(dead_code)]
     Bytes(Vec<u8>),
     Snapshot {

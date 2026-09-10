@@ -432,7 +432,12 @@ The job bodies already exist: =iota_core::io::write_atomic= (temp + fsync
   pair into the job, which slices and encodes it immediately before
   =write_atomic=. =PendingContent::Bytes= remains for a caller that already
   holds encoded bytes and has no buffer-shaped source to snapshot; neither
-  =ViewHandle::stage_save= nor =BufferHandle::stage_save= uses it today.
+  =ViewHandle::stage_save= nor =BufferHandle::stage_save= uses it today. The
+  job still holds two full copies of the text during encode — the
+  materialized =String= and the encoded =Vec<u8>= — because
+  =encoding::encode= takes =&str=; an owned entry point taking =String=
+  would let the UTF-8 case reuse the buffer instead of copying it. Left as a
+  follow-up, not taken up here.
 
 - AL2-4 :: *Edit = stage read → load job → apply.* The job reads, encoding-
   detects, decodes, and stages a =LoadedFile{text, encoding, lossy,
