@@ -456,6 +456,26 @@ local function rec_dirty(ctx)
   if r then r.dirty = true end
 end
 
+-- A completion accept replaces the typed prefix with the candidate without
+-- passing through the insert hooks (docs/keybinding_packages.org K-6):
+-- rewrite the record to match — drop the replaced text, append the inserted
+-- one — when the record ends in exactly what was replaced. Otherwise the
+-- replaced span reached before the session's own text (a server edit that
+-- extends left, a session opened mid-word) and the run is no longer a pure
+-- accumulation: mark it dirty, the rule every other unrepresentable insert
+-- follows.
+iota.hook.add("completion-accepted", function(ev)
+  local vid = ev.view:id()
+  local r = insert_rec[vid]
+  if not r or replaying[vid] then return end
+  local replaced = ev.replaced or ""
+  if #replaced <= #r.text and r.text:sub(#r.text - #replaced + 1) == replaced then
+    r.text = r.text:sub(1, #r.text - #replaced) .. ev.text
+  else
+    r.dirty = true
+  end
+end, { id = "vim.completion-accepted" })
+
 -- Close an insert-session record on <esc>. Drop the text if the session went
 -- dirty; record nothing for an empty plain insert (keep any prior record).
 -- The replay wraps itself in an undo group so a repeated change (prefix +
@@ -777,8 +797,8 @@ do
   -- completion layer — so with a popup row explicitly selected this
   -- binding declines and the key falls through to completion-accept
   -- (CP-6), exactly as base's bottom-ranked <cr> does naturally. The
-  -- accepted text is not yet recorded into an open `.`-repeat session —
-  -- a named parity gap.
+  -- accepted text reaches the record through the `completion-accepted`
+  -- hook above.
   insert_def.keymaps["<cr>"].when = function(ctx)
     return not (iota.completion and iota.completion.selected
       and iota.completion.selected(ctx.view))

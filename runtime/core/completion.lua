@@ -600,6 +600,15 @@ function iota.completion.accept(view)
     view:set_selections(sels, primary)
   end
   iota.completion.__close(view)
+  -- What the accept did, for recorders (docs/keybinding_packages.org K-6):
+  -- the text deleted behind each caret and the text inserted, so an open
+  -- `.`-repeat session can rewrite itself. After the undo group closed and
+  -- before the resolve tail below, whose auto-import lands as a later,
+  -- separate node no record should contain. Guarded like settings' own
+  -- firing: a minimal fixture without the hook bus just has no subscribers.
+  if iota.hook and iota.hook.run then
+    iota.hook.run("completion-accepted", { view = view, replaced = replaced, text = info.text })
+  end
   if extras_err then
     -- A set the response handler already refused is not a transport
     -- failure — the server answered, its extra edits were unusable — so it

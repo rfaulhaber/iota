@@ -1903,7 +1903,11 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     As-built in =docs/keybinding_packages.org= §13. Verified by one
     independent pass: three doc claims corrected, and a pre-existing
     defect fixed — a raising =when= predicate left the sequence
-    pending and an armed deadline re-firing.
+    pending and an armed deadline re-firing. KS-2 landed 2026-09-10 —
+    =completion-accepted= fired once per buffer-site accept; vim's
+    recorder rewrites the open insert session (or dirties it when the
+    replaced span predates the session), so =.= replays the accepted
+    candidate; the CS-4 parity gap closes. Two tests.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:

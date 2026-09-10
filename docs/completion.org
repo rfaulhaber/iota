@@ -873,7 +873,9 @@ Deviations, discoveries, and named gaps:
   in the bottom-ranked base map. Fixed with a declining =when= (the
   walk's fallthrough mechanism doing exactly what it was built for).
   Named parity gap: text inserted by completion-accept is not
-  recorded into an open vim =.=-repeat session (Phase 10).
+  recorded into an open vim =.=-repeat session (Phase 10). /Closed
+  2026-09-10 (KS-2): accept fires =completion-accepted= and vim's
+  recorder rewrites the session — =docs/keybinding_packages.org= K-6./
 - *The path source resolves like =:e=*: relative dirnames go to the
   server's working directory (consistency over cleverness), =~/=
   expands via =HOME=. It serves only path-shaped tokens (contains

@@ -181,6 +181,14 @@ rather than through the hook, because it must be gone before any subscriber
 observes the view. Subscribers: =runtime/core/commandline.lua=. Tests in
 =iota-lua/completion.rs=.
 
+*Addendum (2026-09-10, KS-2): =completion-accepted=.* =iota.completion.accept=
+fires =completion-accepted= (={ view, replaced, text }=: the text deleted
+behind each caret and the candidate inserted) once per buffer-site accept,
+after its undo group closes and before the LSP resolve tail; the command-line
+site fires nothing. Named past-tense to stay distinct from the
+=completion-accept= /command/. vim's =.=-repeat recorder is the first
+consumer (=docs/keybinding_packages.org= K-6).
+
 * Slice E-3: settings (design, expands DESIGN §10)
 Status: drafted 2026-07-07. The settings hierarchy —
 =iota.settings.define{ name, type, default, doc, scope }= and a get/resolve over

@@ -7449,4 +7449,87 @@ mod tests {
             "a past-due deadline survived the raise"
         );
     }
+
+    // ── Slice KS-2: completion-accepted in `.`-repeat (K-6) ────────────
+
+    /// Open the popup, select the first row and accept it, as a dispatched
+    /// command (accept may park on a resolve tail). The buffer-word source
+    /// completes the typed prefix against the rest of the buffer.
+    fn accept_first_candidate(r: &mut InputRouter, rt: &LuaRuntime, d: &mut Dispatcher, v: ViewId) {
+        rt.exec(
+            r#"iota.command.define("probe-accept", function(ctx)
+                 assert(iota.completion.trigger(ctx.view), "no candidates")
+                 iota.completion.select(ctx.view, 1)
+                 assert(iota.completion.accept(ctx.view), "accept refused")
+               end)"#,
+        )
+        .unwrap();
+        cmd(r, rt, d, v, "probe-accept", &[]);
+    }
+
+    /// K-6: the text an accept inserts reaches the open insert session, so
+    /// `.` replays the accepted candidate rather than the typed prefix.
+    #[tokio::test]
+    async fn dot_repeats_an_insert_session_that_accepted_a_completion() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "alpha\n")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        rt.exec(
+            r#"
+            _G.fired = {}
+            iota.hook.add("completion-accepted", function(ev)
+              fired[#fired + 1] = { replaced = ev.replaced, text = ev.text }
+            end)
+            "#,
+        )
+        .unwrap();
+        key(&mut r, &rt, &mut d, v, "i"); // insert at the end of the buffer
+        key(&mut r, &rt, &mut d, v, "a");
+        key(&mut r, &rt, &mut d, v, "l");
+        accept_first_candidate(&mut r, &rt, &mut d, v);
+        assert_eq!(view_text(&rt, v), "alpha\nalpha");
+        // One firing, carrying what was replaced and what went in.
+        assert_eq!(rt.eval::<i64>("return #fired").unwrap(), 1);
+        assert_eq!(rt.eval::<String>("return fired[1].replaced").unwrap(), "al");
+        assert_eq!(rt.eval::<String>("return fired[1].text").unwrap(), "alpha");
+
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        key(&mut r, &rt, &mut d, v, ".");
+        assert_eq!(
+            view_text(&rt, v),
+            "alpha\nalphaalpha",
+            "`.` replays the accepted text, not the typed prefix"
+        );
+        // The `".` register holds the session's real text too.
+        assert_eq!(
+            rt.eval::<String>(r#"local s = iota.register.get("."); return s[1]"#)
+                .unwrap(),
+            "alpha"
+        );
+    }
+
+    /// The dirty rule: an accept that replaces text the session did not type
+    /// (the prefix was there before `i`) cannot be expressed as accumulation,
+    /// so the session goes dirty and `.` replays nothing rather than a wrong
+    /// run.
+    #[tokio::test]
+    async fn an_accept_replacing_text_outside_the_session_marks_it_dirty() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "alpha\nal")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "i"); // session opens after "al" was typed
+        accept_first_candidate(&mut r, &rt, &mut d, v);
+        assert_eq!(view_text(&rt, v), "alpha\nalpha");
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        key(&mut r, &rt, &mut d, v, ".");
+        assert_eq!(
+            view_text(&rt, v),
+            "alpha\nalpha",
+            "a dirty session replays no text"
+        );
+    }
 }

@@ -504,7 +504,8 @@ the resting state; =list-commands= rows carry descriptions and =<cr>=
 runs one; =list-settings= =<cr>= sets a value through the coercion.
 Live: =:describe-key d w= and =:list-commands= in the debug client.
 
-** TODO KS-2 — completion-accepted in =.=-repeat
+** DONE KS-2 — completion-accepted in =.=-repeat
+CLOSED: [2026-09-10 Thu]
 K-6: the hook, vim's handler, the dirty rule.
 /Proof:/ =i=, type a prefix, accept a completion, =<esc>=, =.= replays
 the accepted text; an =extend_left= accept marks the session dirty; the
@@ -652,3 +653,18 @@ C-w s= and the interactive =:cmd describe-key= + =:ctrl w= + =:key s=
 under =require("vim")= (trace in the split, chord not run), =:cmd
 describe-key C-s= under the cua default (=save= with its description),
 =:cmd list-commands list= and =:cmd list-settings indent=.
+
+*KS-2 (2026-09-10).* As designed. =iota.completion.accept= fires
+=completion-accepted= ={ view, replaced, text }= right after
+=__close=, once per accept (both values are computed once, outside the
+per-cursor loop); the command-line site returns before it. vim's
+handler rewrites the open record when it ends in exactly the replaced
+text — a stricter check than length alone, so a record whose tail
+drifted from the buffer (a =<bs>= past a multibyte scalar, say) goes
+dirty rather than replaying a splice — else marks the session dirty.
+The =".= register follows the record, so it too holds the accepted
+text. Two tests: =.= replays the candidate (the hook fires once with
+=replaced == "al"=, =text == "alpha"=), and an accept over text typed
+before =i= dirties the session. The =runtime/vim/init.lua= "named
+parity gap" comment is gone; =docs/completion.org= CS-4 records the
+closure.

@@ -53,6 +53,9 @@ source never blocks a keystroke.
   =list-commands [filter]= / =list-settings [filter]= browse the two
   registries in the results window — =<cr>= runs the command in the
   window you came from, or prompts for a new setting value.
+- vim's =.= now repeats an insert session that accepted a completion
+  with the accepted text, not the prefix that had been typed before the
+  popup (KS-2). The =".= register follows.
 
 ** Protocol
 - Wire 1.x → 2.0 (GC-P), breaking: the GU-1 =Style= widening
@@ -267,6 +270,10 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
 - =iota.project.results_session(ctx, opts)= takes an optional
   =opts.on_select(ctx, session, line)= that replaces the =<cr>= location
   jump for that fill; callers passing nothing are unchanged.
+- A new hook event =completion-accepted= (payload ={ view, replaced,
+  text }=) fires from =iota.completion.accept= once per buffer-site
+  accept, after the accept's undo group closes and before the LSP
+  resolve tail.
 
 * [0.1.0] — unreleased (first public alpha)
 The initial release: a usable client/server terminal editor for brave
