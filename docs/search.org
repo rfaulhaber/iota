@@ -415,6 +415,19 @@ carry =(path, line, col, line_text)= — display-ready and deliberately
 searched from their store snapshot instead of disk (the walker consults
 the buffer registry by path), so results reflect what the user sees.
 
+*As-built (2026-09-10, review RR-3).* The walker bounds more than file
+count. Each file materializes as at most =PROJECT_FILE_BYTE_CAP= (32 MiB)
+of memory, checked against the file's metadata length up front and again
+as the read grows (catching a file that grows under the walk); either
+crossing marks the search =clipped=, the same signal the entry and match
+caps already used. Reads are chunked (64 KiB) with the cancellation probe
+checked between chunks, not only between files — a scan of one huge file
+no longer holds up a cancel. The open-buffer overlay's canonical keys are
+now built off the calling thread, inside the same =spawn_blocking=
+closure as the walk itself: snapshotting collects the buffers' recorded
+paths under the =Editor= borrow, and canonicalizing them — a filesystem
+call — happens beside the walk instead.
+
 *Streaming into Lua (S-10).* The consuming command /is/ the stream: it
 yields a =search_wait= effect per batch and re-parks — the demotion
 machinery's single-shot resume, used in a loop:
