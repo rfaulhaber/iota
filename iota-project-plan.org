@@ -1764,6 +1764,46 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     - CS-7 — see the =docs/completion.org= §12 CS-7 as-built (store
       admission by priority, the bounded and tiered buffer-word source,
       session-state ownership).
+78. [X] (2026-09-10): *CI green again — Windows round 4, macOS, and a
+    Linux flake*. Every test job had been red since LS-6 (2026-08-24);
+    four independent causes, none of them in the Linux fast path:
+    - /Windows, LSP (11 tests):/ =iota_lsp::uri= encoded a Windows path
+      as =file://C%3A%5CUsers…= — no leading slash, separators and the
+      drive colon escaped — and decoded it back to =\main.rs=, so every
+      server location, rename target and save path pointed under the
+      drive root. =file_uri=/=uri_to_path= now implement RFC 8089 the
+      way rust-analyzer and VS Code do (=file:///C:/…=, UNC as the
+      authority, =\\?\= stripped, =%3A= tolerated) over
+      platform-parametrised =encode=/=decode= helpers, so the Windows
+      branch is unit-tested on every host (the =platform_socket_name=
+      precedent from #70). The tests that expected paths as strings
+      (Lua asserts, echo texts) now build them with native joins —
+      camino's =join= appends the argument verbatim, so
+      =root.join("src/main.rs")= is mixed-separator on Windows and only
+      component equality hid that.
+    - /Windows, completion (2 tests):/ the Lua path source's token class
+      admitted neither =\= nor =:=, so a drive path split at the wrong
+      place and =list_dir= resolved a relative fragment. Separator
+      class, patterns and trigger chars are derived once from
+      =package.config=; the Unix branch is byte-identical.
+    - /macOS (1 test):/ =set_read_timeout= on the evicted client's
+      socket after eviction — xnu's =sosetoptlock= refuses every
+      =setsockopt= with EINVAL once both shutdown flags are set, which a
+      full peer close produces via =unp_disconnect=; Linux accepts it.
+      The timeout is now set while the socket is healthy.
+    - /Linux (1 test, intermittent):/ =a_peer_hangup_is_not_an_eviction=
+      spun 500 =yield_now= iterations waiting for the writer thread to
+      hit EPIPE; a loaded 2-vCPU runner exhausted them before the
+      thread ran. The test now queues one frame and waits on the
+      writer's own =drained= report — the event that makes the next
+      send fail — with a 5 s bound (~16× the measured headroom under
+      full CPU contention); a mutation setting =evicted= on the write
+      error still fails it.
+    Observed once during the local gauntlet, not fixed:
+    =repeated_sweeps_under_churn_leave_no_residue= (LS-6) tripped its
+    50 ms settle assertion under a full-workspace run and passed 5/5
+    whole-crate reruns including two under CPU stress — a
+    load-sensitive settle window to watch, not a CI failure yet.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:

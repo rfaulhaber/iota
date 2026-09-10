@@ -200,6 +200,25 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
   the gap inside combining and ZWJ sequences recorded in
   =KNOWN-ISSUES.org=. No wire change. (Review I4.)
 
+** Fixed (2026-09-10 CI — Windows path semantics, round 4)
+- LSP works on Windows. =file://= URIs now follow the RFC 8089 shape
+  rust-analyzer and VS Code exchange: =C:\Users\x\a.rs= is
+  =file:///C:/Users/x/a.rs= (backslashes to =/=, the drive colon
+  literal), a UNC path becomes the URI authority
+  (=file://server/share/x=), the =\\?\= verbatim prefix is stripped,
+  and decoding restores native separators (tolerating VS Code's
+  =%3A= colon). A Windows build used to send =file://C%3A%5CUsers…=
+  and decode every location the server returned to a path under the
+  drive root, so definition, references, workspace symbols, rename
+  and code actions were all misdirected there. Unix encoding is
+  byte-for-byte unchanged. (=crates/iota-lsp/uri.rs=; plan #78.)
+- Path completion recognises Windows paths: the source now admits
+  backslash separators and a drive-letter colon in the token, splits
+  the directory at either separator, triggers on =\= as well as =/=,
+  labels directories with the separator the user typed, and falls
+  back to =USERPROFILE= for =~= when =HOME= is unset — all derived
+  once from Lua's =package.config=, so the Unix source is unchanged.
+
 ** Changed (Lua surface — additive, nothing breaks)
 - =iota.lsp.apply_edit(summary)= is now =iota.lsp.apply_edit(summary,
   ctx)=; the optional second argument lets the apply put kept buffers
