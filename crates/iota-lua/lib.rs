@@ -9,6 +9,9 @@ pub mod io_effects;
 pub mod keymap;
 pub mod lsp;
 pub mod node;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod parity;
 pub mod project_search;
 pub mod register;
 pub mod replace_jobs;

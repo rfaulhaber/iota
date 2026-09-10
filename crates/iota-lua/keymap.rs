@@ -914,7 +914,7 @@ const EMACS: &str = include_str!("../../runtime/emacs/init.lua");
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -929,9 +929,9 @@ mod tests {
     /// The acting connection id every test feeds under (G3-2). Single-client
     /// tests use one constant; the window tests below pass explicit ids to prove
     /// per-client isolation.
-    const TEST_CLIENT: u64 = 0;
+    pub(crate) const TEST_CLIENT: u64 = 0;
 
-    fn setup() -> (LuaRuntime, Dispatcher, InputRouter, ViewId) {
+    pub(crate) fn setup() -> (LuaRuntime, Dispatcher, InputRouter, ViewId) {
         let mut editor = Editor::new();
         let buffer = editor.create_buffer_from_text("");
         let view = editor.open_view(buffer).unwrap();
@@ -950,18 +950,18 @@ mod tests {
         (runtime, dispatcher, InputRouter::new(), view)
     }
 
-    fn view_text(runtime: &LuaRuntime, view: ViewId) -> String {
+    pub(crate) fn view_text(runtime: &LuaRuntime, view: ViewId) -> String {
         let editor = runtime.lua().app_data_ref::<Editor>().unwrap();
         let buffer_id = editor.view(view).unwrap().buffer_id();
         editor.buffer(buffer_id).unwrap().text()
     }
 
-    fn set_state(runtime: &LuaRuntime, view: ViewId, state: &str) {
+    pub(crate) fn set_state(runtime: &LuaRuntime, view: ViewId, state: &str) {
         let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
         editor.view_mut(view).unwrap().set_state(state);
     }
 
-    fn key(
+    pub(crate) fn key(
         router: &mut InputRouter,
         runtime: &LuaRuntime,
         dispatcher: &mut Dispatcher,
@@ -1227,7 +1227,7 @@ mod tests {
 
     // ── Undo boundary policy (DESIGN §7, decision 16, Slice D-2) ─────
 
-    fn undo(rt: &LuaRuntime, v: ViewId) -> bool {
+    pub(crate) fn undo(rt: &LuaRuntime, v: ViewId) -> bool {
         let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
         editor.undo(v).unwrap()
     }
@@ -5793,14 +5793,16 @@ mod tests {
 
     // ── Slice F-5: mode/cursor mirror + clipboard registers + prompt ────
 
-    fn client_requests(rt: &LuaRuntime) -> Vec<crate::client_request::ClientRequestEffect> {
+    pub(crate) fn client_requests(
+        rt: &LuaRuntime,
+    ) -> Vec<crate::client_request::ClientRequestEffect> {
         rt.lua()
             .app_data_ref::<crate::client_request::ClientRequests>()
             .unwrap()
             .drain()
     }
 
-    fn ui_effects(rt: &LuaRuntime) -> Vec<crate::ui::UiEffect> {
+    pub(crate) fn ui_effects(rt: &LuaRuntime) -> Vec<crate::ui::UiEffect> {
         rt.lua()
             .app_data_ref::<crate::ui::UiEffects>()
             .unwrap()
@@ -5959,7 +5961,7 @@ mod tests {
 
     /// The primary cursor's 0-based line, via the buffer directly (not
     /// through Lua) so the assertion doesn't depend on the seam under test.
-    fn caret_line(rt: &LuaRuntime, v: ViewId) -> usize {
+    pub(crate) fn caret_line(rt: &LuaRuntime, v: ViewId) -> usize {
         let editor = rt.lua().app_data_ref::<Editor>().unwrap();
         let view = editor.view(v).unwrap();
         let buffer = editor.buffer(view.buffer_id()).unwrap();
@@ -6075,7 +6077,7 @@ mod tests {
 
     /// Like [`setup`], but loads the opt-in cua package instead of vim. cua
     /// stays in the modeless `insert` state, so tests never switch state.
-    fn setup_cua() -> (LuaRuntime, Dispatcher, InputRouter, ViewId) {
+    pub(crate) fn setup_cua() -> (LuaRuntime, Dispatcher, InputRouter, ViewId) {
         let mut editor = Editor::new();
         let buffer = editor.create_buffer_from_text("");
         let view = editor.open_view(buffer).unwrap();
@@ -6519,7 +6521,7 @@ mod tests {
             .map(|p| p.to_string())
     }
 
-    fn cmd(
+    pub(crate) fn cmd(
         r: &mut InputRouter,
         rt: &LuaRuntime,
         d: &mut Dispatcher,
@@ -8151,7 +8153,7 @@ mod tests {
 
     // ── Slice KS-6: the emacs package (docs/keybinding_packages.org §5) ──
 
-    fn setup_emacs() -> (LuaRuntime, Dispatcher, InputRouter, ViewId) {
+    pub(crate) fn setup_emacs() -> (LuaRuntime, Dispatcher, InputRouter, ViewId) {
         let mut editor = Editor::new();
         let buffer = editor.create_buffer_from_text("");
         let view = editor.open_view(buffer).unwrap();
@@ -8170,7 +8172,7 @@ mod tests {
     /// Answer the clipboard read a yank parks on (P4-21) the way a client
     /// without a clipboard does — with nothing — so the yank falls back to
     /// the kill ring and resumes.
-    fn decline_clipboard(rt: &LuaRuntime, d: &mut Dispatcher) {
+    pub(crate) fn decline_clipboard(rt: &LuaRuntime, d: &mut Dispatcher) {
         for effect in client_requests(rt) {
             if let crate::client_request::ClientRequestEffect::ClipboardRead { command, .. } =
                 effect
