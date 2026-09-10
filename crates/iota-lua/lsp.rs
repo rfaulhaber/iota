@@ -3681,7 +3681,7 @@ mod tests {
         let (runtime, dispatcher, spawns) = setup(debounce);
         let (dir, root) = project_dir();
         register_rust_analyzer(&runtime);
-        let id = open_rust_buffer(&runtime, &root.join("src/main.rs"), "b1");
+        let id = open_rust_buffer(&runtime, &root.join("src").join("main.rs"), "b1");
         let mut spawn = spawns.try_recv().expect("ensure should spawn a server");
         assert_eq!(spawn.root, root);
         answer_initialize_with(&mut spawn.peer, capabilities).await;
@@ -3703,7 +3703,7 @@ mod tests {
         let (runtime, _dispatcher, spawns) = setup(Duration::from_millis(30));
         let (_dir, root) = project_dir();
         register_rust_analyzer(&runtime);
-        let file = root.join("src/main.rs");
+        let file = root.join("src").join("main.rs");
         let id = open_rust_buffer(&runtime, &file, "b1");
 
         let mut spawn = spawns.try_recv().expect("ensure should spawn");
@@ -3805,8 +3805,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn path_change_closes_the_old_document_and_opens_the_new() {
         let (runtime, _d, _dir, root, id, mut peer) = ready_project(Duration::from_secs(60)).await;
-        let old_uri = file_uri(&root.join("src/main.rs"));
-        let new_path = root.join("src/lib.rs");
+        let old_uri = file_uri(&root.join("src").join("main.rs"));
+        let new_path = root.join("src").join("lib.rs");
 
         {
             let lua = runtime.lua();
@@ -3840,14 +3840,14 @@ mod tests {
         let (runtime, _dispatcher, spawns) = setup(Duration::from_millis(30));
         let (_dir, root) = project_dir();
         register_rust_analyzer(&runtime);
-        open_rust_buffer(&runtime, &root.join("src/main.rs"), "b1");
+        open_rust_buffer(&runtime, &root.join("src").join("main.rs"), "b1");
         let mut spawn = spawns.try_recv().unwrap();
         answer_initialize(&mut spawn.peer).await;
         drain_until_ready(&runtime).await;
 
         // Second buffer, same root: no new spawn, its didOpen rides the
         // existing instance.
-        open_rust_buffer(&runtime, &root.join("src/other.rs"), "b2");
+        open_rust_buffer(&runtime, &root.join("src").join("other.rs"), "b2");
         assert!(spawns.try_recv().is_err(), "same root must reuse");
         let mut opened = Vec::new();
         for _ in 0..3 {
@@ -3861,7 +3861,7 @@ mod tests {
 
         // A different root spawns its own instance (the (name, root) key).
         let (_dir2, root2) = project_dir();
-        open_rust_buffer(&runtime, &root2.join("src/main.rs"), "b3");
+        open_rust_buffer(&runtime, &root2.join("src").join("main.rs"), "b3");
         let second = spawns.try_recv().expect("new root spawns a new server");
         assert_eq!(second.root, root2);
     }
@@ -3882,7 +3882,7 @@ mod tests {
         runtime
             .exec(r#"iota.lsp.register{ name = "ra", cmd = "ra", languages = {"rust"} }"#)
             .unwrap();
-        open_rust_buffer(&runtime, &root.join("src/main.rs"), "b1");
+        open_rust_buffer(&runtime, &root.join("src").join("main.rs"), "b1");
         let spawn = spawns.try_recv().unwrap();
         assert_eq!(spawn.root, root, "SR-6's cwd rule is the fallback");
     }
@@ -3952,7 +3952,7 @@ mod tests {
             setup_with_factory(Duration::from_millis(30), Some("no such binary"));
         let (_dir, root) = project_dir();
         register_rust_analyzer(&runtime);
-        let id = open_rust_buffer(&runtime, &root.join("src/main.rs"), "b1");
+        let id = open_rust_buffer(&runtime, &root.join("src").join("main.rs"), "b1");
         // The hook path swallowed the error into the message area; the
         // direct call classifies it (§9: environmental → nil, err).
         match ensure_buffer(runtime.lua(), id) {
@@ -4053,7 +4053,7 @@ mod tests {
             )
             .unwrap();
 
-        let uri = file_uri(&root.join("src/main.rs"));
+        let uri = file_uri(&root.join("src").join("main.rs"));
         let version = version_i32(buffer_version(&runtime, id));
         peer.send(publish_msg(&uri, version, one_diag(3, 7, "boom")))
             .await
@@ -4077,7 +4077,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn stale_and_typed_ahead_publishes_drop() {
         let (runtime, _d, _dir, root, id, mut peer) = ready_project(Duration::from_secs(60)).await;
-        let uri = file_uri(&root.join("src/main.rs"));
+        let uri = file_uri(&root.join("src").join("main.rs"));
         let flushed = version_i32(buffer_version(&runtime, id));
 
         // A publish for a version we never flushed drops; the valid one
@@ -4118,7 +4118,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn server_exit_clears_diagnostics_and_reports_the_repaint() {
         let (runtime, _d, _dir, root, id, mut peer) = ready_project(Duration::from_secs(60)).await;
-        let uri = file_uri(&root.join("src/main.rs"));
+        let uri = file_uri(&root.join("src").join("main.rs"));
         let version = version_i32(buffer_version(&runtime, id));
         peer.send(publish_msg(&uri, version, one_diag(3, 7, "doomed")))
             .await
@@ -4222,7 +4222,7 @@ mod tests {
         assert_eq!(method, "textDocument/hover");
         assert_eq!(
             params["textDocument"]["uri"],
-            file_uri(&root.join("src/main.rs"))
+            file_uri(&root.join("src").join("main.rs"))
         );
         assert_eq!(params["position"]["line"], 0);
         assert_eq!(params["position"]["character"], 3);
@@ -4432,8 +4432,8 @@ mod tests {
             panic!("expected the definition request");
         };
         assert_eq!(method, "textDocument/definition");
-        let open_uri = file_uri(&root.join("src/main.rs"));
-        let other_uri = file_uri(&root.join("src/other.rs"));
+        let open_uri = file_uri(&root.join("src").join("main.rs"));
+        let other_uri = file_uri(&root.join("src").join("other.rs"));
         peer.send(Message::Response {
             id: rid,
             result: Ok(json!([
@@ -4464,8 +4464,8 @@ mod tests {
                 assert(b.line == 10 and b.col == 3, b.line .. ":" .. b.col)
                 assert(b.text == "", b.text)
                 "#,
-                lua_str(root.join("src/main.rs").as_str()),
-                lua_str(root.join("src/other.rs").as_str()),
+                lua_str(root.join("src").join("main.rs").as_str()),
+                lua_str(root.join("src").join("other.rs").as_str()),
             ))
             .unwrap();
     }
@@ -4490,8 +4490,8 @@ mod tests {
         };
         assert_eq!(method, "workspace/symbol");
         assert_eq!(params, json!({ "query": "ma" }));
-        let open_uri = file_uri(&root.join("src/main.rs"));
-        let other_uri = file_uri(&root.join("src/zzz.rs"));
+        let open_uri = file_uri(&root.join("src").join("main.rs"));
+        let other_uri = file_uri(&root.join("src").join("zzz.rs"));
         // Relevance order deliberately disagrees with path order: the
         // pass-through file arriving first proves no re-sort happens.
         peer.send(Message::Response {
@@ -4523,8 +4523,8 @@ mod tests {
                 assert(b.line == 1 and b.col == 4, b.line .. ":" .. b.col)
                 assert(b.text == "main [function]", b.text)
                 "#,
-                lua_str(root.join("src/zzz.rs").as_str()),
-                lua_str(root.join("src/main.rs").as_str()),
+                lua_str(root.join("src").join("zzz.rs").as_str()),
+                lua_str(root.join("src").join("main.rs").as_str()),
             ))
             .unwrap();
     }
@@ -4829,7 +4829,7 @@ mod tests {
     async fn rename_flushes_the_whole_instance_and_applies_per_buffer_undo_nodes() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
-        let other = root.join("src/util.rs");
+        let other = root.join("src").join("util.rs");
         let b2 = open_rust_buffer(&runtime, &other, "b2");
         let Message::Notification { method, .. } = recv_msg(&mut peer).await else {
             panic!("expected didOpen for util.rs");
@@ -4865,7 +4865,7 @@ mod tests {
         };
         assert_eq!(method, "textDocument/rename");
         assert_eq!(params["newName"], "renamed");
-        let uri1 = file_uri(&root.join("src/main.rs"));
+        let uri1 = file_uri(&root.join("src").join("main.rs"));
         let uri2 = file_uri(&other);
         peer.send(Message::Response {
             id: rid,
@@ -4898,7 +4898,7 @@ mod tests {
     async fn a_malformed_rename_edit_leaves_every_buffer_untouched() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
-        let other = root.join("src/util.rs");
+        let other = root.join("src").join("util.rs");
         let b2 = open_rust_buffer(&runtime, &other, "b2");
         let Message::Notification { method, .. } = recv_msg(&mut peer).await else {
             panic!("expected didOpen for util.rs");
@@ -4926,7 +4926,7 @@ mod tests {
         };
         assert_eq!(method, "textDocument/rename");
         assert_eq!(params["newName"], "renamed");
-        let uri1 = file_uri(&root.join("src/main.rs"));
+        let uri1 = file_uri(&root.join("src").join("main.rs"));
         let uri2 = file_uri(&other);
         // main.rs's edit is clean; util.rs's has no `newText`. Half a
         // rename is worse than none, so neither buffer is touched.
@@ -4956,7 +4956,7 @@ mod tests {
     async fn rename_loads_edits_saves_and_closes_an_unopened_file() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
-        let lib = root.join("src/lib.rs");
+        let lib = root.join("src").join("lib.rs");
         fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
         open_view(&runtime, id, "v1");
         let baseline = buffer_count(&runtime);
@@ -4980,7 +4980,7 @@ mod tests {
         };
         assert_eq!(method, "textDocument/rename");
         assert_eq!(params["newName"], "new_name");
-        let uri1 = file_uri(&root.join("src/main.rs"));
+        let uri1 = file_uri(&root.join("src").join("main.rs"));
         let uri2 = file_uri(&lib);
         peer.send(Message::Response {
             id: rid,
@@ -5076,14 +5076,17 @@ mod tests {
     async fn a_refused_save_keeps_the_renamed_buffer_and_shows_it() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
-        let lib = root.join("src/lib.rs");
+        let lib = root.join("src").join("lib.rs");
         fs_err::write(lib.as_std_path(), b"pub fn old_name() {}\n\xFF").unwrap();
         open_view(&runtime, id, "v1");
         let baseline = buffer_count(&runtime);
         dispatch_body(&runtime, &mut dispatcher, RENAME_PROBE);
         answer_rename(
             &mut peer,
-            &[(&root.join("src/main.rs"), 0, 3, 7), (&lib, 0, 7, 15)],
+            &[
+                (&root.join("src").join("main.rs"), 0, 3, 7),
+                (&lib, 0, 7, 15),
+            ],
         )
         .await;
         resolve_parked(&runtime, &mut dispatcher).await;
@@ -5124,7 +5127,7 @@ mod tests {
     async fn the_rename_echo_names_the_file_it_could_not_save() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
-        let lib = root.join("src/lib.rs");
+        let lib = root.join("src").join("lib.rs");
         fs_err::write(lib.as_std_path(), b"pub fn old_name() {}\n\xFF").unwrap();
         open_view(&runtime, id, "v1");
         dispatch_body(
@@ -5138,7 +5141,10 @@ mod tests {
         dispatcher.pump(runtime.lua()).unwrap();
         answer_rename(
             &mut peer,
-            &[(&root.join("src/main.rs"), 0, 3, 7), (&lib, 0, 7, 15)],
+            &[
+                (&root.join("src").join("main.rs"), 0, 3, 7),
+                (&lib, 0, 7, 15),
+            ],
         )
         .await;
         resolve_parked(&runtime, &mut dispatcher).await;
@@ -5160,14 +5166,14 @@ mod tests {
     async fn a_failed_write_keeps_the_renamed_buffer() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
-        let unwritable = root.join("no-such-dir/gone.rs");
+        let unwritable = root.join("no-such-dir").join("gone.rs");
         open_view(&runtime, id, "v1");
         let baseline = buffer_count(&runtime);
         dispatch_body(&runtime, &mut dispatcher, RENAME_PROBE);
         answer_rename(
             &mut peer,
             &[
-                (&root.join("src/main.rs"), 0, 3, 7),
+                (&root.join("src").join("main.rs"), 0, 3, 7),
                 // The file does not exist, so the gather loads it empty (the
                 // G5-2 new-file rule) and the edit inserts into nothing.
                 (&unwritable, 0, 0, 0),
@@ -5192,16 +5198,16 @@ mod tests {
     async fn a_partly_saved_rename_closes_only_what_it_wrote() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
-        let util = root.join("src/util.rs");
+        let util = root.join("src").join("util.rs");
         fs_err::write(util.as_std_path(), "pub fn old_name() {}\n").unwrap();
-        let unwritable = root.join("no-such-dir/gone.rs");
+        let unwritable = root.join("no-such-dir").join("gone.rs");
         open_view(&runtime, id, "v1");
         let baseline = buffer_count(&runtime);
         dispatch_body(&runtime, &mut dispatcher, RENAME_PROBE);
         answer_rename(
             &mut peer,
             &[
-                (&root.join("src/main.rs"), 0, 3, 7),
+                (&root.join("src").join("main.rs"), 0, 3, 7),
                 (&util, 0, 7, 15),
                 (&unwritable, 0, 0, 0),
             ],
@@ -5234,12 +5240,15 @@ mod tests {
     async fn a_surfaced_kept_buffer_saves_from_its_own_window() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
-        let unwritable = root.join("no-such-dir/gone.rs");
+        let unwritable = root.join("no-such-dir").join("gone.rs");
         open_view(&runtime, id, "v1");
         dispatch_body(&runtime, &mut dispatcher, RENAME_PROBE);
         answer_rename(
             &mut peer,
-            &[(&root.join("src/main.rs"), 0, 3, 7), (&unwritable, 0, 0, 0)],
+            &[
+                (&root.join("src").join("main.rs"), 0, 3, 7),
+                (&unwritable, 0, 0, 0),
+            ],
         )
         .await;
         resolve_parked(&runtime, &mut dispatcher).await;
@@ -5296,7 +5305,7 @@ mod tests {
             ready_project(Duration::from_secs(60)).await;
         open_view(&runtime, id, "v1");
         let targets: Vec<Utf8PathBuf> = (0..SURFACE_CAP + 1)
-            .map(|n| root.join(format!("no-such-dir/gone{n}.rs")))
+            .map(|n| root.join("no-such-dir").join(format!("gone{n}.rs")))
             .collect();
         dispatch_body(
             &runtime,
@@ -5350,7 +5359,7 @@ mod tests {
         // The user types while the request is in flight: the response is
         // computed against text the buffer has left behind.
         edit_buffer(&runtime, id, "y");
-        let uri = file_uri(&root.join("src/main.rs"));
+        let uri = file_uri(&root.join("src").join("main.rs"));
         peer.send(Message::Response {
             id: rid,
             result: Ok(json!({"changes": {
@@ -5373,7 +5382,7 @@ mod tests {
     async fn an_edit_during_the_gather_aborts_the_whole_apply() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
-        let lib = root.join("src/lib.rs");
+        let lib = root.join("src").join("lib.rs");
         fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
         open_view(&runtime, id, "v1");
         let baseline = buffer_count(&runtime);
@@ -5390,7 +5399,7 @@ mod tests {
         let Message::Request { id: rid, .. } = recv_msg(&mut peer).await else {
             panic!("expected the rename request");
         };
-        let uri1 = file_uri(&root.join("src/main.rs"));
+        let uri1 = file_uri(&root.join("src").join("main.rs"));
         let uri2 = file_uri(&lib);
         peer.send(Message::Response {
             id: rid,
@@ -5483,7 +5492,7 @@ mod tests {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
         open_view(&runtime, id, "v1");
-        let uri = file_uri(&root.join("src/main.rs"));
+        let uri = file_uri(&root.join("src").join("main.rs"));
         let (cid, message) =
             code_action_to_prompt(&runtime, &mut dispatcher, &mut peer, two_actions(&uri)).await;
         assert!(
@@ -5507,7 +5516,7 @@ mod tests {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
         open_view(&runtime, id, "v1");
-        let uri = file_uri(&root.join("src/main.rs"));
+        let uri = file_uri(&root.join("src").join("main.rs"));
         let (cid, _) =
             code_action_to_prompt(&runtime, &mut dispatcher, &mut peer, two_actions(&uri)).await;
         dispatcher.resolve(cid, None);
@@ -5527,7 +5536,7 @@ mod tests {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
         open_view(&runtime, id, "v1");
-        let uri = file_uri(&root.join("src/main.rs"));
+        let uri = file_uri(&root.join("src").join("main.rs"));
         let (cid, _) =
             code_action_to_prompt(&runtime, &mut dispatcher, &mut peer, two_actions(&uri)).await;
         dispatcher.resolve(cid, Some("1".to_owned()));
@@ -5558,7 +5567,7 @@ mod tests {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
         open_view(&runtime, id, "v1");
-        let uri = file_uri(&root.join("src/main.rs"));
+        let uri = file_uri(&root.join("src").join("main.rs"));
         let lazy = json!([{"title": "lazy fix", "data": {"k": 1}}]);
         let (cid, _) = code_action_to_prompt(&runtime, &mut dispatcher, &mut peer, lazy).await;
         dispatcher.resolve(cid, Some("1".to_owned()));
@@ -5602,8 +5611,8 @@ mod tests {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
         open_view(&runtime, id, "v1");
-        let unwritable = root.join("no-such-dir/gone.rs");
-        let main_uri = file_uri(&root.join("src/main.rs"));
+        let unwritable = root.join("no-such-dir").join("gone.rs");
+        let main_uri = file_uri(&root.join("src").join("main.rs"));
         let bad_uri = file_uri(&unwritable);
         let actions = json!([{"title": "fix it", "edit": {"changes": {
             main_uri: [{"range": {"start": {"line": 0, "character": 3},
@@ -5642,7 +5651,7 @@ mod tests {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
         open_view(&runtime, id, "v1");
-        let uri = file_uri(&root.join("src/main.rs"));
+        let uri = file_uri(&root.join("src").join("main.rs"));
         let actions = json!([{"title": "fix it", "edit": {"changes": {
             uri: [{"range": {"start": {"line": 0, "character": 3},
                              "end": {"line": 0, "character": 7}}}],
@@ -5663,7 +5672,7 @@ mod tests {
     async fn the_sweep_mid_gather_closes_adopted_buffers_and_staging() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
-        let lib = root.join("src/lib.rs");
+        let lib = root.join("src").join("lib.rs");
         fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
         open_view(&runtime, id, "v1");
         let baseline = buffer_count(&runtime);
@@ -5679,7 +5688,7 @@ mod tests {
         let Message::Request { id: rid, .. } = recv_msg(&mut peer).await else {
             panic!("expected the rename request");
         };
-        let uri1 = file_uri(&root.join("src/main.rs"));
+        let uri1 = file_uri(&root.join("src").join("main.rs"));
         let uri2 = file_uri(&lib);
         peer.send(Message::Response {
             id: rid,
@@ -5720,13 +5729,16 @@ mod tests {
             ready_project(Duration::from_secs(60)).await;
         // A target the write can never reach, so the disk assertion below
         // holds however far the uncancellable write job got.
-        let unwritable = root.join("no-such-dir/gone.rs");
+        let unwritable = root.join("no-such-dir").join("gone.rs");
         open_view(&runtime, id, "v1");
         let baseline = buffer_count(&runtime);
         dispatch_body(&runtime, &mut dispatcher, RENAME_PROBE);
         answer_rename(
             &mut peer,
-            &[(&root.join("src/main.rs"), 0, 3, 7), (&unwritable, 0, 0, 0)],
+            &[
+                (&root.join("src").join("main.rs"), 0, 3, 7),
+                (&unwritable, 0, 0, 0),
+            ],
         )
         .await;
         pump_until_gathering(&runtime, &mut dispatcher).await;
@@ -5763,11 +5775,11 @@ mod tests {
     async fn repeated_sweeps_under_churn_leave_no_residue() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
-        let lib = root.join("src/lib.rs");
+        let lib = root.join("src").join("lib.rs");
         fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
         open_view(&runtime, id, "v1");
         let baseline = buffer_count(&runtime);
-        let uri1 = file_uri(&root.join("src/main.rs"));
+        let uri1 = file_uri(&root.join("src").join("main.rs"));
         let uri2 = file_uri(&lib);
         let rename_edit = json!({"changes": {
             uri1: [{"range": {"start": {"line": 0, "character": 3},
@@ -6076,7 +6088,7 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         let (runtime, mut dispatcher, spawns) = setup(Duration::from_secs(60));
         let (_dir, root) = project_dir();
         register_rust_analyzer(&runtime);
-        let path = root.join("src/main.rs");
+        let path = root.join("src").join("main.rs");
         let id = open_rust_buffer_with(&runtime, &path, "b1", &source);
         let mut spawn = spawns.try_recv().expect("ensure should spawn a server");
         answer_initialize_with(&mut spawn.peer, full_caps()).await;
@@ -7742,7 +7754,7 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         let (runtime, mut dispatcher, spawns) = setup(Duration::from_secs(60));
         let (_dir, root) = project_dir();
         register_rust_analyzer(&runtime);
-        let path = root.join("src/main.rs");
+        let path = root.join("src").join("main.rs");
         let id = open_rust_buffer_with(&runtime, &path, "b1", &source);
         let mut spawn = spawns.try_recv().expect("ensure should spawn a server");
         answer_initialize_with(&mut spawn.peer, full_caps()).await;
