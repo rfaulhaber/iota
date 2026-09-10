@@ -461,6 +461,14 @@ addendum first, per the plan.
 - =describe-key= on a sequence that is only a prefix: the trace says
   so (=more=, no winner) and the interactive form keeps reading; the
   argument form reports the continuation.
+- =describe-key= on a sequence that changes state part-way (=d i w=:
+  =d= enters operator-pending, =i w= resolves there) explains against
+  one state, so the trace stops at the state change — it reports =d=
+  as the winner and =i w= as unbound in =normal=. Describe the tail
+  from the state it resolves in (=describe-key i w= while
+  operator-pending, or the interactive form after pressing =d=). A
+  cross-state trace would need the explainer to run the transition,
+  which is what it deliberately does not do.
 - =describe-key= from inside a capture (=m= then =C-h k=): the
   interactive state is entered by a binding, so any pending capture was
   already consumed; the argument form reports =pending= as the router
@@ -761,7 +769,10 @@ neutral =iota.window.focus_direction= (the nearest window past the
 focused rect's edge with axis overlap), =C-w o= over
 =iota.window.close_others=; counts on the =C-w= resize chords. The
 two "Phase 10" comments in the vim file are gone. The vim binding
-=desc= backfill follows as its own commit. Tests: five ex
+=desc= backfill landed as its own commit the same day (an implementer
+agent): every leaf in the four states, the find keys and the generated
+text-object entries carry one, so the trace reads
+=C-w s → Split the window horizontally=. Tests: five ex
 (=ex_substitute_first_per_line_then_global= …), two window, one core
 unit test for the flag.
 

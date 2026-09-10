@@ -289,8 +289,8 @@ with. Closes Phase 3. Grounded in the existing =Server::load_config= seam.
   =iota.hook=/=iota.mode=/=iota.settings=/=iota.keymap=/=iota.command= API the
   packages do (decision 13: configuration is pure Lua; no TOML/YAML).
 
-- *C-2 (packages are =require=-able).* Shipped packages (vim; emacs when it
-  exists) register as =package.preload["vim"]= loaders wrapping the compiled-in
+- *C-2 (packages are =require=-able).* Shipped packages (vim, cua, emacs)
+  register as =package.preload["vim"]= loaders wrapping the compiled-in
   source, so =require("vim")= loads the package once (cached, idempotent —
   re-running the chunk only re-=define=s the same states/bindings). This is what
   lets the /config/ choose paradigms rather than the binary. =install_vim=/

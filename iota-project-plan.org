@@ -1929,7 +1929,9 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     =last-command= in the package, an =<esc>= map mirroring =M-=);
     nine tests; README/ARCHITECTURE/search/tui/async-loop pointers
     reconciled. Left for later slices: the mark ring (KS-8), macros
-    (KS-9), =C-x b=/=C-x k= (item 79).
+    (KS-9), =C-x b=/=C-x k= (item 79). The vim binding =desc= backfill
+    (148 leaves plus the generated object and find keys) landed after
+    KS-6.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:

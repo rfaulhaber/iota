@@ -1270,9 +1270,16 @@ end
 -- `run(ctx, kind, char, is_repeat)`. `on_empty` handles a repeat with no prior
 -- find (operator-pending cancels; normal/visual no-op). Injected post-hoc like
 -- the insert-state augmentation, so the four capture bindings stay DRY.
+local FIND_DESC = {
+  f = "Find the next occurrence of a character",
+  F = "Find the previous occurrence of a character",
+  t = "Move till before the next occurrence of a character",
+  T = "Move till after the previous occurrence of a character",
+}
 local function install_find_keys(keymaps, run, on_empty)
   for _, kind in ipairs({ "f", "F", "t", "T" }) do
-    keymaps[kind] = { capture = true, run = function(ctx) run(ctx, kind, ctx.arg, false) end }
+    keymaps[kind] = { capture = true, run = function(ctx) run(ctx, kind, ctx.arg, false) end,
+      desc = FIND_DESC[kind] }
   end
   local function repeater(comma)
     return function(ctx)
@@ -1281,8 +1288,8 @@ local function install_find_keys(keymaps, run, on_empty)
       elseif on_empty then on_empty(ctx) end
     end
   end
-  keymaps[";"] = { run = repeater(false) }
-  keymaps[","] = { run = repeater(true) }
+  keymaps[";"] = { run = repeater(false), desc = "Repeat the last find" }
+  keymaps[","] = { run = repeater(true), desc = "Repeat the last find in the opposite direction" }
 end
 
 -- ── Named marks (keymap-state-mode.org §9.5) ──────────────────────────────────
@@ -1386,59 +1393,78 @@ iota.state.define("normal", {
   register = "prefix",
   fallback = function(_ctx) end,
   keymaps = {
-    ["i"] = { run = function(ctx) rec_insert(ctx) end },
-    ["h"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("left") end end },
-    ["l"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("right") end end },
-    ["j"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("down") end end },
-    ["k"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("up") end end },
-    ["0"] = { run = function(ctx) ctx.view:move("line_start") end },
-    ["$"] = { run = function(ctx) ctx.view:move("line_end") end },
-    ["^"] = { run = function(ctx) iota.op.move(ctx, "^") end },
-    ["{"] = { run = function(ctx) iota.op.move(ctx, "{") end },
-    ["}"] = { run = function(ctx) iota.op.move(ctx, "}") end },
-    ["%"] = { run = function(ctx) iota.op.move(ctx, "%") end },
-    ["H"] = { run = function(ctx) iota.op.move(ctx, viewport_motion(ctx.view, "H")) end },
-    ["M"] = { run = function(ctx) iota.op.move(ctx, viewport_motion(ctx.view, "M")) end },
-    ["L"] = { run = function(ctx) iota.op.move(ctx, viewport_motion(ctx.view, "L")) end },
-    ["G"] = { run = function(ctx) iota.op.move(ctx, G_motion(ctx)) end },
-    ["x"] = { run = function(ctx) rec_x(ctx) end },
-    ["u"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:undo() end end },
-    ["C-r"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:redo() end end },
-    ["d"] = { run = function(ctx) iota.op.enter(ctx, "delete") end },
-    ["c"] = { run = function(ctx) iota.op.enter(ctx, "change") end },
-    ["y"] = { run = function(ctx) iota.op.enter(ctx, "yank") end },
-    ["p"] = { run = function(ctx) rec_paste(ctx, true) end },
-    ["P"] = { run = function(ctx) rec_paste(ctx, false) end },
-    ["."] = { run = function(ctx) play(ctx) end },
+    ["i"] = { run = function(ctx) rec_insert(ctx) end, desc = "Insert before the caret" },
+    ["h"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("left") end end,
+      desc = "Move the caret left" },
+    ["l"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("right") end end,
+      desc = "Move the caret right" },
+    ["j"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("down") end end,
+      desc = "Move the caret down" },
+    ["k"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("up") end end,
+      desc = "Move the caret up" },
+    ["0"] = { run = function(ctx) ctx.view:move("line_start") end, desc = "Move to the start of the line" },
+    ["$"] = { run = function(ctx) ctx.view:move("line_end") end, desc = "Move to the end of the line" },
+    ["^"] = { run = function(ctx) iota.op.move(ctx, "^") end,
+      desc = "Move to the first non-blank of the line" },
+    ["{"] = { run = function(ctx) iota.op.move(ctx, "{") end, desc = "Move to the previous paragraph" },
+    ["}"] = { run = function(ctx) iota.op.move(ctx, "}") end, desc = "Move to the next paragraph" },
+    ["%"] = { run = function(ctx) iota.op.move(ctx, "%") end, desc = "Move to the matching bracket" },
+    ["H"] = { run = function(ctx) iota.op.move(ctx, viewport_motion(ctx.view, "H")) end,
+      desc = "Move to the top of the window" },
+    ["M"] = { run = function(ctx) iota.op.move(ctx, viewport_motion(ctx.view, "M")) end,
+      desc = "Move to the middle of the window" },
+    ["L"] = { run = function(ctx) iota.op.move(ctx, viewport_motion(ctx.view, "L")) end,
+      desc = "Move to the bottom of the window" },
+    ["G"] = { run = function(ctx) iota.op.move(ctx, G_motion(ctx)) end,
+      desc = "Go to the last line (or line N)" },
+    ["x"] = { run = function(ctx) rec_x(ctx) end, desc = "Delete the character under the caret" },
+    ["u"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:undo() end end, desc = "Undo" },
+    ["C-r"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:redo() end end, desc = "Redo" },
+    ["d"] = { run = function(ctx) iota.op.enter(ctx, "delete") end,
+      desc = "Delete with a motion or text object" },
+    ["c"] = { run = function(ctx) iota.op.enter(ctx, "change") end,
+      desc = "Change with a motion or text object" },
+    ["y"] = { run = function(ctx) iota.op.enter(ctx, "yank") end,
+      desc = "Yank with a motion or text object" },
+    ["p"] = { run = function(ctx) rec_paste(ctx, true) end, desc = "Paste after the caret" },
+    ["P"] = { run = function(ctx) rec_paste(ctx, false) end, desc = "Paste before the caret" },
+    ["."] = { run = function(ctx) play(ctx) end, desc = "Repeat the last change" },
     -- Named marks (§9.5): the next key is the mark name (`ctx.arg`, §6.1 capture).
-    ["m"] = { capture = true, run = function(ctx) set_mark(ctx, ctx.arg) end },
-    ["`"] = { capture = true, run = function(ctx) goto_mark(ctx, ctx.arg, false) end },
-    ["'"] = { capture = true, run = function(ctx) goto_mark(ctx, ctx.arg, true) end },
-    ["w"] = { run = function(ctx) iota.op.move(ctx, "w") end },
-    ["b"] = { run = function(ctx) iota.op.move(ctx, "b") end },
-    ["e"] = { run = function(ctx) iota.op.move(ctx, "e") end },
-    ["W"] = { run = function(ctx) iota.op.move(ctx, "W") end },
-    ["B"] = { run = function(ctx) iota.op.move(ctx, "B") end },
-    ["E"] = { run = function(ctx) iota.op.move(ctx, "E") end },
-    ["K"] = { run = "lsp-hover" },
+    ["m"] = { capture = true, run = function(ctx) set_mark(ctx, ctx.arg) end, desc = "Set a mark: m{a-z}" },
+    ["`"] = { capture = true, run = function(ctx) goto_mark(ctx, ctx.arg, false) end,
+      desc = "Jump to a mark's position: `{a-z}" },
+    ["'"] = { capture = true, run = function(ctx) goto_mark(ctx, ctx.arg, true) end,
+      desc = "Jump to a mark's line: '{a-z}" },
+    ["w"] = { run = function(ctx) iota.op.move(ctx, "w") end, desc = "Move to the next word start" },
+    ["b"] = { run = function(ctx) iota.op.move(ctx, "b") end, desc = "Move to the previous word start" },
+    ["e"] = { run = function(ctx) iota.op.move(ctx, "e") end, desc = "Move to the end of the word" },
+    ["W"] = { run = function(ctx) iota.op.move(ctx, "W") end, desc = "Move to the next WORD start" },
+    ["B"] = { run = function(ctx) iota.op.move(ctx, "B") end, desc = "Move to the previous WORD start" },
+    ["E"] = { run = function(ctx) iota.op.move(ctx, "E") end, desc = "Move to the end of the WORD" },
+    ["K"] = { run = "lsp-hover", desc = "Show hover information" },
     ["g"] = {
-      ["d"] = { run = "lsp-definition" },
-      ["r"] = { run = "lsp-references" },
-      ["g"] = { run = function(ctx) iota.op.move(ctx, "gg") end },
+      ["d"] = { run = "lsp-definition", desc = "Go to definition" },
+      ["r"] = { run = "lsp-references", desc = "List references" },
+      ["g"] = { run = function(ctx) iota.op.move(ctx, "gg") end, desc = "Go to the first line (or line N)" },
     },
     ["]"] = {
-      ["f"] = { run = function(ctx) iota.op.move(ctx, "]f") end },
-      ["d"] = { run = "lsp-next-diagnostic" },
+      ["f"] = { run = function(ctx) iota.op.move(ctx, "]f") end, desc = "Move to the next function start" },
+      ["d"] = { run = "lsp-next-diagnostic", desc = "Go to the next diagnostic" },
     },
     ["["] = {
-      ["f"] = { run = function(ctx) iota.op.move(ctx, "[f") end },
-      ["d"] = { run = "lsp-prev-diagnostic" },
+      ["f"] = { run = function(ctx) iota.op.move(ctx, "[f") end,
+        desc = "Move to the previous function start" },
+      ["d"] = { run = "lsp-prev-diagnostic", desc = "Go to the previous diagnostic" },
     },
     -- Page motions (G1-3): full page / half page, up/down.
-    ["C-f"] = { run = function(ctx) iota.op.move(ctx, page_motion(ctx.view, true)) end },
-    ["C-b"] = { run = function(ctx) iota.op.move(ctx, page_motion(ctx.view, false)) end },
-    ["C-d"] = { run = function(ctx) iota.op.move(ctx, half_page(ctx, true)) end },
-    ["C-u"] = { run = function(ctx) iota.op.move(ctx, half_page(ctx, false)) end },
+    ["C-f"] = { run = function(ctx) iota.op.move(ctx, page_motion(ctx.view, true)) end,
+      desc = "Scroll down a page" },
+    ["C-b"] = { run = function(ctx) iota.op.move(ctx, page_motion(ctx.view, false)) end,
+      desc = "Scroll up a page" },
+    ["C-d"] = { run = function(ctx) iota.op.move(ctx, half_page(ctx, true)) end,
+      desc = "Scroll down half a page (a count sets the size)" },
+    ["C-u"] = { run = function(ctx) iota.op.move(ctx, half_page(ctx, false)) end,
+      desc = "Scroll up half a page (a count sets the size)" },
     ["v"] = { run = function(ctx)
       -- Vim's visual is inclusive of the char under the cursor: grow each head
       -- one boundary forward so a bare `vd` deletes that char. Selections stay
@@ -1449,27 +1475,35 @@ iota.state.define("normal", {
       end
       ctx.view:extend(targets)
       ctx.view:set_state("visual")
-    end },
-    ["C-v"] = { run = function(ctx) block_enter(ctx) end },
+    end, desc = "Enter visual mode" },
+    ["C-v"] = { run = function(ctx) block_enter(ctx) end, desc = "Enter visual block mode" },
     -- Window splits (G3-7): the classic `C-w` chords over the neutral
     -- `iota.window` split-tree. Multi-token trie (Slice B), like `]f`/`[f`.
     ["C-w"] = {
-      ["s"] = { run = function(ctx) iota.window.split(ctx, "h") end },
-      ["v"] = { run = function(ctx) iota.window.split(ctx, "v") end },
-      ["w"] = { run = function(ctx) iota.window.focus_next(ctx) end },
-      ["q"] = { run = function(ctx) iota.window.close(ctx) end },
+      ["s"] = { run = function(ctx) iota.window.split(ctx, "h") end, desc = "Split the window horizontally" },
+      ["v"] = { run = function(ctx) iota.window.split(ctx, "v") end, desc = "Split the window vertically" },
+      ["w"] = { run = function(ctx) iota.window.focus_next(ctx) end, desc = "Focus the next window" },
+      ["q"] = { run = function(ctx) iota.window.close(ctx) end, desc = "Close the window" },
       -- Grow/shrink (W1-6) over the neutral resize primitive, 0.05 per
       -- count step (`3 C-w +`).
-      ["+"] = { run = function(ctx) iota.window.resize(ctx, "height", 0.05 * (ctx.count or 1)) end },
-      ["-"] = { run = function(ctx) iota.window.resize(ctx, "height", -0.05 * (ctx.count or 1)) end },
-      [">"] = { run = function(ctx) iota.window.resize(ctx, "width", 0.05 * (ctx.count or 1)) end },
-      ["<"] = { run = function(ctx) iota.window.resize(ctx, "width", -0.05 * (ctx.count or 1)) end },
+      ["+"] = { run = function(ctx) iota.window.resize(ctx, "height", 0.05 * (ctx.count or 1)) end,
+        desc = "Increase the window's height" },
+      ["-"] = { run = function(ctx) iota.window.resize(ctx, "height", -0.05 * (ctx.count or 1)) end,
+        desc = "Decrease the window's height" },
+      [">"] = { run = function(ctx) iota.window.resize(ctx, "width", 0.05 * (ctx.count or 1)) end,
+        desc = "Increase the window's width" },
+      ["<"] = { run = function(ctx) iota.window.resize(ctx, "width", -0.05 * (ctx.count or 1)) end,
+        desc = "Decrease the window's width" },
       -- Directional focus and close-others over the neutral helpers.
-      ["h"] = { run = function(ctx) iota.window.focus_direction(ctx, "left") end },
-      ["j"] = { run = function(ctx) iota.window.focus_direction(ctx, "down") end },
-      ["k"] = { run = function(ctx) iota.window.focus_direction(ctx, "up") end },
-      ["l"] = { run = function(ctx) iota.window.focus_direction(ctx, "right") end },
-      ["o"] = { run = function(ctx) iota.window.close_others(ctx) end },
+      ["h"] = { run = function(ctx) iota.window.focus_direction(ctx, "left") end,
+        desc = "Focus the window to the left" },
+      ["j"] = { run = function(ctx) iota.window.focus_direction(ctx, "down") end,
+        desc = "Focus the window below" },
+      ["k"] = { run = function(ctx) iota.window.focus_direction(ctx, "up") end,
+        desc = "Focus the window above" },
+      ["l"] = { run = function(ctx) iota.window.focus_direction(ctx, "right") end,
+        desc = "Focus the window to the right" },
+      ["o"] = { run = function(ctx) iota.window.close_others(ctx) end, desc = "Close every other window" },
     },
     -- Ex command line (§9.7): `:` is vim policy over the neutral command-line
     -- state; the prompt prefix and ex-command vocabulary are this package's.
@@ -1477,23 +1511,25 @@ iota.state.define("normal", {
     -- neutral line entry (runtime/vim/ex.lua, loaded after this chunk).
     [":"] = { run = function(ctx)
       iota.commandline.enter(ctx, ":", { parse = iota.vim.ex and iota.vim.ex.parse })
-    end },
+    end, desc = "Enter the ex command line" },
     -- Incremental search (Phase 7, docs/search.org §11): `/`/`?` over the
     -- neutral search state, landing a bare caret at the match start
     -- (`select = false` — the selection-first default is core policy, the
     -- collapsed caret is vim's). `n`/`N` honor counts like `;`/`,`.
     ["/"] = { run = function(ctx)
       iota.search.start(ctx, { direction = "forward", select = false })
-    end },
+    end, desc = "Start incremental search forward" },
     ["?"] = { run = function(ctx)
       iota.search.start(ctx, { direction = "backward", select = false })
-    end },
-    ["n"] = { run = "search-next" },
-    ["N"] = { run = "search-prev" },
+    end, desc = "Start incremental search backward" },
+    ["n"] = { run = "search-next", desc = "Repeat the last search" },
+    ["N"] = { run = "search-prev", desc = "Repeat the last search in the opposite direction" },
     -- `*`/`#`: whole-word search for the word under (or next after) the
     -- caret, seeding the shared last-search so `n`/`N` continue it.
-    ["*"] = { run = function(ctx) word_search(ctx, "forward") end },
-    ["#"] = { run = function(ctx) word_search(ctx, "backward") end },
+    ["*"] = { run = function(ctx) word_search(ctx, "forward") end,
+      desc = "Search for the word under the caret" },
+    ["#"] = { run = function(ctx) word_search(ctx, "backward") end,
+      desc = "Search backward for the word under the caret" },
   },
 })
 
@@ -1517,39 +1553,64 @@ iota.state.define("visual", {
   on_enter = function() iota.status("-- VISUAL --") end,
   on_exit = function() iota.status("") end,
   keymaps = {
-    ["<esc>"] = { run = function(ctx) ctx.view:collapse_selections(); ctx.view:set_state("normal") end },
-    ["v"]     = { run = function(ctx) ctx.view:collapse_selections(); ctx.view:set_state("normal") end },
-    ["h"] = { run = function(ctx) iota.op.extend(ctx, "h") end },
-    ["l"] = { run = function(ctx) iota.op.extend(ctx, "l") end },
-    ["0"] = { run = function(ctx) iota.op.extend(ctx, "0") end },
-    ["$"] = { run = function(ctx) iota.op.extend(ctx, "$") end },
-    ["^"] = { run = function(ctx) iota.op.extend(ctx, "^") end },
-    ["{"] = { run = function(ctx) iota.op.extend(ctx, "{") end },
-    ["}"] = { run = function(ctx) iota.op.extend(ctx, "}") end },
-    ["%"] = { run = function(ctx) iota.op.extend(ctx, "%") end },
-    ["H"] = { run = function(ctx) iota.op.extend(ctx, viewport_motion(ctx.view, "H")) end },
-    ["M"] = { run = function(ctx) iota.op.extend(ctx, viewport_motion(ctx.view, "M")) end },
-    ["L"] = { run = function(ctx) iota.op.extend(ctx, viewport_motion(ctx.view, "L")) end },
-    ["G"] = { run = function(ctx) iota.op.extend(ctx, G_motion(ctx)) end },
-    ["j"] = { run = function(ctx) iota.op.extend(ctx, "j") end },
-    ["k"] = { run = function(ctx) iota.op.extend(ctx, "k") end },
-    ["w"] = { run = function(ctx) iota.op.extend(ctx, "w") end },
-    ["b"] = { run = function(ctx) iota.op.extend(ctx, "b") end },
-    ["e"] = { run = function(ctx) iota.op.extend(ctx, "e") end },
-    ["W"] = { run = function(ctx) iota.op.extend(ctx, "W") end },
-    ["B"] = { run = function(ctx) iota.op.extend(ctx, "B") end },
-    ["E"] = { run = function(ctx) iota.op.extend(ctx, "E") end },
-    ["g"] = { ["g"] = { run = function(ctx) iota.op.extend(ctx, "gg") end } },
-    ["]"] = { ["f"] = { run = function(ctx) iota.op.extend(ctx, "]f") end } },
-    ["["] = { ["f"] = { run = function(ctx) iota.op.extend(ctx, "[f") end } },
+    ["<esc>"] = { run = function(ctx) ctx.view:collapse_selections(); ctx.view:set_state("normal") end,
+      desc = "Exit visual mode" },
+    ["v"]     = { run = function(ctx) ctx.view:collapse_selections(); ctx.view:set_state("normal") end,
+      desc = "Exit visual mode" },
+    ["h"] = { run = function(ctx) iota.op.extend(ctx, "h") end, desc = "Extend the selection left" },
+    ["l"] = { run = function(ctx) iota.op.extend(ctx, "l") end, desc = "Extend the selection right" },
+    ["0"] = { run = function(ctx) iota.op.extend(ctx, "0") end,
+      desc = "Extend the selection to the start of the line" },
+    ["$"] = { run = function(ctx) iota.op.extend(ctx, "$") end,
+      desc = "Extend the selection to the end of the line" },
+    ["^"] = { run = function(ctx) iota.op.extend(ctx, "^") end,
+      desc = "Extend the selection to the first non-blank" },
+    ["{"] = { run = function(ctx) iota.op.extend(ctx, "{") end,
+      desc = "Extend the selection to the previous paragraph" },
+    ["}"] = { run = function(ctx) iota.op.extend(ctx, "}") end,
+      desc = "Extend the selection to the next paragraph" },
+    ["%"] = { run = function(ctx) iota.op.extend(ctx, "%") end,
+      desc = "Extend the selection to the matching bracket" },
+    ["H"] = { run = function(ctx) iota.op.extend(ctx, viewport_motion(ctx.view, "H")) end,
+      desc = "Extend the selection to the top of the window" },
+    ["M"] = { run = function(ctx) iota.op.extend(ctx, viewport_motion(ctx.view, "M")) end,
+      desc = "Extend the selection to the middle of the window" },
+    ["L"] = { run = function(ctx) iota.op.extend(ctx, viewport_motion(ctx.view, "L")) end,
+      desc = "Extend the selection to the bottom of the window" },
+    ["G"] = { run = function(ctx) iota.op.extend(ctx, G_motion(ctx)) end,
+      desc = "Extend the selection to the last line (or line N)" },
+    ["j"] = { run = function(ctx) iota.op.extend(ctx, "j") end, desc = "Extend the selection down" },
+    ["k"] = { run = function(ctx) iota.op.extend(ctx, "k") end, desc = "Extend the selection up" },
+    ["w"] = { run = function(ctx) iota.op.extend(ctx, "w") end,
+      desc = "Extend the selection to the next word start" },
+    ["b"] = { run = function(ctx) iota.op.extend(ctx, "b") end,
+      desc = "Extend the selection to the previous word start" },
+    ["e"] = { run = function(ctx) iota.op.extend(ctx, "e") end,
+      desc = "Extend the selection to the end of the word" },
+    ["W"] = { run = function(ctx) iota.op.extend(ctx, "W") end,
+      desc = "Extend the selection to the next WORD start" },
+    ["B"] = { run = function(ctx) iota.op.extend(ctx, "B") end,
+      desc = "Extend the selection to the previous WORD start" },
+    ["E"] = { run = function(ctx) iota.op.extend(ctx, "E") end,
+      desc = "Extend the selection to the end of the WORD" },
+    ["g"] = { ["g"] = { run = function(ctx) iota.op.extend(ctx, "gg") end,
+      desc = "Extend the selection to the first line (or line N)" } },
+    ["]"] = { ["f"] = { run = function(ctx) iota.op.extend(ctx, "]f") end,
+      desc = "Extend the selection to the next function start" } },
+    ["["] = { ["f"] = { run = function(ctx) iota.op.extend(ctx, "[f") end,
+      desc = "Extend the selection to the previous function start" } },
     -- Page motions (G1-3): grow the selection a full/half page up/down.
-    ["C-f"] = { run = function(ctx) iota.op.extend(ctx, page_motion(ctx.view, true)) end },
-    ["C-b"] = { run = function(ctx) iota.op.extend(ctx, page_motion(ctx.view, false)) end },
-    ["C-d"] = { run = function(ctx) iota.op.extend(ctx, half_page(ctx, true)) end },
-    ["C-u"] = { run = function(ctx) iota.op.extend(ctx, half_page(ctx, false)) end },
-    ["d"] = { run = function(ctx) rec_visual(ctx, "delete") end },
-    ["c"] = { run = function(ctx) rec_visual(ctx, "change") end },
-    ["y"] = { run = function(ctx) rec_visual(ctx, "yank") end },
+    ["C-f"] = { run = function(ctx) iota.op.extend(ctx, page_motion(ctx.view, true)) end,
+      desc = "Extend the selection down a page" },
+    ["C-b"] = { run = function(ctx) iota.op.extend(ctx, page_motion(ctx.view, false)) end,
+      desc = "Extend the selection up a page" },
+    ["C-d"] = { run = function(ctx) iota.op.extend(ctx, half_page(ctx, true)) end,
+      desc = "Extend the selection down half a page (a count sets the size)" },
+    ["C-u"] = { run = function(ctx) iota.op.extend(ctx, half_page(ctx, false)) end,
+      desc = "Extend the selection up half a page (a count sets the size)" },
+    ["d"] = { run = function(ctx) rec_visual(ctx, "delete") end, desc = "Delete the selection" },
+    ["c"] = { run = function(ctx) rec_visual(ctx, "change") end, desc = "Change the selection" },
+    ["y"] = { run = function(ctx) rec_visual(ctx, "yank") end, desc = "Yank the selection" },
   },
 })
 
@@ -1565,20 +1626,21 @@ iota.state.define("visual-block", {
   on_enter = function() iota.status("-- VISUAL BLOCK --") end,
   on_exit = function() iota.status("") end,
   keymaps = {
-    ["<esc>"] = { run = function(ctx) block_exit(ctx) end },
-    ["C-v"]   = { run = function(ctx) block_exit(ctx) end },
-    ["h"] = { run = function(ctx) block_step_col(ctx, -1) end },
-    ["l"] = { run = function(ctx) block_step_col(ctx, 1) end },
-    ["j"] = { run = function(ctx) block_step_line(ctx, 1) end },
-    ["k"] = { run = function(ctx) block_step_line(ctx, -1) end },
-    ["0"] = { run = function(ctx) block_set_col(ctx, 0) end },
+    ["<esc>"] = { run = function(ctx) block_exit(ctx) end, desc = "Exit visual block mode" },
+    ["C-v"]   = { run = function(ctx) block_exit(ctx) end, desc = "Exit visual block mode" },
+    ["h"] = { run = function(ctx) block_step_col(ctx, -1) end, desc = "Move the block's head corner left" },
+    ["l"] = { run = function(ctx) block_step_col(ctx, 1) end, desc = "Move the block's head corner right" },
+    ["j"] = { run = function(ctx) block_step_line(ctx, 1) end, desc = "Move the block's head corner down" },
+    ["k"] = { run = function(ctx) block_step_line(ctx, -1) end, desc = "Move the block's head corner up" },
+    ["0"] = { run = function(ctx) block_set_col(ctx, 0) end,
+      desc = "Move the block's head corner to the start of the line" },
     ["$"] = { run = function(ctx)
       local rect = block[ctx.view:id()]
       block_set_col(ctx, ctx.buffer:line_content_len(rect.head.line))
-    end },
-    ["d"] = { run = function(ctx) rec_block(ctx, "delete") end },
-    ["c"] = { run = function(ctx) rec_block(ctx, "change") end },
-    ["y"] = { run = function(ctx) rec_block(ctx, "yank") end },
+    end, desc = "Move the block's head corner to the end of the line" },
+    ["d"] = { run = function(ctx) rec_block(ctx, "delete") end, desc = "Delete the block" },
+    ["c"] = { run = function(ctx) rec_block(ctx, "change") end, desc = "Change the block" },
+    ["y"] = { run = function(ctx) rec_block(ctx, "yank") end, desc = "Yank the block" },
   },
 })
 
@@ -1587,46 +1649,61 @@ iota.state.define("operator-pending", {
   count = "prefix",
   fallback = function(_ctx) end,
   keymaps = {
-    ["<esc>"] = { run = function(ctx) iota.op.cancel(ctx) end },
-    ["h"] = { run = function(ctx) rec_motion(ctx, "h") end },
-    ["l"] = { run = function(ctx) rec_motion(ctx, "l") end },
-    ["0"] = { run = function(ctx) rec_motion(ctx, "0") end },
-    ["$"] = { run = function(ctx) rec_motion(ctx, "$") end },
-    ["^"] = { run = function(ctx) rec_motion(ctx, "^") end },
-    ["{"] = { run = function(ctx) rec_motion(ctx, "{") end },
-    ["}"] = { run = function(ctx) rec_motion(ctx, "}") end },
-    ["%"] = { run = function(ctx) rec_motion(ctx, "%") end },
-    ["H"] = { run = function(ctx) rec_motion(ctx, viewport_motion(ctx.view, "H")) end },
-    ["M"] = { run = function(ctx) rec_motion(ctx, viewport_motion(ctx.view, "M")) end },
-    ["L"] = { run = function(ctx) rec_motion(ctx, viewport_motion(ctx.view, "L")) end },
-    ["G"] = { run = function(ctx) rec_motion(ctx, G_motion(ctx)) end },
-    ["j"] = { run = function(ctx) rec_motion(ctx, "j") end },
-    ["k"] = { run = function(ctx) rec_motion(ctx, "k") end },
-    ["w"] = { run = function(ctx) rec_motion(ctx, "w") end },
-    ["b"] = { run = function(ctx) rec_motion(ctx, "b") end },
-    ["e"] = { run = function(ctx) rec_motion(ctx, "e") end },
-    ["W"] = { run = function(ctx) rec_motion(ctx, "W") end },
-    ["B"] = { run = function(ctx) rec_motion(ctx, "B") end },
-    ["E"] = { run = function(ctx) rec_motion(ctx, "E") end },
-    ["g"] = { ["g"] = { run = function(ctx) rec_motion(ctx, "gg") end } },
-    ["d"] = { run = function(ctx) rec_linewise(ctx) end },
-    ["c"] = { run = function(ctx) rec_linewise(ctx) end },
-    ["y"] = { run = function(ctx) rec_linewise(ctx) end },
-    ["]"] = { ["f"] = { run = function(ctx) rec_motion(ctx, "]f") end } },
-    ["["] = { ["f"] = { run = function(ctx) rec_motion(ctx, "[f") end } },
+    ["<esc>"] = { run = function(ctx) iota.op.cancel(ctx) end, desc = "Cancel the pending operator" },
+    ["h"] = { run = function(ctx) rec_motion(ctx, "h") end, desc = "Move the caret left" },
+    ["l"] = { run = function(ctx) rec_motion(ctx, "l") end, desc = "Move the caret right" },
+    ["0"] = { run = function(ctx) rec_motion(ctx, "0") end, desc = "Move to the start of the line" },
+    ["$"] = { run = function(ctx) rec_motion(ctx, "$") end, desc = "Move to the end of the line" },
+    ["^"] = { run = function(ctx) rec_motion(ctx, "^") end,
+      desc = "Move to the first non-blank of the line" },
+    ["{"] = { run = function(ctx) rec_motion(ctx, "{") end, desc = "Move to the previous paragraph" },
+    ["}"] = { run = function(ctx) rec_motion(ctx, "}") end, desc = "Move to the next paragraph" },
+    ["%"] = { run = function(ctx) rec_motion(ctx, "%") end, desc = "Move to the matching bracket" },
+    ["H"] = { run = function(ctx) rec_motion(ctx, viewport_motion(ctx.view, "H")) end,
+      desc = "Move to the top of the window" },
+    ["M"] = { run = function(ctx) rec_motion(ctx, viewport_motion(ctx.view, "M")) end,
+      desc = "Move to the middle of the window" },
+    ["L"] = { run = function(ctx) rec_motion(ctx, viewport_motion(ctx.view, "L")) end,
+      desc = "Move to the bottom of the window" },
+    ["G"] = { run = function(ctx) rec_motion(ctx, G_motion(ctx)) end,
+      desc = "Go to the last line (or line N)" },
+    ["j"] = { run = function(ctx) rec_motion(ctx, "j") end, desc = "Move down a line" },
+    ["k"] = { run = function(ctx) rec_motion(ctx, "k") end, desc = "Move up a line" },
+    ["w"] = { run = function(ctx) rec_motion(ctx, "w") end, desc = "Move to the next word start" },
+    ["b"] = { run = function(ctx) rec_motion(ctx, "b") end, desc = "Move to the previous word start" },
+    ["e"] = { run = function(ctx) rec_motion(ctx, "e") end, desc = "Move to the end of the word" },
+    ["W"] = { run = function(ctx) rec_motion(ctx, "W") end, desc = "Move to the next WORD start" },
+    ["B"] = { run = function(ctx) rec_motion(ctx, "B") end, desc = "Move to the previous WORD start" },
+    ["E"] = { run = function(ctx) rec_motion(ctx, "E") end, desc = "Move to the end of the WORD" },
+    ["g"] = { ["g"] = { run = function(ctx) rec_motion(ctx, "gg") end,
+      desc = "Go to the first line (or line N)" } },
+    ["d"] = { run = function(ctx) rec_linewise(ctx) end,
+      desc = "Apply the pending operator to whole line(s)" },
+    ["c"] = { run = function(ctx) rec_linewise(ctx) end,
+      desc = "Apply the pending operator to whole line(s)" },
+    ["y"] = { run = function(ctx) rec_linewise(ctx) end,
+      desc = "Apply the pending operator to whole line(s)" },
+    ["]"] = { ["f"] = { run = function(ctx) rec_motion(ctx, "]f") end,
+      desc = "Move to the next function start" } },
+    ["["] = { ["f"] = { run = function(ctx) rec_motion(ctx, "[f") end,
+      desc = "Move to the previous function start" } },
     -- Page motions (G1-3): fall out of the same motion seam, so `d C-f` etc.
     -- compose for free — no page-specific operator plumbing.
-    ["C-f"] = { run = function(ctx) rec_motion(ctx, page_motion(ctx.view, true)) end },
-    ["C-b"] = { run = function(ctx) rec_motion(ctx, page_motion(ctx.view, false)) end },
-    ["C-d"] = { run = function(ctx) rec_motion(ctx, half_page(ctx, true)) end },
-    ["C-u"] = { run = function(ctx) rec_motion(ctx, half_page(ctx, false)) end },
+    ["C-f"] = { run = function(ctx) rec_motion(ctx, page_motion(ctx.view, true)) end,
+      desc = "Scroll down a page" },
+    ["C-b"] = { run = function(ctx) rec_motion(ctx, page_motion(ctx.view, false)) end,
+      desc = "Scroll up a page" },
+    ["C-d"] = { run = function(ctx) rec_motion(ctx, half_page(ctx, true)) end,
+      desc = "Scroll down half a page (a count sets the size)" },
+    ["C-u"] = { run = function(ctx) rec_motion(ctx, half_page(ctx, false)) end,
+      desc = "Scroll up half a page (a count sets the size)" },
     ["i"] = {
-      ["w"] = { run = function(ctx) rec_textobject(ctx, "iw") end },
-      ["f"] = { run = function(ctx) rec_textobject(ctx, "if") end },
+      ["w"] = { run = function(ctx) rec_textobject(ctx, "iw") end, desc = "Inner word" },
+      ["f"] = { run = function(ctx) rec_textobject(ctx, "if") end, desc = "Inner function" },
     },
     ["a"] = {
-      ["w"] = { run = function(ctx) rec_textobject(ctx, "aw") end },
-      ["f"] = { run = function(ctx) rec_textobject(ctx, "af") end },
+      ["w"] = { run = function(ctx) rec_textobject(ctx, "aw") end, desc = "A word" },
+      ["f"] = { run = function(ctx) rec_textobject(ctx, "af") end, desc = "A function" },
     },
   },
 })
@@ -1659,26 +1736,46 @@ local OBJECT_KEYS = { "w", "W", "f", "p" }
 for key in pairs(PAIR_KEYS) do OBJECT_KEYS[#OBJECT_KEYS + 1] = key end
 for key in pairs(QUOTE_KEYS) do OBJECT_KEYS[#OBJECT_KEYS + 1] = key end
 
+-- A human-readable noun for a text-object key, shared by every place below
+-- that binds `i`/`a` in a loop (operator-pending and visual).
+local OBJECT_NOUNS = { w = "word", W = "WORD", f = "function", p = "paragraph" }
+local function object_desc(inner, key)
+  local noun = OBJECT_NOUNS[key]
+  if noun then return (inner and "Inner " or "A ") .. noun end
+  local pair = PAIR_KEYS[key]
+  if pair then return (inner and "Inner " or "Around ") .. pair[1] .. "…" .. pair[2] .. " pair" end
+  local quote = QUOTE_KEYS[key]
+  return (inner and "Inner " or "Around ") .. quote .. "…" .. quote .. " string"
+end
+
 do
   local op_keymaps = iota.state.__defs["operator-pending"].keymaps
   for _, key in ipairs({ "W", "p" }) do
-    op_keymaps.i[key] = { run = function(ctx) rec_textobject(ctx, "i" .. key) end }
-    op_keymaps.a[key] = { run = function(ctx) rec_textobject(ctx, "a" .. key) end }
+    op_keymaps.i[key] = { run = function(ctx) rec_textobject(ctx, "i" .. key) end,
+      desc = object_desc(true, key) }
+    op_keymaps.a[key] = { run = function(ctx) rec_textobject(ctx, "a" .. key) end,
+      desc = object_desc(false, key) }
   end
   for key in pairs(QUOTE_KEYS) do
-    op_keymaps.i[key] = { run = function(ctx) rec_textobject(ctx, "i" .. key) end }
-    op_keymaps.a[key] = { run = function(ctx) rec_textobject(ctx, "a" .. key) end }
+    op_keymaps.i[key] = { run = function(ctx) rec_textobject(ctx, "i" .. key) end,
+      desc = object_desc(true, key) }
+    op_keymaps.a[key] = { run = function(ctx) rec_textobject(ctx, "a" .. key) end,
+      desc = object_desc(false, key) }
   end
   for key, p in pairs(PAIR_KEYS) do
-    op_keymaps.i[key] = { run = function(ctx) rec_pair(ctx, p[1], p[2], true) end }
-    op_keymaps.a[key] = { run = function(ctx) rec_pair(ctx, p[1], p[2], false) end }
+    op_keymaps.i[key] = { run = function(ctx) rec_pair(ctx, p[1], p[2], true) end,
+      desc = object_desc(true, key) }
+    op_keymaps.a[key] = { run = function(ctx) rec_pair(ctx, p[1], p[2], false) end,
+      desc = object_desc(false, key) }
   end
 
   local vis_keymaps = iota.state.__defs.visual.keymaps
   vis_keymaps.i, vis_keymaps.a = {}, {}
   for _, key in ipairs(OBJECT_KEYS) do
-    vis_keymaps.i[key] = { run = function(ctx) select_textobject(ctx, "i" .. key) end }
-    vis_keymaps.a[key] = { run = function(ctx) select_textobject(ctx, "a" .. key) end }
+    vis_keymaps.i[key] = { run = function(ctx) select_textobject(ctx, "i" .. key) end,
+      desc = object_desc(true, key) }
+    vis_keymaps.a[key] = { run = function(ctx) select_textobject(ctx, "a" .. key) end,
+      desc = object_desc(false, key) }
   end
 end
 
@@ -1705,7 +1802,7 @@ iota.keymap.base["<esc>"] = { run = function(ctx)
     ctx.view:collapse_cursors()
   end
   ctx.view:set_state("normal")
-end }
+end, desc = "Return to normal mode" }
 
 -- Search policy (docs/search.org §11): vim keeps match highlights up after an
 -- accepted search (hlsearch); `:noh` (runtime/vim/ex.lua) clears it through
