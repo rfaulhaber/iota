@@ -1809,7 +1809,7 @@ no earlier work depends on it.)* Resolved 2026-07-28 (AC-1): keep
 *** DONE Delete =iota.txt= and =iota-features.txt= from the project folder
 Confirmed intentionally removed (AC-7, 2026-07-29).
 
-* Core Phases [/]
+* DONE Core Phases [/]
 
 ** DONE Phase 1: Foundation + Walking Skeleton [/]
 :PROPERTIES:
@@ -2021,7 +2021,7 @@ phase. *Phase closed 2026-07-14.*
 Usable editor with syntax highlighting, structural navigation, and search.
 No LSP/completion. Brave early adopters welcome.
 
-* Alpha Checkpoint Review (opened 2026-07-14) [8/8]
+* DONE Alpha Checkpoint Review (opened 2026-07-14) [8/8]
 
 Phase 7 closed 2026-07-14; the ALPHA gate above ("usable editor with
 syntax highlighting, structural navigation, and search — no
@@ -2256,7 +2256,7 @@ completion → LSP → vim/emacs → workspaces → docs. The real questions:
     comfortable doing so, probably after some time of daily driving, and then make an announcement when I feel that that is solid
     enough
 
-* Post-Core Phases [/]
+* TODO Post-Core Phases [2/5]
 (Sequencing below is intent, not schedule. Re-plan at alpha.)
 
 ** DONE Phase 8: Completion Framework (1-2 months)

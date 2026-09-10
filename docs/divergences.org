@@ -42,7 +42,7 @@ into a buffer, watch it render through the protocol, move the caret, and save â€
 decision #17's milestone. Input interpretation is a hardcoded Rust placeholder
 for the Lua dispatcher (D7).
 
-* Decisions [/]
+* Decisions [5/8]
 ** TODO D1 â€” Internal offsets: *byte offsets* [/]
 /Status: largely resolved 2026-06-28; property tests pending./
 
@@ -319,7 +319,7 @@ CLOSED: [2026-06-30 Tue]
   Tests updated to =local ok, err = ...; err.code == ...=, plus a
   missing-file =ENOENT= case.
 
-* Smaller items / cleanup [/]
+* Smaller items / cleanup [10/14]
 - [X] CI was red: =cargo clippy --workspace --all-targets -D warnings= failed
   (test =unwrap=s + style lints). Fixed 2026-06-28.
 - [X] Lint inheritance was inconsistent: only root + =iota-core= had
@@ -388,7 +388,7 @@ CLOSED: [2026-06-30 Tue]
 - [ ] =luajit-src= compiles as a transitive build-dep of =mlua-sys='s default
   feature; the active backend is =lua54=. Harmless, noted for clarity.
 
-* Phase 0 deliverables [/]
+* Phase 0 deliverables [5/5]
 All dispositioned by the alpha checkpoint review (AC-1 and AC-7,
 =iota-project-plan.org=).
 
