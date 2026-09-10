@@ -1872,32 +1872,60 @@ mod tests {
 
     // ── RR-5: the measure_long_line harness, H3(c) (P3) ──────────────────
 
-    /// H3(c) of the P3 scaling harness (docs/async-loop.org §4.3):
-    /// `stage_save`'s synchronous segment on this branch — the encode
-    /// (`encoding::encode`), version capture, and write registration —
-    /// before a later slice moves the encode off-thread; this number is
-    /// that slice's "before". Every iteration stages to its own path so
-    /// none refuses as already in flight, and no write is ever spawned
-    /// (that only happens through `iota.io.save`'s yield), so nothing
-    /// needs draining. Run:
+    /// H3(c) of the P3 scaling harness (DESIGN §4.3): `stage_save`'s
+    /// synchronous segment on this branch — the encode (`encoding::encode`),
+    /// version capture, and write registration — before a later slice moves
+    /// the encode off-thread; this number is that slice's "before". Swept
+    /// against one logical line as well as the same bytes wrapped at 80
+    /// columns, since the encode walks the rope's line structure and a
+    /// single-line shape was otherwise unmeasured. Every iteration stages
+    /// to its own path so none refuses as already in flight, and no write
+    /// is ever spawned (that only happens through `iota.io.save`'s yield),
+    /// so nothing needs draining. Run:
     /// `cargo test -p iota-lua --release measure_long_line -- --ignored --nocapture`
     #[tokio::test]
     #[ignore]
     #[allow(clippy::print_stdout)]
     async fn measure_long_line() {
+        fn filled(bytes: usize, wrap: Option<usize>) -> String {
+            let unit = "the quick brown fox jumps over the lazy dog and then trots home ";
+            let mut out = String::with_capacity(bytes);
+            let mut col = 0usize;
+            'fill: loop {
+                for ch in unit.chars() {
+                    if out.len() >= bytes {
+                        break 'fill;
+                    }
+                    out.push(ch);
+                    col += 1;
+                    if let Some(w) = wrap
+                        && col >= w
+                    {
+                        out.push('\n');
+                        col = 0;
+                    }
+                }
+            }
+            out
+        }
+
         let p50 = |v: &mut Vec<u128>| {
             v.sort_unstable();
             v[v.len() / 2]
         };
 
-        println!("{:>10}  {:>16}", "bytes", "stage_save p50us");
+        println!(
+            "{:>15}  {:>10}  {:>16}",
+            "shape", "bytes", "stage_save p50us"
+        );
 
-        for &bytes in &[64 * 1024usize, 1024 * 1024] {
-            let text: String = "the quick brown fox jumps over the lazy dog\n"
-                .chars()
-                .cycle()
-                .take(bytes)
-                .collect();
+        for &(label, bytes, wrap) in &[
+            ("64KiB one-line", 64 * 1024usize, None),
+            ("64KiB wrapped", 64 * 1024, Some(80usize)),
+            ("1MiB one-line", 1024 * 1024, None),
+            ("1MiB wrapped", 1024 * 1024, Some(80usize)),
+        ] {
+            let text = filled(bytes, wrap);
             let (runtime, _dispatcher) = setup();
             open_test_view(&runtime);
             runtime
@@ -1924,7 +1952,11 @@ mod tests {
                 times_us.push(t.elapsed().as_micros());
                 assert_eq!(ty, "number", "stage_save must not refuse a fresh path");
             }
-            println!("{bytes:>10}  {:>16}", p50(&mut times_us));
+            println!(
+                "{label:>15}  {:>10}  {:>16}",
+                text.len(),
+                p50(&mut times_us)
+            );
         }
     }
 }

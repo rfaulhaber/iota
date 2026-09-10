@@ -6450,8 +6450,10 @@ mod tests {
     /// `ViewSnapshot` rather than a `ViewDelta`. Timing spans the
     /// in-process channel round trip (send the keystroke, receive every
     /// session's render); that channel is a microsecond-class addition
-    /// next to the render costs under measurement. Results live in
-    /// `docs/async-loop.org` §4.3. Run:
+    /// next to the render costs under measurement. The tally (bytes and
+    /// message kind) is taken after the timed region — protocol encoding
+    /// happens on the transport, never inside the render path itself, so
+    /// it must not count against it. Results live in DESIGN §4.3. Run:
     /// `cargo test -p iota-server --release measure_render_observers -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -6507,6 +6509,9 @@ mod tests {
                 let t = Instant::now();
                 client_a.send(text_input(&ch.to_string())).unwrap();
                 let acting = recv_render(&client_a);
+                let observed: Vec<FromServer> = obs_clients.iter().map(recv_render).collect();
+                times_us.push(t.elapsed().as_micros());
+
                 tally_render(
                     &acting,
                     &mut snap_bytes,
@@ -6514,17 +6519,15 @@ mod tests {
                     &mut delta_bytes,
                     &mut delta_n,
                 );
-                for c in &obs_clients {
-                    let msg = recv_render(c);
+                for msg in &observed {
                     tally_render(
-                        &msg,
+                        msg,
                         &mut snap_bytes,
                         &mut snap_n,
                         &mut delta_bytes,
                         &mut delta_n,
                     );
                 }
-                times_us.push(t.elapsed().as_micros());
             }
             times_us.sort_unstable();
             println!(
@@ -6551,9 +6554,8 @@ mod tests {
     /// keystroke that damages it, however long the line is. One client, no
     /// observers, so the round trip measured is `render_acting` alone —
     /// the "before" this branch ships; a later slice moves the save-path
-    /// encode off-thread but not this one. Results live in
-    /// `docs/async-loop.org` §4.3. Run:
-    /// `cargo test -p iota-server --release measure_long_line -- --ignored --nocapture`
+    /// encode off-thread but not this one. Results live in DESIGN §4.3.
+    /// Run: `cargo test -p iota-server --release measure_long_line -- --ignored --nocapture`
     #[test]
     #[ignore]
     #[allow(clippy::print_stdout)]

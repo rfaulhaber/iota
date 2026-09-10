@@ -764,4 +764,57 @@ mod tests {
         assert!(!cleared);
         assert!(take_repaint(runtime.lua()).is_empty());
     }
+
+    // ── RR-5: the measure_marks D4 corner is reachable today ────────────
+
+    /// The `measure_marks` (buffer.rs) worst corner — MATCH_CAP changes
+    /// against a mark set near DIAGNOSTIC_CAP — is not a hypothetical: a
+    /// `:replace` command and a full LSP diagnostic set land on the same
+    /// buffer through this file's own `publish` (two marks per diagnostic,
+    /// DIAGNOSTIC_CAP-truncated) and `Buffer::replace_all`, with nothing
+    /// gating the two apart. This pins that the compound cost is real,
+    /// against the same DESIGN §4.3 evidence base. Run:
+    /// `cargo test -p iota-lua --release measure_replace_all_with_diagnostics -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    #[allow(clippy::print_stdout)]
+    async fn measure_replace_all_with_diagnostics() {
+        // 4900 lines x two "cat" each = 9800 matches, under MATCH_CAP.
+        const LINES: usize = 4900;
+        let text: String = "let cat = cat_value(0);\n".repeat(LINES);
+
+        // Control: the same replace with no diagnostics attached.
+        let (runtime, _id) = setup(&text);
+        let t = std::time::Instant::now();
+        let n: usize = runtime
+            .eval(r#"return buf:replace_all({ pattern = "cat" }, "bird")"#)
+            .unwrap();
+        let control = t.elapsed();
+
+        // The reachable compound case: a full diagnostic set (two marks per
+        // diagnostic, this file's `publish`) on the same buffer, then the
+        // same user-facing replace.
+        let (runtime2, id2) = setup(&text);
+        let list: Vec<Value> = (0..LINES)
+            .map(|i| diag((i as u64, 0, i as u64, 1), 1, "e"))
+            .collect();
+        assert!(publish(runtime2.lua(), id2, &Value::Array(list), true));
+        let marks = mark_count(&runtime2, id2);
+        assert_eq!(marks, LINES * 2);
+
+        let t = std::time::Instant::now();
+        let n2: usize = runtime2
+            .eval(r#"return buf:replace_all({ pattern = "cat" }, "bird")"#)
+            .unwrap();
+        let with_diags = t.elapsed();
+        assert_eq!((n, n2), (LINES * 2, LINES * 2));
+
+        println!("matches={n}/{n2}  marks with diagnostics = {marks}");
+        println!("replace_all, no diagnostics   : {:?}", control);
+        println!("replace_all, full diagnostics : {:?}", with_diags);
+        println!(
+            "16ms frame budget exceeded: {}",
+            with_diags.as_millis() > 16
+        );
+    }
 }

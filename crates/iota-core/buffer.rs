@@ -1840,8 +1840,12 @@ mod tests {
     /// `MarkStore::remap` alone against an equal-sized store built from
     /// `MarkStore`'s own public API, so no production seam is needed to
     /// separate the two. Grounds the D4 offset-ordered-index question
-    /// (docs/divergences.org) on evidence. Results live in
-    /// `docs/async-loop.org` §4.3. Run:
+    /// (docs/divergences.org) on evidence — including that the worst
+    /// corner (10 000 marks x 10 000 changes) is reachable today, not
+    /// merely hypothetical: `iota-lua/diagnostics.rs`'s
+    /// `measure_replace_all_with_diagnostics` drives it through `:replace`
+    /// on a buffer holding a full diagnostic set. Results live in
+    /// DESIGN §4.3. Run:
     /// `cargo test -p iota-core --release measure_marks -- --ignored --nocapture`
     #[test]
     #[ignore]
