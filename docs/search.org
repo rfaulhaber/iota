@@ -329,6 +329,10 @@ checks — is accepted and documented; windowed scanning is the named
 contingency. Global =C-g= wiring remains the standing AL-1 gap and is
 /not/ solved here; when it lands it must clear =command_owners= (the
 async-loop doc's standing note) — search adds no new obligation to it.
+View destruction is a separate release path from either: RR-1
+(2026-09-10) gave =search_jobs.rs= a =forget_view=, called from the
+server's =forget_view_state= before a view's slot could otherwise
+outlive it.
 
 * 8. Replace
 ** 8.1 =replace_all= (S-6)
@@ -706,6 +710,10 @@ fmt, live smoke) and reconciles this doc + the project plan.
   =*=/=#= word chars are ASCII =[%w_]= v1, like the word motions.
 - cua's F3/S-F3 ride the existing =<f3>= key tokens; the debug client
   can't synthesize F-keys, so the live smoke covered them via vim's =n=.
+- RR-1 (2026-09-10) gave the =view-closed= hook a =search.lua= subscriber:
+  a closed view's =sessions=/=rsessions= entries (this section's session,
+  and the replace-interactive state of §8.3) are dropped outright rather
+  than sitting stale until that view id is reused.
 
 *SR-4 (2026-07-13).* As designed, with one implementation trick worth
 recording: an accepted candidate is applied as a *scoped =replace_all=
@@ -796,7 +804,16 @@ bg =#3e4452= through the full pipeline and clearing on
   consumer can never hang. The walker's =JobId= is returned as the parked
   command's job, so command cancellation cancels the walk (S-12's "plus the
   job token"); =project_search::clear= is the post-C-g sweep, waiters
-  dropped unfired (=io_effects::clear='s asymmetry).
+  dropped unfired (=io_effects::clear='s asymmetry). That sweep stays a
+  global backstop; RR-1 (2026-09-10) gave =project.lua='s per-client
+  results session its own release on =view-closed=, cancelling the walk
+  and retiring the session when its results view closes, or clearing a
+  gone origin view so =jump= falls back to the results window instead.
+  Two residues stay open by design of this slice: the results table is
+  keyed by client id, and nothing prunes an entry on client disconnect
+  while another connection still shows that results view. =begin_session='s
+  =iota.mode.__active= entry for the scratch results buffer is also never
+  cleared — both are the next lifetimes follow-up.
 - *No batch timer.* §9's "every N entries or M ms" fell away: the walker
   pushes per file, and a waiter exists only while the consumer is parked —
   so pushes accumulate while a batch is being appended and batch size adapts

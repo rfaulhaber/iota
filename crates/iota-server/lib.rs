@@ -1423,11 +1423,13 @@ fn views_to_close(
 }
 
 /// Release the per-view state that lives outside the `Editor` for views the
-/// server has just destroyed: the completion session and its bookkeeping
-/// directly, everything else through the `view-closed` hook. Runs after the
-/// `Editor` borrow drops — both legs call Lua.
+/// server has just destroyed: the background search scan and the completion
+/// session (plus its bookkeeping) directly, everything else through the
+/// `view-closed` hook `completion::forget_view` fires last. Runs after the
+/// `Editor` borrow drops — every leg but the search one calls Lua.
 fn forget_view_state<'a>(runtime: &LuaRuntime, closed: impl IntoIterator<Item = &'a CoreViewId>) {
     for &core in closed {
+        search_jobs::forget_view(runtime.lua(), core);
         completion::forget_view(runtime.lua(), core);
     }
 }
@@ -3174,8 +3176,8 @@ mod tests {
 
     #[test]
     fn key_self_insert_applies_while_a_second_client_is_connected() {
-        // The Key twin of the test above, scoping the same bug: is it the
-        // TextInput path specifically, or any edit under two live sessions?
+        // GC-1 was diagnosed against `TextInput`; self-insert via `Key`
+        // events must also commit with a second client connected.
         let (client_a, server_a) = in_process();
         let (client_b, server_b) = in_process();
         let handle = std::thread::spawn(move || {
@@ -4980,6 +4982,55 @@ mod tests {
         drop(client_a);
         drop(client_b);
         handle.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_a_view_forgets_its_pending_search_scan() {
+        // SEARCH_SYNC_MAX (512 KiB) makes forcing an in-flight background
+        // scan through the full-protocol harness above impractically slow
+        // and racy; this drives `forget_view_state` directly against a
+        // `LuaRuntime`, the construction `search_jobs`'s own tests use.
+        // `install_next` returning `None` doesn't discriminate the wiring
+        // under test from the pre-existing lazy `Fate::Dead` path (both
+        // leave a closed view's scan uninstalled), so the assertion instead
+        // watches the doorbell: a job that ran to completion rings it, one
+        // cancelled before its match loop starts never does.
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let editor = Editor::new();
+        let runtime = LuaRuntime::new(editor).unwrap();
+        let scheduler = Arc::new(Scheduler::new(tokio::runtime::Handle::current()));
+        search_jobs::install_with_threshold(runtime.lua(), scheduler, 8).unwrap();
+        let rang = Arc::new(AtomicBool::new(false));
+        search_jobs::set_waker(runtime.lua(), {
+            let rang = Arc::clone(&rang);
+            Arc::new(move || rang.store(true, Ordering::SeqCst))
+        });
+        runtime
+            .exec(r#"buf = iota.create_buffer("cat dog cat"); view = iota.open_view(buf)"#)
+            .unwrap();
+        runtime
+            .exec(r#"assert(view:search_scan({ pattern = "cat" }, 0))"#)
+            .unwrap();
+
+        let view_id = {
+            let editor = runtime.lua().app_data_ref::<Editor>().unwrap();
+            let buffer_id = editor.buffer_ids().next().unwrap();
+            editor.views_of(buffer_id).next().unwrap()
+        };
+        {
+            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+            editor.close_view(view_id).unwrap();
+        }
+        forget_view_state(&runtime, std::iter::once(&view_id));
+
+        for _ in 0..25 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(
+            !rang.load(Ordering::SeqCst),
+            "the scan job was never cancelled: it completed and rang the doorbell"
+        );
     }
 
     #[test]

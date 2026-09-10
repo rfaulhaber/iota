@@ -2114,6 +2114,169 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_closed_results_view_retires_the_session() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let root = fixture_root(&dir);
+        fs_err::write(root.join("a.txt"), "cat").unwrap();
+        install_project_search(&rt, v, &root);
+
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "project-search",
+                &["cat".to_string()]
+            )
+            .unwrap()
+        );
+        drive_io(&rt, &mut d).await;
+        let (client, results_view, _windows) = last_layout(&rt);
+        assert!(
+            rt.eval::<bool>(&format!("return iota.project.__has_session({client})"))
+                .unwrap()
+        );
+
+        {
+            let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+            editor.close_view(results_view).unwrap();
+        }
+        crate::view::notify_view_closed(rt.lua(), results_view);
+
+        assert!(
+            !rt.eval::<bool>(&format!("return iota.project.__has_session({client})"))
+                .unwrap(),
+            "the results view teardown retires the session"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_results_view_closed_mid_walk_wakes_the_parked_consumer() {
+        // No `drive_io` runs before the close, so the consumer is still
+        // parked on `search_wait` when the results view goes: the cancel
+        // must reach a live handle, not one `done` has already retired.
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let root = fixture_root(&dir);
+        for i in 0..40 {
+            fs_err::write(root.join(format!("f{i}.txt")), "cat\ncat\ncat").unwrap();
+        }
+        install_project_search(&rt, v, &root);
+
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "project-search",
+                &["cat".to_string()]
+            )
+            .unwrap()
+        );
+        assert!(d.parked_count() > 0, "expected a parked consumer");
+        let (client, results_view, _windows) = last_layout(&rt);
+
+        {
+            let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+            editor.close_view(results_view).unwrap();
+        }
+        crate::view::notify_view_closed(rt.lua(), results_view);
+
+        assert!(
+            !rt.eval::<bool>(&format!("return iota.project.__has_session({client})"))
+                .unwrap(),
+            "session retired"
+        );
+        // The cancel must wake the parked consumer, which must exit without
+        // touching the destroyed view.
+        drive_io(&rt, &mut d).await;
+        assert_eq!(d.parked_count(), 0, "consumer never woke");
+    }
+
+    #[tokio::test]
+    async fn a_closed_origin_view_leaves_jump_landing_in_the_results_window() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let root = fixture_root(&dir);
+        fs_err::write(root.join("note.txt"), "hello cat world").unwrap();
+        install_project_search(&rt, v, &root);
+
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "project-search",
+                &["cat".to_string()]
+            )
+            .unwrap()
+        );
+        drive_io(&rt, &mut d).await;
+        let (_client, results_view, _windows) = last_layout(&rt);
+
+        {
+            let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+            editor.close_view(v).unwrap();
+        }
+        crate::view::notify_view_closed(rt.lua(), v);
+
+        key(&mut r, &rt, &mut d, results_view, "<cr>");
+        drive_io(&rt, &mut d).await; // the jump's `iota.io.edit` resumes the load
+
+        // No origin left to focus: the match loads into the results window
+        // itself rather than erroring on the gone view.
+        assert_eq!(view_text(&rt, results_view), "hello cat world");
+        assert_eq!(head(&rt, results_view), 6);
+    }
+
+    #[tokio::test]
+    async fn an_origin_view_closed_mid_walk_leaves_the_session_running() {
+        // Closes the origin view while the walker is still parked, before
+        // `drive_io` runs: the session survives an origin close mid-walk,
+        // and the walk keeps streaming results into the results view.
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let root = fixture_root(&dir);
+        for i in 0..40 {
+            fs_err::write(root.join(format!("f{i}.txt")), "hello cat world").unwrap();
+        }
+        install_project_search(&rt, v, &root);
+
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "project-search",
+                &["cat".to_string()]
+            )
+            .unwrap()
+        );
+        assert!(d.parked_count() > 0, "expected a parked consumer");
+        let (client, results_view, _windows) = last_layout(&rt);
+
+        {
+            let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+            editor.close_view(v).unwrap();
+        }
+        crate::view::notify_view_closed(rt.lua(), v);
+
+        drive_io(&rt, &mut d).await;
+        assert!(
+            rt.eval::<bool>(&format!("return iota.project.__has_session({client})"))
+                .unwrap(),
+            "only the origin went; the session lives"
+        );
+        let text = view_text(&rt, results_view);
+        assert!(text.contains("f0.txt"), "results still streamed in: {text}");
+    }
+
     // ── Replace (docs/search.org §8, Slice SR-4) ─────────────────────────
 
     #[tokio::test]
@@ -2213,6 +2376,99 @@ mod tests {
         assert_eq!(view_text(&rt, v), "dog cat");
         key(&mut r, &rt, &mut d, v, "u");
         assert_eq!(view_text(&rt, v), "cat cat");
+    }
+
+    #[tokio::test]
+    async fn a_closed_view_clears_its_search_and_replace_sessions() {
+        let (rt, mut d, mut r, v1) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v1, "cat cat")
+            .unwrap();
+        let v2 = {
+            let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+            let buffer = editor.view(v1).unwrap().buffer_id();
+            editor.open_view(buffer).unwrap()
+        };
+        rt.lua()
+            .globals()
+            .set("TEST_VIEW", crate::view::ViewHandle::new(v2))
+            .unwrap();
+        set_state(&rt, v2, "normal");
+        key(&mut r, &rt, &mut d, v2, "0");
+        key(&mut r, &rt, &mut d, v2, "/");
+        key(&mut r, &rt, &mut d, v2, "c"); // still open, never accepted
+        assert!(
+            rt.eval::<bool>("return iota.search.__has_session(TEST_VIEW:id())")
+                .unwrap()
+        );
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v2,
+                "replace-interactive",
+                &["cat".to_string(), "dog".to_string()]
+            )
+            .unwrap()
+        );
+        assert_eq!(state_of(&rt, v2), "replace-pending");
+        assert!(
+            rt.eval::<bool>("return iota.search.__has_rsession(TEST_VIEW:id())")
+                .unwrap()
+        );
+
+        // The server's teardown order: the core view goes under the editor
+        // borrow, the state hanging off it once the borrow has dropped.
+        {
+            let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+            editor.close_view(v2).unwrap();
+        }
+        crate::view::notify_view_closed(rt.lua(), v2);
+
+        assert!(
+            !rt.eval::<bool>("return iota.search.__has_session(TEST_VIEW:id())")
+                .unwrap()
+        );
+        assert!(
+            !rt.eval::<bool>("return iota.search.__has_rsession(TEST_VIEW:id())")
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_views_close_leaves_a_search_session_alone() {
+        let (rt, mut d, mut r, v1) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v1, "cat cat")
+            .unwrap();
+        let v2 = {
+            let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+            let buffer = editor.view(v1).unwrap().buffer_id();
+            editor.open_view(buffer).unwrap()
+        };
+        rt.lua()
+            .globals()
+            .set("V1", crate::view::ViewHandle::new(v1))
+            .unwrap();
+        set_state(&rt, v1, "normal");
+        key(&mut r, &rt, &mut d, v1, "0");
+        key(&mut r, &rt, &mut d, v1, "/");
+        key(&mut r, &rt, &mut d, v1, "c");
+        assert!(
+            rt.eval::<bool>("return iota.search.__has_session(V1:id())")
+                .unwrap()
+        );
+
+        {
+            let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+            editor.close_view(v2).unwrap();
+        }
+        crate::view::notify_view_closed(rt.lua(), v2);
+
+        assert!(
+            rt.eval::<bool>("return iota.search.__has_session(V1:id())")
+                .unwrap(),
+            "an unrelated close must not drop another view's session"
+        );
     }
 
     // ── Async replace-all (docs/search.org §8.1, Slice SR-7) ─────────────
