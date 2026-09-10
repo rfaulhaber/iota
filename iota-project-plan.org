@@ -1868,6 +1868,39 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
       clients' column math (=iota-tui/width.rs=, =iota-gui/paint.rs=),
       which have one combining-mark test between them today. Distinct
       from the wire column unit I4 pinned — that pin stands.
+80. [ ] (opened 2026-09-10): *Keybinding packages* (Phase 10) — design
+    opened as =docs/keybinding_packages.org= (decisions K-1..K-14,
+    slices KS-1..KS-9). One doc for the phase's three feature families:
+    explainable keys (F3, the opener — an explain variant of the trie
+    walk, =desc= beside the command registry, the router's pending
+    state moved into Lua app data behind a read-only accessor,
+    =describe-key= in an argument and a live-capture form, command
+    and settings browsers on the results session), the vim package's
+    completion (an audit table of what exists against a stated v1 bar
+    — a shared three-class word scanner, the missing motions/objects/
+    operators/edits, visual-line, =:s= with ranges and flags), and the
+    emacs package (a second modeless package on the cua template:
+    universal argument as package state, the region as a selection
+    with a server-painted =selection= style — a gap cua and vim share
+    today — a kill ring over the register store, =last-command=
+    bookkeeping in the package). Parity is a scenario table run under
+    every package (K-13). Macros (a neutral record/inject mechanism)
+    and the F2 jump list are designed but sequenced last: the jump list
+    waits on item 79's navigation contract. The BETA bar (§12) requires
+    item 79's three now-slices as well as KS-1..KS-7.
+    *Progress:* KS-1 landed 2026-09-10 — =desc= beside the command
+    registry with the 48-command core backfill and
+    =iota.command.describe=/=names=; =iota.keymap.explain= (the trace:
+    every candidate in walk order, =when= verdicts incl. skipped and
+    raising ones, winner, capture, continuation) beside an untouched
+    =walk=; the router's pending map moved into Lua app data
+    (=RouterState=) behind =iota.keymap.pending=, borrows never held
+    across a Lua call; =describe-key= in an argument form and a
+    live-capture form (a new neutral =exclusive= state flag keeps mode
+    and base maps from claiming its keys); =results_session= gained a
+    per-fill =on_select=; =list-commands= and =list-settings=. Nine
+    tests, 1257 green, live in the debug client under vim and cua.
+    As-built in =docs/keybinding_packages.org= §13.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:
@@ -2424,6 +2457,8 @@ movement/kill-ring/mark/=C-x= prefix). Parity integration tests.
   abstraction over point marks, Tab/S-Tab as a neutral state,
   cancellation, the LSP snippet grammar, MC §9's still-speculative
   multi-cursor rule.
+/(Design opened 2026-09-10 as =docs/keybinding_packages.org= —
+decisions K-1..K-14, slices KS-1..KS-9; plan item 80.)/
 
 ** TODO Phase 11: Workspaces and Sessions (1-2 months)
 Workspace management UI over the already-plural settings API; switching;

@@ -95,6 +95,11 @@ it is just a per-view label. Rationale:
 Lua surface: =view:state()= / =view:set_state(name)=; a state is defined with
 =iota.state.define(name, { keymaps = {...}, fallback = fn, cursor = "bar"|"block"|"underline", count = "none"|"prefix" })=.
 A state transition is an ordinary command effect (=view:set_state("normal")=).
+/(As-built 2026-09-10, KS-1: a state may also set =exclusive = true= — the walk
+consults only that state's own keymap, so every unbound key reaches its
+=fallback=; the =describe-key= capture state uses it so mode and base maps
+cannot claim keys out from under a raw-key reader. =docs/keybinding_packages.org=
+§3.)/
 
 The *baseline* ships two states so the editor is usable: =insert= (fallback =
 self-insert; cursor = bar) and =normal= (fallback = bell/no-op; cursor = block).
@@ -922,7 +927,10 @@ implementation needed:
 - *Default timeout* value (per-state, overridable; =timeout = false= disables —
   see §13).
 - *=which-key=-style discovery* (showing pending-prefix candidates) — out of
-  scope; the =desc= field reserves space for it.
+  scope; the =desc= field reserves space for it. /(=desc= is set from Phase 10:
+  =docs/keybinding_packages.org= K-3 puts it beside the command registry and on
+  bindings, and =iota.keymap.explain= / =describe-key= read it; which-key itself
+  stays Phase 12.)/
 - +*=E_STALE=* for raw offsets (D7 tail)+ — *landed 2026-07-02 (Slice
   D-1)*: enforcement is per resumed command (versions recorded at park,
   checked on every positional call after resume; re-sync via positional
