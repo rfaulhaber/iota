@@ -271,7 +271,10 @@ Neovim's UI-protocol history:
   messages small.
 - Cursor positions ride in the same =ViewDelta= (atomic with the content they
   refer to — no cursor/content tearing).
-- The protocol uses logical lines and grapheme-cluster columns. Nothing in
+- The protocol uses logical lines and char-scalar columns: a column counts
+  Unicode scalar values from the line start, the documented approximation
+  of a grapheme-cluster column (G4-2 in =docs/tui.org=; the gap inside a
+  combining or ZWJ sequence is a =KNOWN-ISSUES.org= entry). Nothing in
   the protocol assumes a character grid /cell/ model beyond spans; a GUI
   client maps spans to pixels itself. The viewport is line-quantized on the
   wire, deliberately: smooth scrolling is client-side animation between

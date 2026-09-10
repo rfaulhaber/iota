@@ -5,8 +5,9 @@
 //! [`StyleTableUpdate`] rather than inline colors — this keeps a one-character
 //! keystroke's delta to a damaged line or two, a few hundred bytes (a tested
 //! invariant of the golden-message corpus). Coordinates are logical lines and
-//! grapheme-cluster columns; nothing assumes a terminal cell grid, so a GUI
-//! client maps spans to pixels itself.
+//! char-scalar columns — Unicode scalar values counted from the line start,
+//! the documented approximation of grapheme-cluster columns (G4-2); nothing
+//! assumes a terminal cell grid, so a GUI client maps spans to pixels itself.
 
 use serde::{Deserialize, Serialize};
 
@@ -77,7 +78,9 @@ pub struct LineUpdate {
     pub spans: Vec<StyledSpan>,
 }
 
-/// One caret in a view, in logical (line, grapheme-column) coordinates.
+/// One caret in a view, in logical (line, column) coordinates. `column` counts
+/// Unicode scalar values from the line start — the documented approximation of
+/// a grapheme column (G4-2); a client turns it into cells or pixels itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CursorMarker {
     pub line: u64,
@@ -134,7 +137,7 @@ pub struct PanelRow {
 /// above/below flip and clamps to its own geometry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PanelAnchor {
-    /// At a text position: place adjacent to this (line, grapheme col) —
+    /// At a text position: place adjacent to this (line, char-scalar col) —
     /// [`CursorMarker`]'s coordinate vocabulary.
     Text { line: u64, col: u64 },
     /// Adjacent to the client's echo/status area (the commandline completion

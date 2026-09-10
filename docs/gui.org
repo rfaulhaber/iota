@@ -26,8 +26,8 @@ one because input is raw keys and semantics live on the server.
 
 What makes this cheap is already built. The render model is line-based
 and palette-driven — logical lines as =StyledSpan= runs against a
-server-pushed RGB style table, cursors as =(line, grapheme-column)=
-markers, damage-only deltas — and =render.rs= has documented since D-3
+server-pushed RGB style table, cursors as =(line, column)= markers
+(scalar counts, G4-2), damage-only deltas — and =render.rs= has documented since D-3
 that "nothing assumes a terminal cell grid; a GUI client maps spans to
 pixels itself." The message catalog is ~10 messages each way, every one
 with a producer and two consumers already. =iota-client= owns the
@@ -51,7 +51,7 @@ compressed to what the design leans on:
   semantics are defined over. Ligature bugs were closed /won't-fix/ on
   that basis; proportional fonts were rejected as impossible;
   double-width glyphs need phantom placeholder cells. Iota keeps
-  editing-semantic positions (grapheme columns, marks) and pixel layout
+  editing-semantic positions (scalar columns, marks) and pixel layout
   on opposite sides of the client boundary, so this entire bug class
   cannot be expressed.
 - *Neovide is the working precedent for everything client-side.* A

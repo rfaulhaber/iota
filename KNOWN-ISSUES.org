@@ -46,3 +46,19 @@ offers fragments (=na=, =ve= for =naïve=) that cannot match what was
 typed, and the typed-prefix exclusion never fires for a non-ASCII
 prefix. Pre-existing behaviour, now pinned by a test and named as the
 follow-up that makes both predicates one.
+
+* TODO Columns on the wire count Unicode scalars, not grapheme clusters
+
+=CursorMarker.column= and =PanelAnchor::Text.col= count Unicode scalar
+values from the line start (=crates/iota-server/render.rs=), and a
+mouse event's =col= comes back in the same unit; =DESIGN.org= §6.3 had
+promised grapheme clusters. The gap shows only inside a multi-scalar
+grapheme — a combining sequence or an emoji ZWJ sequence spans two or
+more columns, so a client stepping the caret one column at a time can
+land between the scalars of one glyph. Clients already convert the
+unit to cells and pixels themselves (=docs/tui.org= G4-2,
+=docs/gui.org=), so on ASCII, CJK and precomposed text nothing is
+visible. Pinned as the intended contract (review I4, 2026-09-10): the
+field's meaning is frozen with the wire, so grapheme columns would
+arrive as a negotiated vocabulary of their own, not a reinterpretation
+— deferred until a client needs them.
