@@ -17,6 +17,18 @@
 //! writer task, which renders it to JSON off the interactive thread.
 //! [`flush_before_request`] is the request barrier: send ordering
 //! through the writer queue is the only synchronization.
+//!
+//! Position contract (`docs/lsp.org` §9, L-9): wire positions are
+//! line/character in the negotiated encoding (UTF-16 unless the server
+//! declared otherwise); internal positions are byte offsets, and a
+//! buffer's version is the LSP document version the server last
+//! acknowledged. Navigation converts tolerantly — an out-of-range
+//! position clamps to the nearest valid one, because a stale or
+//! generous location is still worth landing near. Mutation does the
+//! opposite: a workspace edit, a formatting response, or a completion
+//! item's edits are validated strictly and applied all-or-nothing, so a
+//! malformed or overlapping entry refuses the whole batch rather than
+//! landing the readable remainder.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -217,7 +229,7 @@ enum EagerExtras {
     /// completes — its main edit is the user's actual request — but its
     /// extras are gone, and it does not fall through to a resolve round
     /// trip for edits already known bad.
-    Rejected(&'static str),
+    Rejected(String),
 }
 
 /// One completion response's raw items, stashed at take time (AL2-1: an
@@ -1255,7 +1267,10 @@ fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
         RequestKind::Formatting => {
             // Bare `TextEdit[]` naming no document: the target is the
             // requesting buffer (L-9's single-buffer degenerate case).
-            let edits = normalize_text_edits(&result);
+            let edits = match normalize_text_edits(&result) {
+                Ok(edits) => edits,
+                Err(message) => return lsp_failure(lua, "lsp_error", message),
+            };
             let (Some(buffer_id), false) = (pending.buffer, edits.is_empty()) else {
                 return mlua::Value::Nil.into_lua_multi(lua);
             };
@@ -1375,7 +1390,10 @@ fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
             // and is ignored here. The edits stage against the guard pinned
             // when the finish sent the resolve — a buffer that moved since
             // refuses whole ("stale …"), never a partial surprise.
-            let edits = normalize_text_edits(&result["additionalTextEdits"]);
+            let edits = match normalize_text_edits(&result["additionalTextEdits"]) {
+                Ok(edits) => edits,
+                Err(message) => return lsp_failure(lua, "lsp_error", message),
+            };
             let (Some(buffer_id), false) = (pending.buffer, edits.is_empty()) else {
                 return mlua::Value::Nil.into_lua_multi(lua);
             };
@@ -1450,17 +1468,14 @@ fn eager_extras(
     extends: (u32, u32),
     utf16: bool,
 ) -> Option<EagerExtras> {
-    let raw = &item["additionalTextEdits"];
-    let edits = normalize_text_edits(raw);
-    // An auto-import is a set or it is nothing: `normalize_text_edits`
-    // skips what it cannot read, and applying the readable half of an
-    // import would leave a `use` line without the symbol it was paired
-    // with (or the reverse).
-    if edits.len() != raw.as_array().map_or(0, Vec::len) {
-        return Some(EagerExtras::Rejected(
-            "an edit is missing its range or newText",
-        ));
-    }
+    // An auto-import is a set or it is nothing: applying the readable half
+    // of an import would leave a `use` line without the symbol it was
+    // paired with (or the reverse), so an unreadable entry rejects the
+    // whole set rather than dropping just that entry.
+    let edits = match normalize_text_edits(&item["additionalTextEdits"]) {
+        Ok(edits) => edits,
+        Err(message) => return Some(EagerExtras::Rejected(message)),
+    };
     if edits.is_empty() {
         return None;
     }
@@ -1469,19 +1484,21 @@ fn eager_extras(
     for edit in &edits {
         if edit.start.0 >= lines || edit.end.0 >= lines {
             return Some(EagerExtras::Rejected(
-                "an edit names a line off the document",
+                "an edit names a line off the document".to_owned(),
             ));
         }
         let start = position_to_offset_in(&*snapshot.text, edit.start, utf16);
         let end = position_to_offset_in(&*snapshot.text, edit.end, utf16);
         if start > end {
-            return Some(EagerExtras::Rejected("an edit's range is inverted"));
+            return Some(EagerExtras::Rejected(
+                "an edit's range is inverted".to_owned(),
+            ));
         }
         converted.push((start, end, edit.text.clone()));
     }
     converted.sort_by_key(|&(start, end, _)| (start, end));
     if converted.windows(2).any(|pair| pair[0].1 > pair[1].0) {
-        return Some(EagerExtras::Rejected("two edits overlap"));
+        return Some(EagerExtras::Rejected("two edits overlap".to_owned()));
     }
     let span = (
         snapshot.anchor.saturating_sub(extends.0 as usize),
@@ -1492,7 +1509,7 @@ fn eager_extras(
         .any(|&(start, end, _)| start < span.1 && end > span.0)
     {
         return Some(EagerExtras::Rejected(
-            "an edit overlaps the completion's own span",
+            "an edit overlaps the completion's own span".to_owned(),
         ));
     }
     Some(EagerExtras::Ready {
@@ -2522,26 +2539,35 @@ pub(crate) fn buffer_closed(lua: &Lua, id: BufferId) {
 }
 
 /// Bare `TextEdit[]` (a formatting response, or one file's slot in a
-/// workspace edit). Anything malformed is skipped, not raised — the
-/// validation that matters (ranges, overlap) runs against the buffer at
-/// apply time.
-fn normalize_text_edits(result: &Value) -> Vec<WireEdit> {
+/// workspace edit). One malformed entry — a missing range or `newText`,
+/// or a line/character that isn't a non-negative integer — refuses the
+/// whole batch rather than dropping just that entry: applying the
+/// readable remainder would apply a fragment of an edit set the server
+/// never intended to be split, the same reasoning that already refuses a
+/// workspace edit whole over an unsupported resource operation. The
+/// validation that matters beyond readability (ranges, overlap) still
+/// runs against the buffer at apply time.
+fn normalize_text_edits(result: &Value) -> Result<Vec<WireEdit>, String> {
     let Some(edits) = result.as_array() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     edits
         .iter()
-        .filter_map(|edit| {
-            let range = edit.get("range")?;
+        .map(|edit| {
             let position = |key: &str| {
-                let p = range.get(key)?;
+                let p = edit.get("range")?.get(key)?;
                 Some((p["line"].as_u64()?, p["character"].as_u64()?))
             };
-            Some(WireEdit {
-                start: position("start")?,
-                end: position("end")?,
-                text: edit["newText"].as_str()?.to_owned(),
-            })
+            match (position("start"), position("end"), edit["newText"].as_str()) {
+                (Some(start), Some(end), Some(text)) => Ok(WireEdit {
+                    start,
+                    end,
+                    text: text.to_owned(),
+                }),
+                _ => Err("an edit is missing its range or newText, \
+                          so the edit set was rejected"
+                    .to_owned()),
+            }
         })
         .collect()
 }
@@ -2566,14 +2592,14 @@ fn normalize_workspace_edit(result: &Value) -> Result<Vec<(Utf8PathBuf, Vec<Wire
     if let Some(changes) = result["documentChanges"].as_array() {
         for change in changes {
             if let Some(uri) = change["textDocument"]["uri"].as_str() {
-                push(uri, normalize_text_edits(&change["edits"]))?;
+                push(uri, normalize_text_edits(&change["edits"])?)?;
             } else if change["kind"].is_string() {
                 return Err("edit contains file operations (unsupported)".to_owned());
             }
         }
     } else if let Some(changes) = result["changes"].as_object() {
         for (uri, edits) in changes {
-            push(uri, normalize_text_edits(edits))?;
+            push(uri, normalize_text_edits(edits)?)?;
         }
     }
     files.retain(|(_, edits)| !edits.is_empty());
@@ -4728,6 +4754,48 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn formatting_refuses_a_malformed_edit_and_leaves_the_buffer_untouched() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        open_view(&runtime, id, "v1");
+        dispatch_body(
+            &runtime,
+            &mut dispatcher,
+            r#"
+            local s, e = iota.lsp.format(v1:buffer())
+            if e then got = e.message return end
+            got = "no error"
+            "#,
+        );
+        let Message::Request {
+            id: rid, method, ..
+        } = recv_msg(&mut peer).await
+        else {
+            panic!("expected the formatting request");
+        };
+        assert_eq!(method, "textDocument/formatting");
+        // One good edit and one with no `newText`: half a format is worse
+        // than none.
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([
+                {"range": {"start": {"line": 0, "character": 3},
+                           "end": {"line": 0, "character": 7}},
+                 "newText": "tidy"},
+                {"range": {"start": {"line": 0, "character": 12},
+                           "end": {"line": 0, "character": 12}}},
+            ])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        runtime
+            .exec(r#"assert(got:find("rejected", 1, true), got)"#)
+            .unwrap();
+        assert_eq!(text_of(&runtime, id), "fn main() {}\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn rename_flushes_the_whole_instance_and_applies_per_buffer_undo_nodes() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
@@ -4793,6 +4861,64 @@ mod tests {
         runtime.exec("v1:undo() v2:undo()").unwrap();
         assert_eq!(text_of(&runtime, id), "fn main() {}\n");
         assert_eq!(text_of(&runtime, b2), "xfn main() {}\n");
+        assert_eq!(staged_counts(&runtime), (0, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_malformed_rename_edit_leaves_every_buffer_untouched() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let other = root.join("src/util.rs");
+        let b2 = open_rust_buffer(&runtime, &other, "b2");
+        let Message::Notification { method, .. } = recv_msg(&mut peer).await else {
+            panic!("expected didOpen for util.rs");
+        };
+        assert_eq!(method, "textDocument/didOpen");
+        open_view(&runtime, id, "v1");
+        open_view(&runtime, b2, "v2");
+        // The real command end to end, prompt included.
+        dispatch_body(
+            &runtime,
+            &mut dispatcher,
+            r#"iota.command.run({ view = v1, buffer = v1:buffer() }, "lsp-rename")"#,
+        );
+        let (cid, message) = take_prompt(&runtime);
+        assert_eq!(message, "Rename to: ");
+        dispatcher.resolve(cid, Some("renamed".to_owned()));
+        dispatcher.pump(runtime.lua()).unwrap();
+        let Message::Request {
+            id: rid,
+            method,
+            params,
+        } = recv_msg(&mut peer).await
+        else {
+            panic!("expected the rename request");
+        };
+        assert_eq!(method, "textDocument/rename");
+        assert_eq!(params["newName"], "renamed");
+        let uri1 = file_uri(&root.join("src/main.rs"));
+        let uri2 = file_uri(&other);
+        // main.rs's edit is clean; util.rs's has no `newText`. Half a
+        // rename is worse than none, so neither buffer is touched.
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!({"changes": {
+                uri1: [{"range": {"start": {"line": 0, "character": 3},
+                                  "end": {"line": 0, "character": 7}},
+                        "newText": "renamed"}],
+                uri2: [{"range": {"start": {"line": 0, "character": 4},
+                                  "end": {"line": 0, "character": 8}}}],
+            }})),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        assert_eq!(text_of(&runtime, id), "fn main() {}\n");
+        assert_eq!(text_of(&runtime, b2), "fn main() {}\n");
+        let texts = ui_texts(&runtime);
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(texts[0].starts_with("lsp: "), "{texts:?}");
+        assert!(texts[0].contains("rejected"), "{texts:?}");
         assert_eq!(staged_counts(&runtime), (0, 0));
     }
 
@@ -5736,6 +5862,42 @@ mod tests {
         assert!(
             normalize_workspace_edit(&json!({"documentChanges": [
                 {"kind": "rename", "oldUri": "file:///a.rs", "newUri": "file:///b.rs"},
+            ]}))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn normalize_text_edits_refuses_a_malformed_entry_but_admits_a_clean_batch() {
+        let clean = json!([
+            {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+             "newText": "a"},
+            {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 1}},
+             "newText": "b"},
+        ]);
+        assert_eq!(normalize_text_edits(&clean).unwrap().len(), 2);
+
+        // One entry missing `newText` among otherwise valid ones refuses
+        // the whole batch rather than admitting the readable half.
+        let mixed = json!([
+            {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+             "newText": "a"},
+            {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 1}}},
+        ]);
+        assert!(normalize_text_edits(&mixed).is_err());
+    }
+
+    #[test]
+    fn workspace_edits_refuse_a_malformed_edit_in_either_encoding() {
+        // No `end` in the range.
+        let bad_edit = json!({"range": {"start": {"line": 0, "character": 0}}, "newText": "x"});
+        assert!(
+            normalize_workspace_edit(&json!({"changes": {"file:///a.rs": [bad_edit.clone()]}}))
+                .is_err()
+        );
+        assert!(
+            normalize_workspace_edit(&json!({"documentChanges": [
+                {"textDocument": {"uri": "file:///a.rs"}, "edits": [bad_edit]},
             ]}))
             .is_err()
         );
@@ -6869,6 +7031,67 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         resolve_parked(&runtime, &mut dispatcher).await;
         runtime
             .exec(r#"assert(b1:text() == "use q;\nsequence yy\nfn main() {}\n", b1:text())"#)
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_malformed_resolve_edit_keeps_the_main_edit_and_reports() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        seed_line(&runtime, id, "se xx\n", 2);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!([{ "label": "sequence", "data": { "id": 7 } }])),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        capture_messages(&runtime);
+        dispatch_probe(
+            &runtime,
+            &mut dispatcher,
+            "iota.completion.select(v1, 1); assert(iota.completion.accept(v1))",
+        );
+        assert_eq!(dispatcher.parked_count(), 1);
+        let Message::Notification { .. } = recv_msg(&mut peer).await else {
+            panic!("expected the accept's didChange");
+        };
+        let Message::Request {
+            id: rid, method, ..
+        } = recv_msg(&mut peer).await
+        else {
+            panic!("expected the resolve request");
+        };
+        assert_eq!(method, "completionItem/resolve");
+        // No `newText`: the resolved extras refuse whole, the same as an
+        // eager set would, and the main insertion — already applied — is
+        // the only edit that stands.
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!({
+                "label": "sequence",
+                "additionalTextEdits": [{
+                    "range": { "start": { "line": 0, "character": 0 },
+                               "end": { "line": 0, "character": 0 } },
+                }],
+            })),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        runtime
+            .exec(r#"assert(b1:text() == "sequence xx\nfn main() {}\n", b1:text())"#)
+            .unwrap();
+        runtime
+            .exec(
+                r#"
+                assert(#messages == 1, tostring(#messages))
+                assert(messages[1]:find("^lsp: "), messages[1])
+                assert(messages[1]:find("rejected", 1, true), messages[1])
+                "#,
+            )
             .unwrap();
     }
 
