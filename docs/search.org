@@ -825,7 +825,9 @@ bg =#3e4452= through the full pipeline and clearing on
   re-join must not vary by platform); the jump re-joins the workspace root.
 - *Caps:* per-file =MATCH_CAP= plus a global =PROJECT_ENTRY_CAP= (100 000
   matching lines) bound the walk; either reports =clipped=, echoed as
-  =(clipped)= — never a silent prefix.
+  =(clipped)= — never a silent prefix. =PROJECT_FILE_BYTE_CAP= (32 MiB) skips
+  an oversized file the same way, and =ENTRY_TEXT_CAP= (1 KiB) bounds one
+  entry's =text= without itself setting =clipped= — only the preview is short.
 - *Open-buffer overlay snapshots every file-backed buffer* (not just
   modified ones — a clean snapshot equals disk), keyed by canonicalized
   path. A never-saved buffer path that does not resolve on disk is missed by
