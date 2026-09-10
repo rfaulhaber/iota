@@ -382,9 +382,9 @@ The job bodies already exist: =iota_core::io::write_atomic= (temp + fsync
 - AL2-1 :: *Staged effects: Lua sees tokens, never bytes.* An =IoStaging= app-
   data map (=Arc<parking_lot::Mutex<…>>=, shared with jobs) holds each
   operation's payload; the shims yield ={__effect = "io", token}=. Outbound
-  bytes (a save's encoded content) move /into/ the job at spawn; inbound
-  results (a read's decoded text) are staged /back/ by the job and consumed by
-  an apply primitive on the main thread.
+  content (a save's rope snapshot, ordinarily — AL2-3 as amended) moves /into/
+  the job at spawn; inbound results (a read's decoded text) are staged /back/
+  by the job and consumed by an apply primitive on the main thread.
 
   /Rationale:/ A 200 KB save pushed through a Lua string is a pointless
   allocation; a 1 GB read surfacing as a Lua value would be a disaster. The
@@ -403,14 +403,14 @@ The job bodies already exist: =iota_core::io::write_atomic= (temp + fsync
 - AL2-3 :: *Save = stage → write → commit, version-gated.*
   =view:stage_save(path?)= runs synchronously in the segment: adopts an
   explicit path, refuses lossy-loaded buffers and pathless saves (=nil, {code,
-  message}=), encodes (UTF-8 → the buffer's encoding — a memcpy-class
-  transcode, fine inline), records the buffer version, registers the in-flight
-  path. The job runs =write_atomic=. =view:commit_save(token)= on the resumed
-  segment clears =modified= *iff the version is unchanged* — a buffer edited
-  mid-write stays dirty, because the disk now holds the older content — and
-  returns ="wrote {path}"=. *One in-flight write per path*: a second
-  =stage_save= while one is pending returns =nil, {code = "save_in_flight",
-  …}=.
+  message}=), snapshots the store (=Buffer::snapshot_store=), records the
+  buffer version, registers the in-flight path. The job materializes and
+  encodes the snapshot, then runs =write_atomic=. =view:commit_save(token)= on
+  the resumed segment clears =modified= *iff the version is unchanged* — a
+  buffer edited mid-write stays dirty, because the disk now holds the older
+  content — and returns ="wrote {path}"=. *One in-flight write per path*: a
+  second =stage_save= while one is pending returns =nil, {code =
+  "save_in_flight", …}=.
 
   /Rationale:/ The modified flag must mean "differs from disk"; an
   unconditional clear (the old =BufferHandle:save= behaviour) lies after a
@@ -420,6 +420,24 @@ The job bodies already exist: =iota_core::io::write_atomic= (temp + fsync
   Refusal, not queueing: the user typed =:w= twice within one write's latency;
   telling them beats a hidden queue. Paths are compared as given (no
   canonicalization) — good enough for the editor's own save loop.
+
+  /As amended (2026-09-10, RR-4):/ the "memcpy-class transcode, fine inline"
+  call above was wrong at scale — =buffer.text()= + =encoding::encode= on a
+  multi-MiB buffer cost milliseconds on the interactive segment, the very
+  thing AL-2 exists to keep off the keystroke path. =stage_save= now snapshots
+  the store (=Buffer::snapshot_store=, an O(1) rope clone) and the encoding
+  under the same borrow it reads the version from — version-at-snapshot-time
+  is still the whole staleness contract =commit_save= relies on, since it
+  compares =version=, not bytes — and =PendingContent::Snapshot= carries the
+  pair into the job, which slices and encodes it immediately before
+  =write_atomic=. =PendingContent::Bytes= remains for a caller that already
+  holds encoded bytes and has no buffer-shaped source to snapshot; neither
+  =ViewHandle::stage_save= nor =BufferHandle::stage_save= uses it today. The
+  job still holds two full copies of the text during encode — the
+  materialized =String= and the encoded =Vec<u8>= — because
+  =encoding::encode= takes =&str=; an owned entry point taking =String=
+  would let the UTF-8 case reuse the buffer instead of copying it. Left as a
+  follow-up, not taken up here.
 
 - AL2-4 :: *Edit = stage read → load job → apply.* The job reads, encoding-
   detects, decodes, and stages a =LoadedFile{text, encoding, lossy,

@@ -2,7 +2,6 @@ use iota_core::{
     buffer::BufferId,
     edit::{ByteRange, EditOp},
     editor::Editor,
-    encoding,
     error::Error as CoreError,
     mark::{Bias, MarkId},
     search::{SearchQuery, SearchSpec},
@@ -489,7 +488,10 @@ impl UserData for BufferHandle {
         });
 
         // Stage a save of this buffer to its own path (no adoption — a
-        // gather-loaded buffer got its path from the load).
+        // gather-loaded buffer got its path from the load). The snapshot and
+        // version are read under this one `with_buffer` borrow, same as
+        // `ViewHandle::stage_save`; materializing and encoding it happens in
+        // the background job (AL2-3).
         methods.add_method("stage_save", |lua, this, ()| {
             let prepared = this.with_buffer(lua, |buf| {
                 if buf.is_lossy_load() {
@@ -501,13 +503,16 @@ impl UserData for BufferHandle {
                 let Some(path) = buf.file_path().map(|p| p.to_owned()) else {
                     return Ok(Err(("no_path", "buffer has no file path".to_owned())));
                 };
-                let bytes = encoding::encode(&buf.text(), buf.encoding());
-                Ok(Ok((path, buf.version(), bytes)))
+                let content = io_effects::PendingContent::Snapshot {
+                    store: buf.snapshot_store(),
+                    encoding: buf.encoding(),
+                };
+                Ok(Ok((path, buf.version(), content)))
             })?;
             match prepared {
                 Err((code, message)) => io_refusal(lua, code, message),
-                Ok((path, version, bytes)) => {
-                    match io_effects::stage_write(lua, this.id, path, version, bytes)? {
+                Ok((path, version, content)) => {
+                    match io_effects::stage_write(lua, this.id, path, version, content)? {
                         Some(token) => token.into_lua_multi(lua),
                         None => io_refusal(
                             lua,
