@@ -1918,6 +1918,11 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     and cua, word/WORD motions and objects, =^ gg G H M L { } %=,
     =j=/=k= as linewise operator motions, counted =C-d=/=C-u=, =ip=/=ap=,
     bracket and quote objects with a count, visual =i=/=a=; 29 tests.
+    KS-5 landed 2026-09-10 — =runtime/vim/ex.lua= over a neutral
+    command-line =parse= hook and a core =first_per_line= search flag:
+    =:s= with ranges, flags and groups (engine regex syntax), =:N=,
+    =:wq :x :q! :noh=; =C-w h/j/k/l= and =C-w o= over new neutral
+    window helpers; the README's =:s= row flips to ✅.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:

@@ -69,6 +69,13 @@ source never blocks a keystroke.
   =( [ { <= with =b=/=B= aliases and a count (=2di(=), quotes =" ' `=;
   =viw=/=vi(= select in visual mode. =*= and =#= use the word-class
   word under the caret.
+- vim's ex line (KS-5): =:[range]s/pattern/replacement/[flags]= with
+  =%=, =N=, =N,M=, =.=, =$=, ='a= and =+N=/=-N= offsets, flags =g c i I
+  n=, =&= and =\1=…=\9= in the replacement, an empty pattern reusing
+  the last search; =:N= goes to a line; =:wq :x :q! :w! :noh=. Patterns
+  are the engine's regex syntax, not vim's. =C-w h/j/k/l= focus by
+  direction, =C-w o= closes the other windows, and a count scales
+  =C-w +/-/>/<=.
 
 ** Protocol
 - Wire 1.x → 2.0 (GC-P), breaking: the GU-1 =Style= widening
@@ -296,6 +303,12 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
 - A motion may return a third value, the string ="linewise"=;
   =iota.op.region_motion= then covers whole lines. Motions returning
   anything else as a third value are unaffected.
+- =iota.commandline.enter(ctx, prefix, opts)= takes an optional
+  =opts.parse(line) -> name, args= replacing the whitespace split for
+  that entry; a search spec accepts =first_per_line = true= (one match
+  per line); new window helpers =iota.window.close_others(ctx)= and
+  =iota.window.focus_direction(ctx, dir)= with the =close-others= and
+  =focus-direction= commands.
 
 * [0.1.0] — unreleased (first public alpha)
 The initial release: a usable client/server terminal editor for brave

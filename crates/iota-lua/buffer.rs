@@ -959,6 +959,7 @@ pub(crate) fn parse_search_spec(t: &mlua::Table) -> mlua::Result<(SearchSpec, Op
             regex: t.get::<Option<bool>>("regex")?.unwrap_or(false),
             case_insensitive: t.get::<Option<bool>>("case_insensitive")?.unwrap_or(false),
             whole_word: t.get::<Option<bool>>("whole_word")?.unwrap_or(false),
+            first_per_line: t.get::<Option<bool>>("first_per_line")?.unwrap_or(false),
         },
         range,
     ))

@@ -258,6 +258,67 @@ function iota.window.resize(ctx, dim, delta)
   return true
 end
 
+-- Close every window but the focused one (emacs's `C-x 1`): the tree
+-- collapses to that single leaf, and the server reaps the now-invisible
+-- views exactly as `close` relies on (G3-4). A sole window is a no-op.
+function iota.window.close_others(ctx)
+  local t = tree_for(ctx)
+  if t.root == t.focus then return end
+  t.root = t.focus
+  emit(ctx, t)
+end
+
+-- Focus the nearest window in `dir` ("left" / "right" / "up" / "down") of
+-- the focused one (vim's `C-w h/j/k/l`): among the leaves whose rect lies
+-- beyond the focused rect's edge on that axis and overlaps it on the other,
+-- the closest edge wins, ties broken by the larger overlap. No such window
+-- is a no-op. Returns whether the focus moved.
+function iota.window.focus_direction(ctx, dir)
+  assert(dir == "left" or dir == "right" or dir == "up" or dir == "down",
+    'focus_direction: dir must be "left", "right", "up" or "down"')
+  local t = tree_for(ctx)
+  local windows = layout_windows(t.root, 0, 0, 1, 1, {})
+  local me
+  for _, w in ipairs(windows) do
+    if w.view == t.focus.view then me = w break end
+  end
+  if not me then return false end
+  local eps = 1e-6
+  local best, best_dist, best_overlap
+  for _, w in ipairs(windows) do
+    if w.view ~= me.view then
+      local dist, overlap
+      if dir == "left" and w.fx + w.fw <= me.fx + eps then
+        dist = me.fx - (w.fx + w.fw)
+        overlap = math.min(me.fy + me.fh, w.fy + w.fh) - math.max(me.fy, w.fy)
+      elseif dir == "right" and w.fx >= me.fx + me.fw - eps then
+        dist = w.fx - (me.fx + me.fw)
+        overlap = math.min(me.fy + me.fh, w.fy + w.fh) - math.max(me.fy, w.fy)
+      elseif dir == "up" and w.fy + w.fh <= me.fy + eps then
+        dist = me.fy - (w.fy + w.fh)
+        overlap = math.min(me.fx + me.fw, w.fx + w.fw) - math.max(me.fx, w.fx)
+      elseif dir == "down" and w.fy >= me.fy + me.fh - eps then
+        dist = w.fy - (me.fy + me.fh)
+        overlap = math.min(me.fx + me.fw, w.fx + w.fw) - math.max(me.fx, w.fx)
+      end
+      if dist and overlap > eps
+        and (not best or dist < best_dist - eps
+             or (math.abs(dist - best_dist) <= eps and overlap > best_overlap)) then
+        best, best_dist, best_overlap = w, dist, overlap
+      end
+    end
+  end
+  if not best then return false end
+  for _, leaf in ipairs(collect_leaves(t.root)) do
+    if leaf.view == best.view then
+      t.focus = leaf
+      emit(ctx, t)
+      return true
+    end
+  end
+  return false
+end
+
 -- Focus the next window in tree order, wrapping around.
 function iota.window.focus_next(ctx)
   local t = tree_for(ctx)
@@ -394,6 +455,15 @@ iota.command.define("split", function(ctx) iota.window.split(ctx, "h") end, { de
 iota.command.define("vsplit", function(ctx) iota.window.split(ctx, "v") end, { desc = "Split the window vertically" })
 iota.command.define("close-window", function(ctx) iota.window.close(ctx) end, { desc = "Close the focused window" })
 iota.command.define("focus-next", function(ctx) iota.window.focus_next(ctx) end, { desc = "Focus the next window" })
+iota.command.define("close-others", function(ctx) iota.window.close_others(ctx) end, { desc = "Close every window but this one" })
+iota.command.define("focus-direction", function(ctx)
+  local dir = ctx.args and ctx.args[1]
+  if not (dir == "left" or dir == "right" or dir == "up" or dir == "down") then
+    iota.message("usage: focus-direction left|right|up|down")
+    return
+  end
+  iota.window.focus_direction(ctx, dir)
+end, { desc = "Focus the window in a direction: focus-direction <dir>" })
 iota.command.define("mouse-click", iota.window.mouse_click, { desc = "Move the caret to where the mouse clicked" })
 -- `resize-window width|height <delta>` (W1-6): the command-line spelling of
 -- the resize primitive. Args are user input, so nonsense messages rather

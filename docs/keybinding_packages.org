@@ -528,7 +528,8 @@ type-over =R=.
 =J= with counts and the vim join-space rule; =r= with a count; =o=
 opens with the syntax indent; =V j d= is linewise; =.= repeats each.
 
-** TODO KS-5 — vim ex
+** DONE KS-5 — vim ex
+CLOSED: [2026-09-10 Thu]
 §4.2 =:s=; =:wq :x :q! :noh :N=; =C-w h j k l= and chord counts; the
 vim binding =desc= backfill; the two "Phase 10" comments in the file
 resolved.
@@ -683,6 +684,35 @@ the render's editor borrows, never inside the merge, and the registry
 is created eagerly at =syntax::install= so no intern path can reach
 the lazy creation in a served runtime (pinned by
 =install_creates_the_registry_so_interning_never_runs_under_a_borrow=).
+
+*KS-5 (2026-09-10).* The ex module is =runtime/vim/ex.lua=, loaded
+right after the vim chunk (=install_vim= and the =require("vim")=
+preload both run it). Two neutral seams carried it: the command line
+gained a per-entry =opts.parse(line) -> name, args= (vim's =:= binding
+hands it =iota.vim.ex.parse=; the default is the old whitespace split),
+and the search spec gained =first_per_line= (a core =SearchSpec= field
+honoured by =find_all= and the replace batch), so a substitute without
+=g= is still one batch and one undo node whatever the range. Grammar
+per §4.2, with the decisions the code forced: patterns are the engine's
+regex syntax (Rust =regex=), not vim's — groups are =(…)=, not =\(…\)=;
+the replacement escapes =\1=…=\9=, =&=, =\&=, =\\=, =\r= map onto the
+engine's =$=-expansion and a literal =$= doubles; the =c= flag honours
+the range's start only (the interactive state runs from the caret to
+the buffer's end — a stated gap); =;= reads as =,=; =+N=/=-N= offsets
+apply to any address; a bare range is =goto-line=; a range before a
+command that takes none reports E481. =$= and =G= share
+=iota.vim.last_line=: the rope's empty line after a trailing newline is
+not a line to vim, so both stop on the last line that holds text (the
+=:$= test pinned the rope's answer first and was corrected). The
+substitute pattern becomes the last search, so =n= continues it. Also
+landed: =:wq :x :q! :w! :noh :nohlsearch=; =C-w h/j/k/l= over a new
+neutral =iota.window.focus_direction= (the nearest window past the
+focused rect's edge with axis overlap), =C-w o= over
+=iota.window.close_others=; counts on the =C-w= resize chords. The
+two "Phase 10" comments in the vim file are gone. The vim binding
+=desc= backfill follows as its own commit. Tests: five ex
+(=ex_substitute_first_per_line_then_global= …), two window, one core
+unit test for the flag.
 
 *KS-3 (2026-09-10; built by an implementer agent against §4, verified
 separately).* As designed, with four decisions the code forced:

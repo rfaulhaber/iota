@@ -64,8 +64,18 @@ end
 iota.motion.define("gg", goto_line_motion)
 iota.motion.define("G", goto_line_motion)
 
+-- vim's last line: the rope counts the empty line after a trailing newline
+-- as a line of its own, vim does not — `G` and the ex `$` both stop on the
+-- last line that holds text (or the sole empty line of an empty buffer).
+iota.vim = iota.vim or {}
+function iota.vim.last_line(buf)
+  local last = buf:len_lines() - 1
+  if last > 0 and buf:line_content_len(last) == 0 then return last - 1 end
+  return last
+end
+
 local function last_line_motion(buf, _head, _count)
-  return iota.text.first_non_blank(buf, buf:len_lines() - 1), false, "linewise"
+  return iota.text.first_non_blank(buf, iota.vim.last_line(buf)), false, "linewise"
 end
 
 -- Resolve `G`'s bare/counted split at bind time, where the raw `ctx.count`
@@ -1299,6 +1309,14 @@ local function primary_head(ctx)
   return 0
 end
 
+-- The byte offset of named mark `name` in `ctx`'s buffer, or nil — the ex
+-- range grammar's `'a` (runtime/vim/ex.lua) reads marks through this.
+iota.vim = iota.vim or {}
+function iota.vim.mark_position(ctx, name)
+  local mark = marks_for(ctx.buffer)[name]
+  return mark and mark:position() or nil
+end
+
 -- Set mark `name` at the primary caret. Re-setting frees the old handle first
 -- (marks are explicitly-freed buffer resources, §4.3).
 local function set_mark(ctx, name)
@@ -1440,16 +1458,26 @@ iota.state.define("normal", {
       ["v"] = { run = function(ctx) iota.window.split(ctx, "v") end },
       ["w"] = { run = function(ctx) iota.window.focus_next(ctx) end },
       ["q"] = { run = function(ctx) iota.window.close(ctx) end },
-      -- Grow/shrink (W1-6) over the neutral resize primitive, fixed 0.05
-      -- steps; counts (`3 C-w +`) are Phase 10 vim-parser work.
-      ["+"] = { run = function(ctx) iota.window.resize(ctx, "height", 0.05) end },
-      ["-"] = { run = function(ctx) iota.window.resize(ctx, "height", -0.05) end },
-      [">"] = { run = function(ctx) iota.window.resize(ctx, "width", 0.05) end },
-      ["<"] = { run = function(ctx) iota.window.resize(ctx, "width", -0.05) end },
+      -- Grow/shrink (W1-6) over the neutral resize primitive, 0.05 per
+      -- count step (`3 C-w +`).
+      ["+"] = { run = function(ctx) iota.window.resize(ctx, "height", 0.05 * (ctx.count or 1)) end },
+      ["-"] = { run = function(ctx) iota.window.resize(ctx, "height", -0.05 * (ctx.count or 1)) end },
+      [">"] = { run = function(ctx) iota.window.resize(ctx, "width", 0.05 * (ctx.count or 1)) end },
+      ["<"] = { run = function(ctx) iota.window.resize(ctx, "width", -0.05 * (ctx.count or 1)) end },
+      -- Directional focus and close-others over the neutral helpers.
+      ["h"] = { run = function(ctx) iota.window.focus_direction(ctx, "left") end },
+      ["j"] = { run = function(ctx) iota.window.focus_direction(ctx, "down") end },
+      ["k"] = { run = function(ctx) iota.window.focus_direction(ctx, "up") end },
+      ["l"] = { run = function(ctx) iota.window.focus_direction(ctx, "right") end },
+      ["o"] = { run = function(ctx) iota.window.close_others(ctx) end },
     },
     -- Ex command line (§9.7): `:` is vim policy over the neutral command-line
     -- state; the prompt prefix and ex-command vocabulary are this package's.
-    [":"] = { run = function(ctx) iota.commandline.enter(ctx, ":") end },
+    -- The ex grammar (ranges, `:s`, `:N`) is the package's parse over the
+    -- neutral line entry (runtime/vim/ex.lua, loaded after this chunk).
+    [":"] = { run = function(ctx)
+      iota.commandline.enter(ctx, ":", { parse = iota.vim.ex and iota.vim.ex.parse })
+    end },
     -- Incremental search (Phase 7, docs/search.org §11): `/`/`?` over the
     -- neutral search state, landing a bare caret at the match start
     -- (`select = false` — the selection-first default is core policy, the
@@ -1680,8 +1708,8 @@ iota.keymap.base["<esc>"] = { run = function(ctx)
 end }
 
 -- Search policy (docs/search.org §11): vim keeps match highlights up after an
--- accepted search (hlsearch); `search-clear` is the `:noh` analog until the
--- ex parser lands (Phase 10). Smart-case mirrors vim's `ignorecase` +
+-- accepted search (hlsearch); `:noh` (runtime/vim/ex.lua) clears it through
+-- `search-clear`. Smart-case mirrors vim's `ignorecase` +
 -- `smartcase` pairing.
 iota.search.config.keep_highlight = true
 iota.search.config.smart_case = true

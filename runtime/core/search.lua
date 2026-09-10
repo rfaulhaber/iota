@@ -586,7 +586,8 @@ end
 -- one batch / one undo node (§8.1; the engine refuses sets clipped at the
 -- cap rather than silently replacing a prefix). Command-line tokenization
 -- splits on whitespace, so patterns with spaces need the Lua API — a
--- documented v1 limit (§8.2); vim's `:s///` parser is Phase 10.
+-- documented v1 limit (§8.2); vim's `:s///` (runtime/vim/ex.lua) is the
+-- route for a pattern with spaces.
 iota.command.define("replace", function(ctx)
   local pattern, replacement = ctx.args[1], ctx.args[2]
   if not pattern or not replacement then

@@ -1,0 +1,346 @@
+-- iota vim package: the ex command line (docs/keybinding_packages.org §4.2).
+--
+-- Package policy over the neutral command-line state: `iota.vim.ex.parse` is
+-- the `opts.parse` vim hands `iota.commandline.enter`, turning an ex line
+-- into a command name and args — ranges, `:s/…/…/flags`, `:N`, `q!` — and
+-- the commands below are the vocabulary the ex grammar reaches that the
+-- neutral core does not define. Loaded by the vim package after its states;
+-- nothing here touches the keymap.
+
+iota.vim = iota.vim or {}
+iota.vim.ex = iota.vim.ex or {}
+
+-- ── Ranges ───────────────────────────────────────────────────────────────────
+-- `%`, `N`, `.`, `$`, `'a`, each with optional `+N`/`-N` offsets, joined by
+-- `,` (or `;`, treated the same in v1). Lines are 1-based on the way in and
+-- 0-based on the way out.
+
+-- Consume one address at the head of `text`: returns the address record and
+-- the remainder, or nil when `text` starts with no address.
+local function take_address(text)
+  local addr, rest
+  local c = text:sub(1, 1)
+  if c == "." then
+    addr, rest = { kind = "dot" }, text:sub(2)
+  elseif c == "$" then
+    addr, rest = { kind = "last" }, text:sub(2)
+  elseif c == "'" then
+    local name = text:sub(2, 2)
+    if name == "" then return nil, text end
+    addr, rest = { kind = "mark", name = name }, text:sub(3)
+  else
+    local digits = text:match("^%d+")
+    if digits then
+      addr, rest = { kind = "line", line = tonumber(digits) }, text:sub(#digits + 1)
+    elseif c == "+" or c == "-" then
+      -- A bare offset is relative to the current line.
+      addr, rest = { kind = "dot" }, text
+    else
+      return nil, text
+    end
+  end
+  addr.offset = 0
+  while true do
+    local sign, digits = rest:match("^([%+%-])(%d*)")
+    if not sign then break end
+    local n = digits == "" and 1 or tonumber(digits)
+    addr.offset = addr.offset + (sign == "+" and n or -n)
+    rest = rest:sub(1 + #sign + #digits)
+  end
+  return addr, rest
+end
+
+-- The range text at the head of an ex line: `%`, one address, or two joined
+-- by `,`/`;`. Returns the range record (or nil) and the remainder.
+function iota.vim.ex.take_range(text)
+  if text:sub(1, 1) == "%" then
+    return { whole = true }, text:sub(2)
+  end
+  local first, rest = take_address(text)
+  if not first then return nil, text end
+  local sep = rest:sub(1, 1)
+  if sep == "," or sep == ";" then
+    local second, rest2 = take_address(rest:sub(2))
+    if second then return { from = first, to = second }, rest2 end
+    -- `N,` alone: vim reads the missing side as the current line.
+    return { from = first, to = { kind = "dot", offset = 0 } }, rest:sub(2)
+  end
+  return { from = first, to = first }, rest
+end
+
+-- Resolve an address to a 0-based line in `ctx`'s buffer, or nil, err.
+local function resolve_address(ctx, addr)
+  local buf = ctx.buffer
+  local last = buf:len_lines() - 1
+  local line
+  if addr.kind == "line" then
+    line = addr.line - 1
+  elseif addr.kind == "last" then
+    line = iota.vim.last_line and iota.vim.last_line(buf) or last
+  elseif addr.kind == "dot" then
+    local cursors = ctx.view:cursors()
+    local primary = cursors[1]
+    for _, cur in ipairs(cursors) do if cur.primary then primary = cur end end
+    line = buf:byte_to_line(primary.head)
+  elseif addr.kind == "mark" then
+    local at = iota.vim.mark_position and iota.vim.mark_position(ctx, addr.name)
+    if not at then return nil, "E20: Mark not set" end
+    line = buf:byte_to_line(at)
+  end
+  line = line + addr.offset
+  if line < 0 or line > last then return nil, "E16: Invalid range" end
+  return line
+end
+
+-- Resolve a range record to 0-based inclusive `from, to` lines.
+function iota.vim.ex.resolve_range(ctx, range)
+  if range == nil then
+    local line = resolve_address(ctx, { kind = "dot", offset = 0 })
+    return line, line
+  end
+  if range.whole then return 0, ctx.buffer:len_lines() - 1 end
+  local from, err = resolve_address(ctx, range.from)
+  if not from then return nil, nil, err end
+  local to, err2 = resolve_address(ctx, range.to)
+  if not to then return nil, nil, err2 end
+  if from > to then from, to = to, from end
+  return from, to
+end
+
+-- ── The parse ────────────────────────────────────────────────────────────────
+-- Returns `name, args` for `iota.command.run`. A range with no command is
+-- `goto-line`; `s`/`substitute` take the range record and the unsplit body;
+-- every other command gets the neutral whitespace split (a range before one
+-- of those is an error, since none accepts it in v1).
+
+function iota.vim.ex.parse(line)
+  local text = line:match("^%s*(.-)%s*$")
+  if text == "" then return nil end
+  local range, rest = iota.vim.ex.take_range(text)
+  rest = rest:match("^%s*(.*)$")
+  if rest == "" then
+    if range then return "goto-line", { range = range } end
+    return nil
+  end
+  -- The command name: letters, optionally `!`-suffixed; or a lone symbol.
+  local name, body = rest:match("^(%a+!?)(.*)$")
+  if not name then
+    name, body = rest:match("^(%S+)(.*)$")
+  end
+  if name == "s" or name == "substitute" or name == "&" then
+    return "s", { range = range, body = body }
+  end
+  if range then
+    return "ex-range-error", { name = name }
+  end
+  local args = {}
+  for token in body:gmatch("%S+") do args[#args + 1] = token end
+  return name, args
+end
+
+-- ── Substitute ───────────────────────────────────────────────────────────────
+
+-- Split `/pat/rep/flags` on its (unescaped) delimiter — any non-alphanumeric,
+-- non-blank character but `\`. A missing trailing delimiter is fine.
+local function split_substitute(body)
+  local delim = body:sub(1, 1)
+  if delim == "" then return nil, nil, "" end
+  if delim == "\\" or delim:match("[%w%s]") then
+    return nil, nil, nil, "E146: Regular expressions can't be delimited by letters"
+  end
+  local parts, current, i = {}, {}, 2
+  while i <= #body and #parts < 2 do
+    local c = body:sub(i, i)
+    if c == "\\" and i < #body then
+      current[#current + 1] = body:sub(i, i + 1)
+      i = i + 2
+    elseif c == delim then
+      parts[#parts + 1] = table.concat(current)
+      current = {}
+      i = i + 1
+    else
+      current[#current + 1] = c
+      i = i + 1
+    end
+  end
+  if #parts < 2 then
+    parts[#parts + 1] = table.concat(current)
+    current = {}
+  end
+  local flags = table.concat(current) .. body:sub(i)
+  return parts[1] or "", parts[2] or "", flags
+end
+
+-- vim's replacement escapes onto the engine's `$`-expansion: `&` and `\0`
+-- are the whole match, `\1`–`\9` groups, `\&` a literal `&`, `\\` a
+-- backslash, `\r` a newline; a literal `$` must double.
+local function convert_replacement(rep)
+  local out, i = {}, 1
+  while i <= #rep do
+    local c = rep:sub(i, i)
+    if c == "\\" and i < #rep then
+      local n = rep:sub(i + 1, i + 1)
+      if n:match("%d") then out[#out + 1] = "${" .. n .. "}"
+      elseif n == "&" then out[#out + 1] = "&"
+      elseif n == "r" then out[#out + 1] = "\n"
+      elseif n == "\\" then out[#out + 1] = "\\"
+      else out[#out + 1] = n end
+      i = i + 2
+    elseif c == "&" then
+      out[#out + 1] = "${0}"
+      i = i + 1
+    elseif c == "$" then
+      out[#out + 1] = "$$"
+      i = i + 1
+    else
+      out[#out + 1] = c
+      i = i + 1
+    end
+  end
+  return table.concat(out)
+end
+
+local function substitute(ctx)
+  local args = ctx.args or {}
+  local body = args.body or ""
+  local pattern, replacement, flags, perr = split_substitute(body)
+  if perr then iota.message(perr); return end
+  if pattern == nil then
+    iota.message("E486: Pattern not found")
+    return
+  end
+  local from, to, rerr = iota.vim.ex.resolve_range(ctx, args.range)
+  if not from then iota.message(rerr); return end
+
+  local opts = { regex = true, case_insensitive = false, whole_word = false }
+  if pattern == "" then
+    -- `:s//x/` and `:&`: the last search pattern with its flags.
+    local last = iota.search.last
+    if not last or not last.pattern or #last.pattern == 0 then
+      iota.message("E35: No previous regular expression")
+      return
+    end
+    pattern = last.pattern
+    if last.opts then
+      opts.regex = last.opts.regex ~= false
+      opts.case_insensitive = last.opts.case_insensitive or false
+      opts.whole_word = last.opts.whole_word or false
+    end
+  end
+  local global, confirm, count_only = false, false, false
+  for flag in flags:gmatch("%S") do
+    if flag == "g" then global = true
+    elseif flag == "c" then confirm = true
+    elseif flag == "i" then opts.case_insensitive = true
+    elseif flag == "I" then opts.case_insensitive = false
+    elseif flag == "n" then count_only = true
+    elseif flag == "&" then -- keep flags: no-op in v1
+    else
+      iota.message("E488: Trailing characters: " .. flag)
+      return
+    end
+  end
+
+  local buf = ctx.buffer
+  local range = {
+    from = buf:line_to_byte(from),
+    to = to + 1 < buf:len_lines() and buf:line_to_byte(to + 1) or buf:len_bytes(),
+  }
+  local spec = {
+    pattern = pattern,
+    regex = opts.regex,
+    case_insensitive = opts.case_insensitive,
+    whole_word = opts.whole_word,
+    first_per_line = not global,
+    in_range = range,
+  }
+  -- The substitute pattern becomes the last search, so `n` continues it.
+  iota.search.last = { pattern = pattern, opts = {
+    regex = opts.regex, case_insensitive = opts.case_insensitive, whole_word = opts.whole_word,
+  } }
+
+  if count_only then
+    local matches, err = buf:find_all(spec)
+    if not matches then iota.message("E486: " .. err.message); return end
+    local lines, seen = 0, {}
+    for _, m in ipairs(matches) do
+      local l = buf:byte_to_line(m.from)
+      if not seen[l] then seen[l] = true; lines = lines + 1 end
+    end
+    if #matches == 0 then iota.message("E486: Pattern not found: " .. pattern); return end
+    iota.status(string.format("%d match%s on %d line%s", #matches, #matches == 1 and "" or "es",
+      lines, lines == 1 and "" or "s"))
+    return
+  end
+
+  if confirm then
+    -- The interactive state runs from the caret to the end of the buffer
+    -- (its emacs-shaped contract); the range's start is honoured, its end
+    -- is not — a v1 gap, stated in the design doc.
+    ctx.view:set_selections({ { anchor = range.from, head = range.from } })
+    iota.search.replace_interactive(ctx, pattern, convert_replacement(replacement), {
+      regex = opts.regex, case_insensitive = opts.case_insensitive, whole_word = opts.whole_word,
+    })
+    return
+  end
+
+  local count, err = iota.search.replace_all(buf, spec, convert_replacement(replacement))
+  if not count then iota.message("E486: " .. err.message); return end
+  if count == 0 then
+    iota.message("E486: Pattern not found: " .. pattern)
+    return
+  end
+  iota.status(string.format("%d substitution%s", count, count == 1 and "" or "s"))
+end
+
+iota.command.define("s", substitute, { desc = "Substitute: [range]s/pattern/replacement/[flags]" })
+
+-- ── The rest of the v1 ex vocabulary ─────────────────────────────────────────
+
+iota.command.define("goto-line", function(ctx)
+  local range = ctx.args and ctx.args.range
+  local n = ctx.args and tonumber(ctx.args[1])
+  local line, _, err
+  if range then
+    line, _, err = iota.vim.ex.resolve_range(ctx, range)
+  elseif n then
+    line = math.max(0, math.min(n - 1, ctx.buffer:len_lines() - 1))
+  else
+    iota.message("usage: goto-line <n>")
+    return
+  end
+  if not line then iota.message(err); return end
+  local at = iota.text and iota.text.first_non_blank and iota.text.first_non_blank(ctx.buffer, line)
+    or ctx.buffer:line_to_byte(line)
+  ctx.view:set_selections({ { anchor = at, head = at } })
+end, { desc = "Move to a line: goto-line <n>" })
+
+iota.command.define("ex-range-error", function(ctx)
+  iota.message("E481: No range allowed: " .. tostring(ctx.args and ctx.args.name))
+end, { desc = "Report a range before a command that takes none" })
+
+-- `:wq` and `:x` save then leave; `:x` only writes when the buffer changed.
+-- The save parks on its write and resumes before the quit, so the file is
+-- on disk before the session ends.
+local function save_then_quit(ctx, only_if_modified)
+  if not only_if_modified or ctx.buffer:is_modified() then
+    local status, err = iota.io.save(ctx.view, ctx.args and ctx.args[1])
+    if err then
+      if err.code == "no_path" then
+        iota.message("E32: No file name")
+      else
+        iota.status(err.message)
+      end
+      return
+    end
+    iota.hook.run("buffer-save", { view = ctx.view, buffer = ctx.buffer, path = ctx.buffer:file_path() })
+    iota.status(status)
+  end
+  iota.quit()
+end
+iota.command.define("wq", function(ctx) save_then_quit(ctx, false) end, { desc = "Save and leave" })
+iota.command.define("x", function(ctx) save_then_quit(ctx, true) end, { desc = "Save if changed, then leave" })
+iota.command.define("q!", function() iota.quit() end, { desc = "Leave without saving" })
+iota.command.define("w!", function(ctx) iota.command.run(ctx, "save", ctx.args) end, { desc = "Save the buffer" })
+iota.command.define("noh", function(ctx) iota.command.run(ctx, "search-clear", {}) end, { desc = "Clear the search highlight" })
+iota.command.define("nohlsearch", function(ctx) iota.command.run(ctx, "search-clear", {}) end, { desc = "Clear the search highlight" })

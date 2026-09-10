@@ -97,23 +97,31 @@ local function leave(ctx)
   ctx.view:set_state(resting or "normal")
 end
 
--- Submit the line: first whitespace-delimited token is the command name, the
--- rest are its args. Clear the echo and return to the resting state *before*
--- dispatching, so the command runs in its resting context and owns the status
--- line thereafter. An empty line just cancels.
-local function submit(ctx)
-  dismiss_completion(ctx.view)
-  local session = sessions[ctx.view:id()]
-  local line = session and session.line or ""
+-- The neutral parse: the first whitespace-delimited token is the command
+-- name, the rest are its args. A package may install its own through
+-- `enter`'s `opts.parse` (vim's ex grammar: ranges, `:s/…/…/`, `:3`).
+local function default_parse(line)
   local args = {}
   for token in line:gmatch("%S+") do
     args[#args + 1] = token
   end
   local name = table.remove(args, 1)
+  return name, args
+end
+
+-- Submit the line through the session's parse. Clear the echo and return to
+-- the resting state *before* dispatching, so the command runs in its resting
+-- context and owns the status line thereafter. An empty line just cancels.
+local function submit(ctx)
+  dismiss_completion(ctx.view)
+  local session = sessions[ctx.view:id()]
+  local line = session and session.line or ""
+  local parse = session and session.parse or default_parse
+  local name, args = parse(line)
   if name then iota.history.ring("command"):push(line) end
   leave(ctx)
   iota.status("")
-  if name then iota.command.run(ctx, name, args) end
+  if name then iota.command.run(ctx, name, args or {}) end
 end
 
 local function cancel(ctx)
@@ -249,10 +257,16 @@ iota.state.define("command-line", {
 
 -- Begin command-line entry with a prompt `prefix` (default ":"), recording the
 -- current resting state so submit/cancel can return there, and echoing the
--- prefix.
-function iota.commandline.enter(ctx, prefix)
+-- prefix. `opts.parse(line) -> name, args` replaces the neutral
+-- whitespace split for this entry (a package's own command grammar).
+function iota.commandline.enter(ctx, prefix, opts)
   local id = ctx.view:id()
-  sessions[id] = { line = "", prefix = prefix or ":", resting = ctx.view:state() }
+  sessions[id] = {
+    line = "",
+    prefix = prefix or ":",
+    resting = ctx.view:state(),
+    parse = opts and opts.parse or nil,
+  }
   iota.history.ring("command"):reset()
   ctx.view:set_state("command-line")
   echo(sessions[id])

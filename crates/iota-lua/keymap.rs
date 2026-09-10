@@ -148,7 +148,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
 /// motions, text objects, `d`/`c` operators, and bindings — all over the neutral
 /// core. A sibling emacs/kakoune package would be loaded the same way instead.
 pub fn install_vim(lua: &Lua) -> mlua::Result<()> {
-    lua.load(VIM).exec()
+    lua.load(VIM).exec()?;
+    // The ex module after the states it serves (docs/keybinding_packages.org
+    // §4.2): its parse is what the `:` binding hands the command line.
+    lua.load(VIM_EX).exec()
 }
 
 /// Load the opt-in cua package: the release-default modeless CUA/nano/vscode
@@ -166,7 +169,7 @@ pub fn install_cua(lua: &Lua) -> mlua::Result<()> {
 /// …) register here as they land.
 pub fn register_packages(lua: &Lua) -> mlua::Result<()> {
     let preload: Table = lua.globals().get::<Table>("package")?.get("preload")?;
-    preload.set("vim", lua.create_function(|lua, ()| lua.load(VIM).exec())?)?;
+    preload.set("vim", lua.create_function(|lua, ()| install_vim(lua))?)?;
     preload.set("cua", lua.create_function(|lua, ()| lua.load(CUA).exec())?)?;
     Ok(())
 }
@@ -893,6 +896,7 @@ const CORE_LSP: &str = include_str!("../../runtime/core/lsp.lua");
 const BASE: &str = include_str!("../../runtime/base/init.lua");
 const BASE_MODES: &str = include_str!("../../runtime/base/modes.lua");
 const VIM: &str = include_str!("../../runtime/vim/init.lua");
+const VIM_EX: &str = include_str!("../../runtime/vim/ex.lua");
 const CUA: &str = include_str!("../../runtime/cua/init.lua");
 
 #[cfg(test)]
@@ -7960,5 +7964,175 @@ mod tests {
         assert_eq!(view_text(&rt, v), "cc.dd ee");
         key(&mut r, &rt, &mut d, v, ".");
         assert_eq!(view_text(&rt, v), "ee");
+    }
+
+    // ── Slice KS-5: vim ex (docs/keybinding_packages.org §4.2) ──────────
+
+    /// Type an ex line through the `:` prompt and submit it.
+    fn ex(r: &mut InputRouter, rt: &LuaRuntime, d: &mut Dispatcher, v: ViewId, line: &str) {
+        key(r, rt, d, v, ":");
+        for ch in line.chars() {
+            let token = ch.to_string();
+            r.feed_key(rt.lua(), d, TEST_CLIENT, v, &token, Some(&token))
+                .unwrap();
+        }
+        r.feed_key(rt.lua(), d, TEST_CLIENT, v, "<cr>", None)
+            .unwrap();
+    }
+
+    fn messages(rt: &LuaRuntime) -> Vec<String> {
+        ui_effects(rt)
+            .into_iter()
+            .filter_map(|e| match e {
+                crate::ui::UiEffect::Message(m) | crate::ui::UiEffect::Status(m) => Some(m),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `:s` without `g` replaces the first match on each line of the range;
+    /// with `g`, every match; `%` is the whole buffer.
+    #[tokio::test]
+    async fn ex_substitute_first_per_line_then_global() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "aa\naa\n")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        ex(&mut r, &rt, &mut d, v, "%s/a/b/");
+        assert_eq!(view_text(&rt, v), "ba\nba\n");
+        ex(&mut r, &rt, &mut d, v, "%s/a/b/g");
+        assert_eq!(view_text(&rt, v), "bb\nbb\n");
+        // One undo node per substitute.
+        assert!(undo(&rt, v));
+        assert_eq!(view_text(&rt, v), "ba\nba\n");
+    }
+
+    /// A line range limits the substitute; `\1`/`\2` and `&` expand through
+    /// the engine's group syntax; the current line is the default range.
+    #[tokio::test]
+    async fn ex_substitute_honours_ranges_and_groups() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(
+            rt.lua(),
+            &mut d,
+            TEST_CLIENT,
+            v,
+            "one two\nthree four\nfive six\n",
+        )
+        .unwrap();
+        set_state(&rt, v, "normal");
+        ex(&mut r, &rt, &mut d, v, "2,3s/(\\w+) (\\w+)/\\2 \\1/");
+        assert_eq!(view_text(&rt, v), "one two\nfour three\nsix five\n");
+        // `.` is the caret's line: `gg` first; `&` is the whole match.
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        ex(&mut r, &rt, &mut d, v, "s/one/[&]/");
+        assert_eq!(view_text(&rt, v), "[one] two\nfour three\nsix five\n");
+        // `$` addresses the last line; `'a` a mark.
+        ex(&mut r, &rt, &mut d, v, "$s/six/6/");
+        assert_eq!(view_text(&rt, v), "[one] two\nfour three\n6 five\n");
+    }
+
+    /// The `n` flag counts without editing; a pattern with no match reports
+    /// vim's E486; a range before a rangeless command reports E481.
+    #[tokio::test]
+    async fn ex_substitute_count_flag_and_errors() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "a a\na\n")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        let _ = ui_effects(&rt);
+        ex(&mut r, &rt, &mut d, v, "%s/a/x/gn");
+        assert_eq!(view_text(&rt, v), "a a\na\n");
+        assert!(
+            messages(&rt).iter().any(|m| m == "3 matches on 2 lines"),
+            "count message missing"
+        );
+        ex(&mut r, &rt, &mut d, v, "s/zzz/y/");
+        assert!(messages(&rt).iter().any(|m| m.starts_with("E486")));
+        ex(&mut r, &rt, &mut d, v, "3split");
+        assert!(messages(&rt).iter().any(|m| m.starts_with("E481")));
+    }
+
+    /// `:N` lands on line N's first non-blank; `:$` on the last line.
+    #[tokio::test]
+    async fn ex_bare_range_goes_to_the_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "a\n  b\nc\n")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        ex(&mut r, &rt, &mut d, v, "2");
+        assert_eq!(caret_line(&rt, v), 1);
+        set_state(&rt, v, "insert");
+        key(&mut r, &rt, &mut d, v, "X");
+        assert_eq!(view_text(&rt, v), "a\n  Xb\nc\n");
+        set_state(&rt, v, "normal");
+        // `$` is vim's last line: the one holding `c`, not the rope's empty
+        // line after the trailing newline.
+        ex(&mut r, &rt, &mut d, v, "$");
+        assert_eq!(caret_line(&rt, v), 2);
+    }
+
+    /// `:q!` leaves at once; `:noh` clears the search highlight.
+    #[tokio::test]
+    async fn ex_q_bang_and_noh() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        rt.exec(r#"iota.command.define("search-clear", function() _G.cleared = true end)"#)
+            .unwrap();
+        ex(&mut r, &rt, &mut d, v, "noh");
+        assert!(rt.eval::<bool>("return cleared == true").unwrap());
+        let _ = ui_effects(&rt);
+        ex(&mut r, &rt, &mut d, v, "q!");
+        assert!(
+            ui_effects(&rt)
+                .iter()
+                .any(|e| matches!(e, crate::ui::UiEffect::Quit))
+        );
+    }
+
+    // ── Windows: close-others and directional focus ────────────────────
+
+    /// `close-others` collapses the tree to the focused window (emacs's
+    /// `C-x 1`, vim's `C-w o`).
+    #[tokio::test]
+    async fn close_others_keeps_only_the_focused_window() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "C-w");
+        key(&mut r, &rt, &mut d, v, "s");
+        let (_, second, _) = last_layout(&rt);
+        key(&mut r, &rt, &mut d, second, "C-w");
+        key(&mut r, &rt, &mut d, second, "v");
+        let (_, third, windows) = last_layout(&rt);
+        assert_eq!(windows.len(), 3);
+        cmd(&mut r, &rt, &mut d, third, "close-others", &[]);
+        let (_, focused, windows) = last_layout(&rt);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(focused, third);
+    }
+
+    /// Directional focus picks the neighbour beyond the focused rect's edge
+    /// (a vsplit puts the new window on the left, so `right` reaches the
+    /// original); a direction with no neighbour is a no-op.
+    #[tokio::test]
+    async fn focus_direction_reaches_the_neighbour_and_ignores_empty_directions() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "C-w");
+        key(&mut r, &rt, &mut d, v, "v");
+        let (_, left, _) = last_layout(&rt);
+        assert_ne!(left, v);
+        cmd(&mut r, &rt, &mut d, left, "focus-direction", &["right"]);
+        let (_, focused, _) = last_layout(&rt);
+        assert_eq!(focused, v);
+        cmd(&mut r, &rt, &mut d, v, "focus-direction", &["up"]);
+        assert!(
+            drain_layouts(&rt).is_empty(),
+            "no neighbour above: no layout emitted"
+        );
+        cmd(&mut r, &rt, &mut d, v, "focus-direction", &["left"]);
+        let (_, focused, _) = last_layout(&rt);
+        assert_eq!(focused, left);
     }
 }

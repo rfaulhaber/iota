@@ -386,8 +386,9 @@ unchanged.
 =replace <pattern> <replacement>= registered in core, dispatchable from
 the command line. The command line tokenizes on whitespace — patterns
 containing spaces need the interactive flow or Lua; documented, not
-fought (the vim package's future =:s/…/…/= parser is the real fix for
-vim users and is explicitly out of Phase 7).
+fought (the vim package's =:s/…/…/= parser, =runtime/vim/ex.lua= since
+Phase 10's KS-5, is the fix for vim users and was explicitly out of
+Phase 7).
 
 ** 8.3 Interactive replace (query-replace) (S-7)
 =replace_interactive= enters a =replace-pending= keymap state after a
@@ -656,7 +657,10 @@ fmt, live smoke) and reconciles this doc + the project plan.
 - *Project-wide replace* — search-only in Phase 7 (plan scope).
 - *=in_syntax_node= filtering* — spec field reserved; a post-filter
   intersecting match ranges with named-node ranges once wanted.
-- *=:s/…/…/= syntax* — vim package's own parser, Phase 10.
+- +*=:s/…/…/= syntax* — vim package's own parser, Phase 10.+ /Landed
+  2026-09-10 (=runtime/vim/ex.lua=, KS-5): ranges, flags, group
+  references, over a neutral command-line =parse= hook and a
+  =first_per_line= spec flag — =docs/keybinding_packages.org= §4.2./
 - *Emacs isearch bindings* — with the emacs package, Phase 10.
 - *Search history persistence* — Phase 11 sessions.
 - *=regex-cursor= / materialized-text cache / windowed scanning* —
@@ -705,8 +709,8 @@ fmt, live smoke) and reconciles this doc + the project plan.
 - The history draft rule: walking =<up>= stashes the typed pattern;
   stepping =<down>= past the newest entry restores it. The command line
   adopted the same ring + rule (its documented v1 history gap closed).
-- vim policy: =keep_highlight = true= (hlsearch; =search-clear= is the
-  =:noh= analog until Phase 10's ex parser), =smart_case = true=, and
+- vim policy: =keep_highlight = true= (hlsearch; =:noh= over
+  =search-clear= since KS-5), =smart_case = true=, and
   =*=/=#= word chars are ASCII =[%w_]= v1, like the word motions.
 - cua's F3/S-F3 ride the existing =<f3>= key tokens; the debug client
   can't synthesize F-keys, so the live smoke covered them via vim's =n=.

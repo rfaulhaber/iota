@@ -58,7 +58,7 @@ Wire protocol: 2.1 (frozen discipline, see CHANGELOG) · Release stage: alpha
 | LSP (diagnostics, hover, refs, rename, actions, fmt) | ✅             |
 | Completion (buffer-word, path, command, LSP sources) | ✅             |
 | emacs keymap package                                 | ❌ planned     |
-| =:s= in the vim package                              | ❌ deferred    |
+| =:s= in the vim package                              | ✅             |
 | Mouse-drag window resize                             | ❌ known issue |
 
 * Install

@@ -34,6 +34,11 @@ pub struct SearchSpec {
     /// Match only at word boundaries (the compiled pattern is wrapped as
     /// `\b(?:pattern)\b`; the regex crate's `\b` is Unicode-aware).
     pub whole_word: bool,
+    /// Keep only the first match on each line — vim's `:s` without the `g`
+    /// flag (docs/keybinding_packages.org §4.2). A line is delimited by `\n`
+    /// in the searched text; a match that itself spans lines counts for the
+    /// line it starts on.
+    pub first_per_line: bool,
 }
 
 /// The result of enumerating matches: absolute, non-overlapping byte ranges
@@ -56,6 +61,18 @@ pub struct SearchQuery {
     /// Whether replacement strings undergo `$1`/`${name}` capture expansion
     /// (regex specs) or insert verbatim (literal specs).
     expand_replacement: bool,
+    first_per_line: bool,
+}
+
+/// Whether a match starting at `start` shares its line with the previous
+/// kept match — the `first_per_line` filter. `prev_start` is that match's
+/// start; a newline anywhere between the two starts puts them on different
+/// lines.
+fn same_line_as(text: &str, prev_start: Option<usize>, start: usize) -> bool {
+    match prev_start {
+        Some(prev) => !text[prev..start].contains('\n'),
+        None => false,
+    }
 }
 
 impl SearchQuery {
@@ -77,6 +94,7 @@ impl SearchQuery {
         Ok(SearchQuery {
             regex,
             expand_replacement: spec.regex,
+            first_per_line: spec.first_per_line,
         })
     }
 
@@ -110,14 +128,19 @@ impl SearchQuery {
     ) -> Option<Matches> {
         let mut ranges = Vec::new();
         let mut clipped = false;
+        let mut last_kept = None;
         for m in self.regex.find_iter(text) {
             if cancelled() {
                 return None;
+            }
+            if self.first_per_line && same_line_as(text, last_kept, m.start()) {
+                continue;
             }
             if ranges.len() == cap {
                 clipped = true;
                 break;
             }
+            last_kept = Some(m.start());
             ranges.push(base + m.start()..base + m.end());
         }
         Some(Matches { ranges, clipped })
@@ -171,15 +194,20 @@ impl SearchQuery {
     ) -> Option<Result<(Vec<EditOp>, usize)>> {
         let mut ops = Vec::new();
         let mut count = 0usize;
+        let mut last_kept = None;
         for caps in self.regex.captures_iter(text) {
             if cancelled() {
                 return None;
             }
+            // `get(0)` is the whole match and always present.
+            let Some(m) = caps.get(0) else { continue };
+            if self.first_per_line && same_line_as(text, last_kept, m.start()) {
+                continue;
+            }
             if count == cap {
                 return Some(Err(Error::TooManyMatches { cap }));
             }
-            // `get(0)` is the whole match and always present.
-            let Some(m) = caps.get(0) else { continue };
+            last_kept = Some(m.start());
             let new_text = if self.expand_replacement {
                 let mut dst = String::new();
                 caps.expand(replacement, &mut dst);
@@ -354,6 +382,27 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn first_per_line_keeps_one_match_per_line() {
+        let s = SearchSpec {
+            pattern: "a".to_owned(),
+            first_per_line: true,
+            ..SearchSpec::default()
+        };
+        let q = SearchQuery::compile(&s).unwrap();
+        let text = "aa a\nbab\n\na";
+        let found = q.find_all(text, 0, 100);
+        assert_eq!(found.ranges, vec![0..1, 6..7, 10..11]);
+        let (ops, count) = q.replace_ops(text, 0, "X", 100).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(ops.len(), 6, "one delete+insert pair per kept match");
+        // Without the flag every `a` is a match.
+        let all = SearchQuery::compile(&spec("a"))
+            .unwrap()
+            .find_all(text, 0, 100);
+        assert_eq!(all.ranges.len(), 5);
     }
 
     #[test]
