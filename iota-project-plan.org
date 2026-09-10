@@ -1912,7 +1912,12 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     cursor's span in a =selection= theme group, repainting on a
     signature of the cursors' spans (no wire change; a collapsed
     caret adds nothing); cua's shift-selection and vim's visual mode
-    are visible in every client for the first time.
+    are visible in every client for the first time. KS-3 landed
+    2026-09-10 (an implementer agent against §4, an independent
+    verification pass after) — the =iota.text= scanner shared by vim
+    and cua, word/WORD motions and objects, =^ gg G H M L { } %=,
+    =j=/=k= as linewise operator motions, counted =C-d=/=C-u=, =ip=/=ap=,
+    bracket and quote objects with a count, visual =i=/=a=; 29 tests.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:

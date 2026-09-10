@@ -84,6 +84,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // The per-view pending map and its read-only Lua accessor (K-4): after
     // CORE_KEYMAP created `iota.keymap`, before anything can feed a key.
     install_router_state(lua)?;
+    // The neutral word/line scanner (K-8): no dependency on anything above,
+    // but every package (vim, cua) that follows needs `iota.text` in place.
+    lua.load(CORE_TEXT).exec()?;
     // The hook bus is a neutral tool with no keymap dependency; it only needs
     // the `iota` global (and `iota.message` for error isolation, from
     // ui::install). Load it before BASE, whose `edit` command fires `buffer-open`.
@@ -872,6 +875,7 @@ fn command_def(lua: &Lua, name: &str) -> mlua::Result<Option<Function>> {
 // at compile time (keymap-state-mode.org §13): `core` is the neutral toolbox,
 // `base` the minimal modeless default, `vim` an opt-in paradigm package.
 const CORE_KEYMAP: &str = include_str!("../../runtime/core/keymap.lua");
+const CORE_TEXT: &str = include_str!("../../runtime/core/text.lua");
 const CORE_HOOK: &str = include_str!("../../runtime/core/hook.lua");
 const CORE_MODE: &str = include_str!("../../runtime/core/mode.lua");
 const CORE_SETTINGS: &str = include_str!("../../runtime/core/settings.lua");
@@ -7531,5 +7535,430 @@ mod tests {
             "alpha\nalpha",
             "a dirty session replays no text"
         );
+    }
+
+    // ── Slice KS-3: vim motions and objects (docs/keybinding_packages.org §4) ──
+
+    #[tokio::test]
+    /// `w` over a punctuation run stops at the punctuation, then at the next word.
+    async fn vim_w_stops_at_punctuation_then_the_next_word() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo.bar baz")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "w");
+        assert_eq!(primary_head(&rt, v), 3); // "."
+        key(&mut r, &rt, &mut d, v, "w");
+        assert_eq!(primary_head(&rt, v), 4); // "bar"
+    }
+
+    #[tokio::test]
+    /// `W` treats punctuation as a word character, jumping straight past it.
+    async fn vim_capital_w_skips_punctuation_within_a_token() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo.bar baz")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "W");
+        assert_eq!(primary_head(&rt, v), 8); // "baz"
+    }
+
+    #[tokio::test]
+    /// `e` lands on the last char of a word (inclusive); `de` deletes exactly
+    /// that word, not the punctuation after it.
+    async fn vim_e_is_inclusive_and_de_deletes_the_word() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo.bar baz")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "e");
+        assert_eq!(view_text(&rt, v), ".bar baz");
+    }
+
+    #[tokio::test]
+    /// `b` from the start of a word steps back to the previous run's start —
+    /// first the punctuation, then the word before it.
+    async fn vim_b_steps_back_through_punctuation_and_words() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo.bar baz")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "w");
+        key(&mut r, &rt, &mut d, v, "w"); // caret to "bar" (4)
+        key(&mut r, &rt, &mut d, v, "b");
+        assert_eq!(primary_head(&rt, v), 3); // "."
+        key(&mut r, &rt, &mut d, v, "b");
+        assert_eq!(primary_head(&rt, v), 0); // "foo"
+    }
+
+    #[tokio::test]
+    /// `w` treats an empty line as a stop in its own right, even mid whitespace-skip.
+    async fn vim_w_stops_on_an_empty_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo\n\nbar")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "w");
+        assert_eq!(caret_line(&rt, v), 1);
+    }
+
+    #[tokio::test]
+    /// `iw` on a punctuation character selects just that punctuation run, not
+    /// the surrounding word.
+    async fn vim_iw_on_punctuation_is_just_the_punctuation() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo.bar")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "l");
+        key(&mut r, &rt, &mut d, v, "l");
+        key(&mut r, &rt, &mut d, v, "l"); // caret on "."
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "i");
+        key(&mut r, &rt, &mut d, v, "w");
+        assert_eq!(view_text(&rt, v), "foobar");
+    }
+
+    #[tokio::test]
+    /// `iW` (WORD class) spans the whole punctuation-containing token, unlike `iw`.
+    async fn vim_capital_iw_spans_the_whole_token() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo.bar baz")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "i");
+        key(&mut r, &rt, &mut d, v, "W");
+        assert_eq!(view_text(&rt, v), " baz");
+    }
+
+    #[tokio::test]
+    /// `daw` deletes a word plus its trailing space.
+    async fn vim_daw_deletes_a_word_and_trailing_space() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo bar baz")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "a");
+        key(&mut r, &rt, &mut d, v, "w");
+        assert_eq!(view_text(&rt, v), "bar baz");
+    }
+
+    #[tokio::test]
+    /// `ci(` inside nested parens changes only the innermost pair's contents.
+    async fn vim_ci_paren_changes_the_innermost_pair() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo(a(b)c)bar")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        for _ in 0..6 {
+            key(&mut r, &rt, &mut d, v, "l"); // caret on "b" (6)
+        }
+        key(&mut r, &rt, &mut d, v, "c");
+        key(&mut r, &rt, &mut d, v, "i");
+        key(&mut r, &rt, &mut d, v, "(");
+        assert_eq!(view_text(&rt, v), "foo(a()c)bar");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "insert");
+    }
+
+    #[tokio::test]
+    /// A count on `i(` selects the Nth enclosing level (`2i(`).
+    async fn vim_2di_paren_deletes_the_outer_level() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo(a(b)c)bar")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        for _ in 0..6 {
+            key(&mut r, &rt, &mut d, v, "l");
+        }
+        key(&mut r, &rt, &mut d, v, "2");
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "i");
+        key(&mut r, &rt, &mut d, v, "(");
+        assert_eq!(view_text(&rt, v), "foo()bar");
+    }
+
+    #[tokio::test]
+    /// `da[` deletes a bracket pair together with its contents.
+    async fn vim_da_bracket_deletes_pair_and_contents() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "x[abc]y")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "l");
+        key(&mut r, &rt, &mut d, v, "l"); // caret on "a"
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "a");
+        key(&mut r, &rt, &mut d, v, "[");
+        assert_eq!(view_text(&rt, v), "xy");
+    }
+
+    #[tokio::test]
+    /// `di"` from inside the second quoted string on a line targets that
+    /// span, not the first.
+    async fn vim_di_quote_from_inside_the_second_string() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "\"one\" \"two\"")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        for _ in 0..8 {
+            key(&mut r, &rt, &mut d, v, "l"); // caret on "w" of "two" (8)
+        }
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "i");
+        key(&mut r, &rt, &mut d, v, "\"");
+        assert_eq!(view_text(&rt, v), "\"one\" \"\"");
+    }
+
+    #[tokio::test]
+    /// `di"` before any quote on the line picks the first quoted span.
+    async fn vim_di_quote_before_the_first_string_picks_it() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "z \"one\" \"two\"")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "i");
+        key(&mut r, &rt, &mut d, v, "\"");
+        assert_eq!(view_text(&rt, v), "z \"\" \"two\"");
+    }
+
+    #[tokio::test]
+    /// `dap` deletes a paragraph together with the run of blank lines after it.
+    async fn vim_dap_deletes_paragraph_and_trailing_blank_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "a\nb\n\nc\nd")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "a");
+        key(&mut r, &rt, &mut d, v, "p");
+        assert_eq!(view_text(&rt, v), "c\nd");
+    }
+
+    #[tokio::test]
+    /// `dip` deletes just the paragraph, leaving the blank-line run untouched.
+    async fn vim_dip_deletes_just_the_paragraph() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "a\nb\n\nc\nd")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "i");
+        key(&mut r, &rt, &mut d, v, "p");
+        assert_eq!(view_text(&rt, v), "\nc\nd");
+    }
+
+    #[tokio::test]
+    /// `gg`/`G` jump to the first/last line's first non-blank; a count on
+    /// either is an absolute line number.
+    async fn vim_gg_and_g_jump_to_first_and_last_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, &hundred_lines())
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "G");
+        assert_eq!(caret_line(&rt, v), 99);
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        assert_eq!(caret_line(&rt, v), 0);
+        key(&mut r, &rt, &mut d, v, "3");
+        key(&mut r, &rt, &mut d, v, "G");
+        assert_eq!(caret_line(&rt, v), 2);
+    }
+
+    #[tokio::test]
+    /// `dG` deletes from the current line to the end of the buffer as whole lines.
+    async fn vim_dg_deletes_to_end_of_buffer_linewise() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "l1\nl2\nl3\nl4")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "j"); // line 1 ("l2")
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "G");
+        assert_eq!(view_text(&rt, v), "l1");
+    }
+
+    #[tokio::test]
+    /// `H`/`M`/`L` jump to the viewport's top/middle/bottom line (first
+    /// non-blank), against the view's default (unscrolled) viewport.
+    async fn vim_h_m_l_jump_within_the_viewport() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, &hundred_lines())
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "L");
+        assert_eq!(caret_line(&rt, v), 23);
+        key(&mut r, &rt, &mut d, v, "H");
+        assert_eq!(caret_line(&rt, v), 0);
+        key(&mut r, &rt, &mut d, v, "M");
+        assert_eq!(caret_line(&rt, v), 11);
+    }
+
+    #[tokio::test]
+    /// `d}` deletes up to (but not including) the next blank line.
+    async fn vim_d_paragraph_forward_deletes_up_to_the_blank_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "l1\nl2\n\nl3")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "}");
+        assert_eq!(view_text(&rt, v), "\nl3");
+    }
+
+    #[tokio::test]
+    /// `%` jumps from a bracket — or the text before it on the line — to its
+    /// match, for all three bracket kinds.
+    async fn vim_percent_matches_all_three_bracket_kinds() {
+        for (text, want) in [("a(b)c", 3usize), ("a[b]c", 3), ("a{b}c", 3)] {
+            let (rt, mut d, mut r, v) = setup();
+            r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, text).unwrap();
+            set_state(&rt, v, "normal");
+            move_to_start(&rt, v);
+            key(&mut r, &rt, &mut d, v, "%");
+            assert_eq!(primary_head(&rt, v), want, "text={text}");
+        }
+    }
+
+    #[tokio::test]
+    /// `d%` deletes from an opening bracket through its match, inclusive.
+    async fn vim_d_percent_deletes_through_the_matching_bracket() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "a(b)c")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "l"); // caret on "("
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "%");
+        assert_eq!(view_text(&rt, v), "ac");
+    }
+
+    #[tokio::test]
+    /// `dj` deletes the current line and the next.
+    async fn vim_dj_deletes_current_and_next_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "l1\nl2\nl3")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "j");
+        assert_eq!(view_text(&rt, v), "l3");
+    }
+
+    #[tokio::test]
+    /// `dk` deletes the current line and the previous.
+    async fn vim_dk_deletes_current_and_previous_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "l1\nl2\nl3")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "j");
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "k");
+        assert_eq!(view_text(&rt, v), "l3");
+    }
+
+    #[tokio::test]
+    /// `viw` selects the inner word text object in visual mode; `d` deletes it.
+    async fn vim_viw_then_d_deletes_the_word() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo bar baz")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "v");
+        key(&mut r, &rt, &mut d, v, "i");
+        key(&mut r, &rt, &mut d, v, "w");
+        key(&mut r, &rt, &mut d, v, "d");
+        assert_eq!(view_text(&rt, v), " bar baz");
+    }
+
+    #[tokio::test]
+    /// A count on `C-d` sets the view's half-page scroll size, which persists
+    /// for a later bare `C-d` (vim's 'scroll' option).
+    async fn vim_counted_ctrl_d_persists_the_scroll_size() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, &hundred_lines())
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "3");
+        key(&mut r, &rt, &mut d, v, "C-d");
+        assert_eq!(caret_line(&rt, v), 3);
+        key(&mut r, &rt, &mut d, v, "C-d");
+        assert_eq!(caret_line(&rt, v), 6);
+    }
+
+    #[tokio::test]
+    /// `*` uses the K-8 word scanner: on "bar" in `foo.bar`, it searches for
+    /// "bar", not letting the neighbouring punctuation into the pattern.
+    async fn vim_star_uses_the_word_class_scanner_with_punctuation_neighbours() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo.bar baz bar")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "w");
+        key(&mut r, &rt, &mut d, v, "w"); // caret to "bar" (4)
+        key(&mut r, &rt, &mut d, v, "*");
+        assert_eq!(primary_span(&rt, v), (12, 12));
+    }
+
+    #[tokio::test]
+    /// `.` repeats a text-object change (`diw`) through the same recorder
+    /// seam motions use — no special-casing needed for the new K-8 objects.
+    async fn vim_dot_repeats_diw() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo bar baz")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "i");
+        key(&mut r, &rt, &mut d, v, "w");
+        assert_eq!(view_text(&rt, v), " bar baz");
+        key(&mut r, &rt, &mut d, v, ".");
+        assert_eq!(view_text(&rt, v), "bar baz");
+    }
+
+    #[tokio::test]
+    /// `.` repeats `dW` (a WORD-class motion) at the current cursor.
+    async fn vim_dot_repeats_d_capital_w() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "aa.bb cc.dd ee")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "W");
+        assert_eq!(view_text(&rt, v), "cc.dd ee");
+        key(&mut r, &rt, &mut d, v, ".");
+        assert_eq!(view_text(&rt, v), "ee");
     }
 }

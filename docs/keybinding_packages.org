@@ -512,7 +512,8 @@ the accepted text; an =extend_left= accept marks the session dirty; the
 command-line site fires nothing; the resolve tail's auto-import is not
 in the record.
 
-** TODO KS-3 — vim motions and objects
+** DONE KS-3 — vim motions and objects
+CLOSED: [2026-09-10 Thu]
 K-8 in =runtime/core/text.lua= and its adoption by vim and cua; the
 motion and text-object gaps of §4; the counted half-page rule.
 /Proof:/ =w= over =foo.bar= stops at =.=; =W= does not; =iw= on
@@ -682,6 +683,45 @@ the render's editor borrows, never inside the merge, and the registry
 is created eagerly at =syntax::install= so no intern path can reach
 the lazy creation in a served runtime (pinned by
 =install_creates_the_registry_so_interning_never_runs_under_a_borrow=).
+
+*KS-3 (2026-09-10; built by an implementer agent against §4, verified
+separately).* As designed, with four decisions the code forced:
+
+- *The linewise sentinel is the literal string ="linewise"=, not a
+  truthy third return.* vim's find-char motion already returns a third
+  value (=found=, a boolean), and the first pass read truthiness — =dfx=
+  became a whole-buffer linewise delete until the find-char tests
+  caught it. =region_motion= checks the string; =move=/=extend= ignore
+  the extra value. =whole_lines= in =operator.lua= backs both
+  =region_linewise= and the linewise motions (=gg G H M L j k=).
+- *Pairs take a count only after an operator.* A text object's
+  signature is =(buf, head)= — no count — so =2i(= reaches its level
+  through a separate =rec_pair= path in operator-pending, which reads
+  the composed count and bakes it into the =.=-repeat record; visual's
+  =vi(= is level 1 (=2vi(= behaves as =vi(=, stated here as a gap).
+- *Bare vs counted =G= / =C-d= are split at bind time.* A motion
+  receives =count or 1=, so "no count" is gone by the time it runs;
+  =G_motion= and =half_page= read the raw =ctx.count= in the binding.
+  A counted =C-d=/=C-u= persists the scroll size per view (vim's
+  ='scroll='), cleared on =view-closed=.
+- *=H=/=M=/=L= are closures over the view* like the page motions,
+  reading =view:viewport()=; their tests use the default 24-row
+  viewport since no Lua setter exists.
+
+The scanner (=runtime/core/text.lua=) is pure over buffer offsets:
+=is_space=, =class= (three-class =word=, two-class =WORD=; bytes ≥
+0x80 are word characters for now), =next_word_start= (an empty line is
+a stop, a whitespace-only line is not), =next_word_end= (inclusive),
+=prev_word_start=, =word_at=, and =first_non_blank= lifted out of vim.
+cua's =C-<left>=/=C-<right>= run through it in =WORD= mode, byte-for-byte
+the old behaviour; its G2-7 duplicate is gone. Quotes follow vim's
+current-line rule (inside a span → that span, else the next span on the
+line; =\"= escapes); =a"= takes trailing then leading whitespace.
+=ip=/=ap= are linewise; =ap= adds the following blank run, else the
+preceding one. =%= scans the line for the first bracket and counts
+nesting across the buffer, strings not special. 29 tests
+(=vim_w_stops_at_punctuation_then_the_next_word= … =vim_dot_repeats_d_capital_w=),
+583 green in =iota-lua=.
 
 *KS-2 (2026-09-10).* As designed. =iota.completion.accept= fires
 =completion-accepted= ={ view, replaced, text }= right after

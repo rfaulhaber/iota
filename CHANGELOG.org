@@ -61,6 +61,14 @@ source never blocks a keystroke.
   so cua's shift-selection, vim's visual mode and any future region
   read the same in every client. Nothing was painted before. No wire
   change; a collapsed caret costs nothing extra (K-10).
+- vim motions and text objects (KS-3): =w b e= are word-class (stop at
+  punctuation) and =W B E= whitespace-delimited, over a shared scanner
+  cua now uses too; =^ gg G H M L { } %=; =j=/=k= compose with
+  operators linewise (=dj=, =dk=); a counted =C-d=/=C-u= sets the
+  view's scroll size; text objects =iW aW ip ap=, bracket pairs
+  =( [ { <= with =b=/=B= aliases and a count (=2di(=), quotes =" ' `=;
+  =viw=/=vi(= select in visual mode. =*= and =#= use the word-class
+  word under the caret.
 
 ** Protocol
 - Wire 1.x → 2.0 (GC-P), breaking: the GU-1 =Style= widening
@@ -281,6 +289,13 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
   resolve tail.
 - A new theme group, =selection= (=iota.syntax.theme=), styles the
   painted region; a theme that omits it paints no region.
+- A new core module, =iota.text= (=runtime/core/text.lua=): the word
+  scanner every package shares — =is_space=, =class=,
+  =next_word_start=, =next_word_end=, =prev_word_start=, =word_at=,
+  =first_non_blank=.
+- A motion may return a third value, the string ="linewise"=;
+  =iota.op.region_motion= then covers whole lines. Motions returning
+  anything else as a third value are unaffected.
 
 * [0.1.0] — unreleased (first public alpha)
 The initial release: a usable client/server terminal editor for brave

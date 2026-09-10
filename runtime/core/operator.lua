@@ -27,8 +27,28 @@ iota.op.__pending = iota.op.__pending or {}   -- view id -> { operator, collect,
 -- Parameterized motions (vim's find-char, which captures its target char) have no
 -- static name, so the motion-consuming seams below resolve either form. Neutral:
 -- any package with argument-bearing motions rides this without a special case.
+--
+-- A motion may return a third value, `"linewise"` (vim's `gg`/`G`/`H`/`M`/`L`/
+-- `j`/`k`): `region_motion` below expands it to whole lines; `move`/`extend`
+-- simply ignore the extra return, since a plain movement or a selection head
+-- has no use for line-shaped bounds.
 local function motion_fn(motion)
   return type(motion) == "function" and motion or iota.motion.__defs[motion]
+end
+
+-- Whole lines `[from_line, to_line]` as a linewise region: the region spans
+-- the start of `from_line` to the start of the line after `to_line`, or, when
+-- `to_line` is the buffer's last line, eats the newline *before* `from_line`
+-- instead (there being no following one to eat) so the line count still
+-- drops by the right amount. Shared by `region_linewise` and `region_motion`.
+local function whole_lines(buf, from_line, to_line)
+  local from = buf:line_to_byte(from_line)
+  local after = to_line + 1
+  if after < buf:len_lines() then
+    return { from = from, to = buf:line_to_byte(after), linewise = true }
+  end
+  if from > 0 then from = from - 1 end
+  return { from = from, to = buf:len_bytes(), linewise = true }
 end
 
 -- The shared per-cursor gather-then-apply core. `op` is an operator def
@@ -85,7 +105,15 @@ end
 -- linewise count covers. Exposed so callers (operator completion, `.`-repeat
 -- replay) reconstruct the region at the current cursor without duplicating this.
 function iota.op.region_motion(buf, cur, motion, count)
-  local to, inclusive = motion_fn(motion)(buf, cur.head, count)
+  local to, inclusive, linewise = motion_fn(motion)(buf, cur.head, count)
+  -- The sentinel is the literal string, not mere truthiness: some motions
+  -- (vim's find-char) already return a third value of their own (`found`,
+  -- a boolean) with no relation to line-shaped bounds.
+  if linewise == "linewise" then
+    local from_line = buf:byte_to_line(math.min(cur.head, to))
+    local to_line = buf:byte_to_line(math.max(cur.head, to))
+    return whole_lines(buf, from_line, to_line)
+  end
   local lo, hi = math.min(cur.head, to), math.max(cur.head, to)
   if inclusive and hi < buf:len_bytes() then hi = buf:next_boundary(hi) or hi end
   return { from = lo, to = hi }
@@ -99,13 +127,7 @@ end
 -- `linewise` flag rides the region so `collect`/paste can treat it as lines.
 function iota.op.region_linewise(buf, cur, count)
   local line = buf:byte_to_line(cur.head)
-  local from = buf:line_to_byte(line)
-  local last = line + count
-  if last < buf:len_lines() then
-    return { from = from, to = buf:line_to_byte(last), linewise = true }
-  end
-  if from > 0 then from = from - 1 end
-  return { from = from, to = buf:len_bytes(), linewise = true }
+  return whole_lines(buf, line, line + count - 1)
 end
 
 function iota.op.complete_motion(ctx, motion)

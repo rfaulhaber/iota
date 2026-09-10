@@ -9,16 +9,9 @@
 -- that already exist: the C-3a selection API, the F-5 clipboard requests, the
 -- F-4 lifecycle commands. No engine changes.
 --
--- v1 gaps (G2-7): the word-step logic is duplicated from the vim package
--- (sharing it is a noted cleanup, not a blocker); no S-<page> extends, no
+-- v1 gaps (G2-7 word-step duplication resolved, K-8): no S-<page> extends, no
 -- multi-cursor chords. Find landed with Phase 7 (C-f / F3 / S-F3,
 -- docs/search.org §11).
-
-local function is_space(buf, pos)
-  if pos < 0 or pos >= buf:len_bytes() then return false end
-  local c = buf:char_at(pos)
-  return c == " " or c == "\t" or c == "\n" or c == "\r"
-end
 
 -- ── Motions: function(buf, head, count) -> to_offset, inclusive ──────────────
 -- Package-local closures (not registered in iota.motion.__defs) so they never
@@ -69,28 +62,17 @@ local function vertical(down)
   end
 end
 
--- Word step (G2-3): whitespace-class only (v1), duplicated from the vim
--- package's `w`/`b`. Forward lands on the start of the next word; backward on
+-- Word step (G2-3): whitespace-class only, over the K-8 scanner shared with
+-- vim's `W`/`B`. Forward lands on the start of the next word; backward on
 -- the start of the current / previous word.
 local function word_forward(buf, head, count)
-  local pos, len = head, buf:len_bytes()
-  for _ = 1, count do
-    while pos < len and not is_space(buf, pos) do pos = buf:next_boundary(pos) or len end
-    while pos < len and is_space(buf, pos) do pos = buf:next_boundary(pos) or len end
-  end
+  local pos = head
+  for _ = 1, count do pos = iota.text.next_word_start(buf, pos, "WORD") end
   return pos, false
 end
 local function word_backward(buf, head, count)
   local pos = head
-  for _ = 1, count do
-    pos = buf:prev_boundary(pos) or 0
-    while pos > 0 and is_space(buf, pos) do pos = buf:prev_boundary(pos) or 0 end
-    while pos > 0 do
-      local pb = buf:prev_boundary(pos) or 0
-      if is_space(buf, pb) then break end
-      pos = pb
-    end
-  end
+  for _ = 1, count do pos = iota.text.prev_word_start(buf, pos, "WORD") end
   return pos, false
 end
 
