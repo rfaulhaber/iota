@@ -485,9 +485,12 @@ is deferred with session persistence (Phase 11).
   next/prev (count-aware), =*=/=#= → word-under-cursor search (whole-word
   literal). =:s= deferred to the vim package's parser. =C-f= stays page-down.
 
-- =runtime/emacs= :: Does not exist yet; when it does, =C-s=/=C-r= isearch
-  lives in its own package (base/cua claim =C-s= for save — a package-local
-  remap, precedented by cua's state-scoped chords).
+- =runtime/emacs= :: =C-s=/=C-r= start isearch forward/backward (=C-M-s=
+  / =C-M-r= regexp), a second =C-s=/=C-r= inside the search accepts and
+  steps to the next/previous match, =M-%= is query-replace over the
+  =replace-pending= state — all in the package's own =insert= state map
+  (base/cua claim =C-s= for save; the remap is state-scoped, cua's
+  precedent). Landed 2026-09-10, =docs/keybinding_packages.org= §5.
 
 Neutrality test (§13.1): each paradigm above is expressible without
 touching Rust and without fighting =runtime/base= — base binds nothing

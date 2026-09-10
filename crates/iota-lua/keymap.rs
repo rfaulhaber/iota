@@ -162,6 +162,14 @@ pub fn install_cua(lua: &Lua) -> mlua::Result<()> {
     lua.load(CUA).exec()
 }
 
+/// Load the opt-in emacs package (docs/keybinding_packages.org §5): a second
+/// modeless package on the cua template — one `insert` state whose prefixes
+/// wait forever, the universal argument, the mark and kill ring, all in that
+/// state's keymap. A sibling package, loaded the same way.
+pub fn install_emacs(lua: &Lua) -> mlua::Result<()> {
+    lua.load(EMACS).exec()
+}
+
 /// Register the compiled-in packages as `require`-able modules
 /// (`package.preload`), so a user's `init.lua` chooses paradigms with
 /// `require("vim")` (E-4, C-2). The loader runs the same source `install_vim`
@@ -171,6 +179,10 @@ pub fn register_packages(lua: &Lua) -> mlua::Result<()> {
     let preload: Table = lua.globals().get::<Table>("package")?.get("preload")?;
     preload.set("vim", lua.create_function(|lua, ()| install_vim(lua))?)?;
     preload.set("cua", lua.create_function(|lua, ()| lua.load(CUA).exec())?)?;
+    preload.set(
+        "emacs",
+        lua.create_function(|lua, ()| lua.load(EMACS).exec())?,
+    )?;
     Ok(())
 }
 
@@ -898,6 +910,7 @@ const BASE_MODES: &str = include_str!("../../runtime/base/modes.lua");
 const VIM: &str = include_str!("../../runtime/vim/init.lua");
 const VIM_EX: &str = include_str!("../../runtime/vim/ex.lua");
 const CUA: &str = include_str!("../../runtime/cua/init.lua");
+const EMACS: &str = include_str!("../../runtime/emacs/init.lua");
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -8134,5 +8147,276 @@ mod tests {
         cmd(&mut r, &rt, &mut d, v, "focus-direction", &["left"]);
         let (_, focused, _) = last_layout(&rt);
         assert_eq!(focused, left);
+    }
+
+    // ── Slice KS-6: the emacs package (docs/keybinding_packages.org §5) ──
+
+    fn setup_emacs() -> (LuaRuntime, Dispatcher, InputRouter, ViewId) {
+        let mut editor = Editor::new();
+        let buffer = editor.create_buffer_from_text("");
+        let view = editor.open_view(buffer).unwrap();
+        editor.view_mut(view).unwrap().set_viewport_height(10);
+        let runtime = LuaRuntime::new(editor).unwrap();
+        ui::install(runtime.lua()).unwrap();
+        crate::register::install(runtime.lua()).unwrap();
+        let scheduler = Arc::new(Scheduler::new(Handle::current()));
+        let dispatcher = Dispatcher::new(scheduler);
+        dispatcher.install(runtime.lua()).unwrap();
+        install(runtime.lua()).unwrap();
+        install_emacs(runtime.lua()).unwrap();
+        (runtime, dispatcher, InputRouter::new(), view)
+    }
+
+    /// Answer the clipboard read a yank parks on (P4-21) the way a client
+    /// without a clipboard does — with nothing — so the yank falls back to
+    /// the kill ring and resumes.
+    fn decline_clipboard(rt: &LuaRuntime, d: &mut Dispatcher) {
+        for effect in client_requests(rt) {
+            if let crate::client_request::ClientRequestEffect::ClipboardRead { command, .. } =
+                effect
+            {
+                d.resolve(command, None);
+            }
+        }
+        d.pump(rt.lua()).unwrap();
+    }
+
+    /// The primary caret's byte offset.
+    fn caret_offset(rt: &LuaRuntime, v: ViewId) -> usize {
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let view = editor.view(v).unwrap();
+        let buffer = editor.buffer(view.buffer_id()).unwrap();
+        view.primary().head_offset(buffer).unwrap()
+    }
+
+    /// The package stays a package: base is untouched, no `normal` state,
+    /// and its prefixes wait forever.
+    #[tokio::test]
+    async fn emacs_leaves_base_neutral_and_prefixes_wait() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        assert!(
+            rt.eval::<bool>("return iota.keymap.base['C-x'] == nil")
+                .unwrap()
+        );
+        assert!(
+            rt.eval::<bool>("return iota.state.__defs.normal == nil")
+                .unwrap()
+        );
+        assert!(
+            rt.eval::<bool>("return iota.state.__defs.insert.timeout == false")
+                .unwrap()
+        );
+        key(&mut r, &rt, &mut d, v, "C-x");
+        assert!(has_pending(rt.lua(), v));
+        assert!(
+            r.next_deadline(rt.lua()).is_none(),
+            "a prefix must not arm a timeout"
+        );
+        key(&mut r, &rt, &mut d, v, "C-s");
+        // `save` on a pathless buffer prompts: the chord reached it.
+        assert!(
+            client_requests(&rt)
+                .iter()
+                .any(|e| matches!(e, crate::client_request::ClientRequestEffect::Prompt { .. }))
+        );
+    }
+
+    /// `C-k` at a line's start kills its text, `C-k` again the newline, and
+    /// the two append into one kill; `C-y` puts both back.
+    #[tokio::test]
+    async fn emacs_consecutive_kill_lines_append_and_yank_restores() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "one\ntwo\nthree")
+            .unwrap();
+        key(&mut r, &rt, &mut d, v, "M-<");
+        key(&mut r, &rt, &mut d, v, "C-k");
+        assert_eq!(view_text(&rt, v), "\ntwo\nthree");
+        key(&mut r, &rt, &mut d, v, "C-k");
+        assert_eq!(view_text(&rt, v), "two\nthree");
+        key(&mut r, &rt, &mut d, v, "C-y");
+        decline_clipboard(&rt, &mut d);
+        assert_eq!(view_text(&rt, v), "one\ntwo\nthree");
+        assert_eq!(caret_offset(&rt, v), 4);
+        // The kill reached the unnamed register too (cua/vim interop).
+        assert_eq!(
+            rt.eval::<String>(r#"local s = iota.register.get('"'); return s[1]"#)
+                .unwrap(),
+            "one\n"
+        );
+    }
+
+    /// K-9: `C-u 3 C-f` moves three, `C-u x` inserts four x's, `M-2 y` two
+    /// y's, and a digit typed after `C-u` continues the argument.
+    #[tokio::test]
+    async fn emacs_universal_argument_counts_motions_and_self_insert() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcdefgh")
+            .unwrap();
+        key(&mut r, &rt, &mut d, v, "M-<");
+        key(&mut r, &rt, &mut d, v, "C-u");
+        key(&mut r, &rt, &mut d, v, "3");
+        key(&mut r, &rt, &mut d, v, "C-f");
+        assert_eq!(caret_offset(&rt, v), 3);
+        key(&mut r, &rt, &mut d, v, "C-u");
+        key(&mut r, &rt, &mut d, v, "x");
+        assert_eq!(view_text(&rt, v), "abcxxxxdefgh");
+        key(&mut r, &rt, &mut d, v, "M-2");
+        key(&mut r, &rt, &mut d, v, "y");
+        assert_eq!(view_text(&rt, v), "abcxxxxyydefgh");
+        key(&mut r, &rt, &mut d, v, "C-u");
+        key(&mut r, &rt, &mut d, v, "1");
+        key(&mut r, &rt, &mut d, v, "2");
+        key(&mut r, &rt, &mut d, v, "C-b");
+        assert_eq!(
+            caret_offset(&rt, v),
+            0,
+            "C-u 1 2 is twelve, clamped at the start"
+        );
+    }
+
+    /// K-10/K-12: the mark makes motions extend a region, `C-w` kills it,
+    /// `C-y` restores it; `C-x C-x` swaps point and mark.
+    #[tokio::test]
+    async fn emacs_mark_region_kill_and_yank() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "hello world")
+            .unwrap();
+        key(&mut r, &rt, &mut d, v, "M-<");
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "C- ", None)
+            .unwrap();
+        key(&mut r, &rt, &mut d, v, "M-f");
+        assert!(rt.eval::<bool>("return true").unwrap());
+        rt.exec(r#"iota.command.define("probe", function(ctx) local c = ctx.view:cursors()[1]; _G.sel = { c.anchor, c.head } end)"#).unwrap();
+        cmd(&mut r, &rt, &mut d, v, "probe", &[]);
+        assert_eq!(rt.eval::<Vec<i64>>("return sel").unwrap(), vec![0, 5]);
+        key(&mut r, &rt, &mut d, v, "C-x");
+        key(&mut r, &rt, &mut d, v, "C-x");
+        cmd(&mut r, &rt, &mut d, v, "probe", &[]);
+        assert_eq!(rt.eval::<Vec<i64>>("return sel").unwrap(), vec![5, 0]);
+        key(&mut r, &rt, &mut d, v, "C-w");
+        assert_eq!(view_text(&rt, v), " world");
+        key(&mut r, &rt, &mut d, v, "C-y");
+        decline_clipboard(&rt, &mut d);
+        assert_eq!(view_text(&rt, v), "hello world");
+    }
+
+    /// `M-y` after a yank replaces it with the previous kill; two kills
+    /// separated by a motion stay separate entries.
+    #[tokio::test]
+    async fn emacs_yank_pop_rotates_the_ring() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "one\ntwo\nthree\n")
+            .unwrap();
+        key(&mut r, &rt, &mut d, v, "M-<");
+        key(&mut r, &rt, &mut d, v, "C-k");
+        key(&mut r, &rt, &mut d, v, "C-n");
+        key(&mut r, &rt, &mut d, v, "C-k");
+        assert_eq!(view_text(&rt, v), "\n\nthree\n");
+        key(&mut r, &rt, &mut d, v, "C-y");
+        decline_clipboard(&rt, &mut d);
+        assert_eq!(view_text(&rt, v), "\ntwo\nthree\n");
+        key(&mut r, &rt, &mut d, v, "M-y");
+        assert_eq!(view_text(&rt, v), "\none\nthree\n");
+        key(&mut r, &rt, &mut d, v, "M-y");
+        assert_eq!(view_text(&rt, v), "\ntwo\nthree\n", "the ring wraps");
+    }
+
+    /// `<esc> f` is `M-f`; `M-^` joins with one space; `C-t` and `M-u` edit
+    /// at point.
+    #[tokio::test]
+    async fn emacs_esc_meta_join_transpose_and_case() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo\n   bar")
+            .unwrap();
+        key(&mut r, &rt, &mut d, v, "M-^");
+        assert_eq!(view_text(&rt, v), "foo bar");
+        key(&mut r, &rt, &mut d, v, "M-<");
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        key(&mut r, &rt, &mut d, v, "f");
+        assert_eq!(caret_offset(&rt, v), 3, "<esc> f is forward-word");
+        key(&mut r, &rt, &mut d, v, "M-<");
+        key(&mut r, &rt, &mut d, v, "C-f");
+        key(&mut r, &rt, &mut d, v, "C-t");
+        assert_eq!(view_text(&rt, v), "ofo bar");
+        key(&mut r, &rt, &mut d, v, "M-<");
+        key(&mut r, &rt, &mut d, v, "M-u");
+        assert_eq!(view_text(&rt, v), "OFO bar");
+        assert_eq!(caret_offset(&rt, v), 3);
+    }
+
+    /// `M-%` prompts for the pattern and the replacement, then enters the
+    /// interactive replace state.
+    #[tokio::test]
+    async fn emacs_query_replace_prompts_then_enters_replace_pending() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "a a")
+            .unwrap();
+        key(&mut r, &rt, &mut d, v, "M-<");
+        key(&mut r, &rt, &mut d, v, "M-%");
+        let first = client_requests(&rt)
+            .iter()
+            .find_map(|e| match e {
+                crate::client_request::ClientRequestEffect::Prompt {
+                    message, command, ..
+                } if message == "Query replace: " => Some(*command),
+                _ => None,
+            })
+            .unwrap();
+        d.resolve(first, Some("a".to_owned()));
+        d.pump(rt.lua()).unwrap();
+        let second = client_requests(&rt)
+            .iter()
+            .find_map(|e| match e {
+                crate::client_request::ClientRequestEffect::Prompt { command, .. } => {
+                    Some(*command)
+                }
+                _ => None,
+            })
+            .unwrap();
+        d.resolve(second, Some("b".to_owned()));
+        d.pump(rt.lua()).unwrap();
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "replace-pending");
+        key(&mut r, &rt, &mut d, v, "!");
+        assert_eq!(view_text(&rt, v), "b b");
+    }
+
+    /// `C-x 2` splits, `C-x 1` keeps only this window, `C-h k` reaches the
+    /// key explainer.
+    #[tokio::test]
+    async fn emacs_windows_and_help_keys() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        key(&mut r, &rt, &mut d, v, "C-x");
+        key(&mut r, &rt, &mut d, v, "2");
+        let (_, focused, windows) = last_layout(&rt);
+        assert_eq!(windows.len(), 2);
+        key(&mut r, &rt, &mut d, focused, "C-x");
+        key(&mut r, &rt, &mut d, focused, "1");
+        let (_, _, windows) = last_layout(&rt);
+        assert_eq!(windows.len(), 1);
+        key(&mut r, &rt, &mut d, focused, "C-h");
+        key(&mut r, &rt, &mut d, focused, "k");
+        assert_eq!(view_state(rt.lua(), focused).unwrap(), "describe-key");
+    }
+
+    /// `C-s` inside a search accepts it and steps to the next match.
+    #[tokio::test]
+    async fn emacs_c_s_inside_isearch_steps_to_the_next_match() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo foo")
+            .unwrap();
+        key(&mut r, &rt, &mut d, v, "M-<");
+        key(&mut r, &rt, &mut d, v, "C-s");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "search");
+        for ch in ["f", "o", "o"] {
+            key(&mut r, &rt, &mut d, v, ch);
+        }
+        key(&mut r, &rt, &mut d, v, "C-s");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "insert");
+        assert_eq!(
+            caret_offset(&rt, v),
+            7,
+            "landed on the second match, selected to its end"
+        );
     }
 }

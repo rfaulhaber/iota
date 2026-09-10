@@ -537,7 +537,8 @@ resolved.
 through the interactive state, =:s/nope/x/= as a message; =:noh=
 clears the highlight; =:3= lands on line 3.
 
-** TODO KS-6 — the emacs package
+** DONE KS-6 — the emacs package
+CLOSED: [2026-09-10 Thu]
 =runtime/emacs/init.lua= per §5, registered as =require("emacs")=;
 K-9, K-11, K-12; the neutral additions it needs —
 =iota.window.close_others=, =kill-buffer=; the =search= state's
@@ -684,6 +685,56 @@ the render's editor borrows, never inside the merge, and the registry
 is created eagerly at =syntax::install= so no intern path can reach
 the lazy creation in a served runtime (pinned by
 =install_creates_the_registry_so_interning_never_runs_under_a_borrow=).
+
+*KS-6 (2026-09-10).* =runtime/emacs/init.lua= (=require("emacs")=,
+=install_emacs=), as §5 designed, on the cua template: one =insert=
+state with =timeout = false=, a plain self-insert =fallback=/=commit=
+(no type-over), every binding in the state map, prefix maps =C-x=,
+=C-h=, and an =<esc>= map built by mirroring every =M-= binding at load
+(the ESC-prefix for terminals without a modifier protocol; =M-x= itself
+travels as =M-x= from both clients). Decisions the code forced:
+
+- *The universal argument (K-9) is one per-view record* ={ value, raw }=:
+  =C-u= is 4 and ×4 on repetition, =M-<digit>=/=C-<digit>= start a
+  literal count, and a plain digit typed while an argument is open
+  continues it (=C-u 3 4= is 34) — the self-insert fallback checks for
+  an open argument before inserting. =arg(ctx)= consumes it; the
+  argument keys are marked =keeps_arg= so the =cmd= wrapper leaves
+  theirs standing. Ctrl-space tokenizes as =C- = (the server folds the
+  modifier onto the character); =C-@= is bound beside it.
+- *The =cmd= wrapper (K-11)* records this/last per view, clears a
+  consumed argument, and deactivates the mark when the command changed
+  the buffer's version (transient-mark-mode's rule: an edit ends the
+  region; motions, marked =keeps_mark=, keep it). The self-insert
+  fallback records itself as =self-insert=.
+- *The kill ring (K-12)* is a package table (cap 60) whose head mirrors
+  into the unnamed register and the clipboard (cua's write-through);
+  consecutive kills (=last= in the kill set) append, a backward kill
+  prepends; =C-y= reads the clipboard first (a parked request, the cua
+  paste shape — the tests answer it as a declining client does) and
+  pushes a changed clipboard onto the ring; the yanked span is two
+  marks so =M-y= can replace it after any remap; =M-y= wraps.
+- *Emacs words* are runs of the K-8 scanner's =word= class with
+  punctuation skipped like whitespace — a package policy over
+  =iota.text.class=, not a third scanner mode; =M-f= lands after the
+  word, =M-b= at its start, and =M-d=/=M-<bs>=/=M-u=/=M-l=/=M-c= reuse
+  the same step.
+- *=C-s= inside a search* is the search state's =<cr>= accept followed
+  by =search-next= — two bindings the package adds to the core =search=
+  state's map, since that state's step functions are private.
+- *Not v1, stated in the file:* the mark ring (=C-u C-SPC=, KS-8),
+  macros (KS-9), =C-l= (no scroll primitive), =C-x b= / =C-x k= (item
+  79's switcher and a =kill-buffer= that needs it), rectangles and
+  registers, =M-t=, =C-x C-o=.
+
+Neutral additions: =iota.window.close_others= (=C-x 1=, also vim's
+=C-w o=) and =focus_direction= landed with KS-5. Nine tests
+(=emacs_leaves_base_neutral_and_prefixes_wait= …
+=emacs_c_s_inside_isearch_steps_to_the_next_match=): neutrality and
+non-expiring prefixes, appending kills and yank, the argument in its
+four forms, mark/region/exchange/kill/yank, yank-pop rotation and
+wrap, the ESC prefix, =M-^=, =C-t=, =M-u=, the two-prompt =M-%=,
+windows and help keys, =C-s= inside isearch.
 
 *KS-5 (2026-09-10).* The ex module is =runtime/vim/ex.lua=, loaded
 right after the vim chunk (=install_vim= and the =require("vim")=

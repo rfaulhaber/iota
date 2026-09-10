@@ -714,7 +714,8 @@ divergence tracker's standing constraint applies: C-g stays Lua-driven
   neutrality constraint: the engine ships a primitive, packages own keys.
   =<esc>=-beside-=C-g= in core states follows the existing =<esc>= precedent
   rather than extending Rust. The vim package's =C-g= conflict (vim shows file
-  info) is a Phase 10 decision, deliberately not made here.
+  info) was a Phase 10 decision: vim keeps =C-g= as the global cancel (base's
+  binding, unshadowed); the file-info echo is not bound (KS-6, 2026-09-10).
 
 ** 9.2 Data flow
 #+begin_example

@@ -686,7 +686,8 @@ lives in Rust.
   cua stays unbound in v1 (its users reach commands once it grows a command
   line — noted gap). v1 gaps: even splits only (no ratios, no interactive
   resize), no =:split <file>=, no mouse focus-follows-click, no emacs
-  =C-x 2= (no emacs package yet).
+  =C-x 2= (the emacs package landed 2026-09-10 with =C-x 0/1/2/3/o=,
+  =docs/keybinding_packages.org= §5).
 
 ** Tests
 iota-lua: split produces a two-window fractional layout + a fresh view on
@@ -744,8 +745,8 @@ back, clean exit.
 ** Deferred (G-3 gaps)
 Ratios and interactive window resizing; =:split <file>=; mouse
 focus-follows-click (G-4); buffer names on the wire for window status
-labels; cua window bindings (needs its command-line story); the emacs
-=C-x 2= family (no emacs package yet).
+labels; cua window bindings (needs its command-line story). The emacs
+=C-x 2= family landed with the emacs package (2026-09-10).
 
 * Slice G-1: viewport & scrolling
 Today the viewport never moves: =View::scroll_top= exists but nothing writes

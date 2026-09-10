@@ -1922,7 +1922,14 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     command-line =parse= hook and a core =first_per_line= search flag:
     =:s= with ranges, flags and groups (engine regex syntax), =:N=,
     =:wq :x :q! :noh=; =C-w h/j/k/l= and =C-w o= over new neutral
-    window helpers; the README's =:s= row flips to ✅.
+    window helpers; the README's =:s= row flips to ✅. KS-6 landed
+    2026-09-10 — =runtime/emacs/init.lua= as §5 designed (universal
+    argument as package state, the region as a painted selection, a
+    kill ring over the register store with clipboard write-through,
+    =last-command= in the package, an =<esc>= map mirroring =M-=);
+    nine tests; README/ARCHITECTURE/search/tui/async-loop pointers
+    reconciled. Left for later slices: the mark ring (KS-8), macros
+    (KS-9), =C-x b=/=C-x k= (item 79).
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:

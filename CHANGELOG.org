@@ -76,6 +76,17 @@ source never blocks a keystroke.
   are the engine's regex syntax, not vim's. =C-w h/j/k/l= focus by
   direction, =C-w o= closes the other windows, and a count scales
   =C-w +/-/>/<=.
+- An emacs package (KS-6): =require("emacs")= in =init.lua= — movement
+  (=C-f C-b C-n C-p C-a C-e M-f M-b M-< M-> M-{ M-} C-v M-v M-m=), the
+  universal argument (=C-u=, =M-<digit>=), the mark and region
+  (=C-SPC=, =C-x C-x=, =C-x h=; painted), the kill ring (=C-k C-w M-w
+  M-d M-<bs> C-y M-y=, appending kills), =C-d=, =C-o=, =C-t=, =M-u M-l
+  M-c M-^=, undo =C-/ C-_ C-x u= and redo =C-M-_=, isearch =C-s C-r
+  C-M-s C-M-r= with =C-s= stepping inside it, =M-%= query-replace, files
+  =C-x C-s C-x C-f C-x C-w C-x C-c=, windows =C-x 0 1 2 3 o=, =M-x= with
+  completion, help =C-h k f v=, and an =<esc>= prefix mirroring every
+  =M-= key. Not yet: the mark ring, keyboard macros, =C-x b=/=C-x k=,
+  rectangles, =M-t=.
 
 ** Protocol
 - Wire 1.x → 2.0 (GC-P), breaking: the GU-1 =Style= widening
@@ -303,6 +314,8 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
 - A motion may return a third value, the string ="linewise"=;
   =iota.op.region_motion= then covers whole lines. Motions returning
   anything else as a third value are unaffected.
+- =require("emacs")= registers the emacs package (=install_emacs= on
+  the server); the neutral install is unchanged.
 - =iota.commandline.enter(ctx, prefix, opts)= takes an optional
   =opts.parse(line) -> name, args= replacing the whitespace split for
   that entry; a search spec accepts =first_per_line = true= (one match

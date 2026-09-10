@@ -43,8 +43,9 @@ config is recorded in [[file:CHANGELOG.org][=CHANGELOG.org=]].
 - *An editing model, not a religion.* States, operators, motions,
   text objects, counts, and registers are neutral engine primitives. A
   modeless CUA-style keymap is the out-of-box default; =require("vim")=
-  gets you modal editing; the same primitives are built to express
-  emacs/kakoune/helix styles. (No emacs package exists yet — planned.)
+  gets you modal editing, =require("emacs")= the emacs model (movement,
+  kill ring, mark and region, =C-x= prefixes, =M-x=); the same
+  primitives are built to express kakoune/helix styles.
 
 * What works today, what doesn't
 Wire protocol: 2.1 (frozen discipline, see CHANGELOG) · Release stage: alpha
@@ -57,7 +58,7 @@ Wire protocol: 2.1 (frozen discipline, see CHANGELOG) · Release stage: alpha
 | Layout/window scripting from Lua                     | ✅             |
 | LSP (diagnostics, hover, refs, rename, actions, fmt) | ✅             |
 | Completion (buffer-word, path, command, LSP sources) | ✅             |
-| emacs keymap package                                 | ❌ planned     |
+| emacs keymap package                                 | ✅             |
 | =:s= in the vim package                              | ✅             |
 | Mouse-drag window resize                             | ❌ known issue |
 

@@ -1,0 +1,709 @@
+-- iota emacs package: a modeless model over the neutral core
+-- (docs/keybinding_packages.org §5).
+--
+-- Opt-in like vim and cua (keymap-state-mode.org §13): loaded on top of
+-- runtime/core + runtime/base with `require("emacs")`. It redefines the
+-- `insert` state and stays there — prefixes (`C-x`, `C-c`, `M-g`, `C-h`) are
+-- trie nodes that wait forever, the ESC map mirrors every `M-` binding, the
+-- universal argument is package state (K-9), the region is a selection the
+-- server paints (K-10), the kill ring is policy over the register store
+-- (K-12), and `last-command` is bookkeeping the package keeps for itself
+-- (K-11). Nothing here patches Rust; nothing leaks into iota.keymap.base.
+--
+-- v1 gaps, stated: no mark ring (`C-u C-SPC` lands with the jump list,
+-- KS-8); no keyboard macros (KS-9); `C-l` recenter waits for a scroll
+-- primitive; `C-x b` / `C-x k` land with the buffer switcher (item 79) and
+-- `kill-buffer`; no rectangles or registers (`C-x r`); `M-t` transpose-words
+-- and `C-x C-o` are unbound.
+
+-- ── Per-view bookkeeping ─────────────────────────────────────────────────────
+
+local this, last = {}, {}   -- view id → the command running / the one before
+local args = {}             -- view id → pending universal argument (K-9)
+local active = {}           -- view id → the mark is active (a live region)
+local yanked = {}           -- view id → { from = mark, to = mark } of the last yank
+
+iota.hook.add("view-closed", function(ev)
+  if not (ev and ev.view) then return end
+  local id = ev.view:id()
+  this[id], last[id], args[id], active[id] = nil, nil, nil, nil
+  local y = yanked[id]
+  if y then y.from:free(); y.to:free(); yanked[id] = nil end
+end, { id = "emacs.view-closed" })
+
+-- ── The universal argument (K-9) ──────────────────────────────────────────────
+-- `C-u` alone is 4 and multiplies by 4 on repetition; digits typed after it
+-- (or `M-<digit>` / `C-<digit>` on their own) accumulate a literal count.
+-- `arg(ctx)` hands the value to the command that consumes it and clears it;
+-- a key that *feeds* the argument is marked `keeps_arg` so the wrapper
+-- below leaves it standing.
+
+local function feed_universal(ctx)
+  local a = args[ctx.view:id()]
+  if a and a.raw then
+    a.value = a.value * 4
+  else
+    args[ctx.view:id()] = { value = 4, raw = true }
+  end
+  iota.status("C-u " .. tostring(args[ctx.view:id()].value) .. "-")
+end
+
+local function feed_digit(ctx, digit)
+  local id = ctx.view:id()
+  local a = args[id]
+  if a and not a.raw then
+    a.value = a.value * 10 + digit
+  else
+    args[id] = { value = digit, raw = false }
+  end
+  iota.status("C-u " .. tostring(args[id].value) .. "-")
+end
+
+-- The pending argument (or `default`), consumed; its echo goes with it.
+local function arg(ctx, default)
+  local id = ctx.view:id()
+  local a = args[id]
+  args[id] = nil
+  if a then
+    iota.status("")
+    return a.value
+  end
+  return ctx.count or default
+end
+
+-- ── The command wrapper (K-11) ────────────────────────────────────────────────
+-- Every binding goes through `cmd`, which records this/last for the kill ring
+-- and yank-pop, clears a consumed argument, and deactivates the mark when the
+-- command edited the buffer (transient-mark-mode's rule: a modification ends
+-- the region; motions keep it).
+
+local function deactivate(ctx)
+  local id = ctx.view:id()
+  if active[id] then
+    active[id] = nil
+    ctx.view:collapse_selections()
+  end
+end
+
+local function cmd(name, fn, opts)
+  opts = opts or {}
+  return { run = function(ctx)
+    local id = ctx.view:id()
+    this[id] = name
+    local before = ctx.buffer:version()
+    fn(ctx)
+    if not opts.keeps_arg then args[id] = nil end
+    if not opts.keeps_mark and ctx.buffer:version() ~= before then deactivate(ctx) end
+    last[id] = name
+  end, desc = opts.desc }
+end
+
+-- ── Motions ──────────────────────────────────────────────────────────────────
+-- Package-local closures over the neutral motion signature
+-- `(buf, head, count) -> to, inclusive`. With an active mark a motion
+-- extends the region (`iota.op.extend`); otherwise it moves.
+
+local function char_left(buf, head, count)
+  local pos = head
+  for _ = 1, count do pos = buf:prev_boundary(pos) or pos end
+  return pos, false
+end
+local function char_right(buf, head, count)
+  local pos = head
+  for _ = 1, count do pos = buf:next_boundary(pos) or pos end
+  return pos, false
+end
+local function line_start(buf, head, _count)
+  return buf:line_to_byte(buf:byte_to_line(head)), false
+end
+local function line_end(buf, head, _count)
+  local line = buf:byte_to_line(head)
+  return buf:line_to_byte(line) + buf:line_content_len(line), false
+end
+local function buffer_start(_buf, _head, _count) return 0, false end
+local function buffer_end(buf, _head, _count) return buf:len_bytes(), false end
+local function back_to_indentation(buf, head, _count)
+  return iota.text.first_non_blank(buf, buf:byte_to_line(head)), false
+end
+
+-- Vertical step holding the byte column, snapped to a char boundary (the
+-- cua closure's rule).
+local function vertical(down)
+  return function(buf, head, count)
+    local line = buf:byte_to_line(head)
+    local col = head - buf:line_to_byte(line)
+    local target = down and math.min(line + count, buf:len_lines() - 1)
+                        or  math.max(line - count, 0)
+    local start = buf:line_to_byte(target)
+    local limit = start + math.min(col, buf:line_content_len(target))
+    local pos = start
+    while pos < limit do
+      local nb = buf:next_boundary(pos)
+      if not nb or nb > limit then break end
+      pos = nb
+    end
+    return pos, false
+  end
+end
+
+-- Emacs words: runs of word constituents; punctuation is skipped like
+-- whitespace (the K-8 scanner's classes, emacs's own policy over them).
+-- `M-f` lands *after* the word, `M-b` at its start.
+local function is_word_at(buf, pos)
+  if pos < 0 or pos >= buf:len_bytes() then return false end
+  return iota.text.class(buf:char_at(pos), "word") == "word"
+end
+local function word_forward(buf, head, count)
+  local pos, len = head, buf:len_bytes()
+  for _ = 1, count do
+    while pos < len and not is_word_at(buf, pos) do pos = buf:next_boundary(pos) or len end
+    while pos < len and is_word_at(buf, pos) do pos = buf:next_boundary(pos) or len end
+  end
+  return pos, false
+end
+local function word_backward(buf, head, count)
+  local pos = head
+  for _ = 1, count do
+    pos = buf:prev_boundary(pos) or 0
+    while pos > 0 and not is_word_at(buf, pos) do pos = buf:prev_boundary(pos) or 0 end
+    while pos > 0 do
+      local pb = buf:prev_boundary(pos) or 0
+      if not is_word_at(buf, pb) then break end
+      pos = pb
+    end
+  end
+  return pos, false
+end
+
+-- Paragraphs: an empty line (content length 0) is the boundary.
+local function paragraph_forward(buf, head, count)
+  local line, last_line = buf:byte_to_line(head), buf:len_lines() - 1
+  for _ = 1, count do
+    -- leave the current paragraph (or blank run), then stop at the next blank
+    while line < last_line and buf:line_content_len(line) == 0 do line = line + 1 end
+    while line < last_line and buf:line_content_len(line) > 0 do line = line + 1 end
+  end
+  if line == last_line and buf:line_content_len(line) > 0 then
+    return buf:len_bytes(), false
+  end
+  return buf:line_to_byte(line), false
+end
+local function paragraph_backward(buf, head, count)
+  local line = buf:byte_to_line(head)
+  for _ = 1, count do
+    if line > 0 then line = line - 1 end
+    while line > 0 and buf:line_content_len(line) == 0 do line = line - 1 end
+    while line > 0 and buf:line_content_len(line - 1) > 0 do line = line - 1 end
+    if line > 0 and buf:line_content_len(line) > 0 then line = line - 1 end
+  end
+  return buf:line_to_byte(line), false
+end
+
+-- Pages: the view's height (a closure over `ctx.view`, the vim page seam).
+local function page(view, down)
+  return function(buf, head, count)
+    local height = math.max(view:viewport().height - 2, 1)
+    return vertical(down)(buf, head, height * count)
+  end
+end
+
+local function motion(name, m, opts)
+  return cmd(name, function(ctx)
+    local n = arg(ctx, 1)
+    local fn = type(m) == "function" and m or m(ctx)
+    local counted = function(buf, head, _count) return fn(buf, head, n) end
+    if active[ctx.view:id()] then
+      iota.op.extend(ctx, counted)
+    else
+      iota.op.move(ctx, counted)
+    end
+  end, { keeps_mark = true, desc = opts and opts.desc })
+end
+
+-- ── The mark and the region (K-10) ───────────────────────────────────────────
+
+local function set_mark(ctx)
+  local targets, primary = {}, 1
+  for i, cur in ipairs(ctx.view:cursors()) do
+    targets[i] = { anchor = cur.head, head = cur.head }
+    if cur.primary then primary = i end
+  end
+  ctx.view:set_selections(targets, primary)
+  active[ctx.view:id()] = true
+  iota.status("Mark set")
+end
+
+local function exchange_point_and_mark(ctx)
+  local targets, primary = {}, 1
+  for i, cur in ipairs(ctx.view:cursors()) do
+    targets[i] = { anchor = cur.head, head = cur.anchor }
+    if cur.primary then primary = i end
+  end
+  ctx.view:set_selections(targets, primary)
+  active[ctx.view:id()] = true
+end
+
+local function mark_whole_buffer(ctx)
+  ctx.view:set_selections({ { anchor = ctx.buffer:len_bytes(), head = 0 } })
+  active[ctx.view:id()] = true
+end
+
+local function has_region(ctx)
+  for _, cur in ipairs(ctx.view:cursors()) do
+    if cur.anchor ~= cur.head then return true end
+  end
+  return false
+end
+
+-- ── The kill ring (K-12) ─────────────────────────────────────────────────────
+-- A package-local ring whose head mirrors into the unnamed register and the
+-- system clipboard (cua's write-through), so a kill here pastes anywhere.
+-- Consecutive kills append (or prepend, for backward kills) to one entry.
+
+local RING_CAP = 60
+local ring = { entries = {}, index = 0 }   -- index: 0 = the head
+
+local KILLS = {
+  ["kill-line"] = true, ["kill-region"] = true, ["kill-word"] = true,
+  ["backward-kill-word"] = true, ["kill-ring-save"] = true,
+}
+
+local function push_kill(ctx, slots, linewise, backward)
+  local id = ctx.view:id()
+  local head = ring.entries[#ring.entries]
+  if head and KILLS[last[id]] then
+    -- Append to the entry the previous kill made (prepend for a backward
+    -- kill), slot by slot; a slot-count mismatch joins first.
+    if #head.slots ~= #slots then
+      head.slots = { table.concat(head.slots, "\n") }
+      slots = { table.concat(slots, "\n") }
+    end
+    for i, s in ipairs(slots) do
+      head.slots[i] = backward and (s .. head.slots[i]) or (head.slots[i] .. s)
+    end
+    head.linewise = head.linewise or linewise
+  else
+    ring.entries[#ring.entries + 1] = { slots = slots, linewise = linewise }
+    if #ring.entries > RING_CAP then table.remove(ring.entries, 1) end
+  end
+  ring.index = 0
+  local top = ring.entries[#ring.entries]
+  local joined = table.concat(top.slots, "\n")
+  if top.linewise then joined = joined .. "\n" end
+  iota.clipboard.write(joined)
+  iota.register.set('"', top.slots, top.linewise)
+end
+
+-- The entry `index` steps back from the head, or nil.
+local function ring_entry(index)
+  return ring.entries[#ring.entries - index]
+end
+
+-- Kill each cursor's `[from, to)` from `region_fn(buf, cur)` as one undo
+-- node, recording the text first.
+local function kill_regions(ctx, region_fn, linewise, backward)
+  local buf = ctx.buffer
+  local slots, edits, carets = {}, {}, {}
+  for i, cur in ipairs(ctx.view:cursors()) do
+    local from, to = region_fn(buf, cur)
+    slots[i] = buf:slice(from, to)
+    if from < to then edits[#edits + 1] = { op = "delete", start = from, ["end"] = to } end
+    carets[i] = from
+  end
+  push_kill(ctx, slots, linewise, backward)
+  ctx.view:apply_operator(edits, carets)
+end
+
+-- `C-k`: to the end of the line, or the newline itself when already there;
+-- with an argument, that many whole lines.
+local function kill_line(ctx)
+  local n = arg(ctx, nil)
+  if n then
+    kill_regions(ctx, function(buf, cur)
+      local line = buf:byte_to_line(cur.head)
+      local from = buf:line_to_byte(line)
+      local last_line = math.min(line + n, buf:len_lines())
+      local to = last_line < buf:len_lines() and buf:line_to_byte(last_line) or buf:len_bytes()
+      return from, to
+    end, true)
+    return
+  end
+  kill_regions(ctx, function(buf, cur)
+    local line = buf:byte_to_line(cur.head)
+    local eol = buf:line_to_byte(line) + buf:line_content_len(line)
+    if cur.head < eol then return cur.head, eol end
+    local nb = buf:next_boundary(cur.head)
+    return cur.head, nb or cur.head
+  end, false)
+end
+
+local function kill_region(ctx)
+  if not has_region(ctx) then iota.message("The mark is not active now"); return end
+  kill_regions(ctx, function(_buf, cur)
+    return math.min(cur.anchor, cur.head), math.max(cur.anchor, cur.head)
+  end, false)
+  active[ctx.view:id()] = nil
+end
+
+local function kill_ring_save(ctx)
+  if not has_region(ctx) then iota.message("The mark is not active now"); return end
+  local buf = ctx.buffer
+  local slots = {}
+  for i, cur in ipairs(ctx.view:cursors()) do
+    slots[i] = buf:slice(math.min(cur.anchor, cur.head), math.max(cur.anchor, cur.head))
+  end
+  push_kill(ctx, slots, false)
+  deactivate(ctx)
+end
+
+local function kill_word(ctx)
+  local n = arg(ctx, 1)
+  kill_regions(ctx, function(buf, cur)
+    return cur.head, (word_forward(buf, cur.head, n))
+  end, false)
+end
+
+local function backward_kill_word(ctx)
+  local n = arg(ctx, 1)
+  kill_regions(ctx, function(buf, cur)
+    return (word_backward(buf, cur.head, n)), cur.head
+  end, false, true)
+end
+
+-- Insert `entry` at every caret (slot i → cursor i, else joined) and remember
+-- the inserted spans as marks so `M-y` can replace them.
+local function insert_entry(ctx, entry)
+  local id = ctx.view:id()
+  local old = yanked[id]
+  if old then old.from:free(); old.to:free(); yanked[id] = nil end
+  local cursors = ctx.view:cursors()
+  local edits, carets, from_marks = {}, {}, {}
+  for i, cur in ipairs(cursors) do
+    local text = entry.slots[i]
+    if text == nil or #entry.slots ~= #cursors then
+      text = table.concat(entry.slots, entry.linewise and "\n" or "")
+    end
+    if entry.linewise then text = text .. "\n" end
+    edits[#edits + 1] = { op = "insert", at = cur.head, text = text }
+    carets[i] = cur.head
+    from_marks[i] = cur.head
+  end
+  ctx.view:apply_operator(edits, carets)
+  -- The primary's span is what yank-pop replaces; secondary spans follow
+  -- the same slot when the counts still match.
+  local primary_from = from_marks[1]
+  local primary_to
+  for i, cur in ipairs(ctx.view:cursors()) do
+    if cur.primary then primary_from = from_marks[i]; primary_to = cur.head end
+  end
+  if primary_to then
+    yanked[id] = { from = ctx.buffer:create_mark(primary_from), to = ctx.buffer:create_mark(primary_to) }
+  end
+end
+
+-- `C-y`: the clipboard when the client has one and it differs from the head
+-- (emacs's interprogram paste), else the ring head. Parks on the read.
+local function yank(ctx)
+  local text = iota.clipboard.read()
+  local head = ring_entry(0)
+  if text ~= nil and #text > 0 then
+    local linewise = text:sub(-1) == "\n"
+    if linewise then text = text:sub(1, -2) end
+    local joined = head and table.concat(head.slots, "\n") or nil
+    if text ~= joined then
+      ring.entries[#ring.entries + 1] = { slots = { text }, linewise = linewise }
+      if #ring.entries > RING_CAP then table.remove(ring.entries, 1) end
+      iota.register.set('"', { text }, linewise)
+    end
+  end
+  ring.index = 0
+  local entry = ring_entry(0)
+  if not entry then iota.message("Kill ring is empty"); return end
+  insert_entry(ctx, entry)
+end
+
+-- `M-y`: only after a yank — replace the yanked text with the next-older
+-- entry, rotating.
+local function yank_pop(ctx)
+  local id = ctx.view:id()
+  if last[id] ~= "yank" and last[id] ~= "yank-pop" then
+    iota.message("Previous command was not a yank")
+    return
+  end
+  local span = yanked[id]
+  if not span or #ring.entries == 0 then return end
+  ring.index = (ring.index + 1) % #ring.entries
+  local entry = ring_entry(ring.index)
+  local from, to = span.from:position(), span.to:position()
+  ctx.view:begin_undo_group()
+  ctx.view:apply_operator({ { op = "delete", start = from, ["end"] = to } }, { from })
+  insert_entry(ctx, entry)
+  ctx.view:end_undo_group()
+end
+
+-- ── Editing ──────────────────────────────────────────────────────────────────
+
+local function self_insert(ctx)
+  if not (ctx.text and #ctx.text > 0) then return end
+  -- A digit typed while an argument is pending continues it (`C-u 3 4`,
+  -- `M-3 4`); only a digit with no argument open is text.
+  if args[ctx.view:id()] and ctx.text:match("^%d$") then
+    feed_digit(ctx, tonumber(ctx.text))
+    return
+  end
+  local n = arg(ctx, 1)
+  ctx.view:insert(string.rep(ctx.text, n), { coalesce = true })
+  deactivate(ctx)
+  this[ctx.view:id()], last[ctx.view:id()] = "self-insert", "self-insert"
+end
+
+local function delete_char(ctx)
+  for _ = 1, arg(ctx, 1) do ctx.view:delete_forward() end
+end
+
+local function delete_backward_char(ctx)
+  for _ = 1, arg(ctx, 1) do ctx.view:delete_backward() end
+end
+
+-- `C-o`: a newline after point, point staying put.
+local function open_line(ctx)
+  local n = arg(ctx, 1)
+  local edits, carets = {}, {}
+  for i, cur in ipairs(ctx.view:cursors()) do
+    edits[#edits + 1] = { op = "insert", at = cur.head, text = string.rep("\n", n) }
+    carets[i] = cur.head
+  end
+  ctx.view:apply_operator(edits, carets)
+end
+
+-- `C-t`: swap the two characters around point, moving forward.
+local function transpose_chars(ctx)
+  local buf = ctx.buffer
+  local edits, carets = {}, {}
+  for i, cur in ipairs(ctx.view:cursors()) do
+    local a = buf:prev_boundary(cur.head)
+    local b = buf:next_boundary(cur.head)
+    if a and b then
+      local left, right = buf:slice(a, cur.head), buf:slice(cur.head, b)
+      edits[#edits + 1] = { op = "delete", start = a, ["end"] = b }
+      edits[#edits + 1] = { op = "insert", at = a, text = right .. left }
+      carets[i] = b
+    else
+      carets[i] = cur.head
+    end
+  end
+  ctx.view:apply_operator(edits, carets)
+end
+
+-- Case commands: from point to the end of the word, point moving past it.
+local function case_word(transform)
+  return function(ctx)
+    local n = arg(ctx, 1)
+    local buf = ctx.buffer
+    local edits, carets = {}, {}
+    for i, cur in ipairs(ctx.view:cursors()) do
+      local to = (word_forward(buf, cur.head, n))
+      if to > cur.head then
+        edits[#edits + 1] = { op = "delete", start = cur.head, ["end"] = to }
+        edits[#edits + 1] = { op = "insert", at = cur.head, text = transform(buf:slice(cur.head, to)) }
+      end
+      carets[i] = to
+    end
+    ctx.view:apply_operator(edits, carets)
+  end
+end
+local function capitalize(s)
+  return (s:gsub("(%w)(%w*)", function(first, rest) return first:upper() .. rest:lower() end))
+end
+
+-- `M-^`: join this line to the previous one with a single space.
+local function delete_indentation(ctx)
+  local buf = ctx.buffer
+  local edits, carets = {}, {}
+  for i, cur in ipairs(ctx.view:cursors()) do
+    local line = buf:byte_to_line(cur.head)
+    if line > 0 then
+      local prev_end = buf:line_to_byte(line - 1) + buf:line_content_len(line - 1)
+      local from = prev_end
+      while from > buf:line_to_byte(line - 1) and iota.text.is_space(buf:char_at(buf:prev_boundary(from))) do
+        from = buf:prev_boundary(from)
+      end
+      local to = iota.text.first_non_blank(buf, line)
+      edits[#edits + 1] = { op = "delete", start = from, ["end"] = to }
+      edits[#edits + 1] = { op = "insert", at = from, text = " " }
+      carets[i] = from
+    else
+      carets[i] = cur.head
+    end
+  end
+  ctx.view:apply_operator(edits, carets)
+end
+
+-- ── Files, buffers, windows, search, help ────────────────────────────────────
+
+local function write_file(ctx)
+  local path = iota.prompt("Write file: ", ctx.buffer:file_path())
+  if path == nil then iota.message("cancelled"); return end
+  local status, err = iota.io.save(ctx.view, path)
+  if err then iota.status(err.message) else iota.status(status) end
+end
+
+local function query_replace(ctx)
+  local pattern = iota.prompt("Query replace: ")
+  if pattern == nil or #pattern == 0 then iota.message("cancelled"); return end
+  local replacement = iota.prompt("Query replace " .. pattern .. " with: ")
+  if replacement == nil then iota.message("cancelled"); return end
+  iota.search.replace_interactive(ctx, pattern, replacement)
+end
+
+local function keyboard_quit(ctx)
+  deactivate(ctx)
+  args[ctx.view:id()] = nil
+  iota.command.run(ctx, "cancel", {})
+end
+
+local function undo(ctx)
+  for _ = 1, arg(ctx, 1) do ctx.view:undo() end
+end
+local function redo(ctx)
+  for _ = 1, arg(ctx, 1) do ctx.view:redo() end
+end
+
+-- ── The state ────────────────────────────────────────────────────────────────
+
+local keymaps = {
+  -- Movement
+  ["C-f"]       = motion("forward-char", char_right, { desc = "Move forward a character" }),
+  ["C-b"]       = motion("backward-char", char_left, { desc = "Move backward a character" }),
+  ["C-n"]       = motion("next-line", vertical(true), { desc = "Move down a line" }),
+  ["C-p"]       = motion("previous-line", vertical(false), { desc = "Move up a line" }),
+  ["C-a"]       = motion("move-beginning-of-line", line_start, { desc = "Move to the start of the line" }),
+  ["C-e"]       = motion("move-end-of-line", line_end, { desc = "Move to the end of the line" }),
+  ["M-f"]       = motion("forward-word", word_forward, { desc = "Move forward a word" }),
+  ["M-b"]       = motion("backward-word", word_backward, { desc = "Move backward a word" }),
+  ["M-m"]       = motion("back-to-indentation", back_to_indentation, { desc = "Move to the first non-blank" }),
+  ["M-<"]       = motion("beginning-of-buffer", buffer_start, { desc = "Move to the start of the buffer" }),
+  ["M->"]       = motion("end-of-buffer", buffer_end, { desc = "Move to the end of the buffer" }),
+  ["M-{"]       = motion("backward-paragraph", paragraph_backward, { desc = "Move back a paragraph" }),
+  ["M-}"]       = motion("forward-paragraph", paragraph_forward, { desc = "Move forward a paragraph" }),
+  ["C-v"]       = motion("scroll-up-command", function(ctx) return page(ctx.view, true) end, { desc = "Move down a page" }),
+  ["M-v"]       = motion("scroll-down-command", function(ctx) return page(ctx.view, false) end, { desc = "Move up a page" }),
+  ["<left>"]    = motion("left-char", char_left),
+  ["<right>"]   = motion("right-char", char_right),
+  ["<up>"]      = motion("previous-line", vertical(false)),
+  ["<down>"]    = motion("next-line", vertical(true)),
+  ["<home>"]    = motion("move-beginning-of-line", line_start),
+  ["<end>"]     = motion("move-end-of-line", line_end),
+  -- The argument
+  ["C-u"]       = cmd("universal-argument", feed_universal, { keeps_arg = true, keeps_mark = true, desc = "Universal argument: C-u [digits]" }),
+  -- Mark and region
+  -- Ctrl-space tokenizes as `C- ` (the server folds the modifier onto the
+  -- character); `C-@` is what a terminal without the modifier sends.
+  ["C- "]       = cmd("set-mark-command", set_mark, { keeps_mark = true, desc = "Set the mark at point" }),
+  ["C-@"]       = cmd("set-mark-command", set_mark, { keeps_mark = true, desc = "Set the mark at point" }),
+  ["C-g"]       = cmd("keyboard-quit", keyboard_quit, { desc = "Cancel: deactivate the mark, drop pending work" }),
+  -- Killing and yanking
+  ["C-k"]       = cmd("kill-line", kill_line, { desc = "Kill to the end of the line" }),
+  ["C-w"]       = cmd("kill-region", kill_region, { desc = "Kill the region" }),
+  ["M-w"]       = cmd("kill-ring-save", kill_ring_save, { desc = "Copy the region to the kill ring" }),
+  ["M-d"]       = cmd("kill-word", kill_word, { desc = "Kill the next word" }),
+  ["M-<bs>"]    = cmd("backward-kill-word", backward_kill_word, { desc = "Kill the previous word" }),
+  ["C-y"]       = cmd("yank", yank, { desc = "Yank the last kill" }),
+  ["M-y"]       = cmd("yank-pop", yank_pop, { desc = "Replace the yank with the previous kill" }),
+  -- Editing
+  ["C-d"]       = cmd("delete-char", delete_char, { desc = "Delete the character after point" }),
+  ["<del>"]     = cmd("delete-char", delete_char),
+  ["<bs>"]      = cmd("delete-backward-char", delete_backward_char, { desc = "Delete the character before point" }),
+  ["C-o"]       = cmd("open-line", open_line, { desc = "Insert a newline after point" }),
+  ["C-t"]       = cmd("transpose-chars", transpose_chars, { desc = "Swap the characters around point" }),
+  ["M-u"]       = cmd("upcase-word", case_word(string.upper), { desc = "Upcase to the end of the word" }),
+  ["M-l"]       = cmd("downcase-word", case_word(string.lower), { desc = "Downcase to the end of the word" }),
+  ["M-c"]       = cmd("capitalize-word", case_word(capitalize), { desc = "Capitalize the word" }),
+  ["M-^"]       = cmd("delete-indentation", delete_indentation, { desc = "Join this line to the previous one" }),
+  ["<tab>"]     = { run = "indent-line", desc = "Reindent the line" },
+  ["C-j"]       = { run = "newline-and-indent", desc = "Newline and indent" },
+  -- Undo
+  ["C-/"]       = cmd("undo", undo, { desc = "Undo" }),
+  ["C-_"]       = cmd("undo", undo, { desc = "Undo" }),
+  ["C-M-_"]     = cmd("undo-redo", redo, { desc = "Redo" }),
+  -- Search
+  ["C-s"]       = cmd("isearch-forward", function(ctx) iota.search.start(ctx, { direction = "forward", prefix = "I-search: " }) end, { keeps_mark = true, desc = "Incremental search forward" }),
+  ["C-r"]       = cmd("isearch-backward", function(ctx) iota.search.start(ctx, { direction = "backward", prefix = "I-search backward: " }) end, { keeps_mark = true, desc = "Incremental search backward" }),
+  ["C-M-s"]     = cmd("isearch-forward-regexp", function(ctx) iota.search.start(ctx, { direction = "forward", regex = true, prefix = "Regexp I-search: " }) end, { keeps_mark = true, desc = "Incremental regexp search forward" }),
+  ["C-M-r"]     = cmd("isearch-backward-regexp", function(ctx) iota.search.start(ctx, { direction = "backward", regex = true, prefix = "Regexp I-search backward: " }) end, { keeps_mark = true, desc = "Incremental regexp search backward" }),
+  ["M-%"]       = cmd("query-replace", query_replace, { desc = "Replace matches one at a time" }),
+  -- M-x
+  ["M-x"]       = cmd("execute-extended-command", function(ctx) iota.commandline.enter(ctx, "M-x ") end, { keeps_mark = true, desc = "Run a command by name" }),
+  -- Prefix maps: wait forever (timeout = false on the state).
+  ["C-x"] = {
+    ["C-s"] = { run = "save", desc = "Save the buffer" },
+    ["C-f"] = { run = "edit", desc = "Open a file" },
+    ["C-w"] = cmd("write-file", write_file, { desc = "Save the buffer under a new name" }),
+    ["C-c"] = { run = "quit", desc = "Leave the editor" },
+    ["C-x"] = cmd("exchange-point-and-mark", exchange_point_and_mark, { keeps_mark = true, desc = "Swap point and mark" }),
+    ["h"]   = cmd("mark-whole-buffer", mark_whole_buffer, { keeps_mark = true, desc = "Select the whole buffer" }),
+    ["u"]   = cmd("undo", undo, { desc = "Undo" }),
+    ["0"]   = { run = "close-window", desc = "Close this window" },
+    ["1"]   = { run = "close-others", desc = "Close every other window" },
+    ["2"]   = { run = "split", desc = "Split the window horizontally" },
+    ["3"]   = { run = "vsplit", desc = "Split the window vertically" },
+    ["o"]   = { run = "focus-next", desc = "Focus the next window" },
+  },
+  ["C-h"] = {
+    ["k"] = { run = "describe-key", desc = "Describe a key sequence" },
+    ["f"] = { run = "list-commands", desc = "Browse the commands" },
+    ["v"] = { run = "list-settings", desc = "Browse the settings" },
+  },
+}
+
+-- `M-<digit>` and `C-<digit>` feed the argument (K-9).
+for d = 0, 9 do
+  local digit = d
+  local binding = cmd("digit-argument", function(ctx) feed_digit(ctx, digit) end,
+    { keeps_arg = true, keeps_mark = true, desc = "Numeric argument" })
+  keymaps["M-" .. d] = binding
+  keymaps["C-" .. d] = binding
+end
+
+-- The ESC prefix mirrors every `M-` binding, for terminals with no
+-- modifier protocol: `<esc> x` is `M-x`. It waits like every prefix.
+do
+  local esc = {}
+  for key, binding in pairs(keymaps) do
+    if key:sub(1, 2) == "M-" then esc[key:sub(3)] = binding end
+  end
+  keymaps["<esc>"] = esc
+end
+
+iota.state.define("insert", {
+  cursor = "bar",
+  timeout = false,
+  fallback = self_insert,
+  commit = function(ctx)
+    if ctx.text and #ctx.text > 0 then ctx.view:insert(ctx.text, { coalesce = true }) end
+    deactivate(ctx)
+  end,
+  keymaps = keymaps,
+})
+
+-- `C-s` / `C-r` inside a search continue it — the search state's own map
+-- gains the two keys (the `search-next`/`search-prev` commands act on the
+-- accepted search, so the in-session step is the state's history-free
+-- accept-and-restart: accept, then start again in that direction).
+do
+  local search = iota.state.__defs.search
+  if search and search.keymaps then
+    local function again(direction)
+      return { run = function(ctx)
+        local accept = search.keymaps["<cr>"].run
+        accept(ctx)
+        iota.command.run(ctx, direction == "forward" and "search-next" or "search-prev", {})
+      end }
+    end
+    search.keymaps["C-s"] = again("forward")
+    search.keymaps["C-r"] = again("backward")
+  end
+end
+
+-- One-time legend, the cua precedent (G2-6).
+iota.status("C-x C-s save · C-x C-f open · C-s search · C-x C-c quit · C-h k describe key")

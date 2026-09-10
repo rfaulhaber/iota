@@ -101,9 +101,9 @@ The engine ships primitives, not a paradigm: states, keymaps with
 objects, counts, and registers. There is no major/minor mode
 distinction — modes belong to categories with a priority order. The
 neutral base layer is deliberately minimal; a modeless CUA-style
-package is the no-config default, the vim package is one
-=require("vim")= away, and the same primitives are meant to express
-emacs/kakoune/helix styles without patching Rust. Keymap engine design:
+package is the no-config default, the vim and emacs packages are one
+=require("vim")= / =require("emacs")= away, and the same primitives are
+meant to express kakoune/helix styles without patching Rust. Keymap engine design:
 =docs/keymap-state-mode.org=; multi-cursor semantics:
 =docs/multiple-cursor-semantics.org=.
 
@@ -137,5 +137,5 @@ the vim/cua packages, LSP (diagnostics, goto/references, hover,
 signature help, rename, code actions, formatting, workspace symbols),
 and completion (buffer-word, path, command, and LSP sources, with a
 fuzzy panel at both the buffer and command-line sites) — all at alpha
-quality. The vim/emacs package parity and workspaces/sessions phases
-are next. =KNOWN-ISSUES.org= lists the gaps shipped knowingly.
+quality. The vim and emacs packages are landing (Phase 10, toward
+BETA); workspaces/sessions follow. =KNOWN-ISSUES.org= lists the gaps shipped knowingly.
