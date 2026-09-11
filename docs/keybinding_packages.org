@@ -998,3 +998,20 @@ Thirty-nine tests appended to =crates/iota-lua/keymap.rs=. Live under
 vim: =>>=, =J=, =o new<esc>=, =.=, =RZZ<esc>=, four =u=, =Vjd=, then
 =C-o=/=C-i=/=C-^= across two files.
 
+*KS-4 follow-up (2026-09-11, reported live).* =<bs>= erased a
+character in normal mode: vim's normal, visual, visual-line,
+visual-block and operator-pending states bound none of the keys the
+base map edits with (=<bs>= =<del>= =<cr>= =<tab>=, space), so the
+walk fell through to base. Each state now claims them with vim's
+meaning — normal: =<bs>=/=C-h=/space are the wrapping =h=/=l=
+(=whichwrap= "b,s"), =<del>= is =x=, =<cr>= is =+= (a new motion, with
+=-=), =<tab>= is =C-i=; visual states: the matching move or the
+selection's delete, =<tab>= a stated no-op; operator-pending: motions,
+or a cancel for =<del>=/=<tab>=. The normal-state bindings carry a
+=when= that yields to an active UI-category mode binding the same key,
+since a state map outranks modes and the results window's =<cr>= is
+one. Consequence for modes: vim now claims =<tab>= in every state (a
+recorded literal tab in insert), so the markdown mode's soft tab only
+reaches the walk under a modeless package; its test runs under cua and
+says so. Three tests.
+

@@ -746,6 +746,16 @@ end)
 iota.motion.define("k", function(buf, head, count)
   return vertical_n(buf, head, count, false), false, "linewise"
 end)
+-- `+`/`-`: a line down/up onto its first non-blank, linewise like `j`/`k`;
+-- `<cr>` is vim's other spelling of `+`.
+iota.motion.define("+", function(buf, head, count)
+  local pos = vertical_n(buf, head, count, true)
+  return iota.text.first_non_blank(buf, buf:byte_to_line(pos)), false, "linewise"
+end)
+iota.motion.define("-", function(buf, head, count)
+  local pos = vertical_n(buf, head, count, false)
+  return iota.text.first_non_blank(buf, buf:byte_to_line(pos)), false, "linewise"
+end)
 
 -- A page-motion closure for `C-f`/`C-b`: a full page scaled by `count` (vim:
 -- count = number of pages, e.g. `3 C-f`).
@@ -2213,6 +2223,20 @@ end
 
 -- ── States ──────────────────────────────────────────────────────────────────
 
+-- Declines a normal-state binding when an active UI-category mode binds the
+-- same key (a results window's `<cr>`): the state map outranks modes, and
+-- the keys vim claims here are the ones such modes use.
+local function not_ui_mode_key(ctx)
+  local active = iota.mode and iota.mode.active and iota.mode.active(ctx.buffer)
+  for _, name in ipairs(active or {}) do
+    local def = iota.mode.__defs[name]
+    if def and def.category == "ui" and def.keybindings and def.keybindings[ctx.key] then
+      return false
+    end
+  end
+  return true
+end
+
 iota.state.define("normal", {
   cursor = "block",
   count = "prefix",
@@ -2224,6 +2248,24 @@ iota.state.define("normal", {
       desc = "Move the caret left" },
     ["l"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("right") end end,
       desc = "Move the caret right" },
+    -- The keys the base map edits with never type in normal mode: `<bs>`
+    -- and space are `h`/`l` that wrap across lines (vim's default
+    -- `whichwrap`), `<del>` is `x`, `<cr>` is `+`, `<tab>` is `C-i`. Each
+    -- yields to a UI mode's own binding of the key (a results window's
+    -- `<cr>`), which the state map would otherwise outrank.
+    ["<bs>"] = { run = function(ctx) iota.op.move(ctx, "h") end, when = not_ui_mode_key,
+      desc = "Move the caret left, wrapping lines" },
+    ["C-h"] = { run = function(ctx) iota.op.move(ctx, "h") end, when = not_ui_mode_key,
+      desc = "Move the caret left, wrapping lines" },
+    [" "] = { run = function(ctx) iota.op.move(ctx, "l") end, when = not_ui_mode_key,
+      desc = "Move the caret right, wrapping lines" },
+    ["<del>"] = { run = function(ctx) rec_x(ctx) end, when = not_ui_mode_key,
+      desc = "Delete the character under the caret" },
+    ["<cr>"] = { run = function(ctx) iota.op.move(ctx, "+") end, when = not_ui_mode_key,
+      desc = "Move down to the first non-blank" },
+    ["+"] = { run = function(ctx) iota.op.move(ctx, "+") end, desc = "Move down to the first non-blank" },
+    ["-"] = { run = function(ctx) iota.op.move(ctx, "-") end, desc = "Move up to the first non-blank" },
+    ["<tab>"] = { run = "jump-forward", when = not_ui_mode_key, desc = "Go forward in the jump list" },
     ["j"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("down") end end,
       desc = "Move the caret down" },
     ["k"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("up") end end,
@@ -2426,6 +2468,14 @@ iota.state.define("visual", {
     ["V"] = { run = function(ctx) vline_from_visual(ctx) end, desc = "Switch to visual line mode" },
     ["h"] = { run = function(ctx) iota.op.extend(ctx, "h") end, desc = "Extend the selection left" },
     ["l"] = { run = function(ctx) iota.op.extend(ctx, "l") end, desc = "Extend the selection right" },
+    -- The base map's editing keys, as in normal mode: motions or the
+    -- selection's delete, never typing.
+    ["<bs>"] = { run = function(ctx) iota.op.extend(ctx, "h") end, desc = "Extend the selection left" },
+    [" "] = { run = function(ctx) iota.op.extend(ctx, "l") end, desc = "Extend the selection right" },
+    ["<cr>"] = { run = function(ctx) iota.op.extend(ctx, "+") end,
+      desc = "Extend the selection down to the first non-blank" },
+    ["<del>"] = { run = function(ctx) rec_visual(ctx, "delete") end, desc = "Delete the selection" },
+    ["<tab>"] = { run = function(_ctx) end, desc = "Nothing: Tab does not type in visual mode" },
     ["0"] = { run = function(ctx) iota.op.extend(ctx, "0") end,
       desc = "Extend the selection to the start of the line" },
     ["$"] = { run = function(ctx) iota.op.extend(ctx, "$") end,
@@ -2503,6 +2553,11 @@ iota.state.define("visual-line", {
     ["V"]     = { run = function(ctx) vline_exit(ctx) end, desc = "Exit visual line mode" },
     ["h"] = { run = function(ctx) vline_move(ctx, "h") end, desc = "Move the head left" },
     ["l"] = { run = function(ctx) vline_move(ctx, "l") end, desc = "Move the head right" },
+    ["<bs>"] = { run = function(ctx) vline_move(ctx, "h") end, desc = "Move the head left" },
+    [" "] = { run = function(ctx) vline_move(ctx, "l") end, desc = "Move the head right" },
+    ["<cr>"] = { run = function(ctx) vline_move(ctx, "j") end, desc = "Move the head down" },
+    ["<del>"] = { run = function(ctx) rec_vline(ctx, "delete") end, desc = "Delete the selected lines" },
+    ["<tab>"] = { run = function(_ctx) end, desc = "Nothing: Tab does not type in visual line mode" },
     ["0"] = { run = function(ctx) vline_move(ctx, "0") end, desc = "Move the head to the start of the line" },
     ["$"] = { run = function(ctx) vline_move(ctx, "$") end, desc = "Move the head to the end of the line" },
     ["^"] = { run = function(ctx) vline_move(ctx, "^") end,
@@ -2566,6 +2621,11 @@ iota.state.define("visual-block", {
     ["C-v"]   = { run = function(ctx) block_exit(ctx) end, desc = "Exit visual block mode" },
     ["h"] = { run = function(ctx) block_step_col(ctx, -1) end, desc = "Move the block's head corner left" },
     ["l"] = { run = function(ctx) block_step_col(ctx, 1) end, desc = "Move the block's head corner right" },
+    ["<bs>"] = { run = function(ctx) block_step_col(ctx, -1) end, desc = "Move the block's head corner left" },
+    [" "] = { run = function(ctx) block_step_col(ctx, 1) end, desc = "Move the block's head corner right" },
+    ["<cr>"] = { run = function(ctx) block_step_line(ctx, 1) end, desc = "Move the block's head corner down" },
+    ["<del>"] = { run = function(ctx) rec_block(ctx, "delete") end, desc = "Delete the block" },
+    ["<tab>"] = { run = function(_ctx) end, desc = "Nothing: Tab does not type in visual block mode" },
     ["j"] = { run = function(ctx) block_step_line(ctx, 1) end, desc = "Move the block's head corner down" },
     ["k"] = { run = function(ctx) block_step_line(ctx, -1) end, desc = "Move the block's head corner up" },
     ["0"] = { run = function(ctx) block_set_col(ctx, 0) end,
@@ -2588,6 +2648,33 @@ iota.state.define("operator-pending", {
     ["<esc>"] = { run = function(ctx) iota.op.cancel(ctx) end, desc = "Cancel the pending operator" },
     ["h"] = { run = function(ctx) rec_motion(ctx, "h") end, desc = "Move the caret left" },
     ["l"] = { run = function(ctx) rec_motion(ctx, "l") end, desc = "Move the caret right" },
+    -- The base map's editing keys: `<bs>`/space are the wrapping `h`/`l`,
+    -- `<cr>` is `+`; `<del>` and `<tab>` are no motion, so they cancel.
+    ["<bs>"] = { run = function(ctx) rec_motion(ctx, "h") end, desc = "Move the caret left, wrapping lines" },
+    [" "] = { run = function(ctx) rec_motion(ctx, "l") end, desc = "Move the caret right, wrapping lines" },
+    ["<cr>"] = { run = function(ctx)
+      if ctx.buffer:byte_to_line(primary_head(ctx)) >= iota.vim.last_line(ctx.buffer) then
+        iota.op.cancel(ctx)
+      else
+        rec_motion(ctx, "+")
+      end
+    end, desc = "Move down to the first non-blank" },
+    ["+"] = { run = function(ctx)
+      if ctx.buffer:byte_to_line(primary_head(ctx)) >= iota.vim.last_line(ctx.buffer) then
+        iota.op.cancel(ctx)
+      else
+        rec_motion(ctx, "+")
+      end
+    end, desc = "Move down to the first non-blank" },
+    ["-"] = { run = function(ctx)
+      if ctx.buffer:byte_to_line(primary_head(ctx)) == 0 then
+        iota.op.cancel(ctx)
+      else
+        rec_motion(ctx, "-")
+      end
+    end, desc = "Move up to the first non-blank" },
+    ["<del>"] = { run = function(ctx) iota.op.cancel(ctx) end, desc = "Cancel the pending operator" },
+    ["<tab>"] = { run = function(ctx) iota.op.cancel(ctx) end, desc = "Cancel the pending operator" },
     ["0"] = { run = function(ctx) rec_motion(ctx, "0") end, desc = "Move to the start of the line" },
     ["$"] = { run = function(ctx) rec_motion(ctx, "$") end, desc = "Move to the end of the line" },
     ["^"] = { run = function(ctx) rec_motion(ctx, "^") end,

@@ -120,6 +120,14 @@ source never blocks a keystroke.
   repeats each. Stated simplifications: =<bs>= in =R= does not restore
   the overwritten character; =<= removes up to one indent unit; =.=
   takes no fresh count.
+- Fixed: vim's normal, visual and operator-pending states let the base
+  map's editing keys through, so =<bs>= erased a character in normal
+  mode and =<cr>=/=<tab>= inserted. They are vim's now: =<bs>=/space
+  move (wrapping across lines), =<del>= is =x=, =<cr>= is =+= (new,
+  with =-=), =<tab>= is =C-i=; in the visual states they move the
+  selection or delete it; pending an operator they are motions or a
+  cancel. A UI mode's own binding of one of these keys (a results
+  window's =<cr>=) still wins.
 
 ** Protocol
 - Wire 1.x → 2.0 (GC-P), breaking: the GU-1 =Style= widening

@@ -5836,7 +5836,10 @@ pub(crate) mod tests {
         // contributes a buffer-local setting, and binds `<tab>` to a
         // soft-tab that reads that setting (since TS-6 it also attaches
         // the markdown grammar — the multi-feature payload is the point).
-        let (rt, mut d, mut r, v) = setup();
+        // Under a modeless package: vim claims `<tab>` in every state
+        // (normal: `C-i`, insert: a recorded literal tab), so a mode's soft
+        // tab only reaches the walk where the package leaves the key alone.
+        let (rt, mut d, mut r, v) = setup_cua();
         let dir = tempfile::tempdir().unwrap();
         let path = format!("{}/notes.md", dir.path().display());
         runtime_define(
@@ -5853,9 +5856,8 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(rt.eval::<String>("ACTIVE").unwrap(), "markdown");
         assert_eq!(rt.eval::<i64>("WIDTH").unwrap(), 2);
-        // The mode's `<tab>` reaches the walk (unbound in normal) and inserts
-        // its `indent_width` in spaces.
-        set_state(&rt, v, "normal");
+        // The mode's `<tab>` reaches the walk (cua leaves it to base and
+        // modes) and inserts its `indent_width` in spaces.
         key(&mut r, &rt, &mut d, v, "<tab>");
         assert_eq!(view_text(&rt, v), "  # title\n");
     }
@@ -9553,5 +9555,133 @@ pub(crate) mod tests {
             "clipped to the line's two characters"
         );
         assert_eq!(caret_offset(&rt, v), 3);
+    }
+
+    /// vim's normal mode never types: the keys the base map edits with move
+    /// instead — `<bs>` and space wrap across lines (vim's `whichwrap`),
+    /// `<cr>` is `+`, `<del>` is `x`, `<tab>` is `C-i` — while insert mode
+    /// keeps them as editing keys.
+    #[tokio::test]
+    async fn vim_normal_mode_editing_keys_move_instead_of_editing() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "ab\n  cd")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "<bs>");
+        assert_eq!(view_text(&rt, v), "ab\n  cd", "`<bs>` deletes nothing");
+        assert_eq!(caret_offset(&rt, v), 6);
+        for _ in 0..4 {
+            key(&mut r, &rt, &mut d, v, "<bs>");
+        }
+        assert_eq!(
+            caret_offset(&rt, v),
+            2,
+            "wrapped onto the previous line's end"
+        );
+        key(&mut r, &rt, &mut d, v, "<cr>");
+        assert_eq!(view_text(&rt, v), "ab\n  cd", "`<cr>` inserts nothing");
+        assert_eq!(caret_offset(&rt, v), 5, "the next line's first non-blank");
+        key(&mut r, &rt, &mut d, v, " ");
+        assert_eq!(view_text(&rt, v), "ab\n  cd");
+        assert_eq!(caret_offset(&rt, v), 6);
+        key(&mut r, &rt, &mut d, v, "<tab>");
+        assert_eq!(view_text(&rt, v), "ab\n  cd", "`<tab>` inserts nothing");
+        key(&mut r, &rt, &mut d, v, "<del>");
+        assert_eq!(view_text(&rt, v), "ab\n  c", "`<del>` is `x`");
+        for k in ["i", "<bs>"] {
+            key(&mut r, &rt, &mut d, v, k);
+        }
+        assert_eq!(
+            view_text(&rt, v),
+            "ab\n  ",
+            "insert mode still deletes backward"
+        );
+    }
+
+    /// The same keys in the visual states move the selection or delete it,
+    /// and in operator-pending they are motions (`d<bs>`, `d<cr>`) or a
+    /// cancel (`d<tab>`), never a stray edit.
+    #[tokio::test]
+    async fn vim_visual_and_pending_editing_keys_never_type() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abc\ndef")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        for k in ["g", "g", "v", "l", "l", "<bs>"] {
+            key(&mut r, &rt, &mut d, v, k);
+        }
+        assert_eq!(
+            view_text(&rt, v),
+            "abc\ndef",
+            "`<bs>` shrinks the selection"
+        );
+        key(&mut r, &rt, &mut d, v, "<del>");
+        assert_eq!(view_text(&rt, v), "c\ndef", "`<del>` deletes the selection");
+        for k in ["V", "<cr>"] {
+            key(&mut r, &rt, &mut d, v, k);
+        }
+        assert_eq!(
+            view_text(&rt, v),
+            "c\ndef",
+            "`<cr>` extends the line selection"
+        );
+        key(&mut r, &rt, &mut d, v, "<del>");
+        assert_eq!(view_text(&rt, v), "", "both lines deleted");
+
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abc\ndef\nghi")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        for k in ["g", "g", "l", "l", "d", "<bs>"] {
+            key(&mut r, &rt, &mut d, v, k);
+        }
+        assert_eq!(
+            view_text(&rt, v),
+            "ac\ndef\nghi",
+            "`d<bs>` deletes the character before"
+        );
+        for k in ["d", "<cr>"] {
+            key(&mut r, &rt, &mut d, v, k);
+        }
+        assert_eq!(
+            view_text(&rt, v),
+            "ghi",
+            "`d<cr>` is linewise over two lines"
+        );
+        for k in ["d", "<tab>", "x"] {
+            key(&mut r, &rt, &mut d, v, k);
+        }
+        assert_eq!(
+            view_text(&rt, v),
+            "hi",
+            "`d<tab>` cancelled; `x` ran in normal mode"
+        );
+    }
+
+    /// A UI mode's own `<cr>` (a results window) still wins over vim's
+    /// normal-mode `<cr>`.
+    #[tokio::test]
+    async fn vim_normal_enter_yields_to_a_ui_mode_binding() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "row\nnext")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        rt.exec(
+            r#"
+            iota.mode.define("probe-ui", { category = "ui", keybindings = {
+              ["<cr>"] = { run = function() HIT = (HIT or 0) + 1 end },
+            } })
+            iota.command.define("probe", function(ctx)
+              iota.mode.__active[ctx.buffer:id()] = { "probe-ui" }
+            end)
+            "#,
+        )
+        .unwrap();
+        cmd(&mut r, &rt, &mut d, v, "probe", &[]);
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "<cr>");
+        assert_eq!(rt.eval::<i64>("return HIT").unwrap(), 1);
+        assert_eq!(caret_offset(&rt, v), 0, "vim's `+` did not run");
     }
 }

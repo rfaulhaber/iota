@@ -1960,8 +1960,11 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     carets, last-line linewise resting, =J= beside empty lines, =o=
     asking the wrong line for its indent, =X= crossing the line start,
     the replay's =<esc>=), each fixed with a test — operator defs gained
-    a =rest= hook for it; 39 tests. Left: macros (KS-9, optional),
-    KS-7's BETA reconcile.
+    a =rest= hook for it; 39 tests. A live report the same evening:
+    base's editing keys fell through into vim's modal states (=<bs>=
+    erased in normal mode) — every non-insert state now claims them
+    with vim's meaning. Left: macros (KS-9, optional), KS-7's BETA
+    reconcile.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:
