@@ -113,6 +113,13 @@ source never blocks a keystroke.
   =M-= key. =C-x b=/=C-x k=/=C-x C-b= and the mark ring (=C-u C-SPC=)
   followed with the navigation contract and jump list. Not yet:
   keyboard macros, rectangles, =M-t=.
+- vim edits (KS-4): operators => < = g~ gu gU= (doubled linewise forms,
+  visual forms), =~ r X J o O A I gi gv=, visual-line =V=, replace =R=,
+  =p=/=P= landing on the pasted text, and vim's =<esc>= rule (the
+  caret steps back one character leaving insert or replace); =.=
+  repeats each. Stated simplifications: =<bs>= in =R= does not restore
+  the overwritten character; =<= removes up to one indent unit; =.=
+  takes no fresh count.
 
 ** Protocol
 - Wire 1.x → 2.0 (GC-P), breaking: the GU-1 =Style= widening
@@ -303,6 +310,10 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
 - Completion candidate rows accept =replace_after= beside
   =replace_before=: bytes after the caret that accept's replacement
   also covers. Sources that set neither are unaffected.
+- Operator defs (=iota.operator.define=) accept an optional =rest(ctx,
+  regions) -> targets= hook: post-edit caret positions per cursor, run
+  once the batch has landed, for an operator whose caret does not rest
+  at the region start. Defs without it are unchanged.
 - =buffer:is_char_boundary(offset)=, =buffer:matches_before(offset,
   text)= and =buffer:matches_after(offset, text)= are new predicates on
   the buffer handle; they answer =false= for an out-of-range,

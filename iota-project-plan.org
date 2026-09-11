@@ -1952,8 +1952,16 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     2026-09-11 on item 79's navigation contract — a per-window ring
     in =runtime/core/window.lua= (=iota.jumps=), pushed by buffer
     switches, search accepts, vim's =:N= and emacs's =C-SPC=; vim
-    =C-o=/=C-i=/=C-^=, emacs =C-u C-SPC=; three tests. Left: macros
-    (KS-9, optional), KS-7's BETA reconcile.
+    =C-o=/=C-i=/=C-^=, emacs =C-u C-SPC=; three tests. KS-4 landed
+    2026-09-11 (implementer-built, verified): => < = g~ gu gU=, =~ r X
+    J o O A I gi gv=, visual-line =V=, replace =R=, the paste caret,
+    vim's =<esc>= step-back; the parity table gained a =vim_caret=
+    column; one verifier pass found seven wrong answers (multi-cursor
+    carets, last-line linewise resting, =J= beside empty lines, =o=
+    asking the wrong line for its indent, =X= crossing the line start,
+    the replay's =<esc>=), each fixed with a test — operator defs gained
+    a =rest= hook for it; 39 tests. Left: macros (KS-9, optional),
+    KS-7's BETA reconcile.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:

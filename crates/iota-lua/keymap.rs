@@ -3117,9 +3117,10 @@ pub(crate) mod tests {
         r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
             .unwrap();
         assert_eq!(view_text(&rt, v), "Xbar");
-        // caret now on "b"; `.` changes "bar" → "X".
-        key(&mut r, &rt, &mut d, v, "."); // "XX"
-        assert_eq!(view_text(&rt, v), "XX");
+        // vim's `<esc>` steps the caret back onto "X" (KS-4), so `.` sees the
+        // word "Xbar" and changes the whole thing, not just "bar".
+        key(&mut r, &rt, &mut d, v, ".");
+        assert_eq!(view_text(&rt, v), "X");
     }
 
     #[tokio::test]
@@ -3189,8 +3190,10 @@ pub(crate) mod tests {
         r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
             .unwrap();
         assert_eq!(view_text(&rt, v), "abdZ");
-        key(&mut r, &rt, &mut d, v, "."); // re-insert "abd"
-        assert_eq!(view_text(&rt, v), "abdabdZ");
+        // vim's `<esc>` steps the caret back one (KS-4), onto "d" rather than
+        // "Z", so `.` re-inserts "abd" there instead of just before "Z".
+        key(&mut r, &rt, &mut d, v, ".");
+        assert_eq!(view_text(&rt, v), "ababddZ");
     }
 
     #[tokio::test]
@@ -7190,7 +7193,7 @@ pub(crate) mod tests {
             }
             iota.mode.define("probe-mode", {
               category = "ui",
-              keybindings = { ["R"] = { run = "probe-base" } },
+              keybindings = { ["&"] = { run = "probe-base" } },
             })
             iota.command.define("probe", function(ctx)
               iota.mode.__active[ctx.buffer:id()] = { "probe-mode" }
@@ -7223,7 +7226,7 @@ pub(crate) mod tests {
                 .unwrap()
         );
 
-        rt.exec(r#"_G.t = iota.keymap.explain(ctx, { "R" })"#)
+        rt.exec(r#"_G.t = iota.keymap.explain(ctx, { "&" })"#)
             .unwrap();
         assert_eq!(rt.eval::<i64>("return t.winner").unwrap(), 2);
 
@@ -7586,9 +7589,12 @@ pub(crate) mod tests {
         r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
             .unwrap();
         key(&mut r, &rt, &mut d, v, ".");
+        // vim's `<esc>` steps the caret back one (KS-4), so the replayed
+        // insert lands before the accepted text's last character, not after
+        // the whole buffer.
         assert_eq!(
             view_text(&rt, v),
-            "alpha\nalphaalpha",
+            "alpha\nalphalphaa",
             "`.` replays the accepted text, not the typed prefix"
         );
         // The `".` register holds the session's real text too.
@@ -8742,5 +8748,810 @@ pub(crate) mod tests {
         key(&mut r, &rt, &mut d, v, "C-<home>");
         key(&mut r, &rt, &mut d, v, "C-<right>");
         assert_eq!(caret_offset(&rt, v), 5);
+    }
+
+    // ── Slice KS-4: vim edits (docs/keybinding_packages.org §4) ──
+
+    /// `>>` indents a line by one indent unit (four spaces, no language attached).
+    #[tokio::test]
+    async fn vim_gt_gt_indents_a_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, ">");
+        key(&mut r, &rt, &mut d, v, ">");
+        assert_eq!(view_text(&rt, v), "    foo");
+    }
+
+    /// A count on `>>` indents that many lines.
+    #[tokio::test]
+    async fn vim_3_gt_gt_indents_three_lines() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "a\nb\nc\nd")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "3");
+        key(&mut r, &rt, &mut d, v, ">");
+        key(&mut r, &rt, &mut d, v, ">");
+        assert_eq!(view_text(&rt, v), "    a\n    b\n    c\nd");
+    }
+
+    /// `>` composes with a text object: `>ip` indents the whole paragraph.
+    #[tokio::test]
+    async fn vim_gt_ip_indents_the_paragraph() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo\nbar\n\nbaz")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, ">");
+        key(&mut r, &rt, &mut d, v, "i");
+        key(&mut r, &rt, &mut d, v, "p");
+        assert_eq!(view_text(&rt, v), "    foo\n    bar\n\nbaz");
+    }
+
+    /// `<<` removes one indent unit's worth of leading whitespace.
+    #[tokio::test]
+    async fn vim_lt_lt_unindents_a_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "    foo")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "<");
+        key(&mut r, &rt, &mut d, v, "<");
+        assert_eq!(view_text(&rt, v), "foo");
+    }
+
+    /// With no language attached, `=`/`=G` are no-ops: `indent_at` has no
+    /// opinion, so `reindent_edits` never touches the text.
+    #[tokio::test]
+    async fn vim_equals_is_a_noop_with_no_language() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "  foo\n bar")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "=");
+        key(&mut r, &rt, &mut d, v, "=");
+        assert_eq!(view_text(&rt, v), "  foo\n bar");
+        key(&mut r, &rt, &mut d, v, "=");
+        key(&mut r, &rt, &mut d, v, "G");
+        assert_eq!(view_text(&rt, v), "  foo\n bar");
+    }
+
+    /// `gU` composes with a text object: `gUiw` uppercases the word.
+    #[tokio::test]
+    async fn vim_g_capital_u_iw_uppercases_the_word() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "hello world")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "U");
+        key(&mut r, &rt, &mut d, v, "i");
+        key(&mut r, &rt, &mut d, v, "w");
+        assert_eq!(view_text(&rt, v), "HELLO world");
+    }
+
+    /// `guu` lowercases the whole line, like `dd`'s doubled form.
+    #[tokio::test]
+    async fn vim_g_u_u_lowercases_the_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "HELLO")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "u");
+        key(&mut r, &rt, &mut d, v, "u");
+        assert_eq!(view_text(&rt, v), "hello");
+    }
+
+    /// `g~w` toggles the case of a word-motion span.
+    #[tokio::test]
+    async fn vim_g_tilde_w_toggles_case_over_a_word() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "Hello World")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "~");
+        key(&mut r, &rt, &mut d, v, "w");
+        assert_eq!(view_text(&rt, v), "hELLO World");
+    }
+
+    /// Visual `U` uppercases the selection.
+    #[tokio::test]
+    async fn vim_visual_capital_u_uppercases_the_selection() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "hello")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "v");
+        key(&mut r, &rt, &mut d, v, "l");
+        key(&mut r, &rt, &mut d, v, "l");
+        key(&mut r, &rt, &mut d, v, "U");
+        assert_eq!(view_text(&rt, v), "HELlo");
+    }
+
+    /// A count on `~` toggles that many characters and moves past them.
+    #[tokio::test]
+    async fn vim_tilde_with_a_count_toggles_and_advances() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcdef")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "3");
+        key(&mut r, &rt, &mut d, v, "~");
+        assert_eq!(view_text(&rt, v), "ABCdef");
+        assert_eq!(caret_offset(&rt, v), 3);
+    }
+
+    /// A count on `r` replaces that many characters with one, resting the
+    /// caret on the last one; `r<cr>` splits the line there instead.
+    #[tokio::test]
+    async fn vim_r_with_a_count_and_r_enter_splits_the_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcdef")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "3");
+        key(&mut r, &rt, &mut d, v, "r");
+        key(&mut r, &rt, &mut d, v, "x");
+        assert_eq!(view_text(&rt, v), "xxxdef");
+        assert_eq!(caret_offset(&rt, v), 2);
+
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "ab").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "r");
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<cr>", None)
+            .unwrap();
+        assert_eq!(view_text(&rt, v), "\nb");
+    }
+
+    /// A count on `X` deletes that many characters before the caret.
+    #[tokio::test]
+    async fn vim_capital_x_with_a_count_deletes_backward() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcdef")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "3");
+        key(&mut r, &rt, &mut d, v, "X");
+        assert_eq!(view_text(&rt, v), "abc");
+    }
+
+    /// `J` joins with one space, vim's default rule.
+    #[tokio::test]
+    async fn vim_capital_j_joins_with_one_space() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo\nbar")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "J");
+        assert_eq!(view_text(&rt, v), "foo bar");
+    }
+
+    /// `J` adds no space when the joined line starts with `)`.
+    #[tokio::test]
+    async fn vim_capital_j_before_close_paren_adds_no_space() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo\n)bar")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "J");
+        assert_eq!(view_text(&rt, v), "foo)bar");
+    }
+
+    /// `3J` joins three lines into one.
+    #[tokio::test]
+    async fn vim_3_capital_j_joins_three_lines() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "a\nb\nc\nd")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "3");
+        key(&mut r, &rt, &mut d, v, "J");
+        assert_eq!(view_text(&rt, v), "a b c\nd");
+    }
+
+    /// `o`/`O` open a line with the current line's leading whitespace when no
+    /// language is attached.
+    #[tokio::test]
+    async fn vim_o_and_capital_o_inherit_leading_whitespace() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "  foo")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "o");
+        key(&mut r, &rt, &mut d, v, "b");
+        key(&mut r, &rt, &mut d, v, "a");
+        key(&mut r, &rt, &mut d, v, "r");
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        assert_eq!(view_text(&rt, v), "  foo\n  bar");
+
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "  foo")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "O");
+        key(&mut r, &rt, &mut d, v, "b");
+        key(&mut r, &rt, &mut d, v, "a");
+        key(&mut r, &rt, &mut d, v, "r");
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        assert_eq!(view_text(&rt, v), "  bar\n  foo");
+    }
+
+    /// `A` appends at the end of the line regardless of the caret's column.
+    #[tokio::test]
+    async fn vim_capital_a_appends_at_the_line_end() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "A");
+        key(&mut r, &rt, &mut d, v, "!");
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        assert_eq!(view_text(&rt, v), "foo!");
+    }
+
+    /// `I` inserts at the first non-blank of the line.
+    #[tokio::test]
+    async fn vim_capital_i_inserts_at_first_non_blank() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "  foo")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "I");
+        key(&mut r, &rt, &mut d, v, "!");
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        assert_eq!(view_text(&rt, v), "  !foo");
+    }
+
+    /// `gi` resumes insert exactly where it was last left, even after the
+    /// caret has moved elsewhere.
+    #[tokio::test]
+    async fn vim_gi_resumes_the_last_insert_position() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "ab").unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "i");
+        key(&mut r, &rt, &mut d, v, "X");
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        assert_eq!(view_text(&rt, v), "Xab");
+        rt.exec(
+            "iota.command.define(\"probe\", function(ctx) ctx.view:set_selections({ { anchor = 2, head = 2 } }) end)",
+        )
+        .unwrap();
+        cmd(&mut r, &rt, &mut d, v, "probe", &[]);
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "i");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "insert");
+        key(&mut r, &rt, &mut d, v, "Y");
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        assert_eq!(view_text(&rt, v), "XYab");
+    }
+
+    /// `gv` reselects the last visual selection.
+    #[tokio::test]
+    async fn vim_gv_reselects_the_last_visual_selection() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "hello world")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "v");
+        key(&mut r, &rt, &mut d, v, "l");
+        key(&mut r, &rt, &mut d, v, "l");
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "v");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "visual");
+        key(&mut r, &rt, &mut d, v, "U");
+        assert_eq!(view_text(&rt, v), "HELlo world");
+    }
+
+    /// `V j d` deletes whole lines; `V y p` yanks and pastes them as lines.
+    #[tokio::test]
+    async fn vim_visual_line_delete_and_yank_paste() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "one\ntwo\nthree")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "V");
+        key(&mut r, &rt, &mut d, v, "j");
+        key(&mut r, &rt, &mut d, v, "d");
+        assert_eq!(view_text(&rt, v), "three");
+
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "one\ntwo")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "V");
+        key(&mut r, &rt, &mut d, v, "y");
+        key(&mut r, &rt, &mut d, v, "p");
+        assert_eq!(view_text(&rt, v), "one\none\ntwo");
+    }
+
+    /// Visual-line `>` indents every selected line.
+    #[tokio::test]
+    async fn vim_visual_line_gt_indents_the_selected_lines() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "a\nb\nc")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "V");
+        key(&mut r, &rt, &mut d, v, "j");
+        key(&mut r, &rt, &mut d, v, ">");
+        assert_eq!(view_text(&rt, v), "    a\n    b\nc");
+    }
+
+    /// `R` types over existing characters, extending past the line's end
+    /// instead of consuming the next line.
+    #[tokio::test]
+    async fn vim_capital_r_types_over_past_the_line_end() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "ab\ncd")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "R");
+        key(&mut r, &rt, &mut d, v, "x");
+        key(&mut r, &rt, &mut d, v, "y");
+        key(&mut r, &rt, &mut d, v, "z");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "replace");
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        assert_eq!(view_text(&rt, v), "xyz\ncd");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+    }
+
+    /// `.` repeats `>>` at the new caret.
+    #[tokio::test]
+    async fn vim_dot_repeats_gt_gt() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "a\nb")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, ">");
+        key(&mut r, &rt, &mut d, v, ">");
+        key(&mut r, &rt, &mut d, v, "j");
+        key(&mut r, &rt, &mut d, v, ".");
+        assert_eq!(view_text(&rt, v), "    a\n    b");
+    }
+
+    /// `.` repeats `J` at the new caret.
+    #[tokio::test]
+    async fn vim_dot_repeats_capital_j() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "a\nb\nc\nd")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "J");
+        assert_eq!(view_text(&rt, v), "a b\nc\nd");
+        key(&mut r, &rt, &mut d, v, ".");
+        assert_eq!(view_text(&rt, v), "a b c\nd");
+    }
+
+    /// `.` repeats `r` at the new caret.
+    #[tokio::test]
+    async fn vim_dot_repeats_r() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "aa aa")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "r");
+        key(&mut r, &rt, &mut d, v, "X");
+        assert_eq!(view_text(&rt, v), "Xa aa");
+        key(&mut r, &rt, &mut d, v, "w");
+        key(&mut r, &rt, &mut d, v, ".");
+        assert_eq!(view_text(&rt, v), "Xa Xa");
+    }
+
+    /// `.` repeats `o` (open + typed text) at the new caret.
+    #[tokio::test]
+    async fn vim_dot_repeats_o_with_text() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "one\ntwo")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "o");
+        key(&mut r, &rt, &mut d, v, "X");
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        assert_eq!(view_text(&rt, v), "one\nX\ntwo");
+        key(&mut r, &rt, &mut d, v, ".");
+        assert_eq!(view_text(&rt, v), "one\nX\nX\ntwo");
+    }
+
+    /// `.` repeats `R` (type-over) at the new caret.
+    #[tokio::test]
+    async fn vim_dot_repeats_capital_r() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "aabb")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "R");
+        key(&mut r, &rt, &mut d, v, "X");
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        assert_eq!(view_text(&rt, v), "Xabb");
+        key(&mut r, &rt, &mut d, v, "l");
+        key(&mut r, &rt, &mut d, v, ".");
+        assert_eq!(view_text(&rt, v), "XXbb");
+    }
+
+    /// `yyp` pastes the yanked line below, landing on its first non-blank.
+    #[tokio::test]
+    async fn vim_yyp_caret_on_the_pasted_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "one\ntwo")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "y");
+        key(&mut r, &rt, &mut d, v, "y");
+        key(&mut r, &rt, &mut d, v, "p");
+        assert_eq!(view_text(&rt, v), "one\none\ntwo");
+        assert_eq!(caret_offset(&rt, v), 4);
+    }
+
+    /// `xp` transposes two characters, landing on the pasted one.
+    #[tokio::test]
+    async fn vim_xp_caret_on_the_pasted_character() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cat")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "x");
+        key(&mut r, &rt, &mut d, v, "p");
+        assert_eq!(view_text(&rt, v), "act");
+        assert_eq!(caret_offset(&rt, v), 1);
+    }
+
+    /// `<esc>` steps the caret back one character, but never past the start
+    /// of the (current) line.
+    #[tokio::test]
+    async fn vim_esc_steps_back_but_not_past_the_line_start() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "x\nab")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "j"); // line 1, "ab"
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "i");
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        assert_eq!(
+            caret_offset(&rt, v),
+            2,
+            "the start of line 1, not shifted onto line 0's last character"
+        );
+    }
+
+    /// The `".` register still holds the last insert after `o`.
+    #[tokio::test]
+    async fn vim_dot_register_holds_the_last_insert_after_o() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "one")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "o");
+        key(&mut r, &rt, &mut d, v, "t");
+        key(&mut r, &rt, &mut d, v, "w");
+        key(&mut r, &rt, &mut d, v, "o");
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        assert_eq!(
+            rt.eval::<String>(r#"local s = iota.register.get("."); return s[1]"#)
+                .unwrap(),
+            "two"
+        );
+    }
+
+    /// `J` rests the caret on the join point: the inserted space, or the
+    /// joined text's first character when vim inserts none (`)`), and the
+    /// last join of a counted `J`.
+    #[tokio::test]
+    async fn vim_capital_j_rests_the_caret_on_the_join_point() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(
+            rt.lua(),
+            &mut d,
+            TEST_CLIENT,
+            v,
+            "foo\n  bar\n)baz\nqux\nend",
+        )
+        .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "J");
+        assert_eq!(view_text(&rt, v), "foo bar\n)baz\nqux\nend");
+        assert_eq!(caret_offset(&rt, v), 3, "on the inserted space");
+        key(&mut r, &rt, &mut d, v, "J");
+        assert_eq!(view_text(&rt, v), "foo bar)baz\nqux\nend");
+        assert_eq!(caret_offset(&rt, v), 7, "on the `)` — no space before it");
+        key(&mut r, &rt, &mut d, v, "3");
+        key(&mut r, &rt, &mut d, v, "J");
+        assert_eq!(view_text(&rt, v), "foo bar)baz qux end");
+        assert_eq!(caret_offset(&rt, v), 15, "the last join's space");
+    }
+
+    /// A `.`-replayed insert ends where `<esc>` leaves one: on the last
+    /// inserted character, not past it, and `gi` resumes after that text.
+    #[tokio::test]
+    async fn dot_replay_of_an_insert_steps_the_caret_back_like_esc() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "x").unwrap();
+        set_state(&rt, v, "normal");
+        for k in ["o", "a", "b", "<esc>"] {
+            key(&mut r, &rt, &mut d, v, k);
+        }
+        assert_eq!(view_text(&rt, v), "x\nab");
+        assert_eq!(caret_offset(&rt, v), 3, "`<esc>` rests on the `b`");
+        key(&mut r, &rt, &mut d, v, ".");
+        assert_eq!(view_text(&rt, v), "x\nab\nab");
+        assert_eq!(caret_offset(&rt, v), 6, "the replay rests on its `b` too");
+        for k in ["g", "i", "c", "<esc>"] {
+            key(&mut r, &rt, &mut d, v, k);
+        }
+        assert_eq!(
+            view_text(&rt, v),
+            "x\nab\nabc",
+            "`gi` resumes after the replayed text"
+        );
+    }
+
+    /// Two cursors: `o` opens a line under each and the typed text lands on
+    /// each fresh line; `p` rests every caret on its own pasted text, after
+    /// the shift earlier cursors' inserts caused.
+    #[tokio::test]
+    async fn vim_o_and_p_place_every_cursor_after_earlier_inserts() {
+        let (rt, mut d, mut r, v) = setup();
+        rt.exec(
+            r#"
+            iota.command.define("two", function(ctx)
+              ctx.view:set_selections({ { anchor = 0, head = 0 }, { anchor = 3, head = 3 } })
+            end)
+            iota.command.define("heads", function(ctx)
+              HEADS = {}
+              for i, cur in ipairs(ctx.view:cursors()) do HEADS[i] = cur.head end
+            end)
+            iota.command.define("reg", function(ctx)
+              iota.register.set('"', { ctx.args[1] }, ctx.args[2] == "linewise")
+            end)
+            "#,
+        )
+        .unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "aa\nbb")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        cmd(&mut r, &rt, &mut d, v, "two", &[]);
+        for k in ["o", "X", "<esc>"] {
+            key(&mut r, &rt, &mut d, v, k);
+        }
+        assert_eq!(view_text(&rt, v), "aa\nX\nbb\nX");
+
+        let (rt, mut d, mut r, v) = setup();
+        rt.exec(
+            r#"
+            iota.command.define("two", function(ctx)
+              ctx.view:set_selections({ { anchor = 0, head = 0 }, { anchor = 3, head = 3 } })
+            end)
+            iota.command.define("heads", function(ctx)
+              HEADS = {}
+              for i, cur in ipairs(ctx.view:cursors()) do HEADS[i] = cur.head end
+            end)
+            iota.command.define("reg", function(ctx)
+              iota.register.set('"', { ctx.args[1] }, ctx.args[2] == "linewise")
+            end)
+            "#,
+        )
+        .unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "ab\ncd")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        cmd(&mut r, &rt, &mut d, v, "reg", &["ZZ", "charwise"]);
+        cmd(&mut r, &rt, &mut d, v, "two", &[]);
+        key(&mut r, &rt, &mut d, v, "p");
+        assert_eq!(view_text(&rt, v), "aZZb\ncZZd");
+        cmd(&mut r, &rt, &mut d, v, "heads", &[]);
+        assert_eq!(
+            rt.eval::<Vec<i64>>("return HEADS").unwrap(),
+            vec![2, 7],
+            "each on its last Z"
+        );
+        undo(&rt, v);
+        cmd(&mut r, &rt, &mut d, v, "reg", &["  Z", "linewise"]);
+        cmd(&mut r, &rt, &mut d, v, "two", &[]);
+        key(&mut r, &rt, &mut d, v, "p");
+        assert_eq!(view_text(&rt, v), "ab\n  Z\ncd\n  Z");
+        cmd(&mut r, &rt, &mut d, v, "heads", &[]);
+        assert_eq!(
+            rt.eval::<Vec<i64>>("return HEADS").unwrap(),
+            vec![5, 12],
+            "each on its Z"
+        );
+    }
+
+    /// A linewise indent or case operator on the buffer's last line rests the
+    /// caret on that line (its region starts on the preceding newline), so
+    /// `.` repeats there, not one line up.
+    #[tokio::test]
+    async fn vim_linewise_operators_on_the_last_line_rest_on_that_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "a\nb")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        for k in ["g", "g", "j", ">", ">"] {
+            key(&mut r, &rt, &mut d, v, k);
+        }
+        assert_eq!(view_text(&rt, v), "a\n    b");
+        assert_eq!(
+            caret_offset(&rt, v),
+            6,
+            "the first non-blank of the indented line"
+        );
+        key(&mut r, &rt, &mut d, v, ".");
+        assert_eq!(view_text(&rt, v), "a\n        b");
+        for k in ["g", "U", "U"] {
+            key(&mut r, &rt, &mut d, v, k);
+        }
+        assert_eq!(view_text(&rt, v), "a\n        B");
+        assert_eq!(
+            caret_offset(&rt, v),
+            2,
+            "`gUU` rests at column 0 of its line"
+        );
+        for k in ["$", "g", "u", "u"] {
+            key(&mut r, &rt, &mut d, v, k);
+        }
+        assert_eq!(view_text(&rt, v), "a\n        b");
+        assert_eq!(caret_offset(&rt, v), 2);
+    }
+
+    /// `J` inserts no space when either side of the join is empty.
+    #[tokio::test]
+    async fn vim_capital_j_inserts_no_space_around_an_empty_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "a\n\nb")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        for k in ["g", "g", "J"] {
+            key(&mut r, &rt, &mut d, v, k);
+        }
+        assert_eq!(
+            view_text(&rt, v),
+            "a\nb",
+            "no trailing space onto the empty line"
+        );
+        key(&mut r, &rt, &mut d, v, "J");
+        assert_eq!(view_text(&rt, v), "a b");
+
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "\nb")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        for k in ["g", "g", "J"] {
+            key(&mut r, &rt, &mut d, v, k);
+        }
+        assert_eq!(
+            view_text(&rt, v),
+            "b",
+            "no leading space from the empty line"
+        );
+    }
+
+    /// With a grammar attached, `o`/`O` open with the fresh line's own
+    /// tree-sitter indent (what `==` would give it), and `=G` reindents.
+    #[tokio::test]
+    async fn vim_o_and_equals_take_the_syntax_indent() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/a.rs", dir.path().display());
+        edit(&mut r, &rt, &mut d, v, &path, "fn main() {\n}\n").await;
+        set_state(&rt, v, "normal");
+        for k in ["g", "g", "o", "l", "e", "t", " ", "y", ";", "<esc>"] {
+            key(&mut r, &rt, &mut d, v, k);
+        }
+        assert_eq!(view_text(&rt, v), "fn main() {\n    let y;\n}\n");
+        for k in ["j", "O", "l", "e", "t", " ", "z", ";", "<esc>"] {
+            key(&mut r, &rt, &mut d, v, k);
+        }
+        assert_eq!(
+            view_text(&rt, v),
+            "fn main() {\n    let y;\n    let z;\n}\n"
+        );
+
+        let (rt, mut d, mut r, v) = setup();
+        let path = format!("{}/b.rs", dir.path().display());
+        edit(
+            &mut r,
+            &rt,
+            &mut d,
+            v,
+            &path,
+            "fn main() {\nlet x = 1;\n}\n",
+        )
+        .await;
+        set_state(&rt, v, "normal");
+        for k in ["g", "g", "=", "G"] {
+            key(&mut r, &rt, &mut d, v, k);
+        }
+        assert_eq!(view_text(&rt, v), "fn main() {\n    let x = 1;\n}\n");
+    }
+
+    /// `X` never crosses the line start: a no-op at column 0 (the register
+    /// untouched), and a count is clipped to the line.
+    #[tokio::test]
+    async fn vim_capital_x_stops_at_the_line_start() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "ab\ncd")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        for k in ["G", "0", "X"] {
+            key(&mut r, &rt, &mut d, v, k);
+        }
+        assert_eq!(view_text(&rt, v), "ab\ncd");
+        assert_eq!(caret_offset(&rt, v), 3);
+        for k in ["$", "5", "X"] {
+            key(&mut r, &rt, &mut d, v, k);
+        }
+        assert_eq!(
+            view_text(&rt, v),
+            "ab\n",
+            "clipped to the line's two characters"
+        );
+        assert_eq!(caret_offset(&rt, v), 3);
     }
 }

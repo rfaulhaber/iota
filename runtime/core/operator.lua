@@ -21,7 +21,7 @@ iota.operator.__defs = iota.operator.__defs or {}
 function iota.operator.define(name, def) iota.operator.__defs[name] = def end
 
 iota.op = iota.op or {}
-iota.op.__pending = iota.op.__pending or {}   -- view id -> { operator, collect, after, count, register, name }
+iota.op.__pending = iota.op.__pending or {}   -- view id -> { operator, collect, after, rest, count, register, name }
 
 -- A motion is referenced by registered name *or* supplied directly as a closure.
 -- Parameterized motions (vim's find-char, which captures its target char) have no
@@ -62,6 +62,12 @@ end
 -- `after` is the resting state to switch to (a package concern); it is honored
 -- only when set, so the neutral core imposes no paradigm's resting state — a
 -- modeless package omits it and the state is left unchanged.
+--
+-- Carets rest at each region's start, remapped across the batch. An operator
+-- whose caret rests elsewhere sets `rest(ctx, regions) -> targets`: run once
+-- the batch has landed, it returns post-edit positions per cursor (vim's
+-- `>>` rests on the first non-blank; a linewise region on the buffer's last
+-- line starts on the preceding newline, which is the wrong line to rest on).
 function iota.op.run(ctx, op, region_fn)
   local regions, edits, carets = {}, {}, {}
   for i, cur in ipairs(ctx.view:cursors()) do
@@ -72,6 +78,7 @@ function iota.op.run(ctx, op, region_fn)
   end
   if op.collect then op.collect(ctx, regions) end
   ctx.view:apply_operator(edits, carets)
+  if op.rest then ctx.view:apply_operator({}, op.rest(ctx, regions)) end
   if op.after then ctx.view:set_state(op.after) end
 end
 
@@ -84,7 +91,7 @@ function iota.op.complete(ctx, region_fn)
   if not pending then return end
   local count = (pending.count or 1) * (ctx.count or 1)
   if ctx.register == nil then ctx.register = pending.register end
-  local op = { apply = pending.operator, collect = pending.collect, after = pending.after }
+  local op = { apply = pending.operator, collect = pending.collect, after = pending.after, rest = pending.rest }
   iota.op.__pending[ctx.view:id()] = nil
   iota.op.run(ctx, op, function(buf, cur) return region_fn(buf, cur, count) end)
 end
@@ -154,6 +161,7 @@ function iota.op.enter(ctx, op_name)
     operator = op.apply,
     collect = op.collect,
     after = op.after,
+    rest = op.rest,
     count = ctx.count,
     register = ctx.register,
     name = op_name,

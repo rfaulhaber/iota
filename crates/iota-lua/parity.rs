@@ -22,6 +22,10 @@ struct Row {
     cua: Option<&'static [&'static str]>,
     expect_text: &'static str,
     expect_caret: Option<usize>,
+    /// Where vim's caret rules differ by design (`<esc>` steps back one,
+    /// a paste lands on the pasted text), the vim column of the same row;
+    /// `None` means vim shares `expect_caret`.
+    vim_caret: Option<usize>,
 }
 
 const ROWS: &[Row] = &[
@@ -37,6 +41,7 @@ const ROWS: &[Row] = &[
         cua: None,
         expect_text: " bar",
         expect_caret: Some(0),
+        vim_caret: None,
     },
     Row {
         name: "delete to the end of the line",
@@ -47,6 +52,7 @@ const ROWS: &[Row] = &[
         cua: Some(&["S-<end>", "<del>"]),
         expect_text: "",
         expect_caret: Some(0),
+        vim_caret: None,
     },
     Row {
         name: "yank a line and paste it below",
@@ -58,11 +64,11 @@ const ROWS: &[Row] = &[
         // flat character range, not a register of whole lines.
         cua: None,
         expect_text: "one\none\ntwo",
-        // Both packages place the caret at a pre-edit mark and insert their
-        // pasted/yanked text at it, so the mark ends up pushed past the
-        // insertion — at the following original line's start, not on the
-        // newly inserted text.
+        // emacs's point sits after the yanked text — at the following
+        // original line's start; vim's `p` lands on the first non-blank of
+        // the pasted line (KS-4).
         expect_caret: Some(8),
+        vim_caret: Some(4),
     },
     Row {
         name: "move a word then delete a character",
@@ -73,6 +79,7 @@ const ROWS: &[Row] = &[
         cua: Some(&["C-<right>", "<del>"]),
         expect_text: "foo ar",
         expect_caret: Some(4),
+        vim_caret: None,
     },
     Row {
         name: "undo a change",
@@ -83,6 +90,7 @@ const ROWS: &[Row] = &[
         cua: Some(&["<del>", "C-z"]),
         expect_text: "abc",
         expect_caret: Some(0),
+        vim_caret: None,
     },
     Row {
         name: "select a word and type over it",
@@ -93,6 +101,8 @@ const ROWS: &[Row] = &[
         cua: Some(&["S-<right>", "S-<right>", "S-<right>", "X"]),
         expect_text: "X bar",
         expect_caret: Some(1),
+        // vim's `<esc>` steps back onto the `X` (KS-4).
+        vim_caret: Some(0),
     },
     Row {
         name: "go to the line start and insert",
@@ -103,6 +113,8 @@ const ROWS: &[Row] = &[
         cua: Some(&["<home>", "X"]),
         expect_text: "Xabc",
         expect_caret: Some(1),
+        // vim's `<esc>` steps back onto the `X` (KS-4).
+        vim_caret: Some(0),
     },
     Row {
         name: "delete a whole line",
@@ -113,6 +125,7 @@ const ROWS: &[Row] = &[
         cua: Some(&["<home>", "S-<down>", "<del>"]),
         expect_text: "one\nthree",
         expect_caret: Some(4),
+        vim_caret: None,
     },
     Row {
         name: "search forward and land on the next match",
@@ -128,6 +141,7 @@ const ROWS: &[Row] = &[
         // them, so the second "foo" at 8 is never reached.
         expect_text: "foo bar foo",
         expect_caret: None,
+        vim_caret: None,
     },
     Row {
         name: "join this line with the next",
@@ -140,6 +154,7 @@ const ROWS: &[Row] = &[
         cua: Some(&["<end>", "<del>", " "]),
         expect_text: "foo bar",
         expect_caret: Some(4),
+        vim_caret: None,
     },
 ];
 
@@ -168,7 +183,11 @@ fn check(rt: &crate::runtime::LuaRuntime, v: ViewId, row: &Row, package: &str) {
         "{}: {package} text",
         row.name
     );
-    if let Some(caret) = row.expect_caret {
+    let expect = match (package, row.vim_caret) {
+        ("vim", Some(caret)) => Some(caret),
+        _ => row.expect_caret,
+    };
+    if let Some(caret) = expect {
         assert_eq!(caret_offset(rt, v), caret, "{}: {package} caret", row.name);
     }
 }

@@ -853,6 +853,13 @@ implementation needed:
   /pre-edit/ regions, so =y= grabs text and =d=/=c= cut (vim's "delete is cut").
   Multi-cursor yank stores N slots; paste maps slot-i→cursor-i, else joins.
 
+- *=rest(ctx, regions) → targets= hook* (2026-09-11, KS-4) runs once the
+  batch has landed and returns /post-edit/ caret positions per cursor,
+  for an operator whose caret does not rest at the region start: vim's
+  =>>= rests on the first non-blank, and a linewise region on the
+  buffer's last line begins on the /preceding/ newline — the wrong line
+  to rest on. Carried through the pending record like =collect=.
+
 - *Deferred to Slice C-3:* =.=-repeat (needs insert-text capture), the Lua
   *selection API* (=anchor ≠ head= per cursor) and multi-cursor /creation/
   commands — the selection-first enabler for kakoune/helix and visual mode.

@@ -556,7 +556,8 @@ bracket kinds (vim's =%= matches no quotes); =gg=/=G= with counts;
 =H/M/L= against the viewport; cua =C-<right>= unchanged in behaviour
 after the swap.
 
-** TODO KS-4 — vim edits
+** DONE KS-4 — vim edits
+CLOSED: [2026-09-11 Fri]
 The operator and single-key gaps of §4, visual-line, =gv=/=gi=,
 type-over =R=.
 /Proof:/ =>>= / =3>>= / =>ip= indent through the syntax unit; =gUiw=;
@@ -933,3 +934,67 @@ emacs's =C-u C-SPC= popping two marks in order). Live under vim:
 =:e a.txt=, =jj=, =:e b.txt=, =C-o= lands on a.txt's third line, =C-i=
 returns, a second =C-i= reports the newest position, =/t= then =C-o=
 returns to the search origin.
+
+*KS-4 (2026-09-11).* Built by an implementer agent against §4 and
+verified. Operators =indent-right= / =indent-left= / =reindent= /
+=case-toggle= / =case-lower= / =case-upper= through
+=iota.operator.define=, bound as => < = g~ gu gU= with the doubled
+linewise forms (=>> << == g~~ guu gUU=) and the visual forms (=> < = ~
+u U=). Single-key edits =~ r{char} X J o O A I gi gv=: =J= applies
+vim's rules (one space, none before =)=, none after a trailing blank)
+with a count; =o=/=O= take the syntax indent unit or copy the line's;
+=A=/=I= re-seek their line end/first non-blank when =.= replays them;
+=gi= is a per-buffer mark recorded where insert stopped, before the
+=<esc>= step-back; =gv= per-view marks. =V= is a visual-line state
+tracked as an anchor/head line pair (the visual-block shape) with its
+own motion set and linewise verbs; =R= is a replace state sharing the
+insert session's =.=-repeat machinery through a =mode = "replace"=
+field that makes replay type over instead of insert. =p=/=P= now land
+where vim does (linewise: the first non-blank of the first pasted
+line; charwise: the pasted text's last character). Leaving insert or
+replace steps the caret back one character unless at a line start —
+three older =.=-repeat tests and two parity rows carry the new caret;
+the parity table gained a =vim_caret= column for rows where vim's
+caret differs by design (those two and =yyp=, which lands on the pasted
+line). Deviations, stated in the file: =<bs>= in =R= moves left without
+restoring the overwritten character; =<= removes up to one indent
+unit's worth of leading blanks; =.= takes no fresh count; =r= uses a
+private one-key capture state (=vim-replace-char=) because the
+engine's generic capture aborts on multi-character tokens and =r<cr>=
+must work; visual-line omits find-char and =]f=/=[f=. The explain test
+that had used =R= as an unbound key moved to =&=.
+
+The verifier (one opus pass) and the live smoke found seven wrong
+answers, each fixed with a test. Multi-cursor =o=/=O= and =p=/=P=
+placed every caret after the first with pre-edit arithmetic (a
+"true caret" pass whose targets ignored the shift earlier cursors'
+inserts caused): the landing is now read back from the carets, which
+ride past their own inserted run, and =o= lands its newline in one
+batch before the fresh line asks for its indent in a second. A
+linewise indent or case operator on the buffer's last line rested the
+caret on the preceding newline (a last-line linewise region starts
+there), so =.= repeated one line up: operator defs gain an optional
+=rest(ctx, regions) -> targets= hook in =iota.op.run= — post-edit
+positions, run after the batch — carried through the pending record;
+the indent operators rest on the first covered line's first non-blank,
+the case operators at the region start (=guu= at column 0). =J= put a
+space beside an empty line (vim inserts none when either side is
+empty) and left the caret where it was rather than on the join point
+(the old line end: the inserted space, or the joined text's first
+character). =o=/=O= asked tree-sitter for the /current/ line's indent,
+so =o= under an opener gave column 0 while ==== on the same line gave
+one unit. =X= crossed the line start (at column 0 it is a no-op that
+leaves the register alone; a count is clipped to the line). A
+=.=-replayed insert set the state directly and skipped the =<esc>=
+step-back; one =leave_insert= serves both. Vacuous tests the verifier
+named (=vim_equals_is_a_noop_with_no_language=, =X= never leaving the
+buffer end) are now accompanied by real ones (==G= with the rust
+grammar; =X= at column 0 and =5X= on a two-character line). Left as
+named gaps: =5~= parks the caret past the last character (the
+package's end-of-line caret model, shared with =$=); a text commit
+while =r= is pending inserts raw and leaves the capture state up
+(=iota.keymap.commit_text= never consults =fallback=, pre-existing).
+Thirty-nine tests appended to =crates/iota-lua/keymap.rs=. Live under
+vim: =>>=, =J=, =o new<esc>=, =.=, =RZZ<esc>=, four =u=, =Vjd=, then
+=C-o=/=C-i=/=C-^= across two files.
+
