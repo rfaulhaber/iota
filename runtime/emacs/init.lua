@@ -11,9 +11,8 @@
 -- (K-11). Nothing here patches Rust; nothing leaks into iota.keymap.base.
 --
 -- v1 gaps, stated: no mark ring (`C-u C-SPC` lands with the jump list,
--- KS-8); no keyboard macros (KS-9); `C-l` recenter waits for a scroll
--- primitive; `C-x b` / `C-x k` land with the buffer switcher (item 79) and
--- `kill-buffer`; no rectangles or registers (`C-x r`); `M-t` transpose-words
+-- KS-9); no keyboard macros (KS-9); `C-l` recenter waits for a scroll
+-- primitive; no rectangles or registers (`C-x r`); `M-t` transpose-words
 -- and `C-x C-o` are unbound.
 
 -- ── Per-view bookkeeping ─────────────────────────────────────────────────────
@@ -648,6 +647,17 @@ local keymaps = {
     ["2"]   = { run = "split", desc = "Split the window horizontally" },
     ["3"]   = { run = "vsplit", desc = "Split the window vertically" },
     ["o"]   = { run = "focus-next", desc = "Focus the next window" },
+    ["b"]   = cmd("switch-to-buffer", function(ctx)
+      local alt = iota.buffer.alternate_of(ctx)
+      local answer = iota.prompt("Switch to buffer: ", alt and iota.buffer.name(alt) or nil)
+      if answer == nil or answer == "" then
+        if alt then iota.buffer.show(ctx, alt) end
+        return
+      end
+      iota.command.run(ctx, "buffer", { answer })
+    end, { desc = "Switch to a buffer by name" }),
+    ["k"]   = { run = "kill-buffer", desc = "Close this buffer" },
+    ["C-b"] = { run = "list-buffers", desc = "List the open buffers" },
   },
   ["C-h"] = {
     ["k"] = { run = "describe-key", desc = "Describe a key sequence" },

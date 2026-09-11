@@ -40,6 +40,25 @@ source never blocks a keystroke.
 - Multi-cursor accept per the existing cursor policy; base keybindings
   for triggering, cycling, and accepting.
 
+** Navigation (plan item 79)
+- Opening a file keeps the buffer you came from: =edit= (=:e=, =C-x
+  C-f=, =C-o=) switches to a buffer that already holds the file, loads
+  an untouched unnamed scratch buffer in place, and otherwise opens the
+  file in a buffer of its own — the previous buffer stays open with its
+  unsaved text, undo history and diagnostics. =reload= (vim =:e!=) is
+  the old in-place load. Cross-file LSP and project-search jumps follow
+  the same rule, so =:e= in a split no longer flips both windows.
+- A buffer switcher: =list-buffers= (=:ls=, =C-x C-b=; =<cr>= shows a
+  row), =buffer <n|name>= (=:b=, =C-x b= with a prompt), =buffer-next= /
+  =buffer-prev= (=:bn=, =:bp=), =buffer-alternate= (bare =:b=),
+  =kill-buffer [n|name] [!]= (=:bd=, =C-x k=; every window showing it
+  moves to its alternate, the next buffer, or a fresh scratch; unsaved
+  changes are refused without =!=), and buffer-name completion after
+  =:b=. Switching back to a buffer lands where it was left.
+- A state change made by a demoted command's resumed segment used to
+  show only on the next keystroke; the server now fires those hooks and
+  the mode mirror in that segment.
+
 ** Keybinding packages (Phase 10, in progress)
 - Explainable keys (=docs/keybinding_packages.org= KS-1): =describe-key
   [keys…]= renders how a sequence resolves — every candidate map in
@@ -85,8 +104,8 @@ source never blocks a keystroke.
   C-M-s C-M-r= with =C-s= stepping inside it, =M-%= query-replace, files
   =C-x C-s C-x C-f C-x C-w C-x C-c=, windows =C-x 0 1 2 3 o=, =M-x= with
   completion, help =C-h k f v=, and an =<esc>= prefix mirroring every
-  =M-= key. Not yet: the mark ring, keyboard macros, =C-x b=/=C-x k=,
-  rectangles, =M-t=.
+  =M-= key. =C-x b=/=C-x k=/=C-x C-b= followed with the navigation
+  contract. Not yet: the mark ring, keyboard macros, rectangles, =M-t=.
 
 ** Protocol
 - Wire 1.x → 2.0 (GC-P), breaking: the GU-1 =Style= widening
@@ -320,6 +339,13 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
   anything else as a third value are unaffected.
 - =require("emacs")= registers the emacs package (=install_emacs= on
   the server); the neutral install is unchanged.
+- =iota.buffer= (=runtime/core/window.lua=): =open(ctx, path)= [yields]
+  → =view, status, kind=; =show(ctx, buf)=; =find(path)=; =list()=;
+  =resolve(what)=; =alternate_of(ctx)=; =kill(ctx, buf, force)=;
+  =name(buf)=; =is_open(buf)=. =iota.io.resolve(path)= is the absolute,
+  lexically normalized form of a path. The =edit= command's semantics
+  changed as above (=iota.io.edit(view, path)=, the primitive, is
+  unchanged and remains the in-place load).
 - =iota.commandline.enter(ctx, prefix, opts)= takes an optional
   =opts.parse(line) -> name, args= replacing the whitespace split for
   that entry; a search spec accepts =first_per_line = true= (one match

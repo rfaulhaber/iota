@@ -161,6 +161,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "__stage_list",
         lua.create_function(|lua, path: String| stage_list(lua, Utf8PathBuf::from(path)))?,
     )?;
+    // `iota.io.resolve(path)`: the absolute, lexically normalized form of a
+    // path — what "is this file already open" compares (item 79). Purely
+    // lexical: no filesystem access, symlinks untouched, so it never parks and
+    // never turns a missing file into an error; a relative path joins the
+    // server's working directory exactly as a read would resolve it.
+    io.set(
+        "resolve",
+        lua.create_function(|_lua, path: String| Ok(resolve_path(&path).into_string()))?,
+    )?;
     io.set(
         "__take_list",
         lua.create_function(|lua, token: u64| {
@@ -220,6 +229,33 @@ pub(crate) fn stage_write(
         },
     );
     Ok(Some(token))
+}
+
+/// The absolute, lexically normalized form of `path`: joined to the working
+/// directory when relative, `.` dropped, `..` folded into its parent (a `..`
+/// at the root stays at the root). No filesystem access.
+pub(crate) fn resolve_path(path: &str) -> Utf8PathBuf {
+    let given = Utf8PathBuf::from(path);
+    let absolute = if given.is_absolute() {
+        given
+    } else {
+        std::env::current_dir()
+            .ok()
+            .and_then(|cwd| Utf8PathBuf::from_path_buf(cwd).ok())
+            .map(|cwd| cwd.join(&given))
+            .unwrap_or(given)
+    };
+    let mut out = Utf8PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            camino::Utf8Component::CurDir => {}
+            camino::Utf8Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_str()),
+        }
+    }
+    out
 }
 
 /// Register intent to open `path`. The read runs later, off-thread.

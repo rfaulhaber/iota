@@ -1,4 +1,7 @@
 pub mod buffer;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod buffers;
 pub mod client_request;
 pub mod command;
 pub mod completion;

@@ -453,9 +453,9 @@ entries whose buffer closed dropped on read, =iota.jumps.push(view)= /
 =back(view)= / =forward(view)=; vim's =C-o=/=C-i= and emacs's mark ring
 popping are policy. Marks die with their buffer, and cross-buffer
 jumps need item 79's navigation contract (a view that switches buffers
-rather than reloading in place) — so the slice waits on that contract
-and its data-model note lands as the =docs/keymap-state-mode.org= §9.5
-addendum first, per the plan.
+rather than reloading in place) — landed 2026-09-11 (=iota.buffer= in
+=runtime/core/window.lua=) — and its data-model note is the
+=docs/keymap-state-mode.org= §9.5 addendum, per the plan.
 
 * 9. Degenerate cases
 - =describe-key= on a sequence that is only a prefix: the trace says
@@ -732,9 +732,9 @@ travels as =M-x= from both clients). Decisions the code forced:
   by =search-next= — two bindings the package adds to the core =search=
   state's map, since that state's step functions are private.
 - *Not v1, stated in the file:* the mark ring (=C-u C-SPC=, KS-8),
-  macros (KS-9), =C-l= (no scroll primitive), =C-x b= / =C-x k= (item
-  79's switcher and a =kill-buffer= that needs it), rectangles and
-  registers, =M-t=, =C-x C-o=.
+  macros (KS-9), =C-l= (no scroll primitive), rectangles and registers,
+  =M-t=, =C-x C-o=. (=C-x b= / =C-x k= / =C-x C-b= landed with item 79's
+  switcher the next day.)
 
 Neutral additions: =iota.window.close_others= (=C-x 1=, also vim's
 =C-w o=) and =focus_direction= landed with KS-5. Nine tests

@@ -53,9 +53,13 @@ end, { desc = "Save the buffer, prompting for a path if needed" })
 iota.command.define("quit", function() iota.quit() end, { desc = "Close this client, ending its session" })
 iota.command.define("shutdown", function() iota.shutdown() end, { desc = "Stop the whole server" })
 
--- Load a file into the current view, replacing its content. On success the
--- caret returns to the top (like every editor's open); a failure (missing file,
--- bad path) reports via the message area and leaves the buffer and caret alone.
+-- Open a file in the focused window (item 79's navigation contract): a file
+-- already open is switched to, an untouched unnamed scratch buffer is loaded
+-- in place, otherwise the file gets a buffer of its own and the buffer shown
+-- before stays open (reachable through `list-buffers`, `buffer-alternate`).
+-- On a fresh load the caret starts at the top; a switch lands where the
+-- buffer was last left. A failure (missing file, bad path) reports via the
+-- message area and leaves the window alone.
 iota.command.define("edit", function(ctx)
   local path = ctx.args and ctx.args[1]
   -- Bare `:e` (no path): ask the client (P4-23). The prompt yields, so the
@@ -71,22 +75,43 @@ iota.command.define("edit", function(ctx)
   -- The load runs through the async read effect (async-loop.org §8): with a bare
   -- `:e`, the command has already parked once at the prompt above and now parks
   -- again at the read — the carried-forward double-park D7 observations cover.
+  local view, status, kind = iota.buffer.open(ctx, path)
+  if not view then
+    iota.message(status.message)
+    return
+  end
+  local buffer = view:buffer()
+  buffer:sync()
+  if kind == "loaded" then
+    view:collapse_cursors()
+    view:apply_operator({}, { 0 })
+    -- The seam modes hang activation off (E-2): a real file was loaded, so
+    -- its type can now be detected and its language attached.
+    iota.hook.run("buffer-open", { view = view, buffer = buffer, path = path })
+  end
+  iota.status(status)
+end, { desc = "Open a file, switching to it if already open: edit <path>" })
+
+-- Load a file into the current buffer *in place*, replacing its content as
+-- one undo node (what `:e!` means): the file the buffer already names, or
+-- `reload <path>` to adopt another. The old contents are gone but undoable.
+iota.command.define("reload", function(ctx)
+  local path = (ctx.args and ctx.args[1]) or ctx.buffer:file_path()
+  if path == nil then
+    iota.message("reload: the buffer has no file")
+    return
+  end
   local status, err = iota.io.edit(ctx.view, path)
   if err then
     iota.message(err.message)
     return
   end
-  -- The load replaced the buffer wholesale. A staleness guard is active on the
-  -- demoted (read, and possibly prompt) path, so accept the new version before
-  -- the positional caret reset below.
   ctx.buffer:sync()
   ctx.view:collapse_cursors()
   ctx.view:apply_operator({}, { 0 })
   iota.status(status)
-  -- The seam modes hang activation off (E-2): a real file was loaded, so its
-  -- type can now be detected and its language attached.
   iota.hook.run("buffer-open", { view = ctx.view, buffer = ctx.buffer, path = path })
-end, { desc = "Open a file into the current view: edit <path>" })
+end, { desc = "Reload the file into this buffer in place: reload [path]" })
 
 -- Auto-indents when a language is attached; a plain newline otherwise
 -- (docs/treesitter.org §8, IN-6) — still paradigm-neutral either way.

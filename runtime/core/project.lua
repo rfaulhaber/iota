@@ -148,22 +148,24 @@ local function jump(ctx)
     local root = iota.workspace and iota.workspace.current():root()
     if root then target = root .. "/" .. path end
   end
-  local dest_view, dest_buffer = ctx.view, ctx.buffer
-  if session and session.origin_view and iota.window.focus_view(ctx, session.origin_view:id()) then
-    dest_view, dest_buffer = session.origin_view, session.origin_buffer
+  -- Land in the origin window when it is still on screen (else this one):
+  -- the navigation contract (item 79) switches that window to the target
+  -- buffer, opening it if needed, and the buffer it showed stays open.
+  if session and session.origin_view then
+    iota.window.focus_view(ctx, session.origin_view:id())
   end
-  local status, err = iota.io.edit(dest_view, target)
-  if not status then
-    iota.message("jump: " .. err.message)
+  local dest_view, status, kind = iota.buffer.open(ctx, target)
+  if not dest_view then
+    iota.message("jump: " .. status.message)
     return
   end
-  -- The load replaced the buffer wholesale; accept its state, land the
-  -- cursor, and fire buffer-open so language modes activate (the `edit`
-  -- command's own sequence).
+  local dest_buffer = dest_view:buffer()
   dest_buffer:sync()
   local offset = dest_buffer:position_to_offset(tonumber(line) - 1, tonumber(col) - 1)
   dest_view:set_selections({ { anchor = offset, head = offset } })
-  iota.hook.run("buffer-open", { view = dest_view, buffer = dest_buffer, path = target })
+  if kind == "loaded" then
+    iota.hook.run("buffer-open", { view = dest_view, buffer = dest_buffer, path = target })
+  end
   iota.status(status)
 end
 

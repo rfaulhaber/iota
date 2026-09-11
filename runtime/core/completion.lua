@@ -830,3 +830,23 @@ iota.completion.register({
     return out
   end,
 })
+
+-- ── The buffer source ────────────────────────────────────────────────────
+
+-- Open-buffer names for the command line's buffer commands (item 79):
+-- serves the second token of `b`, `buffer`, `bd`, `bdelete`, `kill-buffer`.
+local BUFFER_COMMANDS = { b = true, buffer = true, bd = true, bdelete = true, ["kill-buffer"] = true }
+iota.completion.register({
+  name = "buffer",
+  priority = 6,
+  sites = { "commandline" },
+  complete = function(ctx)
+    local first = (ctx.text or ""):match("^%s*(%S+)%s+")
+    if not (first and BUFFER_COMMANDS[first]) then return nil end
+    local out = {}
+    for _, e in ipairs(iota.buffer.list()) do
+      out[#out + 1] = e.name
+    end
+    return out
+  end,
+})

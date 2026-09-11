@@ -479,3 +479,313 @@ iota.command.define("resize-window", function(ctx)
     iota.message("cannot resize: no split along " .. dim)
   end
 end, { desc = "Resize the focused window: resize-window width|height <delta>" })
+
+-- ── What a window shows: the navigation contract (plan item 79) ─────────────
+-- A window can change the buffer it shows without touching the buffer it
+-- showed before: the leaf gets a fresh view on the target, the old view is
+-- left to the server's visibility diff (G3-4, which keeps a session's
+-- primary view alive), and the old buffer's caret is kept as a mark so
+-- switching back lands where it left. Buffers therefore keep their
+-- identity, unsaved text, undo history and diagnostics across navigation;
+-- `edit` opens a file into a *new* buffer unless it is already open (then it
+-- switches), and cross-file jumps ride the same path. `reload` is the old
+-- in-place load, for what `:e!` means.
+
+iota.buffer = iota.buffer or {}
+
+local last_pos = {}   -- buffer id -> mark at the caret when a window last left it
+local alternate = {}  -- view id -> the buffer handle that view's window showed before
+
+iota.hook.add("view-closed", function(ev)
+  if ev and ev.view then alternate[ev.view:id()] = nil end
+end, { id = "window.buffer.view-closed" })
+
+-- Whether `buf` is still an open buffer (handles to closed buffers raise on
+-- most methods, so membership is checked by id).
+local function is_open(buf)
+  if buf == nil then return false end
+  local id = buf:id()
+  for _, b in ipairs(iota.buffers()) do
+    if b:id() == id then return true end
+  end
+  return false
+end
+iota.buffer.is_open = is_open
+
+-- A buffer's display name: its path, or `[No Name]`.
+function iota.buffer.name(buf)
+  return buf:file_path() or "[No Name]"
+end
+
+local function resolve(path)
+  if iota.io and iota.io.resolve then return iota.io.resolve(path) end
+  return path
+end
+
+-- The open buffer whose file is `path` (compared absolute and normalized),
+-- or nil.
+function iota.buffer.find(path)
+  local want = resolve(path)
+  for _, b in ipairs(iota.buffers()) do
+    local p = b:file_path()
+    if p and resolve(p) == want then return b end
+  end
+  return nil
+end
+
+local function primary_head_of(view)
+  local cursors = view:cursors()
+  for _, cur in ipairs(cursors) do
+    if cur.primary then return cur.head end
+  end
+  return cursors[1] and cursors[1].head or 0
+end
+
+local function remember_position(view)
+  local buf = view:buffer()
+  local id = buf:id()
+  if last_pos[id] then pcall(function() last_pos[id]:free() end) end
+  last_pos[id] = buf:create_mark(primary_head_of(view))
+end
+
+local function restore_position(view, buf)
+  local mark = last_pos[buf:id()]
+  if not mark then return end
+  last_pos[buf:id()] = nil
+  local ok, at = pcall(function() return mark:position() end)
+  pcall(function() mark:free() end)
+  if ok and at then view:set_selections({ { anchor = at, head = at } }) end
+end
+
+-- Swap a leaf's view for a fresh view on `buf`, inheriting the state; the
+-- previous view's caret is remembered on its buffer, and the new view's
+-- caret restored from any earlier visit. Returns the new view (the old
+-- handle stays valid only until the server's diff runs).
+local function swap_leaf(client, t, leaf, buf)
+  local old = leaf.view
+  local old_buf = old:buffer()
+  if old_buf:id() == buf:id() then return old end
+  remember_position(old)
+  local view = iota.open_view(buf)
+  view:set_state(old:state())
+  restore_position(view, buf)
+  alternate[view:id()] = old_buf
+  leaf.view = view
+  if t.focus == leaf then t.focus = leaf end
+  iota.window.__emit(client, t.focus.view, layout_windows(t.root, 0, 0, 1, 1, {}))
+  return view
+end
+
+-- Show `buf` in the focused window. Returns the view now showing it.
+function iota.buffer.show(ctx, buf)
+  local t = tree_for(ctx)
+  return swap_leaf(ctx.client, t, t.focus, buf)
+end
+
+-- The buffer the focused window showed before the current one, if still
+-- open.
+function iota.buffer.alternate_of(ctx)
+  local t = tree_for(ctx)
+  local buf = alternate[t.focus.view:id()]
+  if is_open(buf) then return buf end
+  return nil
+end
+
+-- Open `path` in the focused window [yields]: an already-open buffer is
+-- shown (a switch); an untouched unnamed scratch buffer (the startup buffer)
+-- is loaded in place, vim's rule, so the first `:e` leaves no empty buffer
+-- behind; otherwise the file loads into a new buffer that is then shown.
+-- Returns `view, status, kind` with `kind` = "switched" | "loaded", or
+-- `nil, err`.
+function iota.buffer.open(ctx, path)
+  assert(type(path) == "string", "iota.buffer.open: path must be a string")
+  local existing = iota.buffer.find(path)
+  if existing then
+    local view = iota.buffer.show(ctx, existing)
+    return view, "switched to " .. iota.buffer.name(existing), "switched"
+  end
+  local t = tree_for(ctx)
+  local view = t.focus.view
+  local cur = view:buffer()
+  if cur:file_path() == nil and not cur:is_modified() and cur:len_bytes() == 0 then
+    local status, err = iota.io.edit(view, path)
+    if not status then return nil, err end
+    return view, status, "loaded"
+  end
+  local buf = iota.create_buffer("")
+  local token = buf:stage_read(path)
+  local ok, why = coroutine.yield({ __effect = "io", token = token })
+  if not ok then
+    buf:close()
+    return nil, { code = "io_read", message = why }
+  end
+  local status, lerr = buf:apply_load(token)
+  if not status then
+    buf:close()
+    return nil, lerr
+  end
+  return iota.buffer.show(ctx, buf), status, "loaded"
+end
+
+-- Every open buffer in editor order, as `{ index, buffer, name, modified }`.
+function iota.buffer.list()
+  local out = {}
+  for i, b in ipairs(iota.buffers()) do
+    out[i] = { index = i, buffer = b, name = iota.buffer.name(b), modified = b:is_modified() }
+  end
+  return out
+end
+
+-- Resolve `what` — a 1-based index, an exact name, or a unique substring of
+-- a name — to an open buffer; `nil, message` otherwise.
+function iota.buffer.resolve(what)
+  local entries = iota.buffer.list()
+  local n = tonumber(what)
+  if n then
+    local e = entries[n]
+    if e then return e.buffer end
+    return nil, "no buffer " .. tostring(what)
+  end
+  for _, e in ipairs(entries) do
+    if e.name == what then return e.buffer end
+  end
+  local hits = {}
+  for _, e in ipairs(entries) do
+    if e.name:find(what, 1, true) then hits[#hits + 1] = e end
+  end
+  if #hits == 1 then return hits[1].buffer end
+  if #hits == 0 then return nil, "no buffer matches " .. tostring(what) end
+  return nil, "more than one buffer matches " .. tostring(what)
+end
+
+-- The buffer after/before `buf` in editor order, wrapping.
+local function neighbour(buf, step)
+  local all = iota.buffers()
+  if #all == 0 then return nil end
+  for i, b in ipairs(all) do
+    if b:id() == buf:id() then
+      return all[((i - 1 + step) % #all) + 1]
+    end
+  end
+  return all[1]
+end
+
+-- Close `buf` (item 79's `kill-buffer`): every window in every client that
+-- shows it first switches to that window's alternate, else the next open
+-- buffer, else a fresh scratch buffer — a window never shows a dead view.
+-- A modified buffer is refused unless `force`.
+function iota.buffer.kill(ctx, buf, force)
+  if not is_open(buf) then return nil, "buffer already closed" end
+  if buf:is_modified() and not force then
+    return nil, "E89: No write since last change for buffer " .. iota.buffer.name(buf)
+  end
+  local id = buf:id()
+  local fallback
+  local function fallback_for(view)
+    local alt = alternate[view:id()]
+    if is_open(alt) and alt:id() ~= id then return alt end
+    local next_buf = neighbour(buf, 1)
+    if next_buf and next_buf:id() ~= id then return next_buf end
+    if not fallback then fallback = iota.create_buffer("") end
+    return fallback
+  end
+  for client, t in pairs(trees) do
+    local changed = false
+    for _, leaf in ipairs(collect_leaves(t.root)) do
+      if leaf.view:buffer():id() == id then
+        local target = fallback_for(leaf.view)
+        local old = leaf.view
+        local view = iota.open_view(target)
+        view:set_state(old:state())
+        restore_position(view, target)
+        leaf.view = view
+        changed = true
+      end
+    end
+    if changed then
+      iota.window.__emit(client, t.focus.view, layout_windows(t.root, 0, 0, 1, 1, {}))
+    end
+  end
+  if last_pos[id] then
+    pcall(function() last_pos[id]:free() end)
+    last_pos[id] = nil
+  end
+  buf:close()
+  return true
+end
+
+-- ── Commands ────────────────────────────────────────────────────────────────
+
+iota.command.define("buffer", function(ctx)
+  local what = ctx.args and ctx.args[1]
+  if not what then
+    local alt = iota.buffer.alternate_of(ctx)
+    if not alt then iota.message("no alternate buffer"); return end
+    iota.buffer.show(ctx, alt)
+    return
+  end
+  local buf, err = iota.buffer.resolve(what)
+  if not buf then iota.message(err); return end
+  iota.buffer.show(ctx, buf)
+  iota.status(iota.buffer.name(buf))
+end, { desc = "Show a buffer by number or name: buffer <n|name>" })
+
+iota.command.define("buffer-alternate", function(ctx)
+  local alt = iota.buffer.alternate_of(ctx)
+  if not alt then iota.message("E23: No alternate file"); return end
+  iota.buffer.show(ctx, alt)
+  iota.status(iota.buffer.name(alt))
+end, { desc = "Show the buffer this window showed before" })
+
+iota.command.define("buffer-next", function(ctx)
+  local t = tree_for(ctx)
+  local next_buf = neighbour(t.focus.view:buffer(), 1)
+  if next_buf then iota.buffer.show(ctx, next_buf); iota.status(iota.buffer.name(next_buf)) end
+end, { desc = "Show the next buffer" })
+
+iota.command.define("buffer-prev", function(ctx)
+  local t = tree_for(ctx)
+  local prev_buf = neighbour(t.focus.view:buffer(), -1)
+  if prev_buf then iota.buffer.show(ctx, prev_buf); iota.status(iota.buffer.name(prev_buf)) end
+end, { desc = "Show the previous buffer" })
+
+iota.command.define("kill-buffer", function(ctx)
+  local what = ctx.args and ctx.args[1]
+  local buf, err
+  if what == nil or what == "!" then
+    buf = tree_for(ctx).focus.view:buffer()
+  else
+    buf, err = iota.buffer.resolve(what)
+    if not buf then iota.message(err); return end
+  end
+  local force = what == "!" or (ctx.args and ctx.args[2] == "!")
+  local name = iota.buffer.name(buf)
+  local ok, kerr = iota.buffer.kill(ctx, buf, force)
+  if not ok then iota.message(kerr); return end
+  iota.status("closed " .. name)
+end, { desc = "Close a buffer, its windows showing another: kill-buffer [n|name] [!]" })
+
+-- `list-buffers`: one row per buffer in the results window — index, a `+`
+-- for unsaved changes, name; `<cr>` shows that buffer in the window the list
+-- came from.
+iota.command.define("list-buffers", function(ctx)
+  local lines = {}
+  for _, e in ipairs(iota.buffer.list()) do
+    lines[#lines + 1] = string.format("%3d %s %s", e.index, e.modified and "+" or " ", e.name)
+  end
+  local session = iota.project.results_session(ctx, { on_select = function(sctx, s, line)
+    local index = tonumber(line:match("^%s*(%d+)"))
+    local buf = index and iota.buffer.list()[index] and iota.buffer.list()[index].buffer
+    if not buf then iota.message("no buffer on this line"); return end
+    if s.origin_view and iota.window.focus_view(sctx, s.origin_view:id()) then
+      iota.buffer.show(sctx, buf)
+    else
+      iota.buffer.show(sctx, buf)
+    end
+  end })
+  local buf = session.buffer
+  buf:sync()
+  buf:insert(0, table.concat(lines, "\n") .. "\n")
+  session.view:set_selections({ { anchor = 0, head = 0 } })
+  iota.status(#lines .. (#lines == 1 and " buffer" or " buffers"))
+end, { desc = "List the open buffers; <cr> shows one" })

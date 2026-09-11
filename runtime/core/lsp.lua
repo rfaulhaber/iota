@@ -204,11 +204,10 @@ end
 -- screen in splits; the rest stay open and named in the caller's message.
 local SURFACE_CAP = 4
 
--- Put each kept buffer on screen, because nothing else can reach it: a
--- buffer with no view is unreachable — there is no buffer list, and `:e`
--- reloads into the current view rather than switching to an open buffer.
--- Needs a client's window tree, so callers without a real ctx (the
--- completion tail) get the kept buffers and the report but no window.
+-- Put the first few kept buffers on screen; the rest stay reachable
+-- through the buffer switcher (`list-buffers`, item 79). Needs a client's
+-- window tree, so callers without a real ctx (the completion tail) get the
+-- kept buffers and the report but no window.
 -- Error-isolated: the edits are already in the buffers by this point, and a
 -- window that cannot open must not turn a reported failure into a raised one.
 local function surface_kept(ctx, kept)
@@ -311,17 +310,22 @@ end
 local function jump_to_location(ctx, loc, utf16)
   local view, buffer = ctx.view, ctx.buffer
   local cross = buffer:file_path() ~= loc.path
+  local loaded = false
   if cross then
-    local status, err = iota.io.edit(view, loc.path)
-    if not status then
-      iota.message("lsp: " .. err.message)
+    -- Another file: the navigation contract (item 79) switches the window
+    -- to that buffer, opening it if needed; the buffer left behind stays.
+    local dest, status, kind = iota.buffer.open(ctx, loc.path)
+    if not dest then
+      iota.message("lsp: " .. status.message)
       return
     end
+    view, buffer = dest, dest:buffer()
     buffer:sync()
+    loaded = kind == "loaded"
   end
   local offset = iota.lsp.__position_offset(buffer, loc.line - 1, loc.character, utf16)
   view:set_selections({ { anchor = offset, head = offset } })
-  if cross then
+  if loaded then
     iota.hook.run("buffer-open", { view = view, buffer = buffer, path = loc.path })
   end
 end

@@ -541,6 +541,22 @@ impl ServeLoop {
             } else {
                 self.command_owners.get(&pumped.id).copied()
             };
+            // State transitions the resumed segment recorded fire here, in the
+            // same segment (§4.1): only a dispatch drains them otherwise, so a
+            // demoted `edit` that swapped its window would show its mode
+            // change on the next keystroke.
+            {
+                let Self {
+                    runtime,
+                    dispatcher,
+                    input,
+                    ..
+                } = &mut *self;
+                let client = owner.unwrap_or(0);
+                if let Err(err) = input.fire_pending_hooks(runtime.lua(), dispatcher, client) {
+                    log::warn!("state hooks after a resumed segment failed: {err}");
+                }
+            }
             let flags = self.after_segment(owner);
             if flags.shutdown {
                 return true;
@@ -6240,6 +6256,60 @@ mod tests {
                     if text == &format!("opened {path_str}")
             )),
             "the resumed edit's status precedes or accompanies its render",
+        );
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    /// A state change made by a demoted command's *resumed* segment fires its
+    /// hooks in that segment, not the next keystroke's (item 79): under vim,
+    /// typing dirties the scratch buffer so `edit` opens the file in a new
+    /// view; the swap re-enters `insert` on that view when the read resumes,
+    /// and vim's `-- INSERT --` arrives with the resumed render rather than
+    /// after some later key.
+    #[test]
+    fn a_resumed_segments_state_change_fires_its_hooks_in_that_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("other.txt");
+        fs_err::write(&path, "elsewhere").unwrap();
+        let path_str = path.to_str().unwrap();
+
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.enable_vim_bindings().unwrap();
+            srv.run(server)
+        });
+        hello(&client);
+
+        // Into insert (`-- INSERT --` once), type so the scratch is no longer
+        // an untouched buffer `edit` would load in place.
+        client
+            .send(FromClient::Notification(ClientNotification::Key(
+                KeyEvent::new(KeyCode::Escape, Modifiers::NONE),
+            )))
+            .unwrap();
+        client
+            .send(FromClient::Notification(ClientNotification::Key(
+                KeyEvent::new(KeyCode::Char('i'), Modifiers::NONE),
+            )))
+            .unwrap();
+        client.send(text_input("dirty")).unwrap();
+        let _ = collect_until_render_containing(&client, "dirty");
+        let _ = drain_pending(&client);
+
+        client.send(execute_with("edit", &[path_str])).unwrap();
+        let backlog = collect_until_render_containing(&client, "elsewhere");
+        assert!(
+            backlog.iter().any(|message| matches!(
+                message,
+                FromServer::Notification(ServerNotification::StatusUpdate { text })
+                    if text == "-- INSERT --"
+            )),
+            "the swapped view's insert hook fired with the resumed segment: {backlog:?}",
         );
 
         client

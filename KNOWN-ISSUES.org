@@ -26,17 +26,18 @@ Lua tables. The missing piece is the mouse gesture — dragging a window
 separator does nothing. The primitive the gesture would drive exists;
 the TUI drag handler does not.
 
-* TODO A workspace edit that cannot save keeps every buffer, but windows only four
+* DONE A workspace edit that cannot save keeps every buffer, but windows only four
+CLOSED: [2026-09-11 Fri]
 
 When an LSP rename or multi-file code action cannot write some of its
 targets (=docs/lsp.org= L-9), every edited buffer is kept and the echo
-names every failed path with its code — but only the first four get a
-window. The rest are open, edited and unreachable until a buffer
-switcher exists (=iota-project-plan.org= item 79, ahead of Phase 10);
-fixing the cause and re-running the operation is the workaround. The
-same tail run from a completion accept (an auto-import that touches
-another file) has no client id to address a window tree with, so its
-kept buffers are reported but never shown.
+names every failed path with its code; the first four also get a
+window, and every kept buffer is reachable through =list-buffers= /
+=buffer <name>= (vim =:ls=, =:b=; emacs =C-x C-b=, =C-x b=) since the
+buffer switcher landed (plan item 79, 2026-09-11). The same tail run
+from a completion accept has no client id to address a window tree
+with, so its kept buffers get no window — but the list reaches them
+too.
 
 * TODO The buffer-word completion source splits words on ASCII only
 

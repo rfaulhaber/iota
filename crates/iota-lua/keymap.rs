@@ -512,6 +512,16 @@ impl InputRouter {
                 return Ok(());
             }
             for transition in transitions {
+                // A transition recorded by a resumed segment may be drained by
+                // a later dispatch — after the view it names has closed (a
+                // window that switched buffers, then had that buffer killed).
+                // A closed view has no state to enter or leave: skip it.
+                let alive = lua
+                    .app_data_ref::<Editor>()
+                    .is_some_and(|editor| editor.view(transition.view).is_some());
+                if !alive {
+                    continue;
+                }
                 // Mirror the destination mode for the server (P4-24): it relays
                 // `ModeChanged` to every session focused on this view. Recorded
                 // here, where hooks fire, so a chained hook transition emits one
@@ -532,6 +542,21 @@ impl InputRouter {
         }
         log::warn!("state hook drain exceeded {MAX_HOOK_DRAIN} rounds; dropping the remainder");
         Ok(())
+    }
+
+    /// Fire the state hooks a *resumed* segment recorded (§4.1): a demoted
+    /// command that switches state on resume — an `edit` that swaps its
+    /// window's view — queues its transitions like any command, but only a
+    /// dispatch drains them. The server calls this after each resumed segment
+    /// so the hooks and the mode mirror land in that segment, not the next
+    /// keystroke's. `client` is the segment's owner.
+    pub fn fire_pending_hooks(
+        &mut self,
+        lua: &Lua,
+        dispatcher: &mut Dispatcher,
+        client: u64,
+    ) -> mlua::Result<()> {
+        self.fire_state_hooks(lua, dispatcher, client)
     }
 
     /// The earliest armed timeout deadline across all views, if any. The server
@@ -2365,12 +2390,14 @@ pub(crate) mod tests {
         crate::view::notify_view_closed(rt.lua(), v);
 
         key(&mut r, &rt, &mut d, results_view, "<cr>");
-        drive_io(&rt, &mut d).await; // the jump's `iota.io.edit` resumes the load
+        drive_io(&rt, &mut d).await; // the jump's `iota.buffer.open` resumes the load
 
-        // No origin left to focus: the match loads into the results window
-        // itself rather than erroring on the gone view.
-        assert_eq!(view_text(&rt, results_view), "hello cat world");
-        assert_eq!(head(&rt, results_view), 6);
+        // No origin left to focus: the match opens in the results window
+        // itself (its leaf swaps to the file's buffer) rather than erroring
+        // on the gone view.
+        let (_client, landed, _windows) = last_layout(&rt);
+        assert_eq!(view_text(&rt, landed), "hello cat world");
+        assert_eq!(head(&rt, landed), 6);
     }
 
     #[tokio::test]
@@ -5262,15 +5289,26 @@ pub(crate) mod tests {
         .unwrap();
         drive_io(&rt, &mut d).await; // the read effect resumes the new-file open
 
-        assert_eq!(view_text(&rt, v), "");
+        // "stale content" is not an untouched scratch, so the new file opens
+        // in a buffer of its own and the old one stays (item 79's contract).
+        let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
+        let landed = effects
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                ui::UiEffect::Layout { focused, .. } => Some(*focused),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(view_text(&rt, landed), "");
+        assert_eq!(view_text(&rt, v), "stale content");
         let editor = rt.lua().app_data_ref::<Editor>().unwrap();
-        let bid = editor.view(v).unwrap().buffer_id();
+        let bid = editor.view(landed).unwrap().buffer_id();
         assert_eq!(
             editor.buffer(bid).unwrap().file_path().map(|p| p.as_str()),
             Some(path.as_str())
         );
         drop(editor);
-        let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
         let status = effects
             .iter()
             .rev()
@@ -5501,6 +5539,30 @@ pub(crate) mod tests {
         drive_io(rt, d).await;
     }
 
+    /// `reload <path>`: the in-place load, for what a buffer's content change
+    /// does to the modes attached to it (`edit` would open the file beside it
+    /// and leave the old buffer's mode alone).
+    async fn reload(
+        r: &mut InputRouter,
+        rt: &LuaRuntime,
+        d: &mut Dispatcher,
+        v: ViewId,
+        path: &str,
+        text: &str,
+    ) {
+        fs_err::write(path, text).unwrap();
+        r.feed_command(
+            rt.lua(),
+            d,
+            TEST_CLIENT,
+            v,
+            "reload",
+            std::slice::from_ref(&path.to_string()),
+        )
+        .unwrap();
+        drive_io(rt, d).await;
+    }
+
     #[tokio::test]
     async fn opening_a_rust_file_attaches_the_grammar() {
         // The visible Phase 3 payoff: `.rs` → rust mode → tree-sitter attached,
@@ -5540,15 +5602,15 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn switching_file_type_swaps_modes() {
-        // Re-editing into a different type exits the old mode (detaching its
-        // grammar) and enters the new one — the M-4 activation diff.
+        // Reloading a different type in place exits the old mode (detaching
+        // its grammar) and enters the new one — the M-4 activation diff.
         let (rt, mut d, mut r, v) = setup();
         let dir = tempfile::tempdir().unwrap();
         let rs = format!("{}/a.rs", dir.path().display());
         let lua = format!("{}/b.lua", dir.path().display());
         runtime_define(&rt, PROBE_MODE);
         edit(&mut r, &rt, &mut d, v, &rs, "fn f() {}\n").await;
-        edit(&mut r, &rt, &mut d, v, &lua, "print(1)\n").await;
+        reload(&mut r, &rt, &mut d, v, &lua, "print(1)\n").await;
         r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe_mode", &[])
             .unwrap();
         assert_eq!(rt.eval::<String>("LANG").unwrap(), "lua");
@@ -5610,7 +5672,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn mode_enter_and_exit_events_fire() {
         // The typed `mode-enter`/`mode-exit` events bracket a mode's lifetime:
-        // enter on open, exit when a later open no longer matches.
+        // enter on open, exit when an in-place reload no longer matches.
         let (rt, mut d, mut r, v) = setup();
         let dir = tempfile::tempdir().unwrap();
         let rs = format!("{}/a.rs", dir.path().display());
@@ -5624,7 +5686,7 @@ pub(crate) mod tests {
         "#,
         );
         edit(&mut r, &rt, &mut d, v, &rs, "fn f() {}\n").await;
-        edit(&mut r, &rt, &mut d, v, &txt, "plain text\n").await;
+        reload(&mut r, &rt, &mut d, v, &txt, "plain text\n").await;
         assert_eq!(
             rt.eval::<String>("table.concat(EVENTS, ',')").unwrap(),
             "enter:rust,exit:rust"
