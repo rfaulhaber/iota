@@ -664,7 +664,10 @@ fmt, live smoke) and reconciles this doc + the project plan.
   2026-09-10 (=runtime/vim/ex.lua=, KS-5): ranges, flags, group
   references, over a neutral command-line =parse= hook and a
   =first_per_line= spec flag — =docs/keybinding_packages.org= §4.2./
-- *Emacs isearch bindings* — with the emacs package, Phase 10.
+- +*Emacs isearch bindings* — with the emacs package, Phase 10.+ /Landed
+  2026-09-10 (KS-6): =C-s=/=C-r= and the regexp pair, a second =C-s=
+  stepping inside the search, =M-%= over =replace-pending= —
+  =docs/keybinding_packages.org= §5./
 - *Search history persistence* — Phase 11 sessions.
 - *=regex-cursor= / materialized-text cache / windowed scanning* —
   named contingencies, built only on harness evidence.

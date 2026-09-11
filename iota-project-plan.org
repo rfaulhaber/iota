@@ -1963,8 +1963,13 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     a =rest= hook for it; 39 tests. A live report the same evening:
     base's editing keys fell through into vim's modal states (=<bs>=
     erased in normal mode) — every non-insert state now claims them
-    with vim's meaning. Left: macros (KS-9, optional), KS-7's BETA
-    reconcile.
+    with vim's meaning. KS-7 landed 2026-09-10/11 — the parity table
+    (=crates/iota-lua/parity.rs=: fifteen rows under vim, emacs and
+    cua, an =answers= column for emacs's prompting =M-%=), the
+    =test_support= extraction, the doc reconcile, §12 as a checklist;
+    the Breaking audit found nothing. Left: macros (KS-9, optional);
+    then item 79's F1 and F7, and the closing commit that flips the
+    README status quote and the KNOWN-ISSUES title to beta.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:
@@ -2566,7 +2571,8 @@ memory/startup audits, dogfooding fixes. *Release: 1.0.*
   cut: one panel per view, completion wins; two at once is CP-1's named
   wire revisit (a panel id).
 - F3 — which-key pending-prefix candidates on that panel, once =desc=
-  is backfilled (Phase 10) and =walk= can enumerate continuations.
+  is backfilled (landed with Phase 10: core, vim and emacs bindings all
+  carry one) and =walk= can enumerate continuations.
 - F7 — tab stops: a client-local display width (=\t= counts one cell
   in =width.rs=; the GUI has no tab code) and a Lua =expandtab=
   setting; a server-authoritative width shares the settings-on-the-wire

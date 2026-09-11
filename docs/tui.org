@@ -159,7 +159,8 @@ grows the top window.
 - Cursor/scroll capture in saved layouts — views rebuild fresh.
 - Layout persistence to disk: the table is the interface; serialization
   format is user policy.
-- Counts on the vim resize chords (=3 C-w +=); Phase 10 vim-parser work.
+- +Counts on the vim resize chords (=3 C-w +=); Phase 10 vim-parser work.+
+  /Landed 2026-09-10 (KS-5, =docs/keybinding_packages.org= §4.2)./
 - vim's give-space-to-neighbour close semantics (buildable over W1-3).
 
 ** As-built (2026-07-29)

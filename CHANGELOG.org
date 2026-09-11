@@ -13,7 +13,10 @@ isn't listed, it shouldn't have broken, and that's a bug.
 Phase 8 (completion) and Phase 9 (LSP) land: a language server client
 and a completion framework, both built on the existing two-domain
 async model and yield-effect vocabulary — a slow server or a slow
-source never blocks a keystroke.
+source never blocks a keystroke. Phase 10 (keybinding packages)
+follows: explainable keys, the emacs package, the vim package's
+completion, a buffer switcher and jump list, and a parity table that
+runs one scenario set under vim, emacs and cua.
 
 ** LSP
 - Server lifecycle: =iota.lsp.register=/=ensure=, spawn,
@@ -128,6 +131,12 @@ source never blocks a keystroke.
   selection or delete it; pending an operator they are motions or a
   cancel. A UI mode's own binding of one of these keys (a results
   window's =<cr>=) still wins.
+- A parity table (KS-7) runs one set of editing scenarios — delete a
+  word, kill to the end of the line, yank and paste, join, replace a
+  character, upcase a word, open a line, substitute on a line, search
+  and jump back, and more — under vim, emacs and cua, asserting the
+  same text and, where the packages agree by design, the same caret.
+  It is the regression net for every later keymap change.
 
 ** Protocol
 - Wire 1.x → 2.0 (GC-P), breaking: the GU-1 =Style= widening

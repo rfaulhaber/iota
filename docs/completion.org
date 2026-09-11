@@ -184,7 +184,9 @@ sweep (CG1-4/5), candidate paint rides the style registry
   placeholder text, other tab stops collapse to empty. The engine —
   placeholder navigation, mirrored regions, nested stops — is deferred
   with a named trigger: vim/emacs package parity (Phase 10) or real
-  user demand, whichever asks first.
+  user demand, whichever asks first. /Phase 10 closed without asking
+  (2026-09-11, =docs/keybinding_packages.org= §12): user demand is
+  the trigger that remains./
 
   /Rationale:/ A snippet engine is a self-contained subsystem that
   would double the phase; declaring =snippetSupport: false= makes its

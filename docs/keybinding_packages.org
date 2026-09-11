@@ -429,6 +429,13 @@ The table's first rows, one per editing idea both packages express:
 Rows accrete as slices land; each row is also the smoke script's
 vocabulary. Keys are §3 tokens; a row's expected text and caret are
 literal.
+/The file is canonical and this table its vocabulary: at KS-7
+(2026-09-11) it holds fifteen rows — these, the line-start insert
+and whole-line delete added with the table, and the ideas KS-4, KS-5
+and KS-8 brought (replace a character, upcase a word, open a line
+below, substitute on a line, search then jump back; vim's =J=
+column filled in). A =vim_caret= column records where vim's caret
+differs by design (the =<esc>= step-back, a paste, a join)./
 
 * 7. Macros (K-14, designed, built last)
 - Engine: =RouterState= gains an optional per-view /recording/ (a
@@ -586,12 +593,16 @@ painted while active (a render test on the styled spans); =C-x 2 C-x
 o C-x 0=; =M-x save <cr>=; =C-h k C-x C-s= explains itself; the
 neutrality test still passes (the library default stays bare base).
 
-** TODO KS-7 — parity and the BETA reconcile
+** DONE KS-7 — parity and the BETA reconcile
+CLOSED: [2026-09-11 Fri]
 K-13: =test_support= extraction, =parity.rs=, the §6 rows for every
 package; README/ARCHITECTURE/CHANGELOG/KNOWN-ISSUES/search.org/tui.org
 reconciled (the docs-conventions list in §12); the BETA checklist.
 /Proof:/ the table passes under vim, emacs, and cua; CI green on the
-three hosts.
+three hosts. /Landed in two parts: the table (2026-09-10) and the
+reconcile (2026-09-11). The beta assertions themselves — the README
+status quote, the KNOWN-ISSUES title — wait for item 79's F1 and F7,
+which §12 requires, and land as the phase's closing commit./
 
 ** DONE KS-8 — jump list (F2)
 CLOSED: [2026-09-11 Fri]
@@ -626,23 +637,73 @@ KS-8 waits on item 79's navigation contract and is inside the BETA bar
   the selection paint must not move the keystroke p50 for a collapsed
   cursor (the common case adds no span).
 
-* 12. BETA criteria
-Phase 10's release line. All of: KS-1..KS-8 landed (the jump list is
-in; macros, KS-9, are out — K-14); the parity table green on Linux,
-macOS, Windows; item 79's three now-slices landed (they prevent data
-loss and close shipped known issues, and the jump list builds on the
-navigation contract — tracked there, required here); README's feature table shows the emacs package
-and =:s= as ✅ and the status quote reads /beta/; CHANGELOG carries a
-=** Keybinding packages= section and a =** Breaking= subsection if any
-Lua-surface change was non-additive (none is planned — K-3, K-4 and
-K-6 are additive); KNOWN-ISSUES retitled for beta; the doc pointers in
-=docs/search.org= §11/§15, =docs/tui.org= G3-7, =docs/async-loop.org=
-(the vim =C-g= note), =docs/completion.org= (the two Phase 10
-deferrals), =docs/hooks-modes-settings.org= E-4 and =ARCHITECTURE.org=
-updated to point here.
+* 12. BETA criteria [4/8]
+Phase 10's release line. All of:
+- [X] KS-1..KS-8 landed (the jump list is in; macros, KS-9, are out —
+  K-14). /2026-09-11./
+- [ ] The parity table green on Linux, macOS, Windows — the =test-cross=
+  job runs on =main=, so this is the push that carries KS-7.
+- [ ] Item 79's three now-slices landed (they prevent data loss and
+  close shipped known issues, and the jump list builds on the
+  navigation contract — tracked there, required here). /F2 landed
+  2026-09-11; F1 (save-time conflict detection) and F7 (grapheme
+  boundaries as a motion unit) are open./
+- [X] README's feature table shows the emacs package and =:s= as ✅.
+  /2026-09-10; the explainable-keys and switcher/jump-list rows joined
+  them at KS-7./
+- [ ] README's status quote reads /beta/ — the closing commit, after
+  F1 and F7.
+- [X] CHANGELOG carries a =** Keybinding packages= section, and a
+  =** Breaking= subsection if any Lua-surface change was non-additive.
+  /Audited at KS-7: none was. K-3, K-4 and K-6 are additive as
+  planned; so are the =exclusive= state flag (KS-1), the
+  =iota.search.start= options (KS-3), the command-line =parse= hook and
+  the =first_per_line= spec flag (KS-5), and the operator =rest= hook
+  (KS-4). The =edit= /command/ now switches buffers (item 79) while the
+  =iota.io.edit= function stays the in-place load; the CHANGELOG's
+  Navigation section states the change./
+- [ ] KNOWN-ISSUES retitled for beta — the closing commit.
+- [X] The doc pointers updated to point here: =docs/search.org= §11/§15,
+  =docs/tui.org= G3-7 and the W-1 open list, =docs/async-loop.org= (the
+  vim =C-g= note), =docs/completion.org= (the two Phase 10 deferrals),
+  =docs/hooks-modes-settings.org= E-4, =ARCHITECTURE.org= (the status
+  line and the doc map). /2026-09-11./
 
 * 13. As-built notes
 /(Filled per slice.)/
+
+*KS-7 (table 2026-09-10, reconcile 2026-09-11).* Part one landed the
+table as K-13 designed — ten rows, three tests (=parity_vim=,
+=parity_emacs=, =parity_cua=), a =None= column a stated non-goal —
+over =keymap.rs='s test helpers made =pub(crate)= rather than a module
+of their own. Part two: the =test_support= extraction (thirteen
+helpers — =setup=/=setup_cua=/=setup_emacs=, =key=, =cmd=, =set_state=,
+=view_text=, =undo=, =caret_line=, =client_requests=, =ui_effects=,
+=decline_clipboard=, =TEST_CLIENT= — into
+=crates/iota-lua/test_support.rs=; =keymap.rs='s tests glob-import it,
+=buffers.rs= and =parity.rs= import by name; nothing private had to
+move); five rows for the surface KS-4, KS-5 and KS-8 added (replace a
+character, upcase a word, open a line below, substitute every match on
+the line, search then jump back) and vim's =J= column filled — fifteen
+rows. Two findings. Emacs's =M-%= prompts for the pattern and the
+replacement through client requests, not typed keys, and the per-key
+settle step (=decline_clipboard=) silently dropped a parked prompt:
+rows carry an =answers= column now and =settle= answers prompts from
+it, looping while a resolution parks another request (the second
+prompt is raised only once the first is answered) — a prompt with no
+answer left fails the row. And three more caret rules recorded as
+=vim_caret= differences: vim's =:s= rests on the substituted line's
+first non-blank where emacs's query-replace ends after the last
+replacement; =J= lands on the joining space where emacs and cua sit
+after it; =gUiw= rests at the region start where =M-u= ends after the
+word. Then the reconcile: §12 as a checklist (four of eight boxes —
+open are item 79's F1/F7, the three-host CI run this push triggers,
+and the closing commit's two beta assertions); the stale pointers
+(=docs/search.org= §15's isearch line, =docs/tui.org='s W-1 open list,
+=docs/completion.org='s snippet trigger, =ARCHITECTURE.org='s status
+line and doc map); README rows for explainable keys and the
+switcher/jump list; CHANGELOG's Unreleased intro names the phase. The
+Breaking audit found nothing (§12).
 
 *KS-1 (2026-09-10).* As designed, with three additions the code asked
 for:

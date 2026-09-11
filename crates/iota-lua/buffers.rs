@@ -9,8 +9,8 @@ use iota_core::view::ViewId;
 use std::time::Duration;
 
 use crate::command::Dispatcher;
-use crate::keymap::tests::{TEST_CLIENT, cmd, key, set_state, setup, setup_emacs, view_text};
 use crate::runtime::LuaRuntime;
+use crate::test_support::{TEST_CLIENT, cmd, key, set_state, setup, setup_emacs, view_text};
 use crate::ui;
 
 /// Pump the dispatcher until every parked command (a read, a prompt) has

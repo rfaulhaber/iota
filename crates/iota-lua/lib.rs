@@ -26,6 +26,9 @@ pub mod state;
 pub(crate) mod syntax;
 pub mod syntax_jobs;
 pub mod task;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+pub(crate) mod test_support;
 pub mod ui;
 pub mod view;
 pub mod word_jobs;

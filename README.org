@@ -60,6 +60,8 @@ Wire protocol: 2.1 (frozen discipline, see CHANGELOG) · Release stage: alpha
 | Completion (buffer-word, path, command, LSP sources) | ✅             |
 | emacs keymap package                                 | ✅             |
 | =:s= in the vim package                              | ✅             |
+| Explainable keys (=describe-key=, command browsers)  | ✅             |
+| Buffer switcher and jump list                        | ✅             |
 | Mouse-drag window resize                             | ❌ known issue |
 
 * Install
