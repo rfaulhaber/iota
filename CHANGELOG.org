@@ -310,7 +310,11 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
 - A new core module, =iota.text= (=runtime/core/text.lua=): the word
   scanner every package shares — =is_space=, =class=,
   =next_word_start=, =next_word_end=, =prev_word_start=, =word_at=,
-  =first_non_blank=.
+  =first_non_blank=. The start scanners take =opts.stop_at_empty_line=
+  (vim's "an empty line is a word"; off by default).
+- =iota.search.start= takes =opts.skip_current=: a forward search never
+  lands on a match that starts at the caret (vim's =/= passes it;
+  emacs's isearch and cua's Find keep the inclusive default).
 - A motion may return a third value, the string ="linewise"=;
   =iota.op.region_motion= then covers whole lines. Motions returning
   anything else as a third value are unaffected.

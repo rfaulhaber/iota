@@ -172,7 +172,11 @@ end
 
 -- The current match: nearest in the session's direction from where the
 -- search *began* — typing extends the pattern but never re-anchors, so a
--- growing pattern refines the same landing spot (vim incsearch's rule).
+-- growing pattern refines the same landing spot (vim incsearch's rule). A
+-- forward session started with `skip_current` steps past a match that
+-- begins exactly at the anchor (vim's `/`, which never lands on the match
+-- under the cursor); emacs's isearch and cua's Find keep the inclusive
+-- default.
 local function pick_current(session)
   local matches, from = session.matches, session.anchor
   if #matches == 0 then return nil end
@@ -183,7 +187,7 @@ local function pick_current(session)
     return #matches
   end
   for i, m in ipairs(matches) do
-    if m.from >= from then return i end
+    if m.from > from or (m.from == from and not session.skip_current) then return i end
   end
   return 1
 end
@@ -398,6 +402,8 @@ iota.state.define("search", {
 --   select    = land with the match selected (default true; vim passes
 --               false for a bare caret at the match start)
 --   prefix    = prompt prefix (defaults to "/" forward, "?" backward)
+--   skip_current = a forward search never lands on a match starting at
+--               the caret (vim's `/`; default false)
 --   regex / case_insensitive / whole_word = initial toggle values
 function iota.search.start(ctx, opts)
   opts = opts or {}
@@ -414,6 +420,7 @@ function iota.search.start(ctx, opts)
     direction = direction,
     live = opts.live ~= false,
     select = opts.select ~= false,
+    skip_current = opts.skip_current == true,
     prefix = opts.prefix or (direction == "backward" and "?" or "/"),
     resting = ctx.view:state(),
     origin = cursors,

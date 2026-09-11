@@ -526,8 +526,9 @@ K-8 in =runtime/core/text.lua= and its adoption by vim and cua; the
 motion and text-object gaps of §4; the counted half-page rule.
 /Proof:/ =w= over =foo.bar= stops at =.=; =W= does not; =iw= on
 punctuation; =ci(= inside nested parens; =dap=; =%= on the three
-bracket kinds and quotes; =gg=/=G= with counts; =H/M/L= against the
-viewport; cua =C-<right>= unchanged in behaviour after the swap.
+bracket kinds (vim's =%= matches no quotes); =gg=/=G= with counts;
+=H/M/L= against the viewport; cua =C-<right>= unchanged in behaviour
+after the swap.
 
 ** TODO KS-4 — vim edits
 The operator and single-key gaps of §4, visual-line, =gv=/=gi=,
@@ -805,8 +806,8 @@ The scanner (=runtime/core/text.lua=) is pure over buffer offsets:
 0x80 are word characters for now), =next_word_start= (an empty line is
 a stop, a whitespace-only line is not), =next_word_end= (inclusive),
 =prev_word_start=, =word_at=, and =first_non_blank= lifted out of vim.
-cua's =C-<left>=/=C-<right>= run through it in =WORD= mode, byte-for-byte
-the old behaviour; its G2-7 duplicate is gone. Quotes follow vim's
+cua's =C-<left>=/=C-<right>= run through it in =WORD= mode; its G2-7
+duplicate is gone. Quotes follow vim's
 current-line rule (inside a span → that span, else the next span on the
 line; =\"= escapes); =a"= takes trailing then leading whitespace.
 =ip=/=ap= are linewise; =ap= adds the following blank run, else the
@@ -814,6 +815,60 @@ preceding one. =%= scans the line for the first bracket and counts
 nesting across the buffer, strings not special. 29 tests
 (=vim_w_stops_at_punctuation_then_the_next_word= … =vim_dot_repeats_d_capital_w=),
 583 green in =iota-lua=.
+
+*KS-3 verification and fix-up (2026-09-11).* One opus pass over the
+slice (a Lua harness replicating the buffer's boundary semantics, every
+finding reproduced) refuted it on six points, all fixed the next
+morning with a test each:
+
+- =word_at= at the buffer end read =len - 1=, inside a multibyte
+  scalar — =iw=/=aw=/=viw= raised =NotCharBoundary= after =w= parked
+  the caret at the end of =wörö=. It reads the last character's start.
+- =match_backward= started one level deep for a closer at the caret,
+  though its scan begins one boundary before the caret and never
+  counts that closer: =%= from a closer, =ci(= on a closer, and every
+  pair object with the caret on a closer were one level off. The
+  depth starts at zero; the parameter is gone.
+- =vertical_n=, =viewport_motion= and =goto_line_motion= clamped to
+  the rope's phantom line after a trailing newline, so =L= on a short
+  buffer parked the caret past the text and =dL= ate the newline that
+  kept the text's shape. All three clamp to =iota.vim.last_line=.
+- =3dG= deleted to the end of the buffer: =G_motion= saw only
+  =ctx.count=, and a count typed before the operator belongs to the
+  pending operator. It reads both; =iota.op.complete= composes them.
+- =dj= on the last line and =dk= on the first deleted a line vim
+  keeps; a vertical motion that cannot move at all now aborts the
+  operator (a partial count still goes as far as it can).
+- =dap= on the last paragraph counted the phantom line as a blank run
+  and left one blank line behind; the paragraph scans are bounded by
+  =iota.vim.last_line=, and =ap= on a blank run adds the paragraph
+  after it (vim), which the first version had stated as a
+  simplification.
+
+Taken from the should-fix list as well: =aw= no longer treats the
+newline as trailing space (=daw= on a line's last word kept joining
+the next line) and, on whitespace, takes the run plus the word after
+it; =}=/={= treat consecutive blank lines as one boundary (vim's
+=did_skip=: leave the blank run, cross the paragraph, land on the
+blank after it, or the last line's end); =3di(= with two levels
+selects nothing instead of clamping; =*= runs vim's identifier pass on
+the current line (=*= on =.= in =foo.bar= searches =bar=, starting
+from the word so the occurrence under the caret is stepped past) and
+reports E348 when the line has nothing. Refuted claim withdrawn: cua's
+word hop had /not/ stayed byte-identical — the empty-line stop is
+vim's =w= rule and had leaked through the shared scanner, so it is now
+an option (=opts.stop_at_empty_line=) that only vim's =w=/=W=/=b=/=B=
+pass; =e= never stops there, and cua's hop over =one\n\ntwo= lands on
+=two= again. From the parity findings: vim's =/= passes a new
+=skip_current= option to =iota.search.start= so a search never lands
+on the match under the caret (the two search tests that had pinned the
+opposite carry the new expectation). Eleven tests
+(=vim_iw_at_the_end_of_a_multibyte_buffer_does_not_raise= …
+=cua_ctrl_right_does_not_stop_on_an_empty_line=); the fixture gaps the
+verifier named (no trailing newline, no closer-side =%=, no short-buffer
+=L=, no edge =dj=) are each covered. Left as named gaps: =w=/=e= park
+the caret at the buffer end (a position vim's normal mode never
+allows; pre-existing), and =iw= on the newline between two lines.
 
 *KS-2 (2026-09-10).* As designed. =iota.completion.accept= fires
 =completion-accepted= ={ view, replaced, text }= right after

@@ -1920,13 +1920,15 @@ pub(crate) mod tests {
         for token in ["/", "c", "a", "t", "<cr>"] {
             key(&mut r, &rt, &mut d, v, token);
         }
-        assert_eq!(primary_span(&rt, v), (0, 0));
-        key(&mut r, &rt, &mut d, v, "n");
+        // vim's `/` never lands on the match under the caret (KS-3 fix-up):
+        // the first `cat` is stepped past to the second.
         assert_eq!(primary_span(&rt, v), (8, 8));
         key(&mut r, &rt, &mut d, v, "n"); // past the last match → wraps
         assert_eq!(primary_span(&rt, v), (0, 0));
-        key(&mut r, &rt, &mut d, v, "N"); // reverse wraps back
+        key(&mut r, &rt, &mut d, v, "n");
         assert_eq!(primary_span(&rt, v), (8, 8));
+        key(&mut r, &rt, &mut d, v, "N"); // reverse
+        assert_eq!(primary_span(&rt, v), (0, 0));
     }
 
     #[tokio::test]
@@ -2045,7 +2047,9 @@ pub(crate) mod tests {
         // the "cat" scan's — survives the generation gate and lands.
         drain_until_scan_installs(&rt).await;
         assert_eq!(overlay_span_count(&rt, v), 3, "both matches painted");
-        assert_eq!(last_status(&rt).as_deref(), Some("/cat  1/2"));
+        // The current match is the second: vim's `/` steps past the one
+        // under the caret once the whole buffer's matches are known.
+        assert_eq!(last_status(&rt).as_deref(), Some("/cat  2/2"));
         assert!(crate::search_jobs::install_next(rt.lua()).is_none());
     }
 
@@ -8420,5 +8424,261 @@ pub(crate) mod tests {
             7,
             "landed on the second match, selected to its end"
         );
+    }
+
+    // ── KS-3 fix-up: the verification findings (docs/keybinding_packages.org §13) ──
+
+    /// Text with a trailing newline: the caret parked at the buffer end by
+    /// `w` reads the last multibyte character, not a split scalar.
+    #[tokio::test]
+    async fn vim_iw_at_the_end_of_a_multibyte_buffer_does_not_raise() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "wörö")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "w");
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "i");
+        key(&mut r, &rt, &mut d, v, "w");
+        assert_eq!(view_text(&rt, v), "");
+    }
+
+    /// `%` from a closer jumps back to its opener; `ci(` with the caret on
+    /// the closer changes that pair; on the inner closer of nested pairs the
+    /// inner pair is the one.
+    #[tokio::test]
+    async fn vim_percent_and_pairs_from_a_closer() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "f(abc)g")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        rt.exec("iota.command.define(\"probe\", function(ctx) ctx.view:set_selections({ { anchor = 5, head = 5 } }) end)").unwrap();
+        cmd(&mut r, &rt, &mut d, v, "probe", &[]);
+        key(&mut r, &rt, &mut d, v, "%");
+        assert_eq!(caret_offset(&rt, v), 1);
+        cmd(&mut r, &rt, &mut d, v, "probe", &[]);
+        key(&mut r, &rt, &mut d, v, "c");
+        key(&mut r, &rt, &mut d, v, "i");
+        key(&mut r, &rt, &mut d, v, "(");
+        assert_eq!(view_text(&rt, v), "f()g");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "insert");
+
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "((a))")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        rt.exec("iota.command.define(\"probe\", function(ctx) ctx.view:set_selections({ { anchor = 3, head = 3 } }) end)").unwrap();
+        cmd(&mut r, &rt, &mut d, v, "probe", &[]);
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "i");
+        key(&mut r, &rt, &mut d, v, "(");
+        assert_eq!(view_text(&rt, v), "(())");
+    }
+
+    /// A level past the outermost pair selects nothing.
+    #[tokio::test]
+    async fn vim_3di_paren_with_two_levels_does_nothing() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "((a))")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        rt.exec("iota.command.define(\"probe\", function(ctx) ctx.view:set_selections({ { anchor = 2, head = 2 } }) end)").unwrap();
+        cmd(&mut r, &rt, &mut d, v, "probe", &[]);
+        key(&mut r, &rt, &mut d, v, "3");
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "i");
+        key(&mut r, &rt, &mut d, v, "(");
+        assert_eq!(view_text(&rt, v), "((a))");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+    }
+
+    /// With a trailing newline, `L`, `99G` and `dL` stop on the last line
+    /// that holds text — never the rope's empty line after the newline.
+    #[tokio::test]
+    async fn vim_screen_and_goto_motions_stop_on_the_last_text_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "l1\nl2\nl3\nl4\nl5\n")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "L");
+        assert_eq!(caret_line(&rt, v), 4);
+        key(&mut r, &rt, &mut d, v, "9");
+        key(&mut r, &rt, &mut d, v, "9");
+        key(&mut r, &rt, &mut d, v, "G");
+        assert_eq!(caret_line(&rt, v), 4);
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "j");
+        key(&mut r, &rt, &mut d, v, "j");
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "L");
+        assert_eq!(view_text(&rt, v), "l1\nl2\n");
+    }
+
+    /// `3dG` composes the operator's count: it deletes to line 3, like `d3G`.
+    #[tokio::test]
+    async fn vim_3dg_deletes_to_line_three() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "l1\nl2\nl3\nl4\nl5\n")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "3");
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "G");
+        assert_eq!(view_text(&rt, v), "l4\nl5\n");
+    }
+
+    /// `dj` on the last line and `dk` on the first cannot move, so the
+    /// operator aborts and nothing is deleted.
+    #[tokio::test]
+    async fn vim_dj_and_dk_at_the_buffer_edges_delete_nothing() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "l1\nl2\nl3\n")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "G");
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "j");
+        assert_eq!(view_text(&rt, v), "l1\nl2\nl3\n");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "k");
+        assert_eq!(view_text(&rt, v), "l1\nl2\nl3\n");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+    }
+
+    /// `dap` on the last paragraph takes the blank lines before it (there
+    /// are none after), leaving the earlier text and its newline intact.
+    #[tokio::test]
+    async fn vim_dap_on_the_last_paragraph_takes_the_blank_lines_before_it() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(
+            rt.lua(),
+            &mut d,
+            TEST_CLIENT,
+            v,
+            "a1\na2\n\nb1\nb2\n\n\nc1\n",
+        )
+        .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "G");
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "a");
+        key(&mut r, &rt, &mut d, v, "p");
+        assert_eq!(view_text(&rt, v), "a1\na2\n\nb1\nb2\n");
+    }
+
+    /// `daw` on a line's last word keeps the newline; `daw` on whitespace
+    /// takes the run and the word after it.
+    #[tokio::test]
+    async fn vim_aw_keeps_newlines_and_takes_the_word_after_whitespace() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo bar\nbaz")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        rt.exec("iota.command.define(\"probe\", function(ctx) ctx.view:set_selections({ { anchor = 4, head = 4 } }) end)").unwrap();
+        cmd(&mut r, &rt, &mut d, v, "probe", &[]);
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "a");
+        key(&mut r, &rt, &mut d, v, "w");
+        assert_eq!(view_text(&rt, v), "foo\nbaz");
+
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo   bar")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        rt.exec("iota.command.define(\"probe\", function(ctx) ctx.view:set_selections({ { anchor = 4, head = 4 } }) end)").unwrap();
+        cmd(&mut r, &rt, &mut d, v, "probe", &[]);
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "a");
+        key(&mut r, &rt, &mut d, v, "w");
+        assert_eq!(view_text(&rt, v), "foo");
+    }
+
+    /// Consecutive blank lines are one paragraph boundary: `}` from a blank
+    /// crosses the paragraph after it, `{` from inside lands on the blank
+    /// before it; `w`/`b` stop on an empty line, `e` does not.
+    #[tokio::test]
+    async fn vim_paragraph_motions_skip_blank_runs_and_word_motions_stop_on_empty_lines() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "a\n\n\nb\n")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        rt.exec("iota.command.define(\"probe\", function(ctx) ctx.view:set_selections({ { anchor = 2, head = 2 } }) end)").unwrap();
+        cmd(&mut r, &rt, &mut d, v, "probe", &[]);
+        key(&mut r, &rt, &mut d, v, "}");
+        assert_eq!(
+            caret_offset(&rt, v),
+            5,
+            "the end of `b`, the last paragraph"
+        );
+        key(&mut r, &rt, &mut d, v, "{");
+        assert_eq!(caret_offset(&rt, v), 3, "the blank line right before `b`");
+        key(&mut r, &rt, &mut d, v, "{");
+        assert_eq!(caret_offset(&rt, v), 0);
+        key(&mut r, &rt, &mut d, v, "w");
+        assert_eq!(caret_offset(&rt, v), 2, "`w` stops on the first empty line");
+        key(&mut r, &rt, &mut d, v, "G");
+        key(&mut r, &rt, &mut d, v, "b");
+        assert_eq!(
+            caret_offset(&rt, v),
+            3,
+            "`b` stops on the empty line before `b`"
+        );
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "e");
+        assert_eq!(
+            caret_offset(&rt, v),
+            4,
+            "`e` crosses the blank run to the end of `b`"
+        );
+    }
+
+    /// `*` with the caret on punctuation searches the next identifier on the
+    /// line; `/` never lands on the match under the caret.
+    #[tokio::test]
+    async fn vim_star_on_punctuation_and_slash_skip_the_text_under_the_caret() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo.bar baz foo.bar")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        rt.exec("iota.command.define(\"probe\", function(ctx) ctx.view:set_selections({ { anchor = 3, head = 3 } }) end)").unwrap();
+        cmd(&mut r, &rt, &mut d, v, "probe", &[]);
+        key(&mut r, &rt, &mut d, v, "*");
+        assert_eq!(
+            caret_offset(&rt, v),
+            16,
+            "`bar` after the dot, found again at 16"
+        );
+        key(&mut r, &rt, &mut d, v, "0");
+        for token in ["/", "f", "o", "o"] {
+            key(&mut r, &rt, &mut d, v, token);
+        }
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<cr>", None)
+            .unwrap();
+        assert_eq!(
+            caret_offset(&rt, v),
+            12,
+            "the next `foo`, not the one under the caret"
+        );
+    }
+
+    /// cua's word hop keeps its own rule: no stop on an empty line.
+    #[tokio::test]
+    async fn cua_ctrl_right_does_not_stop_on_an_empty_line() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "one\n\ntwo three")
+            .unwrap();
+        key(&mut r, &rt, &mut d, v, "C-<home>");
+        key(&mut r, &rt, &mut d, v, "C-<right>");
+        assert_eq!(caret_offset(&rt, v), 5);
     }
 }

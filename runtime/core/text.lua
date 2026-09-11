@@ -44,12 +44,14 @@ local function empty_line_at(buf, pos)
   return buf:line_content_len(line) == 0 and pos == buf:line_to_byte(line)
 end
 
--- vim `w`/`W`: on a non-space run, skip to its end; then skip whitespace,
--- stopping at the first non-space character or the start of an empty line —
--- whichever comes first (vim visits every empty line as a stop).
-function iota.text.next_word_start(buf, pos, mode)
+-- The next word start: on a non-space run, skip to its end; then skip
+-- whitespace to the first non-space character. `opts.stop_at_empty_line`
+-- makes the start of an empty line a stop as well — vim's `w`/`W` rule
+-- ("an empty line is also a word"); a modeless word hop leaves it off.
+function iota.text.next_word_start(buf, pos, mode, opts)
   local len = buf:len_bytes()
   if len == 0 or pos >= len then return len end
+  local stop_empty = opts and opts.stop_at_empty_line
   local cls = class_at(buf, pos, mode)
   if cls ~= "space" then
     repeat
@@ -60,7 +62,8 @@ function iota.text.next_word_start(buf, pos, mode)
   else
     pos = buf:next_boundary(pos) or len
   end
-  while pos < len and not empty_line_at(buf, pos) and iota.text.is_space(buf:char_at(pos)) do
+  while pos < len and iota.text.is_space(buf:char_at(pos)) do
+    if stop_empty and empty_line_at(buf, pos) then break end
     pos = buf:next_boundary(pos) or len
   end
   return pos
@@ -85,14 +88,18 @@ function iota.text.next_word_end(buf, pos, mode)
   return pos
 end
 
--- vim `b`/`B`: step back at least one boundary, skip whitespace backward,
--- then land on the start of the run reached.
-function iota.text.prev_word_start(buf, pos, mode)
+-- The previous word start: step back at least one boundary, skip whitespace
+-- backward, then land on the start of the run reached. With
+-- `opts.stop_at_empty_line` the start of an empty line is a stop (vim's `b`).
+function iota.text.prev_word_start(buf, pos, mode, opts)
   if buf:len_bytes() == 0 then return 0 end
+  local stop_empty = opts and opts.stop_at_empty_line
   pos = buf:prev_boundary(pos) or 0
   while pos > 0 and iota.text.is_space(buf:char_at(pos)) do
+    if stop_empty and empty_line_at(buf, pos) then return pos end
     pos = buf:prev_boundary(pos) or 0
   end
+  if stop_empty and empty_line_at(buf, pos) then return pos end
   local cls = class_at(buf, pos, mode)
   while pos > 0 do
     local pb = buf:prev_boundary(pos) or 0
@@ -107,7 +114,9 @@ end
 function iota.text.word_at(buf, pos, mode)
   local len = buf:len_bytes()
   if len == 0 then return 0, 0 end
-  if pos >= len then pos = len - 1 end
+  -- A caret at the end of the buffer reads the last character — its start
+  -- boundary, never `len - 1`, which splits a multibyte scalar.
+  if pos >= len then pos = buf:prev_boundary(len) or 0 end
   local cls = class_at(buf, pos, mode)
   local from = pos
   while from > 0 do

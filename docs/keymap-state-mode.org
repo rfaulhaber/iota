@@ -572,6 +572,22 @@ longer a framework question — §9.6 resolves argument-taking motions by making
 motion a /closure/ that captures its argument, so =d`a= is expressible as a
 motion closure over =mark:position()=; it is simply unbound in v1.
 
+*Addendum (2026-09-10, Phase 10 KS-8 — the position ring).* A jump list
+is a second user-facing use of the mark store, with one lifetime rule the
+named marks already have: a mark dies with its buffer. The neutral ring
+(=docs/keybinding_packages.org= §8) is *per view* — a view's history of where
+it has been — holding entries ={ buffer_id, mark }= with a cap (100, the
+history rings' default); =push= records the current caret as a mark before a
+jump (the context-mark rule above, generalized), =back=/=forward= walk the
+ring, and an entry whose buffer has closed (its mark freed by the buffer's
+own teardown) is dropped when the walk reaches it rather than eagerly, so
+closing a buffer never scans every view's ring. Within one buffer the ring
+is complete today; a jump /across/ buffers needs a view that switches
+buffers rather than reloading in place — item 79's navigation contract —
+which is why the slice waits on it. vim's =C-o=/=C-i= and emacs's mark ring
+(=C-u C-SPC=) are policy over =push=/=back=/=forward=; the named marks and
+the context mark stay as they are.
+
 ** 9.6 Find-char motions (Slice D-7 design)
 vim's =f{c}= / =t{c}= / =F{c}= / =T{c}= — search the current line for a literal
 char, landing on it (=f=/=F=) or just short of it (=t=/=T=), forward (=f=/=t=)

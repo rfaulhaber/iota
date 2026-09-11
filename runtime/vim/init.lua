@@ -35,18 +35,22 @@ end)
 -- Word motions (K-8): `w`/`b`/`e` are the three-class scanner ("word");
 -- `W`/`B`/`E` are the two-class one ("WORD"), moved into runtime/core/text.lua
 -- so vim and cua share one implementation. `e`/`E` are inclusive.
-local function word_motion(scan, mode, inclusive)
+-- vim's `w`/`W`/`b`/`B` stop on an empty line ("an empty line is also a
+-- word"); `e`/`E` do not. The scanner leaves that to the caller, so a
+-- modeless package's word hop is not vim's.
+local WORD_OPTS = { stop_at_empty_line = true }
+local function word_motion(scan, mode, inclusive, opts)
   return function(buf, head, count)
     local pos = head
-    for _ = 1, count do pos = scan(buf, pos, mode) end
+    for _ = 1, count do pos = scan(buf, pos, mode, opts) end
     return pos, inclusive
   end
 end
-iota.motion.define("w", word_motion(iota.text.next_word_start, "word", false))
-iota.motion.define("b", word_motion(iota.text.prev_word_start, "word", false))
+iota.motion.define("w", word_motion(iota.text.next_word_start, "word", false, WORD_OPTS))
+iota.motion.define("b", word_motion(iota.text.prev_word_start, "word", false, WORD_OPTS))
 iota.motion.define("e", word_motion(iota.text.next_word_end, "word", true))
-iota.motion.define("W", word_motion(iota.text.next_word_start, "WORD", false))
-iota.motion.define("B", word_motion(iota.text.prev_word_start, "WORD", false))
+iota.motion.define("W", word_motion(iota.text.next_word_start, "WORD", false, WORD_OPTS))
+iota.motion.define("B", word_motion(iota.text.prev_word_start, "WORD", false, WORD_OPTS))
 iota.motion.define("E", word_motion(iota.text.next_word_end, "WORD", true))
 
 -- `gg`/`G`: absolute line `count` (1-based, clamped), first non-blank,
@@ -57,7 +61,7 @@ iota.motion.define("E", word_motion(iota.text.next_word_end, "WORD", true))
 -- below), since by the time a count reaches a motion function it has already
 -- been defaulted to 1 and "no count" is indistinguishable from "count 1".
 local function goto_line_motion(buf, _head, count)
-  local last = buf:len_lines() - 1
+  local last = iota.vim.last_line(buf)
   local line = math.min(math.max(count - 1, 0), last)
   return iota.text.first_non_blank(buf, line), false, "linewise"
 end
@@ -79,31 +83,46 @@ local function last_line_motion(buf, _head, _count)
 end
 
 -- Resolve `G`'s bare/counted split at bind time, where the raw `ctx.count`
--- (still `nil` when absent) is available.
-local function G_motion(ctx) return ctx.count and "G" or last_line_motion end
+-- (still `nil` when absent) is available. A count typed before the operator
+-- (`3dG`) has already been taken by it, so the pending operator's count
+-- counts too; `iota.op.complete` composes the two for the motion.
+local function G_motion(ctx)
+  local pending = iota.op.__pending[ctx.view:id()]
+  local counted = ctx.count or (pending and pending.count)
+  return counted and "G" or last_line_motion
+end
 
 -- `{`/`}`: to the next/previous EMPTY line (content length 0 — a
 -- whitespace-only line is not a boundary, vim's rule) or the buffer
 -- start/end; exclusive; a count repeats the step.
 local function is_empty_line(buf, line) return buf:line_content_len(line) == 0 end
+-- A paragraph boundary is the empty line *after a paragraph*: leaving a
+-- blank run first, then the paragraph it leads to, so consecutive blank
+-- lines are one boundary (vim's `did_skip`). With no blank line after the
+-- last paragraph, `}` lands at the end of its last line; `{` at the buffer
+-- start. The rope's empty line after a trailing newline is not a line.
 iota.motion.define("}", function(buf, head, count)
-  local pos, last = head, buf:len_lines() - 1
+  local pos, last = head, iota.vim.last_line(buf)
   for _ = 1, count do
-    if pos >= buf:len_bytes() then break end
-    local line = buf:byte_to_line(pos)
-    local l = math.min(line + 1, last)
-    while l < last and not is_empty_line(buf, l) do l = l + 1 end
-    pos = is_empty_line(buf, l) and buf:line_to_byte(l) or buf:len_bytes()
+    local l = buf:byte_to_line(pos)
+    if l > last then break end
+    while l <= last and is_empty_line(buf, l) do l = l + 1 end
+    while l <= last and not is_empty_line(buf, l) do l = l + 1 end
+    if l > last then
+      pos = buf:line_to_byte(last) + buf:line_content_len(last)
+    else
+      pos = buf:line_to_byte(l)
+    end
   end
   return pos, false
 end)
 iota.motion.define("{", function(buf, head, count)
   local pos = head
   for _ = 1, count do
-    local line = buf:byte_to_line(pos)
-    local l = line - 1
+    local l = math.min(buf:byte_to_line(pos), iota.vim.last_line(buf))
+    while l > 0 and is_empty_line(buf, l) do l = l - 1 end
     while l > 0 and not is_empty_line(buf, l) do l = l - 1 end
-    pos = buf:line_to_byte(math.max(l, 0))
+    pos = buf:line_to_byte(l)
   end
   return pos, false
 end)
@@ -156,10 +175,12 @@ local function match_forward(buf, from, open, close)
   return nil
 end
 
--- `start_depth` is 1 when `pos` is itself a closer needing its own match, 0
--- when scanning outward from ordinary content that is not a delimiter.
-local function match_backward(buf, pos, open, close, start_depth)
-  local depth, p = start_depth, pos
+-- The scan starts one boundary *before* `pos`, so a closer sitting at `pos`
+-- is never counted: whether `pos` is that closer or ordinary content inside
+-- the pair, the first unmatched opener met going back is the one wanted,
+-- and the depth starts at zero in both cases.
+local function match_backward(buf, pos, open, close)
+  local depth, p = 0, pos
   while p > 0 do
     p = buf:prev_boundary(p) or 0
     local c = buf:char_at(p)
@@ -186,27 +207,37 @@ iota.motion.define("%", function(buf, head, _count)
   end
   if not ch then return head, false end
   local target = BRACKET_OPEN[ch] and match_forward(buf, pos, ch, BRACKET_OPEN[ch])
-    or match_backward(buf, pos, BRACKET_CLOSE[ch], ch, 1)
+    or match_backward(buf, pos, BRACKET_CLOSE[ch], ch)
   if not target then return head, false end
   return target, true
 end)
 
 -- ── Text objects: function(buf, head) -> { from, to } ───────────────────────
 
--- `iw`/`iW`: the run under the caret (K-8's word/WORD classes). `aw`/`aW` add
--- trailing space, or — with none — leading space instead.
+-- `iw`/`iW`: the run under the caret (K-8's word/WORD classes). `aw`/`aW`
+-- add the trailing blanks on the line — never the newline, so `daw` on a
+-- line's last word does not join the next line — or, with none, the leading
+-- blanks; on whitespace the object is that run plus the word after it (vim).
+local function blank(c) return c == " " or c == "\t" end
 local function around_word(buf, head, mode)
   local from, to = iota.text.word_at(buf, head, mode)
   local len = buf:len_bytes()
+  if from < to and iota.text.class(buf:char_at(from), mode) == "space" then
+    if to < len and not iota.text.is_space(buf:char_at(to)) then
+      local _, word_to = iota.text.word_at(buf, to, mode)
+      return { from = from, to = word_to }
+    end
+    return { from = from, to = to }
+  end
   local added = false
-  while to < len and iota.text.class(buf:char_at(to), mode) == "space" do
+  while to < len and blank(buf:char_at(to)) do
     to = buf:next_boundary(to) or len
     added = true
   end
   if added then return { from = from, to = to } end
   while from > 0 do
     local pb = buf:prev_boundary(from) or 0
-    if iota.text.class(buf:char_at(pb), mode) ~= "space" then break end
+    if not blank(buf:char_at(pb)) then break end
     from = pb
   end
   return { from = from, to = to }
@@ -251,35 +282,39 @@ local function line_empty(buf, line) return buf:line_content_len(line) == 0 end
 
 -- The maximal run of lines around `line` sharing `want_empty`'s blank-ness.
 local function paragraph_run(buf, line, want_empty)
-  local n = buf:len_lines()
-  local from, to = line, line
+  local last = iota.vim.last_line(buf)
+  local from, to = math.min(line, last), math.min(line, last)
   while from > 0 and line_empty(buf, from - 1) == want_empty do from = from - 1 end
-  while to < n - 1 and line_empty(buf, to + 1) == want_empty do to = to + 1 end
+  while to < last and line_empty(buf, to + 1) == want_empty do to = to + 1 end
   return from, to
 end
 
 -- `ip`/`ap`: a paragraph is the run of non-empty lines around the caret, or
 -- the run of empty lines when the caret sits on one. `ap` adds the following
 -- run of empty lines, or — with none after (buffer end) — the preceding run;
--- on a blank run already, `ap` is `ip` (there is no further blank run to add).
+-- on a blank run, `ap` adds the paragraph that follows it (vim). The rope's
+-- empty line after a trailing newline is never part of a run.
 iota.textobject.define("ip", function(buf, head)
-  local line = buf:byte_to_line(head)
+  local line = math.min(buf:byte_to_line(head), iota.vim.last_line(buf))
   local from, to = paragraph_run(buf, line, line_empty(buf, line))
   return line_span(buf, from, to)
 end)
 iota.textobject.define("ap", function(buf, head)
-  local line = buf:byte_to_line(head)
+  local last = iota.vim.last_line(buf)
+  local line = math.min(buf:byte_to_line(head), last)
   local want_empty = line_empty(buf, line)
   local from, to = paragraph_run(buf, line, want_empty)
-  if not want_empty then
-    local n = buf:len_lines()
-    if to < n - 1 and line_empty(buf, to + 1) then
-      local _, to2 = paragraph_run(buf, to + 1, true)
+  if want_empty then
+    if to < last then
+      local _, to2 = paragraph_run(buf, to + 1, false)
       to = to2
-    elseif from > 0 and line_empty(buf, from - 1) then
-      local from2 = paragraph_run(buf, from - 1, true)
-      from = from2
     end
+  elseif to < last and line_empty(buf, to + 1) then
+    local _, to2 = paragraph_run(buf, to + 1, true)
+    to = to2
+  elseif from > 0 and line_empty(buf, from - 1) then
+    local from2 = (paragraph_run(buf, from - 1, true))
+    from = from2
   end
   return line_span(buf, from, to)
 end)
@@ -302,12 +337,16 @@ local function find_pair(buf, pos, open, close, level)
   for i = 1, level do
     local c = pos < buf:len_bytes() and buf:char_at(pos) or nil
     if c == open then from = pos
-    elseif c == close then from = match_backward(buf, pos, open, close, 1)
-    else from = match_backward(buf, pos, open, close, 0) end
+    else from = match_backward(buf, pos, open, close) end
     if not from then return nil end
     to = match_forward(buf, from, open, close)
     if not to then return nil end
-    if i < level then pos = buf:prev_boundary(from) or 0 end
+    -- The next level out starts before this opener; an opener at the buffer
+    -- start has nothing outside it (`3i(` with two levels selects nothing).
+    if i < level then
+      if from == 0 then return nil end
+      pos = buf:prev_boundary(from) or 0
+    end
   end
   return from, to
 end
@@ -542,7 +581,7 @@ end
 -- clamps to the first/last line rather than erroring off either end.
 local function vertical_n(buf, head, lines, down)
   local line, col = buf:byte_to_line_col(head)
-  local last = buf:len_lines() - 1
+  local last = iota.vim.last_line(buf)
   local target = down and math.min(line + lines, last) or math.max(line - lines, 0)
   return row_pos(buf, target, col)
 end
@@ -573,7 +612,7 @@ end
 local function viewport_motion(view, which)
   return function(buf, _head, count)
     local vp = view:viewport()
-    local last = buf:len_lines() - 1
+    local last = iota.vim.last_line(buf)
     local top = vp.top_line
     local bottom = math.min(top + vp.height - 1, last)
     local line
@@ -1366,16 +1405,28 @@ local function word_search(ctx, direction)
     if cur.primary then head = cur.head end
   end
   local buf = ctx.buffer
-  local len = buf:len_bytes()
-  local pos = head
-  while pos < len and iota.text.class(buf:char_at(pos), "word") == "space" do
-    pos = buf:next_boundary(pos) or len
+  local line = buf:byte_to_line(head)
+  local line_end = buf:line_to_byte(line) + buf:line_content_len(line)
+  -- vim's two passes on the current line: the first identifier at or after
+  -- the caret, else the first non-blank run there (`*` on `.` in `foo.bar`
+  -- searches `bar`; on `.` alone, `.`).
+  local function first_on_line(mode, want)
+    local pos = head
+    while pos < line_end and iota.text.class(buf:char_at(pos), mode) ~= want do
+      pos = buf:next_boundary(pos) or line_end
+    end
+    return pos < line_end and pos or nil
   end
-  if pos >= len then
-    iota.message("no word under cursor")
+  local pos, mode = first_on_line("word", "word"), "word"
+  if not pos then pos, mode = first_on_line("WORD", "word"), "WORD" end
+  if not pos then
+    iota.message("E348: No string under cursor")
     return
   end
-  local from, to = iota.text.word_at(buf, pos, "word")
+  local from, to = iota.text.word_at(buf, pos, mode)
+  -- vim moves onto the word before searching, so the occurrence under the
+  -- caret is the one stepped past — a lone occurrence wraps to itself.
+  if from ~= head then ctx.view:set_selections({ { anchor = from, head = from } }) end
   iota.search.last = {
     pattern = buf:slice(from, to),
     opts = { whole_word = true },
@@ -1517,7 +1568,7 @@ iota.state.define("normal", {
     -- (`select = false` — the selection-first default is core policy, the
     -- collapsed caret is vim's). `n`/`N` honor counts like `;`/`,`.
     ["/"] = { run = function(ctx)
-      iota.search.start(ctx, { direction = "forward", select = false })
+      iota.search.start(ctx, { direction = "forward", select = false, skip_current = true })
     end, desc = "Start incremental search forward" },
     ["?"] = { run = function(ctx)
       iota.search.start(ctx, { direction = "backward", select = false })
@@ -1667,8 +1718,23 @@ iota.state.define("operator-pending", {
       desc = "Move to the bottom of the window" },
     ["G"] = { run = function(ctx) rec_motion(ctx, G_motion(ctx)) end,
       desc = "Go to the last line (or line N)" },
-    ["j"] = { run = function(ctx) rec_motion(ctx, "j") end, desc = "Move down a line" },
-    ["k"] = { run = function(ctx) rec_motion(ctx, "k") end, desc = "Move up a line" },
+    -- A vertical motion that cannot move at all aborts the operator (vim:
+    -- `dj` on the last line and `dk` on the first delete nothing); one that
+    -- can move part of a count goes as far as it can.
+    ["j"] = { run = function(ctx)
+      if ctx.buffer:byte_to_line(primary_head(ctx)) >= iota.vim.last_line(ctx.buffer) then
+        iota.op.cancel(ctx)
+      else
+        rec_motion(ctx, "j")
+      end
+    end, desc = "Move down a line" },
+    ["k"] = { run = function(ctx)
+      if ctx.buffer:byte_to_line(primary_head(ctx)) == 0 then
+        iota.op.cancel(ctx)
+      else
+        rec_motion(ctx, "k")
+      end
+    end, desc = "Move up a line" },
     ["w"] = { run = function(ctx) rec_motion(ctx, "w") end, desc = "Move to the next word start" },
     ["b"] = { run = function(ctx) rec_motion(ctx, "b") end, desc = "Move to the previous word start" },
     ["e"] = { run = function(ctx) rec_motion(ctx, "e") end, desc = "Move to the end of the word" },
