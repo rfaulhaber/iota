@@ -312,6 +312,7 @@ iota.command.define("goto-line", function(ctx)
   if not line then iota.message(err); return end
   local at = iota.text and iota.text.first_non_blank and iota.text.first_non_blank(ctx.buffer, line)
     or ctx.buffer:line_to_byte(line)
+  if iota.jumps then iota.jumps.push(ctx) end
   ctx.view:set_selections({ { anchor = at, head = at } })
 end, { desc = "Move to a line: goto-line <n>" })
 

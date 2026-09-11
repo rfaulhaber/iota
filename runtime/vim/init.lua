@@ -1516,6 +1516,13 @@ iota.state.define("normal", {
       desc = "Scroll down half a page (a count sets the size)" },
     ["C-u"] = { run = function(ctx) iota.op.move(ctx, half_page(ctx, false)) end,
       desc = "Scroll up half a page (a count sets the size)" },
+    -- The jump list (KS-8) and the alternate buffer. `<tab>` stays unbound
+    -- here so a mode's own `<tab>` reaches the walk (vim folds it into
+    -- `C-i`; iota keeps the two tokens apart).
+    ["C-o"] = { run = "jump-back", desc = "Go back in the jump list" },
+    ["C-i"] = { run = "jump-forward", desc = "Go forward in the jump list" },
+    ["C-^"] = { run = "buffer-alternate", desc = "Show the alternate buffer" },
+    ["C-6"] = { run = "buffer-alternate", desc = "Show the alternate buffer" },
     ["v"] = { run = function(ctx)
       -- Vim's visual is inclusive of the char under the cursor: grow each head
       -- one boundary forward so a bare `vd` deletes that char. Selections stay

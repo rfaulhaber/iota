@@ -301,6 +301,13 @@ local function leave(ctx)
 end
 
 local function accept(ctx)
+  -- Accepting a search is a jump (vim records `/` on the jump list): the
+  -- position the search began from goes on the window's ring.
+  if iota.jumps then
+    local session = sessions[ctx.view:id()]
+    local origin = session and #session.pattern > 0 and session.origin[session.origin_primary]
+    if origin then iota.jumps.push(ctx, origin.head) end
+  end
   local session = leave(ctx)
   iota.status("")
   if not session then return end

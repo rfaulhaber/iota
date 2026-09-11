@@ -576,9 +576,11 @@ local function swap_leaf(client, t, leaf, buf)
   return view
 end
 
--- Show `buf` in the focused window. Returns the view now showing it.
+-- Show `buf` in the focused window (a jump: the position left is pushed on
+-- the window's jump list). Returns the view now showing it.
 function iota.buffer.show(ctx, buf)
   local t = tree_for(ctx)
+  if t.focus.view:buffer():id() ~= buf:id() and iota.jumps then iota.jumps.push(ctx) end
   return swap_leaf(ctx.client, t, t.focus, buf)
 end
 
@@ -789,3 +791,122 @@ iota.command.define("list-buffers", function(ctx)
   session.view:set_selections({ { anchor = 0, head = 0 } })
   iota.status(#lines .. (#lines == 1 and " buffer" or " buffers"))
 end, { desc = "List the open buffers; <cr> shows one" })
+
+-- ── The jump list (KS-8, docs/keybinding_packages.org §8) ────────────────────
+-- A per-window ring of positions a window has been at: entries are
+-- `{ buffer, mark }` (a mark, so the position follows edits), pushed by
+-- whatever a package calls a jump (a buffer switch pushes here itself;
+-- search accepts push; vim's `G`/`n`/`%` and emacs's mark ring are policy
+-- over `push`). The ring belongs to the window's leaf, not its view, so it
+-- survives the leaf swap a buffer switch performs. Walking back from the
+-- live end first records the current position so `forward` can return; an
+-- entry whose buffer has closed is dropped when the walk reaches it.
+
+iota.jumps = iota.jumps or {}
+local JUMP_CAP = 100
+
+local function ring_of(leaf)
+  if not leaf.jumps then leaf.jumps = { entries = {}, index = 1 } end
+  return leaf.jumps
+end
+
+local function free_entry(entry)
+  pcall(function() entry.mark:free() end)
+end
+
+local function drop_entry(ring, i)
+  free_entry(ring.entries[i])
+  table.remove(ring.entries, i)
+  if ring.index > i then ring.index = ring.index - 1 end
+end
+
+-- Append a position of `view` (its caret unless `at` is given) to `ring` —
+-- replacing the newest entry when it is this exact position (so a jump
+-- from where the last one landed does not stutter; vim dedupes by line,
+-- but a same-line search would then eat its own origin) — and park the
+-- walk past the live end.
+local function record(ring, view, at)
+  local buf = view:buffer()
+  at = at or primary_head_of(view)
+  local newest = ring.entries[#ring.entries]
+  if newest and is_open(newest.buffer) and newest.buffer:id() == buf:id() then
+    local ok, pos = pcall(function() return newest.mark:position() end)
+    if ok and pos == at then drop_entry(ring, #ring.entries) end
+  end
+  ring.entries[#ring.entries + 1] = { buffer = buf, mark = buf:create_mark(at) }
+  while #ring.entries > JUMP_CAP do drop_entry(ring, 1) end
+  ring.index = #ring.entries + 1
+end
+
+-- Record the focused window's current position (or byte offset `at` in its
+-- buffer, for a jump whose origin the caret has already left): call before
+-- a jump.
+function iota.jumps.push(ctx, at)
+  local t = tree_for(ctx)
+  record(ring_of(t.focus), t.focus.view, at)
+end
+
+-- Land the focused window on `entry`: switch buffers if needed, then place
+-- the caret at the entry's mark.
+local function land(ctx, entry)
+  local t = tree_for(ctx)
+  local view = t.focus.view
+  if view:buffer():id() ~= entry.buffer:id() then
+    view = swap_leaf(ctx.client, t, t.focus, entry.buffer)
+  end
+  local ok, at = pcall(function() return entry.mark:position() end)
+  if ok and at then view:set_selections({ { anchor = at, head = at } }) end
+  return view
+end
+
+-- Walk the ring `step` entries (-1 back, +1 forward) from the walk position,
+-- dropping entries whose buffer has closed. Returns the view landed in, or
+-- nil at either end.
+local function walk(ctx, step)
+  local t = tree_for(ctx)
+  local ring = ring_of(t.focus)
+  if step < 0 and ring.index > #ring.entries then
+    -- Leaving the live end: remember it, so `forward` comes back here.
+    record(ring, t.focus.view)
+    ring.index = #ring.entries
+  end
+  local i = ring.index + step
+  while i >= 1 and i <= #ring.entries do
+    local entry = ring.entries[i]
+    if is_open(entry.buffer) then
+      ring.index = i
+      return land(ctx, entry)
+    end
+    drop_entry(ring, i)
+    if step > 0 then i = i - 1 end  -- the drop shifted the rest down
+    i = i + step
+  end
+  return nil
+end
+
+function iota.jumps.back(ctx) return walk(ctx, -1) end
+function iota.jumps.forward(ctx) return walk(ctx, 1) end
+
+-- The ring's entries as `{ buffer, position }`, oldest first, and the walk
+-- index — for tests and browsers; closed buffers' entries are dropped.
+function iota.jumps.list(ctx)
+  local t = tree_for(ctx)
+  local ring = ring_of(t.focus)
+  local i = 1
+  while i <= #ring.entries do
+    if is_open(ring.entries[i].buffer) then i = i + 1 else drop_entry(ring, i) end
+  end
+  local out = {}
+  for j, entry in ipairs(ring.entries) do
+    local ok, at = pcall(function() return entry.mark:position() end)
+    out[j] = { buffer = entry.buffer, position = ok and at or nil }
+  end
+  return out, ring.index
+end
+
+iota.command.define("jump-back", function(ctx)
+  if not iota.jumps.back(ctx) then iota.message("at the oldest position") end
+end, { desc = "Go back to the previous position in the jump list" })
+iota.command.define("jump-forward", function(ctx)
+  if not iota.jumps.forward(ctx) then iota.message("at the newest position") end
+end, { desc = "Go forward in the jump list" })

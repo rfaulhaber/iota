@@ -9,7 +9,7 @@ use iota_core::view::ViewId;
 use std::time::Duration;
 
 use crate::command::Dispatcher;
-use crate::keymap::tests::{TEST_CLIENT, cmd, key, set_state, setup, view_text};
+use crate::keymap::tests::{TEST_CLIENT, cmd, key, set_state, setup, setup_emacs, view_text};
 use crate::runtime::LuaRuntime;
 use crate::ui;
 
@@ -357,4 +357,172 @@ async fn buffer_completion_source_lists_names_after_a_buffer_command() {
         )
         .unwrap();
     assert!(none.is_none(), "other commands get no buffer names");
+}
+
+// ── KS-8: the jump list (docs/keybinding_packages.org §8) ──────────────────
+
+/// A buffer switch pushes the position left; `jump-back` returns to it —
+/// across buffers, landing on the remembered caret — and `jump-forward`
+/// comes back to where the walk started.
+#[tokio::test]
+async fn jump_back_and_forward_cross_buffers() {
+    let (rt, mut d, mut r, v) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let a = write(&dir, "a.txt", "alpha\nsecond");
+    let b = write(&dir, "b.txt", "beta");
+    cmd(&mut r, &rt, &mut d, v, "edit", &[&a]);
+    drive_io(&rt, &mut d).await;
+    rt.exec(r#"iota.command.define("probe", function(ctx) ctx.view:set_selections({ { anchor = 7, head = 7 } }) end)"#).unwrap();
+    cmd(&mut r, &rt, &mut d, v, "probe", &[]);
+    r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "X").unwrap(); // dirty, caret 8
+    cmd(&mut r, &rt, &mut d, v, "edit", &[&b]);
+    drive_io(&rt, &mut d).await;
+    let (vb, _) = focused(&rt);
+    assert_eq!(view_text(&rt, vb), "beta");
+
+    cmd(&mut r, &rt, &mut d, vb, "jump-back", &[]);
+    let (va, _) = focused(&rt);
+    assert_eq!(view_text(&rt, va), "alpha\nsXecond");
+    let head = {
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let view = editor.view(va).unwrap();
+        view.primary()
+            .head_offset(editor.buffer(view.buffer_id()).unwrap())
+            .unwrap()
+    };
+    assert_eq!(head, 8, "back at the position the switch left");
+
+    cmd(&mut r, &rt, &mut d, va, "jump-forward", &[]);
+    let (vb2, _) = focused(&rt);
+    assert_eq!(view_text(&rt, vb2), "beta");
+    let _ = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
+    cmd(&mut r, &rt, &mut d, vb2, "jump-forward", &[]);
+    let messages: Vec<String> = rt
+        .lua()
+        .app_data_ref::<ui::UiEffects>()
+        .unwrap()
+        .drain()
+        .into_iter()
+        .filter_map(|e| match e {
+            ui::UiEffect::Message(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        messages.iter().any(|m| m == "at the newest position"),
+        "{messages:?}"
+    );
+}
+
+/// An accepted search pushes the origin; `jump-back` returns there within
+/// the buffer. Entries whose buffer was killed are skipped, and the ring
+/// caps at a hundred.
+#[tokio::test]
+async fn jump_list_records_searches_skips_closed_buffers_and_caps() {
+    let (rt, mut d, mut r, v) = setup();
+    r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo bar foo")
+        .unwrap();
+    set_state(&rt, v, "normal");
+    key(&mut r, &rt, &mut d, v, "0");
+    for token in ["/", "f", "o", "o"] {
+        key(&mut r, &rt, &mut d, v, token);
+    }
+    r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<cr>", None)
+        .unwrap();
+    let head = |rt: &LuaRuntime, v: ViewId| {
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let view = editor.view(v).unwrap();
+        view.primary()
+            .head_offset(editor.buffer(view.buffer_id()).unwrap())
+            .unwrap()
+    };
+    assert_eq!(head(&rt, v), 8);
+    cmd(&mut r, &rt, &mut d, v, "jump-back", &[]);
+    assert_eq!(head(&rt, v), 0, "back where the search began");
+    cmd(&mut r, &rt, &mut d, v, "jump-forward", &[]);
+    assert_eq!(head(&rt, v), 8);
+
+    // A killed buffer's entry is skipped on the walk.
+    let dir = tempfile::tempdir().unwrap();
+    let a = write(&dir, "a.txt", "alpha");
+    let b = write(&dir, "b.txt", "beta");
+    cmd(&mut r, &rt, &mut d, v, "edit", &[&a]);
+    drive_io(&rt, &mut d).await;
+    let (va, _) = focused(&rt);
+    cmd(&mut r, &rt, &mut d, va, "edit", &[&b]);
+    drive_io(&rt, &mut d).await;
+    let (vb, _) = focused(&rt);
+    rt.exec(
+        r#"iota.command.define("probe", function(ctx)
+        local _, err = iota.buffer.kill(ctx, iota.buffer.find(ctx.args[1]), true)
+        assert(not err, err)
+    end)"#,
+    )
+    .unwrap();
+    cmd(&mut r, &rt, &mut d, vb, "probe", &[&a]);
+    // a.txt was not shown anywhere, so the kill rehomes nothing.
+    assert_eq!(
+        view_text(&rt, vb),
+        "beta",
+        "the shown buffer survives the kill"
+    );
+    cmd(&mut r, &rt, &mut d, vb, "jump-back", &[]);
+    let (landed, _) = focused(&rt);
+    assert_eq!(
+        view_text(&rt, landed),
+        "foo bar foo",
+        "a.txt's entry is skipped; the scratch's position is next"
+    );
+
+    // The cap: many pushes keep the newest hundred.
+    rt.exec(
+        r#"iota.command.define("probe", function(ctx)
+        for _ = 1, 150 do
+          ctx.view:set_selections({ { anchor = 0, head = 0 } })
+          iota.jumps.push(ctx)
+          ctx.view:set_selections({ { anchor = 4, head = 4 } })
+          iota.jumps.push(ctx)
+        end
+        local entries = iota.jumps.list(ctx)
+        _G.count = #entries
+    end)"#,
+    )
+    .unwrap();
+    cmd(&mut r, &rt, &mut d, landed, "probe", &[]);
+    assert_eq!(rt.eval::<i64>("return count").unwrap(), 100);
+}
+
+/// emacs: `C-SPC` pushes the mark ring (the window's jump list) and
+/// `C-u C-SPC` pops it, oldest mark last.
+#[tokio::test]
+async fn emacs_universal_argument_set_mark_pops_the_mark_ring() {
+    let (rt, mut d, mut r, v) = setup_emacs();
+    r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "hello world")
+        .unwrap();
+    let head = |rt: &LuaRuntime| {
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let view = editor.view(v).unwrap();
+        view.primary()
+            .head_offset(editor.buffer(view.buffer_id()).unwrap())
+            .unwrap()
+    };
+    key(&mut r, &rt, &mut d, v, "M-<");
+    key(&mut r, &rt, &mut d, v, "C- "); // mark at 0
+    key(&mut r, &rt, &mut d, v, "C-g");
+    for _ in 0..5 {
+        key(&mut r, &rt, &mut d, v, "C-f");
+    }
+    key(&mut r, &rt, &mut d, v, "C- "); // mark at 5
+    key(&mut r, &rt, &mut d, v, "C-g");
+    key(&mut r, &rt, &mut d, v, "C-e");
+    assert_eq!(head(&rt), 11);
+    key(&mut r, &rt, &mut d, v, "C-u");
+    key(&mut r, &rt, &mut d, v, "C- ");
+    assert_eq!(head(&rt), 5, "the newest mark first");
+    key(&mut r, &rt, &mut d, v, "C-u");
+    key(&mut r, &rt, &mut d, v, "C- ");
+    assert_eq!(head(&rt), 0, "then the older one");
+    key(&mut r, &rt, &mut d, v, "C-u");
+    key(&mut r, &rt, &mut d, v, "C- ");
+    assert_eq!(head(&rt), 0, "the oldest end holds");
 }

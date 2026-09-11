@@ -10,10 +10,9 @@
 -- (K-12), and `last-command` is bookkeeping the package keeps for itself
 -- (K-11). Nothing here patches Rust; nothing leaks into iota.keymap.base.
 --
--- v1 gaps, stated: no mark ring (`C-u C-SPC` lands with the jump list,
--- KS-9); no keyboard macros (KS-9); `C-l` recenter waits for a scroll
--- primitive; no rectangles or registers (`C-x r`); `M-t` transpose-words
--- and `C-x C-o` are unbound.
+-- v1 gaps, stated: no keyboard macros (KS-9); `C-l` recenter waits for a
+-- scroll primitive; no rectangles or registers (`C-x r`); `M-t`
+-- transpose-words and `C-x C-o` are unbound.
 
 -- ── Per-view bookkeeping ─────────────────────────────────────────────────────
 
@@ -222,6 +221,14 @@ end
 -- ── The mark and the region (K-10) ───────────────────────────────────────────
 
 local function set_mark(ctx)
+  -- `C-u C-SPC`: pop the mark ring — the window's jump list (KS-8).
+  if args[ctx.view:id()] then
+    arg(ctx, nil)
+    if not iota.jumps.back(ctx) then iota.message("No mark set in this buffer") end
+    return
+  end
+  -- Setting the mark is a jump-list push too (emacs's mark ring).
+  iota.jumps.push(ctx)
   local targets, primary = {}, 1
   for i, cur in ipairs(ctx.view:cursors()) do
     targets[i] = { anchor = cur.head, head = cur.head }

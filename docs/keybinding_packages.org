@@ -448,14 +448,40 @@ literal.
   like vim.
 
 * 8. Jump list (F2)
-A neutral per-view ring of positions =(buffer id, mark)= with a cap,
-entries whose buffer closed dropped on read, =iota.jumps.push(view)= /
-=back(view)= / =forward(view)=; vim's =C-o=/=C-i= and emacs's mark ring
-popping are policy. Marks die with their buffer, and cross-buffer
-jumps need item 79's navigation contract (a view that switches buffers
-rather than reloading in place) — landed 2026-09-11 (=iota.buffer= in
-=runtime/core/window.lua=) — and its data-model note is the
-=docs/keymap-state-mode.org= §9.5 addendum, per the plan.
+A neutral ring of positions, one per /window/ (the leaf of a client's
+window tree, not the view: item 79's buffer switch swaps the leaf's
+view, and the ring must survive that), entries =(buffer, mark)= so a
+position follows edits, a cap of a hundred, entries whose buffer has
+closed dropped when a walk or a listing reaches them.
+=iota.jumps.push(ctx [, at])= records the focused window's caret (or
+byte offset =at= in its buffer, for a jump whose origin the caret has
+already left — an accepted incremental search); =back(ctx)= /
+=forward(ctx)= walk the ring and land — switching buffers through the
+same leaf swap as =iota.buffer.show= when the entry's buffer is not
+the one shown — and return the view landed in, or nil at either end;
+=list(ctx)= returns the entries oldest-first with the walk index.
+Commands =jump-back= / =jump-forward= wrap the walk with an end-of-ring
+message.
+
+Two rules borrowed from vim, one deliberately not: walking back from
+the live end first records the current position, so =forward= can
+return to it; a push that repeats the newest entry's exact position
+replaces it rather than stuttering; but the dedupe is by /position/,
+not vim's by-line rule — with by-line, a search that lands on the
+origin's own line would eat its origin when the walk back recorded
+the live end.
+
+What pushes is policy over the ring, and the core pushes for the jumps
+it owns: a buffer switch (=iota.buffer.show=, so =edit=, =:b=, LSP and
+project jumps all record where they left) and an accepted search
+(=/=, =?=, isearch — the origin, not the landing). Packages add their
+own: vim's =:N= (=ex.lua=), =C-o=/=C-i= (=jump-back=/=jump-forward=)
+and =C-^= (=buffer-alternate=); emacs's =C-SPC= pushes the mark ring
+and =C-u C-SPC= pops it (=jump-back= — the ring /is/ the mark ring).
+Marks die with their buffer, which is why the ring dropped entries
+rather than freeing them eagerly, and why the slice waited on item
+79's navigation contract; its data-model note is the
+=docs/keymap-state-mode.org= §9.5 addendum.
 
 * 9. Degenerate cases
 - =describe-key= on a sequence that is only a prefix: the trace says
@@ -566,7 +592,8 @@ reconciled (the docs-conventions list in §12); the BETA checklist.
 /Proof:/ the table passes under vim, emacs, and cua; CI green on the
 three hosts.
 
-** TODO KS-8 — jump list (F2)
+** DONE KS-8 — jump list (F2)
+CLOSED: [2026-09-11 Fri]
 §8, after item 79's navigation contract; the §9.5 addendum first.
 /Proof:/ =C-o=/=C-i= across buffers; a closed buffer's entries skip;
 the cap evicts oldest; emacs =C-u C-SPC= pops the mark ring.
@@ -731,10 +758,10 @@ travels as =M-x= from both clients). Decisions the code forced:
 - *=C-s= inside a search* is the search state's =<cr>= accept followed
   by =search-next= — two bindings the package adds to the core =search=
   state's map, since that state's step functions are private.
-- *Not v1, stated in the file:* the mark ring (=C-u C-SPC=, KS-8),
-  macros (KS-9), =C-l= (no scroll primitive), rectangles and registers,
-  =M-t=, =C-x C-o=. (=C-x b= / =C-x k= / =C-x C-b= landed with item 79's
-  switcher the next day.)
+- *Not v1, stated in the file:* macros (KS-9), =C-l= (no scroll
+  primitive), rectangles and registers, =M-t=, =C-x C-o=. (=C-x b= /
+  =C-x k= / =C-x C-b= landed with item 79's switcher the next day, and
+  the mark ring with KS-8.)
 
 Neutral additions: =iota.window.close_others= (=C-x 1=, also vim's
 =C-w o=) and =focus_direction= landed with KS-5. Nine tests
@@ -884,3 +911,25 @@ text. Two tests: =.= replays the candidate (the hook fires once with
 before =i= dirties the session. The =runtime/vim/init.lua= "named
 parity gap" comment is gone; =docs/completion.org= CS-4 records the
 closure.
+
+*KS-8 (2026-09-11).* As §8 now reads (the section was a sketch; the
+as-built contract replaced it). The ring lives on the window-tree
+leaf in =runtime/core/window.lua= — the first design had it per view,
+which item 79's leaf swap would have orphaned on every buffer switch.
+Pushes: =iota.buffer.show= (guarded so showing the buffer already
+shown records nothing), search accept (the session's origin head,
+pushed by offset since a live search has already moved the caret),
+vim's =:N=, emacs's =C-SPC=. Walks skip and drop closed-buffer
+entries; the walk index is corrected for the shift a drop causes on a
+forward walk. Findings from the tests and the live smoke: vim's
+by-line dedupe was tried first and a same-line search jump ate its
+own origin (=/foo= on the line the caret was on, then back: the
+newest entry was replaced by the live-end record), so the dedupe is
+by exact position; =kill-buffer= of a buffer no window shows emits no
+layout, which a test had assumed. Three tests in
+=crates/iota-lua/buffers.rs= (cross-buffer back/forward with the
+end-of-ring messages; search origin, closed-buffer skip, the cap;
+emacs's =C-u C-SPC= popping two marks in order). Live under vim:
+=:e a.txt=, =jj=, =:e b.txt=, =C-o= lands on a.txt's third line, =C-i=
+returns, a second =C-i= reports the newest position, =/t= then =C-o=
+returns to the search origin.

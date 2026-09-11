@@ -1827,7 +1827,8 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
       =kill-buffer= with vim (=:b :bn :bp :bd :ls :e!=) and emacs
       (=C-x b=, =C-x k=, =C-x C-b=) spellings; =iota.io.resolve= for
       path identity; the state-hook drain after resumed segments the
-      contract exposed. Eight tests in =crates/iota-lua/buffers.rs=./
+      contract exposed. Eight tests in =crates/iota-lua/buffers.rs=.
+      The jump list (Phase 10's KS-8) landed on it the same day./
       =iota.io.edit= reloads the target into the
       view's /current/ buffer as one undo node (=apply_load=,
       =crates/iota-lua/view.rs=), so the buffer shown before is not
@@ -1897,8 +1898,9 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     bookkeeping in the package). Parity is a scenario table run under
     every package (K-13). Macros (a neutral record/inject mechanism)
     and the F2 jump list are designed but sequenced last: the jump list
-    waits on item 79's navigation contract. The BETA bar (§12) requires
-    item 79's three now-slices as well as KS-1..KS-7.
+    waited on item 79's navigation contract (both landed 2026-09-11).
+    The BETA bar (§12) requires item 79's three now-slices as well as
+    KS-1..KS-7.
     *Progress:* KS-1 landed 2026-09-10 — =desc= beside the command
     registry with the 48-command core backfill and
     =iota.command.describe=/=names=; =iota.keymap.explain= (the trace:
@@ -1945,10 +1947,13 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     kill ring over the register store with clipboard write-through,
     =last-command= in the package, an =<esc>= map mirroring =M-=);
     nine tests; README/ARCHITECTURE/search/tui/async-loop pointers
-    reconciled. Left for later slices: the mark ring (KS-8), macros
-    (KS-9). =C-x b=/=C-x k= landed with item 79. The vim binding =desc=
-    backfill (148 leaves plus the generated object and find keys)
-    landed after KS-6.
+    reconciled. The vim binding =desc= backfill (148 leaves plus the
+    generated object and find keys) landed after KS-6. KS-8 landed
+    2026-09-11 on item 79's navigation contract — a per-window ring
+    in =runtime/core/window.lua= (=iota.jumps=), pushed by buffer
+    switches, search accepts, vim's =:N= and emacs's =C-SPC=; vim
+    =C-o=/=C-i=/=C-^=, emacs =C-u C-SPC=; three tests. Left: macros
+    (KS-9, optional), KS-7's BETA reconcile.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:
@@ -2497,7 +2502,9 @@ movement/kill-ring/mark/=C-x= prefix). Parity integration tests.
   per-client scope, entries whose buffer closed, a cap — then one
   slice; vim's =C-o=/=C-i= and emacs's mark ring are
   package policy over it. Marks die with their buffer, which is why
-  item 79's navigation contract lands first.
+  item 79's navigation contract lands first. /Landed 2026-09-11 as
+  KS-8 (per window, not per view — the buffer switch swaps the leaf's
+  view); =docs/keybinding_packages.org= §8./
 - F6 — record completion-accept text into vim's open =.=-repeat
   session (the CS-4 gap, =runtime/vim/init.lua=; half a slice). The
   snippet engine keeps CP-8's trigger — parity work that needs it, or
@@ -2616,6 +2623,6 @@ community contributions once the Lua API is stable.
 - Documentation accrues continuously; Phase 12 is the editing pass.
 - Aspirational design work may start once the core stabilizes (post-alpha).
 - Item 79's three slices are independent of each other; Phase 10's
-  jump list (KS-8) waits on its navigation contract, and Phase 10's
-  BETA bar requires all three. Phase 10's F3 slice gates the parity
+  jump list (KS-8) landed on its navigation contract (2026-09-11), and
+  Phase 10's BETA bar requires all three. Phase 10's F3 slice gates the parity
   work rather than running beside it.

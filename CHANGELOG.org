@@ -55,6 +55,12 @@ source never blocks a keystroke.
   moves to its alternate, the next buffer, or a fresh scratch; unsaved
   changes are refused without =!=), and buffer-name completion after
   =:b=. Switching back to a buffer lands where it was left.
+- A jump list per window: =jump-back= / =jump-forward= (vim =C-o= /
+  =C-i=, emacs =C-u C-SPC= pops the mark ring) walk the positions a
+  window left by a buffer switch, an accepted search, =:N=, or an
+  emacs =C-SPC=; entries follow edits, a closed buffer's are skipped,
+  the newest hundred are kept. =iota.jumps.push= / =back= / =forward= /
+  =list= for packages; vim =C-^= is =buffer-alternate=.
 - A state change made by a demoted command's resumed segment used to
   show only on the next keystroke; the server now fires those hooks and
   the mode mirror in that segment.
@@ -104,8 +110,9 @@ source never blocks a keystroke.
   C-M-s C-M-r= with =C-s= stepping inside it, =M-%= query-replace, files
   =C-x C-s C-x C-f C-x C-w C-x C-c=, windows =C-x 0 1 2 3 o=, =M-x= with
   completion, help =C-h k f v=, and an =<esc>= prefix mirroring every
-  =M-= key. =C-x b=/=C-x k=/=C-x C-b= followed with the navigation
-  contract. Not yet: the mark ring, keyboard macros, rectangles, =M-t=.
+  =M-= key. =C-x b=/=C-x k=/=C-x C-b= and the mark ring (=C-u C-SPC=)
+  followed with the navigation contract and jump list. Not yet:
+  keyboard macros, rectangles, =M-t=.
 
 ** Protocol
 - Wire 1.x → 2.0 (GC-P), breaking: the GU-1 =Style= widening
