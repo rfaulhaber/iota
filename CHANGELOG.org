@@ -298,6 +298,20 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
   the gap inside combining and ZWJ sequences recorded in
   =KNOWN-ISSUES.org=. No wire change. (Review I4.)
 
+** Fixed (2026-09-22 CI — two load-sensitive tests)
+- Two =iota-lua= tests no longer depend on scheduling luck on a loaded
+  two-vCPU runner; test-only, no behaviour change.
+  =repeated_sweeps_under_churn_leave_no_residue= (LS-6) failed the
+  KS-7 push's Linux job: a cancelled rename gather still owes one
+  file-read report, and the dispatcher's test pump counts a discarded
+  stale report as activity, so the report could land inside the test's
+  50 ms "nothing resumed" window. The test now takes that report
+  deterministically right after the sweep and proves it resumed
+  nothing. =save_in_flight_refuses_then_succeeds_after_completion=
+  raced a real write for its refusal — the in-flight marker clears on
+  the job thread the moment the bytes land — and now holds the marker
+  by hand. (plan #78.)
+
 ** Fixed (2026-09-10 CI — Windows path semantics, round 4)
 - LSP works on Windows. =file://= URIs now follow the RFC 8089 shape
   rust-analyzer and VS Code exchange: =C:\Users\x\a.rs= is

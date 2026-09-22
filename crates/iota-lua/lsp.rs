@@ -5842,6 +5842,16 @@ mod tests {
                     dispatcher.cancel_all();
                     crate::io_effects::clear(runtime.lua());
                     clear_requests(runtime.lua());
+                    // The gather's file read ignores cancellation and always
+                    // reports, so exactly one stale resumption is owed here;
+                    // take it now, or under load it lands inside the settle
+                    // below and reads as a resumed command.
+                    assert!(
+                        dispatcher
+                            .pump_blocking(runtime.lua(), Duration::from_secs(5))
+                            .unwrap(),
+                        "round {round}: the cancelled gather's read still reports"
+                    );
                 }
                 // An action stash nobody picked: the command finished,
                 // only the staging remains — the sweep must still find it.

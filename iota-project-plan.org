@@ -1804,6 +1804,23 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     50 ms settle assertion under a full-workspace run and passed 5/5
     whole-crate reruns including two under CPU stress — a
     load-sensitive settle window to watch, not a CI failure yet.
+    /It became one on the KS-7 push (2026-09-11, run 34642186526:
+    Linux only; Windows, macOS and lint green), fixed 2026-09-22. The
+    rename rounds' cancelled gather still owes one resumption — the
+    file read takes =move |_cancel|= and always reports — and
+    =Dispatcher::pump_blocking= answers =true= for a stale resumption
+    it discards, so under load the straggler landed inside the 50 ms
+    negative settle and read as a resumed command. The rename arm now
+    takes that resumption with a positive 5 s wait right after the
+    sweep (the parked count that follows proves it resumed nothing),
+    leaving the settle to catch only a genuine resume; the stress that
+    failed it 7/150 passes 0/150. The search turned up a second load
+    flake, once in 265 runs:
+    =save_in_flight_refuses_then_succeeds_after_completion= raced a
+    real five-byte write for its refusal — =finish_write= clears the
+    in-flight marker on the job thread the moment the bytes land — and
+    now holds the marker by hand for the refusal, then runs the
+    dispatched save to completion for the acceptance./
 79. [ ] (opened 2026-09-10): *Review avenues F1–F7 — disposition.* [/]
     The seven feature avenues of =docs/code_review_2026_09_08.org=
     ("Feature avenues to explore"), assessed against the code on

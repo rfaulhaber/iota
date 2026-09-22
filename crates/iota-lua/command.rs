@@ -1686,9 +1686,19 @@ mod tests {
         runtime.exec(r#"TEST_BUFFER:insert(0, "data\n")"#).unwrap();
         define_save_command(&runtime);
 
-        let outcome = dispatcher.dispatch(runtime.lua(), "io_save").unwrap();
-        assert!(matches!(outcome, Dispatch::Demoted(_)));
-        // A second stage on the same path, while the write is in flight, refuses.
+        // Hold the path in flight by hand: a dispatched write clears its
+        // marker on the job thread the moment the bytes land, so racing a
+        // real write for the refusal is load-sensitive.
+        let held = io_effects::stage_write(
+            runtime.lua(),
+            BufferId::default(),
+            path.clone(),
+            0,
+            io_effects::PendingContent::Bytes(Vec::new()),
+        )
+        .unwrap()
+        .unwrap();
+        // A second stage on the same path, while a write is in flight, refuses.
         let code = runtime
             .eval::<String>(
                 r#"(function()
@@ -1698,10 +1708,25 @@ mod tests {
             )
             .unwrap();
         assert_eq!(code, "save_in_flight");
+        // Abandon the held write: the marker clears and its entry goes.
+        io_effects::finish_write(
+            &io_effects::handle(runtime.lua()).unwrap(),
+            held,
+            &path,
+            true,
+        );
+        assert_eq!(io_effects::pending_writes(runtime.lua()), 0);
 
+        // A real save runs to completion through the dispatcher...
+        let outcome = dispatcher.dispatch(runtime.lua(), "io_save").unwrap();
+        assert!(matches!(outcome, Dispatch::Demoted(_)));
         pump_to_completion(&runtime, &mut dispatcher);
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "data\n");
+        let status = runtime.eval::<String>("SAVE_STATUS").unwrap();
+        assert!(status.starts_with("wrote "), "unexpected status: {status}");
+        assert!(runtime.eval::<bool>("SAVE_ERR == nil").unwrap());
 
-        // Once the write lands, the path is stageable again.
+        // ...and once the write lands, the path is stageable again.
         let ty = runtime
             .eval::<String>(r#"type(TEST_VIEW:stage_save(TEST_PATH))"#)
             .unwrap();
