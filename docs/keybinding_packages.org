@@ -599,7 +599,8 @@ K-13: =test_support= extraction, =parity.rs=, the §6 rows for every
 package; README/ARCHITECTURE/CHANGELOG/KNOWN-ISSUES/search.org/tui.org
 reconciled (the docs-conventions list in §12); the BETA checklist.
 /Proof:/ the table passes under vim, emacs, and cua; CI green on the
-three hosts. /Landed in two parts: the table (2026-09-10) and the
+three hosts /(2026-09-22, after the push's Linux-only flake — plan #78,
+unrelated to the table — was fixed)/. /Landed in two parts: the table (2026-09-10) and the
 reconcile (2026-09-11). The beta assertions themselves — the README
 status quote, the KNOWN-ISSUES title — wait for item 79's F1 and F7,
 which §12 requires, and land as the phase's closing commit./
@@ -637,12 +638,15 @@ KS-8 waits on item 79's navigation contract and is inside the BETA bar
   the selection paint must not move the keystroke p50 for a collapsed
   cursor (the common case adds no span).
 
-* 12. BETA criteria [4/8]
+* 12. BETA criteria [5/8]
 Phase 10's release line. All of:
 - [X] KS-1..KS-8 landed (the jump list is in; macros, KS-9, are out —
   K-14). /2026-09-11./
-- [ ] The parity table green on Linux, macOS, Windows — the =test-cross=
-  job runs on =main=, so this is the push that carries KS-7.
+- [X] The parity table green on Linux, macOS, Windows — the =test-cross=
+  job runs on =main=, so this is the push that carries KS-7. /The KS-7
+  push itself went red on Linux only, from the plan-#78 settle-window
+  flake in an LSP test, not the table; green on all three hosts
+  2026-09-22 (run 35785716381) once that test was made deterministic./
 - [ ] Item 79's three now-slices landed (they prevent data loss and
   close shipped known issues, and the jump list builds on the
   navigation contract — tracked there, required here). /F2 landed
