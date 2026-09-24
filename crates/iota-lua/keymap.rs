@@ -28,7 +28,7 @@
 //! state with `register = "prefix"` lets `"` await a single-character register
 //! name, delivered to the next command as `ctx.register`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use iota_core::editor::Editor;
@@ -237,6 +237,29 @@ impl Pending {
 #[derive(Default)]
 pub struct RouterState {
     pending: HashMap<ViewId, Pending>,
+    /// The keys each armed view has been fed since `iota.keymap.record(view,
+    /// true)` (docs/keybinding_packages.org §7): tokens only, appended by
+    /// [`InputRouter::feed_key`] after the key has resolved, so the key that
+    /// arms and the key that disarms are never part of the recording.
+    recording: HashMap<ViewId, Vec<String>>,
+    /// Tokens queued by `iota.keymap.inject`, each naming its view, in one
+    /// FIFO so a replay is deterministic across views. The server drains it
+    /// after the segment that queued it ([`InputRouter::drain_injection`]).
+    injection: VecDeque<(ViewId, String)>,
+}
+
+/// The macro bound (§7): both the most tokens the injection queue holds and
+/// the most one drain feeds. A replay is synchronous input, so the budget is
+/// what keeps a recursive macro (`@a` inside `a`) from hanging the loop: at
+/// ~40µs a keystroke it is well under a second of blocking.
+pub const MACRO_LIMIT: usize = 10_000;
+
+/// The text a replayed token self-inserts: an unmodified printable key's
+/// token is the character itself (the server's `key_token` /
+/// `printable_text` pair agree on that), every other token — a named key, a
+/// modified one — inserts nothing.
+fn token_text(token: &str) -> Option<&str> {
+    (token.chars().count() == 1).then_some(token)
 }
 
 fn router_state(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, RouterState>> {
@@ -285,7 +308,77 @@ impl InputRouter {
     ///
     /// `text` is the printable string a self-inserting fallback should commit
     /// (the character for an unmodified `Char` key), or `None`.
+    ///
+    /// A view armed by `iota.keymap.record` gets the token appended to its
+    /// recording once the key has been handled — whatever the key did, a
+    /// raise included — but only when the view was armed before the key too:
+    /// so the key that starts a recording and the key that stops it are left
+    /// out, and packages need no trimming (docs/keybinding_packages.org §7).
     pub fn feed_key(
+        &mut self,
+        lua: &Lua,
+        dispatcher: &mut Dispatcher,
+        client: u64,
+        view: ViewId,
+        token: &str,
+        text: Option<&str>,
+    ) -> mlua::Result<()> {
+        let armed_before = router_state(lua)?.recording.contains_key(&view);
+        let result = self.resolve_key(lua, dispatcher, client, view, token, text);
+        if armed_before
+            && let Ok(mut router) = router_state(lua)
+            && let Some(recording) = router.recording.get_mut(&view)
+        {
+            recording.push(token.to_owned());
+        }
+        result
+    }
+
+    /// Replay the injection queue as ordinary input (§7): each token goes
+    /// through [`resolve_key`](Self::resolve_key) under `client`, with full
+    /// demotion rights and no recording — a macro replayed while recording
+    /// records the keys that invoked it, not its expansion. Feeds at most
+    /// [`MACRO_LIMIT`] tokens, then drops the rest (a recursive macro ends
+    /// here); a token whose command raises drops the rest too, as vim aborts
+    /// a macro on the first error. Returns how many tokens were fed.
+    pub fn drain_injection(
+        &mut self,
+        lua: &Lua,
+        dispatcher: &mut Dispatcher,
+        client: u64,
+    ) -> mlua::Result<usize> {
+        let mut fed = 0;
+        loop {
+            let next = router_state(lua)?.injection.pop_front();
+            let Some((view, token)) = next else {
+                return Ok(fed);
+            };
+            if fed >= MACRO_LIMIT {
+                log::warn!("macro replay stopped after {MACRO_LIMIT} keys — a recursive macro?");
+                Self::clear_injection(lua);
+                return Ok(fed);
+            }
+            fed += 1;
+            let text = token_text(&token);
+            if let Err(err) = self.resolve_key(lua, dispatcher, client, view, &token, text) {
+                log::warn!("macro replay aborted at key {fed} ({token}): {err}");
+                Self::clear_injection(lua);
+                return Ok(fed);
+            }
+        }
+    }
+
+    /// Drop every queued injected token (the C-g sweep's leg, beside
+    /// `Dispatcher::clear_spawns`): queued-but-unfed input is pending work.
+    pub fn clear_injection(lua: &Lua) {
+        if let Ok(mut router) = router_state(lua) {
+            router.injection.clear();
+        }
+    }
+
+    /// The resolution body of [`feed_key`](Self::feed_key), without the
+    /// recording bookkeeping: what a replayed token runs through.
+    fn resolve_key(
         &mut self,
         lua: &Lua,
         dispatcher: &mut Dispatcher,
@@ -735,6 +828,64 @@ fn install_router_state(lua: &Lua) -> mlua::Result<()> {
             }
             Ok(Value::Table(out))
         })?,
+    )?;
+    // `iota.keymap.record(view, armed)` (§7): arming starts a fresh
+    // recording for the view; disarming returns the tokens captured, or nil
+    // when the view was not recording. Called from inside a binding's
+    // dispatch, so the borrow is short and calls no Lua.
+    keymap.set(
+        "__record",
+        lua.create_function(
+            |lua, (view, armed): (mlua::UserDataRef<ViewHandle>, bool)| {
+                let mut router = router_state(lua)?;
+                let view = view.view_id();
+                if armed {
+                    router.recording.insert(view, Vec::new());
+                    return Ok(Value::Nil);
+                }
+                let Some(mut tokens) = router.recording.remove(&view) else {
+                    return Ok(Value::Nil);
+                };
+                // The sequence that invoked the disarming command is not part
+                // of the macro. Its last key is never appended (the append
+                // follows resolution, and the recording is gone by then), but
+                // the keys before it — the `C-x` of emacs's `C-x )` — were fed
+                // while armed and are the recording's tail: drop them. The
+                // pending entry still holds the whole sequence at this point,
+                // since it outlives the dispatch for exactly this kind of read.
+                let prefix = router
+                    .pending
+                    .get(&view)
+                    .map_or(0, |pending| pending.tokens.len().saturating_sub(1));
+                tokens.truncate(tokens.len().saturating_sub(prefix));
+                drop(router);
+                let out = lua.create_table()?;
+                for (i, token) in tokens.iter().enumerate() {
+                    out.set(i + 1, token.as_str())?;
+                }
+                Ok(Value::Table(out))
+            },
+        )?,
+    )?;
+    // `iota.keymap.inject(view, tokens)` (§7): queue `tokens` for the drain
+    // that ends this segment. Refuses the whole batch — `nil, err` — when it
+    // would carry the queue past MACRO_LIMIT, so a `1000000@a` cannot hoard
+    // memory before it is cut off by the drain's budget anyway.
+    keymap.set(
+        "__inject",
+        lua.create_function(
+            |lua, (view, tokens): (mlua::UserDataRef<ViewHandle>, Vec<String>)| {
+                let mut router = router_state(lua)?;
+                if router.injection.len() + tokens.len() > MACRO_LIMIT {
+                    return Ok((Value::Nil, Some("injection queue full")));
+                }
+                let view = view.view_id();
+                router
+                    .injection
+                    .extend(tokens.into_iter().map(|token| (view, token)));
+                Ok((Value::Boolean(true), None))
+            },
+        )?,
     )?;
     Ok(())
 }

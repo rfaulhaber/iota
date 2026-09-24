@@ -279,7 +279,8 @@ query-replace are the Phase 7 engine unchanged.
   after the segment, feeding each token through =feed_key= as if
   typed — because a command cannot re-enter the router from inside a
   dispatch. vim's =q=/=@= and emacs's =F3=/=F4= are policy over it.
-  Out of the BETA bar unless the phase runs ahead.
+  Out of the BETA bar unless the phase runs ahead. /It did: KS-9
+  landed 2026-09-24 (§7 as built, §13)./
 
 * 3. Explainable keys (F3)
 ** 3.1 The trace
@@ -408,9 +409,9 @@ Alt arrives as =M-= from both clients already (=key_token=).
 | Case/transpose =M-u M-l M-c C-t M-t= | =apply_operator= over K-8 runs | — |
 | =C-o= open-line, =C-d=, =<bs>=, =TAB= | =view:insert=, =delete_*=, =indent-line= | — |
 
-Not v1: keyboard macros (§7), rectangles (=C-x r=), registers
-(=C-x r s=), =M-x= history beyond the ring, =C-x C-b= list (the
-switcher's list suffices), tab bars, multiple frames.
+Not v1: rectangles (=C-x r=), registers (=C-x r s=), =M-x= history
+beyond the ring, =C-x C-b= list (the switcher's list suffices), tab
+bars, multiple frames. Keyboard macros are §7 (landed as KS-9).
 
 * 6. Parity (K-13)
 The table's first rows, one per editing idea both packages express:
@@ -437,22 +438,52 @@ below, substitute on a line, search then jump back; vim's =J=
 column filled in). A =vim_caret= column records where vim's caret
 differs by design (the =<esc>= step-back, a paste, a join)./
 
-* 7. Macros (K-14, designed, built last)
-- Engine: =RouterState= gains an optional per-view /recording/ (a
-  =Vec<(token, text)>=) that =feed_key= appends to when armed;
-  =iota.keymap.record(view, true|false)= arms/disarms and returns the
-  captured list; =iota.keymap.inject(view, tokens)= pushes onto a
-  per-view injection queue that the server drains after the current
-  segment, feeding each token through =feed_key= under the same client
-  — the =spawn= queue's shape (CS-3), so a replayed macro is ordinary
-  input with full demotion rights and the C-g sweep clears it.
-- vim: =q{reg}= records into a register (tokens space-joined, so ="ap=
-  shows the macro and =:let=-style editing is possible later), =q=
-  stops, =@{reg}= injects, =@@= repeats, a count injects N times.
-- emacs: =F3=/=C-x (= start, =F4=/=C-x )= stop, =F4=/=C-x e= run.
-- Degenerate: recursion (=@a= inside =a=) is bounded by the queue cap;
-  recording across a state change records tokens, not states, exactly
-  like vim.
+* 7. Macros (K-14, built as KS-9)
+- Engine: =RouterState= gains a per-view /recording/ — the tokens fed
+  to an armed view — and one injection FIFO of =(view, token)= pairs.
+  =iota.keymap.record(view, true|false)= arms, or disarms and returns
+  the captured token list (=nil= when the view was idle); the router
+  appends a token only when the view was armed both before and after
+  the key, and the disarm drops the earlier keys of the sequence that
+  invoked it (the =C-x= of =C-x )=, still in the pending entry at that
+  point), so neither the arming nor the disarming sequence appears and
+  packages trim nothing. =iota.keymap.inject(view, tokens)= queues tokens that
+  the server drains at the head of the segment's =after_segment= —
+  before the LSP, completion and spawn sweeps — feeding each through
+  the router's resolution body under the segment's owner: the =spawn=
+  queue's shape (CS-3), so a replayed macro is ordinary input with
+  full demotion rights, lands in the segment's one render, and the
+  C-g sweep clears whatever a drain left. Replayed tokens bypass the
+  recording append, so recording =@a= captures =@ a=, not =a='s
+  expansion. A replayed token's self-insert text is derived from the
+  token (a single character inserts itself; named and modified keys
+  insert nothing), which is what the server's =key_token= /
+  =printable_text= pair produce for typed keys.
+- Bounds: =MACRO_LIMIT= (10 000) is both the most tokens the queue
+  holds — =inject= refuses a batch that would exceed it with =nil,
+  err= — and the most one drain feeds before dropping the rest with a
+  warning; a replayed command that raises drops the rest too, vim's
+  abort-on-error. Recording is unbounded (a forgotten =q= costs
+  memory, not correctness).
+- Engine, second: a binding's =capture= may be a predicate over =ctx=
+  as well as the flag =true= — evaluated for the winning binding only,
+  where =when= is, and reported the same way by =explain=. vim's =q=
+  needs it: a register name when idle, an immediate stop when armed
+  (=docs/keymap-state-mode.org= §6.1).
+- vim: =q{reg}= records into a register (a letter or digit; =qA=
+  appends), =q= stops, =@{reg}= replays, =@@= repeats the last register
+  replayed (one per session, as vim), a count replays N times. The
+  register holds the tokens space-joined — ="ap= shows the macro and
+  an edited register replays — with the space key spelled =<space>=
+  so the join is reversible. =recording @a= in the status while armed;
+  an empty register says so. =q= carries the =not_ui_mode_key= guard
+  the editing keys got after KS-4: a results window's own =q= (close)
+  still wins over the state map.
+- emacs: =F3=/=C-x (= start, =F4=/=C-x )= stop, =F4=/=C-x e= replay
+  the last macro defined, the universal argument as the count
+  (=C-u 3 F4=). One last macro per session, as emacs.
+- Not v1: committed text (paste, IME) has no token and is not
+  recorded; =:let @a=; =q:=; emacs's =C-x C-k= editing and counters.
 
 * 8. Jump list (F2)
 A neutral ring of positions, one per /window/ (the leaf of a client's
@@ -526,6 +557,26 @@ rather than freeing them eagerly, and why the slice waited on item
 - A region painted in a mirrored view: the paint is per view (cursors
   belong to views), so two clients on one view see the same region
   and two views on one buffer see their own.
+- Macros, recursion: =qa @a q= then =@a= replays until the drain's
+  budget (=MACRO_LIMIT= keys) and stops with a warning. vim ends a
+  recursive macro at the first /failing/ command; iota's motions clamp
+  rather than raise, so =qa j @a q= runs to the budget, not to the
+  last line. A replayed command that does raise ends the replay.
+- Macros, timing: a prefix the recording resolved by /timeout/ (a key
+  that is both complete and a prefix, in a state with the window on)
+  is replayed with the next token following at once, so it may resolve
+  to the longer binding instead. Recorded tokens carry no pauses; vim
+  behaves the same.
+- Macros and states: recording captures tokens, not states — a macro
+  recorded from normal mode and replayed from insert mode types its
+  keys, as vim would.
+- Macros and views: the recording and the queue name a view; a macro
+  that closes its own window ends at the first key the closed view
+  cannot resolve. Recording while a mirrored client types into the
+  same view records that client's keys too — the recording is the
+  view's, not the connection's.
+- A key whose command raises while recording is still recorded: the
+  raise is the key's outcome, the key was typed.
 
 * 10. Slice plan [/]
 ** DONE KS-1 — explainable keys
@@ -611,11 +662,15 @@ CLOSED: [2026-09-11 Fri]
 /Proof:/ =C-o=/=C-i= across buffers; a closed buffer's entries skip;
 the cap evicts oldest; emacs =C-u C-SPC= pops the mark ring.
 
-** TODO KS-9 — macros (optional, K-14)
+** DONE KS-9 — macros (K-14)
+CLOSED: [2026-09-24 Thu]
 §7.
 /Proof:/ =qa i x <esc> q 3@a=; a recursive macro terminates; =F3=
 … =F4= in emacs; a demoted command inside a macro does not reorder the
-remaining tokens (injection is ordinary input).
+remaining tokens (injection is ordinary input). /All four are tests in
+=crates/iota-lua/macros.rs= (twenty-four, plus one in the server for
+the drain's placement); the vim and emacs chords also ran live through
+the debug client./
 
 ** Dependencies
 KS-1 and KS-2 are independent and both precede the package work
@@ -623,7 +678,7 @@ KS-1 and KS-2 are independent and both precede the package work
 sequential within vim; KS-6 depends on KS-3 (the scanner) and KS-1
 (help bindings) but not on KS-4/5. KS-7 needs everything through KS-6.
 KS-8 waits on item 79's navigation contract and is inside the BETA bar
-(§12); KS-9 is optional.
+(§12); KS-9 is optional (and landed, 2026-09-24).
 
 * 11. Tests beyond the slice table
 - *Neutrality:* =baseline_default_is_neutral= keeps passing; a new
@@ -641,7 +696,8 @@ KS-8 waits on item 79's navigation contract and is inside the BETA bar
 * 12. BETA criteria [5/8]
 Phase 10's release line. All of:
 - [X] KS-1..KS-8 landed (the jump list is in; macros, KS-9, are out —
-  K-14). /2026-09-11./
+  K-14). /2026-09-11. KS-9 landed anyway on 2026-09-24; the bar did
+  not need it./
 - [X] The parity table green on Linux, macOS, Windows — the =test-cross=
   job runs on =main=, so this is the push that carries KS-7. /The KS-7
   push itself went red on Linux only, from the plan-#78 settle-window
@@ -675,6 +731,59 @@ Phase 10's release line. All of:
 
 * 13. As-built notes
 /(Filled per slice.)/
+
+*KS-9 (2026-09-24).* As §7 now reads; the section was rewritten to the
+built shape. Deviations from the sketch, each for a reason the code
+gave. The recording holds tokens only, not =(token, text)= pairs: a
+register stores a string, so replay had to derive the self-insert text
+from the token anyway, and one derivation (=token_text=: a single
+character is its own text) serves both — it is exactly what the
+server's =key_token= / =printable_text= produce for a typed key. One
+injection FIFO of =(view, token)= pairs rather than a queue per view,
+so a replay across views is deterministic. The append happens /after/
+resolution and only for a view armed before the key as well, which is
+what keeps the arming and disarming keys out of the recording without
+any package trimming its own list — and a raising command's key is
+recorded like any other. One live finding on top of that rule: emacs's
+=C-x )= is two keys, and its =C-x= was fed while still armed, so the
+macro ended in a stray =C-x=; on replay that =C-x= stayed pending as a
+prefix and swallowed the next key typed (=C-u=), whose digit then
+self-inserted. The disarm now trims the invoking sequence's earlier
+keys off the recording's tail — the pending entry outlives the dispatch
+precisely so a command can read the sequence that invoked it — pinned
+by a neutral test (a =<f9> <f10>= chord) and the emacs sequence itself. Replay runs through =resolve_key=, the
+resolution body =feed_key= wraps, so replayed keys are never recorded:
+recording =@a= captures =@ a=. The drain sits at the head of
+=after_segment= — under =owner.unwrap_or(0)=, as the hook drain does —
+so the LSP, completion and spawn sweeps see the replayed edits and the
+macro lands in the keystroke's own render (=crates/iota-server=:
+=injected_keys_replay_within_the_segment_that_queued_them=); the C-g
+sweep's =clear_injection= is defensive, since the drain empties the
+queue before the sweep runs. The recursion bound became a /drain
+budget/: a pure =@a=-inside-=a= keeps the queue at one entry, so a
+queue cap alone never fires; =MACRO_LIMIT= (10 000) caps both, and the
+two 10 000-key tests run in well under a second. A raising command
+aborts the rest of the replay (vim's rule), a motion that clamps does
+not (§9). The one engine addition the packages asked for: =capture= as
+a predicate, evaluated by =walk= and =explain= through a shared
+=iota.keymap.__captures= — vim's =q= is one binding that captures a
+register when idle and stops at once when armed, where the sketch's
+static flag would have made the stopping =q= wait for a key. In vim the
+register holds the space-joined tokens with the space key spelled
+=<space>= (the join must be reversible; ="ap= renders it), =qA=
+appends, =@@= repeats a session-wide last register, =recording @a=
+shows in the status, and =q= yields to a UI mode that binds it — the
+full suite caught the results window's =q= (close) losing to the new
+state binding, the KS-4 follow-up's lesson again; in emacs one last macro per session, the
+universal argument as =F4='s count, =F3=/=F4= plus the three =C-x=
+chords, the package header's "no keyboard macros" gap struck.
+Committed text is not recorded (a stated v1 limit, pinned by a test).
+Twenty-four tests in =crates/iota-lua/macros.rs= — the neutral
+mechanism under cua, the capture predicate, vim, emacs — and the one
+server test. Live: the vim chords (=qa ix<esc> q=, =3@a=, ="ap=, =qb
+@a q=, =@b=) and the emacs =C-x= chords with =C-u 3 C-x e= through the
+debug client; =F3=/=F4= only in tests, since the debug client has no
+function-key spelling.
 
 *KS-7 (table 2026-09-10, reconcile 2026-09-11).* Part one landed the
 table as K-13 designed — ten rows, three tests (=parity_vim=,
@@ -824,7 +933,8 @@ travels as =M-x= from both clients). Decisions the code forced:
 - *=C-s= inside a search* is the search state's =<cr>= accept followed
   by =search-next= — two bindings the package adds to the core =search=
   state's map, since that state's step functions are private.
-- *Not v1, stated in the file:* macros (KS-9), =C-l= (no scroll
+- *Not v1, stated in the file:* macros (KS-9 — landed 2026-09-24, the
+  gap struck from the file), =C-l= (no scroll
   primitive), rectangles and registers, =M-t=, =C-x C-o=. (=C-x b= /
   =C-x k= / =C-x C-b= landed with item 79's switcher the next day, and
   the mark ring with KS-8.)

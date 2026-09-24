@@ -979,6 +979,77 @@ local last = {}        -- view id -> { replay = fn }
 local insert_rec = {}  -- view id -> { prefix = fn|nil, text = "", dirty = bool }
 local replaying = {}   -- view id -> bool
 
+-- ── Keyboard macros (K-14, docs/keybinding_packages.org §7) ──────────────────
+-- `q{reg}` records every key until the next `q` into a register, `@{reg}`
+-- replays it as ordinary input (`iota.keymap.inject`), `@@` repeats the last
+-- register replayed, a count replays that many times, and `qA` appends like
+-- `"Ayy`. The register holds the tokens space-joined — `"ap` shows a macro
+-- and an edited register can be replayed — so the space key itself is spelled
+-- `<space>` in it and parsed back. vim keeps one `@@` register, not one per
+-- view; the recording target is per view because the recording is.
+local recording = {}   -- view id -> the register being recorded into
+local last_macro = nil -- the register `@@` repeats
+
+local function macro_join(tokens)
+  local out = {}
+  for i, token in ipairs(tokens) do out[i] = token == " " and "<space>" or token end
+  return table.concat(out, " ")
+end
+
+local function macro_split(text)
+  local tokens = {}
+  for word in text:gmatch("%S+") do tokens[#tokens + 1] = word == "<space>" and " " or word end
+  return tokens
+end
+
+local function macro_start(ctx, reg)
+  if not reg or not reg:match("^[%w]$") then
+    iota.message("Invalid register for a macro: " .. tostring(reg))
+    return
+  end
+  recording[ctx.view:id()] = reg
+  iota.keymap.record(ctx.view, true)
+  iota.status("recording @" .. reg)
+end
+
+local function macro_stop(ctx)
+  local id = ctx.view:id()
+  local reg = recording[id]
+  recording[id] = nil
+  local text = macro_join(iota.keymap.record(ctx.view, false) or {})
+  if is_upper(reg) then
+    reg = reg:lower()
+    local old = iota.register.get(reg)
+    local head = old and old[1] or ""
+    if #head > 0 then text = #text > 0 and (head .. " " .. text) or head end
+  end
+  iota.register.set(reg, { text }, false)
+  iota.status("")
+end
+
+local function macro_run(ctx, reg, count)
+  if reg == "@" then reg = last_macro end
+  if not reg then
+    iota.message("No previously used register")
+    return
+  end
+  local slots = iota.register.get(reg:lower())
+  local text = slots and slots[1]
+  if not text or #text == 0 then
+    iota.message("Register " .. reg .. " is empty")
+    return
+  end
+  last_macro = reg
+  local tokens = macro_split(text)
+  for _ = 1, count do
+    local ok, err = iota.keymap.inject(ctx.view, tokens)
+    if not ok then
+      iota.message("Macro replay stopped: " .. tostring(err))
+      break
+    end
+  end
+end
+
 -- Operators `.` replays; yank never becomes the record. Indent/case/reindent
 -- join delete/change here (KS-4) — every edit-producing operator but yank.
 local CHANGE_OP = {
@@ -2314,6 +2385,17 @@ iota.state.define("normal", {
     ["r"] = { run = function(ctx) begin_replace_char(ctx) end, desc = "Replace N characters: r{char}" },
     ["V"] = { run = function(ctx) vline_enter(ctx) end, desc = "Enter visual line mode" },
     ["."] = { run = function(ctx) play(ctx) end, desc = "Repeat the last change" },
+    -- Macros (§7): `q` takes a register name only while idle — armed, it
+    -- stops at once — so its capture is a predicate rather than a flag. A
+    -- results window's own `q` (close) still wins, like `<cr>` above.
+    ["q"] = { capture = function(ctx) return recording[ctx.view:id()] == nil end,
+      when = not_ui_mode_key,
+      run = function(ctx)
+        if recording[ctx.view:id()] then macro_stop(ctx) else macro_start(ctx, ctx.arg) end
+      end,
+      desc = "Record a macro into a register: q{reg} … q" },
+    ["@"] = { capture = true, run = function(ctx) macro_run(ctx, ctx.arg, ctx.count or 1) end,
+      desc = "Replay a macro: @{reg}, @@ repeats the last one" },
     -- Named marks (§9.5): the next key is the mark name (`ctx.arg`, §6.1 capture).
     ["m"] = { capture = true, run = function(ctx) set_mark(ctx, ctx.arg) end, desc = "Set a mark: m{a-z}" },
     ["`"] = { capture = true, run = function(ctx) goto_mark(ctx, ctx.arg, false) end,

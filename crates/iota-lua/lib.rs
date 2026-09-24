@@ -11,6 +11,9 @@ pub mod highlight;
 pub mod io_effects;
 pub mod keymap;
 pub mod lsp;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod macros;
 pub mod node;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

@@ -255,7 +255,7 @@ whole pending state — vim's =m<esc>= abort, the exact mirror of ="<esc>=.
 
 This is neutral mechanism: the engine never learns what the argument /means/
 (a mark name, a register, a literal to insert). vim binds =m=/=`=/='= with
-=capture = true=; a macro package would bind =q=/=@= the same way; nothing in
+=capture = true=, and =@= the same way; nothing in
 Rust knows about marks. Any accumulated count rides through to the captured
 command (so a future =3rx= works). The register prefix (="=) remains its own
 specialized rule rather than being re-expressed over capture — ="= feeds
@@ -267,6 +267,14 @@ The walk (=iota.keymap.walk=) reports =capture= beside =run= so the router sees
 it without a second lookup; =capture= is treated as binding metadata (like
 =run=/=when=/=desc=), never as a continuation key, so a =capture= binding stays
 a leaf rather than looking like an ambiguous prefix.
+
+/As built (KS-9, 2026-09-24):/ =capture= may also be a predicate over =ctx=,
+evaluated only for the binding that won — where =when= runs — and reported
+the same way by =explain= (=iota.keymap.__captures= is the one evaluation
+both use). vim's =q= is the case: one binding that takes a register name
+while idle and stops the recording at once while armed; a static flag would
+have made the stopping =q= wait for a key it then had to swallow or re-inject
+(=docs/keybinding_packages.org= §7).
 
 * 7. Ambiguity timeout
 A pending sequence that is /both/ a complete binding and a prefix (=d= vs =dd=)

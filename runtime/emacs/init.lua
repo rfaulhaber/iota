@@ -10,9 +10,9 @@
 -- (K-12), and `last-command` is bookkeeping the package keeps for itself
 -- (K-11). Nothing here patches Rust; nothing leaks into iota.keymap.base.
 --
--- v1 gaps, stated: no keyboard macros (KS-9); `C-l` recenter waits for a
--- scroll primitive; no rectangles or registers (`C-x r`); `M-t`
--- transpose-words and `C-x C-o` are unbound.
+-- v1 gaps, stated: `C-l` recenter waits for a scroll primitive; no
+-- rectangles or registers (`C-x r`); `M-t` transpose-words and `C-x C-o` are
+-- unbound.
 
 -- ── Per-view bookkeeping ─────────────────────────────────────────────────────
 
@@ -67,6 +67,48 @@ local function arg(ctx, default)
     return a.value
   end
   return ctx.count or default
+end
+
+-- ── Keyboard macros (K-14, docs/keybinding_packages.org §7) ──────────────────
+-- `F3` / `C-x (` start defining, `F4` / `C-x )` end, `F4` / `C-x e` replay the
+-- last macro defined, with the universal argument as the repeat count. emacs
+-- keeps one last macro, not one per view; the recording itself is per view.
+local kbd_macro = nil -- the tokens of the last keyboard macro defined
+local defining = {}   -- view id → true between F3 and F4
+
+local function kmacro_start(ctx)
+  defining[ctx.view:id()] = true
+  iota.keymap.record(ctx.view, true)
+  iota.status("Defining kbd macro...")
+end
+
+local function kmacro_end(ctx)
+  local id = ctx.view:id()
+  if not defining[id] then
+    iota.message("Not defining a keyboard macro")
+    return
+  end
+  defining[id] = nil
+  kbd_macro = iota.keymap.record(ctx.view, false) or kbd_macro
+  iota.status("Keyboard macro defined")
+end
+
+local function kmacro_call(ctx)
+  if not kbd_macro then
+    iota.message("No keyboard macro defined")
+    return
+  end
+  for _ = 1, arg(ctx, 1) do
+    local ok, err = iota.keymap.inject(ctx.view, kbd_macro)
+    if not ok then
+      iota.message("Keyboard macro stopped: " .. tostring(err))
+      break
+    end
+  end
+end
+
+local function kmacro_end_or_call(ctx)
+  if defining[ctx.view:id()] then kmacro_end(ctx) else kmacro_call(ctx) end
 end
 
 -- ── The command wrapper (K-11) ────────────────────────────────────────────────
@@ -602,6 +644,9 @@ local keymaps = {
   ["<end>"]     = motion("move-end-of-line", line_end),
   -- The argument
   ["C-u"]       = cmd("universal-argument", feed_universal, { keeps_arg = true, keeps_mark = true, desc = "Universal argument: C-u [digits]" }),
+  -- Keyboard macros
+  ["<f3>"]      = cmd("kmacro-start-macro", kmacro_start, { keeps_mark = true, desc = "Start defining a keyboard macro" }),
+  ["<f4>"]      = cmd("kmacro-end-or-call-macro", kmacro_end_or_call, { keeps_mark = true, desc = "End the keyboard macro being defined, or replay the last one" }),
   -- Mark and region
   -- Ctrl-space tokenizes as `C- ` (the server folds the modifier onto the
   -- character); `C-@` is what a terminal without the modifier sends.
@@ -642,6 +687,9 @@ local keymaps = {
   ["M-x"]       = cmd("execute-extended-command", function(ctx) iota.commandline.enter(ctx, "M-x ") end, { keeps_mark = true, desc = "Run a command by name" }),
   -- Prefix maps: wait forever (timeout = false on the state).
   ["C-x"] = {
+    ["("]   = cmd("kmacro-start-macro", kmacro_start, { keeps_mark = true, desc = "Start defining a keyboard macro" }),
+    [")"]   = cmd("kmacro-end-macro", kmacro_end, { keeps_mark = true, desc = "End the keyboard macro being defined" }),
+    ["e"]   = cmd("kmacro-end-and-call-macro", kmacro_call, { keeps_mark = true, desc = "Replay the last keyboard macro" }),
     ["C-s"] = { run = "save", desc = "Save the buffer" },
     ["C-f"] = { run = "edit", desc = "Open a file" },
     ["C-w"] = cmd("write-file", write_file, { desc = "Save the buffer under a new name" }),

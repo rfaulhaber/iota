@@ -675,6 +675,22 @@ impl ServeLoop {
     /// returned flags, `gone` means the owner's session must be removed by
     /// the caller — a send failed, or the segment asked to quit.
     fn after_segment(&mut self, owner: Option<ConnId>) -> AfterInput {
+        // Replay what the segment queued via `iota.keymap.inject` — a macro's
+        // keys (docs/keybinding_packages.org §7) — as ordinary input under the
+        // segment's owner. First, so the sweeps below see the replayed edits
+        // and the whole macro lands in this segment's render. An ownerless
+        // segment feeds under the null client, as the hook drain does.
+        {
+            let Self {
+                runtime,
+                dispatcher,
+                input,
+                ..
+            } = &mut *self;
+            if let Err(err) = input.drain_injection(runtime.lua(), dispatcher, owner.unwrap_or(0)) {
+                log::warn!("macro replay failed: {err}");
+            }
+        }
         // The LSP dirty sweep (docs/lsp.org L-4): every edit source ends its
         // segment here, so a version compare against the sync ledger is the
         // whole keystroke-path cost of document sync.
@@ -748,6 +764,10 @@ impl ServeLoop {
         let cancelled = self.dispatcher.parked_count();
         self.dispatcher.cancel_all();
         Dispatcher::clear_spawns(self.runtime.lua());
+        // Queued macro keys are pending input too. The drain at the head of
+        // `after_segment` empties the queue before the sweep runs, so this is
+        // the contract's belt to that brace.
+        InputRouter::clear_injection(self.runtime.lua());
         self.command_owners.clear();
         // Command-bound prompt/clipboard entries drop — the late reply then
         // hits a missing entry and no-ops (CG1-6). Fire-and-forget clipboard
@@ -2826,6 +2846,52 @@ mod tests {
             }
             other => panic!("expected delta, got {other:?}"),
         }
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    /// KS-9 (docs/keybinding_packages.org §7): tokens a command queues with
+    /// `iota.keymap.inject` replay inside the segment that queued them — the
+    /// key's first render already carries the replayed keys' edits, and
+    /// nothing waits for the next keystroke.
+    #[test]
+    fn injected_keys_replay_within_the_segment_that_queued_them() {
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(
+                r#"
+                    iota.keymap.base["a"] = function(ctx)
+                      ctx.view:insert("[")
+                      iota.keymap.inject(ctx.view, { "x", "y" })
+                    end
+                "#,
+            )
+            .unwrap();
+            srv.run(server)
+        });
+
+        hello(&client);
+
+        client
+            .send(FromClient::Notification(ClientNotification::Key(
+                KeyEvent::new(KeyCode::Char('a'), Modifiers::NONE),
+            )))
+            .unwrap();
+
+        let text = loop {
+            let message = client.recv().unwrap();
+            if let Some(text) = render_text(&message) {
+                break text;
+            }
+        };
+        assert_eq!(
+            text, "[xy",
+            "the replay should land in the key's own render"
+        );
 
         client
             .send(FromClient::Notification(ClientNotification::Goodbye))

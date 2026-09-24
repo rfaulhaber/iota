@@ -137,6 +137,16 @@ runs one scenario set under vim, emacs and cua.
   and jump back, and more — under vim, emacs and cua, asserting the
   same text and, where the packages agree by design, the same caret.
   It is the regression net for every later keymap change.
+- Keyboard macros (KS-9): vim's =q{reg}= … =q= records into a register
+  (=qA= appends; ="ap= shows the keys, space-joined), =@{reg}= replays,
+  =@@= repeats, =3@a= counts; emacs's =F3=/=C-x (= and =F4=/=C-x )=
+  define one, =F4=/=C-x e= replay it, =C-u 3 F4= repeats. Replay is
+  ordinary input — a command that waits on a server or a prompt parks
+  as usual and the keys after it are not held — bounded at 10 000 keys
+  per replay so a recursive macro ends, and stopped by the first
+  command that raises. Two neutral primitives back both packages:
+  =iota.keymap.record(view, armed)= and =iota.keymap.inject(view,
+  tokens)=; a binding's =capture= may now be a predicate.
 
 ** Protocol
 - Wire 1.x → 2.0 (GC-P), breaking: the GU-1 =Style= widening

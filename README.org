@@ -53,12 +53,12 @@ Wire protocol: 2.1 (frozen discipline, see CHANGELOG) · Release stage: alpha
 | Syntax highlighting + injections, indentation        | ✅             |
 | Incremental search, project search, replace          | ✅             |
 | Splits/windows, mouse, clipboard, bracketed paste    | ✅             |
-| vim package (modal, counts, registers, ex basics)    | ✅             |
+| vim package (modal, counts, registers, macros, ex)   | ✅             |
 | CUA default keymap                                   | ✅             |
 | Layout/window scripting from Lua                     | ✅             |
 | LSP (diagnostics, hover, refs, rename, actions, fmt) | ✅             |
 | Completion (buffer-word, path, command, LSP sources) | ✅             |
-| emacs keymap package                                 | ✅             |
+| emacs keymap package (kill ring, mark, macros)       | ✅             |
 | =:s= in the vim package                              | ✅             |
 | Explainable keys (=describe-key=, command browsers)  | ✅             |
 | Buffer switcher and jump list                        | ✅             |

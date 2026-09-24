@@ -53,6 +53,17 @@ local function is_metadata(key)
   return key == "run" or key == "when" or key == "desc" or key == "capture"
 end
 
+-- Whether a resolved binding wants the next key as its literal argument
+-- (§6.1). `capture` is normally the flag `true`; a predicate decides per
+-- keystroke instead — vim's `q` takes a register name when idle and stops the
+-- recording at once when armed (docs/keybinding_packages.org §7). Evaluated
+-- where `when` is: only for the binding that won.
+function iota.keymap.__captures(node, ctx)
+  local c = node.capture
+  if type(c) == "function" then return c(ctx) == true end
+  return c == true
+end
+
 -- Walk the candidate maps for the full token sequence and report facts for the
 -- Rust router to act on:
 --   run      = the complete binding at this node, resolved through `when`
@@ -90,7 +101,7 @@ function iota.keymap.walk(ctx, tokens)
         -- candidate map rather than swallowing the key.
         if type(r) == "function" and (guard == nil or guard(ctx)) then
           run = r
-          capture = node.capture == true
+          capture = iota.keymap.__captures(node, ctx)
         end
       end
     end
@@ -183,7 +194,7 @@ function iota.keymap.explain(ctx, tokens)
           end
           if pass then
             winner, run_name, row.winner = i, row.run, true
-            row.capture = node.capture == true
+            row.capture = iota.keymap.__captures(node, ctx)
             capture = row.capture
           end
         end
@@ -213,6 +224,34 @@ function iota.keymap.pending(view)
   assert(view ~= nil, "iota.keymap.pending: need a view")
   if iota.keymap.__pending == nil then return nil end
   return iota.keymap.__pending(view)
+end
+
+-- Keyboard macros (docs/keybinding_packages.org §7): the neutral record and
+-- replay primitives packages build `q`/`@` and `F3`/`F4` on.
+--
+-- `record(view, true)` arms `view`: every key it is fed from the *next*
+-- keystroke on is appended to a recording (the arming key is not). `record(
+-- view, false)` disarms and returns the captured tokens as a list — without
+-- the sequence that invoked the disarm, all of it (`C-x )`, not just the
+-- `)`) — or nil when the view was not recording. Committed text (paste,
+-- IME) has no token and is not recorded.
+function iota.keymap.record(view, armed)
+  assert(view ~= nil, "iota.keymap.record: need a view")
+  assert(type(armed) == "boolean", "iota.keymap.record: armed must be a boolean")
+  return iota.keymap.__record(view, armed)
+end
+
+-- Queue `tokens` (a list of canonical key tokens) to replay into `view` as
+-- ordinary input once the current segment ends: each token resolves through
+-- the keymap under the acting client, a command that yields demotes as usual,
+-- and the keys replayed are not themselves recorded. Bounded: a batch that
+-- would carry the queue past the macro limit is refused with nil, err, and a
+-- drain feeds at most that many keys before dropping the rest, which is how a
+-- recursive macro ends. Returns true when queued.
+function iota.keymap.inject(view, tokens)
+  assert(view ~= nil, "iota.keymap.inject: need a view")
+  assert(type(tokens) == "table", "iota.keymap.inject: tokens must be a list")
+  return iota.keymap.__inject(view, tokens)
 end
 
 -- Committed text bypasses key resolution and self-inserts as one batch (§3).

@@ -1984,8 +1984,16 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     (=crates/iota-lua/parity.rs=: fifteen rows under vim, emacs and
     cua, an =answers= column for emacs's prompting =M-%=), the
     =test_support= extraction, the doc reconcile, §12 as a checklist;
-    the Breaking audit found nothing. Left: macros (KS-9, optional);
-    then item 79's F1 and F7, and the closing commit that flips the
+    the Breaking audit found nothing. KS-9 landed 2026-09-24 — the
+    neutral record/inject mechanism (a per-view recording the router
+    appends to after each key, one injection FIFO the server drains at
+    the head of =after_segment= as ordinary input, =MACRO_LIMIT= as
+    queue cap and drain budget, a raising key aborting the replay,
+    =capture= as a predicate for vim's =q=), vim's =q{reg} q @{reg}
+    @@= with counts and =qA= append over the register store, emacs's
+    =F3 F4 C-x ( ) e= with the universal argument; twenty-four tests
+    plus one in the server (=docs/keybinding_packages.org= §7, §13).
+    Left: item 79's F1 and F7, and the closing commit that flips the
     README status quote and the KNOWN-ISSUES title to beta.
 
 * DONE Phase 0: Pre-Code Design Closure
