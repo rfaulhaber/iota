@@ -342,7 +342,12 @@ end
 iota.command.define("wq", function(ctx) save_then_quit(ctx, false) end, { desc = "Save and leave" })
 iota.command.define("x", function(ctx) save_then_quit(ctx, true) end, { desc = "Save if changed, then leave" })
 iota.command.define("q!", function() iota.quit() end, { desc = "Leave without saving" })
-iota.command.define("w!", function(ctx) iota.command.run(ctx, "save", ctx.args) end, { desc = "Save the buffer" })
+-- `:w!` answers the changed-on-disk question up front (async-loop.org §8.5).
+iota.command.define("w!", function(ctx)
+  local args = { force = true }
+  if ctx.args then args[1] = ctx.args[1] end
+  iota.command.run(ctx, "save", args)
+end, { desc = "Save the buffer, overwriting a file that changed on disk" })
 iota.command.define("noh", function(ctx) iota.command.run(ctx, "search-clear", {}) end, { desc = "Clear the search highlight" })
 -- Buffers (item 79): the neutral switcher under vim's spellings.
 iota.command.define("e!", function(ctx) iota.command.run(ctx, "reload", ctx.args) end, { desc = "Reload the file, discarding changes" })

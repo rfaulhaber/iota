@@ -6,7 +6,7 @@ use iota_core::{
     mark::{Bias, MarkId},
     search::{SearchQuery, SearchSpec},
 };
-use mlua::{IntoLuaMulti, UserData};
+use mlua::{IntoLuaMulti, Table, UserData};
 use slotmap::Key;
 
 use super::error::LuaResultExt;
@@ -450,6 +450,7 @@ impl UserData for BufferHandle {
                 text,
                 encoding: file_encoding,
                 lossy,
+                identity,
                 new_file,
             } = loaded;
             let mut editor = lua
@@ -476,6 +477,7 @@ impl UserData for BufferHandle {
                 return io_refusal(lua, "no_buffer", "buffer closed".to_owned());
             };
             buf.set_file_path(Some(path.clone()));
+            buf.set_disk_identity(identity);
             buf.set_encoding(file_encoding);
             buf.set_lossy_load(lossy);
             buf.set_modified(false);
@@ -492,7 +494,8 @@ impl UserData for BufferHandle {
         // version are read under this one `with_buffer` borrow, same as
         // `ViewHandle::stage_save`; materializing and encoding it happens in
         // the background job (AL2-3).
-        methods.add_method("stage_save", |lua, this, ()| {
+        methods.add_method("stage_save", |lua, this, opts: Option<Table>| {
+            let force = crate::view::parse_force(opts.as_ref())?;
             let prepared = this.with_buffer(lua, |buf| {
                 if buf.is_lossy_load() {
                     return Ok(Err((
@@ -507,12 +510,13 @@ impl UserData for BufferHandle {
                     store: buf.snapshot_store(),
                     encoding: buf.encoding(),
                 };
-                Ok(Ok((path, buf.version(), content)))
+                let expected = crate::view::save_expectation(buf, force);
+                Ok(Ok((path, buf.version(), content, expected)))
             })?;
             match prepared {
                 Err((code, message)) => io_refusal(lua, code, message),
-                Ok((path, version, content)) => {
-                    match io_effects::stage_write(lua, this.id, path, version, content)? {
+                Ok((path, version, content, expected)) => {
+                    match io_effects::stage_write(lua, this.id, path, version, content, expected)? {
                         Some(token) => token.into_lua_multi(lua),
                         None => io_refusal(
                             lua,
@@ -540,6 +544,7 @@ impl UserData for BufferHandle {
             let Some(buf) = editor.buffer_mut(staged.buffer) else {
                 return io_refusal(lua, "no_buffer", "buffer closed".to_owned());
             };
+            crate::view::record_landed(buf, &staged);
             if buf.version() == staged.version {
                 buf.set_modified(false);
             }

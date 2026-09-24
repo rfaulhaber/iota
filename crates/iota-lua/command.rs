@@ -94,9 +94,42 @@ enum ResumeValue {
     Unit,
     /// Resume with a string (e.g. the result of a fetch).
     Text(String),
-    /// Resume with an environmental outcome: `Ok(())` → `true`; `Err(message)`
-    /// → `nil, message`. Used by the file-IO effects (AL2-2).
-    Outcome(Result<(), String>),
+    /// Resume with an environmental outcome: `Ok(())` → `true`; `Err(failure)`
+    /// → `nil, message` — plus the failure's code as a third value when it
+    /// carries one. Used by the file-IO effects (AL2-2, F1-4).
+    Outcome(Result<(), JobFailure>),
+}
+
+/// An environmental failure crossing the park/resume boundary (AL2-2): the
+/// message every shim relays, plus a code for the one failure Lua tells apart
+/// by name — `changed_on_disk` (docs/async-loop.org §8.5, F1-4). `None`
+/// leaves the shim's generic code in place.
+struct JobFailure {
+    code: Option<&'static str>,
+    message: String,
+}
+
+impl From<String> for JobFailure {
+    fn from(message: String) -> Self {
+        Self {
+            code: None,
+            message,
+        }
+    }
+}
+
+impl JobFailure {
+    /// A core I/O error, with the disk conflict named for the `save` command.
+    fn from_io(err: &iota_core::error::Error) -> Self {
+        let code = match err {
+            iota_core::error::Error::ChangedOnDisk { .. } => Some("changed_on_disk"),
+            _ => None,
+        };
+        Self {
+            code,
+            message: err.to_string(),
+        }
+    }
 }
 
 impl ResumeValue {
@@ -105,7 +138,14 @@ impl ResumeValue {
             ResumeValue::Unit => Value::Nil.into_lua_multi(lua),
             ResumeValue::Text(text) => Value::String(lua.create_string(&text)?).into_lua_multi(lua),
             ResumeValue::Outcome(Ok(())) => true.into_lua_multi(lua),
-            ResumeValue::Outcome(Err(message)) => (Value::Nil, message).into_lua_multi(lua),
+            ResumeValue::Outcome(Err(JobFailure {
+                code: Some(code),
+                message,
+            })) => (Value::Nil, message, code).into_lua_multi(lua),
+            ResumeValue::Outcome(Err(JobFailure {
+                code: None,
+                message,
+            })) => (Value::Nil, message).into_lua_multi(lua),
         }
     }
 }
@@ -672,7 +712,11 @@ impl Dispatcher {
                 let token: u64 = table.get("token")?;
                 let staging = io_effects::handle(lua)?;
                 match io_effects::begin_job(lua, token) {
-                    IoJobStart::Write { path, content } => {
+                    IoJobStart::Write {
+                        path,
+                        content,
+                        expected,
+                    } => {
                         Some(self.scheduler.spawn(move |_cancel| async move {
                             // An atomic write must run to completion: its
                             // temp+rename lands wholly or not at all, and a
@@ -691,10 +735,14 @@ impl Dispatcher {
                                     encoding::encode(&text, encoding)
                                 }
                             };
-                            let result: Result<(), String> = io::write_atomic(&path, bytes)
-                                .await
-                                .map_err(|e| e.to_string());
-                            io_effects::finish_write(&staging, token, &path, result.is_err());
+                            let written = io::write_atomic(&path, bytes, expected).await;
+                            io_effects::finish_write(
+                                &staging,
+                                token,
+                                &path,
+                                written.as_ref().ok().copied(),
+                            );
+                            let result = written.map(|_| ()).map_err(|e| JobFailure::from_io(&e));
                             gate.send(Resumption {
                                 id,
                                 value: ResumeValue::Outcome(result),
@@ -717,6 +765,7 @@ impl Dispatcher {
                                             text: buffer.text(),
                                             encoding: buffer.encoding(),
                                             lossy: buffer.is_lossy_load(),
+                                            identity: buffer.disk_identity(),
                                             new_file: false,
                                         },
                                     );
@@ -735,6 +784,7 @@ impl Dispatcher {
                                             text: String::new(),
                                             encoding: encoding::Encoding::default(),
                                             lossy: false,
+                                            identity: None,
                                             new_file: true,
                                         },
                                     );
@@ -747,7 +797,7 @@ impl Dispatcher {
                             };
                             gate.send(Resumption {
                                 id,
-                                value: ResumeValue::Outcome(outcome),
+                                value: ResumeValue::Outcome(outcome.map_err(JobFailure::from)),
                             });
                             Ok::<(), JobError>(())
                         }))
@@ -770,7 +820,7 @@ impl Dispatcher {
                                 };
                             gate.send(Resumption {
                                 id,
-                                value: ResumeValue::Outcome(outcome),
+                                value: ResumeValue::Outcome(outcome.map_err(JobFailure::from)),
                             });
                             Ok::<(), JobError>(())
                         }))
@@ -780,7 +830,7 @@ impl Dispatcher {
                     IoJobStart::Unknown => {
                         gate.send(Resumption {
                             id,
-                            value: ResumeValue::Outcome(Err("stale io token".to_owned())),
+                            value: ResumeValue::Outcome(Err("stale io token".to_owned().into())),
                         });
                         None
                     }
@@ -1695,6 +1745,7 @@ mod tests {
             path.clone(),
             0,
             io_effects::PendingContent::Bytes(Vec::new()),
+            io::Expected::Any,
         )
         .unwrap()
         .unwrap();
@@ -1713,7 +1764,7 @@ mod tests {
             &io_effects::handle(runtime.lua()).unwrap(),
             held,
             &path,
-            true,
+            None,
         );
         assert_eq!(io_effects::pending_writes(runtime.lua()), 0);
 
@@ -2042,6 +2093,215 @@ mod tests {
 
         assert!(runtime.eval::<bool>("EDIT_ERR == nil").unwrap());
         assert_eq!(buffer_text(&runtime), "prompted content\n");
+    }
+
+    // ── F1: save-time conflict detection (docs/async-loop.org §8.5) ────
+
+    /// Open `path` into TEST_VIEW through the effect path, so the buffer
+    /// records the file's identity exactly as a real `:e` does.
+    fn load_into_test_view(runtime: &Rt, dispatcher: &mut Dispatcher, path: &camino::Utf8Path) {
+        runtime
+            .lua()
+            .globals()
+            .set("TEST_PATH", path.as_str())
+            .unwrap();
+        define_edit_command(runtime);
+        dispatcher.dispatch(runtime.lua(), "io_edit").unwrap();
+        pump_to_completion(runtime, dispatcher);
+        assert!(runtime.eval::<bool>("EDIT_ERR == nil").unwrap());
+    }
+
+    /// Like `define_save_command`, forcing past the disk check.
+    fn define_forced_save_command(runtime: &Rt) {
+        runtime
+            .exec(
+                r#"iota.command.define("io_save_force", function()
+                       SAVE_STATUS, SAVE_ERR = iota.io.save(TEST_VIEW, TEST_PATH, { force = true })
+                   end)"#,
+            )
+            .unwrap();
+    }
+
+    fn save_test_view(runtime: &Rt, dispatcher: &mut Dispatcher, command: &str) {
+        dispatcher.dispatch(runtime.lua(), command).unwrap();
+        pump_to_completion(runtime, dispatcher);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn save_refuses_a_file_changed_on_disk_with_its_own_code() {
+        let (runtime, mut dispatcher) = setup();
+        open_test_view(&runtime);
+        let dir = io_tempdir();
+        let path = io_path(&dir, "shared.txt");
+        fs_err::write(&path, b"original\n").unwrap();
+        load_into_test_view(&runtime, &mut dispatcher, &path);
+        runtime.exec(r#"TEST_BUFFER:insert(0, "mine: ")"#).unwrap();
+        // Another program rewrites the file (a different length, so the
+        // detection cannot hinge on a timestamp tick).
+        fs_err::write(&path, b"theirs, rewritten meanwhile\n").unwrap();
+        define_save_command(&runtime);
+
+        save_test_view(&runtime, &mut dispatcher, "io_save");
+
+        assert_eq!(
+            runtime.eval::<String>("SAVE_ERR.code").unwrap(),
+            "changed_on_disk"
+        );
+        assert!(
+            runtime
+                .eval::<String>("SAVE_ERR.message")
+                .unwrap()
+                .contains("changed on disk")
+        );
+        assert_eq!(
+            fs_err::read_to_string(&path).unwrap(),
+            "theirs, rewritten meanwhile\n",
+            "the foreign write survives"
+        );
+        assert!(runtime.eval::<bool>("TEST_BUFFER:is_modified()").unwrap());
+        // The refused write left no staging residue behind.
+        assert_eq!(io_effects::pending_writes(runtime.lua()), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_forced_save_overwrites_and_records_the_new_identity() {
+        let (runtime, mut dispatcher) = setup();
+        open_test_view(&runtime);
+        let dir = io_tempdir();
+        let path = io_path(&dir, "shared.txt");
+        fs_err::write(&path, b"original\n").unwrap();
+        load_into_test_view(&runtime, &mut dispatcher, &path);
+        runtime.exec(r#"TEST_BUFFER:insert(0, "mine: ")"#).unwrap();
+        fs_err::write(&path, b"theirs, rewritten meanwhile\n").unwrap();
+        define_forced_save_command(&runtime);
+        define_save_command(&runtime);
+
+        save_test_view(&runtime, &mut dispatcher, "io_save_force");
+
+        assert!(runtime.eval::<bool>("SAVE_ERR == nil").unwrap());
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "mine: original\n");
+        assert!(!runtime.eval::<bool>("TEST_BUFFER:is_modified()").unwrap());
+
+        // The forced write recorded what it landed, so the next plain save
+        // of a further edit is no conflict.
+        runtime.exec(r#"TEST_BUFFER:insert(0, "again ")"#).unwrap();
+        save_test_view(&runtime, &mut dispatcher, "io_save");
+
+        assert!(
+            runtime.eval::<bool>("SAVE_ERR == nil").unwrap(),
+            "{}",
+            runtime
+                .eval::<String>("tostring(SAVE_ERR and SAVE_ERR.message)")
+                .unwrap()
+        );
+        assert_eq!(
+            fs_err::read_to_string(&path).unwrap(),
+            "again mine: original\n"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_file_open_refuses_to_save_over_a_file_that_appeared() {
+        let (runtime, mut dispatcher) = setup();
+        open_test_view(&runtime);
+        let dir = io_tempdir();
+        let path = io_path(&dir, "brand-new.txt");
+        load_into_test_view(&runtime, &mut dispatcher, &path);
+        assert!(
+            runtime
+                .eval::<String>("EDIT_STATUS")
+                .unwrap()
+                .contains("[new file]")
+        );
+        runtime.exec(r#"TEST_BUFFER:insert(0, "mine")"#).unwrap();
+        fs_err::write(&path, b"someone else's\n").unwrap();
+        define_save_command(&runtime);
+
+        save_test_view(&runtime, &mut dispatcher, "io_save");
+
+        assert_eq!(
+            runtime.eval::<String>("SAVE_ERR.code").unwrap(),
+            "changed_on_disk"
+        );
+        assert!(
+            runtime
+                .eval::<String>("SAVE_ERR.message")
+                .unwrap()
+                .contains("exists on disk")
+        );
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "someone else's\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn save_as_onto_an_existing_file_is_refused_without_force() {
+        let (runtime, mut dispatcher) = setup();
+        open_test_view(&runtime);
+        let dir = io_tempdir();
+        let a = io_path(&dir, "a.txt");
+        let b = io_path(&dir, "b.txt");
+        fs_err::write(&a, b"a's content\n").unwrap();
+        fs_err::write(&b, b"b's content\n").unwrap();
+        load_into_test_view(&runtime, &mut dispatcher, &a);
+        runtime
+            .lua()
+            .globals()
+            .set("TEST_PATH", b.as_str())
+            .unwrap();
+        define_save_command(&runtime);
+        define_forced_save_command(&runtime);
+
+        save_test_view(&runtime, &mut dispatcher, "io_save");
+
+        assert_eq!(
+            runtime.eval::<String>("SAVE_ERR.code").unwrap(),
+            "changed_on_disk"
+        );
+        assert_eq!(fs_err::read_to_string(&b).unwrap(), "b's content\n");
+
+        // Forced, the save-as lands and the buffer now describes `b`: a
+        // further plain save to it is no conflict.
+        save_test_view(&runtime, &mut dispatcher, "io_save_force");
+        assert!(runtime.eval::<bool>("SAVE_ERR == nil").unwrap());
+        assert_eq!(fs_err::read_to_string(&b).unwrap(), "a's content\n");
+        runtime.exec(r#"TEST_BUFFER:insert(0, "x")"#).unwrap();
+        save_test_view(&runtime, &mut dispatcher, "io_save");
+        assert!(runtime.eval::<bool>("SAVE_ERR == nil").unwrap());
+        assert_eq!(fs_err::read_to_string(&b).unwrap(), "xa's content\n");
+        assert_eq!(fs_err::read_to_string(&a).unwrap(), "a's content\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commit_gated_out_by_a_mid_write_edit_still_records_the_identity() {
+        // AL2-3's version gate leaves the buffer modified when an edit lands
+        // mid-write; the identity of what *did* land must be recorded all
+        // the same, or the next save of the newer content is a false conflict.
+        let (runtime, mut dispatcher) = setup();
+        open_test_view(&runtime);
+        let dir = io_tempdir();
+        let path = io_path(&dir, "gated.txt");
+        fs_err::write(&path, b"original\n").unwrap();
+        load_into_test_view(&runtime, &mut dispatcher, &path);
+        runtime.exec(r#"TEST_BUFFER:insert(0, "one ")"#).unwrap();
+        define_save_command(&runtime);
+
+        let outcome = dispatcher.dispatch(runtime.lua(), "io_save").unwrap();
+        assert!(matches!(outcome, Dispatch::Demoted(_)));
+        runtime.exec(r#"TEST_BUFFER:insert(0, "two ")"#).unwrap();
+        pump_to_completion(&runtime, &mut dispatcher);
+        assert!(runtime.eval::<bool>("SAVE_ERR == nil").unwrap());
+        assert!(runtime.eval::<bool>("TEST_BUFFER:is_modified()").unwrap());
+
+        save_test_view(&runtime, &mut dispatcher, "io_save");
+
+        assert!(
+            runtime.eval::<bool>("SAVE_ERR == nil").unwrap(),
+            "{}",
+            runtime
+                .eval::<String>("tostring(SAVE_ERR and SAVE_ERR.message)")
+                .unwrap()
+        );
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "two one original\n");
+        assert!(!runtime.eval::<bool>("TEST_BUFFER:is_modified()").unwrap());
     }
 
     // ── RR-5: the measure_long_line_stage_save harness, H3(c) (P3) ───────

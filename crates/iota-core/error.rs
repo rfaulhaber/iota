@@ -50,6 +50,18 @@ pub enum Error {
     )]
     LossyLoadNotAcknowledged,
 
+    #[error("{path} {}", if *appeared {
+        "exists on disk but the buffer was not read from it"
+    } else {
+        "changed on disk since the buffer read it"
+    })]
+    ChangedOnDisk {
+        path: camino::Utf8PathBuf,
+        /// A file exists where none was expected (a new-file open, a save-as),
+        /// as opposed to a known file whose identity moved.
+        appeared: bool,
+    },
+
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

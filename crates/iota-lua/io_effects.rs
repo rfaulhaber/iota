@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use camino::{Utf8Path, Utf8PathBuf};
 use iota_core::buffer::BufferId;
 use iota_core::encoding::Encoding;
+use iota_core::io::{Expected, FileIdentity};
 use iota_core::textstore::TextStore;
 use mlua::{Lua, Table, Value};
 use parking_lot::{Condvar, Mutex};
@@ -56,6 +57,11 @@ enum Staged {
         path: Utf8PathBuf,
         version: u64,
         content: Option<PendingContent>,
+        /// What the write must find at `path` (docs/async-loop.org §8.5).
+        expected: Expected,
+        /// The identity of the file the write landed, for `commit_save` to
+        /// record; `None` until the job finishes.
+        landed: Option<FileIdentity>,
     },
     /// An open whose read has not completed: the job reads `path`, then replaces
     /// this with [`Staged::Loaded`].
@@ -82,6 +88,8 @@ pub(crate) struct LoadedFile {
     pub text: String,
     pub encoding: Encoding,
     pub lossy: bool,
+    /// The file as the read found it (F1-2); `None` for a new file.
+    pub identity: Option<FileIdentity>,
     /// The file did not exist; the buffer binds to `path` empty so the first
     /// save creates it (the G5-2 rule).
     pub new_file: bool,
@@ -92,6 +100,8 @@ pub(crate) struct StagedWrite {
     pub buffer: BufferId,
     pub path: Utf8PathBuf,
     pub version: u64,
+    /// What the write landed, to record on the buffer (F1-1).
+    pub identity: Option<FileIdentity>,
 }
 
 /// The job to spawn for a yielded `io` effect, resolved from its token.
@@ -101,6 +111,7 @@ pub(crate) enum IoJobStart {
     Write {
         path: Utf8PathBuf,
         content: PendingContent,
+        expected: Expected,
     },
     /// Read and decode `path`, staging the result back.
     Read { path: Utf8PathBuf },
@@ -202,14 +213,16 @@ pub(crate) fn handle(lua: &Lua) -> mlua::Result<IoStaging> {
 }
 
 /// Register a save: record the staged `content`, the buffer `version` at
-/// snapshot time, and mark `path` in flight. Returns the token, or `None` if
-/// a write to `path` is already pending — one writer per path (AL2-3).
+/// snapshot time, what the write must find at `path`, and mark `path` in
+/// flight. Returns the token, or `None` if a write to `path` is already
+/// pending — one writer per path (AL2-3).
 pub(crate) fn stage_write(
     lua: &Lua,
     buffer: BufferId,
     path: Utf8PathBuf,
     version: u64,
     content: PendingContent,
+    expected: Expected,
 ) -> mlua::Result<Option<u64>> {
     let staging = lua.app_data_ref::<IoStaging>().ok_or_else(not_installed)?;
     let mut inner = staging.inner.lock();
@@ -226,6 +239,8 @@ pub(crate) fn stage_write(
             path,
             version,
             content: Some(content),
+            expected,
+            landed: None,
         },
     );
     Ok(Some(token))
@@ -286,10 +301,16 @@ pub(crate) fn begin_job(lua: &Lua, token: u64) -> IoJobStart {
     };
     let mut inner = staging.inner.lock();
     match inner.entries.get_mut(&token) {
-        Some(Staged::Write { path, content, .. }) => match content.take() {
+        Some(Staged::Write {
+            path,
+            content,
+            expected,
+            ..
+        }) => match content.take() {
             Some(content) => IoJobStart::Write {
                 path: path.clone(),
                 content,
+                expected: *expected,
             },
             // Content already taken: a token spawned twice. Defensive only.
             None => IoJobStart::Unknown,
@@ -310,11 +331,13 @@ pub(crate) fn consume_write(lua: &Lua, token: u64) -> Option<StagedWrite> {
             buffer,
             path,
             version,
+            landed,
             ..
         }) => Some(StagedWrite {
             buffer,
             path,
             version,
+            identity: landed,
         }),
         // Not a write — restore it so a mis-token never drops a pending read.
         Some(other) => {
@@ -364,15 +387,28 @@ pub(crate) fn stash_listed(staging: &IoStaging, token: u64, entries: Vec<DirEntr
     }
 }
 
-/// Job side: record a write's completion. On error the entry is removed (no
-/// `commit_save` will run); either way the in-flight marker clears and, if that
-/// empties the set, drainers are woken (AL2-5). Off-thread: takes an owned
-/// handle, never `lua`.
-pub(crate) fn finish_write(staging: &IoStaging, token: u64, path: &Utf8Path, had_error: bool) {
+/// Job side: record a write's completion — `landed` is the identity of the
+/// written file, or `None` on error, when the entry is removed (no
+/// `commit_save` will run). Either way the in-flight marker clears and, if
+/// that empties the set, drainers are woken (AL2-5). Off-thread: takes an
+/// owned handle, never `lua`.
+pub(crate) fn finish_write(
+    staging: &IoStaging,
+    token: u64,
+    path: &Utf8Path,
+    landed: Option<FileIdentity>,
+) {
     let drained = {
         let mut inner = staging.inner.lock();
-        if had_error {
-            inner.entries.remove(&token);
+        match landed {
+            Some(identity) => {
+                if let Some(Staged::Write { landed, .. }) = inner.entries.get_mut(&token) {
+                    *landed = Some(identity);
+                }
+            }
+            None => {
+                inner.entries.remove(&token);
+            }
         }
         inner.writes_in_flight.remove(path);
         inner.writes_in_flight.is_empty()
@@ -482,6 +518,43 @@ mod tests {
         lua
     }
 
+    fn some_identity() -> FileIdentity {
+        let dir = tempfile::tempdir().unwrap();
+        FileIdentity::from_metadata(&fs_err::metadata(dir.path()).unwrap())
+    }
+
+    #[test]
+    fn a_landed_write_hands_its_identity_to_the_commit() {
+        // F1-1: the job records what it wrote on the entry, and the resumed
+        // `commit_save` reads it back off the consumed write.
+        let lua = lua_with_staging();
+        let token = stage_write(
+            &lua,
+            BufferId::default(),
+            Utf8PathBuf::from("/w"),
+            0,
+            PendingContent::Bytes(vec![1]),
+            Expected::NoFile,
+        )
+        .unwrap()
+        .unwrap();
+        let IoJobStart::Write { expected, .. } = begin_job(&lua, token) else {
+            panic!("expected a write job");
+        };
+        assert_eq!(expected, Expected::NoFile, "the job sees what to expect");
+        let landed = some_identity();
+
+        finish_write(
+            &handle(&lua).unwrap(),
+            token,
+            Utf8Path::new("/w"),
+            Some(landed),
+        );
+
+        let staged = consume_write(&lua, token).unwrap();
+        assert_eq!(staged.identity, Some(landed));
+    }
+
     #[test]
     fn drain_returns_immediately_when_idle() {
         let lua = lua_with_staging();
@@ -522,7 +595,12 @@ mod tests {
         let background = staging.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            finish_write(&background, 0, Utf8Path::new("/pending"), false);
+            finish_write(
+                &background,
+                0,
+                Utf8Path::new("/pending"),
+                Some(some_identity()),
+            );
         });
 
         // `drain_writes` blocks this worker; the spawned task runs on the other.
@@ -588,6 +666,7 @@ mod tests {
             Utf8PathBuf::from("/w"),
             0,
             PendingContent::Bytes(vec![1, 2, 3]),
+            Expected::Any,
         )
         .unwrap()
         .unwrap();
@@ -613,10 +692,16 @@ mod tests {
             Utf8PathBuf::from("/w"),
             0,
             PendingContent::Bytes(vec![1]),
+            Expected::Any,
         )
         .unwrap()
         .unwrap();
-        finish_write(&handle(&lua).unwrap(), token, Utf8Path::new("/w"), false);
+        finish_write(
+            &handle(&lua).unwrap(),
+            token,
+            Utf8Path::new("/w"),
+            Some(some_identity()),
+        );
 
         clear(&lua);
 
@@ -635,6 +720,7 @@ mod tests {
             Utf8PathBuf::from("/w"),
             0,
             PendingContent::Bytes(vec![]),
+            Expected::Any,
         )
         .unwrap();
         assert!(first.is_some());
@@ -644,19 +730,26 @@ mod tests {
             Utf8PathBuf::from("/w"),
             0,
             PendingContent::Bytes(vec![]),
+            Expected::Any,
         )
         .unwrap();
         assert!(second.is_none(), "one writer per path");
 
         // After the first write completes, the path is free to stage again.
         let staging = handle(&lua).unwrap();
-        finish_write(&staging, first.unwrap(), Utf8Path::new("/w"), false);
+        finish_write(
+            &staging,
+            first.unwrap(),
+            Utf8Path::new("/w"),
+            Some(some_identity()),
+        );
         let third = stage_write(
             &lua,
             BufferId::default(),
             Utf8PathBuf::from("/w"),
             0,
             PendingContent::Bytes(vec![]),
+            Expected::Any,
         )
         .unwrap();
         assert!(third.is_some(), "path reusable once the write lands");
@@ -674,6 +767,7 @@ mod tests {
             Utf8PathBuf::from("/w"),
             0,
             PendingContent::Bytes(vec![1, 2, 3]),
+            Expected::Any,
         )
         .unwrap()
         .unwrap();

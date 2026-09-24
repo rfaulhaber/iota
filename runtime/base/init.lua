@@ -20,18 +20,30 @@ iota.state.define("insert", {
 -- while the write runs and resumes to report. A pathless buffer is not a dead
 -- end: prompt for a target, the way bare `:e` prompts for a source. The no-path
 -- refusal surfaces before any yield, so the retry re-stages whatever the buffer
--- holds when the prompt answers. Other refusals and write failures surface
--- their message as a status.
+-- holds when the prompt answers. A file that changed on disk since the buffer
+-- read it — or one that exists where the buffer expected none, a save-as —
+-- is refused by the write (§8.5): ask before overwriting, and retry forced on
+-- yes; `ctx.args.force` (vim's `:w!`) is that answer given up front. Other
+-- refusals and write failures surface their message as a status.
 iota.command.define("save", function(ctx)
   local path = ctx.args and ctx.args[1]
-  local status, err = iota.io.save(ctx.view, path)
+  local opts = ctx.args and ctx.args.force and { force = true } or nil
+  local status, err = iota.io.save(ctx.view, path, opts)
   if err and err.code == "no_path" then
     path = iota.prompt("Save as: ")
     if path == nil then
       iota.message("save: cancelled")
       return
     end
-    status, err = iota.io.save(ctx.view, path)
+    status, err = iota.io.save(ctx.view, path, opts)
+  end
+  if err and err.code == "changed_on_disk" then
+    local answer = iota.prompt(err.message .. "; overwrite? (y/n) ")
+    if answer == nil or not answer:match("^%s*[yY]") then
+      iota.message("save: cancelled")
+      return
+    end
+    status, err = iota.io.save(ctx.view, path, { force = true })
   end
   if err then
     iota.status(err.message)

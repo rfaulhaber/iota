@@ -487,7 +487,11 @@ UTF-8 internal. On load: BOM/heuristic/explicit detection → transcode →
 original encoding stored as metadata. Invalid sequences → U+FFFD +
 =lossy_load= flag + visible warning. Saving a =lossy_load= buffer is refused
 until the user acknowledges (=buffer.acknowledge_lossy_load()=), picks an
-explicit encoding override, or discards. Hex/binary editing of
+explicit encoding override, or discards. Saving over a file that changed on
+disk since the buffer read it — or one that exists where the buffer expected
+none — is likewise refused (=changed_on_disk=) until forced; the buffer
+records the file's identity at load and after each write
+(=docs/async-loop.org= §8.5). Hex/binary editing of
 non-textual files is aspirational and out of scope.
 
 * 12. Tree-sitter (Phase 6; detailed design in =docs/treesitter.org=)

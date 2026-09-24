@@ -68,6 +68,20 @@ runs one scenario set under vim, emacs and cua.
   show only on the next keystroke; the server now fires those hooks and
   the mode mirror in that segment.
 
+** Saving (plan item 79)
+- A save no longer overwrites a file another program changed since the
+  buffer read it: the buffer records the file's identity (mtime, size,
+  and on Unix the inode) at load and after each write, the atomic write
+  compares before it renames, and a mismatch is refused with nothing
+  written. =save= (=:w=, =C-x C-s=) then asks "overwrite? (y/n)"; vim's
+  =:w!= overwrites without asking. Saving as a path that already exists
+  (=:w other.txt=, =C-x C-w=) asks the same question. A file deleted
+  since it was read is recreated silently. Batch saves from an LSP
+  workspace edit keep a conflicting buffer open and report it, as they
+  do any other failed write.
+- emacs =C-x C-w= now runs the shared =save= command, so it fires the
+  =buffer-save= hook (LSP =didSave=) like =C-x C-s= does.
+
 ** Keybinding packages (Phase 10, in progress)
 - Explainable keys (=docs/keybinding_packages.org= KS-1): =describe-key
   [keys…]= renders how a sequence resolves — every candidate map in
@@ -342,6 +356,13 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
   once from Lua's =package.config=, so the Unix source is unchanged.
 
 ** Changed (Lua surface — additive, nothing breaks)
+- =iota.io.save(view, path)= is now =iota.io.save(view, path, opts)=;
+  =opts.force= skips the changed-on-disk check. The same table goes to
+  =view:stage_save(path, opts)= and =buffer:stage_save(opts)=. A failed
+  save can now return the code =changed_on_disk= beside the existing
+  =io_write=; a command yielding the =io= effect directly resumes with
+  that code as a third value after =nil, message= (absent for every
+  other failure). The =save= command reads =ctx.args.force=.
 - =iota.lsp.apply_edit(summary)= is now =iota.lsp.apply_edit(summary,
   ctx)=; the optional second argument lets the apply put kept buffers
   on screen through the caller's window tree. Its result gains a

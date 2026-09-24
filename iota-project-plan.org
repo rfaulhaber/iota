@@ -1872,8 +1872,20 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
       exists as much to keep the screen from filling with splits as to
       reach the buffers). The =keymap.rs= tests pinning reload-in-place
       change deliberately.
-    - [ ] /F1 — save-time conflict detection/ (~1 slice, core + Lua,
-      no wire). Nothing records file identity at load (=load_buffer=,
+    - [X] /F1 — save-time conflict detection/ (~1 slice, core + Lua,
+      no wire). /Landed 2026-09-24 as one slice (=docs/async-loop.org=
+      §8.5): a =FileIdentity= (mtime, size, Unix dev/inode) on the
+      =Buffer=, recorded by the load before it reads and by every write
+      from the temp file it renames; =write_atomic= checks an
+      =Expected= (=Any= / =NoFile= / =File=) in the same closure as the
+      rename and fails =ChangedOnDisk=; the job resumes the shim with a
+      =changed_on_disk= code; =iota.io.save(view, path, { force })=; the
+      =save= command prompts "overwrite? (y/n)" and retries forced, vim
+      =:w!= forces outright, emacs =C-x C-w= delegates to =save= (and so
+      prompts for an existing file, and now fires =buffer-save=); a
+      save-as onto an existing file is the same refusal. LSP batch saves
+      keep a conflicting buffer with the code, no prompt./
+      Nothing records file identity at load (=load_buffer=,
       =crates/iota-core/io.rs=) and nothing checks it at save, so a
       file another program edited since it was opened is overwritten
       silently. Record mtime + size (+ inode on Unix) at load and after

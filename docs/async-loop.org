@@ -595,6 +595,173 @@ Landed as designed. Deviations and notes:
   file (the drain, not luck); async =:e= renders the loaded content;
   scratch keystroke p50 38 µs.
 
+** 8.5 Save-time conflict detection (item 79 F1, 2026-09-24)
+
+#+begin_quote
+Drafted 2026-09-24 against =24460ec= for plan item 79's F1 now-slice:
+nothing recorded what was on disk when a buffer was read, and nothing
+checked before a save, so a file another program edited after it was
+opened was overwritten silently. The watcher-driven /reload/ prompt over
+the same identity is Phase 11's; this is the cheap half, the one that
+prevents the loss.
+#+end_quote
+
+*** 8.5.1 Decisions
+- F1-1 :: *A =FileIdentity= — mtime, size, and on Unix the device and
+  inode — lives on the =Buffer= beside =file_path=, and =None= means "no
+  file is expected there".* It is recorded by the load (=load_buffer=,
+  hence every =apply_load=) and by every successful write (=commit_save=,
+  from the identity =write_atomic= returns), never by anything else. A
+  new-file open (the G5-2 empty buffer) and a scratch buffer record
+  =None=; =Buffer::set_file_path= to a /different/ path drops the identity,
+  since it describes the file the buffer was read from, not the one it is
+  about to be written to. The Lua surface does not expose it.
+
+  /Rationale:/ The identity is the same class of metadata as =modified=
+  and =lossy_load= — "what we believe about disk" — and belongs where they
+  live. Binding it to the path structurally (rather than checking in each
+  caller) is what lets a save-as land on the same rule as a save: a target
+  the buffer was never read from is expected to be /absent/, so an
+  existing file there is a conflict, exactly as vim's =E13= and emacs's
+  "File exists; overwrite?" treat it. Mtime alone is the classic hole
+  (same-size rewrite within one timestamp tick); size and inode close most
+  of it and the rest is the trade every editor makes.
+
+- F1-2 :: *The load stats before it reads; the write reads the identity
+  off the temp file before the rename.* =load_buffer= takes the target's
+  =metadata= (following symlinks, the referent being what AL2-8's rename
+  replaces) and /then/ reads the bytes; =write_atomic= takes the temp
+  file's metadata after =sync_all= and before =persist= — the inode, size
+  and mtime survive the rename unchanged.
+
+  /Rationale:/ Ordering picks which race is survivable. Stat-after-read can
+  pair /old/ bytes with a /new/ identity — a foreign write landing between
+  the two goes undetected and the next save destroys it. Stat-before-read
+  can only pair new bytes with an old identity: a spurious prompt, no
+  loss. On the write side, stat-after-rename would let a foreign write in
+  the µs after the rename be recorded as ours; the temp file's own
+  metadata cannot describe anyone else's write.
+
+- F1-3 :: *The check runs inside =write_atomic='s blocking closure, on the
+  same =symlink_metadata= AL2-8 already takes, against an =Expected=
+  the caller passes: =Any= (force), =NoFile=, or =File(identity)=.* A
+  target that matches proceeds; one that differs, or one that exists where
+  =NoFile= was expected, fails with =Error::ChangedOnDisk= and nothing is
+  written. A target that has gone /missing/ since it was read is *not* a
+  conflict: recreating a deleted file loses nothing.
+
+  /Rationale:/ The window between the check and the rename is the smallest
+  the design can make it — one closure, one thread, no await between. A
+  separate "is it changed?" primitive Lua calls before staging would leave
+  the write itself unguarded. Deleted-is-fine follows vim (=:w= recreates;
+  the warning is on focus, which is Phase 11's watcher).
+
+- F1-4 :: *The failure crosses the resume boundary with a code.* AL2-2's
+  =Outcome(Err)= grows an optional code: the coroutine resumes =nil,
+  message, code= and the =iota.io.save= shim relays =code= in place of the
+  generic =io_write=; every other job passes no code and nothing changes
+  for it. =changed_on_disk= is the only code the write job sets.
+
+  /Rationale:/ The =save= command needs to tell a conflict from an
+  unwritable directory without parsing prose. A third resume value is
+  additive — the shims that ignore it see exactly what they saw before.
+
+- F1-5 :: *=force= is an option on =stage_save=, threaded through
+  =iota.io.save(view, path, { force = true })=; the =save= command prompts
+  on =changed_on_disk= and retries forced on =y=; vim's =:w!= forces
+  without asking; the LSP's batch saves never prompt.* A forced save
+  passes =Expected::Any=. The prompt is a line prompt (P4-21) reading
+  ="<message>; overwrite? (y/n) "=; any answer but =y=/=yes= cancels with
+  ="save: cancelled"=, the buffer untouched and still modified. Emacs's
+  =C-x C-w= delegates to the =save= command with its answered path, so it
+  prompts the same way (and now fires =buffer-save=, which it skipped). A
+  workspace-edit save that conflicts is a kept failure with the
+  =changed_on_disk= code (RV-B2's rule: every failed buffer stays open),
+  its message pointing at the interactive save.
+
+  /Rationale:/ One prompt, in one place, for both packages; =:w!= is vim's
+  own spelling of the answer. A batch of N files asking N questions would
+  be worse than the summary the batch already prints.
+
+*** 8.5.2 Surfaces
+#+begin_src lua
+iota.io.save(view, path?, opts?)   -- opts.force skips the disk check
+view:stage_save(path?, opts?)      -- nil, { code = "changed_on_disk" } only via the yield
+buffer:stage_save(opts?)           -- the LSP's detached-buffer save
+#+end_src
+
+=iota_core::io=: =FileIdentity= (=from_metadata=), =Expected=,
+=write_atomic(target, bytes, expected) -> Result<FileIdentity>=,
+=save_buffer(buffer, force)=, =Error::ChangedOnDisk=. =Buffer= gains
+=disk_identity= / =set_disk_identity=. =LoadedFile= carries =identity=,
+=Staged::Write= carries =expected= in and =landed= out. No wire change.
+
+*** 8.5.3 Tests
+- Core: a load records the identity; a save after a foreign change
+  (different length, so no timestamp-tick dependence) is refused with
+  =ChangedOnDisk=, the foreign bytes intact and =modified= still set; a
+  save records the new identity so the next save passes; =Expected::NoFile=
+  refuses a file that appeared and =Expected::File= recreates one that
+  vanished; =Expected::Any= overwrites; through a symlink the referent's
+  change is what is detected (unix); =set_file_path= to another path drops
+  the identity, to the same path keeps it.
+- Effect path (=command.rs=): =changed_on_disk= surfaces with its own code
+  and the disk untouched; =force= overwrites and refreshes the identity;
+  a new-file open refuses to save over a file that appeared; save-as onto
+  an existing file is refused without force and lands with it; a commit
+  gated out by a mid-write edit still records the identity, so the next
+  save of the newer content is not a false conflict.
+- Commands (=keymap.rs=): =save= prompts with the conflict message and
+  forces on =y=; declining saves nothing and reports the cancel; vim =:w!=
+  never prompts; emacs =C-x C-w= onto an existing file prompts.
+- LSP: /not tested./ The only window in which a gathered file can change
+  is between the gather's read and the same command's write — one resumed
+  segment, the job spawned at its yield — and no test hook sits inside
+  it; the one LSP-side line (relaying the code from the yield) rides the
+  same job and shim the effect-path tests cover.
+
+*** 8.5.4 As-built (2026-09-24)
+Landed as designed. Notes:
+
+- *The check shares AL2-8's metadata read.* =resolve_write_target= now
+  returns a =WriteTarget { destination, mode, current }=, the =current=
+  identity taken from the same =symlink_metadata= (the referent's, behind
+  a link) that decides the mode; =check_expected= runs on it before the
+  temp file is created. Non-Unix takes one =metadata= call for the same
+  purpose. =write_atomic= returns the identity it read off the temp file
+  after =sync_all= — rename leaves inode, size and mtime alone.
+- *Save-as is the =NoFile= case structurally.* =Buffer::set_file_path=
+  drops the identity when the path changes, so =stage_save= needs no
+  save-as branch; a re-spelling of the buffer's own file (=./a.txt= for
+  =a.txt=, compared through =resolve_path=) does not rebind and so keeps
+  the identity — vim's =E13= draws the same line.
+- *=commit_save= records the landed identity before the version gate*,
+  guarded on the buffer still naming the staged path; a mid-write edit
+  leaves =modified= set but the next save of the newer content is no
+  conflict (pinned).
+- *=JobFailure= carries the code across the resume* (=command.rs=); every
+  other job converts its =String= with =From=, so only the write job's
+  =from_io= sets one. =finish_write= takes =Option<FileIdentity>= in
+  place of the old =had_error= flag — =None= is the error.
+- *Core =save_buffer= grew =force=* (it has no non-test caller; kept as
+  the documented primitive and the cheapest place to pin the whole
+  record → check → record cycle). =Buffer::from_loaded= is unchanged;
+  the loader sets the identity after constructing.
+- *Windows records mtime and size only* — no inode; =Metadata::modified=
+  is the portable clock. Untested here beyond compiling every branch;
+  =test-cross= will run the core tests on windows-latest at the next
+  push to main.
+- *emacs =C-x C-w= changed behaviour* beyond the prompt: delegating to
+  =save= makes it fire =buffer-save= (LSP =didSave=), which it never did.
+- *Verified*: 1423 workspace tests (+18: 8 core, 1 io-effects, 5
+  effect-path, 4 command-level), clippy all-targets and fmt clean, no
+  wire change. Live smoke through the debug client against the release
+  binary: cua — a foreign rewrite between the load and =:w= surfaces the
+  prompt on the wake, =n= leaves the foreign bytes on disk and says
+  "save: cancelled", =y= lands the buffer's content, a plain =:w= after
+  it asks nothing; vim — =:w!= writes over the foreign change with no
+  prompt. Both files byte-exact.
+
 * 9. Slice CG: global cancel (C-g)
 
 #+begin_quote

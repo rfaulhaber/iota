@@ -589,11 +589,12 @@ end
 
 -- ── Files, buffers, windows, search, help ────────────────────────────────────
 
+-- The shared `save` command owns the rest: the overwrite question for a
+-- file that already exists (async-loop.org §8.5) and the `buffer-save` hook.
 local function write_file(ctx)
   local path = iota.prompt("Write file: ", ctx.buffer:file_path())
   if path == nil then iota.message("cancelled"); return end
-  local status, err = iota.io.save(ctx.view, path)
-  if err then iota.status(err.message) else iota.status(status) end
+  iota.command.run(ctx, "save", { path })
 end
 
 local function query_replace(ctx)

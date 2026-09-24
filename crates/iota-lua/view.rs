@@ -594,48 +594,60 @@ impl UserData for ViewHandle {
         // buffer at commit time, so the version at snapshot time is the whole
         // staleness contract. Materializing and encoding the snapshot happens
         // in the background job, off the keystroke path (AL2-3).
-        methods.add_method("stage_save", |lua, this, path: Option<String>| {
-            let prepared = Self::with_editor_mut(lua, |editor| {
-                let buffer_id = editor
-                    .view(this.id)
-                    .map(|v| v.buffer_id())
-                    .ok_or_else(view_closed)?;
-                if let Some(path) = path.as_deref()
-                    && let Some(buffer) = editor.buffer_mut(buffer_id)
-                {
-                    buffer.set_file_path(Some(Utf8PathBuf::from(path)));
-                }
-                let buffer = editor.buffer(buffer_id).ok_or_else(view_closed)?;
-                if buffer.is_lossy_load() {
-                    return Ok(Err((
-                        "lossy_load",
-                        "refusing to save a lossy-loaded buffer".to_owned(),
-                    )));
-                }
-                let Some(save_path) = buffer.file_path().map(|p| p.to_owned()) else {
-                    return Ok(Err(("no_path", "buffer has no file path".to_owned())));
-                };
-                let content = io_effects::PendingContent::Snapshot {
-                    store: buffer.snapshot_store(),
-                    encoding: buffer.encoding(),
-                };
-                let version = buffer.version();
-                Ok(Ok((buffer_id, save_path, version, content)))
-            })?;
-            match prepared {
-                Err((code, message)) => io_refusal(lua, code, message),
-                Ok((buffer_id, save_path, version, content)) => {
-                    match io_effects::stage_write(lua, buffer_id, save_path, version, content)? {
-                        Some(token) => token.into_lua_multi(lua),
-                        None => io_refusal(
-                            lua,
-                            "save_in_flight",
-                            "a save to this path is already in progress".to_owned(),
-                        ),
+        //
+        // `opts.force` skips the changed-on-disk check (docs/async-loop.org
+        // §8.5); otherwise the write expects the file the buffer recorded, or
+        // none where it recorded none (F1-1).
+        methods.add_method(
+            "stage_save",
+            |lua, this, (path, opts): (Option<String>, Option<Table>)| {
+                let force = parse_force(opts.as_ref())?;
+                let prepared = Self::with_editor_mut(lua, |editor| {
+                    let buffer_id = editor
+                        .view(this.id)
+                        .map(|v| v.buffer_id())
+                        .ok_or_else(view_closed)?;
+                    if let Some(path) = path.as_deref()
+                        && let Some(buffer) = editor.buffer_mut(buffer_id)
+                        && !names_the_same_file(buffer, path)
+                    {
+                        buffer.set_file_path(Some(Utf8PathBuf::from(path)));
+                    }
+                    let buffer = editor.buffer(buffer_id).ok_or_else(view_closed)?;
+                    if buffer.is_lossy_load() {
+                        return Ok(Err((
+                            "lossy_load",
+                            "refusing to save a lossy-loaded buffer".to_owned(),
+                        )));
+                    }
+                    let Some(save_path) = buffer.file_path().map(|p| p.to_owned()) else {
+                        return Ok(Err(("no_path", "buffer has no file path".to_owned())));
+                    };
+                    let content = io_effects::PendingContent::Snapshot {
+                        store: buffer.snapshot_store(),
+                        encoding: buffer.encoding(),
+                    };
+                    let version = buffer.version();
+                    let expected = save_expectation(buffer, force);
+                    Ok(Ok((buffer_id, save_path, version, content, expected)))
+                })?;
+                match prepared {
+                    Err((code, message)) => io_refusal(lua, code, message),
+                    Ok((buffer_id, save_path, version, content, expected)) => {
+                        match io_effects::stage_write(
+                            lua, buffer_id, save_path, version, content, expected,
+                        )? {
+                            Some(token) => token.into_lua_multi(lua),
+                            None => io_refusal(
+                                lua,
+                                "save_in_flight",
+                                "a save to this path is already in progress".to_owned(),
+                            ),
+                        }
                     }
                 }
-            }
-        });
+            },
+        );
 
         // Commit a completed save (AL2-3): clear `modified` only if the
         // buffer's version is unchanged since `stage_save` read it — an edit
@@ -654,6 +666,7 @@ impl UserData for ViewHandle {
                 let Some(buffer) = editor.buffer_mut(staged.buffer) else {
                     return Ok(Err(("no_buffer", "buffer closed".to_owned())));
                 };
+                record_landed(buffer, &staged);
                 if buffer.version() == staged.version {
                     buffer.set_modified(false);
                 }
@@ -689,6 +702,7 @@ impl UserData for ViewHandle {
                 text,
                 encoding: file_encoding,
                 lossy,
+                identity,
                 new_file,
             } = loaded;
             let outcome = Self::with_editor_mut(lua, |editor| {
@@ -720,6 +734,7 @@ impl UserData for ViewHandle {
                 // empty still adopts its path so the first save creates it (G5-2).
                 if let Some(buffer) = editor.buffer_mut(buffer_id) {
                     buffer.set_file_path(Some(path.clone()));
+                    buffer.set_disk_identity(identity);
                     buffer.set_encoding(file_encoding);
                     buffer.set_lossy_load(lossy);
                     buffer.set_modified(false);
@@ -736,6 +751,44 @@ impl UserData for ViewHandle {
                 Err((code, message)) => io_refusal(lua, code, message),
             }
         });
+    }
+}
+
+/// `opts.force` of a `stage_save`: skip the changed-on-disk check (F1-5).
+pub(crate) fn parse_force(opts: Option<&Table>) -> mlua::Result<bool> {
+    Ok(opts
+        .map(|opts| opts.get::<Option<bool>>("force"))
+        .transpose()?
+        .flatten()
+        .unwrap_or(false))
+}
+
+/// Whether `path` is a re-spelling of the file `buffer` already names —
+/// `./a.txt` for `a.txt` — rather than a save-as. Only a lexically different
+/// target rebinds the buffer (and so drops its recorded identity, F1-1).
+fn names_the_same_file(buffer: &Buffer, path: &str) -> bool {
+    buffer.file_path().is_some_and(|current| {
+        io_effects::resolve_path(current.as_str()) == io_effects::resolve_path(path)
+    })
+}
+
+/// What an unforced save must find on disk (docs/async-loop.org §8.5).
+pub(crate) fn save_expectation(buffer: &Buffer, force: bool) -> iota_core::io::Expected {
+    if force {
+        iota_core::io::Expected::Any
+    } else {
+        iota_core::io::Expected::of(buffer.disk_identity())
+    }
+}
+
+/// Record on `buffer` what a completed write landed (F1-1) — whether or not
+/// the version gate clears `modified`, since the disk now holds it. A buffer
+/// re-bound to another path mid-write keeps describing its own file.
+pub(crate) fn record_landed(buffer: &mut Buffer, staged: &io_effects::StagedWrite) {
+    if let Some(identity) = staged.identity
+        && buffer.file_path() == Some(staged.path.as_path())
+    {
+        buffer.set_disk_identity(Some(identity));
     }
 }
 

@@ -8,6 +8,7 @@ use crate::damage::Damage;
 use crate::edit::{AppliedEdits, ByteRange, Edit, EditOp};
 use crate::encoding::Encoding;
 use crate::error::{Error, Result};
+use crate::io::FileIdentity;
 use crate::mark::{Bias, MarkId, MarkStore};
 use crate::search::{MATCH_CAP, Matches, SearchQuery, SearchSpec};
 use crate::syntax::{EditPoint, SyntaxDrain, SyntaxEdit, SyntaxLog};
@@ -59,6 +60,10 @@ pub struct Buffer {
     /// sequences for its encoding. Save is refused while this flag is true
     /// so we don't silently round-trip lossy transformations.
     lossy_load: bool,
+    /// What was on disk at `file_path` when the buffer was read or last
+    /// written; `None` when no file is expected there (docs/async-loop.org
+    /// §8.5, F1-1). A save compares against it before replacing the file.
+    disk_identity: Option<FileIdentity>,
 }
 
 impl Default for Buffer {
@@ -75,6 +80,7 @@ impl Default for Buffer {
             modified: false,
             encoding: Encoding::default(),
             lossy_load: false,
+            disk_identity: None,
         }
     }
 }
@@ -93,6 +99,7 @@ impl From<&str> for Buffer {
             modified: false,
             encoding: Encoding::default(),
             lossy_load: false,
+            disk_identity: None,
         }
     }
 }
@@ -767,7 +774,13 @@ impl Buffer {
         self.file_path.as_deref()
     }
 
+    /// Bind the buffer to `path`. The disk identity describes the file the
+    /// buffer was read from, so binding to a *different* path drops it: the
+    /// next save expects nothing there (F1-1), the save-as rule.
     pub fn set_file_path(&mut self, path: Option<Utf8PathBuf>) {
+        if self.file_path != path {
+            self.disk_identity = None;
+        }
         self.file_path = path;
     }
 
@@ -808,6 +821,17 @@ impl Buffer {
         self.lossy_load = false;
     }
 
+    /// The file this buffer believes is at [`file_path`](Self::file_path):
+    /// `None` when none is expected (a new file, a scratch buffer).
+    pub fn disk_identity(&self) -> Option<FileIdentity> {
+        self.disk_identity
+    }
+
+    /// Record what the load read or the save wrote (F1-1).
+    pub fn set_disk_identity(&mut self, identity: Option<FileIdentity>) {
+        self.disk_identity = identity;
+    }
+
     /// Construct a freshly loaded buffer.
     ///
     /// Used by `io::load_buffer`; not intended for general callers. Sets
@@ -830,6 +854,7 @@ impl Buffer {
             modified: false,
             encoding,
             lossy_load,
+            disk_identity: None,
         }
     }
 }
@@ -1621,6 +1646,34 @@ mod tests {
         assert_eq!(buf.file_path(), Some(Utf8Path::new("/tmp/x.txt")));
         assert!(buf.is_lossy_load());
         assert!(!buf.is_modified());
+    }
+
+    fn some_identity() -> FileIdentity {
+        let dir = tempfile::tempdir().unwrap();
+        FileIdentity::from_metadata(&fs_err::metadata(dir.path()).unwrap())
+    }
+
+    #[test]
+    fn set_file_path_to_another_path_drops_the_disk_identity() {
+        let mut buf = Buffer::from("x");
+        buf.set_file_path(Some(Utf8PathBuf::from("/tmp/a.txt")));
+        buf.set_disk_identity(Some(some_identity()));
+
+        buf.set_file_path(Some(Utf8PathBuf::from("/tmp/b.txt")));
+
+        assert_eq!(buf.disk_identity(), None);
+    }
+
+    #[test]
+    fn set_file_path_to_the_same_path_keeps_the_disk_identity() {
+        let mut buf = Buffer::from("x");
+        buf.set_file_path(Some(Utf8PathBuf::from("/tmp/a.txt")));
+        let id = some_identity();
+        buf.set_disk_identity(Some(id));
+
+        buf.set_file_path(Some(Utf8PathBuf::from("/tmp/a.txt")));
+
+        assert_eq!(buf.disk_identity(), Some(id));
     }
 
     #[test]

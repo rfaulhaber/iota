@@ -117,17 +117,18 @@ end
 iota.io = iota.io or {}
 
 -- Save `view`'s buffer, optionally adopting `path` first. Returns the status on
--- success or `nil, { code, message }` on refusal (lossy/no-path/in-flight) or a
--- write failure. Refusals surface before the yield, so a doomed save never
--- demotes.
-function iota.io.save(view, path)
-  local token, err = view:stage_save(path)
+-- success or `nil, { code, message }` on refusal (lossy/no-path/in-flight), a
+-- write failure (`io_write`), or a file that changed on disk since the buffer
+-- read it (`changed_on_disk`, async-loop.org §8.5) — `opts.force` skips that
+-- check. Refusals surface before the yield, so a doomed save never demotes.
+function iota.io.save(view, path, opts)
+  local token, err = view:stage_save(path, opts)
   if not token then
     return nil, err
   end
-  local ok, why = coroutine.yield({ __effect = "io", token = token })
+  local ok, why, code = coroutine.yield({ __effect = "io", token = token })
   if not ok then
-    return nil, { code = "io_write", message = why }
+    return nil, { code = code or "io_write", message = why }
   end
   return view:commit_save(token)
 end

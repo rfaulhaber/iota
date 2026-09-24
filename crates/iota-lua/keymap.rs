@@ -5366,6 +5366,179 @@ pub(crate) mod tests {
         assert!(editor.buffer(bid).unwrap().file_path().is_none());
     }
 
+    // ── F1: the save command over a file that changed on disk ────────
+    // (docs/async-loop.org §8.5)
+
+    /// Pump until the demoted command parks on a prompt, returning it, or
+    /// completes without one.
+    async fn drive_to_prompt(
+        rt: &LuaRuntime,
+        d: &mut Dispatcher,
+    ) -> Option<(crate::command::CommandId, String)> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            d.pump(rt.lua()).unwrap();
+            let prompt = client_requests(rt).into_iter().find_map(|e| match e {
+                crate::client_request::ClientRequestEffect::Prompt {
+                    message, command, ..
+                } => Some((command, message)),
+                _ => None,
+            });
+            if prompt.is_some() || d.parked_count() == 0 {
+                return prompt;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the command neither prompted nor completed"
+            );
+        }
+    }
+
+    /// Open `path` into the scratch view (loaded in place, item 79) so the
+    /// buffer records the file's identity, then let another program rewrite
+    /// the file with a different length.
+    async fn open_then_change_on_disk(
+        rt: &LuaRuntime,
+        d: &mut Dispatcher,
+        r: &mut InputRouter,
+        v: ViewId,
+        path: &str,
+    ) {
+        fs_err::write(path, "original").unwrap();
+        r.feed_command(rt.lua(), d, TEST_CLIENT, v, "edit", &[path.to_owned()])
+            .unwrap();
+        drive_io(rt, d).await;
+        fs_err::write(path, "rewritten by someone else").unwrap();
+    }
+
+    /// `save` on a file another program rewrote asks before overwriting; `y`
+    /// retries forced and the buffer's content lands.
+    #[tokio::test]
+    async fn save_prompts_to_overwrite_a_file_changed_on_disk_and_forces_on_yes() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/shared.txt", dir.path().display());
+        open_then_change_on_disk(&rt, &mut d, &mut r, v, &path).await;
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "X").unwrap();
+
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "save", &[])
+            .unwrap();
+        let prompt = drive_to_prompt(&rt, &mut d).await;
+        assert!(prompt.is_some(), "the conflict must prompt");
+        let (id, message) = prompt.unwrap();
+        assert!(message.contains("changed on disk"), "got: {message}");
+        assert!(message.contains("overwrite"), "got: {message}");
+        assert_eq!(
+            fs_err::read_to_string(&path).unwrap(),
+            "rewritten by someone else",
+            "nothing is written before the answer"
+        );
+
+        d.resolve(id, Some("y".to_owned()));
+        drive_io(&rt, &mut d).await;
+
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "Xoriginal");
+        let effects = ui_effects(&rt);
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, ui::UiEffect::Status(s) if s.starts_with("wrote "))),
+            "expected the wrote status, got {effects:?}"
+        );
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let bid = editor.view(v).unwrap().buffer_id();
+        assert!(!editor.buffer(bid).unwrap().is_modified());
+    }
+
+    /// Any answer but yes leaves the disk and the buffer alone.
+    #[tokio::test]
+    async fn declining_the_overwrite_prompt_saves_nothing() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/shared.txt", dir.path().display());
+        open_then_change_on_disk(&rt, &mut d, &mut r, v, &path).await;
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "X").unwrap();
+
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "save", &[])
+            .unwrap();
+        let (id, _) = drive_to_prompt(&rt, &mut d).await.unwrap();
+        d.resolve(id, Some("n".to_owned()));
+        d.pump(rt.lua()).unwrap();
+
+        assert_eq!(d.parked_count(), 0);
+        assert_eq!(
+            fs_err::read_to_string(&path).unwrap(),
+            "rewritten by someone else"
+        );
+        let effects = ui_effects(&rt);
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, ui::UiEffect::Message(m) if m == "save: cancelled")),
+            "expected a cancel message, got {effects:?}"
+        );
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let bid = editor.view(v).unwrap().buffer_id();
+        assert!(editor.buffer(bid).unwrap().is_modified());
+    }
+
+    /// vim's `:w!` is the answer spelled as a command: no prompt, the file
+    /// is overwritten.
+    #[tokio::test]
+    async fn vim_w_bang_overwrites_a_changed_file_without_asking() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/shared.txt", dir.path().display());
+        open_then_change_on_disk(&rt, &mut d, &mut r, v, &path).await;
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "i");
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "X").unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "w!", &[])
+            .unwrap();
+        let prompt = drive_to_prompt(&rt, &mut d).await;
+
+        assert!(prompt.is_none(), "`:w!` must not ask: {prompt:?}");
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "Xoriginal");
+    }
+
+    /// emacs's `C-x C-w` onto a file that already exists asks the same
+    /// question, through the shared `save` command.
+    #[tokio::test]
+    async fn emacs_write_file_onto_an_existing_file_prompts_then_overwrites() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/taken.txt", dir.path().display());
+        fs_err::write(&path, "taken").unwrap();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "hello")
+            .unwrap();
+
+        key(&mut r, &rt, &mut d, v, "C-x");
+        key(&mut r, &rt, &mut d, v, "C-w");
+        let (id, message) = drive_to_prompt(&rt, &mut d).await.unwrap();
+        assert_eq!(message, "Write file: ");
+        d.resolve(id, Some(path.clone()));
+        let prompt = drive_to_prompt(&rt, &mut d).await;
+        assert!(prompt.is_some(), "the existing file must prompt");
+        let (id, message) = prompt.unwrap();
+        assert!(message.contains("exists on disk"), "got: {message}");
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "taken");
+
+        d.resolve(id, Some("yes".to_owned()));
+        drive_io(&rt, &mut d).await;
+
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "hello");
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let bid = editor.view(v).unwrap().buffer_id();
+        assert_eq!(
+            editor.buffer(bid).unwrap().file_path().map(|p| p.as_str()),
+            Some(path.as_str())
+        );
+    }
+
     /// G5-2: `:e` on a path with nothing there yet opens an empty buffer bound
     /// to the path, instead of erroring — vim/emacs `:e newfile` semantics.
     #[tokio::test]

@@ -279,9 +279,9 @@ function iota.lsp.apply_edit(summary, ctx)
     if not token then
       keep(path, buffer, serr.code, serr.message)
     else
-      local ok, why = coroutine.yield({ __effect = "io", token = token })
+      local ok, why, code = coroutine.yield({ __effect = "io", token = token })
       if not ok then
-        keep(path, buffer, "io_write", why or "write failed")
+        keep(path, buffer, code or "io_write", why or "write failed")
       else
         local status, cerr = buffer:commit_save(token)
         if status then

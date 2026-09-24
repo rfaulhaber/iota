@@ -7,14 +7,96 @@
 //! resumes the coroutine on the main thread.
 //!
 //! The functions are intentionally narrow: load constructs a `Buffer`, save
-//! transcribes one to disk atomically. Higher-level concerns (where to save,
-//! when to save, what to do on failure) live in Lua.
+//! transcribes one to disk atomically — refusing, unless forced, a file that
+//! changed on disk since the buffer recorded it (`docs/async-loop.org` §8.5).
+//! Higher-level concerns (where to save, when to save, what to do on failure)
+//! live in Lua.
+
+use std::time::SystemTime;
 
 use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::buffer::Buffer;
 use crate::encoding;
 use crate::error::{Error, Result};
+
+/// What a buffer believes about the file it was read from or last written
+/// to (docs/async-loop.org §8.5, F1-1): enough of the metadata to notice
+/// that another program wrote the file since. Recorded by [`load_buffer`]
+/// before the read and by [`write_atomic`] from the temp file it renames
+/// into place (F1-2); compared by the write before it replaces the target
+/// (F1-3).
+///
+/// Mtime alone misses a same-size rewrite within one timestamp tick; the
+/// size and, on Unix, the device/inode pair close most of that hole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileIdentity {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileIdentity {
+    pub fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+        }
+    }
+}
+
+/// What a save expects to find at its target before replacing it (F1-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expected {
+    /// Replace whatever is there — a forced save.
+    Any,
+    /// Nothing: a new-file open or a save-as onto a fresh path. A file that
+    /// appeared there since is a conflict.
+    NoFile,
+    /// This file, as recorded at the load or the last save. A target that
+    /// differs is a conflict; one that has gone missing since is not, since
+    /// recreating a deleted file loses nothing.
+    File(FileIdentity),
+}
+
+impl Expected {
+    /// What an unforced save expects: the recorded file, or none.
+    pub fn of(recorded: Option<FileIdentity>) -> Self {
+        match recorded {
+            Some(identity) => Expected::File(identity),
+            None => Expected::NoFile,
+        }
+    }
+}
+
+/// The F1-3 comparison: `current` is what the write found at `target`
+/// (`None` for nothing), decided under the same metadata read that decides
+/// the mode, so no await separates the check from the rename.
+fn check_expected(
+    target: &Utf8Path,
+    expected: Expected,
+    current: Option<FileIdentity>,
+) -> Result<()> {
+    let appeared = match (expected, current) {
+        (Expected::Any, _) | (_, None) => return Ok(()),
+        (Expected::File(recorded), Some(found)) if recorded == found => return Ok(()),
+        (Expected::File(_), Some(_)) => false,
+        (Expected::NoFile, Some(_)) => true,
+    };
+    Err(Error::ChangedOnDisk {
+        path: target.to_owned(),
+        appeared,
+    })
+}
 
 /// Load a buffer from a file.
 ///
@@ -23,15 +105,17 @@ use crate::error::{Error, Result};
 /// `file_path` set, `modified = false`, and `lossy_load` set if invalid
 /// bytes were replaced.
 pub async fn load_buffer(path: &Utf8Path) -> Result<Buffer> {
+    // The identity is taken *before* the bytes (F1-2): a foreign write landing
+    // between the two calls then pairs new bytes with an old identity — a
+    // spurious conflict on the next save, never a silent overwrite. Symlinks
+    // are followed, since the referent is what a save's rename replaces.
+    let identity = FileIdentity::from_metadata(&fs_err::tokio::metadata(path).await?);
     let bytes = fs_err::tokio::read(path).await?;
     let encoding = encoding::detect(&bytes);
     let (text, lossy) = encoding::decode(&bytes, encoding);
-    Ok(Buffer::from_loaded(
-        &text,
-        Some(Utf8PathBuf::from(path)),
-        encoding,
-        lossy,
-    ))
+    let mut buffer = Buffer::from_loaded(&text, Some(Utf8PathBuf::from(path)), encoding, lossy);
+    buffer.set_disk_identity(Some(identity));
+    Ok(buffer)
 }
 
 /// Save a buffer to its associated file via an atomic rename.
@@ -39,15 +123,24 @@ pub async fn load_buffer(path: &Utf8Path) -> Result<Buffer> {
 /// Goes through [`write_atomic`], whose contract governs what the finished
 /// file looks like (modes, symlinks, hard links). Refuses to save while
 /// `buffer.is_lossy_load()` is true and refuses if the buffer has no
-/// `file_path`. On success, clears the buffer's modified flag.
-pub async fn save_buffer(buffer: &mut Buffer) -> Result<()> {
+/// `file_path`. Unless `force`, refuses a file that changed on disk since
+/// the buffer recorded it (`Error::ChangedOnDisk`, docs/async-loop.org
+/// §8.5). On success, clears the buffer's modified flag and records the
+/// written file's identity.
+pub async fn save_buffer(buffer: &mut Buffer, force: bool) -> Result<()> {
     if buffer.is_lossy_load() {
         return Err(Error::LossyLoadNotAcknowledged);
     }
     let path = buffer.file_path().ok_or(Error::NoFilePath)?.to_owned();
     let bytes = encoding::encode(&buffer.text(), buffer.encoding());
+    let expected = if force {
+        Expected::Any
+    } else {
+        Expected::of(buffer.disk_identity())
+    };
 
-    write_atomic(&path, bytes).await?;
+    let landed = write_atomic(&path, bytes, expected).await?;
+    buffer.set_disk_identity(Some(landed));
     buffer.set_modified(false);
     Ok(())
 }
@@ -91,10 +184,20 @@ pub async fn save_buffer(buffer: &mut Buffer) -> Result<()> {
 ///
 /// Non-Unix targets keep the plain temp-and-persist behavior; permissions and
 /// symlink semantics there are a separate model.
-pub async fn write_atomic(target: &Utf8Path, bytes: Vec<u8>) -> Result<()> {
+///
+/// On every platform the write first checks the target against `expected`
+/// (F1-3) — a mismatch is `Error::ChangedOnDisk` with nothing written — and
+/// returns the identity of the file it renamed into place, read off the temp
+/// file before the rename so it can describe nobody else's write (F1-2).
+pub async fn write_atomic(
+    target: &Utf8Path,
+    bytes: Vec<u8>,
+    expected: Expected,
+) -> Result<FileIdentity> {
     let target_owned = target.to_owned();
     let join_result =
-        tokio::task::spawn_blocking(move || write_atomic_blocking(&target_owned, &bytes)).await;
+        tokio::task::spawn_blocking(move || write_atomic_blocking(&target_owned, &bytes, expected))
+            .await;
 
     match join_result {
         Ok(inner) => inner,
@@ -118,16 +221,30 @@ fn refuse(message: String) -> Error {
     ))
 }
 
-/// Where an atomic write actually lands, and the mode the finished file must
-/// carry (`None` for a file that does not exist yet).
+/// Where an atomic write actually lands, and what is there now.
 #[cfg(unix)]
-fn resolve_write_target(target: &Utf8Path) -> Result<(Utf8PathBuf, Option<u32>)> {
+struct WriteTarget {
+    destination: Utf8PathBuf,
+    /// The mode the finished file must carry; `None` for a file that does
+    /// not exist yet.
+    mode: Option<u32>,
+    /// The file currently at the destination (the referent, behind a
+    /// symlink); `None` when there is none.
+    current: Option<FileIdentity>,
+}
+
+#[cfg(unix)]
+fn resolve_write_target(target: &Utf8Path) -> Result<WriteTarget> {
     use std::os::unix::fs::PermissionsExt;
 
     let metadata = match fs_err::symlink_metadata(target) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((target.to_owned(), None));
+            return Ok(WriteTarget {
+                destination: target.to_owned(),
+                mode: None,
+                current: None,
+            });
         }
         Err(err) => return Err(Error::Io(err)),
     };
@@ -150,7 +267,11 @@ fn resolve_write_target(target: &Utf8Path) -> Result<(Utf8PathBuf, Option<u32>)>
                 "refusing to write {target}: it points at {resolved}, which is not a regular file"
             )));
         }
-        return Ok((resolved, Some(referent.permissions().mode() & 0o777)));
+        return Ok(WriteTarget {
+            destination: resolved,
+            mode: Some(referent.permissions().mode() & 0o777),
+            current: Some(FileIdentity::from_metadata(&referent)),
+        });
     }
 
     if !metadata.is_file() {
@@ -158,10 +279,11 @@ fn resolve_write_target(target: &Utf8Path) -> Result<(Utf8PathBuf, Option<u32>)>
             "refusing to write {target}: it is not a regular file"
         )));
     }
-    Ok((
-        target.to_owned(),
-        Some(metadata.permissions().mode() & 0o777),
-    ))
+    Ok(WriteTarget {
+        destination: target.to_owned(),
+        mode: Some(metadata.permissions().mode() & 0o777),
+        current: Some(FileIdentity::from_metadata(&metadata)),
+    })
 }
 
 /// Flush the directory entry a `persist` just created. Without this the bytes
@@ -177,10 +299,19 @@ fn sync_parent_dir(dir: &Utf8Path) {
 }
 
 #[cfg(unix)]
-fn write_atomic_blocking(target: &Utf8Path, bytes: &[u8]) -> Result<()> {
+fn write_atomic_blocking(
+    target: &Utf8Path,
+    bytes: &[u8],
+    expected: Expected,
+) -> Result<FileIdentity> {
     use std::os::unix::fs::PermissionsExt;
 
-    let (destination, mode) = resolve_write_target(target)?;
+    let WriteTarget {
+        destination,
+        mode,
+        current,
+    } = resolve_write_target(target)?;
+    check_expected(target, expected, current)?;
     let parent = parent_dir_for_temp(&destination);
     let mut temp = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(
@@ -195,19 +326,31 @@ fn write_atomic_blocking(target: &Utf8Path, bytes: &[u8]) -> Result<()> {
         fs_err::set_permissions(temp.path(), std::fs::Permissions::from_mode(mode))?;
     }
     temp.as_file().sync_all()?;
+    let landed = FileIdentity::from_metadata(&temp.as_file().metadata()?);
     temp.persist(&destination).map_err(|e| Error::Io(e.error))?;
     sync_parent_dir(&parent);
-    Ok(())
+    Ok(landed)
 }
 
 #[cfg(not(unix))]
-fn write_atomic_blocking(target: &Utf8Path, bytes: &[u8]) -> Result<()> {
+fn write_atomic_blocking(
+    target: &Utf8Path,
+    bytes: &[u8],
+    expected: Expected,
+) -> Result<FileIdentity> {
+    let current = match fs_err::metadata(target) {
+        Ok(metadata) => Some(FileIdentity::from_metadata(&metadata)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(Error::Io(err)),
+    };
+    check_expected(target, expected, current)?;
     let parent = parent_dir_for_temp(target);
     let mut temp = tempfile::NamedTempFile::new_in(&parent)?;
     std::io::Write::write_all(&mut temp, bytes)?;
     temp.as_file().sync_all()?;
+    let landed = FileIdentity::from_metadata(&temp.as_file().metadata()?);
     temp.persist(target).map_err(|e| Error::Io(e.error))?;
-    Ok(())
+    Ok(landed)
 }
 
 /// Pick a directory for the temp file: the parent of `target`, or `.`.
@@ -302,7 +445,7 @@ mod tests {
         buf.insert(buf.len_bytes(), " more").unwrap();
         assert!(buf.is_modified());
 
-        save_buffer(&mut buf).await.unwrap();
+        save_buffer(&mut buf, false).await.unwrap();
         assert!(!buf.is_modified());
 
         let on_disk = fs_err::tokio::read(&path).await.unwrap();
@@ -316,7 +459,7 @@ mod tests {
         let mut buf = Buffer::from_loaded("hello", Some(path.clone()), Encoding::Utf8Bom, false);
         buf.insert(0, "x").unwrap();
 
-        save_buffer(&mut buf).await.unwrap();
+        save_buffer(&mut buf, false).await.unwrap();
 
         let on_disk = fs_err::tokio::read(&path).await.unwrap();
         let mut expected = encoding::UTF8_BOM.to_vec();
@@ -334,7 +477,7 @@ mod tests {
         let path = path_in(&dir, "lossy.txt");
         let mut buf = Buffer::from_loaded("text", Some(path.clone()), Encoding::Utf8, true);
 
-        let err = save_buffer(&mut buf).await.unwrap_err();
+        let err = save_buffer(&mut buf, false).await.unwrap_err();
         assert!(matches!(err, Error::LossyLoadNotAcknowledged));
         assert!(!path.exists());
     }
@@ -346,7 +489,7 @@ mod tests {
         let mut buf = Buffer::from_loaded("text", Some(path.clone()), Encoding::Utf8, true);
         buf.acknowledge_lossy_load();
 
-        save_buffer(&mut buf).await.unwrap();
+        save_buffer(&mut buf, false).await.unwrap();
         let on_disk = fs_err::tokio::read(&path).await.unwrap();
         assert_eq!(on_disk, b"text");
     }
@@ -354,7 +497,7 @@ mod tests {
     #[tokio::test]
     async fn save_without_path_errors() {
         let mut buf = Buffer::from_loaded("text", None, Encoding::Utf8, false);
-        let err = save_buffer(&mut buf).await.unwrap_err();
+        let err = save_buffer(&mut buf, false).await.unwrap_err();
         assert!(matches!(err, Error::NoFilePath));
     }
 
@@ -364,14 +507,13 @@ mod tests {
         let path = path_in(&dir, "exists.txt");
         fs_err::tokio::write(&path, b"old contents").await.unwrap();
 
-        let mut buf =
-            Buffer::from_loaded("new contents", Some(path.clone()), Encoding::Utf8, false);
+        let mut buf = load_buffer(&path).await.unwrap();
         buf.insert(0, "X").unwrap();
 
-        save_buffer(&mut buf).await.unwrap();
+        save_buffer(&mut buf, false).await.unwrap();
 
         let on_disk = fs_err::tokio::read(&path).await.unwrap();
-        assert_eq!(on_disk, b"Xnew contents");
+        assert_eq!(on_disk, b"Xold contents");
     }
 
     // ── The save contract on Unix: modes, symlinks, hard links ────────
@@ -396,7 +538,7 @@ mod tests {
         fs_err::write(&path, b"#!/bin/sh\n").unwrap();
         chmod(&path, 0o755);
 
-        write_atomic(&path, b"#!/bin/sh\necho hi\n".to_vec())
+        write_atomic(&path, b"#!/bin/sh\necho hi\n".to_vec(), Expected::Any)
             .await
             .unwrap();
 
@@ -412,7 +554,9 @@ mod tests {
         fs_err::write(&path, b"old").unwrap();
         chmod(&path, 0o640);
 
-        write_atomic(&path, b"new".to_vec()).await.unwrap();
+        write_atomic(&path, b"new".to_vec(), Expected::Any)
+            .await
+            .unwrap();
 
         assert_eq!(mode_of(&path), 0o640);
     }
@@ -429,7 +573,9 @@ mod tests {
         fs_err::write(&control, b"control").unwrap();
         let path = path_in(&dir, "fresh.txt");
 
-        write_atomic(&path, b"fresh".to_vec()).await.unwrap();
+        write_atomic(&path, b"fresh".to_vec(), Expected::Any)
+            .await
+            .unwrap();
 
         assert_eq!(mode_of(&path), mode_of(&control));
         assert_eq!(fs_err::read(&path).unwrap(), b"fresh");
@@ -445,7 +591,9 @@ mod tests {
         let link = path_in(&dir, "link.txt");
         std::os::unix::fs::symlink(referent.as_std_path(), link.as_std_path()).unwrap();
 
-        write_atomic(&link, b"new".to_vec()).await.unwrap();
+        write_atomic(&link, b"new".to_vec(), Expected::Any)
+            .await
+            .unwrap();
 
         assert!(
             fs_err::symlink_metadata(&link)
@@ -467,7 +615,9 @@ mod tests {
         let link = path_in(&dir, "link.txt");
         std::os::unix::fs::symlink(missing.as_std_path(), link.as_std_path()).unwrap();
 
-        let err = write_atomic(&link, b"new".to_vec()).await.unwrap_err();
+        let err = write_atomic(&link, b"new".to_vec(), Expected::Any)
+            .await
+            .unwrap_err();
 
         assert!(
             err.to_string().contains("symlink"),
@@ -489,7 +639,9 @@ mod tests {
         let sub = path_in(&dir, "subdir");
         fs_err::create_dir(&sub).unwrap();
 
-        let err = write_atomic(&sub, b"x".to_vec()).await.unwrap_err();
+        let err = write_atomic(&sub, b"x".to_vec(), Expected::Any)
+            .await
+            .unwrap_err();
 
         assert!(
             err.to_string().contains("regular file"),
@@ -509,7 +661,7 @@ mod tests {
         // before anything can reach the target.
         let dir_path = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
         chmod(&dir_path, 0o500);
-        let outcome = write_atomic(&path, b"replacement".to_vec()).await;
+        let outcome = write_atomic(&path, b"replacement".to_vec(), Expected::Any).await;
         chmod(&dir_path, 0o700);
 
         assert!(
@@ -531,7 +683,9 @@ mod tests {
         fs_err::hard_link(&a, &b).unwrap();
         assert_eq!(fs_err::metadata(&a).unwrap().nlink(), 2);
 
-        write_atomic(&a, b"changed".to_vec()).await.unwrap();
+        write_atomic(&a, b"changed".to_vec(), Expected::Any)
+            .await
+            .unwrap();
 
         assert_eq!(fs_err::read(&a).unwrap(), b"changed");
         assert_eq!(
@@ -540,5 +694,133 @@ mod tests {
             "rename detaches the link: the other name keeps the old inode"
         );
         assert_eq!(fs_err::metadata(&a).unwrap().nlink(), 1);
+    }
+
+    // ── F1: save-time conflict detection (docs/async-loop.org §8.5) ────
+
+    fn identity_of(path: &Utf8Path) -> FileIdentity {
+        FileIdentity::from_metadata(&fs_err::metadata(path).unwrap())
+    }
+
+    #[tokio::test]
+    async fn load_records_the_file_identity() {
+        let dir = tempdir();
+        let path = path_in(&dir, "id.txt");
+        fs_err::write(&path, b"hello").unwrap();
+
+        let buf = load_buffer(&path).await.unwrap();
+
+        assert_eq!(buf.disk_identity(), Some(identity_of(&path)));
+    }
+
+    #[tokio::test]
+    async fn save_refuses_a_file_changed_since_it_was_read() {
+        let dir = tempdir();
+        let path = path_in(&dir, "shared.txt");
+        fs_err::write(&path, b"original").unwrap();
+        let mut buf = load_buffer(&path).await.unwrap();
+        buf.insert(0, "mine: ").unwrap();
+        // Another program rewrites the file — with a different length, so
+        // the detection cannot hinge on a timestamp tick.
+        fs_err::write(&path, b"theirs, longer than before").unwrap();
+
+        let err = save_buffer(&mut buf, false).await.unwrap_err();
+
+        assert!(matches!(err, Error::ChangedOnDisk { .. }), "{err}");
+        assert_eq!(fs_err::read(&path).unwrap(), b"theirs, longer than before");
+        assert!(buf.is_modified(), "a refused save leaves the buffer dirty");
+    }
+
+    #[tokio::test]
+    async fn a_forced_save_overwrites_a_changed_file() {
+        let dir = tempdir();
+        let path = path_in(&dir, "shared.txt");
+        fs_err::write(&path, b"original").unwrap();
+        let mut buf = load_buffer(&path).await.unwrap();
+        buf.insert(0, "mine: ").unwrap();
+        fs_err::write(&path, b"theirs, longer than before").unwrap();
+
+        save_buffer(&mut buf, true).await.unwrap();
+
+        assert_eq!(fs_err::read(&path).unwrap(), b"mine: original");
+        assert!(!buf.is_modified());
+    }
+
+    #[tokio::test]
+    async fn a_save_records_the_identity_so_the_next_save_is_not_a_conflict() {
+        let dir = tempdir();
+        let path = path_in(&dir, "twice.txt");
+        fs_err::write(&path, b"one").unwrap();
+        let mut buf = load_buffer(&path).await.unwrap();
+        buf.insert(3, " two").unwrap();
+        save_buffer(&mut buf, false).await.unwrap();
+        assert_eq!(buf.disk_identity(), Some(identity_of(&path)));
+
+        buf.insert(7, " three").unwrap();
+        save_buffer(&mut buf, false).await.unwrap();
+
+        assert_eq!(fs_err::read(&path).unwrap(), b"one two three");
+    }
+
+    #[tokio::test]
+    async fn a_save_expecting_no_file_refuses_one_that_appeared() {
+        let dir = tempdir();
+        let path = path_in(&dir, "appeared.txt");
+        fs_err::write(&path, b"appeared").unwrap();
+
+        let err = write_atomic(&path, b"mine".to_vec(), Expected::NoFile)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, Error::ChangedOnDisk { appeared: true, .. }),
+            "{err}"
+        );
+        assert_eq!(fs_err::read(&path).unwrap(), b"appeared");
+    }
+
+    #[tokio::test]
+    async fn a_save_recreates_a_file_deleted_since_it_was_read() {
+        let dir = tempdir();
+        let path = path_in(&dir, "deleted.txt");
+        fs_err::write(&path, b"was here").unwrap();
+        let id = identity_of(&path);
+        fs_err::remove_file(&path).unwrap();
+
+        write_atomic(&path, b"back".to_vec(), Expected::File(id))
+            .await
+            .unwrap();
+
+        assert_eq!(fs_err::read(&path).unwrap(), b"back");
+    }
+
+    #[tokio::test]
+    async fn write_atomic_returns_the_identity_of_the_file_it_wrote() {
+        let dir = tempdir();
+        let path = path_in(&dir, "landed.txt");
+
+        let landed = write_atomic(&path, b"x".to_vec(), Expected::Any)
+            .await
+            .unwrap();
+
+        assert_eq!(landed, identity_of(&path));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_change_behind_a_symlink_is_detected_on_the_referent() {
+        let dir = tempdir();
+        let referent = path_in(&dir, "real.txt");
+        fs_err::write(&referent, b"old").unwrap();
+        let link = path_in(&dir, "link.txt");
+        std::os::unix::fs::symlink(referent.as_std_path(), link.as_std_path()).unwrap();
+        let mut buf = load_buffer(&link).await.unwrap();
+        buf.insert(0, "mine ").unwrap();
+        fs_err::write(&referent, b"changed behind the link").unwrap();
+
+        let err = save_buffer(&mut buf, false).await.unwrap_err();
+
+        assert!(matches!(err, Error::ChangedOnDisk { .. }), "{err}");
+        assert_eq!(fs_err::read(&referent).unwrap(), b"changed behind the link");
     }
 }
