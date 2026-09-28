@@ -7,9 +7,30 @@
 -- counting as a word character). Pure over a buffer handle and byte offsets:
 -- no cursors, no package state, so every caller composes it with its own
 -- motion/text-object machinery. Every scan steps with `buf:next_boundary`/
--- `prev_boundary` so a multibyte scalar is never split.
+-- `prev_boundary`, so it moves in the editing unit — the grapheme cluster,
+-- docs/text-units.org — and never splits a scalar or a cluster.
+--
+-- `iota.text.graphemes(s)` (Rust) splits a detached string into clusters;
+-- `iota.text.drop_last(s)` is the string-side twin of `buf:prev_boundary`.
 
 iota.text = iota.text or {}
+
+-- True when `s` begins with a scalar that extends the cluster before it — a
+-- combining mark, a joiner, a spacing mark: a probe base followed by `s`
+-- starts with a cluster longer than the base.
+function iota.text.extends(s)
+  if s == "" then return false end
+  return iota.text.graphemes("a" .. s)[1] ~= "a"
+end
+
+-- `s` without its last grapheme cluster ("" stays ""), for a prompt line
+-- whose <bs> must drop what the buffer's <bs> would (TU-5).
+function iota.text.drop_last(s)
+  local clusters = iota.text.graphemes(s)
+  local last = clusters[#clusters]
+  if not last then return s end
+  return s:sub(1, #s - #last)
+end
 
 function iota.text.is_space(c)
   return c == " " or c == "\t" or c == "\n" or c == "\r"

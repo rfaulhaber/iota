@@ -946,6 +946,51 @@ mod tests {
         assert_eq!(char_column_of_byte("abc", 100), 3);
     }
 
+    /// The shared grapheme fixture (docs/text-units.org TU-8): every cluster
+    /// start the server can now land a caret on maps to a byte and back
+    /// through the pure halves of the glyph walk. The glyph walk itself is
+    /// the shaper's — a font-defined cluster this test cannot pin headlessly.
+    #[test]
+    fn fixture_cluster_starts_round_trip_through_the_column_halves() {
+        let rows: Vec<(String, String, Vec<u64>)> =
+            include_str!("../../tests/fixtures/graphemes.tsv")
+                .lines()
+                .map(|line| line.trim_end_matches('\r'))
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .map(|line| {
+                    let mut fields = line.split('\t');
+                    let label = fields.next().unwrap().to_owned();
+                    let text = fields
+                        .next()
+                        .unwrap()
+                        .split_whitespace()
+                        .map(|hex| char::from_u32(u32::from_str_radix(hex, 16).unwrap()).unwrap())
+                        .collect();
+                    let boundaries = fields
+                        .next()
+                        .unwrap()
+                        .split_whitespace()
+                        .map(|n| n.parse().unwrap())
+                        .collect();
+                    (label, text, boundaries)
+                })
+                .collect();
+        assert!(rows.len() > 15, "fixture loaded");
+        for (label, text, boundaries) in &rows {
+            for col in boundaries {
+                let byte = byte_of_char_column(text, *col);
+                assert!(text.is_char_boundary(byte), "{label}: column {col}");
+                assert_eq!(
+                    char_column_of_byte(text, byte),
+                    *col,
+                    "{label}: column {col}"
+                );
+            }
+            let total = *boundaries.last().unwrap();
+            assert_eq!(byte_of_char_column(text, total), text.len(), "{label}: end");
+        }
+    }
+
     // ── IME composition splice (GC-3) ───────────────────────────────────
 
     /// The spliced text re-concatenated — must always equal

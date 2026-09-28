@@ -86,6 +86,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     install_router_state(lua)?;
     // The neutral word/line scanner (K-8): no dependency on anything above,
     // but every package (vim, cua) that follows needs `iota.text` in place.
+    // Its Rust half (the grapheme split, docs/text-units.org TU-5) goes first
+    // so the scanner file layers onto it.
+    crate::text::install(lua)?;
     lua.load(CORE_TEXT).exec()?;
     // The hook bus is a neutral tool with no keymap dependency; it only needs
     // the `iota` global (and `iota.message` for error isolation, from

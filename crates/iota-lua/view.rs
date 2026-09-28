@@ -21,10 +21,12 @@ use iota_core::buffer::Buffer;
 use iota_core::cursor::{CursorKind, CursorSnapshot, ResolvedCursor};
 use iota_core::edit::EditOp;
 use iota_core::editor::{DEFAULT_COALESCE_IDLE, Editor};
+use iota_core::unit::TextUnit;
 use iota_core::view::{Overlay, View, ViewId};
 use mlua::{IntoLuaMulti, MultiValue, Table, UserData, Value};
 use slotmap::Key;
 
+use crate::buffer::parse_unit;
 use crate::io_effects;
 use crate::stale;
 
@@ -243,9 +245,11 @@ impl UserData for ViewHandle {
             },
         );
 
-        // Delete one character before every caret as one batch. Each caret
-        // collapses to its deletion start (§5.2); coincident carets merge.
-        methods.add_method("delete_backward", |lua, this, ()| {
+        // Delete one unit — a grapheme cluster unless `opts.unit` is "char"
+        // (docs/text-units.org TU-2) — before every caret as one batch. Each
+        // caret collapses to its deletion start (§5.2); coincident carets merge.
+        methods.add_method("delete_backward", |lua, this, opts: Option<Table>| {
+            let unit = unit_opt(opts.as_ref())?;
             Self::with_editor_mut(lua, |editor| {
                 editor
                     .transact(this.id, |view, buffer| {
@@ -254,7 +258,8 @@ impl UserData for ViewHandle {
                             .iter()
                             .filter_map(|c| c.head_offset(buffer))
                             .filter_map(|head| {
-                                prev_boundary_in(buffer, head)
+                                buffer
+                                    .prev_boundary(head, unit)
                                     .map(|prev| EditOp::Delete { range: prev..head })
                             })
                             .collect();
@@ -266,8 +271,9 @@ impl UserData for ViewHandle {
             })
         });
 
-        // Delete one character at every caret as one batch.
-        methods.add_method("delete_forward", |lua, this, ()| {
+        // Delete one unit at every caret as one batch (the same `opts.unit`).
+        methods.add_method("delete_forward", |lua, this, opts: Option<Table>| {
+            let unit = unit_opt(opts.as_ref())?;
             Self::with_editor_mut(lua, |editor| {
                 editor
                     .transact(this.id, |view, buffer| {
@@ -276,7 +282,8 @@ impl UserData for ViewHandle {
                             .iter()
                             .filter_map(|c| c.head_offset(buffer))
                             .filter_map(|head| {
-                                next_boundary_in(buffer, head)
+                                buffer
+                                    .next_boundary(head, unit)
                                     .map(|next| EditOp::Delete { range: head..next })
                             })
                             .collect();
@@ -561,24 +568,31 @@ impl UserData for ViewHandle {
             })
         });
 
-        methods.add_method("move", |lua, this, direction: String| {
-            let motion = Motion::parse(&direction)
-                .ok_or_else(|| mlua::Error::external(format!("unknown motion: {direction}")))?;
-            Self::with_editor_mut(lua, |editor| {
-                // `move` on a closed view is silently a no-op (below), so a
-                // failed motion-break is ignored rather than propagated.
-                let _ = editor.undo_break_on_motion(this.id);
-                let Some(target) = target_offset(editor, this.id, motion) else {
-                    return Ok(());
-                };
-                if let Some((view, buffer)) = editor.view_and_buffer_mut(this.id) {
-                    view.primary()
-                        .move_to(buffer, target)
-                        .map_err(mlua::Error::external)?;
-                }
-                Ok(())
-            })
-        });
+        // Move the primary caret one step in `direction`; `opts.unit` picks the
+        // horizontal step and the boundary a vertical step floors to
+        // (docs/text-units.org TU-2, TU-3).
+        methods.add_method(
+            "move",
+            |lua, this, (direction, opts): (String, Option<Table>)| {
+                let motion = Motion::parse(&direction)
+                    .ok_or_else(|| mlua::Error::external(format!("unknown motion: {direction}")))?;
+                let unit = unit_opt(opts.as_ref())?;
+                Self::with_editor_mut(lua, |editor| {
+                    // `move` on a closed view is silently a no-op (below), so a
+                    // failed motion-break is ignored rather than propagated.
+                    let _ = editor.undo_break_on_motion(this.id);
+                    let Some(target) = target_offset(editor, this.id, motion, unit) else {
+                        return Ok(());
+                    };
+                    if let Some((view, buffer)) = editor.view_and_buffer_mut(this.id) {
+                        view.primary()
+                            .move_to(buffer, target)
+                            .map_err(mlua::Error::external)?;
+                    }
+                    Ok(())
+                })
+            },
+        );
 
         // ── File IO primitives (async-loop.org §8) ────────────────────
         // Granular, synchronous, main-thread halves of the save/open effects.
@@ -961,13 +975,13 @@ impl Motion {
     }
 }
 
-fn target_offset(editor: &Editor, view: ViewId, motion: Motion) -> Option<usize> {
+fn target_offset(editor: &Editor, view: ViewId, motion: Motion, unit: TextUnit) -> Option<usize> {
     let caret = caret(editor, view)?;
     let v = editor.view(view)?;
     let buffer = editor.buffer(v.buffer_id())?;
     match motion {
-        Motion::Left => prev_boundary_in(buffer, caret),
-        Motion::Right => next_boundary_in(buffer, caret),
+        Motion::Left => buffer.prev_boundary(caret, unit),
+        Motion::Right => buffer.next_boundary(caret, unit),
         Motion::LineStart => {
             let line = buffer.byte_to_line(caret).ok()?;
             buffer.line_to_byte(line).ok()
@@ -978,9 +992,19 @@ fn target_offset(editor: &Editor, view: ViewId, motion: Motion) -> Option<usize>
             let len = buffer.line_content_len_bytes(line).ok()?;
             Some(start + len)
         }
-        Motion::Up => vertical(buffer, caret, false),
-        Motion::Down => vertical(buffer, caret, true),
+        Motion::Up => vertical(buffer, caret, false, unit),
+        Motion::Down => vertical(buffer, caret, true, unit),
     }
+}
+
+/// Parse the optional `{ unit = "grapheme" | "char" }` motion/delete option
+/// (docs/text-units.org TU-2); absent means the grapheme cluster.
+fn unit_opt(opts: Option<&Table>) -> mlua::Result<TextUnit> {
+    let Some(opts) = opts else {
+        return Ok(TextUnit::default());
+    };
+    let unit: Option<String> = opts.get("unit")?;
+    parse_unit(unit.as_deref())
 }
 
 /// The byte range of the caret's whole line including one newline: the trailing
@@ -1010,9 +1034,11 @@ fn caret(editor: &Editor, view: ViewId) -> Option<usize> {
     v.primary().head_offset(buffer)
 }
 
-/// Vertical motion that preserves byte column, clamped to the target line and
-/// snapped down to a character boundary.
-fn vertical(buffer: &Buffer, caret: usize, down: bool) -> Option<usize> {
+/// Vertical motion that preserves the byte column, clamped to the target
+/// line's content and floored to a boundary in `unit` (docs/text-units.org
+/// TU-3) so the caret never rests inside a scalar or a cluster. The line start
+/// and its content end are always boundaries, so the floor stays on the line.
+fn vertical(buffer: &Buffer, caret: usize, down: bool, unit: TextUnit) -> Option<usize> {
     let (line, col) = buffer.byte_to_line_col(caret).ok()?;
     let target_line = if down {
         if line + 1 < buffer.len_lines() {
@@ -1023,45 +1049,7 @@ fn vertical(buffer: &Buffer, caret: usize, down: bool) -> Option<usize> {
     } else {
         line.checked_sub(1)?
     };
+    let start = buffer.line_to_byte(target_line).ok()?;
     let content = buffer.line_content_len_bytes(target_line).ok()?;
-    let mut col = col.min(content);
-    loop {
-        match buffer.line_col_to_byte(target_line, col) {
-            Ok(offset) => return Some(offset),
-            Err(_) if col > 0 => col -= 1,
-            Err(_) => return None,
-        }
-    }
-}
-
-/// The previous character boundary before `offset` in `buffer`, or `None` at
-/// the start.
-///
-/// At a line start this steps back one byte, assuming a single-byte `\n`; a
-/// `\r\n` file would leave a stray `\r`. Good enough for the baseline keymap.
-fn prev_boundary_in(buffer: &Buffer, offset: usize) -> Option<usize> {
-    if offset == 0 {
-        return None;
-    }
-    let line = buffer.byte_to_line(offset).ok()?;
-    let line_start = buffer.line_to_byte(line).ok()?;
-    if offset == line_start {
-        return Some(offset - 1);
-    }
-    let prefix = buffer.slice(line_start, offset).ok()?;
-    let last = prefix.chars().next_back()?;
-    Some(offset - last.len_utf8())
-}
-
-/// The next character boundary after `offset` in `buffer`, or `None` at the end.
-fn next_boundary_in(buffer: &Buffer, offset: usize) -> Option<usize> {
-    if offset >= buffer.len_bytes() {
-        return None;
-    }
-    match buffer.char_at(offset) {
-        Ok(c) => Some(offset + c.len_utf8()),
-        // `offset` is a newline (or other boundary char_at can't classify):
-        // step one byte so Delete still makes progress.
-        Err(_) => Some(offset + 1),
-    }
+    Some(buffer.snap_to_boundary(start + col.min(content), unit))
 }

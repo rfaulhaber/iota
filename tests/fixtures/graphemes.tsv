@@ -1,0 +1,31 @@
+# Grapheme fixture (docs/text-units.org TU-8), shared by iota-core, iota-tui and iota-gui tests.
+# Tab-separated: label, code points (hex), cluster starts as scalar indices followed by the
+# scalar count, terminal cells. Boundaries follow UAX #29 extended grapheme clusters (with the
+# Unicode 15.1 Indic conjunct rule GB9c); cells follow the TUI's painter (ratatui's Paragraph):
+# the string width of each cluster under unicode-width 0.2.0. Hand-written from the rules
+# and the published break tests, not generated — a segmentation regression fails, not moves.
+ascii	0061 0062	0 1 2	2
+combining-acute	0065 0301	0 2	1
+two-marks	0065 0301 0323	0 3	1
+hangul-jamo-lvt	1100 1161 11A8	0 3	2
+flag-pair	1F1FA 1F1F8	0 2	2
+two-flags	1F1FA 1F1F8 1F1EF 1F1F5	0 2 4	4
+lone-regional-indicator	1F1FA	0 1	1
+zwj-family	1F468 200D 1F469 200D 1F467 200D 1F466	0 7	2
+skin-tone	1F44D 1F3FB	0 2	2
+heart-vs16	2764 FE0F	0 2	2
+crlf	000D 000A	0 2	1
+devanagari-conjunct	0915 094D 0937	0 3	2
+devanagari-vowel-sign	0928 093F	0 2	2
+telugu-conjunct	0C15 0C4D 0C37	0 3	2
+tamil-virama-no-conjunct	0B95 0BCD 0BB7	0 2 3	2
+thai-tone-mark	0E01 0E49	0 2	1
+lone-zwj	200D	0 1	0
+lone-combining-mark	0301	0 1	0
+cjk	65E5 672C 8A9E	0 1 2 3	6
+fullwidth-latin	FF21 FF22	0 1 2	4
+mixed	0061 0065 0301 1F468 200D 1F469 200D 1F467 200D 1F466 0062	0 1 3 10 11	5
+tab-between	0061 0009 0062	0 1 2 3	3
+prepend-before-newline	0600 000A	0 1 2	2
+prepend-flag	0600 1F1FA 1F1F8	0 3	3
+prepend-digit	0600 0031	0 2	2

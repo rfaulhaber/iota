@@ -434,7 +434,10 @@ with =~= past-EOF markers, and messages that clear themselves.
   Both conversions are client-side because display width is terminal
   knowledge; the protocol contract is untouched. (True grapheme columns
   end-to-end remain a noted core approximation, out of this slice's
-  scope.)
+  scope.) /Since 2026-09-28 the conversion runs per grapheme cluster,
+  exactly as =Paragraph= paints, and =render_text= keeps style edges on
+  cluster boundaries — =docs/text-units.org= TU-7; the wire is still
+  scalar./
 
 - *G4-3 (line numbers and =~= markers).* Each window's text area gains a
   gutter: 1-based absolute line numbers, right-aligned, one trailing pad

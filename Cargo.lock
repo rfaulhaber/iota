@@ -1588,6 +1588,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -1708,6 +1709,7 @@ dependencies = [
  "iota-client",
  "iota-protocol",
  "ratatui",
+ "unicode-segmentation",
  "unicode-width 0.2.0",
 ]
 

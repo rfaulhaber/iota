@@ -7,6 +7,9 @@ pub mod command;
 pub mod completion;
 pub mod diagnostics;
 pub mod error;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod graphemes;
 pub mod highlight;
 pub mod io_effects;
 pub mod keymap;
@@ -32,6 +35,7 @@ pub mod task;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 pub(crate) mod test_support;
+pub(crate) mod text;
 pub mod ui;
 pub mod view;
 pub mod word_jobs;

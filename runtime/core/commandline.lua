@@ -33,17 +33,6 @@ local function echo(session)
   iota.status(session.prefix .. session.line)
 end
 
--- Drop one trailing UTF-8 scalar (the trailing-scalar-drop trick vim's insert
--- record uses), so <bs> never splits a multibyte character.
-local function drop_last_char(s)
-  local i = #s
-  while i > 1 do
-    local b = s:byte(i)
-    if b >= 0x80 and b < 0xC0 then i = i - 1 else break end
-  end
-  return s:sub(1, i - 1)
-end
-
 -- The completion prefix: the line's trailing run up to whitespace or `/`,
 -- so the command source filters on the whole first token ("lsp-st" keeps
 -- its dash) and the path source on the basename being typed.
@@ -130,7 +119,8 @@ local function cancel(ctx)
   iota.status("")
 end
 
--- <bs> drops the last scalar; on an already-empty line it cancels (vim).
+-- <bs> drops the last grapheme cluster (docs/text-units.org TU-5); on an
+-- already-empty line it cancels (vim).
 local function backspace(ctx)
   local session = sessions[ctx.view:id()]
   if not session then return end
@@ -138,7 +128,7 @@ local function backspace(ctx)
     cancel(ctx)
     return
   end
-  session.line = drop_last_char(session.line)
+  session.line = iota.text.drop_last(session.line)
   echo(session)
   sync_completion(ctx.view)
 end

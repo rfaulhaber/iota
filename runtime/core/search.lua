@@ -114,16 +114,6 @@ local function echo(session)
   iota.status(session.prefix .. session.pattern .. suffix .. flags_suffix(session.opts))
 end
 
--- Drop one trailing UTF-8 scalar (the same trailing-scalar-drop the command
--- line uses), so <bs> never splits a multibyte character.
-local function drop_last_char(s)
-  local i = #s
-  while i > 1 do
-    local b = s:byte(i)
-    if b >= 0x80 and b < 0xC0 then i = i - 1 else break end
-  end
-  return s:sub(1, i - 1)
-end
 
 local function primary_of(cursors)
   for i, cur in ipairs(cursors) do
@@ -354,7 +344,7 @@ local function backspace(ctx)
     cancel(ctx)
     return
   end
-  session.pattern = drop_last_char(session.pattern)
+  session.pattern = iota.text.drop_last(session.pattern)
   refresh(ctx, session)
 end
 
@@ -711,8 +701,10 @@ local function rp_accept(ctx, session)
   session.replaced = session.replaced + count
   local inserted = (cand.to - cand.from) + (buf:len_bytes() - before)
   session.at = cand.from + inserted
+  -- Past a zero-width match by one scalar, not one cluster: the next match
+  -- may begin at the very next scalar (docs/text-units.org TU-6).
   if inserted == 0 then
-    session.at = buf:next_boundary(session.at) or buf:len_bytes()
+    session.at = buf:next_boundary(session.at, "char") or buf:len_bytes()
   end
   rp_advance(ctx, session)
 end
@@ -720,7 +712,7 @@ end
 local function rp_skip(ctx, session)
   local cand = session.candidate
   session.at = cand.to > cand.from and cand.to
-    or (ctx.buffer:next_boundary(cand.from) or ctx.buffer:len_bytes())
+    or (ctx.buffer:next_boundary(cand.from, "char") or ctx.buffer:len_bytes())
   rp_advance(ctx, session)
 end
 

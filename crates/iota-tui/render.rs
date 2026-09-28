@@ -11,6 +11,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::width;
 
@@ -231,14 +232,43 @@ fn render_text(
         }
         if let Some(line_spans) = present {
             spans.extend(
-                line_spans
-                    .iter()
-                    .map(|span| Span::styled(span.text.clone(), to_ratatui(style_of(span.style)))),
+                cluster_aligned(line_spans)
+                    .into_iter()
+                    .map(|(text, style)| Span::styled(text, to_ratatui(style_of(style)))),
             );
         }
         lines.push(Line::from(spans));
     }
     frame.render_widget(Paragraph::new(lines), text_area);
+}
+
+/// A line's spans with every edge on a grapheme-cluster boundary. A style run
+/// that ends inside a cluster — a search match on the base of a composed
+/// character, a highlight ending between an emoji and its skin tone — is
+/// extended to the cluster's end and the run after it shortened (or dropped):
+/// a cell holds one symbol in one style, and `Paragraph` segments each span on
+/// its own, so a split cluster would paint as two symbols where `width.rs`
+/// counts one (docs/text-units.org TU-7). Spans already on boundaries pass
+/// through unchanged.
+fn cluster_aligned(line_spans: &[iota_protocol::StyledSpan]) -> Vec<(String, StyleId)> {
+    let full: String = line_spans.iter().map(|span| span.text.as_str()).collect();
+    let mut starts: Vec<usize> = full.grapheme_indices(true).map(|(byte, _)| byte).collect();
+    starts.push(full.len());
+    let mut out = Vec::with_capacity(line_spans.len());
+    let mut taken = 0usize;
+    let mut span_end = 0usize;
+    for span in line_spans {
+        span_end += span.text.len();
+        let end = match starts.binary_search(&span_end) {
+            Ok(_) => span_end,
+            Err(next) => starts[next],
+        };
+        if end > taken {
+            out.push((full[taken..end].to_owned(), span.style));
+            taken = end;
+        }
+    }
+    out
 }
 
 /// The gutter's width in cells (G4-3): a right-aligned 1-based line number
@@ -874,6 +904,63 @@ mod tests {
         assert_eq!(row_text(backend, 0, 20).trim_end(), "  1 only");
         assert_eq!(row_text(backend, 1, 20).trim_end(), "~");
         assert_eq!(row_text(backend, 2, 20).trim_end(), "~");
+    }
+
+    #[test]
+    fn a_style_edge_inside_a_cluster_paints_one_symbol_where_the_caret_math_says() {
+        // "👍" | "🏻" | "x": the first span ends between an emoji and its skin
+        // tone. Painted per span the modifier would be a second two-cell
+        // symbol and "x" would sit at cell 8; aligned, the cluster is one
+        // symbol and "x" follows it at cell 6 — where a caret at column 2
+        // (before "x") is placed.
+        let mut lines = BTreeMap::new();
+        lines.insert(
+            0,
+            vec![
+                StyledSpan {
+                    text: "\u{1F44D}".to_owned(),
+                    style: StyleId(0),
+                },
+                StyledSpan {
+                    text: "\u{1F3FB}".to_owned(),
+                    style: StyleId(1),
+                },
+                StyledSpan {
+                    text: "x".to_owned(),
+                    style: StyleId(0),
+                },
+            ],
+        );
+        let view = ViewState {
+            top_line: 0,
+            lines,
+            cursors: vec![CursorMarker {
+                line: 0,
+                column: 2,
+                primary: true,
+            }],
+            ..Default::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(20, 3)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_view(
+                    frame,
+                    frame.area(),
+                    &view,
+                    |_| ProtoStyle::default(),
+                    "",
+                    None,
+                )
+            })
+            .unwrap();
+        // Gutter width 4, the cluster at cells 4..6, then "x".
+        assert_eq!(
+            terminal.backend().buffer()[(4, 0)].symbol(),
+            "\u{1F44D}\u{1F3FB}"
+        );
+        assert_eq!(terminal.backend().buffer()[(6, 0)].symbol(), "x");
+        assert_eq!(terminal.get_cursor_position().unwrap(), Position::new(6, 0));
     }
 
     #[test]

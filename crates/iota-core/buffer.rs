@@ -14,6 +14,7 @@ use crate::search::{MATCH_CAP, Matches, SearchQuery, SearchSpec};
 use crate::syntax::{EditPoint, SyntaxDrain, SyntaxEdit, SyntaxLog};
 use crate::textstore::{RopeyStore, TextStore};
 use crate::undo::{UndoCursors, UndoStep, UndoTree};
+use crate::unit::{self, TextUnit};
 use crate::view::ViewId;
 
 new_key_type! {
@@ -618,6 +619,31 @@ impl Buffer {
     /// parse callback) stream the text without materializing it.
     pub fn chunk_at_byte(&self, byte: usize) -> (&str, usize) {
         self.store.chunk_at_byte(byte)
+    }
+
+    // ── Text units (docs/text-units.org) ─────────────────────────────
+
+    /// The first boundary in `unit` strictly after `offset`, or `None` at the
+    /// end. Total over any offset: inside a scalar it steps to the enclosing
+    /// scalar's (or cluster's) end.
+    pub fn next_boundary(&self, offset: usize, unit: TextUnit) -> Option<usize> {
+        unit::next_boundary(&*self.store, offset, unit)
+    }
+
+    /// The last boundary in `unit` strictly before `offset`, or `None` at 0.
+    pub fn prev_boundary(&self, offset: usize, unit: TextUnit) -> Option<usize> {
+        unit::prev_boundary(&*self.store, offset, unit)
+    }
+
+    /// Whether `offset` is a boundary in `unit`; both ends are.
+    pub fn is_boundary(&self, offset: usize, unit: TextUnit) -> bool {
+        unit::is_boundary(&*self.store, offset, unit)
+    }
+
+    /// The nearest boundary in `unit` at or before `offset` — where a motion
+    /// that preserved a byte column lands so it never rests inside a cluster.
+    pub fn snap_to_boundary(&self, offset: usize, unit: TextUnit) -> usize {
+        unit::snap_to_boundary(&*self.store, offset, unit)
     }
 
     /// A cheap snapshot of the store for a background consumer (background

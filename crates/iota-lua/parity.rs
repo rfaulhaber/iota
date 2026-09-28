@@ -245,6 +245,20 @@ const ROWS: &[Row] = &[
         vim_caret: None,
         answers: &[],
     },
+    Row {
+        // "e" + COMBINING ACUTE ACCENT is one character to every package: the
+        // editing unit is the grapheme cluster (docs/text-units.org TU-4).
+        name: "delete the character under the caret when it is a composed sequence",
+        text: "ae\u{301}b",
+        caret: 1,
+        vim: Some(&["x"]),
+        emacs: Some(&["C-d"]),
+        cua: Some(&["<del>"]),
+        expect_text: "ab",
+        expect_caret: Some(1),
+        vim_caret: None,
+        answers: &[],
+    },
 ];
 
 /// The primary caret's byte offset, read from the editor directly so the

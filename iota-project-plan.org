@@ -1821,7 +1821,7 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     in-flight marker on the job thread the moment the bytes land — and
     now holds the marker by hand for the refusal, then runs the
     dispatched save to completion for the acceptance./
-79. [ ] (opened 2026-09-10): *Review avenues F1–F7 — disposition.* [/]
+79. [X] (opened 2026-09-10, closed 2026-09-28): *Review avenues F1–F7 — disposition.* [3/3]
     The seven feature avenues of =docs/code_review_2026_09_08.org=
     ("Feature avenues to explore"), assessed against the code on
     2026-09-10 — one read-only research pass per avenue, the
@@ -1894,8 +1894,24 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
       =save= command prompts to overwrite and retries with =force=.
       The watcher-driven /reload/ prompt is Phase 11 (below); this is
       the cheap half, the one that prevents the loss.
-    - [ ] /F7 — grapheme boundaries as a motion unit/ (~1 slice, core
-      + Lua, no wire). =prev_boundary_in=/=next_boundary_in=
+    - [X] /F7 — grapheme boundaries as a motion unit/ (~1 slice, core
+      + Lua, no wire). /Landed 2026-09-28 as one slice
+      (=docs/text-units.org=): =TextUnit::{Char, Grapheme}= and
+      =Buffer::next_boundary= / =prev_boundary= / =is_boundary= /
+      =snap_to_boundary(offset, unit)= in core over
+      =unicode-segmentation=, driven chunk by chunk;
+      =buffer:next_boundary(offset, unit?)= and =view:move= /
+      =delete_backward= / =delete_forward= take =unit= with the cluster
+      as the default and ="char"= the opt-out, so every package's
+      motions flipped at once; vertical motion floors to a cluster
+      start; =iota.text.graphemes= / =drop_last= for the prompts, the
+      insert record and replace-mode type-over; the TUI's column math
+      follows ratatui's per-cluster painting and its style edges are
+      aligned to clusters; the fixture at
+      =tests/fixtures/graphemes.tsv= runs in core, the TUI and the GUI.
+      Deviation: vim takes the cluster too — Neovim 0.11's unit — not a
+      composing-mark table./
+      =prev_boundary_in=/=next_boundary_in=
       (=crates/iota-lua/view.rs=) and the =buffer.rs= pair step one
       Unicode scalar, so backspace over a combining sequence or a ZWJ
       emoji deletes one scalar of it and =left=/=right= stop inside
@@ -2005,7 +2021,8 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     @@= with counts and =qA= append over the register store, emacs's
     =F3 F4 C-x ( ) e= with the universal argument; twenty-four tests
     plus one in the server (=docs/keybinding_packages.org= §7, §13).
-    Left: item 79's F1 and F7, and the closing commit that flips the
+    Item 79's F1 landed 2026-09-24 and F7 2026-09-28
+    (=docs/text-units.org=). Left: the closing commit that flips the
     README status quote and the KNOWN-ISSUES title to beta.
 
 * DONE Phase 0: Pre-Code Design Closure

@@ -82,6 +82,19 @@ runs one scenario set under vim, emacs and cua.
 - emacs =C-x C-w= now runs the shared =save= command, so it fires the
   =buffer-save= hook (LSP =didSave=) like =C-x C-s= does.
 
+** Text units (plan item 79)
+- One "character" is a grapheme cluster: =<bs>= / =<del>= delete a whole
+  combining sequence (=e= + U+0301) or emoji ZWJ sequence, =<left>= /
+  =<right>= step over one, and =<up>= / =<down>= never land inside one.
+  vim's =h= =l= =x= =X= =r= =d l=, emacs's =C-f= =C-b= =C-d= =<bs>= =C-t=
+  and every motion built on =buffer:next_boundary= follow, as do the
+  =:= and =/= prompts' =<bs>=, vim's =.=-repeat record and replace-mode
+  type-over (=docs/text-units.org=). =\r\n= is one such cluster.
+- The TUI's caret and click column math follow ratatui's painter cluster
+  by cluster — a ZWJ family is two cells, not eight, and a click on
+  either cell lands on the family — and a highlight edge that falls
+  inside a cluster no longer splits it into two symbols.
+
 ** Keybinding packages (Phase 10, in progress)
 - Explainable keys (=docs/keybinding_packages.org= KS-1): =describe-key
   [keys…]= renders how a sequence resolves — every candidate map in
@@ -355,7 +368,20 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
   back to =USERPROFILE= for =~= when =HOME= is unset — all derived
   once from Lua's =package.config=, so the Unix source is unchanged.
 
+** Breaking (Lua surface)
+- =buffer:next_boundary(offset)= / =prev_boundary(offset)=, =view:move=,
+  =view:delete_backward= and =view:delete_forward= step one /grapheme
+  cluster/ where they stepped one Unicode scalar (=docs/text-units.org=
+  TU-2); on ASCII and precomposed text nothing changes. Pass
+  =unit = "char"= — a second argument to the buffer pair, an =opts= table
+  to the view methods — for the scalar step.
+
 ** Changed (Lua surface — additive, nothing breaks)
+- =buffer:next_boundary(offset, unit?)= / =prev_boundary(offset, unit?)=
+  and =view:move(direction, opts?)=, =view:delete_backward(opts?)=,
+  =view:delete_forward(opts?)= take a unit — ="grapheme"= (the default)
+  or ="char"=. =iota.text.graphemes(s)= splits a string into clusters;
+  =iota.text.drop_last(s)= trims its last one.
 - =iota.io.save(view, path)= is now =iota.io.save(view, path, opts)=;
   =opts.force= skips the changed-on-disk check. The same table goes to
   =view:stage_save(path, opts)= and =buffer:stage_save(opts)=. A failed

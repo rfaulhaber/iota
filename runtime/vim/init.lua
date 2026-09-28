@@ -944,11 +944,17 @@ end
 local function replace_step(ctx, ch)
   local buf = ctx.buffer
   local edits, carets = {}, {}
+  -- A typed extender (a combining mark, a joiner) joins the character before
+  -- the caret instead of overwriting the one under it — vim's rule for
+  -- composing characters in Replace mode — so a mark typed after its base and
+  -- a pasted base+mark leave the same text, and `.` replays a record built
+  -- from keystrokes the way they were typed (docs/text-units.org TU-5).
+  local attaches = iota.text.extends(ch)
   for i, cur in ipairs(ctx.view:cursors()) do
     local line = buf:byte_to_line(cur.head)
     local line_end = buf:line_to_byte(line) + buf:line_content_len(line)
     carets[i] = cur.head
-    if cur.head < line_end then
+    if not attaches and cur.head < line_end then
       edits[#edits + 1] =
         { op = "delete", start = cur.head, ["end"] = buf:next_boundary(cur.head) or line_end }
     end
@@ -957,13 +963,11 @@ local function replace_step(ctx, ch)
   ctx.view:apply_operator(edits, carets)
 end
 
+-- One typed grapheme cluster replaces one cluster under the caret: a pasted
+-- `e` + combining acute overwrites one character, not two (TU-5).
 local function type_over(ctx, text)
-  local pos, len = 1, #text
-  while pos <= len do
-    local nb = utf8.offset(text, 2, pos) or (len + 1)
-    local ch = text:sub(pos, nb - 1)
+  for _, ch in ipairs(iota.text.graphemes(text)) do
     if ch == "\n" then ctx.view:insert("\n", { coalesce = true }) else replace_step(ctx, ch) end
-    pos = nb
   end
 end
 
@@ -1078,19 +1082,23 @@ local function rec_type(ctx, s)
   if r and not replaying[ctx.view:id()] and s and #s > 0 then r.text = r.text .. s end
 end
 
-local function drop_last_char(s)  -- drop one trailing UTF-8 scalar
-  local i = #s
-  while i > 1 do
-    local b = s:byte(i)
-    if b >= 0x80 and b < 0xC0 then i = i - 1 else break end
+-- The record drops exactly the bytes the buffer's <bs> removed (the primary
+-- caret's retreat), not a re-segmentation of the record on its own: the
+-- record's last cluster can differ from the buffer's when typed text joined
+-- what was already there (a flag's second indicator), and `.` must replay
+-- what was left (docs/text-units.org TU-5). A retreat past the record's
+-- start is text the record never held.
+local function primary_head(view)
+  for _, cur in ipairs(view:cursors()) do
+    if cur.primary then return cur.head end
   end
-  return s:sub(1, i - 1)
+  return 0
 end
 
-local function rec_backspace(ctx)
+local function rec_backspace(ctx, removed)
   local r = insert_rec[ctx.view:id()]
   if not r or replaying[ctx.view:id()] then return end
-  if #r.text > 0 then r.text = drop_last_char(r.text) else r.dirty = true end
+  if removed <= #r.text then r.text = r.text:sub(1, #r.text - removed) else r.dirty = true end
 end
 
 -- Caret motion / forward-delete mid-insert can't be replayed as a typed run;
@@ -1588,7 +1596,14 @@ do
     return not (iota.completion and iota.completion.selected
       and iota.completion.selected(ctx.view))
   end
-  wrap("<bs>", rec_backspace)
+  do
+    local base_bs = iota.keymap.base["<bs>"]
+    insert_def.keymaps["<bs>"] = { run = function(ctx)
+      local before = primary_head(ctx.view)
+      base_bs.run(ctx)
+      rec_backspace(ctx, before - primary_head(ctx.view))
+    end }
+  end
   wrap("<del>", rec_dirty)
   -- Caret motion mid-insert starts a new undo point (vim ins-special-special):
   -- the forced boundary splits the session's held group at the motion.
@@ -1908,11 +1923,12 @@ iota.state.define("replace", {
     ["<bs>"] = { run = function(ctx)
       local buf = ctx.buffer
       local targets = {}
+      local before = primary_head(ctx.view)
       for i, cur in ipairs(ctx.view:cursors()) do
         targets[i] = buf:prev_boundary(cur.head) or cur.head
       end
       ctx.view:apply_operator({}, targets)
-      rec_backspace(ctx)
+      rec_backspace(ctx, before - primary_head(ctx.view))
     end },
   },
 })

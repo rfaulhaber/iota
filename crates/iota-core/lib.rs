@@ -13,5 +13,6 @@ pub mod search;
 pub mod syntax;
 pub mod textstore;
 pub mod undo;
+pub mod unit;
 pub mod view;
 pub mod workspace;

@@ -436,7 +436,9 @@ and whole-line delete added with the table, and the ideas KS-4, KS-5
 and KS-8 brought (replace a character, upcase a word, open a line
 below, substitute on a line, search then jump back; vim's =J=
 column filled in). A =vim_caret= column records where vim's caret
-differs by design (the =<esc>= step-back, a paste, a join)./
+differs by design (the =<esc>= step-back, a paste, a join). A sixteenth row landed with
+F7 (2026-09-28): deleting a composed character under the caret, the
+same under every package (=docs/text-units.org= TU-4)./
 
 * 7. Macros (K-14, built as KS-9)
 - Engine: =RouterState= gains a per-view /recording/ — the tokens fed
@@ -693,7 +695,7 @@ KS-8 waits on item 79's navigation contract and is inside the BETA bar
   the selection paint must not move the keystroke p50 for a collapsed
   cursor (the common case adds no span).
 
-* 12. BETA criteria [5/8]
+* 12. BETA criteria [6/8]
 Phase 10's release line. All of:
 - [X] KS-1..KS-8 landed (the jump list is in; macros, KS-9, are out —
   K-14). /2026-09-11. KS-9 landed anyway on 2026-09-24; the bar did
@@ -703,11 +705,12 @@ Phase 10's release line. All of:
   push itself went red on Linux only, from the plan-#78 settle-window
   flake in an LSP test, not the table; green on all three hosts
   2026-09-22 (run 35785716381) once that test was made deterministic./
-- [ ] Item 79's three now-slices landed (they prevent data loss and
+- [X] Item 79's three now-slices landed (they prevent data loss and
   close shipped known issues, and the jump list builds on the
   navigation contract — tracked there, required here). /F2 landed
-  2026-09-11; F1 (save-time conflict detection) and F7 (grapheme
-  boundaries as a motion unit) are open./
+  2026-09-11, F1 (save-time conflict detection) 2026-09-24, F7
+  (grapheme boundaries as a motion unit) 2026-09-28 —
+  =docs/text-units.org=./
 - [X] README's feature table shows the emacs package and =:s= as ✅.
   /2026-09-10; the explainable-keys and switcher/jump-list rows joined
   them at KS-7./
@@ -721,7 +724,11 @@ Phase 10's release line. All of:
   the =first_per_line= spec flag (KS-5), and the operator =rest= hook
   (KS-4). The =edit= /command/ now switches buffers (item 79) while the
   =iota.io.edit= function stays the in-place load; the CHANGELOG's
-  Navigation section states the change./
+  Navigation section states the change. F7 (2026-09-28) then added the
+  first =** Breaking= entry: the boundary pair and the view's step and
+  delete methods count grapheme clusters by default — a behaviour change
+  to existing calls, listed with its ="char"= opt-out
+  (=docs/text-units.org= TU-2)./
 - [ ] KNOWN-ISSUES retitled for beta — the closing commit.
 - [X] The doc pointers updated to point here: =docs/search.org= §11/§15,
   =docs/tui.org= G3-7 and the W-1 open list, =docs/async-loop.org= (the

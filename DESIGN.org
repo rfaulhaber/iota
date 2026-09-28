@@ -290,7 +290,9 @@ Neovim's UI-protocol history:
 - The protocol uses logical lines and char-scalar columns: a column counts
   Unicode scalar values from the line start, the documented approximation
   of a grapheme-cluster column (G4-2 in =docs/tui.org=; the gap inside a
-  combining or ZWJ sequence is a =KNOWN-ISSUES.org= entry). Nothing in
+  combining or ZWJ sequence is a =KNOWN-ISSUES.org= entry; the /editing/
+  unit is a separate axis — the grapheme cluster, =docs/text-units.org=).
+  Nothing in
   the protocol assumes a character grid /cell/ model beyond spans; a GUI
   client maps spans to pixels itself. The viewport is line-quantized on the
   wire, deliberately: smooth scrolling is client-side animation between
@@ -419,6 +421,9 @@ For an input key in context =(client, view, buffer)=:
   object, builds the region(s) per cursor, and invokes the operator per
   cursor (normalized per §3.4).
 - A *text object* provides =inner=/=around= region constructors.
+- Horizontal steps and single-character deletes count in a /text unit/:
+  the extended grapheme cluster by default, the Unicode scalar on request
+  (=docs/text-units.org=).
 - Counts compose: =3d2w= = operator count 3 × motion count 2 = 6 words, per
   vim convention, applied per cursor.
 - =.= repeat records =(operator, motion/textobject, counts, register)= — a

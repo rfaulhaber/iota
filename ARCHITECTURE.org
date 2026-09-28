@@ -128,6 +128,7 @@ is Lua; query execution is Rust. Design: =docs/treesitter.org=.
 | =docs/completion.org=                | Completion sessions, the anchored-panel protocol, candidate engine, sources    |
 | =docs/tui.org=                       | The terminal client and window management                                      |
 | =docs/keybinding_packages.org=       | Explainable keys, the vim and emacs packages, parity, the jump list, macros    |
+| =docs/text-units.org=                | The editing unit: grapheme clusters for motion and deletes, the client column math |
 | =docs/divergences.org=               | Where code and design currently disagree                                       |
 | =iota-project-plan.org=             | Phase history and current status, decision ledgers                             |
 

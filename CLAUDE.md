@@ -31,6 +31,7 @@
 | `docs/gui.org`                       | GUI client design (post-1.0 scope): feasibility findings, freeze-sensitive protocol obligations (GU-1/GU-2), rendering-stack shortlist, slice plan. Drafted 2026-08-10. |
 | `docs/completion.org`                | Completion framework design: sessions, the anchored-panel protocol addition, candidate engine, sources, both completion sites, slice plan (consumes `docs/lsp.org` §12). Drafted 2026-08-24. |
 | `docs/keybinding_packages.org`       | Phase 10 design: explainable keys (describe-key, desc, browsers), the vim package's completion, the emacs package, parity, macros and jump-list sketches, slice plan, BETA criteria. Drafted 2026-09-10. |
+| `docs/text-units.org`                | The editing unit: grapheme clusters as the default step/delete unit, the `unit` option, package policy, the TUI/GUI column-math fixture. Drafted 2026-09-28. |
 | `docs/divergences.org`               | Living tracker of code↔DESIGN divergences (D1–D8) and their resolutions.                                        |
 
 ## What Is Iota?
