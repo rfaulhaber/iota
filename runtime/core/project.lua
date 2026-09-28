@@ -85,7 +85,7 @@ local function begin_session(ctx, opts)
     end
     sessions[ctx.client] = nil
   end
-  local buf = iota.create_buffer("")
+  local buf = iota.create_buffer("", { workspace = ctx.workspace })
   local view = iota.window.split(ctx, "h", buf)
   -- The split inherits the invoking window's state, but a state keymap
   -- outranks the mode keymap — vim's insert state binds <cr> and would
@@ -145,7 +145,7 @@ local function jump(ctx)
   end
   local target = path
   if not path:match("^/") then
-    local root = iota.workspace and iota.workspace.current():root()
+    local root = ctx.workspace and ctx.workspace:root()
     if root then target = root .. "/" .. path end
   end
   -- Land in the origin window when it is still on screen (else this one):
@@ -218,7 +218,8 @@ iota.command.define("project-search", function(ctx)
   if iota.search.config.smart_case then
     case = not pattern:find("%u")
   end
-  local handle, err = iota.workspace.current():search_async({
+  -- The acting workspace's root (WS-2): the project the buffer is in.
+  local handle, err = (ctx.workspace or iota.workspace.current()):search_async({
     pattern = pattern,
     case_insensitive = case,
   })

@@ -130,6 +130,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // mode framework (CORE_MODE), the search config (CORE_SEARCH), and the
     // window tree (CORE_WINDOW) above.
     lua.load(CORE_PROJECT).exec()?;
+    // Workspace policy (docs/workspaces_sessions.org §3): placement,
+    // detection and the command family, over the settings registry, the
+    // window tree and the results session loaded above.
+    lua.load(CORE_WORKSPACE).exec()?;
     // Explainable keys and the registry browsers (docs/keybinding_packages.org
     // §3): over the results session (CORE_PROJECT), the settings registry and
     // the command registry, all loaded above.
@@ -949,20 +953,33 @@ fn build_context(
     register: Option<&str>,
     args: &[String],
 ) -> mlua::Result<Table> {
-    let (state, buffer_id) = {
+    let (state, buffer_id, workspace_id) = {
         let editor = lua
             .app_data_ref::<Editor>()
             .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
         let view = editor
             .view(view_id)
             .ok_or_else(|| mlua::Error::external("view closed"))?;
-        (view.state().to_owned(), view.buffer_id())
+        let buffer_id = view.buffer_id();
+        (
+            view.state().to_owned(),
+            buffer_id,
+            editor.workspace_of(buffer_id),
+        )
     };
 
     let ctx = lua.create_table()?;
     ctx.set("client", client)?;
     ctx.set("view", ViewHandle::new(view_id))?;
     ctx.set("buffer", BufferHandle::new(buffer_id))?;
+    // The active workspace is the buffer's (WS-2); absent only for a buffer
+    // closed under the view, which the dispatch already refuses above.
+    if let Some(workspace_id) = workspace_id {
+        ctx.set(
+            "workspace",
+            crate::workspace::WorkspaceHandle::new(workspace_id),
+        )?;
+    }
     ctx.set("state", state)?;
     if let Some(key) = key {
         ctx.set("key", key)?;
@@ -1088,6 +1105,7 @@ const CORE_HISTORY: &str = include_str!("../../runtime/core/history.lua");
 const CORE_SEARCH: &str = include_str!("../../runtime/core/search.lua");
 const CORE_WINDOW: &str = include_str!("../../runtime/core/window.lua");
 const CORE_PROJECT: &str = include_str!("../../runtime/core/project.lua");
+const CORE_WORKSPACE: &str = include_str!("../../runtime/core/workspace.lua");
 const CORE_INTROSPECT: &str = include_str!("../../runtime/core/introspect.lua");
 const CORE_SYNTAX: &str = include_str!("../../runtime/core/syntax.lua");
 const CORE_COMPLETION: &str = include_str!("../../runtime/core/completion.lua");
@@ -9924,8 +9942,10 @@ pub(crate) mod tests {
             end
             raises(function() end, "cannot serialize a function")
             raises({ f = print }, "cannot serialize a function")
-            raises(0/0, "non-finite")
-            raises(math.huge, "non-finite")
+            raises(0/0, "NaN")
+            assert(iota.deserialize(iota.serialize(math.huge)) == math.huge)
+            assert(iota.deserialize(iota.serialize(-math.huge)) == -math.huge)
+            assert(iota.deserialize(iota.serialize(math.mininteger)) == math.mininteger)
             local cyc = {}
             cyc.self = cyc
             raises(cyc, "cycle")
@@ -9954,8 +9974,460 @@ pub(crate) mod tests {
               assert(v4 == nil and err4, "binary chunk refused")
             end
             assert(iota.deserialize("return 'plain'") == "plain")
+            local v5, err5 = iota.deserialize("")
+            assert(v5 == nil and err5:find("no value"), tostring(err5))
             "#,
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn serialize_edges_numbers_depth_and_metatables() {
+        let (rt, _d, _r, _v) = setup();
+        rt.exec(
+            r#"
+            -- Decimal, readable, subtype kept.
+            local text = iota.serialize({ f = 0.1, w = 1.0, i = 3, m = math.mininteger, inf = math.huge })
+            assert(text:find("f = 0.10000000000000001", 1, true), text)
+            assert(text:find("w = 1.0,", 1, true), text)
+            assert(text:find("i = 3,", 1, true), text)
+            assert(text:find("inf = 1e9999", 1, true), text)
+            local back = assert(iota.deserialize(text))
+            assert(back.f == 0.1 and math.type(back.w) == "float" and math.type(back.i) == "integer")
+            assert(back.m == math.mininteger and math.type(back.m) == "integer")
+            assert(back.inf == math.huge)
+            -- Deep nesting raises on the way out rather than failing on the way in.
+            local deep = {}
+            local cur = deep
+            for _ = 1, 150 do cur.n = {}; cur = cur.n end
+            local ok, err = pcall(iota.serialize, deep)
+            assert(not ok and tostring(err):find("nesting deeper", 1, true), tostring(err))
+            -- A table with a metatable is refused: pairs/index could lie.
+            local mt = setmetatable({ real = 1 }, { __pairs = function() return function() end end })
+            local ok2, err2 = pcall(iota.serialize, mt)
+            assert(not ok2 and tostring(err2):find("metatable", 1, true), tostring(err2))
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fs_and_io_shims_refuse_a_context_that_cannot_park() {
+        // Staging before a yield that never reaches the dispatcher would leak
+        // the path's in-flight marker for the process lifetime; the shims
+        // refuse first. Top-level config code is the common such context.
+        let (rt, _d, _r, _v) = setup();
+        rt.exec(
+            r#"
+            local ok, err = pcall(iota.fs.write, "/tmp/iota-never", "x")
+            assert(not ok and tostring(err):find("must run inside a command", 1, true), tostring(err))
+            local ok2, err2 = pcall(iota.fs.read, "/tmp/iota-never")
+            assert(not ok2 and tostring(err2):find("must run inside a command", 1, true), tostring(err2))
+            local ok3, err3 = pcall(iota.fs.remove, "/tmp/iota-never")
+            assert(not ok3, "remove refused too")
+            local ok4, err4 = pcall(iota.io.save, iota.open_view(iota.create_buffer("")), "/tmp/iota-never")
+            assert(not ok4 and tostring(err4):find("must run inside a command", 1, true), tostring(err4))
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::io_effects::pending_writes(rt.lua()),
+            0,
+            "nothing was staged"
+        );
+    }
+
+    // ── Phase 11 PS-2: workspaces (docs/workspaces_sessions.org §3, WS-1..WS-7) ──
+
+    fn tmp_root() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap().to_owned();
+        (dir, root)
+    }
+
+    // A buffer switch re-enters the view's state, and vim echoes `-- INSERT
+    // --` after the command's own status; the command's line is found among
+    // the segment's effects rather than taken as the last.
+    // One drain serves both readbacks: the helpers share the effects queue,
+    // so a status read followed by a layout read would find the layout gone.
+    fn statuses_and_layout(
+        rt: &LuaRuntime,
+    ) -> (Vec<String>, Option<(u64, ViewId, Vec<ui::LayoutWindow>)>) {
+        let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
+        let mut statuses = Vec::new();
+        let mut layout = None;
+        for effect in effects {
+            match effect {
+                ui::UiEffect::Status(text) => statuses.push(text),
+                ui::UiEffect::Layout {
+                    client,
+                    focused,
+                    windows,
+                } => layout = Some((client, focused, windows)),
+                _ => {}
+            }
+        }
+        (statuses, layout)
+    }
+
+    fn statuses(rt: &LuaRuntime) -> Vec<String> {
+        statuses_and_layout(rt).0
+    }
+
+    #[tokio::test]
+    async fn two_workspaces_resolve_one_setting_to_two_values() {
+        let (rt, _d, _r, _v) = setup();
+        rt.exec(
+            r#"
+            iota.settings.define{ name = "probe_ws", type = "integer", default = 1 }
+            WS_B = iota.workspace.create("/ws-b")
+            A = iota.create_buffer("")
+            B = iota.create_buffer("", { workspace = WS_B })
+            assert(iota.workspace.of(A) == iota.workspace.current())
+            assert(iota.workspace.of(B) == WS_B)
+            iota.settings.set("probe_ws", 5, { scope = "workspace", workspace = iota.workspace.current() })
+            iota.settings.set("probe_ws", 9, { scope = "workspace", workspace = WS_B })
+            assert(iota.settings.get("probe_ws", { buffer = A }) == 5)
+            assert(iota.settings.get("probe_ws", { buffer = B }) == 9)
+            -- Bufferless reads resolve through the default workspace, as the
+            -- flat table did (WS-5); an explicit workspace picks its layer.
+            assert(iota.settings.get("probe_ws") == 5)
+            assert(iota.settings.get("probe_ws", { workspace = WS_B }) == 9)
+            -- A workspace-scope set naming no workspace writes the default one.
+            iota.settings.set("probe_ws", 6, { scope = "workspace" })
+            assert(iota.settings.get("probe_ws", { buffer = A }) == 6)
+            assert(iota.settings.get("probe_ws", { buffer = B }) == 9)
+            -- Naming a buffer writes that buffer's workspace; the hook says which.
+            LAST = nil
+            iota.hook.add("setting-changed", function(ev) LAST = ev end, { id = "probe-ws" })
+            iota.settings.set("probe_ws", 7, { scope = "workspace", buffer = B })
+            assert(LAST.scope == "workspace" and LAST.workspace == WS_B, "payload names the workspace")
+            assert(iota.settings.get("probe_ws", { buffer = B }) == 7)
+            assert(iota.settings.get("probe_ws", { buffer = A }) == 6)
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn placement_by_longest_root_prefix_and_loose_files() {
+        let (rt, _d, _r, _v) = setup();
+        let (_dir, root) = tmp_root();
+        rt.lua().globals().set("ROOT", root.as_str()).unwrap();
+        rt.exec(
+            r#"
+            WA = iota.workspace.create(ROOT .. "/a")
+            WB = iota.workspace.create(ROOT .. "/a/b")
+            local function placed(path, fallback)
+              local buf = iota.create_buffer("")
+              return iota.workspace.place(buf, path, fallback)
+            end
+            assert(placed(ROOT .. "/a/b/x.txt") == WB, "the deeper root wins")
+            assert(placed(ROOT .. "/a/y.txt") == WA)
+            assert(placed(ROOT .. "/a/bc/z.txt") == WA, "prefix by component, not by string")
+            assert(placed(ROOT .. "/a/b") == WB, "the root itself is inside")
+            assert(placed(ROOT .. "/elsewhere.txt", WB) == WB, "a loose file joins the fallback")
+            assert(placed(ROOT .. "/elsewhere.txt") == iota.workspace.current(), "or the default")
+            assert(placed(nil, WA) == WA, "a pathless buffer joins the fallback")
+            -- for_path alone, and a relative path resolved against the cwd.
+            assert(iota.workspace.for_path(ROOT .. "/a/b/deep/q") == WB)
+            assert(iota.workspace.for_path("/nowhere") == nil)
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn detect_and_open_root_at_the_nearest_marker() {
+        let (rt, _d, _r, _v) = setup();
+        let (_dir, root) = tmp_root();
+        fs_err::create_dir_all(format!("{root}/proj/src")).unwrap();
+        fs_err::create_dir(format!("{root}/proj/.git")).unwrap();
+        fs_err::create_dir(format!("{root}/plain")).unwrap();
+        rt.lua().globals().set("ROOT", root.as_str()).unwrap();
+        rt.exec(
+            r#"
+            assert(iota.workspace.detect(ROOT .. "/proj/src") == ROOT .. "/proj")
+            assert(iota.workspace.detect(ROOT .. "/proj") == ROOT .. "/proj")
+            assert(iota.workspace.detect(ROOT .. "/plain") == nil)
+            local ws, created = iota.workspace.open(ROOT .. "/proj/src")
+            assert(created and ws:root() == ROOT .. "/proj" and ws:name() == "proj")
+            local again, created2 = iota.workspace.open(ROOT .. "/proj")
+            assert(not created2 and again == ws, "found, not duplicated")
+            local plain, created3 = iota.workspace.open(ROOT .. "/plain")
+            assert(created3 and plain:root() == ROOT .. "/plain", "no marker: the directory itself")
+            assert(#iota.workspace.list() == 3)
+            -- The marker list is a setting.
+            iota.settings.set("workspace.markers", { "MARK" })
+            assert(iota.workspace.detect(ROOT .. "/proj/src") == nil)
+            "#,
+        )
+        .unwrap();
+        fs_err::write(format!("{root}/proj/src/MARK"), "").unwrap();
+        rt.exec(r#"assert(iota.workspace.detect(ROOT .. "/proj/src") == ROOT .. "/proj/src")"#)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_detection_re_roots_the_default_workspace() {
+        let (rt, _d, _r, _v) = setup();
+        let (_dir, root) = tmp_root();
+        fs_err::create_dir_all(format!("{root}/proj/src")).unwrap();
+        fs_err::create_dir(format!("{root}/proj/.git")).unwrap();
+        rt.lua().globals().set("ROOT", root.as_str()).unwrap();
+        rt.exec(
+            r#"
+            iota.workspace.current():set_root(ROOT .. "/proj/src")
+            assert(iota.workspace.__startup() == ROOT .. "/proj")
+            assert(iota.workspace.current():root() == ROOT .. "/proj")
+            -- Idempotent, and a rootless default stays rootless.
+            assert(iota.workspace.__startup() == ROOT .. "/proj")
+            iota.workspace.current():set_root(nil)
+            assert(iota.workspace.__startup() == nil)
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ctx_workspace_is_the_buffers_workspace() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("probe_ws", function(ctx)
+                 SEEN = ctx.workspace
+                 assert(ctx.workspace == iota.workspace.of(ctx.buffer))
+               end)"#,
+        );
+        cmd(&mut r, &rt, &mut d, v, "probe_ws", &[]);
+        rt.exec("assert(SEEN == iota.workspace.current() and SEEN:is_default())")
+            .unwrap();
+        cmd(&mut r, &rt, &mut d, v, "describe-workspace", &[]);
+        assert_eq!(
+            last_status(&rt).as_deref(),
+            Some("default: no root (1 buffer)")
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_places_the_file_in_the_matching_workspace() {
+        let (rt, mut d, mut r, v) = setup();
+        let (_dir, root) = tmp_root();
+        fs_err::create_dir_all(format!("{root}/proj/.git")).unwrap();
+        fs_err::create_dir_all(format!("{root}/proj/src")).unwrap();
+        rt.lua().globals().set("ROOT", root.as_str()).unwrap();
+        rt.exec(r#"WS = iota.workspace.open(ROOT .. "/proj")"#)
+            .unwrap();
+        // The untouched startup scratch is loaded in place and moves to the
+        // file's workspace.
+        edit(
+            &mut r,
+            &rt,
+            &mut d,
+            v,
+            &format!("{root}/proj/src/a.txt"),
+            "a\n",
+        )
+        .await;
+        rt.exec("assert(iota.workspace.of(iota.buffers()[1]) == WS)")
+            .unwrap();
+        // A second file outside every root joins the acting workspace as a
+        // loose file — the window's buffer is in WS, so WS it is.
+        edit(&mut r, &rt, &mut d, v, &format!("{root}/loose.txt"), "l\n").await;
+        rt.exec(
+            r#"
+            assert(#iota.buffers() == 2)
+            assert(iota.workspace.of(iota.buffers()[2]) == WS, "loose file follows the acting workspace")
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_workspace_option_writes_the_acting_workspace() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"
+            iota.settings.define{ name = "probe_x", type = "integer", default = 1 }
+            OTHER = iota.create_buffer("", { workspace = iota.workspace.create("/elsewhere") })
+            "#,
+        );
+        cmd(
+            &mut r,
+            &rt,
+            &mut d,
+            v,
+            "set-workspace-option",
+            &["probe_x", "3"],
+        );
+        assert_eq!(
+            last_status(&rt).as_deref(),
+            Some("probe_x = 3 (workspace default)")
+        );
+        rt.exec(
+            r#"
+            assert(iota.settings.get("probe_x") == 3)
+            assert(iota.settings.get("probe_x", { buffer = OTHER }) == 1, "the other workspace is untouched")
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn workspace_close_refuses_modified_then_kills_with_bang() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"
+            WS_B = iota.workspace.create("/ws-b")
+            B = iota.create_buffer("", { workspace = WS_B })
+            B:insert(0, "unsaved")
+            iota.command.define("show_b", function(ctx) iota.buffer.show(ctx, B) end)
+            "#,
+        );
+        cmd(&mut r, &rt, &mut d, v, "show_b", &[]);
+        let (_c, focused, _w) = last_layout(&rt);
+        cmd(&mut r, &rt, &mut d, focused, "workspace-close", &[]);
+        assert_eq!(
+            last_message(&rt).as_deref(),
+            Some("workspace-close: 1 modified buffer in ws-b; save them or use workspace-close!")
+        );
+        rt.exec("assert(iota.buffer.is_open(B) and #iota.workspace.list() == 2)")
+            .unwrap();
+        cmd(&mut r, &rt, &mut d, focused, "workspace-close!", &[]);
+        let (seen, layout) = statuses_and_layout(&rt);
+        assert!(
+            seen.iter().any(|s| s == "closed workspace ws-b"),
+            "{seen:?}"
+        );
+        rt.exec(
+            r#"
+            assert(not iota.buffer.is_open(B))
+            assert(#iota.workspace.list() == 1, "the workspace is gone")
+            "#,
+        )
+        .unwrap();
+        // The window fell back to a scratch, which lives in the default
+        // workspace now that its own is closed.
+        let (_c, focused, windows) = layout.unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(buffer_path(&rt, focused), None);
+        rt.exec("assert(iota.workspace.of(iota.buffers()[#iota.buffers()]) == iota.workspace.current())")
+            .unwrap();
+        // The default workspace refuses.
+        cmd(&mut r, &rt, &mut d, focused, "workspace-close!", &[]);
+        assert_eq!(
+            last_message(&rt).as_deref(),
+            Some("workspace-close: the default workspace cannot be closed")
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_close_when_it_holds_every_buffer() {
+        // The startup scratch was loaded in place, so the closing workspace
+        // owns the only buffer; the kill's fallback scratch lands there too
+        // and must not block the close.
+        let (rt, mut d, mut r, v) = setup();
+        let (_dir, root) = tmp_root();
+        fs_err::create_dir_all(format!("{root}/proj/.git")).unwrap();
+        rt.lua().globals().set("ROOT", root.as_str()).unwrap();
+        rt.exec(r#"WS = iota.workspace.open(ROOT .. "/proj")"#)
+            .unwrap();
+        edit(&mut r, &rt, &mut d, v, &format!("{root}/proj/a.txt"), "a\n").await;
+        rt.exec("assert(#iota.buffers() == 1 and iota.workspace.of(iota.buffers()[1]) == WS)")
+            .unwrap();
+        // The in-place load kept the window's view, so no layout was emitted.
+        cmd(&mut r, &rt, &mut d, v, "workspace-close!", &[]);
+        let (seen, layout) = statuses_and_layout(&rt);
+        assert!(
+            seen.iter().any(|s| s == "closed workspace proj"),
+            "{seen:?}"
+        );
+        let (_c, focused, windows) = layout.unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(buffer_path(&rt, focused), None, "a fresh scratch");
+        rt.exec(
+            r#"
+            assert(#iota.workspace.list() == 1)
+            assert(#iota.buffers() == 1 and iota.workspace.of(iota.buffers()[1]):is_default())
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn workspace_close_ignores_a_results_buffer() {
+        // A results surface is a modified scratch by construction; it must
+        // not block closing the workspace it was opened in.
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"
+            WS_B = iota.workspace.create("/ws-b")
+            B = iota.create_buffer("", { workspace = WS_B })
+            iota.command.define("show_b", function(ctx) iota.buffer.show(ctx, B) end)
+            "#,
+        );
+        cmd(&mut r, &rt, &mut d, v, "show_b", &[]);
+        let (_c, focused, _w) = last_layout(&rt);
+        cmd(&mut r, &rt, &mut d, focused, "list-buffers", &[]);
+        let (_c, results, _w) = last_layout(&rt);
+        rt.exec("assert(iota.workspace.of(iota.buffers()[#iota.buffers()]) == WS_B)")
+            .unwrap();
+        cmd(&mut r, &rt, &mut d, results, "workspace-close", &[]);
+        assert!(statuses(&rt).iter().any(|s| s == "closed workspace ws-b"));
+    }
+
+    #[tokio::test]
+    async fn workspace_list_rows_and_open_command() {
+        let (rt, mut d, mut r, v) = setup();
+        let (_dir, root) = tmp_root();
+        fs_err::create_dir_all(format!("{root}/proj/.git")).unwrap();
+        rt.lua().globals().set("ROOT", root.as_str()).unwrap();
+        cmd(
+            &mut r,
+            &rt,
+            &mut d,
+            v,
+            "workspace-open",
+            &[&format!("{root}/proj")],
+        );
+        let opened = format!("opened proj: {root}/proj (1 buffer)");
+        let (seen, layout) = statuses_and_layout(&rt);
+        assert!(seen.contains(&opened), "{seen:?}");
+        // The window now shows a scratch placed in the new workspace.
+        let (_c, focused, _w) = layout.unwrap();
+        rt.exec(
+            r#"
+            local all = iota.buffers()
+            assert(#all == 2 and iota.workspace.of(all[2]):name() == "proj")
+            "#,
+        )
+        .unwrap();
+        cmd(&mut r, &rt, &mut d, focused, "workspace-list", &[]);
+        let (seen, layout) = statuses_and_layout(&rt);
+        assert!(seen.iter().any(|s| s == "2 workspaces"), "{seen:?}");
+        let (_c, results, _w) = layout.unwrap();
+        let text = view_text(&rt, results);
+        let rows: Vec<&str> = text.lines().collect();
+        assert_eq!(rows.len(), 2, "{text}");
+        assert!(rows[0].starts_with("  1   default (1 buffers)"), "{text}");
+        assert!(rows[1].starts_with("  2 * proj (1 buffers)"), "{text}");
+        assert!(rows[1].ends_with(&format!("{root}/proj")), "{text}");
+        // Opening the first workspace again switches without creating.
+        cmd(
+            &mut r,
+            &rt,
+            &mut d,
+            results,
+            "workspace-open",
+            &[&format!("{root}/proj/anywhere")],
+        );
+        assert!(
+            statuses(&rt)
+                .iter()
+                .any(|s| s.starts_with("switched to proj:"))
+        );
     }
 }

@@ -380,7 +380,7 @@ function iota.window.restore(ctx, layout)
     if node.dir == nil then
       local buffer = node.path and by_path[node.path]
       if node.path and not buffer then unresolved[#unresolved + 1] = node.path end
-      local view = iota.open_view(buffer or iota.create_buffer())
+      local view = iota.open_view(buffer or iota.create_buffer("", { workspace = ctx.workspace }))
       view:set_state(state)
       local leaf = { view = view }
       if node.focused and not focus then focus = leaf end
@@ -512,6 +512,17 @@ local function is_open(buf)
 end
 iota.buffer.is_open = is_open
 
+-- Whether `buf` is a results surface (the `search-results` mode): filled by
+-- inserts, so `is_modified` reads true, yet nothing in it is the user's
+-- work. Counts of unsaved buffers and refusals that protect them skip these.
+function iota.buffer.is_transient(buf)
+  if not (iota.mode and iota.mode.active) then return false end
+  for _, name in ipairs(iota.mode.active(buf)) do
+    if name == "search-results" then return true end
+  end
+  return false
+end
+
 -- A buffer's display name: its path, or `[No Name]`.
 function iota.buffer.name(buf)
   return buf:file_path() or "[No Name]"
@@ -612,9 +623,10 @@ function iota.buffer.open(ctx, path)
   if cur:file_path() == nil and not cur:is_modified() and cur:len_bytes() == 0 then
     local status, err = iota.io.edit(view, path)
     if not status then return nil, err end
+    iota.workspace.place(cur, path, ctx.workspace)
     return view, status, "loaded"
   end
-  local buf = iota.create_buffer("")
+  local buf = iota.create_buffer("", { workspace = ctx.workspace })
   local token = buf:stage_read(path)
   local ok, why = coroutine.yield({ __effect = "io", token = token })
   if not ok then
@@ -626,6 +638,9 @@ function iota.buffer.open(ctx, path)
     buf:close()
     return nil, lerr
   end
+  -- The file's workspace, now that it has a path (WS-3): the one whose root
+  -- is the longest prefix, else the acting one as a loose file.
+  iota.workspace.place(buf, path, ctx.workspace)
   return iota.buffer.show(ctx, buf), status, "loaded"
 end
 
@@ -688,13 +703,19 @@ function iota.buffer.kill(ctx, buf, force)
     if is_open(alt) and alt:id() ~= id then return alt end
     local next_buf = neighbour(buf, 1)
     if next_buf and next_buf:id() ~= id then return next_buf end
-    if not fallback then fallback = iota.create_buffer("") end
+    if not fallback then
+      fallback = iota.create_buffer("", { workspace = iota.workspace.of(buf) })
+    end
     return fallback
   end
   for client, t in pairs(trees) do
     local changed = false
     for _, leaf in ipairs(collect_leaves(t.root)) do
-      if leaf.view:buffer():id() == id then
+      -- A departed client's tree is never pruned, and its views are gone:
+      -- a leaf whose view raises is left alone rather than taking the kill
+      -- down with it.
+      local alive, shown = pcall(function() return leaf.view:buffer():id() end)
+      if alive and shown == id then
         local target = fallback_for(leaf.view)
         local old = leaf.view
         local view = iota.open_view(target)

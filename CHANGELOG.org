@@ -188,6 +188,17 @@ runs one scenario set under vim, emacs and cua.
   files, parked like every other io effect; and a Lua-literal data
   codec, =iota.serialize=/=iota.deserialize=, that loads with an empty
   environment. Nothing writes state yet — sessions and journals follow.
+- Workspaces are plural (=docs/workspaces_sessions.org= PS-2): a
+  workspace is a project root, detected by walking up for a VCS marker
+  (=workspace.markers=, default =.git=/=.hg=/=.jj=/=.svn=) from the
+  directory iota started in, so launching in =proj/src= searches
+  =proj=; =workspace-open <dir>= opens or switches to another,
+  =workspace-list= shows them, =workspace-close[!]= closes one with
+  its buffers, =describe-workspace= names the current one. A file
+  joins the workspace whose root contains it, else the one you are in
+  as a loose file; settings at the workspace scope
+  (=set-workspace-option=) resolve per buffer through its workspace,
+  and the LSP's fallback root follows the buffer's workspace.
 
 ** Protocol
 - Wire 1.x → 2.0 (GC-P), breaking: the GU-1 =Style= widening
@@ -395,8 +406,21 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
   =iota.paths.key(text)= (a stable sixteen-hex-digit hash);
   =iota.fs.read(path)=, =iota.fs.write(path, text)= and
   =iota.fs.remove(path)=, each parking once and returning =nil, { code,
-  message }= on failure (=fs_read=, =fs_write=, =write_in_flight=,
-  =fs_remove=); =iota.serialize(value)= and =iota.deserialize(text)=.
+  message }= on failure (=fs_read=, =not_found=, =fs_write=,
+  =write_in_flight=, =fs_remove=); =iota.serialize(value)= and
+  =iota.deserialize(text)=. Every shim that stages and parks
+  (=iota.fs.*=, =iota.io.save=/=edit=/=list_dir=) raises when called
+  where it cannot park — the top level of =init.lua=, a hook fired
+  from Rust — instead of leaking a write marker.
+- =iota.workspace.list()=, =of(buffer)=, =open(root)=, =create(root)=,
+  =detect(path)=, =for_path(path)=, =place(buffer, path?, fallback?)=,
+  =resolve(name)=; workspace handles gain =id=, =name=, =set_name=,
+  =is_default=, =buffers=, =adopt=, =close= and compare by identity;
+  =ctx.workspace= in every command; =iota.create_buffer(text?, {
+  workspace })=; =iota.settings.set=/=get= take ={ workspace }=, and a
+  workspace-scope =set= naming none writes the default workspace (the
+  old flat layer's meaning); the =setting-changed= payload carries
+  =workspace=; =iota.buffer.is_transient(buffer)=.
 - =buffer:next_boundary(offset, unit?)= / =prev_boundary(offset, unit?)=
   and =view:move(direction, opts?)=, =view:delete_backward(opts?)=,
   =view:delete_forward(opts?)= take a unit — ="grapheme"= (the default)

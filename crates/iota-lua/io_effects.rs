@@ -15,9 +15,9 @@
 //!
 //! Concurrency contract: the staging map is *read and mutated on the main
 //! thread* by the staging/consume primitives, and *mutated off-thread* only by
-//! the job-side [`finish_write`] / [`stash_loaded`] / [`drop_entry`] helpers.
-//! Only writes are tracked for in-flight draining; reads are droppable on
-//! shutdown.
+//! the job-side helpers ([`finish_write`], [`finish_put`], [`stash_loaded`],
+//! [`stash_listed`], [`stash_text`], [`drop_entry`]). Only writes are tracked
+//! for in-flight draining; reads are droppable on shutdown.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -383,18 +383,24 @@ pub(crate) fn stage_put(lua: &Lua, path: Utf8PathBuf, bytes: Vec<u8>) -> mlua::R
     Ok(Some(token))
 }
 
-/// Register a file removal (WS-15).
-pub(crate) fn stage_remove(lua: &Lua, path: Utf8PathBuf) -> mlua::Result<u64> {
+/// Register a file removal (WS-15). `None` while a write to `path` is in
+/// flight: a remove that ran before that write's rename would leave the
+/// file it meant to delete.
+pub(crate) fn stage_remove(lua: &Lua, path: Utf8PathBuf) -> mlua::Result<Option<u64>> {
     let staging = lua.app_data_ref::<IoStaging>().ok_or_else(not_installed)?;
     let mut inner = staging.inner.lock();
+    if inner.writes_in_flight.contains(&path) {
+        return Ok(None);
+    }
     let token = inner.next_token;
     inner.next_token += 1;
     inner.entries.insert(token, Staged::PendingRemove { path });
-    Ok(token)
+    Ok(Some(token))
 }
 
-/// Resolve a yielded token into the job to spawn (AL2-1). A write's content is
-/// *taken* (the entry stays for `commit_save`); a read yields its path.
+/// Resolve a yielded token into the job to spawn (AL2-1). A write's or put's
+/// payload is *taken* (a write's entry stays for `commit_save`; a put's goes
+/// when it lands); a read, listing, text read or removal yields its path.
 pub(crate) fn begin_job(lua: &Lua, token: u64) -> IoJobStart {
     let Some(staging) = lua.app_data_ref::<IoStaging>() else {
         return IoJobStart::Unknown;
@@ -535,37 +541,86 @@ pub(crate) fn finish_put(staging: &IoStaging, token: u64, path: &Utf8Path) {
     }
 }
 
-/// Job side: read `path` whole as UTF-8, refusing anything over
-/// [`TEXT_READ_CAP`] before reading a byte of it.
-pub(crate) async fn read_text(path: &Utf8Path) -> Result<String, String> {
+/// Why a text read failed: a missing file is the one case a caller tells
+/// apart (no session yet is not an error), the rest is a message.
+#[derive(Debug)]
+pub(crate) struct ReadTextError {
+    pub not_found: bool,
+    pub message: String,
+}
+
+/// Job side: read `path` whole as UTF-8. Only a regular file is read — a
+/// FIFO or a device would block or never end — and the read itself stops at
+/// [`TEXT_READ_CAP`], so a file that grows under the read is refused too.
+pub(crate) async fn read_text(path: &Utf8Path) -> Result<String, ReadTextError> {
+    let failure = |message: String| ReadTextError {
+        not_found: false,
+        message,
+    };
     let metadata = fs_err::tokio::metadata(path.as_std_path())
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ReadTextError {
+            not_found: e.kind() == std::io::ErrorKind::NotFound,
+            message: e.to_string(),
+        })?;
+    if !metadata.is_file() {
+        return Err(failure(format!("{path} is not a regular file")));
+    }
     if metadata.len() > TEXT_READ_CAP {
-        return Err(format!(
+        return Err(failure(format!(
             "{path} is {} bytes, over the {TEXT_READ_CAP}-byte read cap",
             metadata.len()
-        ));
+        )));
     }
-    let bytes = fs_err::tokio::read(path.as_std_path())
-        .await
-        .map_err(|e| e.to_string())?;
-    String::from_utf8(bytes).map_err(|_| format!("{path} is not UTF-8"))
+    let owned = path.to_owned();
+    let bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        let file = fs_err::File::open(owned.as_std_path())?;
+        let mut bytes = Vec::new();
+        file.take(TEXT_READ_CAP + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+    .await
+    .map_err(|e| failure(e.to_string()))?
+    .map_err(|e| failure(e.to_string()))?;
+    if bytes.len() as u64 > TEXT_READ_CAP {
+        return Err(failure(format!(
+            "{path} grew past the {TEXT_READ_CAP}-byte read cap"
+        )));
+    }
+    String::from_utf8(bytes).map_err(|_| failure(format!("{path} is not UTF-8")))
 }
 
 /// Job side: write `bytes` to `path` atomically, creating the parent
-/// directories first. A state file has no disk identity to defend, so the
-/// write expects nothing (`Expected::Any`).
+/// directories first. A state file is the user's own history and text, so
+/// on Unix the directories are made `0o700` (the XDG rule for a state home)
+/// and the file lands `0o600` from its temp file on, with no wider moment.
 pub(crate) async fn put_bytes(path: &Utf8Path, bytes: Vec<u8>) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs_err::tokio::create_dir_all(parent.as_std_path())
+    if let Some(parent) = path.parent().filter(|p| !p.as_str().is_empty()) {
+        let parent = parent.to_owned();
+        tokio::task::spawn_blocking(move || create_private_dirs(&parent))
             .await
+            .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
     }
-    iota_core::io::write_atomic(path, bytes, Expected::Any)
+    iota_core::io::write_atomic_private(path, bytes)
         .await
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+#[cfg(unix)]
+fn create_private_dirs(dir: &Utf8Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir.as_std_path())
+}
+
+#[cfg(not(unix))]
+fn create_private_dirs(dir: &Utf8Path) -> std::io::Result<()> {
+    fs_err::create_dir_all(dir.as_std_path())
 }
 
 /// Job side: remove `path`. A file that is already gone counts as removed —
@@ -679,23 +734,52 @@ pub fn drain_writes(lua: &Lua, timeout: Duration) -> bool {
 /// The C-g sweep's IO leg (`docs/async-loop.org` §9, CG1-5): drop every staged
 /// read and stash, and evict any [`Staged::Write`] whose path is no longer in
 /// flight — its write landed but the committing command is gone, so the
-/// metadata would otherwise leak (the §8.4 orphan). A write still in flight is
-/// untouchable by design: its payload already moved into the running job,
+/// metadata would otherwise leak (the §8.4 orphan). A write whose job is
+/// running is untouchable by design: its payload already moved into the job,
 /// which completes and clears its own marker regardless (AL2-5), so a shutdown
 /// [`drain_writes`] still accounts for it; the entry it leaves behind is one
-/// bounded orphan for the next sweep.
+/// bounded orphan for the next sweep. A write or put that was staged but
+/// never spawned — its payload still here, because the yield after staging
+/// never reached the dispatcher — has no job to clear its marker, so the
+/// sweep frees the path itself.
 pub fn clear(lua: &Lua) {
-    if let Some(staging) = lua.app_data_ref::<IoStaging>() {
+    let Some(staging) = lua.app_data_ref::<IoStaging>() else {
+        return;
+    };
+    let drained = {
         let mut inner = staging.inner.lock();
         let Inner {
             entries,
             writes_in_flight,
             ..
         } = &mut *inner;
-        entries.retain(|_, staged| {
-            matches!(staged, Staged::Write { path, .. } | Staged::Put { path, .. }
-                if writes_in_flight.contains(path))
+        let mut never_spawned = Vec::new();
+        entries.retain(|_, staged| match staged {
+            Staged::Write { path, content, .. } if writes_in_flight.contains(path) => {
+                if content.is_none() {
+                    true
+                } else {
+                    never_spawned.push(path.clone());
+                    false
+                }
+            }
+            Staged::Put { path, bytes } if writes_in_flight.contains(path) => {
+                if bytes.is_none() {
+                    true
+                } else {
+                    never_spawned.push(path.clone());
+                    false
+                }
+            }
+            _ => false,
         });
+        for path in never_spawned {
+            writes_in_flight.remove(&path);
+        }
+        writes_in_flight.is_empty()
+    };
+    if drained {
+        staging.drained.notify_all();
     }
 }
 
@@ -862,6 +946,11 @@ mod tests {
         )
         .unwrap()
         .unwrap();
+        // Spawned: the job holds the payload and will clear the marker itself.
+        assert!(matches!(
+            begin_job(&lua, write_token),
+            IoJobStart::Write { .. }
+        ));
 
         clear(&lua);
 
@@ -1025,14 +1114,28 @@ mod tests {
         let put = stage_put(&lua, Utf8PathBuf::from("/p"), vec![1])
             .unwrap()
             .unwrap();
-        let remove = stage_remove(&lua, Utf8PathBuf::from("/r")).unwrap();
+        let remove = stage_remove(&lua, Utf8PathBuf::from("/r"))
+            .unwrap()
+            .unwrap();
+        // A remove of a path with a write in flight is refused outright.
+        assert!(
+            stage_remove(&lua, Utf8PathBuf::from("/p"))
+                .unwrap()
+                .is_none()
+        );
+        // The put is spawned before the sweep, so its job owns the marker.
+        assert!(matches!(begin_job(&lua, put), IoJobStart::Put { .. }));
 
         clear(&lua);
 
         assert!(matches!(begin_job(&lua, text), IoJobStart::Unknown));
         assert!(matches!(begin_job(&lua, remove), IoJobStart::Unknown));
         assert_eq!(pending_writes(&lua), 1);
-        assert!(matches!(begin_job(&lua, put), IoJobStart::Put { .. }));
+        assert!(
+            stage_put(&lua, Utf8PathBuf::from("/p"), vec![2])
+                .unwrap()
+                .is_none()
+        );
         // A late stash for the swept read is dropped, never resurrected.
         stash_text(&handle(&lua).unwrap(), text, "late".to_owned());
         assert!(consume_text(&lua, text).is_none());
@@ -1047,6 +1150,63 @@ mod tests {
         assert!(consume_text(&lua, token).is_none());
     }
 
+    #[test]
+    fn clear_frees_a_staged_but_never_spawned_write() {
+        let lua = lua_with_staging();
+        // Both kinds staged; the put is spawned (payload taken), the write is
+        // not — its yield never reached the dispatcher.
+        let put = stage_put(&lua, Utf8PathBuf::from("/p"), vec![1])
+            .unwrap()
+            .unwrap();
+        assert!(matches!(begin_job(&lua, put), IoJobStart::Put { .. }));
+        let _write = stage_write(
+            &lua,
+            BufferId::default(),
+            Utf8PathBuf::from("/w"),
+            0,
+            PendingContent::Bytes(vec![2]),
+            Expected::Any,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(pending_writes(&lua), 2);
+
+        clear(&lua);
+
+        // The running put keeps its marker for the drain; the never-spawned
+        // write's marker is freed so the path is writable again.
+        assert_eq!(pending_writes(&lua), 1);
+        assert!(
+            stage_write(
+                &lua,
+                BufferId::default(),
+                Utf8PathBuf::from("/w"),
+                0,
+                PendingContent::Bytes(vec![3]),
+                Expected::Any,
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            stage_put(&lua, Utf8PathBuf::from("/p"), vec![4])
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_text_refuses_a_device() {
+        let err = read_text(Utf8Path::new("/dev/zero")).await.unwrap_err();
+        assert!(
+            err.message.contains("not a regular file"),
+            "{}",
+            err.message
+        );
+        assert!(!err.not_found);
+    }
+
     #[tokio::test]
     async fn read_text_refuses_over_the_cap_and_non_utf8() {
         let dir = tempfile::tempdir().unwrap();
@@ -1057,15 +1217,28 @@ mod tests {
 
         let bad = root.join("bad.bin");
         fs_err::write(bad.as_std_path(), [0xff, 0xfe]).unwrap();
-        assert!(read_text(&bad).await.unwrap_err().contains("not UTF-8"));
+        assert!(
+            read_text(&bad)
+                .await
+                .unwrap_err()
+                .message
+                .contains("not UTF-8")
+        );
 
         // A sparse file past the cap is refused before a byte is read.
         let big = root.join("big.txt");
         let file = fs_err::File::create(big.as_std_path()).unwrap();
         file.set_len(TEXT_READ_CAP + 1).unwrap();
-        assert!(read_text(&big).await.unwrap_err().contains("read cap"));
+        assert!(
+            read_text(&big)
+                .await
+                .unwrap_err()
+                .message
+                .contains("read cap")
+        );
 
-        assert!(read_text(&root.join("missing")).await.is_err());
+        let missing = read_text(&root.join("missing")).await.unwrap_err();
+        assert!(missing.not_found);
     }
 
     #[tokio::test]
@@ -1085,6 +1258,22 @@ mod tests {
             fs_err::read_to_string(target.as_std_path()).unwrap(),
             "return { 1 }\n"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs_err::metadata(target.as_std_path())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "state files are owner-only");
+            for dir in [root.join("a"), root.join("a").join("b")] {
+                let mode = fs_err::metadata(dir.as_std_path())
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o700, "state directories are owner-only");
+            }
+        }
         remove_path(&target).await.unwrap();
         assert!(!target.exists());
         remove_path(&target).await.unwrap();

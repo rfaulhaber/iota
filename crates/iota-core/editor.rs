@@ -31,7 +31,10 @@ pub struct Editor {
     /// [`begin_undo_group`](Editor::begin_undo_group), keyed to the holding
     /// view (DESIGN §7).
     undo_holds: HashMap<BufferId, ViewId>,
-    /// The single implicit workspace (decision #9; UI exposes one until Phase 11).
+    /// Reverse index: the one workspace each buffer belongs to (WS-1).
+    buffer_workspace: HashMap<BufferId, WorkspaceId>,
+    /// The implicit workspace every buffer joins unless placed elsewhere
+    /// (decision #9); the one that cannot be closed.
     default_workspace: WorkspaceId,
     /// The state label every freshly opened view starts in (G5-1). Opaque to
     /// core, like [`View`]'s own state field; meaning lives in Lua. The
@@ -66,6 +69,7 @@ impl Editor {
             views: SlotMap::with_key(),
             buffer_views: HashMap::new(),
             undo_holds: HashMap::new(),
+            buffer_workspace: HashMap::new(),
             default_workspace,
             default_view_state: DEFAULT_VIEW_STATE.to_owned(),
         }
@@ -77,11 +81,47 @@ impl Editor {
     pub fn create_buffer(&mut self, buffer: Buffer) -> BufferId {
         let id = self.buffers.insert(buffer);
         self.workspaces[self.default_workspace].add_buffer(id);
+        self.buffer_workspace.insert(id, self.default_workspace);
         id
+    }
+
+    /// Insert a buffer into `workspace` (WS-3's placement).
+    pub fn create_buffer_in(&mut self, workspace: WorkspaceId, buffer: Buffer) -> Result<BufferId> {
+        if !self.workspaces.contains_key(workspace) {
+            return Err(Error::WorkspaceNotFound);
+        }
+        let id = self.buffers.insert(buffer);
+        self.workspaces[workspace].add_buffer(id);
+        self.buffer_workspace.insert(id, workspace);
+        Ok(id)
     }
 
     pub fn create_buffer_from_text(&mut self, text: &str) -> BufferId {
         self.create_buffer(Buffer::from(text))
+    }
+
+    /// Move a buffer to `workspace`, leaving the one it was in. A no-op when
+    /// it is already there.
+    pub fn move_buffer(&mut self, id: BufferId, workspace: WorkspaceId) -> Result<()> {
+        if !self.buffers.contains_key(id) {
+            return Err(Error::BufferNotFound);
+        }
+        if !self.workspaces.contains_key(workspace) {
+            return Err(Error::WorkspaceNotFound);
+        }
+        if let Some(previous) = self.buffer_workspace.insert(id, workspace)
+            && previous != workspace
+            && let Some(old) = self.workspaces.get_mut(previous)
+        {
+            old.remove_buffer(id);
+        }
+        self.workspaces[workspace].add_buffer(id);
+        Ok(())
+    }
+
+    /// The workspace a buffer belongs to; `None` for a closed buffer.
+    pub fn workspace_of(&self, id: BufferId) -> Option<WorkspaceId> {
+        self.buffer_workspace.get(&id).copied()
     }
 
     /// Close a buffer, discarding every view that observed it.
@@ -92,6 +132,10 @@ impl Editor {
                 self.views.remove(view_id);
             }
         }
+        // The index names the one workspace the buffer is in, but the raw
+        // `Workspace::add_buffer` is public (the Phase 1 forward-compat test
+        // uses it), so every set is swept rather than trusted.
+        self.buffer_workspace.remove(&id);
         for workspace in self.workspaces.values_mut() {
             workspace.remove_buffer(id);
         }
@@ -468,6 +512,22 @@ impl Editor {
 
     pub fn workspace_ids(&self) -> impl Iterator<Item = WorkspaceId> {
         self.workspaces.keys()
+    }
+
+    /// Remove a workspace. The default one is refused, and so is one that
+    /// still has buffers: closing or moving them is the caller's decision,
+    /// made where their views and journals are also settled (WS-1).
+    pub fn close_workspace(&mut self, id: WorkspaceId) -> Result<()> {
+        if id == self.default_workspace {
+            return Err(Error::DefaultWorkspace);
+        }
+        let workspace = self.workspaces.get(id).ok_or(Error::WorkspaceNotFound)?;
+        let buffers = workspace.buffer_count();
+        if buffers > 0 {
+            return Err(Error::WorkspaceNotEmpty { buffers });
+        }
+        self.workspaces.remove(id);
+        Ok(())
     }
 }
 
@@ -957,9 +1017,9 @@ mod tests {
     }
 
     // Forward-compatibility (decision #9): the workspace API is plural from
-    // Phase 1. Un-ignore when settings resolution lands (Phase 3/11).
+    // Phase 1; un-ignored by Phase 11 (docs/workspaces_sessions.org PS-2)
+    // with the API it was written against unchanged.
     #[test]
-    #[ignore = "two-workspace settings resolution is Phase 3/11"]
     fn two_workspaces_isolate_buffer_membership() {
         let mut ed = Editor::new();
         let ws_a = ed.default_workspace();
@@ -971,5 +1031,167 @@ mod tests {
 
         ed.workspace_mut(ws_b).unwrap().add_buffer(b);
         assert!(ed.workspace(ws_b).unwrap().contains_buffer(b));
+    }
+
+    // ── Phase 11 PS-2: membership with a reverse index (WS-1) ─────────────
+
+    #[test]
+    fn create_buffer_in_places_and_indexes() {
+        let mut ed = Editor::new();
+        let ws_b = ed.create_workspace(Workspace::new());
+        let b = ed.create_buffer_in(ws_b, Buffer::from("x")).unwrap();
+        assert_eq!(ed.workspace_of(b), Some(ws_b));
+        assert!(ed.workspace(ws_b).unwrap().contains_buffer(b));
+        assert!(
+            !ed.workspace(ed.default_workspace())
+                .unwrap()
+                .contains_buffer(b)
+        );
+        let d = ed.create_buffer_from_text("y");
+        assert_eq!(ed.workspace_of(d), Some(ed.default_workspace()));
+    }
+
+    #[test]
+    fn create_buffer_in_a_closed_workspace_is_refused() {
+        let mut ed = Editor::new();
+        let ws_b = ed.create_workspace(Workspace::new());
+        ed.close_workspace(ws_b).unwrap();
+        assert!(matches!(
+            ed.create_buffer_in(ws_b, Buffer::from("x")),
+            Err(Error::WorkspaceNotFound)
+        ));
+        assert_eq!(ed.buffer_ids().count(), 0, "nothing inserted on refusal");
+    }
+
+    #[test]
+    fn move_buffer_updates_both_sets_and_the_index() {
+        let mut ed = Editor::new();
+        let ws_a = ed.default_workspace();
+        let ws_b = ed.create_workspace(Workspace::new());
+        let b = ed.create_buffer_from_text("x");
+
+        ed.move_buffer(b, ws_b).unwrap();
+        assert_eq!(ed.workspace_of(b), Some(ws_b));
+        assert!(!ed.workspace(ws_a).unwrap().contains_buffer(b));
+        assert!(ed.workspace(ws_b).unwrap().contains_buffer(b));
+
+        // Idempotent, and back again.
+        ed.move_buffer(b, ws_b).unwrap();
+        assert_eq!(ed.workspace(ws_b).unwrap().buffer_count(), 1);
+        ed.move_buffer(b, ws_a).unwrap();
+        assert_eq!(ed.workspace_of(b), Some(ws_a));
+        assert!(ed.workspace(ws_b).unwrap().buffer_count() == 0);
+
+        let gone = ed.create_workspace(Workspace::new());
+        ed.close_workspace(gone).unwrap();
+        assert!(matches!(
+            ed.move_buffer(b, gone),
+            Err(Error::WorkspaceNotFound)
+        ));
+        assert_eq!(
+            ed.workspace_of(b),
+            Some(ws_a),
+            "a refused move changes nothing"
+        );
+        ed.close_buffer(b);
+        assert!(matches!(
+            ed.move_buffer(b, ws_b),
+            Err(Error::BufferNotFound)
+        ));
+    }
+
+    #[test]
+    fn close_buffer_clears_the_index_and_every_set() {
+        let mut ed = Editor::new();
+        let ws_b = ed.create_workspace(Workspace::new());
+        let b = ed.create_buffer_in(ws_b, Buffer::from("x")).unwrap();
+        // The raw set operation the forward-compat test uses puts the buffer
+        // in a second set behind the index's back; a close sweeps both.
+        ed.workspace_mut(ed.default_workspace())
+            .unwrap()
+            .add_buffer(b);
+        assert!(ed.close_buffer(b).is_some());
+        assert_eq!(ed.workspace_of(b), None);
+        assert!(!ed.workspace(ws_b).unwrap().contains_buffer(b));
+        assert!(
+            !ed.workspace(ed.default_workspace())
+                .unwrap()
+                .contains_buffer(b)
+        );
+    }
+
+    #[test]
+    fn close_workspace_refuses_the_default_and_a_populated_one() {
+        let mut ed = Editor::new();
+        assert!(matches!(
+            ed.close_workspace(ed.default_workspace()),
+            Err(Error::DefaultWorkspace)
+        ));
+        let ws_b = ed.create_workspace(Workspace::new());
+        let b = ed.create_buffer_in(ws_b, Buffer::from("x")).unwrap();
+        assert!(matches!(
+            ed.close_workspace(ws_b),
+            Err(Error::WorkspaceNotEmpty { buffers: 1 })
+        ));
+        ed.move_buffer(b, ed.default_workspace()).unwrap();
+        ed.close_workspace(ws_b).unwrap();
+        assert!(ed.workspace(ws_b).is_none());
+        assert!(matches!(
+            ed.close_workspace(ws_b),
+            Err(Error::WorkspaceNotFound)
+        ));
+        assert_eq!(ed.workspace_ids().count(), 1);
+    }
+
+    #[test]
+    fn index_and_sets_agree_under_random_placement() {
+        // Every buffer is in exactly the workspace the index names, whatever
+        // sequence of creates, moves and closes produced the state.
+        let mut ed = Editor::new();
+        let mut workspaces = vec![ed.default_workspace()];
+        for _ in 0..3 {
+            workspaces.push(ed.create_workspace(Workspace::new()));
+        }
+        let mut buffers = Vec::new();
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..400 {
+            match next() % 3 {
+                0 => {
+                    let ws = workspaces[(next() % 4) as usize];
+                    buffers.push(ed.create_buffer_in(ws, Buffer::new()).unwrap());
+                }
+                1 if !buffers.is_empty() => {
+                    let b = buffers[(next() % buffers.len() as u64) as usize];
+                    let ws = workspaces[(next() % 4) as usize];
+                    ed.move_buffer(b, ws).unwrap();
+                }
+                _ if !buffers.is_empty() => {
+                    let b = buffers.swap_remove((next() % buffers.len() as u64) as usize);
+                    ed.close_buffer(b);
+                }
+                _ => {}
+            }
+            for &b in &buffers {
+                let home = ed.workspace_of(b).unwrap();
+                for &ws in &workspaces {
+                    assert_eq!(
+                        ed.workspace(ws).unwrap().contains_buffer(b),
+                        ws == home,
+                        "buffer in exactly its indexed workspace"
+                    );
+                }
+            }
+            let total: usize = workspaces
+                .iter()
+                .map(|&ws| ed.workspace(ws).unwrap().buffer_count())
+                .sum();
+            assert_eq!(total, buffers.len());
+        }
     }
 }

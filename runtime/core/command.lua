@@ -116,12 +116,24 @@ end
 -- the yield resumes multi-value (`true` / `nil, message`, AL2-2).
 iota.io = iota.io or {}
 
+-- Every shim below stages first and parks second. Staged before a yield that
+-- never reaches the dispatcher — a call from the top level of init.lua, from
+-- a hook Rust fires outside any coroutine, from a coroutine of the caller's
+-- own — a write's one-writer-per-path marker would outlive the process, so a
+-- context that cannot park is refused before anything is staged.
+local function must_park(name)
+  if not coroutine.isyieldable() then
+    error(name .. ": must run inside a command (it parks)", 3)
+  end
+end
+
 -- Save `view`'s buffer, optionally adopting `path` first. Returns the status on
 -- success or `nil, { code, message }` on refusal (lossy/no-path/in-flight), a
 -- write failure (`io_write`), or a file that changed on disk since the buffer
 -- read it (`changed_on_disk`, async-loop.org §8.5) — `opts.force` skips that
 -- check. Refusals surface before the yield, so a doomed save never demotes.
 function iota.io.save(view, path, opts)
+  must_park("iota.io.save")
   local token, err = view:stage_save(path, opts)
   if not token then
     return nil, err
@@ -140,6 +152,7 @@ end
 -- the staged result was swept (C-g) before the resume consumed it.
 function iota.io.list_dir(path)
   assert(type(path) == "string", "iota.io.list_dir: path must be a string")
+  must_park("iota.io.list_dir")
   if iota.io.__stage_list == nil then
     return nil, { code = "unavailable", message = "io unavailable" }
   end
@@ -160,6 +173,7 @@ end
 -- Returns the open status or `nil, { code, message }` on a read failure.
 function iota.io.edit(view, path)
   assert(type(path) == "string", "iota.io.edit: path must be a string")
+  must_park("iota.io.edit")
   local token = view:stage_read(path)
   local ok, why = coroutine.yield({ __effect = "io", token = token })
   if not ok then
@@ -181,14 +195,16 @@ local function fs_unavailable()
   return nil, { code = "unavailable", message = "fs unavailable" }
 end
 
--- Read `path` whole as UTF-8 text.
+-- Read `path` whole as UTF-8 text. A missing file fails with the code
+-- `not_found`, the one failure a caller treats as ordinary.
 function iota.fs.read(path)
   assert(type(path) == "string", "iota.fs.read: path must be a string")
+  must_park("iota.fs.read")
   if iota.fs.__stage_text == nil then return fs_unavailable() end
   local token = iota.fs.__stage_text(path)
-  local ok, why = coroutine.yield({ __effect = "io", token = token })
+  local ok, why, code = coroutine.yield({ __effect = "io", token = token })
   if not ok then
-    return nil, { code = "fs_read", message = why }
+    return nil, { code = code or "fs_read", message = why }
   end
   local text = iota.fs.__take_text(token)
   if text == nil then
@@ -203,6 +219,7 @@ end
 function iota.fs.write(path, text)
   assert(type(path) == "string", "iota.fs.write: path must be a string")
   assert(type(text) == "string", "iota.fs.write: text must be a string")
+  must_park("iota.fs.write")
   if iota.fs.__stage_put == nil then return fs_unavailable() end
   local token = iota.fs.__stage_put(path, text)
   if token == nil then
@@ -215,11 +232,17 @@ function iota.fs.write(path, text)
   return true
 end
 
--- Remove the file at `path`; a file already gone counts as removed.
+-- Remove the file at `path`; a file already gone counts as removed. Refused
+-- (`write_in_flight`) while a write to the path is landing, since a remove
+-- that ran first would leave the file the write renames into place.
 function iota.fs.remove(path)
   assert(type(path) == "string", "iota.fs.remove: path must be a string")
+  must_park("iota.fs.remove")
   if iota.fs.__stage_remove == nil then return fs_unavailable() end
   local token = iota.fs.__stage_remove(path)
+  if token == nil then
+    return nil, { code = "write_in_flight", message = "a write to " .. path .. " is in flight" }
+  end
   local ok, why = coroutine.yield({ __effect = "io", token = token })
   if not ok then
     return nil, { code = "fs_remove", message = why }

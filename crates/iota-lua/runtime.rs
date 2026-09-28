@@ -46,16 +46,31 @@ impl LuaRuntime {
     fn register_api(lua: &Lua) -> mlua::Result<()> {
         let iota = lua.create_table()?;
 
+        // `iota.create_buffer(text?, opts?)`: `opts.workspace` places the
+        // buffer (WS-3); without it the default workspace, as always.
         iota.set(
             "create_buffer",
-            lua.create_function(|lua, text: Option<String>| {
+            lua.create_function(|lua, (text, opts): (Option<String>, Option<mlua::Table>)| {
+                let workspace = match &opts {
+                    Some(opts) => opts
+                        .get::<Option<mlua::UserDataRef<crate::workspace::WorkspaceHandle>>>(
+                            "workspace",
+                        )?
+                        .map(|handle| handle.workspace_id()),
+                    None => None,
+                };
                 let mut state = lua
                     .app_data_mut::<Editor>()
                     .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
-
-                let id = match text {
-                    Some(t) => state.create_buffer(Buffer::from(t.as_str())),
-                    None => state.create_buffer(Buffer::new()),
+                let buffer = match text {
+                    Some(t) => Buffer::from(t.as_str()),
+                    None => Buffer::new(),
+                };
+                let id = match workspace {
+                    Some(workspace) => state
+                        .create_buffer_in(workspace, buffer)
+                        .map_err(mlua::Error::external)?,
+                    None => state.create_buffer(buffer),
                 };
 
                 Ok(BufferHandle::new(id))

@@ -167,8 +167,12 @@ fn build_server(config_file: Option<Utf8PathBuf>) -> Option<Server> {
         }
     };
     let config_dir = match &config_file {
-        // An explicit file's directory is what `iota.paths.config` reports.
-        Some(file) => file.parent().map(camino::Utf8Path::to_path_buf),
+        // An explicit file's directory is what `iota.paths.config` reports;
+        // a bare filename's parent is "", which means the working directory.
+        Some(file) => Some(match file.parent() {
+            Some(dir) if !dir.as_str().is_empty() => dir.to_path_buf(),
+            _ => Utf8PathBuf::from("."),
+        }),
         None => iota_server::resolve_config_dir(
             std::env::var("IOTA_CONFIG").ok().as_deref(),
             std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
@@ -203,6 +207,13 @@ fn build_server(config_file: Option<Utf8PathBuf>) -> Option<Server> {
     };
     if !loaded && let Err(err) = server.enable_cua_bindings() {
         log::error!("failed to load cua bindings: {err}");
+    }
+    // The project root above the working directory (WS-4), with the marker
+    // list the config may have changed.
+    match server.detect_workspace_root() {
+        Ok(Some(root)) => log::info!("workspace root {root}"),
+        Ok(None) => {}
+        Err(err) => log::error!("workspace detection failed: {err}"),
     }
     Some(server)
 }

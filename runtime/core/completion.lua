@@ -501,7 +501,9 @@ end
 -- the gate the moment it is registered, with no `settings.set` required.
 local function auto_enabled_anywhere()
   if iota.settings.__global["completion.auto"] then return true end
-  if iota.settings.__workspace["completion.auto"] then return true end
+  for _, values in pairs(iota.settings.__workspace) do
+    if values["completion.auto"] then return true end
+  end
   for _, values in pairs(iota.settings.__buffer) do
     if values["completion.auto"] then return true end
   end

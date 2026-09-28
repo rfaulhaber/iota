@@ -20,16 +20,28 @@ local function is_identifier(s)
   return type(s) == "string" and s:match("^[%a_][%w_]*$") ~= nil and not KEYWORDS[s]
 end
 
+-- Numbers read back with the subtype they had, in decimal. An integer is
+-- `%d` — except `math.mininteger`, whose decimal spelling lexes as a float,
+-- so it takes `%q`'s hexadecimal form. A float is the shortest round-trip
+-- decimal, kept a float when it is whole (`1.0`, not `1`); the infinities
+-- are the literal Lua reads back as such. NaN has no literal and would come
+-- back as an expression, and a data file carries values only.
 local function format_number(n)
-  if math.type(n) == "integer" then return string.format("%d", n) end
-  if n ~= n or n == math.huge or n == -math.huge then
-    error("serialize: cannot serialize a non-finite number")
+  if math.type(n) == "integer" then
+    if n == math.mininteger then return string.format("%q", n) end
+    return string.format("%d", n)
   end
+  if n ~= n then error("serialize: cannot serialize NaN") end
+  if n == math.huge then return "1e9999" end
+  if n == -math.huge then return "-1e9999" end
   local text = string.format("%.17g", n)
-  -- "%.17g" drops the point from a whole float; keep it a float on reload.
-  if not text:find("[%.eEn]") then text = text .. ".0" end
+  if not text:find("[%.eE]") then text = text .. ".0" end
   return text
 end
+
+-- Nesting is bounded well under the interpreter's C-stack limit, so a file
+-- `serialize` writes is one `deserialize` can read back.
+local MAX_DEPTH = 100
 
 local TYPE_RANK = { number = 1, string = 2, boolean = 3 }
 
@@ -37,7 +49,7 @@ local TYPE_RANK = { number = 1, string = 2, boolean = 3 }
 -- then booleans, each ascending.
 local function sorted_keys(t, array_len)
   local keys = {}
-  for k in pairs(t) do
+  for k in next, t do
     local skip = math.type(k) == "integer" and k >= 1 and k <= array_len
     if not skip then
       if not TYPE_RANK[type(k)] then
@@ -57,14 +69,18 @@ end
 
 local function array_len(t)
   local n = 0
-  while t[n + 1] ~= nil do n = n + 1 end
+  while rawget(t, n + 1) ~= nil do n = n + 1 end
   return n
 end
 
 local write_value
 
-local function write_table(t, out, indent, seen)
+local function write_table(t, out, indent, seen, depth)
   if seen[t] then error("serialize: cycle") end
+  if getmetatable(t) ~= nil then
+    error("serialize: cannot serialize a table with a metatable")
+  end
+  if depth > MAX_DEPTH then error("serialize: nesting deeper than " .. MAX_DEPTH) end
   seen[t] = true
   local n = array_len(t)
   local keys = sorted_keys(t, n)
@@ -77,7 +93,7 @@ local function write_table(t, out, indent, seen)
   out[#out + 1] = "{\n"
   for i = 1, n do
     out[#out + 1] = inner
-    write_value(t[i], out, inner, seen)
+    write_value(rawget(t, i), out, inner, seen, depth + 1)
     out[#out + 1] = ",\n"
   end
   for _, k in ipairs(keys) do
@@ -86,18 +102,18 @@ local function write_table(t, out, indent, seen)
       out[#out + 1] = k
     else
       out[#out + 1] = "["
-      write_value(k, out, inner, seen)
+      write_value(k, out, inner, seen, depth + 1)
       out[#out + 1] = "]"
     end
     out[#out + 1] = " = "
-    write_value(t[k], out, inner, seen)
+    write_value(rawget(t, k), out, inner, seen, depth + 1)
     out[#out + 1] = ",\n"
   end
   out[#out + 1] = indent .. "}"
   seen[t] = nil
 end
 
-write_value = function(v, out, indent, seen)
+write_value = function(v, out, indent, seen, depth)
   local kind = type(v)
   if kind == "nil" then
     out[#out + 1] = "nil"
@@ -108,23 +124,27 @@ write_value = function(v, out, indent, seen)
   elseif kind == "string" then
     out[#out + 1] = string.format("%q", v)
   elseif kind == "table" then
-    write_table(v, out, indent, seen)
+    write_table(v, out, indent, seen, depth)
   else
     error("serialize: cannot serialize a " .. kind)
   end
 end
 
 -- The chunk text for `value`: `return <literal>` plus a newline. Raises on a
--- function, userdata, thread, non-finite number, unsupported key or cycle.
+-- function, userdata, thread, NaN, a table with a metatable, an unsupported
+-- key, a cycle, or nesting past the depth cap.
 function iota.serialize(value)
   local out = { "return " }
-  write_value(value, out, "", {})
+  write_value(value, out, "", {}, 0)
   out[#out + 1] = "\n"
   return table.concat(out)
 end
 
 -- The value a chunk from `serialize` returns, or `nil, err` when the text
--- does not parse, is not pure data, or raises. Text-only, empty environment.
+-- does not parse, returns nothing, or raises. Text-only, with an empty
+-- environment: no global is reachable, so a file can build values and call
+-- none of the editor — string methods and plain loops are still Lua, so a
+-- hostile file in one's own state directory can waste time, not act.
 function iota.deserialize(text)
   if type(text) ~= "string" then
     return nil, "deserialize: text must be a string"
@@ -136,6 +156,9 @@ function iota.deserialize(text)
   local ok, value = pcall(chunk)
   if not ok then
     return nil, tostring(value)
+  end
+  if value == nil then
+    return nil, "deserialize: the chunk returned no value"
   end
   return value
 end

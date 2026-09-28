@@ -5,8 +5,13 @@
 //! Phase 11, but the API is plural from Phase 1 (decision #9) so later
 //! multi-project support is an additive change, not a restructure.
 //!
-//! Settings resolution itself is Phase 3; this type currently carries only the
-//! root directory and buffer membership.
+//! Settings resolve in Lua over the membership (`docs/workspaces_sessions.org`
+//! WS-1, WS-5); this type carries the root directory, a display name and the
+//! buffer set. Membership is exclusive and the [`Editor`](crate::editor::Editor)
+//! keeps the buffer-to-workspace index beside it: `add_buffer` / `remove_buffer`
+//! are the raw set operations, and `Editor::create_buffer_in` /
+//! `Editor::move_buffer` / `Editor::close_buffer` are the paths that keep
+//! index and sets agreeing.
 
 use std::collections::HashSet;
 
@@ -24,6 +29,8 @@ new_key_type! {
 #[derive(Debug, Default)]
 pub struct Workspace {
     root: Option<Utf8PathBuf>,
+    /// An explicit display name; `None` means "derive it from the root".
+    name: Option<String>,
     buffers: HashSet<BufferId>,
 }
 
@@ -36,6 +43,7 @@ impl Workspace {
     pub fn with_root(root: Utf8PathBuf) -> Self {
         Self {
             root: Some(root),
+            name: None,
             buffers: HashSet::new(),
         }
     }
@@ -46,6 +54,23 @@ impl Workspace {
 
     pub fn set_root(&mut self, root: Option<Utf8PathBuf>) {
         self.root = root;
+    }
+
+    /// The display name: the explicit one, else the root's last component,
+    /// else `"default"` (the implicit workspace before the server roots it).
+    pub fn name(&self) -> String {
+        if let Some(name) = &self.name {
+            return name.clone();
+        }
+        self.root
+            .as_deref()
+            .and_then(Utf8Path::file_name)
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| "default".to_owned(), str::to_owned)
+    }
+
+    pub fn set_name(&mut self, name: Option<String>) {
+        self.name = name;
     }
 
     /// Add a buffer to this workspace. Returns `true` if it was newly added.
@@ -99,5 +124,20 @@ mod tests {
     fn root_roundtrip() {
         let ws = Workspace::with_root(Utf8PathBuf::from("/home/x/proj"));
         assert_eq!(ws.root(), Some(Utf8Path::new("/home/x/proj")));
+    }
+
+    #[test]
+    fn name_derives_from_the_root_unless_set() {
+        let mut ws = Workspace::with_root(Utf8PathBuf::from("/home/x/proj"));
+        assert_eq!(ws.name(), "proj");
+        ws.set_name(Some("work".to_owned()));
+        assert_eq!(ws.name(), "work");
+        ws.set_name(None);
+        assert_eq!(ws.name(), "proj");
+        assert_eq!(Workspace::new().name(), "default");
+        assert_eq!(
+            Workspace::with_root(Utf8PathBuf::from("/")).name(),
+            "default"
+        );
     }
 }

@@ -199,6 +199,19 @@ impl Server {
         Ok(())
     }
 
+    /// Re-root the default workspace at the project root above the working
+    /// directory (WS-4), honouring the `workspace.markers` a config may have
+    /// set — so the binary calls this after the config loads. Returns the root
+    /// in force afterwards.
+    pub fn detect_workspace_root(&self) -> Result<Option<String>, ServerError> {
+        let root: Option<String> = self
+            .runtime
+            .lua()
+            .load("return iota.workspace.__startup()")
+            .eval()?;
+        Ok(root)
+    }
+
     /// Run a Lua configuration chunk against this server (e.g. user `init.lua`,
     /// or a test rebinding a key). Errors surface as [`ServerError::Lua`].
     pub fn load_config(&self, code: &str) -> Result<(), ServerError> {
@@ -1392,8 +1405,14 @@ impl ServeLoop {
             }
             if let Some(mut editor) = runtime.lua().app_data_mut::<Editor>() {
                 for &core in &to_close {
-                    if let Err(err) = editor.close_view(core) {
-                        log::warn!("closing an orphaned window's view failed (G3-4): {err}");
+                    // A buffer close (`kill-buffer`, `workspace-close`) takes
+                    // its views with it before the diff runs; the view being
+                    // gone already is the outcome the close wanted.
+                    match editor.close_view(core) {
+                        Ok(()) | Err(iota_core::error::Error::ViewNotFound) => {}
+                        Err(err) => {
+                            log::warn!("closing an orphaned window's view failed (G3-4): {err}");
+                        }
                     }
                 }
             }
@@ -1457,8 +1476,11 @@ impl ServeLoop {
                 return;
             };
             for &core in &to_close {
-                if let Err(err) = editor.close_view(core) {
-                    log::warn!("closing a departed session's view failed: {err}");
+                match editor.close_view(core) {
+                    Ok(()) | Err(iota_core::error::Error::ViewNotFound) => {}
+                    Err(err) => {
+                        log::warn!("closing a departed session's view failed: {err}");
+                    }
                 }
             }
         }

@@ -133,7 +133,7 @@ iota.command.define("lsp-diagnostics", function(ctx)
     iota.message("no diagnostics")
     return
   end
-  local root = iota.workspace and iota.workspace.current():root()
+  local root = ctx.workspace and ctx.workspace:root()
   local lines = {}
   for _, row in ipairs(rows) do
     local path = row.path
@@ -238,7 +238,8 @@ function iota.lsp.apply_edit(summary, ctx)
   local loaded, loaded_paths = {}, {}
   for _, file in ipairs(summary.files) do
     if not file.open then
-      local buffer = iota.create_buffer("")
+      local buffer = iota.create_buffer("", { workspace = ctx and ctx.workspace })
+      iota.workspace.place(buffer, file.path, ctx and ctx.workspace)
       local adopted, aerr = iota.lsp.__adopt(summary.edit, file.path, buffer)
       if not adopted then
         buffer:close()
@@ -334,7 +335,7 @@ end
 -- the SR-6 grammar, so the existing jump parser and `search-results`
 -- mode work unchanged.
 local function fill_locations(ctx, locations, what)
-  local root = iota.workspace and iota.workspace.current():root()
+  local root = ctx.workspace and ctx.workspace:root()
   local lines = {}
   for _, loc in ipairs(locations) do
     local path = loc.path

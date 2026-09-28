@@ -738,8 +738,11 @@ pub(crate) fn ensure_buffer(lua: &Lua, id: BufferId) -> EnsureOutcome {
         let path = editor
             .buffer(id)
             .and_then(|b| b.file_path().map(|p| p.to_owned()));
+        // The buffer's own workspace (WS-1), not the default one: two
+        // projects open at once fall back to two roots.
         let root = editor
-            .workspace(editor.default_workspace())
+            .workspace_of(id)
+            .and_then(|ws| editor.workspace(ws))
             .and_then(|w| w.root().map(|r| r.to_owned()));
         (path, root)
     };

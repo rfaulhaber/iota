@@ -5,15 +5,28 @@
 -- `global → workspace → mode → buffer-local`, imposing no concrete settings
 -- (those live with their consumers, e.g. `indent_width` in syntax.lua, and in
 -- bundled modes' `settings` tables). Settings are Lua-owned (CLAUDE.md); Rust
--- provides only scope identity (`buffer:id()`, and workspace ids in Phase 11).
+-- provides only scope identity (`buffer:id()`, `workspace:id()`).
 
 iota.settings = iota.settings or {}
 iota.settings.__defs = iota.settings.__defs or {}       -- name → { type, default, doc, scope }
 iota.settings.__global = iota.settings.__global or {}   -- name → value
--- Single implicit workspace (decision #9); Phase 11 keys this by workspace id
--- and resolves the active workspace from the view/client context.
-iota.settings.__workspace = iota.settings.__workspace or {}
+-- Keyed by workspace id (docs/workspaces_sessions.org WS-5); the layer a
+-- buffer resolves through is its own workspace's, found via
+-- `iota.workspace.of`.
+iota.settings.__workspace = iota.settings.__workspace or {}  -- workspace id → { name → value }
 iota.settings.__buffer = iota.settings.__buffer or {}   -- buffer id → { name → value }
+
+-- The workspace an `opts` table names: `opts.workspace` (a handle), else the
+-- buffer's, else the default — so a call that never mentions a workspace
+-- keeps the meaning it had when there was only one.
+local function workspace_for(opts)
+  if opts.workspace then return opts.workspace end
+  if opts.buffer and iota.workspace and iota.workspace.of then
+    local ws = iota.workspace.of(opts.buffer)
+    if ws then return ws end
+  end
+  return iota.workspace and iota.workspace.current and iota.workspace.current() or nil
+end
 
 -- Type predicates. Lua 5.4's `math.type` distinguishes an integer from a float,
 -- which the byte-offset-heavy API cares about.
@@ -54,9 +67,11 @@ local function require_def(name)
 end
 
 -- Set `name` at a scope. `opts`: `{ scope = "global"|"workspace"|"buffer",
--- buffer = <handle>, workspace = <id> }`. Scope is inferred when absent: a
--- `buffer` handle → buffer-local, else global. Mode scope is deliberately not
--- settable here — a mode's values live in its def's `settings` table (S-2).
+-- buffer = <handle>, workspace = <handle> }`. Scope is inferred when absent: a
+-- `buffer` handle → buffer-local, else global. The workspace scope writes the
+-- workspace `opts` names (WS-5): `opts.workspace`, else the buffer's, else the
+-- default. Mode scope is deliberately not settable here — a mode's values
+-- live in its def's `settings` table (S-2).
 function iota.settings.set(name, value, opts)
   opts = opts or {}
   local def = require_def(name)
@@ -75,7 +90,16 @@ function iota.settings.set(name, value, opts)
     end
     t[name] = value
   elseif scope == "workspace" then
-    iota.settings.__workspace[name] = value
+    local ws = workspace_for(opts)
+    assert(ws, "workspace scope needs a workspace")
+    local id = ws:id()
+    local t = iota.settings.__workspace[id]
+    if not t then
+      t = {}
+      iota.settings.__workspace[id] = t
+    end
+    t[name] = value
+    opts.workspace = ws
   elseif scope == "global" then
     iota.settings.__global[name] = value
   else
@@ -87,13 +111,15 @@ function iota.settings.set(name, value, opts)
   -- minimal fixtures) just has no subscribers.
   if iota.hook and iota.hook.run then
     iota.hook.run("setting-changed",
-      { name = name, value = value, scope = scope, buffer = opts.buffer })
+      { name = name, value = value, scope = scope, buffer = opts.buffer,
+        workspace = opts.workspace })
   end
 end
 
--- Resolve `name` for a context. `opts`: `{ buffer = <handle> }` (omit for the
--- global/workspace layers only). Order (S-2): buffer-local → active modes
--- (highest category first) → workspace → global → the definition default.
+-- Resolve `name` for a context. `opts`: `{ buffer = <handle> }` or
+-- `{ workspace = <handle> }` (omit both for the global layer over the default
+-- workspace's). Order (S-2): buffer-local → active modes (highest category
+-- first) → the buffer's workspace → global → the definition default.
 function iota.settings.get(name, opts)
   opts = opts or {}
   local def = require_def(name)
@@ -109,7 +135,11 @@ function iota.settings.get(name, opts)
       end
     end
   end
-  if iota.settings.__workspace[name] ~= nil then return iota.settings.__workspace[name] end
+  local ws = workspace_for(opts)
+  if ws then
+    local t = iota.settings.__workspace[ws:id()]
+    if t and t[name] ~= nil then return t[name] end
+  end
   if iota.settings.__global[name] ~= nil then return iota.settings.__global[name] end
   return def.default
 end
@@ -161,6 +191,23 @@ iota.command.define("set-option", function(ctx)
   if not ok then iota.message("set-option: " .. tostring(set_err)); return end
   iota.status(string.format("%s = %s (buffer)", name, tostring(value)))
 end, { desc = "Set a buffer-local setting: set-option <name> <value>" })
+
+-- The workspace-scoped sibling (WS-5): `set-workspace-option <name> <value>`
+-- writes the acting workspace's layer, which every buffer in it resolves
+-- through unless it has a buffer-local or mode value of its own.
+iota.command.define("set-workspace-option", function(ctx)
+  local name = ctx.args and ctx.args[1]
+  if not name then iota.message("set-workspace-option: need a setting name"); return end
+  local def = iota.settings.__defs[name]
+  if not def then iota.message("unknown setting: " .. name); return end
+  local value, err = coerce(def, ctx.args and ctx.args[2])
+  if err then iota.message("set-workspace-option: " .. err); return end
+  local ok, set_err = pcall(iota.settings.set, name, value,
+    { scope = "workspace", workspace = ctx.workspace })
+  if not ok then iota.message("set-workspace-option: " .. tostring(set_err)); return end
+  iota.status(string.format("%s = %s (workspace %s)", name, tostring(value),
+    ctx.workspace and ctx.workspace:name() or "?"))
+end, { desc = "Set a workspace-scoped setting: set-workspace-option <name> <value>" })
 
 -- Report a setting's resolved value at the primary caret's buffer, plus its
 -- definition — the settings layer's `describe-*` sibling.

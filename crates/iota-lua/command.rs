@@ -101,9 +101,9 @@ enum ResumeValue {
 }
 
 /// An environmental failure crossing the park/resume boundary (AL2-2): the
-/// message every shim relays, plus a code for the one failure Lua tells apart
-/// by name — `changed_on_disk` (docs/async-loop.org §8.5, F1-4). `None`
-/// leaves the shim's generic code in place.
+/// message every shim relays, plus a code for the failures Lua tells apart by
+/// name — `changed_on_disk` (docs/async-loop.org §8.5, F1-4) and a state
+/// file's `not_found` (WS-15). `None` leaves the shim's generic code in place.
 struct JobFailure {
     code: Option<&'static str>,
     message: String,
@@ -830,7 +830,7 @@ impl Dispatcher {
                     // commit; a removal is idempotent.
                     IoJobStart::Text { path } => {
                         Some(self.scheduler.spawn(move |_cancel| async move {
-                            let outcome: Result<(), String> =
+                            let outcome: Result<(), JobFailure> =
                                 match io_effects::read_text(&path).await {
                                     Ok(text) => {
                                         io_effects::stash_text(&staging, token, text);
@@ -838,12 +838,17 @@ impl Dispatcher {
                                     }
                                     Err(err) => {
                                         io_effects::drop_entry(&staging, token);
-                                        Err(format!("read failed: {err}"))
+                                        // A missing state file is the one
+                                        // outcome a caller treats as normal.
+                                        Err(JobFailure {
+                                            code: err.not_found.then_some("not_found"),
+                                            message: format!("read failed: {}", err.message),
+                                        })
                                     }
                                 };
                             gate.send(Resumption {
                                 id,
-                                value: ResumeValue::Outcome(outcome.map_err(JobFailure::from)),
+                                value: ResumeValue::Outcome(outcome),
                             });
                             Ok::<(), JobError>(())
                         }))
@@ -2500,9 +2505,9 @@ mod tests {
             vec![
                 "wrote",
                 "return { 1, 2 }\n",
-                "absent: fs_read",
+                "absent: not_found",
                 "removed",
-                "after remove: fs_read",
+                "after remove: not_found",
                 "removed again",
             ]
         );

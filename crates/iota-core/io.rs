@@ -195,15 +195,40 @@ pub async fn write_atomic(
     expected: Expected,
 ) -> Result<FileIdentity> {
     let target_owned = target.to_owned();
-    let join_result =
-        tokio::task::spawn_blocking(move || write_atomic_blocking(&target_owned, &bytes, expected))
-            .await;
+    let join_result = tokio::task::spawn_blocking(move || {
+        write_atomic_blocking(&target_owned, &bytes, expected, None)
+    })
+    .await;
 
     match join_result {
         Ok(inner) => inner,
         Err(join_err) => Err(Error::Io(std::io::Error::other(join_err))),
     }
 }
+
+/// [`write_atomic`] for the editor's own state files: no identity to defend
+/// (`Expected::Any`), and on Unix the file lands owner-only (`0o600`) whether
+/// it is new or replaces one, since it holds the user's history and text.
+pub async fn write_atomic_private(target: &Utf8Path, bytes: Vec<u8>) -> Result<FileIdentity> {
+    let target_owned = target.to_owned();
+    let join_result = tokio::task::spawn_blocking(move || {
+        write_atomic_blocking(
+            &target_owned,
+            &bytes,
+            Expected::Any,
+            Some(PRIVATE_FILE_MODE),
+        )
+    })
+    .await;
+
+    match join_result {
+        Ok(inner) => inner,
+        Err(join_err) => Err(Error::Io(std::io::Error::other(join_err))),
+    }
+}
+
+/// Owner-only, for state files (WS-15).
+const PRIVATE_FILE_MODE: u32 = 0o600;
 
 /// Mode requested for a file the save creates. The umask filters it, so this
 /// is "whatever an ordinary create would produce", not a world-writable file.
@@ -303,6 +328,7 @@ fn write_atomic_blocking(
     target: &Utf8Path,
     bytes: &[u8],
     expected: Expected,
+    mode_override: Option<u32>,
 ) -> Result<FileIdentity> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -312,6 +338,8 @@ fn write_atomic_blocking(
         current,
     } = resolve_write_target(target)?;
     check_expected(target, expected, current)?;
+    // A private write pins the mode instead of reproducing the target's.
+    let mode = mode_override.or(mode);
     let parent = parent_dir_for_temp(&destination);
     let mut temp = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(
@@ -337,6 +365,7 @@ fn write_atomic_blocking(
     target: &Utf8Path,
     bytes: &[u8],
     expected: Expected,
+    _mode_override: Option<u32>,
 ) -> Result<FileIdentity> {
     let current = match fs_err::metadata(target) {
         Ok(metadata) => Some(FileIdentity::from_metadata(&metadata)),

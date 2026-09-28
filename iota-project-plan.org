@@ -2058,7 +2058,22 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     the one-writer-per-path rule and the shutdown drain, and the
     =iota.serialize=/=deserialize= codec. Fifteen tests, workspace
     green, live smoke through a scratch =IOTA_STATE=. As-built in
-    =docs/workspaces_sessions.org= §12.
+    =docs/workspaces_sessions.org= §12. Two verification passes the same
+    day (the doc, PS-1's code) refuted a dozen claims — the client's
+    first-render tick racing a restore, quits that never reach Lua,
+    ownerless segments dropping a reload's message, a direct reader of
+    the flat settings table, canonical roots never prefixing lexical
+    paths, a leaked in-flight marker from a non-parking context, a
+    read cap a FIFO bypassed — all folded into the decisions and the
+    PS-2 commit (§12's verification note). PS-2 landed 2026-09-28 —
+    the =buffer_workspace= index and constructors in core, the plural
+    =iota.workspace= surface and =runtime/core/workspace.lua= (detect,
+    open, placement by component prefix, startup re-rooting, the five
+    commands), =ctx.workspace=, settings keyed by workspace id with
+    the default as the bufferless answer, the LSP fallback root per
+    buffer, the Phase 1 test un-ignored unchanged. Eleven Lua tests,
+    six core, one marker walk; live smoke from a repository
+    subdirectory.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:

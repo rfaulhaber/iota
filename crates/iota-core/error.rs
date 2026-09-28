@@ -41,6 +41,15 @@ pub enum Error {
     #[error("no view with the given id (it may have been closed)")]
     ViewNotFound,
 
+    #[error("no workspace with the given id (it may have been closed)")]
+    WorkspaceNotFound,
+
+    #[error("the default workspace cannot be closed")]
+    DefaultWorkspace,
+
+    #[error("workspace still has {buffers} buffer(s); close them first")]
+    WorkspaceNotEmpty { buffers: usize },
+
     #[error("buffer has no associated file path; cannot save")]
     NoFilePath,
 
