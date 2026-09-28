@@ -1,0 +1,776 @@
+#+TITLE: Workspaces and Sessions — Design
+#+AUTHOR: iota
+#+STARTUP: overview
+
+#+begin_quote
+Expands the Phase 11 plan entry (workspace management over the plural
+settings API, switching, project detection, session persistence with
+detached-view cursor snapshots) and the three persistence items the
+2026-09-08 review's F1/F2 avenues folded into the phase: session
+reopen, crash recovery with watcher-driven external-change detection,
+and a workspace-edit preview. Drafted 2026-09-28 against =7df72fc=,
+the BETA closing commit: one implicit workspace rooted at the server's
+cwd, =iota.window.save=/=restore= as plain tables with no file behind
+them, =FileIdentity= checked at save time only, =notify= in no
+=Cargo.toml=, no state directory, no timer facility, and a =reload=
+command that discards unsaved changes without asking. Present-tense
+"today" claims below describe that baseline; the as-built notes (§12)
+record what each slice changed.
+
+~70% quality per the standing timebox discipline; slice as-builts
+correct it. The async loop's wake model (=docs/async-loop.org= AL1-1,
+AL1-5), the save contract (AL2-3, AL2-8, F1-1..F1-5), the window
+tree's ownership rules (=docs/tui.org= G3-2, G3-4, W1-4) and the
+settings order (=docs/hooks-modes-settings.org= S-2, S-4) are adopted,
+not re-litigated. Every decision below is tested against two
+questions: "does it survive a crash, a second client, and a file
+another program is editing?" and "is the policy in Lua and the
+mechanism in Rust?"
+#+end_quote
+
+* 1. Scope and shape
+The plan's Phase 11 list: workspace management UI over the
+already-plural settings API; switching; session persistence including
+the detached-view cursor snapshots =DESIGN.org= §3.2 names; project
+detection; un-ignore the Phase 1 two-workspace test. Plus, from the
+review (item 79's dispositions): one persistence design — the session
+file and its load-at-startup policy (F2), an autosave journal and a
+watcher over the F1 file identity (F1), and a touched-file preview for
+workspace edits, last (F1).
+
+What the phase adds architecturally, versus what exists:
+
+- *Core learns which workspace a buffer is in.* =Workspace= (root and
+  membership) and =Editor='s plural API exist; every call site hardcodes
+  the default workspace and nothing maps a buffer back to its
+  workspace. The phase adds the reverse index, a required root, a
+  name, =create_buffer_in= and =close_workspace=. Nothing else in core
+  changes shape — cursors stay in views, views reference buffers by id.
+- *Three background subsystems on the AL1-1 wake pattern*, all in
+  =iota-lua= beside =search_jobs=/=lsp=/=syntax_jobs=: generic file jobs
+  for Lua (=iota.fs=), a file watcher (=watch.rs=) and a journal timer
+  (=journal.rs=). Each is =install= / =set_waker= / =drain=, a producer
+  into the merged channel, never a second blocking point.
+- *A state directory* beside the config directory, and =iota.paths= so
+  Lua can find both.
+- *One snapshot seam* on view close: the server captures a dying view's
+  cursors before =Editor::close_view= and carries them on the
+  =view-closed= payload. This is the whole of "detached-view cursor
+  snapshots"; the grace-period GC §3.2 sketched is retired (WS-11).
+- *Policy in Lua*: workspace placement and detection, the session
+  module, the external-change and recovery policies, the preview
+  composition. None of it needs a wire change; the protocol stays at
+  2.1.
+
+Not in this phase, each with its reason in the decision that excludes
+it: project-local Lua execution (WS-7), LSP
+=workspace/didChangeWatchedFiles= (WS-16), a diff preview (WS-23),
+scroll restoration (WS-10), the grace-period view GC (WS-11),
+per-client-name layouts and named sessions (WS-8), jump-list and
+register persistence (WS-10), a quit guard for modified buffers
+(WS-21).
+
+* 2. Decisions
+** Workspaces
+- WS-1 :: *A workspace is a project root; membership is exclusive and
+  lives in core.* =Workspace= gains a required =root= and a =name=
+  (the root's last component, overridable); =Editor= gains a
+  =buffer_workspace= reverse index kept by =create_buffer_in=,
+  =move_buffer= and =close_buffer=, plus =workspace_of(buffer)= and
+  =close_workspace(id)=. =create_buffer= keeps joining the default
+  workspace, so no existing call site changes. =close_workspace=
+  refuses the default workspace and a workspace that still has
+  buffers — Lua kills them first, so every buffer-close path (views,
+  LSP, journals) runs once, in one place.
+
+  /Rationale:/ Settings resolve per buffer (S-2), so the question the
+  engine must answer cheaply is "which workspace is this buffer in";
+  a =HashMap= lookup answers it. Exclusive membership is what the
+  ignored Phase 1 test asserts and what every editor with an explicit
+  workspace object does (VS Code folders, Zed worktrees); a buffer in
+  two workspaces would have two settings answers. A rootless
+  workspace has no session key and no search root, so it is not a
+  workspace.
+
+- WS-2 :: *The active workspace is the buffer's.* =ctx.workspace= is
+  the workspace of =ctx.buffer= (a handle, resolved where the dispatch
+  context is built); =iota.workspace.of(buffer)= is the same lookup
+  for code without a ctx. No field is added to views or connections.
+
+  /Rationale:/ DESIGN §10 says "from the view/client context"; the
+  buffer is the one entity all three agree on, and a per-client
+  "current workspace" would leave a window showing a foreign buffer
+  with two answers. It also keeps loose files (WS-3) trivial: a file
+  shown in a window /is/ in a workspace, whichever it joined.
+
+- WS-3 :: *Placement: a file joins the workspace whose root is the
+  longest prefix of its path; none matches, it joins the acting
+  workspace as a loose file. Scratch buffers join the acting
+  workspace.* =iota.create_buffer(text, { workspace })= is additive;
+  =iota.buffer.open=, the session restore and the LSP's gather all
+  place through =iota.workspace.place(buffer, path?)=, which
+  =move_buffer=s after creation. Opening a path already open anywhere
+  switches to that buffer, in whatever workspace it lives.
+
+  /Rationale:/ Auto-creating a workspace per foreign file (Emacs
+  project.el's inference) would spawn workspaces for every
+  =/nix/store= jump-to-definition; VS Code and Zed both treat such
+  files as loose. LSP root resolution (L-7) is unchanged and already
+  walks its own markers per buffer, so a loose file still gets the
+  right server.
+
+- WS-4 :: *Project detection walks up for VCS markers, at startup and
+  on =workspace-open=, never on file open.*
+  =iota.workspace.detect(path)= returns the nearest ancestor
+  containing one of =workspace.markers= (a setting; default
+  ={".git", ".hg", ".jj", ".svn"}=), else =nil=. The default workspace
+  roots at =detect(cwd) or cwd=; =workspace-open <dir>= roots at
+  =detect(dir) or dir=. Roots are canonicalized (symlinks resolved)
+  before they become keys.
+
+  /Rationale:/ Launching in =proj/src= and searching the whole project
+  is what every editor with a project concept does; today the search
+  root is wherever the shell happened to be. The marker list is a
+  setting, not a constant, because monorepos want a manifest marker
+  and the LSP already carries its own per-server list. Detection on
+  file open is excluded by WS-3.
+
+- WS-5 :: *Settings key the workspace layer by id.*
+  =iota.settings.__workspace[id]= replaces the flat table.
+  =set(name, value, { scope = "workspace", workspace = <handle> })=
+  writes one workspace; =workspace= absent means the default
+  workspace, so every existing call keeps its meaning. =get(name, {
+  buffer })= resolves the layer through =iota.workspace.of(buffer)=;
+  =get(name, { workspace })= serves callers without a buffer; neither
+  present skips the layer. The =setting-changed= payload gains
+  =workspace=. =set-option= stays buffer-local; a
+  =set-workspace-option <name> <value>= command writes at the
+  workspace scope with =ctx.workspace=. Memoization stays deferred (S-7): the layer is
+  one more table index.
+
+  /Rationale:/ S-4's literal text. Defaulting an absent workspace to
+  the default workspace rather than raising keeps the phase additive
+  for =init.lua=.
+
+- WS-6 :: *A neutral command family over the results session:*
+  =workspace-open [dir]= (detect, create or switch, restore that
+  workspace's session, show its most recent buffer or a scratch),
+  =workspace-list= (rows of name, root, buffer count; =<cr>= shows
+  that workspace's most recent buffer), =workspace-close [name]=
+  (refuses with a count when any of its buffers is modified;
+  =workspace-close!= kills them), =describe-workspace= (name and root
+  in the status line). Packages alias later if they want; nothing is
+  bound by default.
+
+  /Rationale:/ The buffer list (item 79) is the template: Lua only,
+  no wire change, discoverable through the command browser.
+
+- WS-7 :: *Workspace-local modes and keybindings are =when=
+  predicates over =ctx.workspace= and workspace-scoped settings;
+  nothing from a project directory is executed.* A =.iota/init.lua=
+  in a repository is demand-gated and needs a design first: a trust
+  store keyed by canonical root, a prompt on first sight, and an
+  answer for a root that changes hands.
+
+  /Rationale:/ Neovim's =exrc= grew a trust database years after
+  shipping and Zed opens every new worktree in Restricted Mode — both
+  are the same lesson, that code running because a directory was
+  opened is a vulnerability class. Settings and predicates cover the
+  per-project needs the packages have today without it.
+
+** Sessions
+- WS-8 :: *One session per workspace root, in the state directory.*
+  =<state>/sessions/<name>-<key>.lua= where =name= is the root's last
+  component and =key= is =iota.paths.key(root)=, sixteen hex digits of
+  FNV-1a 64 over the canonical root. The file records the root; the
+  name is for humans listing the directory. One layout per session,
+  last writer wins across clients; positions, buffers and history
+  merge from the in-process store, which is authoritative while a
+  server runs.
+
+  /Rationale:/ Per-root keying is where Zed and VS Code converged and
+  it matches the settings scope; a global last-state file cannot
+  describe two projects and named sessions are a command away once
+  the file exists. Two clients on one server share buffers and
+  positions by construction; the layout is the only per-client state,
+  and a TUI and a GUI disagreeing about splits is not worth a
+  per-client-name file in this phase. =std::hash= is randomized per
+  process, so the key needs its own stable hash; FNV is ten lines.
+
+- WS-9 :: *The file is a Lua table literal, version-tagged, loaded
+  with an empty environment.* =iota.serialize(value)= emits =return
+  { ... }= with sorted keys over =nil=, booleans, numbers, strings and
+  acyclic tables, raising on anything else; =iota.deserialize(text)=
+  is =load(text, "=session", "t", {})= — a text-only chunk with no
+  globals, so a data file can construct tables and nothing more. An
+  unreadable, malformed or newer-=version= file is reported once and
+  left in place, never deleted.
+
+  /Rationale:/ Decision 13: configuration is Lua; a second data
+  language would need a codec the tree does not have. A Lua literal
+  is diffable and readable in the editor itself.
+
+- WS-10 :: *Content: the layout with per-window cursors, the
+  workspace's buffers, positions for closed files, and the history
+  rings.* =iota.window.save(ctx, { cursors = true })= adds a
+  =cursors= array (anchor, head, kind, primary) to each leaf and
+  =restore= applies it, clamped to the buffer's length; the plain call
+  is unchanged (W1-4 stays pinned). =buffers= lists every pathed
+  buffer of the workspace in editor order, shown or not, each with
+  its cursors; =positions= is an array of ={ path, cursors, at }= for files
+  that were open earlier, most recent first, capped at 500; =history= carries
+  the =command= and =search= rings. Restored views get carets only:
+  no scroll setter is added, and the follow-caret clamp places the
+  viewport. Not saved: scroll, the jump list, registers, named marks,
+  window-local state beyond the state name.
+
+  /Rationale:/ Unshown buffers are reachable through the buffer list
+  and were open for a reason; vim's session restores the buffer list
+  and VS Code restores every tab. =positions= is save-place, the
+  feature every editor grew separately; here it is the same store the
+  live navigation contract uses (WS-11). Scroll would need a Lua
+  setter the view deliberately lacks (=docs/tui.org= G1-1: scroll
+  intent flows through motions), and a caret in view is what a
+  reopened file needs.
+
+- WS-11 :: *Detached-view snapshots are taken when a view leaves a
+  window, in Lua, and before the server closes a view, in Rust; the
+  grace-period GC is retired.* =runtime/core/window.lua='s =last_pos=
+  (one mark at the primary head, keyed by buffer) becomes the position
+  store: full cursor sets kept as marks while the buffer lives, so
+  edits from other views remap them, and serialized as offsets by the
+  session. Every place a leaf stops showing a view (=swap_leaf=,
+  =kill=, =restore=, a split close) records; every place a window
+  starts showing a buffer restores — live marks first, else the
+  session's =positions[path]=. For the closes only the server sees
+  (the G3-4 visibility diff, a detaching client), =apply_layout= and
+  =remove_session= capture ={ path, cursors }= before
+  =Editor::close_view= and =notify_view_closed= carries it as
+  =snapshot= on the payload; the session module's =view-closed=
+  handler stores it. =DESIGN.org= §3.2's grace period is closed as
+  superseded in =docs/divergences.org= D5.
+
+  /Rationale:/ The grace period existed to keep a cursor alive for a
+  client that comes back; a stored snapshot keeps it without a live
+  view, and a live view held past its window is exactly the leak G3-4
+  was written to prevent. Today the hook fires after the view is gone
+  (=crates/iota-server/lib.rs= =apply_layout=), so the capture has to
+  move before the close; it is a few lines in the two close paths.
+  Handlers of hooks fired from Rust run outside any coroutine and
+  must not yield — the store records, and the file write happens on
+  the tick (WS-13).
+
+- WS-12 :: *Restore is a command the client runs after the handshake,
+  before its file argument; gather async, apply sync.*
+  =run_client= executes =session-restore= then =edit <file>= (the
+  existing =-f= precedent, so no startup hook is needed). The command
+  is a no-op when =session.restore= is ="never"=, when the client
+  attached with =--mirror=, or when the workspace already has a pathed
+  buffer (a live daemon, a second client). Otherwise it reads the
+  file (one yield), prompts if the setting is ="prompt"=, opens every
+  listed path in sequence (one yield each; missing files are dropped
+  and counted), then applies the layout with =iota.window.restore=
+  synchronously — every leaf resolves, so the unresolved list is
+  empty by construction — refills the history rings, and runs
+  recovery (WS-22). =session.restore= is ="auto"= | ="prompt"= |
+  ="never"=, default ="auto"=.
+
+  /Rationale:/ DESIGN §4.2's idiom at session scale: a =C-g= during
+  the gather leaves a scratch view and an untouched session file, not
+  a half-built tree. Sequential loads are milliseconds each and keep
+  the command one coroutine; a fan-out through =iota.command.spawn=
+  would be dropped by the same =C-g= sweep mid-flight. The Hello
+  scratch view stays alive as the session primary (P4-16), unshown,
+  exactly as it does after any layout change today.
+
+- WS-13 :: *Save on quit, shutdown, workspace close, the journal
+  tick, and on demand.* =iota.quit= and =iota.shutdown= become Lua
+  wrappers in core over the Rust primitives that first run a
+  =before-quit= hook ={ client, kind }=; the session module's handler
+  saves (it yields for the write, which is legal there — the hook
+  fires inside the quitting command's coroutine — and the quit effect
+  is pushed after). =workspace-close= saves before killing. The
+  journal tick (WS-20) spawns a save through =iota.command.spawn=
+  when the session is dirty — any layout emit, buffer open or close,
+  position record or history push sets the flag — using the layout of
+  the most recently laid-out client. =session-save= is the explicit
+  form. A save whose write is still in flight is skipped, not queued
+  (AL2-3's one writer per path); the next tick retries.
+
+  /Rationale:/ Quit-time only would lose the session on a crash,
+  which is the case the phase exists for; writing on every change
+  would turn typing into disk traffic. The tick already runs when
+  something changed and idled.
+
+- WS-14 :: *A state directory beside the config directory, resolved
+  in Rust, handed to Lua.* =resolve_state_dir($IOTA_STATE,
+  $XDG_STATE_HOME, $HOME)= is pure like =resolve_config_dir=:
+  =$IOTA_STATE= | =$XDG_STATE_HOME/iota= | =$HOME/.local/state/iota= |
+  =None=. The binary installs =iota.paths = { config, state }=; a
+  =nil= state disables sessions and journals with one startup message.
+  Directories are created on first write. Tests and smokes set
+  =IOTA_STATE= to a scratch directory.
+
+  /Rationale:/ XDG's state directory is the documented home for
+  "history and current state"; the config resolver's shape, tests and
+  Windows caveats carry over. Lua gaining its config path closes a
+  gap the session researcher hit: nothing in Lua can find =init.lua=
+  today.
+
+- WS-15 :: *Generic file IO for Lua as three staged jobs.*
+  =iota.fs.read(path) -> text | nil, err=, =iota.fs.write(path, text)
+  -> true | nil, err=, =iota.fs.remove(path) -> true | nil, err=, all
+  =[yields]= through the =io= effect with new =Staged= variants; the
+  write creates parents and goes through =write_atomic(path, bytes,
+  Expected::Any)=, registers in =writes_in_flight= so AL2-5's shutdown
+  drain waits for it, and the =C-g= sweep clears its entry like every
+  other staged job. Text crosses into Lua, an explicit exception to
+  AL2-1 capped at 4 MiB: a session file is kilobytes, and a read past
+  the cap is an error, not a truncation.
+
+  /Rationale:/ The buffer-bound Read and Write jobs cannot carry a
+  file that is not a buffer. The cap keeps the exception honest — the
+  primitive is for state files, not for editing.
+
+** External change
+- WS-16 :: *The watcher is a =notify= subsystem on the AL1-1 pattern,
+  watching the parent directories of open files.* =crates/iota-lua/
+  watch.rs=: =install(lua, scheduler)=, =set_waker=, =drain=, the same
+  shape as =lsp=. A =RecommendedWatcher= runs on its own OS thread (the
+  accept-thread precedent); each open pathed buffer holds a refcount
+  on a non-recursive watch of its parent directory, taken by
+  =apply_load=, re-pointed by =set_file_path= on a path change,
+  released by buffer close. Events are coalesced per path under a =parking_lot= mutex;
+  the first event arms one =scheduler.spawn(sleep(150 ms))= job (the
+  L-4 debounce template) that stats every coalesced path off the main
+  thread and rings the doorbell. =drain= on the main thread compares
+  each ={ path, identity }= with the buffer's =disk_identity=: equal
+  is dropped (our own save, or a touch); a path with our write in
+  flight is re-armed; a mismatch or a missing file fires the
+  =file-changed= hook ={ buffer, path, kind = "modified" | "removed",
+  identity }= once per identity. =workspace/didChangeWatchedFiles=
+  stays deferred (L-12): the watcher covers open files, not trees.
+
+  /Rationale:/ Directory watches, because atomic-rename writers
+  replace the inode and a watch on the file itself follows the old
+  one — the undetected-replacement bug open in Zed's tracker. Not
+  recursive roots, because inotify limits and =target/= churn are
+  real and nothing in this phase consumes tree events. The identity
+  compare is the self-trigger guard AL2-3 makes possible: a
+  successful =commit_save= records the landed identity before the
+  watcher's debounce expires, and the in-flight check covers the
+  window where it has not. A plain thread is allowed where a thread
+  sleep is not (=clippy.toml=); cancellation is a stop flag plus
+  dropping the watcher, since a blocking OS thread has no await point
+  to observe a token at.
+
+- WS-17 :: *Policy: a clean buffer reloads in place with its carets
+  kept; a dirty buffer is flagged and the save prompt handles the
+  conflict; a removed file is a message.* =runtime/core/recovery.lua=
+  registers the default =file-changed= handler: with =file.autoread=
+  (default =true=) a clean buffer reloads through =iota.buffer.reload=
+  — every view's cursors snapshotted, =apply_load=, offsets clamped
+  and restored, =buffer-open= re-fired so the LSP re-syncs and modes
+  re-detect — and reports "reloaded <name> (changed on disk)". A
+  modified buffer keeps its text; =buffer:disk_state()= becomes
+  ="changed"= and the message names =reload=; the F1-5 prompt at save
+  time is the conflict UI. ="removed"= is a message and a flag;
+  saving recreates the file (F1-3). A later identity that matches the
+  buffer's again clears the flag. The =reload= command prompts
+  "discard unsaved changes to <name>? (y/n)" on a modified buffer;
+  =reload!= and vim's =:e!= skip the prompt; both paths keep carets.
+  Users replace the policy by removing the =recovery.autoread=
+  handler.
+
+  /Rationale:/ Every mature editor agrees on the matrix — auto-revert
+  in Emacs, Kakoune's =autoreload=, VS Code and Zed — and vim's
+  off-by-default =autoread= is what its users turn on first. Never
+  reloading a dirty buffer is the universal rule and the one the
+  two-domain model needs: background work must not replace text the
+  interactive path is editing. Today's reload puts the caret at
+  offset 0 and discards silently; both change here.
+
+- WS-18 :: *Watcher segments deliver their effects to every session
+  showing the buffer; the policy never prompts.* The drain runs the
+  hook as one segment per affected buffer; its =Status= and =Message=
+  effects go to each session with a window on that buffer (the
+  =render_buffer_windows= scan), and the reload renders through the
+  ordinary buffer-window path. An ownerless segment cannot raise a
+  prompt today (=relay_client_requests= resolves it =nil=), which is
+  why WS-17 is prompt-free; that gap is recorded, not widened, and no
+  wire change is made.
+
+  /Rationale:/ AL1-5's single-owner attribution is right for commands
+  and wrong for a fact about a buffer; the observer scan already
+  exists for renders. A broadcast =ServerRequest= would be the first
+  post-freeze wire change and nothing here needs it.
+
+** Crash recovery
+- WS-19 :: *The journal is a content snapshot per modified buffer, in
+  the state directory.* =<state>/journal/<key>.journal= with =key= the
+  path's =iota.paths.key=, one header line — =iota-journal=, format
+  version, encoding, lossy flag, the recorded disk identity, the path
+  — then the bytes. Modified scratch buffers with text are journaled
+  too, keyed by the workspace root and a counter; the session's
+  =scratch= list records the ids in use so a new process allocates
+  above them, and they come back as scratch buffers. The undo tree is not journaled.
+
+  /Rationale:/ =Edit= and =UndoTree= have no serialization and
+  =UndoCursors= holds view ids that die with the process; a
+  snapshot is what Emacs auto-save and VS Code hot exit write, and
+  what the Helix issue history shows users losing without. Scratch
+  journals are VS Code's untitled backups; the content is the point.
+
+- WS-20 :: *Cadence: idle-driven with a maximum interval, on a Rust
+  timer.* =crates/iota-lua/journal.rs=: after each segment a scan
+  (the L-4 =note_edits= shape) marks buffers whose version moved past
+  their journaled version and arms one timer at =min(last edit + 3 s,
+  first unjournaled edit + 30 s)=; the drain snapshots each dirty
+  buffer under one borrow (=snapshot_store=, version, encoding, lossy,
+  identity) and spawns =write_journal= — temp file, rename, fsync of
+  the file, no parent fsync and no mode copy — registered in
+  =writes_in_flight= under the journal path so shutdown waits for it.
+  Buffers over =journal.max_bytes= (16 MiB) are not journaled, once
+  reported. A =recovery.journal= boolean setting turns the tick off.
+
+  /Rationale:/ Emacs writes after 30 s idle or 300 characters, vim
+  after 4 s or 200 keystrokes; three seconds idle with a thirty-second
+  ceiling under continuous typing is inside both and costs nothing
+  while nothing is modified. The keystroke path pays one version
+  compare per open buffer, the same scan the LSP already runs. The
+  journal write skips AL2-8's directory fsync because a journal that
+  loses the last few seconds on power loss is still a journal.
+
+- WS-21 :: *Cleanup on clean, on close, and at a clean quit; a
+  modified buffer at quit keeps its journal — hot exit.* The journal
+  is removed when the buffer becomes clean at its path
+  (=commit_save= with a matching version, =apply_load=), on
+  =kill-buffer= even when forced, and by the quit-time save for every
+  clean buffer. Quitting with modified buffers is allowed and reports
+  "N unsaved buffers kept for recovery"; the next =session-restore=
+  offers them (WS-22). No modified-buffer quit guard is added in
+  core; vim's =:q= refusal is package policy for a later slice.
+
+  /Rationale:/ VS Code's hot exit is the recovery model that never
+  loses text and never nags; the journal makes it free. A guard on a
+  buffer that would be recovered anyway protects nothing. Swap-file
+  litter is the failure mode to design against, so every transition
+  to clean deletes.
+
+- WS-22 :: *Recovery is offered, never forced; declining keeps the
+  journal.* On =session-restore=, after the gather, a journal whose
+  text equals the freshly loaded buffer is deleted silently; the rest prompt
+  once, "Recover unsaved changes in N buffers? (y/n)". On an
+  interactive =edit= of a path with a journal the prompt is per file
+  and names the journal's time. =y= replaces the content as one undo
+  node with =modified = true=, the lossy flag from the header, and
+  =disk_identity= set to the file as it is now — so the next save
+  goes through F1's check against today's disk, and =undo= returns to
+  the disk text. =n= keeps the journal and stops asking for this
+  process; =recover-list= shows journals, =recover-discard [path]=
+  deletes one.
+
+  /Rationale:/ A wrong =n= that deleted would lose the text; a wrong
+  =y= is one undo. Silent restore (VS Code) is rejected because a
+  stale journal replacing a file edited elsewhere is the surprise F1
+  exists to prevent, and vim's six-way prompt is more than a line
+  prompt should carry. Byte equality, not identity equality, decides
+  "nothing to recover": a journal written after the last save records
+  the same identity and different text.
+
+** Workspace-edit preview
+- WS-23 :: *The touched-file list gates the apply with one
+  confirmation.* Between =iota.lsp.rename=/=code_actions= and
+  =apply_edit=, the command fills the results session with one row per
+  file — path, edit count, =open= or =load= — and asks "Apply N edits
+  in M files? (y/n)"; =y= calls =apply_edit=, anything else calls
+  =__discard_edit=. After the apply the rows are rewritten with the
+  outcome (=saved=, =kept: <reason>=) and =<cr>= opens the file.
+  =lsp.confirm_edits= is ="multi"= | ="always"= | ="never"=, default
+  ="multi"=: prompt when more than one file or any unopened file is
+  touched. The batch saves still never prompt per file (F1-5); a
+  version guard tripped during the human-paced confirm reports
+  "stale, rerun" as an ordinary outcome (L-9). A diff preview waits
+  for a diff engine and demand.
+
+  /Rationale:/ =stage_edit_summary= already returns the list before
+  anything is touched and the results session's =on_select= is
+  proven by the buffer list, so the gate is Lua composition. A
+  single-file rename in the buffer you are in is one undo away and
+  should not ask.
+
+* 3. Workspaces
+** 3.1 Core
+=crates/iota-core/workspace.rs=: =Workspace { root: Utf8PathBuf, name:
+String, buffers }=, =Workspace::new(root)=, =name()=/=set_name()=.
+=crates/iota-core/editor.rs=: =buffer_workspace: HashMap<BufferId,
+WorkspaceId>=; =create_buffer_in(ws, buffer)=, =move_buffer(buffer,
+ws)=, =workspace_of(buffer) -> Option<WorkspaceId>=,
+=close_workspace(id) -> Result<()>= (=Error::DefaultWorkspace=,
+=Error::WorkspaceNotEmpty=). =create_buffer= and =close_buffer= keep
+their signatures and maintain the index. =Server::new= roots the
+default workspace at =detect(cwd) or cwd= instead of the bare cwd.
+The two-workspace test loses its =#[ignore]=.
+
+** 3.2 Lua surface
+#+begin_src lua
+iota.workspace.current()            -- the default workspace (unchanged)
+iota.workspace.list()               -- handles in creation order
+iota.workspace.of(buffer)           -- the handle a buffer belongs to
+iota.workspace.open(root)           -- create or find (canonical root)
+iota.workspace.detect(path)         -- nearest marker ancestor or nil
+iota.workspace.place(buffer, path?) -- WS-3 placement
+ws:id() ws:name() ws:root() ws:set_root() ws:buffers() ws:close()
+ws:search_async(spec)               -- unchanged
+iota.create_buffer(text?, { workspace = ws })
+ctx.workspace                       -- the buffer's workspace
+iota.settings.set(name, v, { scope = "workspace", workspace = ws })
+iota.settings.get(name, { buffer } | { workspace })
+#+end_src
+Settings defined by the phase: =workspace.markers= (string list).
+
+** 3.3 Commands
+=workspace-open [dir]=, =workspace-list=, =workspace-close[!] [name]=,
+=describe-workspace=, =set-workspace-option <name> <value>=. Rows in =workspace-list=: =<n> <name> <root>
+(<buffers> buffers)=.
+
+* 4. Sessions
+** 4.1 File
+#+begin_src lua
+return {
+  version = 1,
+  root = "/home/x/proj",
+  saved = 1790000000,
+  layout = { dir = "h", weights = { 1, 1 }, children = {
+    { path = "/home/x/proj/src/lib.rs", focused = true,
+      cursors = { { anchor = 120, head = 120, kind = "char", primary = true } } },
+    { path = "/home/x/proj/README.org" } } },
+  buffers = { { path = "/home/x/proj/src/lib.rs", cursors = { ... } }, ... },
+  positions = { { path = "/home/x/proj/Cargo.toml", cursors = { ... }, at = 1789999000 }, ... },
+  history = { command = { "w", "e src/main.rs" }, search = { "fn " } },
+  scratch = { 3, 7 },
+}
+#+end_src
+=layout= is =iota.window.save(ctx, { cursors = true })= verbatim, so
+the W1-4 shape stays the interface. Paths are absolute and canonical;
+a moved project reads as a session whose files are missing, which
+restore reports and skips (the vim =sessionoptions= portability trap
+is accepted, not solved).
+
+** 4.2 Lua surface
+#+begin_src lua
+iota.paths.config, iota.paths.state       -- strings or nil
+iota.paths.key(text)                      -- FNV-1a 64, hex
+iota.serialize(value) / iota.deserialize(text)
+iota.fs.read(path) / iota.fs.write(path, text) / iota.fs.remove(path)   -- [yields]
+iota.session.file(ws)                     -- the path
+iota.session.save(ctx | nil)              -- [yields]; nil = last laid-out client
+iota.session.restore(ctx)                 -- [yields]; the command's body
+iota.session.positions.record(view) / lookup(path)
+iota.window.save(ctx, { cursors = true })
+iota.hook: "before-quit" { client, kind = "quit" | "shutdown" }
+iota.hook: "view-closed" gains payload.snapshot = { path, cursors } | nil
+#+end_src
+Settings: =session.restore= (="auto"= | ="prompt"= | ="never"=).
+Commands: =session-save=, =session-restore=.
+
+** 4.3 Startup and shutdown
+=main.rs= =run_client=: =session-restore=, then =edit <file>=, then the
+UI. Daemon: the first client to connect restores; later clients find
+buffers and skip. =--mirror=: skip. Shutdown: =before-quit= runs in
+the quitting command's coroutine, the save yields, the effect is
+pushed, and AL2-5's drain waits for the write.
+
+* 5. External change
+** 5.1 Rust
+=crates/iota-lua/watch.rs=: =install(lua, scheduler)=, =set_waker=,
+=watch(lua, path)= / =unwatch(lua, path)= (refcounted per parent
+directory), =drain(lua) -> Vec<BufferId>=. =Buffer= gains
+=disk_state() -> DiskState { InSync, Changed, Removed }= and
+=set_disk_state=, beside =disk_identity= (the same class of metadata,
+F1-1). =notify= joins the workspace dependencies at the version
+current in September 2026.
+
+** 5.2 Lua surface
+#+begin_src lua
+iota.hook: "file-changed" { buffer, path, kind = "modified" | "removed", identity }
+iota.buffer.reload(ctx, buf, opts?)      -- [yields]; carets kept; opts.force
+buffer:disk_state()                      -- "in_sync" | "changed" | "removed"
+#+end_src
+Settings: =file.autoread= (boolean, default =true=). Commands:
+=reload [path]= now prompts on a modified buffer; =reload!= does not.
+
+* 6. Crash recovery
+** 6.1 Rust
+=crates/iota-lua/journal.rs=: =install(lua, scheduler)=, =set_waker=,
+=note_edits(lua)= (per segment), =drain(lua)=, =clear(lua)= (the sweep
+leg, for a pending journal write), =discard(lua, buffer)= (the
+cleanup). =iota_core::io::write_journal(path, bytes) -> Result<()>=
+and =read_journal(path) -> Result<Journal { path, encoding, lossy,
+identity, text }>=. Constants: idle 3 s, ceiling 30 s, cap 16 MiB.
+
+** 6.2 Lua surface
+#+begin_src lua
+iota.recovery.journals(ws)               -- [yields]; { { path, at, size } }
+iota.recovery.recover(ctx, buf, journal) -- [yields]; one undo node, modified
+iota.recovery.discard(path)              -- [yields]
+#+end_src
+Settings: =recovery.journal= (boolean, default =true=). Commands:
+=recover-list=, =recover-discard [path]=.
+
+* 7. Workspace-edit preview
+Lua only: =runtime/core/lsp.lua='s =lsp-rename= and =lsp-code-action=
+gain the confirm step; a =confirm_edit(ctx, summary)= helper fills the
+results session and prompts; =__discard_edit= on decline. Row grammar:
+=<path>  <n> edit(s)  open|load=, rewritten after apply to =<path>
+saved= or =<path>  kept: <reason>=; =on_select= opens the row's file.
+Setting: =lsp.confirm_edits=.
+
+* 8. Degenerate cases
+- *No state directory* (=iota.paths.state= nil): sessions, journals and
+  recovery are off; one message at startup; everything else works.
+- *State directory unwritable*: the first write reports; the session
+  module stops retrying for this process.
+- *Two servers on one workspace*: last session writer wins; journals
+  for a shared path overwrite each other, so recovery after one
+  crashes shows the other's latest snapshot. Accepted; a lock file is
+  the vim answer and a later slice if it bites.
+- *A session whose files moved*: missing paths are dropped with a
+  count; the layout collapses to what resolved; the file is rewritten
+  on the next save.
+- *A path with a newline or tab*: not journaled (the header is one
+  line); logged once.
+- *A buffer over the journal cap*: not journaled; reported once per
+  buffer.
+- *Network filesystems*: =notify= may deliver nothing; F1's save-time
+  check remains the backstop, and =reload= is manual.
+- *Windows*: =FileIdentity= has no inode there (mtime and length);
+  parent-directory watches work; rename semantics match AL2-8's.
+- *=C-g= during restore*: the gather stops; nothing is applied; the
+  session file is untouched.
+- *A journal for a file that no longer exists*: offered as "removed
+  on disk"; =y= creates the buffer at that path, modified; save
+  recreates the file.
+- *Lossy-loaded buffers*: the journal carries the flag; a recovered
+  buffer is still refused a save until acknowledged
+  (=Error::LossyLoadNotAcknowledged=).
+- *A workspace closed while a client shows its buffers*: =kill= gives
+  every window a fallback (item 79), so no window shows a dead view.
+- *The same path opened from two workspaces*: the existing buffer is
+  shown; it stays in the workspace it joined first.
+- *Hot exit with a lossy buffer or a pathless buffer*: journaled like
+  any other; a scratch comes back as a scratch.
+
+* 9. Slice plan [/]
+** TODO PS-1 — foundations: state dir, =iota.fs=, serializer
+=resolve_state_dir= and =iota.paths= (WS-14); the three =iota.fs= jobs
+(WS-15); =iota.serialize=/=deserialize= (WS-9); =iota.paths.key=.
+Tests: resolver precedence, FNV vectors, a round trip through a temp
+directory, the cap, a write while a same-path write is in flight,
+the sweep clearing a pending read, empty-env load rejecting a call.
+Smoke: =:cmd= a Lua one-liner writing and reading a file under
+=IOTA_STATE=.
+
+** TODO PS-2 — workspaces
+WS-1..WS-7: core index and constructors, the Lua surface, =ctx.workspace=,
+keyed settings, detection, placement, the four commands, the core
+test un-ignored, a Lua two-workspace settings test. Tests: placement
+by longest prefix and loose files; =close_workspace= refusals;
+=set-option= at workspace scope; LSP root fallback still the workspace
+root; =workspace-list= rows; the =setting-changed= payload.
+Smoke: launch in a subdirectory of a git repo, =describe-workspace=
+shows the repo root, =workspace-open= a second directory, list, switch.
+
+** TODO PS-3 — sessions
+WS-8, WS-10..WS-13: the position store folding =last_pos=, the
+view-closed snapshot in both server close paths, =iota.window.save=
+with cursors, the session module, =before-quit=, the tick hook into
+PS-5's timer (until then, save on quit only), =run_client= ordering,
+=session.restore=. Tests: a save/restore round trip over a temp state
+dir with two windows and multi-cursor sets; a missing file; a live
+daemon skipping; =--mirror= skipping; the snapshot payload on a
+detach; positions restored on a buffer switch and on reopen; the
+history rings; a =C-g= mid-gather leaving the file untouched.
+Smoke: debug client — open two files, split, quit; restart; the split
+and carets are back (assert through =:cmd= status lines, since the
+debug client prints no layout).
+
+** TODO PS-4 — watcher and reload policy
+WS-16..WS-18: =notify=, =watch.rs=, =disk_state=, the hook, the
+policy module, =iota.buffer.reload=, the =reload= prompt, observer
+attribution. Tests: an external write to a clean buffer reloads with
+carets kept and both views' cursors clamped; a dirty buffer is
+flagged and the save prompts; our own save never fires; a
+temp-and-rename replacement is seen; removal; the flag clears; the
+=reload= prompt; two sessions both receive the message.
+Smoke: =iota --debug= on a file, =cp= over it from another shell, the
+next refresh shows the new text and the message.
+
+** TODO PS-5 — journal and recovery
+WS-19..WS-22: =journal.rs=, =write_journal=/=read_journal=, the tick
+and the session hook from PS-3, cleanup on every clean transition,
+scratch journals, the restore-time and edit-time prompts,
+=recover-list=/=recover-discard=, hot exit. Tests: a timer with
+shortened constants writes after idle and at the ceiling; clean
+transitions delete; the cap; equality deletes silently; =y= restores
+modified with today's identity and undo returns disk text; =n= keeps
+and stops asking; lossy carried; a scratch comes back; shutdown waits
+for a journal write.
+Smoke: type into a file, =kill -9= the server after four seconds,
+restart, accept recovery, see the text.
+
+** TODO PS-6 — workspace-edit preview
+WS-23: the confirm helper, the two commands, the setting, the row
+rewrite. Tests: =multi= prompts on two files and not on one open file;
+=y= applies and rewrites rows; =n= discards and the staged edit is
+gone; a stale version after confirm reports and discards; =<cr>=
+opens the row's file.
+Smoke: a rename across two files under a scripted LSP fixture.
+
+** TODO PS-7 — closing reconcile
+The plan item DONE, =docs/divergences.org= D5 (grace period closed as
+superseded, the ignored test ticked), =DESIGN.org= §3.2's lifecycle
+sentence, =docs/tui.org= W-1's open list, =docs/async-loop.org= §8.5's
+"Phase 11" pointers, =docs/lsp.org= L-12, =docs/search.org= §10 on
+history, CHANGELOG (=** Workspaces and sessions (Phase 11)= plus the
+Breaking entry for =reload=), KNOWN-ISSUES (no scroll restore, the
+journal cap, last-writer sessions), ARCHITECTURE's status line and
+doc map, README's feature table.
+
+** Dependencies
+PS-1 first. PS-2 and PS-3 after it, in that order (a session is keyed
+by a workspace root and its =buffers= list is the workspace's). PS-4
+and PS-5 after PS-3, either order, though PS-5's tick is what makes
+PS-3's mid-session saves real. PS-6 is independent of everything but
+PS-1 and can land any time after it. PS-7 last.
+
+* 10. Tests beyond the slice table
+- A property test: any sequence of opens, moves and closes keeps
+  =buffer_workspace= and each =Workspace::buffers= mutually consistent.
+- =iota.serialize= round-trips every value it accepts and raises on
+  every value it rejects (userdata, functions, cycles, NaN).
+- The three-package parity table gains rows for =reload= on a modified
+  buffer (prompt answered =n= keeps the text) and for a rename that
+  prompts and is declined.
+- A boundary test that the watcher and journal threads never call
+  into Lua: their modules take =&Lua= only in =install=, =set_waker=
+  and =drain=.
+- The golden-message corpus is unchanged by the phase; a test asserts
+  =PROTOCOL_VERSION= is still =(2, 1)= at PS-7.
+
+* 11. Done criteria [/]
+- [ ] PS-1..PS-7 landed, each with its live smoke.
+- [ ] =two_workspaces_isolate_buffer_membership= runs un-ignored, and
+  a Lua test resolves one setting to two values in two workspaces.
+- [ ] A full restart round trip under =IOTA_STATE= restores a split
+  layout with multi-cursor sets and offers a journal after a =kill -9=.
+- [ ] No wire change: the golden corpus and =PROTOCOL_VERSION= are
+  untouched.
+- [ ] CHANGELOG carries the Phase 11 section and the =reload= Breaking
+  entry; KNOWN-ISSUES lists the accepted limitations.
+- [ ] Keystroke budget re-measured with the journal tick and the
+  watcher armed on a 200 KB buffer: within the G5-4 budget.
+- [ ] CI green on Linux, macOS and Windows on the closing push.
+
+* 12. As-built notes
+/(Filled per slice.)/

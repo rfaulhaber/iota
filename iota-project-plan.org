@@ -2027,6 +2027,33 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     CHANGELOG's Phase 10 header and ARCHITECTURE's status read beta; §12
     stands at 8/8 — BETA.
 
+81. [ ] (opened 2026-09-28): *Workspaces and sessions* (Phase 11) — design
+    opened as =docs/workspaces_sessions.org= (decisions WS-1..WS-23,
+    slices PS-1..PS-7). One doc for the phase's four families:
+    workspaces (exclusive per-buffer membership in core with a reverse
+    index, the active workspace resolved from the buffer, placement by
+    longest root prefix with loose files, VCS-marker detection at
+    startup and on =workspace-open= only, settings keyed by workspace
+    id, a neutral command family, no project-local Lua), sessions (one
+    Lua-literal file per workspace root under a new XDG state
+    directory, layout with per-window cursors plus buffers, positions
+    and history rings; snapshot-on-close replaces DESIGN §3.2's
+    grace-period GC; restore as a client-run command before the file
+    argument; save on quit, shutdown, workspace close and the journal
+    tick), external change (a =notify= watcher on the parent
+    directories of open files as a fifth AL1-1 wake source, identity-
+    gated so our own saves never fire, auto-reload of clean buffers with
+    carets kept, a flag on dirty ones, =reload= prompting on a modified
+    buffer, watcher effects delivered to every observer of the buffer),
+    crash recovery (a content-snapshot journal on an idle-driven Rust
+    timer with a ceiling, cleanup on every clean transition, hot exit,
+    recovery offered and never forced), and the workspace-edit preview
+    (the staged touched-file list gating the apply behind one
+    confirmation). No wire change. Grounded by seven researchers
+    (six on the tree, one on Neovim/Emacs/Helix/Kakoune/Zed/VS Code)
+    and one independent verification pass over the doc.
+    *Progress:* —
+
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:
 :EFFORT: 4 weeks (HARD timebox)
@@ -2613,6 +2640,8 @@ external change — since all three own the same on-disk state:
   list on the results buffer is cheap and is the deliverable; a diff
   preview needs a diff engine core does not have, so it waits for
   demand.
+/(Design opened 2026-09-28 as =docs/workspaces_sessions.org= —
+decisions WS-1..WS-23, slices PS-1..PS-7; plan item 81.)/
 
 ** TODO Phase 12: Documentation and Polish (2-3 months)
 Guides (getting started, configuration, mode authoring, both keybinding
