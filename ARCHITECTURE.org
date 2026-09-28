@@ -57,7 +57,7 @@ test failure. The freeze is a discipline, not a promise that nothing
 moves — the wire is at version 2.1, having taken one breaking major
 bump and one additive minor bump since the freeze, each deliberate and
 golden-pinned under the beta interoperability waiver. That is a
-separate axis from editor release maturity, which is alpha.
+separate axis from editor release maturity, which is beta.
 
 Client crates never link the core. =iota-client=, =iota-tui=, and
 =iota-debug-client= depend only on =iota-protocol= and =iota-client=,
@@ -133,13 +133,14 @@ is Lua; query execution is Rust. Design: =docs/treesitter.org=.
 | =iota-project-plan.org=             | Phase history and current status, decision ledgers                             |
 
 * Status
-Phases 1–9 are complete: the editor is a daily-drivable terminal
+Phases 1–10 are complete: the editor is a daily-drivable terminal
 editor with syntax highlighting, structural navigation, search, splits,
-the vim/cua packages, LSP (diagnostics, goto/references, hover,
-signature help, rename, code actions, formatting, workspace symbols),
-and completion (buffer-word, path, command, and LSP sources, with a
-fuzzy panel at both the buffer and command-line sites) — all at alpha
-quality. Phase 10 has landed on top: the emacs package, the vim
-package's completion, explainable keys (=describe-key=), a parity
-table run under every package, and a jump list — BETA follows;
-workspaces/sessions come after. =KNOWN-ISSUES.org= lists the gaps shipped knowingly.
+the vim, emacs and cua packages, LSP (diagnostics, goto/references,
+hover, signature help, rename, code actions, formatting, workspace
+symbols), completion (buffer-word, path, command, and LSP sources, with
+a fuzzy panel at both the buffer and command-line sites), explainable
+keys (=describe-key=), a parity table run under every package, a buffer
+switcher and jump list, keyboard macros, save-time conflict detection
+and grapheme-cluster editing units — at beta quality since 2026-09-28.
+Workspaces/sessions (Phase 11) come next. =KNOWN-ISSUES.org= lists the
+gaps shipped knowingly.

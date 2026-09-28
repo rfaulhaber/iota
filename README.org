@@ -11,9 +11,10 @@ client/server from the ground up; the terminal UI is just the first
 client of a frozen protocol.
 
 #+begin_quote
-*Status: alpha.* Daily-drivable for the brave: editing, syntax
-highlighting, structural navigation, search/replace, splits, LSP and
-completion, vim and CUA keymaps. The gaps we ship knowingly are
+*Status: beta.* Daily-drivable: editing, syntax highlighting,
+structural navigation, search/replace, splits, LSP and completion, vim,
+emacs and CUA keymaps, explainable keys, macros, a buffer switcher and
+jump list. The gaps we ship knowingly are
 in [[file:KNOWN-ISSUES.org][=KNOWN-ISSUES.org=]]; everything that breaks a
 config is recorded in [[file:CHANGELOG.org][=CHANGELOG.org=]].
 #+end_quote
@@ -31,7 +32,7 @@ config is recorded in [[file:CHANGELOG.org][=CHANGELOG.org=]].
   format is frozen at 1.0-beta: a golden-message corpus in CI turns any
   accidental drift into a test failure. That's a discipline against
   silent breakage, not a promise that nothing moves — editor maturity
-  and wire compatibility are tracked separately: the editor is alpha,
+  and wire compatibility are tracked separately: the editor is beta,
   the wire protocol is at 2.1, having taken one breaking major bump and
   one additive minor bump under the beta interoperability waiver. Run
   in-process (the default), or as a daemon with attached clients,
@@ -48,7 +49,7 @@ config is recorded in [[file:CHANGELOG.org][=CHANGELOG.org=]].
   primitives are built to express kakoune/helix styles.
 
 * What works today, what doesn't
-Wire protocol: 2.1 (frozen discipline, see CHANGELOG) · Release stage: alpha
+Wire protocol: 2.1 (frozen discipline, see CHANGELOG) · Release stage: beta
 | Editing, multiple cursors, tree undo                 | ✅             |
 | Syntax highlighting + injections, indentation        | ✅             |
 | Incremental search, project search, replace          | ✅             |
@@ -96,8 +97,8 @@ require("vim")  -- modal editing
 iota.keymap.base["C-t"] = { run = "split" }
 #+end_src
 
-Until BETA the Lua API may change between releases; every breaking
-change is listed in the changelog.
+From beta the Lua API changes only deliberately: every breaking change
+is listed in the changelog's /Breaking/ subsection.
 
 * Documentation
 | [[file:ARCHITECTURE.org][=ARCHITECTURE.org=]]             | The shape: client/server, two-domain async, Rust/Lua boundary        |

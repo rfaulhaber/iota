@@ -4,12 +4,16 @@ Notable changes to iota, newest first.
 
 *The stability promise this file backs:* the client/server wire
 protocol is frozen (1.0-beta, enforced by a golden-message corpus in
-CI), but the Lua configuration and extension API are explicitly
-unstable until BETA. Any release that breaks a working =init.lua= or
-extension lists the break in a *Breaking* subsection here — if it
-isn't listed, it shouldn't have broken, and that's a bug.
+CI). The Lua configuration and extension API were explicitly unstable
+until BETA, reached 2026-09-28; from here a break is a deliberate
+exception. Any release that breaks a working =init.lua= or extension
+lists the break in a *Breaking* subsection here — if it isn't listed,
+it shouldn't have broken, and that's a bug.
 
 * [Unreleased]
+Release stage: /beta/ since 2026-09-28 — Phase 10 met the bar in
+=docs/keybinding_packages.org= §12.
+
 Phase 8 (completion) and Phase 9 (LSP) land: a language server client
 and a completion framework, both built on the existing two-domain
 async model and yield-effect vocabulary — a slow server or a slow
@@ -95,7 +99,7 @@ runs one scenario set under vim, emacs and cua.
   either cell lands on the family — and a highlight edge that falls
   inside a cluster no longer splits it into two symbols.
 
-** Keybinding packages (Phase 10, in progress)
+** Keybinding packages (Phase 10)
 - Explainable keys (=docs/keybinding_packages.org= KS-1): =describe-key
   [keys…]= renders how a sequence resolves — every candidate map in
   walk order (the state's, each active mode's by name and category,

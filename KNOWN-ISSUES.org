@@ -1,9 +1,11 @@
-#+TITLE: Known Issues — alpha
+#+TITLE: Known Issues — beta
 
 The alpha checkpoint's scope triage (=iota-project-plan.org=, AC-2,
 2026-07-28) ruled these documented known issues: real gaps an early
 adopter will notice, shipped deliberately rather than blocking the
 release. Each entry names the design section that owns the future fix.
+Re-read at the BETA checkpoint (2026-09-28, =docs/keybinding_packages.org=
+§12): every entry stands.
 
 * TODO Injections highlight — but only highlight
 

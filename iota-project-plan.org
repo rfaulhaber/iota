@@ -1925,7 +1925,7 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
       clients' column math (=iota-tui/width.rs=, =iota-gui/paint.rs=),
       which have one combining-mark test between them today. Distinct
       from the wire column unit I4 pinned — that pin stands.
-80. [ ] (opened 2026-09-10): *Keybinding packages* (Phase 10) — design
+80. [X] (opened 2026-09-10, closed 2026-09-28): *Keybinding packages* (Phase 10) — design
     opened as =docs/keybinding_packages.org= (decisions K-1..K-14,
     slices KS-1..KS-9). One doc for the phase's three feature families:
     explainable keys (F3, the opener — an explain variant of the trie
@@ -2022,8 +2022,10 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     =F3 F4 C-x ( ) e= with the universal argument; twenty-four tests
     plus one in the server (=docs/keybinding_packages.org= §7, §13).
     Item 79's F1 landed 2026-09-24 and F7 2026-09-28
-    (=docs/text-units.org=). Left: the closing commit that flips the
-    README status quote and the KNOWN-ISSUES title to beta.
+    (=docs/text-units.org=). The closing commit landed 2026-09-28:
+    README's status quote and release-stage line, KNOWN-ISSUES's title,
+    CHANGELOG's Phase 10 header and ARCHITECTURE's status read beta; §12
+    stands at 8/8 — BETA.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:
@@ -2548,11 +2550,12 @@ two-domain model stands; no revisit before beta. Gate numbers in
 plan items 63 and 74. The completion source ships with Phase 8 against
 the §12 seam.)/
 
-** TODO Phase 10: Vim and Emacs Keybinding Packages (2-3 months)
+** DONE Phase 10: Vim and Emacs Keybinding Packages (2-3 months)
+CLOSED: [2026-09-28 Mon]
 Both packages built purely on core primitives (scope as v1 plan: vim
 states/operators/motions/text-objects/registers/=:= commands; emacs
 movement/kill-ring/mark/=C-x= prefix). Parity integration tests.
-*Release: BETA.*
+*Release: BETA — reached 2026-09-28 (the bar: =docs/keybinding_packages.org= §12, 8/8).*
 /Pulled in from the 2026-09-08 review's avenues (item 79):/
 - F3 — explainable keys and discovery, as the phase's /opening/
   slices: =describe-key= (an explain variant of =iota.keymap.walk=
@@ -2583,7 +2586,9 @@ movement/kill-ring/mark/=C-x= prefix). Parity integration tests.
   cancellation, the LSP snippet grammar, MC §9's still-speculative
   multi-cursor rule.
 /(Design opened 2026-09-10 as =docs/keybinding_packages.org= —
-decisions K-1..K-14, slices KS-1..KS-9; plan item 80.)/
+decisions K-1..K-14, slices KS-1..KS-9; plan item 80. Closed
+2026-09-28: KS-1..KS-9 and item 79's three now-slices landed, and the
+closing commit flipped the status lines to beta.)/
 
 ** TODO Phase 11: Workspaces and Sessions (1-2 months)
 Workspace management UI over the already-plural settings API; switching;
@@ -2676,7 +2681,8 @@ scheduled; each gets a design pass before code.
 | 6. Tree-sitter           | 2-3 mo           | ~18 mo         | Sequencing only                   |
 | 7. Search                | 1-2 mo           | ~20 mo         | Sequencing only                   |
 | ALPHA                    |                  | ~20 mo nominal | Externally: say "when it's ready" |
-| 8-12 → BETA → 1.0        |                  | ~33 mo nominal | Re-plan at alpha                  |
+| BETA (8-10)              |                  | 2026-09-28     | Reached                           |
+| 11-12 → 1.0              |                  | ~33 mo nominal | Re-plan at beta                   |
 
 Solo-project reality: nominal numbers assume sustained focus with no
 surprises. For any external commitment, multiply by 1.5–2 or, better, commit

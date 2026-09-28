@@ -19,7 +19,7 @@
 | `ARCHITECTURE.org`                   | Public architecture overview — the human-facing distillation of this file's technical content.                 |
 | `CONTRIBUTING.org`                   | Public contributor guide: build, gauntlet, lint policy, boundary rules, how changes land.                      |
 | `KNOWN-ISSUES.org`                   | Shipped known-issue list (the AC-2 dispositions).                                                              |
-| `CHANGELOG.org`                      | Per-release changes; Lua-surface breaks called out explicitly until BETA (AC-6).                               |
+| `CHANGELOG.org`                      | Per-release changes; Lua-surface breaks called out in a Breaking subsection (AC-6; unstable until BETA, reached 2026-09-28). |
 | `docs/multiple-cursor-semantics.org` | Cursors × operators × counts × registers × undo × LSP × **views × clients** + degenerate cases. Drafted 2026-06-30; prerequisite for keymap Slice C. |
 | `docs/reference-extension.md`       | Struck (AC-7, 2026-07-29): repurposed as a real post-alpha surround extension — no standalone design doc.       |
 | `docs/lua-stdlib-design.md`         | Struck (AC-7, 2026-07-29): folded into the Phase 12 Lua API reference. Conventions live in `DESIGN.org` §9.      |

@@ -1,6 +1,6 @@
 #+TITLE: Contributing to iota
 
-iota is in alpha and the design is still moving. What that means for
+iota is in beta and the design is still moving. What that means for
 contributions right now:
 
 - *Bug reports and issues are very welcome* — especially from daily
