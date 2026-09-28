@@ -86,6 +86,33 @@ pub fn resolve_config_dir(
     None
 }
 
+/// Resolve the state directory for the editor's own files — sessions and
+/// journals (`docs/workspaces_sessions.org` WS-14): `$IOTA_STATE` (an explicit
+/// override) wins, else `$XDG_STATE_HOME/iota`, else `$HOME/.local/state/iota`.
+/// Pure like [`resolve_config_dir`]; `None` when nothing is set, which turns
+/// the persistence policies off rather than guessing a location.
+pub fn resolve_state_dir(
+    iota_state: Option<&str>,
+    xdg_state_home: Option<&str>,
+    home: Option<&str>,
+) -> Option<camino::Utf8PathBuf> {
+    if let Some(dir) = iota_state.filter(|s| !s.is_empty()) {
+        return Some(camino::Utf8PathBuf::from(dir));
+    }
+    if let Some(xdg) = xdg_state_home.filter(|s| !s.is_empty()) {
+        return Some(camino::Utf8PathBuf::from(xdg).join("iota"));
+    }
+    if let Some(home) = home.filter(|s| !s.is_empty()) {
+        return Some(
+            camino::Utf8PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("iota"),
+        );
+    }
+    None
+}
+
 /// The editor server: owns the Lua runtime, the dispatcher, and the background
 /// runtime that backs demoted commands.
 pub struct Server {
@@ -153,6 +180,23 @@ impl Server {
             input: InputRouter::new(),
             _background: background,
         })
+    }
+
+    /// Tell Lua where the config and state directories are (`iota.paths`,
+    /// WS-14). The binary calls this once it has resolved them; a server that
+    /// never hears (tests, embeddings) leaves both `nil`, and nothing writes
+    /// state.
+    pub fn set_paths(
+        &self,
+        config: Option<&camino::Utf8Path>,
+        state: Option<&camino::Utf8Path>,
+    ) -> Result<(), ServerError> {
+        iota_lua::paths::set(
+            self.runtime.lua(),
+            config.map(camino::Utf8Path::as_str),
+            state.map(camino::Utf8Path::as_str),
+        )?;
+        Ok(())
     }
 
     /// Run a Lua configuration chunk against this server (e.g. user `init.lua`,
@@ -2959,6 +3003,43 @@ mod tests {
     }
 
     // ── Slice E-4: config loading ─────────────────────────────────────────
+
+    // Phase 11 PS-1 (WS-14): the state directory resolves like the config
+    // directory, with its own override and XDG variable.
+    #[test]
+    fn resolve_state_dir_precedence() {
+        assert_eq!(
+            resolve_state_dir(Some("/explicit"), Some("/xdg"), Some("/home")),
+            Some(camino::Utf8PathBuf::from("/explicit")),
+        );
+        assert_eq!(
+            resolve_state_dir(None, Some("/xdg"), Some("/home")),
+            Some(camino::Utf8PathBuf::from("/xdg/iota")),
+        );
+        assert_eq!(
+            resolve_state_dir(None, None, Some("/home")),
+            Some(camino::Utf8PathBuf::from("/home/.local/state/iota")),
+        );
+        assert_eq!(resolve_state_dir(Some(""), Some(""), None), None);
+        assert_eq!(resolve_state_dir(None, None, None), None);
+    }
+
+    #[test]
+    fn set_paths_reaches_lua() {
+        let server = Server::new().unwrap();
+        server
+            .load_config("assert(iota.paths.state == nil and iota.paths.config == nil)")
+            .unwrap();
+        server
+            .set_paths(
+                Some(camino::Utf8Path::new("/cfg")),
+                Some(camino::Utf8Path::new("/st")),
+            )
+            .unwrap();
+        server
+            .load_config(r#"assert(iota.paths.state == "/st" and iota.paths.config == "/cfg")"#)
+            .unwrap();
+    }
 
     #[test]
     fn resolve_config_dir_precedence() {

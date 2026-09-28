@@ -166,6 +166,25 @@ fn build_server(config_file: Option<Utf8PathBuf>) -> Option<Server> {
             return None;
         }
     };
+    let config_dir = match &config_file {
+        // An explicit file's directory is what `iota.paths.config` reports.
+        Some(file) => file.parent().map(camino::Utf8Path::to_path_buf),
+        None => iota_server::resolve_config_dir(
+            std::env::var("IOTA_CONFIG").ok().as_deref(),
+            std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
+            std::env::var("HOME").ok().as_deref(),
+        ),
+    };
+    // The state directory (sessions, journals — docs/workspaces_sessions.org
+    // WS-14) is handed to Lua before the config runs, so init.lua can read it.
+    let state_dir = iota_server::resolve_state_dir(
+        std::env::var("IOTA_STATE").ok().as_deref(),
+        std::env::var("XDG_STATE_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    );
+    if let Err(err) = server.set_paths(config_dir.as_deref(), state_dir.as_deref()) {
+        log::error!("failed to publish the config and state directories: {err}");
+    }
     let loaded = match &config_file {
         Some(file) => server
             .load_user_config_file(file)
@@ -174,20 +193,13 @@ fn build_server(config_file: Option<Utf8PathBuf>) -> Option<Server> {
                 log::error!("failed to load config from {file}: {err}");
                 false
             }),
-        None => {
-            let config_dir = iota_server::resolve_config_dir(
-                std::env::var("IOTA_CONFIG").ok().as_deref(),
-                std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
-                std::env::var("HOME").ok().as_deref(),
-            );
-            match &config_dir {
-                Some(dir) => server.load_user_config(dir).unwrap_or_else(|err| {
-                    log::error!("failed to load config from {dir}: {err}");
-                    false
-                }),
-                None => false,
-            }
-        }
+        None => match &config_dir {
+            Some(dir) => server.load_user_config(dir).unwrap_or_else(|err| {
+                log::error!("failed to load config from {dir}: {err}");
+                false
+            }),
+            None => false,
+        },
     };
     if !loaded && let Err(err) = server.enable_cua_bindings() {
         log::error!("failed to load cua bindings: {err}");

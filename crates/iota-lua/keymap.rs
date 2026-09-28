@@ -68,6 +68,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // `edit` commands' async effect path, async-loop.org §8). Beside the other
     // per-runtime queues so the server and tests get it from one bootstrap.
     crate::io_effects::install(lua)?;
+    // `iota.paths` (docs/workspaces_sessions.org WS-14): the key hash is
+    // always there; the two directories arrive from the binary, if at all.
+    crate::paths::install(lua)?;
     // `iota.syntax` (engine accessors) must exist before core/syntax.lua
     // layers its policy onto it.
     crate::syntax::install(lua)?;
@@ -90,6 +93,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // so the scanner file layers onto it.
     crate::text::install(lua)?;
     lua.load(CORE_TEXT).exec()?;
+    // The state-file codec (WS-9): pure Lua over the standard library, no
+    // dependency on anything above; the session module and anything else
+    // that writes under `iota.paths.state` read through it.
+    lua.load(CORE_SERIALIZE).exec()?;
     // The hook bus is a neutral tool with no keymap dependency; it only needs
     // the `iota` global (and `iota.message` for error isolation, from
     // ui::install). Load it before BASE, whose `edit` command fires `buffer-open`.
@@ -1070,6 +1077,7 @@ fn command_def(lua: &Lua, name: &str) -> mlua::Result<Option<Function>> {
 // `base` the minimal modeless default, `vim` an opt-in paradigm package.
 const CORE_KEYMAP: &str = include_str!("../../runtime/core/keymap.lua");
 const CORE_TEXT: &str = include_str!("../../runtime/core/text.lua");
+const CORE_SERIALIZE: &str = include_str!("../../runtime/core/serialize.lua");
 const CORE_HOOK: &str = include_str!("../../runtime/core/hook.lua");
 const CORE_MODE: &str = include_str!("../../runtime/core/mode.lua");
 const CORE_SETTINGS: &str = include_str!("../../runtime/core/settings.lua");
@@ -9864,5 +9872,90 @@ pub(crate) mod tests {
         key(&mut r, &rt, &mut d, v, "<cr>");
         assert_eq!(rt.eval::<i64>("return HIT").unwrap(), 1);
         assert_eq!(caret_offset(&rt, v), 0, "vim's `+` did not run");
+    }
+
+    // ── Phase 11 PS-1: the state-file codec (docs/workspaces_sessions.org WS-9) ──
+
+    #[tokio::test]
+    async fn serialize_round_trips_and_is_deterministic() {
+        let (rt, _d, _r, _v) = setup();
+        rt.exec(
+            r#"
+            local value = {
+              version = 1, root = "/home/x/proj", ["odd key"] = true, [2.5] = "f",
+              list = { "a", "b", { nested = { 1, 2, 3 } } },
+              flags = { [true] = 1, [false] = 0 },
+              text = "line one\nline \"two\"\t\0end",
+              num = 1.0, big = 9007199254740993, neg = -3, frac = 0.1,
+              empty = {},
+            }
+            local text = iota.serialize(value)
+            assert(text:sub(1, 7) == "return ", text)
+            assert(text == iota.serialize(value), "deterministic")
+            local back, err = iota.deserialize(text)
+            assert(back, err)
+            assert(back.version == 1 and back.root == "/home/x/proj")
+            assert(back["odd key"] == true and back[2.5] == "f")
+            assert(#back.list == 3 and back.list[3].nested[3] == 3)
+            assert(back.flags[true] == 1 and back.flags[false] == 0)
+            assert(back.text == value.text)
+            assert(math.type(back.num) == "float" and back.num == 1.0)
+            assert(math.type(back.big) == "integer" and back.big == 9007199254740993)
+            assert(back.neg == -3 and back.frac == 0.1)
+            assert(next(back.empty) == nil)
+            -- Sorted keys: `big` before `empty` before `flags`.
+            local b, e, f = text:find("big = ", 1, true), text:find("empty = ", 1, true),
+              text:find("flags = ", 1, true)
+            assert(b and e and f and b < e and e < f, text)
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn serialize_raises_on_what_it_cannot_carry() {
+        let (rt, _d, _r, _v) = setup();
+        rt.exec(
+            r#"
+            local function raises(v, needle)
+              local ok, err = pcall(iota.serialize, v)
+              assert(not ok, "expected a raise for " .. needle)
+              assert(tostring(err):find(needle, 1, true), tostring(err))
+            end
+            raises(function() end, "cannot serialize a function")
+            raises({ f = print }, "cannot serialize a function")
+            raises(0/0, "non-finite")
+            raises(math.huge, "non-finite")
+            local cyc = {}
+            cyc.self = cyc
+            raises(cyc, "cycle")
+            raises({ [{}] = 1 }, "unsupported key type")
+            -- Shared but acyclic subtables are fine.
+            local shared = { 1 }
+            assert(iota.serialize({ a = shared, b = shared }))
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn deserialize_runs_no_code_and_reports_bad_text() {
+        let (rt, _d, _r, _v) = setup();
+        rt.exec(
+            r#"
+            local v, err = iota.deserialize("return { x = os.exit() }")
+            assert(v == nil and err:find("os", 1, true), tostring(err))
+            local v2, err2 = iota.deserialize("return {")
+            assert(v2 == nil and err2, "syntax error reported")
+            local v3, err3 = iota.deserialize(42)
+            assert(v3 == nil and err3)
+            if string.dump then
+              local v4, err4 = iota.deserialize(string.dump(function() return 1 end))
+              assert(v4 == nil and err4, "binary chunk refused")
+            end
+            assert(iota.deserialize("return 'plain'") == "plain")
+            "#,
+        )
+        .unwrap();
     }
 }

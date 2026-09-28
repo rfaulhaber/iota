@@ -825,6 +825,58 @@ impl Dispatcher {
                             Ok::<(), JobError>(())
                         }))
                     }
+                    // The `iota.fs` jobs (WS-15): a state file's text stages
+                    // back like a listing; a write lands or not and needs no
+                    // commit; a removal is idempotent.
+                    IoJobStart::Text { path } => {
+                        Some(self.scheduler.spawn(move |_cancel| async move {
+                            let outcome: Result<(), String> =
+                                match io_effects::read_text(&path).await {
+                                    Ok(text) => {
+                                        io_effects::stash_text(&staging, token, text);
+                                        Ok(())
+                                    }
+                                    Err(err) => {
+                                        io_effects::drop_entry(&staging, token);
+                                        Err(format!("read failed: {err}"))
+                                    }
+                                };
+                            gate.send(Resumption {
+                                id,
+                                value: ResumeValue::Outcome(outcome.map_err(JobFailure::from)),
+                            });
+                            Ok::<(), JobError>(())
+                        }))
+                    }
+                    IoJobStart::Put { path, bytes } => {
+                        Some(self.scheduler.spawn(move |_cancel| async move {
+                            // Runs to completion like a save: the temp+rename
+                            // lands wholly or not at all, and the marker must
+                            // clear either way for the shutdown drain (AL2-5).
+                            let outcome = io_effects::put_bytes(&path, bytes)
+                                .await
+                                .map_err(|err| format!("write failed: {err}"));
+                            io_effects::finish_put(&staging, token, &path);
+                            gate.send(Resumption {
+                                id,
+                                value: ResumeValue::Outcome(outcome.map_err(JobFailure::from)),
+                            });
+                            Ok::<(), JobError>(())
+                        }))
+                    }
+                    IoJobStart::Remove { path } => {
+                        Some(self.scheduler.spawn(move |_cancel| async move {
+                            let outcome = io_effects::remove_path(&path)
+                                .await
+                                .map_err(|err| format!("remove failed: {err}"));
+                            io_effects::drop_entry(&staging, token);
+                            gate.send(Resumption {
+                                id,
+                                value: ResumeValue::Outcome(outcome.map_err(JobFailure::from)),
+                            });
+                            Ok::<(), JobError>(())
+                        }))
+                    }
                     // Defensive: a token with no live entry (should not happen).
                     // Resume the command so it does not hang.
                     IoJobStart::Unknown => {
@@ -2395,5 +2447,100 @@ mod tests {
                 p50(&mut times_us)
             );
         }
+    }
+
+    // ── Phase 11 PS-1: `iota.fs` over the io effect (docs/workspaces_sessions.org WS-15) ──
+
+    fn pump_until_idle(runtime: &LuaRuntime, dispatcher: &mut Dispatcher) {
+        for _ in 0..400 {
+            let _ = dispatcher
+                .pump_blocking(runtime.lua(), Duration::from_millis(5))
+                .unwrap();
+            if dispatcher.parked_count() == 0 {
+                return;
+            }
+        }
+        assert_eq!(dispatcher.parked_count(), 0, "parked command never resumed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fs_round_trip_through_the_effect() {
+        let (runtime, mut dispatcher) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        runtime.lua().globals().set("ROOT", root.as_str()).unwrap();
+        runtime
+            .exec(
+                r#"iota.command.define("fs-trip", function()
+                       local sep = package.config:sub(1, 1)
+                       local path = ROOT .. sep .. "nested" .. sep .. "dir" .. sep .. "state.lua"
+                       LOG = {}
+                       local ok, err = iota.fs.write(path, "return { 1, 2 }\n")
+                       LOG[#LOG + 1] = ok and "wrote" or ("write: " .. err.code)
+                       local text, rerr = iota.fs.read(path)
+                       LOG[#LOG + 1] = text or ("read: " .. rerr.code)
+                       local gone, gerr = iota.fs.read(ROOT .. sep .. "absent.lua")
+                       LOG[#LOG + 1] = gone or ("absent: " .. gerr.code)
+                       local removed = iota.fs.remove(path)
+                       LOG[#LOG + 1] = removed and "removed" or "remove failed"
+                       local again, aerr = iota.fs.read(path)
+                       LOG[#LOG + 1] = again or ("after remove: " .. aerr.code)
+                       local twice = iota.fs.remove(path)
+                       LOG[#LOG + 1] = twice and "removed again" or "second remove failed"
+                   end)"#,
+            )
+            .unwrap();
+
+        let outcome = dispatcher.dispatch(runtime.lua(), "fs-trip").unwrap();
+        assert!(matches!(outcome, Dispatch::Demoted(_)));
+        pump_until_idle(&runtime, &mut dispatcher);
+
+        assert_eq!(
+            runtime.eval::<Vec<String>>("LOG").unwrap(),
+            vec![
+                "wrote",
+                "return { 1, 2 }\n",
+                "absent: fs_read",
+                "removed",
+                "after remove: fs_read",
+                "removed again",
+            ]
+        );
+        assert!(!root.join("nested").join("dir").join("state.lua").exists());
+        assert_eq!(crate::io_effects::pending_writes(runtime.lua()), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fs_write_refuses_a_path_with_a_write_in_flight() {
+        let (runtime, mut dispatcher) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let held = root.join("held.lua");
+        // A save-shaped write staged to the path and never spawned holds the
+        // in-flight marker; `iota.fs.write` must refuse before it yields.
+        let token = crate::io_effects::stage_write(
+            runtime.lua(),
+            iota_core::buffer::BufferId::default(),
+            held.clone(),
+            0,
+            crate::io_effects::PendingContent::Bytes(Vec::new()),
+            iota_core::io::Expected::Any,
+        )
+        .unwrap();
+        assert!(token.is_some());
+        runtime.lua().globals().set("HELD", held.as_str()).unwrap();
+        runtime
+            .exec(
+                r#"iota.command.define("fs-held", function()
+                       local ok, err = iota.fs.write(HELD, "x")
+                       CODE = ok and "wrote" or err.code
+                   end)"#,
+            )
+            .unwrap();
+
+        let outcome = dispatcher.dispatch(runtime.lua(), "fs-held").unwrap();
+        assert_eq!(outcome, Dispatch::Completed, "the refusal never yields");
+        assert_eq!(runtime.eval::<String>("CODE").unwrap(), "write_in_flight");
+        assert!(!held.exists());
     }
 }

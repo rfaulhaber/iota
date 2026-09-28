@@ -2052,7 +2052,13 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     confirmation). No wire change. Grounded by seven researchers
     (six on the tree, one on Neovim/Emacs/Helix/Kakoune/Zed/VS Code)
     and one independent verification pass over the doc.
-    *Progress:* —
+    *Progress:* PS-1 landed 2026-09-28 — =iota.paths= (config, state,
+    =key=), =resolve_state_dir= and =Server::set_paths=, the =iota.fs=
+    read/write/remove effects over three new staged job kinds sharing
+    the one-writer-per-path rule and the shutdown drain, and the
+    =iota.serialize=/=deserialize= codec. Fifteen tests, workspace
+    green, live smoke through a scratch =IOTA_STATE=. As-built in
+    =docs/workspaces_sessions.org= §12.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:

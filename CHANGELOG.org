@@ -179,6 +179,16 @@ runs one scenario set under vim, emacs and cua.
   =iota.keymap.record(view, armed)= and =iota.keymap.inject(view,
   tokens)=; a binding's =capture= may now be a predicate.
 
+** Workspaces and sessions (Phase 11)
+- Foundations for the editor's own state files
+  (=docs/workspaces_sessions.org= PS-1): a state directory resolved
+  from =$IOTA_STATE=, =$XDG_STATE_HOME/iota= or
+  =$HOME/.local/state/iota= and published to Lua as =iota.paths.state=
+  beside =iota.paths.config=; =iota.fs.read=/=write=/=remove= for whole
+  files, parked like every other io effect; and a Lua-literal data
+  codec, =iota.serialize=/=iota.deserialize=, that loads with an empty
+  environment. Nothing writes state yet — sessions and journals follow.
+
 ** Protocol
 - Wire 1.x → 2.0 (GC-P), breaking: the GU-1 =Style= widening
   (=underline= kind enum, =underline_color=, =strikethrough=) — structs
@@ -381,6 +391,12 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
   to the view methods — for the scalar step.
 
 ** Changed (Lua surface — additive, nothing breaks)
+- =iota.paths.config= / =iota.paths.state= (directories or =nil=) and
+  =iota.paths.key(text)= (a stable sixteen-hex-digit hash);
+  =iota.fs.read(path)=, =iota.fs.write(path, text)= and
+  =iota.fs.remove(path)=, each parking once and returning =nil, { code,
+  message }= on failure (=fs_read=, =fs_write=, =write_in_flight=,
+  =fs_remove=); =iota.serialize(value)= and =iota.deserialize(text)=.
 - =buffer:next_boundary(offset, unit?)= / =prev_boundary(offset, unit?)=
   and =view:move(direction, opts?)=, =view:delete_backward(opts?)=,
   =view:delete_forward(opts?)= take a unit — ="grapheme"= (the default)

@@ -73,7 +73,26 @@ enum Staged {
     PendingList { path: Utf8PathBuf },
     /// A completed listing, ready for `__take_list` on the main thread.
     Listed(Vec<DirEntryInfo>),
+    /// A whole-file text read for `iota.fs.read` (WS-15) that has not
+    /// completed; the job replaces this with [`Staged::Text`].
+    PendingText { path: Utf8PathBuf },
+    /// A completed text read, ready for `__take_text` on the main thread.
+    Text(String),
+    /// A whole-file write for `iota.fs.write` (WS-15): `bytes` is `Some`
+    /// until the job takes it at spawn. Unlike [`Staged::Write`] no commit
+    /// step follows, so the job removes the entry itself when it lands.
+    Put {
+        path: Utf8PathBuf,
+        bytes: Option<Vec<u8>>,
+    },
+    /// A file removal for `iota.fs.remove` (WS-15) that has not completed.
+    PendingRemove { path: Utf8PathBuf },
 }
+
+/// The most `iota.fs.read` will hand Lua. The primitive exists for the
+/// editor's own state files, kilobytes each; a larger read is an error, not a
+/// truncation, so a misuse surfaces instead of silently losing a tail.
+pub(crate) const TEXT_READ_CAP: u64 = 4 * 1024 * 1024;
 
 /// One directory entry as the path source consumes it: the bare name and
 /// whether it is itself a directory (labels get a trailing `/`).
@@ -117,6 +136,13 @@ pub(crate) enum IoJobStart {
     Read { path: Utf8PathBuf },
     /// List `path`'s entries, staging the result back (CS-4).
     List { path: Utf8PathBuf },
+    /// Read `path` whole as UTF-8 text, staging it back (WS-15).
+    Text { path: Utf8PathBuf },
+    /// Write `bytes` to `path` atomically, creating parents (WS-15); `bytes`
+    /// was taken from the entry.
+    Put { path: Utf8PathBuf, bytes: Vec<u8> },
+    /// Remove the file at `path` (WS-15).
+    Remove { path: Utf8PathBuf },
     /// No live entry for the token (a stale or double-spawned effect); the
     /// caller resumes the command with an error rather than spawning.
     Unknown,
@@ -195,6 +221,38 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 list.set(i + 1, row)?;
             }
             Ok(Value::Table(list))
+        })?,
+    )?;
+    // The `iota.fs.*` privates (WS-15): whole-file text read, atomic write
+    // and removal for the editor's own state files, staged like every other
+    // io effect so the same spawn arm, sweep and shutdown drain cover them.
+    let fs: Table = match iota.get::<Option<Table>>("fs")? {
+        Some(table) => table,
+        None => {
+            let table = lua.create_table()?;
+            iota.set("fs", &table)?;
+            table
+        }
+    };
+    fs.set(
+        "__stage_text",
+        lua.create_function(|lua, path: String| stage_text(lua, resolve_path(&path)))?,
+    )?;
+    fs.set(
+        "__stage_put",
+        lua.create_function(|lua, (path, text): (String, mlua::String)| {
+            stage_put(lua, resolve_path(&path), text.as_bytes().to_vec())
+        })?,
+    )?;
+    fs.set(
+        "__stage_remove",
+        lua.create_function(|lua, path: String| stage_remove(lua, resolve_path(&path)))?,
+    )?;
+    fs.set(
+        "__take_text",
+        lua.create_function(|lua, token: u64| match consume_text(lua, token) {
+            Some(text) => Ok(Value::String(lua.create_string(text)?)),
+            None => Ok(Value::Nil),
         })?,
     )?;
     Ok(())
@@ -293,6 +351,48 @@ pub(crate) fn stage_list(lua: &Lua, path: Utf8PathBuf) -> mlua::Result<u64> {
     Ok(token)
 }
 
+/// Register intent to read `path` whole as text (WS-15).
+pub(crate) fn stage_text(lua: &Lua, path: Utf8PathBuf) -> mlua::Result<u64> {
+    let staging = lua.app_data_ref::<IoStaging>().ok_or_else(not_installed)?;
+    let mut inner = staging.inner.lock();
+    let token = inner.next_token;
+    inner.next_token += 1;
+    inner.entries.insert(token, Staged::PendingText { path });
+    Ok(token)
+}
+
+/// Register a whole-file write (WS-15). Shares the one-writer-per-path rule
+/// and the in-flight set with buffer saves: `None` when a write to `path` is
+/// already pending, whichever kind it is.
+pub(crate) fn stage_put(lua: &Lua, path: Utf8PathBuf, bytes: Vec<u8>) -> mlua::Result<Option<u64>> {
+    let staging = lua.app_data_ref::<IoStaging>().ok_or_else(not_installed)?;
+    let mut inner = staging.inner.lock();
+    if inner.writes_in_flight.contains(&path) {
+        return Ok(None);
+    }
+    let token = inner.next_token;
+    inner.next_token += 1;
+    inner.writes_in_flight.insert(path.clone());
+    inner.entries.insert(
+        token,
+        Staged::Put {
+            path,
+            bytes: Some(bytes),
+        },
+    );
+    Ok(Some(token))
+}
+
+/// Register a file removal (WS-15).
+pub(crate) fn stage_remove(lua: &Lua, path: Utf8PathBuf) -> mlua::Result<u64> {
+    let staging = lua.app_data_ref::<IoStaging>().ok_or_else(not_installed)?;
+    let mut inner = staging.inner.lock();
+    let token = inner.next_token;
+    inner.next_token += 1;
+    inner.entries.insert(token, Staged::PendingRemove { path });
+    Ok(token)
+}
+
 /// Resolve a yielded token into the job to spawn (AL2-1). A write's content is
 /// *taken* (the entry stays for `commit_save`); a read yields its path.
 pub(crate) fn begin_job(lua: &Lua, token: u64) -> IoJobStart {
@@ -317,7 +417,16 @@ pub(crate) fn begin_job(lua: &Lua, token: u64) -> IoJobStart {
         },
         Some(Staged::PendingRead { path }) => IoJobStart::Read { path: path.clone() },
         Some(Staged::PendingList { path }) => IoJobStart::List { path: path.clone() },
-        Some(Staged::Loaded(_) | Staged::Listed(_)) | None => IoJobStart::Unknown,
+        Some(Staged::PendingText { path }) => IoJobStart::Text { path: path.clone() },
+        Some(Staged::Put { path, bytes }) => match bytes.take() {
+            Some(bytes) => IoJobStart::Put {
+                path: path.clone(),
+                bytes,
+            },
+            None => IoJobStart::Unknown,
+        },
+        Some(Staged::PendingRemove { path }) => IoJobStart::Remove { path: path.clone() },
+        Some(Staged::Loaded(_) | Staged::Listed(_) | Staged::Text(_)) | None => IoJobStart::Unknown,
     }
 }
 
@@ -384,6 +493,88 @@ pub(crate) fn stash_listed(staging: &IoStaging, token: u64, entries: Vec<DirEntr
     let mut inner = staging.inner.lock();
     if matches!(inner.entries.get(&token), Some(Staged::PendingList { .. })) {
         inner.entries.insert(token, Staged::Listed(entries));
+    }
+}
+
+/// Consume a completed text read on the resumed segment. `None` when the
+/// token names no text entry (stale token, swept, or the read failed).
+pub(crate) fn consume_text(lua: &Lua, token: u64) -> Option<String> {
+    let staging = lua.app_data_ref::<IoStaging>()?;
+    let mut inner = staging.inner.lock();
+    match inner.entries.remove(&token) {
+        Some(Staged::Text(text)) => Some(text),
+        Some(other) => {
+            inner.entries.insert(token, other);
+            None
+        }
+        None => None,
+    }
+}
+
+/// Job side: stash a text read's result, dropped if the placeholder was
+/// swept. Off-thread.
+pub(crate) fn stash_text(staging: &IoStaging, token: u64, text: String) {
+    let mut inner = staging.inner.lock();
+    if matches!(inner.entries.get(&token), Some(Staged::PendingText { .. })) {
+        inner.entries.insert(token, Staged::Text(text));
+    }
+}
+
+/// Job side: a whole-file write finished, landed or not. The entry goes (no
+/// commit reads it) and the in-flight marker clears, waking drainers if that
+/// empties the set (AL2-5). Off-thread.
+pub(crate) fn finish_put(staging: &IoStaging, token: u64, path: &Utf8Path) {
+    let drained = {
+        let mut inner = staging.inner.lock();
+        inner.entries.remove(&token);
+        inner.writes_in_flight.remove(path);
+        inner.writes_in_flight.is_empty()
+    };
+    if drained {
+        staging.drained.notify_all();
+    }
+}
+
+/// Job side: read `path` whole as UTF-8, refusing anything over
+/// [`TEXT_READ_CAP`] before reading a byte of it.
+pub(crate) async fn read_text(path: &Utf8Path) -> Result<String, String> {
+    let metadata = fs_err::tokio::metadata(path.as_std_path())
+        .await
+        .map_err(|e| e.to_string())?;
+    if metadata.len() > TEXT_READ_CAP {
+        return Err(format!(
+            "{path} is {} bytes, over the {TEXT_READ_CAP}-byte read cap",
+            metadata.len()
+        ));
+    }
+    let bytes = fs_err::tokio::read(path.as_std_path())
+        .await
+        .map_err(|e| e.to_string())?;
+    String::from_utf8(bytes).map_err(|_| format!("{path} is not UTF-8"))
+}
+
+/// Job side: write `bytes` to `path` atomically, creating the parent
+/// directories first. A state file has no disk identity to defend, so the
+/// write expects nothing (`Expected::Any`).
+pub(crate) async fn put_bytes(path: &Utf8Path, bytes: Vec<u8>) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs_err::tokio::create_dir_all(parent.as_std_path())
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    iota_core::io::write_atomic(path, bytes, Expected::Any)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Job side: remove `path`. A file that is already gone counts as removed —
+/// cleanup is idempotent.
+pub(crate) async fn remove_path(path: &Utf8Path) -> Result<(), String> {
+    match fs_err::tokio::remove_file(path.as_std_path()).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.to_string()),
     }
 }
 
@@ -501,9 +692,10 @@ pub fn clear(lua: &Lua) {
             writes_in_flight,
             ..
         } = &mut *inner;
-        entries.retain(
-            |_, staged| matches!(staged, Staged::Write { path, .. } if writes_in_flight.contains(path)),
-        );
+        entries.retain(|_, staged| {
+            matches!(staged, Staged::Write { path, .. } | Staged::Put { path, .. }
+                if writes_in_flight.contains(path))
+        });
     }
 }
 
@@ -779,5 +971,122 @@ mod tests {
             panic!("expected the Bytes variant to pass through unencoded");
         };
         assert_eq!(bytes, vec![1, 2, 3]);
+    }
+
+    // ── Phase 11 PS-1: the `iota.fs` jobs (docs/workspaces_sessions.org WS-15) ──
+
+    #[test]
+    fn a_put_shares_the_one_writer_per_path_rule_with_saves() {
+        let lua = lua_with_staging();
+        let put = stage_put(&lua, Utf8PathBuf::from("/p"), vec![1])
+            .unwrap()
+            .unwrap();
+        // A save to the same path while the put is in flight is refused, and
+        // so is a second put.
+        assert!(
+            stage_write(
+                &lua,
+                BufferId::default(),
+                Utf8PathBuf::from("/p"),
+                0,
+                PendingContent::Bytes(vec![2]),
+                Expected::Any,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            stage_put(&lua, Utf8PathBuf::from("/p"), vec![3])
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(pending_writes(&lua), 1);
+        let IoJobStart::Put { path, bytes } = begin_job(&lua, put) else {
+            panic!("expected a put job");
+        };
+        assert_eq!(path, Utf8PathBuf::from("/p"));
+        assert_eq!(bytes, vec![1]);
+        // Taken once: a second spawn of the token finds nothing to write.
+        assert!(matches!(begin_job(&lua, put), IoJobStart::Unknown));
+        finish_put(&handle(&lua).unwrap(), put, Utf8Path::new("/p"));
+        assert_eq!(pending_writes(&lua), 0);
+        // The entry left with the marker; the path is writable again.
+        assert!(
+            stage_put(&lua, Utf8PathBuf::from("/p"), vec![4])
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn clear_sweeps_pending_fs_jobs_but_keeps_an_in_flight_put() {
+        let lua = lua_with_staging();
+        let text = stage_text(&lua, Utf8PathBuf::from("/t")).unwrap();
+        let put = stage_put(&lua, Utf8PathBuf::from("/p"), vec![1])
+            .unwrap()
+            .unwrap();
+        let remove = stage_remove(&lua, Utf8PathBuf::from("/r")).unwrap();
+
+        clear(&lua);
+
+        assert!(matches!(begin_job(&lua, text), IoJobStart::Unknown));
+        assert!(matches!(begin_job(&lua, remove), IoJobStart::Unknown));
+        assert_eq!(pending_writes(&lua), 1);
+        assert!(matches!(begin_job(&lua, put), IoJobStart::Put { .. }));
+        // A late stash for the swept read is dropped, never resurrected.
+        stash_text(&handle(&lua).unwrap(), text, "late".to_owned());
+        assert!(consume_text(&lua, text).is_none());
+    }
+
+    #[test]
+    fn a_stashed_text_is_consumed_once() {
+        let lua = lua_with_staging();
+        let token = stage_text(&lua, Utf8PathBuf::from("/t")).unwrap();
+        stash_text(&handle(&lua).unwrap(), token, "hello".to_owned());
+        assert_eq!(consume_text(&lua, token).as_deref(), Some("hello"));
+        assert!(consume_text(&lua, token).is_none());
+    }
+
+    #[tokio::test]
+    async fn read_text_refuses_over_the_cap_and_non_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let small = root.join("small.txt");
+        fs_err::write(small.as_std_path(), "héllo").unwrap();
+        assert_eq!(read_text(&small).await.unwrap(), "héllo");
+
+        let bad = root.join("bad.bin");
+        fs_err::write(bad.as_std_path(), [0xff, 0xfe]).unwrap();
+        assert!(read_text(&bad).await.unwrap_err().contains("not UTF-8"));
+
+        // A sparse file past the cap is refused before a byte is read.
+        let big = root.join("big.txt");
+        let file = fs_err::File::create(big.as_std_path()).unwrap();
+        file.set_len(TEXT_READ_CAP + 1).unwrap();
+        assert!(read_text(&big).await.unwrap_err().contains("read cap"));
+
+        assert!(read_text(&root.join("missing")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn put_creates_parents_and_remove_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let target = root.join("a").join("b").join("state.lua");
+        put_bytes(&target, b"return {}\n".to_vec()).await.unwrap();
+        assert_eq!(
+            fs_err::read_to_string(target.as_std_path()).unwrap(),
+            "return {}\n"
+        );
+        put_bytes(&target, b"return { 1 }\n".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            fs_err::read_to_string(target.as_std_path()).unwrap(),
+            "return { 1 }\n"
+        );
+        remove_path(&target).await.unwrap();
+        assert!(!target.exists());
+        remove_path(&target).await.unwrap();
     }
 }

@@ -662,7 +662,8 @@ Setting: =lsp.confirm_edits=.
   any other; a scratch comes back as a scratch.
 
 * 9. Slice plan [/]
-** TODO PS-1 — foundations: state dir, =iota.fs=, serializer
+** DONE PS-1 — foundations: state dir, =iota.fs=, serializer
+CLOSED: [2026-09-28 Mon]
 =resolve_state_dir= and =iota.paths= (WS-14); the three =iota.fs= jobs
 (WS-15); =iota.serialize=/=deserialize= (WS-9); =iota.paths.key=.
 Tests: resolver precedence, FNV vectors, a round trip through a temp
@@ -774,3 +775,31 @@ PS-1 and can land any time after it. PS-7 last.
 
 * 12. As-built notes
 /(Filled per slice.)/
+
+*PS-1 (2026-09-28).* Built as §2 reads, with the surfaces §4.2 lists.
+=iota.paths= (=crates/iota-lua/paths.rs=) is installed by
+=keymap::install= with =key= alone, and the binary publishes the two
+directories through =Server::set_paths= /before/ =init.lua= runs, so a
+config can read them; =-c <file>= reports the file's directory as
+=config=. =resolve_state_dir= sits beside =resolve_config_dir= with the
+same precedence tests. The three =iota.fs= calls are three new =Staged=
+variants (=PendingText=/=Text=, =Put=, =PendingRemove=) and three spawn
+arms in the dispatcher's =io= effect, so the sweep, the token discipline
+and the shutdown drain came for free: a put registers in
+=writes_in_flight= under its path and is refused with
+=write_in_flight= while a save or another put holds it (both directions
+tested); a read checks the file's length against the 4 MiB cap before
+reading a byte and refuses non-UTF-8; a remove of a missing file
+succeeds. The codec (=runtime/core/serialize.lua=, loaded right after
+=core/text.lua=) emits sorted keys, keeps a whole float a float
+(="1.0"=), and =deserialize= accepts any chunk that returns a value —
+a data file is a table by convention, not by check. Fifteen tests
+(three =paths=, five =io_effects=, two dispatcher round trips through
+the effect, three codec, two server), workspace green; live smoke: a
+scratch config's command wrote a session-shaped file under
+=IOTA_STATE=/=sessions/= (the directory created by the write), read it
+back through the codec, and removed it, with both paths reported. One
+smoke lesson worth keeping: an env prefix on the feed script does not
+reach the =iota= process on the other side of the pipe — put =env= on
+the binary's side, or the run uses the real config and state
+directories.

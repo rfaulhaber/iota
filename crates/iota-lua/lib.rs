@@ -21,6 +21,7 @@ pub mod node;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod parity;
+pub mod paths;
 pub mod project_search;
 pub mod register;
 pub mod replace_jobs;

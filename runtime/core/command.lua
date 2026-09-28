@@ -167,3 +167,62 @@ function iota.io.edit(view, path)
   end
   return view:apply_load(token)
 end
+
+-- Whole files for the editor's own state (docs/workspaces_sessions.org
+-- WS-15): sessions, journals, anything under `iota.paths.state`. The text
+-- crosses into Lua here — the one exception to AL2-1, capped in the engine at
+-- a few megabytes — so these are for state files, never for editing. Each
+-- parks once; each returns `nil, { code, message }` on failure or when the
+-- staged result was swept (C-g) before the resume consumed it. Relative
+-- paths resolve against the server's working directory.
+iota.fs = iota.fs or {}
+
+local function fs_unavailable()
+  return nil, { code = "unavailable", message = "fs unavailable" }
+end
+
+-- Read `path` whole as UTF-8 text.
+function iota.fs.read(path)
+  assert(type(path) == "string", "iota.fs.read: path must be a string")
+  if iota.fs.__stage_text == nil then return fs_unavailable() end
+  local token = iota.fs.__stage_text(path)
+  local ok, why = coroutine.yield({ __effect = "io", token = token })
+  if not ok then
+    return nil, { code = "fs_read", message = why }
+  end
+  local text = iota.fs.__take_text(token)
+  if text == nil then
+    return nil, { code = "fs_read", message = "read was cancelled" }
+  end
+  return text
+end
+
+-- Write `text` to `path` atomically, creating parent directories. One writer
+-- per path (AL2-3) is shared with buffer saves: a write to a path with one in
+-- flight is refused (`write_in_flight`), not queued.
+function iota.fs.write(path, text)
+  assert(type(path) == "string", "iota.fs.write: path must be a string")
+  assert(type(text) == "string", "iota.fs.write: text must be a string")
+  if iota.fs.__stage_put == nil then return fs_unavailable() end
+  local token = iota.fs.__stage_put(path, text)
+  if token == nil then
+    return nil, { code = "write_in_flight", message = "a write to " .. path .. " is in flight" }
+  end
+  local ok, why = coroutine.yield({ __effect = "io", token = token })
+  if not ok then
+    return nil, { code = "fs_write", message = why }
+  end
+  return true
+end
+
+-- Remove the file at `path`; a file already gone counts as removed.
+function iota.fs.remove(path)
+  assert(type(path) == "string", "iota.fs.remove: path must be a string")
+  if iota.fs.__stage_remove == nil then return fs_unavailable() end
+  local token = iota.fs.__stage_remove(path)
+  local ok, why = coroutine.yield({ __effect = "io", token = token })
+  if not ok then
+    return nil, { code = "fs_remove", message = why }
+  end
+  return true
+end
