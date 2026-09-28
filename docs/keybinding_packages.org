@@ -732,6 +732,9 @@ Phase 10's release line. All of:
   (=docs/text-units.org= TU-2)./
 - [X] KNOWN-ISSUES retitled for beta — the closing commit. /2026-09-28;
   its five entries re-read at the bar and standing./
+  /The closing commit's push (=316dc8c=) ran green on Linux, macOS and
+  Windows — run 36473465635; F7's own push (=74f489e=) likewise, run
+  36472100699. BETA./
 - [X] The doc pointers updated to point here: =docs/search.org= §11/§15,
   =docs/tui.org= G3-7 and the W-1 open list, =docs/async-loop.org= (the
   vim =C-g= note), =docs/completion.org= (the two Phase 10 deferrals),

@@ -282,3 +282,4 @@ Landed as designed. Notes:
   3, 2, 0, 2; vim — =x= on =e◌́b= leaves =b= and =u= restores the cluster
   whole; =R= then =e= then a lone combining mark turns =xyz= into =e◌́yz=
   (the mark joined the =e=, =y= survived), one =u= undoes the session.
+  CI run 36472100699 for the push: green on Linux, macOS and Windows.
