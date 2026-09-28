@@ -55,7 +55,7 @@ const ROWS: &[Row] = &[
         name: "delete to the end of the line",
         text: "hello world",
         caret: 0,
-        vim: Some(&["d", "$"]),
+        vim: Some(&["D"]),
         emacs: Some(&["C-k"]),
         cua: Some(&["S-<end>", "<del>"]),
         expect_text: "",

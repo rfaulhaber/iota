@@ -1257,6 +1257,19 @@ local function rec_linewise(ctx)
   record_change(ctx, op_name, function(buf, cur) return iota.op.region_linewise(buf, cur, count) end)
 end
 
+-- `D`/`C`: vim's `d$`/`c$` as one key. The region, register routing and
+-- `.` record are the two-key form's, but the operator applies directly
+-- rather than through operator-pending, so no transient state flickers past
+-- the router. A count rides the `$` motion, as in `d3$`.
+local function rec_to_line_end(ctx, op_name)
+  local count = ctx.count or 1
+  local op = iota.operator.__defs[op_name]
+  local function region(buf, cur) return iota.op.region_motion(buf, cur, "$", count) end
+  begin_change_group(ctx, op_name)
+  iota.op.run(ctx, op, region)
+  record_change(ctx, op_name, region)
+end
+
 -- Single-shot changes (record their own effect). A counted `x` groups its
 -- per-char deletes into one undo node, both live and on replay. `x` also fills
 -- the register as a small delete (vim: `xp` transposes), grabbing the doomed
@@ -2383,6 +2396,10 @@ iota.state.define("normal", {
       desc = "Change with a motion or text object" },
     ["y"] = { run = function(ctx) iota.op.enter(ctx, "yank") end,
       desc = "Yank with a motion or text object" },
+    ["D"] = { run = function(ctx) rec_to_line_end(ctx, "delete") end,
+      desc = "Delete to the end of the line" },
+    ["C"] = { run = function(ctx) rec_to_line_end(ctx, "change") end,
+      desc = "Change to the end of the line" },
     ["p"] = { run = function(ctx) rec_paste(ctx, true) end, desc = "Paste after the caret" },
     ["P"] = { run = function(ctx) rec_paste(ctx, false) end, desc = "Paste before the caret" },
     [">"] = { run = function(ctx) iota.op.enter(ctx, "indent-right") end,

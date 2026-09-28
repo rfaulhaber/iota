@@ -744,6 +744,16 @@ Phase 10's release line. All of:
 * 13. As-built notes
 /(Filled per slice.)/
 
+*Post-BETA (2026-09-28).* vim's =D= and =C= were missing from §4's
+inventory and from the package, though §6's parity table listed =D=
+for kill-to-the-end-of-the-line — the test pressed =d $= instead. Both
+keys now exist as one-key =d$=/=c$=: the operator runs directly on the
+=$= motion's region (the visual-line verbs' shape, no operator-pending
+hop), so register routing and the =.= record are the two-key form's by
+construction, and the parity row presses =D=. A count rides the =$=
+motion as =d3$= does — and the package's =$= motion ignores its count
+today, so =3D= is =D=; counted =$= is an open vim-package item.
+
 *KS-9 (2026-09-24).* As §7 now reads; the section was rewritten to the
 built shape. Deviations from the sketch, each for a reason the code
 gave. The recording holds tokens only, not =(token, text)= pairs: a

@@ -178,6 +178,10 @@ runs one scenario set under vim, emacs and cua.
   command that raises. Two neutral primitives back both packages:
   =iota.keymap.record(view, armed)= and =iota.keymap.inject(view,
   tokens)=; a binding's =capture= may now be a predicate.
+- vim's =D= and =C=: =d$= and =c$= as one key, with the same register
+  routing and =.=-repeat as the two-key forms. The parity table's
+  kill-to-the-end-of-the-line row presses =D= now, as the design doc
+  always listed.
 
 ** Workspaces and sessions (Phase 11)
 - Foundations for the editor's own state files

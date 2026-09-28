@@ -9434,6 +9434,64 @@ pub(crate) mod tests {
         assert_eq!(view_text(&rt, v), "XXbb");
     }
 
+    /// `D` deletes from the caret to the end of the line, filling the
+    /// register like `d$`, and never eats the newline.
+    #[tokio::test]
+    async fn vim_capital_d_deletes_to_the_end_of_the_line() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "hello world\nnext")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "w");
+        key(&mut r, &rt, &mut d, v, "D");
+        assert_eq!(view_text(&rt, v), "hello \nnext");
+        assert_eq!(caret_offset(&rt, v), 6);
+        let reg = rt
+            .eval::<String>(r#"local s = iota.register.get('"'); return s[1]"#)
+            .unwrap();
+        assert_eq!(reg, "world");
+    }
+
+    /// `.` repeats `D` at the new caret.
+    #[tokio::test]
+    async fn vim_dot_repeats_capital_d() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "ab\ncd")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "l");
+        key(&mut r, &rt, &mut d, v, "D");
+        assert_eq!(view_text(&rt, v), "a\ncd");
+        key(&mut r, &rt, &mut d, v, "j");
+        key(&mut r, &rt, &mut d, v, ".");
+        assert_eq!(view_text(&rt, v), "a\nc");
+    }
+
+    /// `C` deletes to the end of the line and enters insert; `.` replays the
+    /// change together with the text typed before `<esc>`, like `c$`.
+    #[tokio::test]
+    async fn vim_capital_c_changes_to_the_end_of_the_line_and_repeats() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "aa bb\ncc dd")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "w");
+        key(&mut r, &rt, &mut d, v, "C");
+        key(&mut r, &rt, &mut d, v, "X");
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        assert_eq!(view_text(&rt, v), "aa X\ncc dd");
+        key(&mut r, &rt, &mut d, v, "j");
+        key(&mut r, &rt, &mut d, v, ".");
+        assert_eq!(view_text(&rt, v), "aa X\ncc X");
+    }
+
     /// `yyp` pastes the yanked line below, landing on its first non-blank.
     #[tokio::test]
     async fn vim_yyp_caret_on_the_pasted_line() {
