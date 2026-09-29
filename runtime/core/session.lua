@@ -46,8 +46,16 @@ local function state_dir()
   return iota.paths and iota.paths.state
 end
 
-function iota.session.__touch()
+-- Something the session records changed. The journal's tick is what saves it,
+-- and an edit is not the only thing that starts that clock, so it is told.
+local function mark_dirty()
   dirty = true
+  local recovery = iota.recovery
+  if recovery and recovery.__arm then recovery.__arm() end
+end
+
+function iota.session.__touch()
+  mark_dirty()
 end
 
 function iota.session.is_dirty()
@@ -90,7 +98,7 @@ function iota.session.positions.record_cursors(path, rows)
   end
   table.insert(positions, 1, { path = path, cursors = rows, at = os.time() })
   while #positions > POSITION_CAP do positions[#positions] = nil end
-  dirty = true
+  mark_dirty()
 end
 
 -- Remember where `view`'s cursors are, under its buffer's path.
@@ -225,7 +233,7 @@ local function write(file, text, body)
   local called, ok, err = pcall(iota.fs.write, file, text)
   if not called then ok, err = nil, { code = "unavailable", message = tostring(ok) } end
   if not ok then
-    dirty = true
+    mark_dirty()
     return nil, err
   end
   last_body[file] = body
@@ -261,12 +269,28 @@ local function stage_final(ctx)
   return file, text, body
 end
 
--- Write a session staged by `stage_final` [yields], reporting a failure.
-local function publish(file, text, body)
+-- Write a prepared session [yields], reporting a failure. A caller that will
+-- try again anyway (`retried`) does not hear of a write still landing.
+local function publish(file, text, body, retried)
   local ok, err = write(file, text, body)
   if ok then return end
-  if err.code ~= "write_in_flight" then write_failed = true end
+  if err.code == "write_in_flight" then
+    if retried then return end
+  else
+    write_failed = true
+  end
   iota.message("session: not saved: " .. err.message)
+end
+
+-- The save the journal's tick makes (WS-13) [yields]. `write` marks the session
+-- dirty again when the file is still being written, and that arms the next tick.
+local function tick_save()
+  local file, text, body = prepare(nil)
+  if not file then
+    if text.code ~= "unavailable" then iota.message("session: not saved: " .. text.message) end
+    return
+  end
+  publish(file, text, body, true)
 end
 
 -- ── Restore ─────────────────────────────────────────────────────────────────
@@ -373,12 +397,26 @@ end
 -- that yields (the read, the prompt, one load per file) comes before anything
 -- is applied, so a C-g leaves the layout and the file untouched; what the
 -- gather saw is checked again just before the apply, since other commands ran
--- while it was parked.
+-- while it was parked. Whatever was restored, a crash's unsaved changes are
+-- then offered back before `file` opens.
 function iota.session.restore(ctx, file)
   local ws = acting_workspace(ctx)
 
+  -- The paths the session file lists, once it has been read: journals for
+  -- them are offered even when a file lies outside the workspace root.
+  local listed = {}
+
+  -- Every exit but a departed client's ends here, so a crash's unsaved
+  -- changes are offered back whatever the session did or did not restore
+  -- (WS-22), before the file argument opens.
   local function open_file()
-    if file then iota.command.run(ctx, "edit", { file }) end
+    if iota.recovery and iota.recovery.offer_workspace then
+      iota.recovery.offer_workspace(ctx, ws, listed)
+    end
+    -- The offer parks on a prompt; the client may have left meanwhile.
+    if file and not iota.window.is_departed(ctx.client) then
+      iota.command.run(ctx, "edit", { file })
+    end
   end
 
   local session_file = iota.session.file(ws)
@@ -396,6 +434,13 @@ function iota.session.restore(ctx, file)
   if not data then
     iota.message("session: " .. why .. "; left " .. session_file .. " in place")
     return open_file()
+  end
+  if type(data.buffers) == "table" then
+    for _, entry in ipairs(data.buffers) do
+      if type(entry) == "table" and type(entry.path) == "string" then
+        listed[resolve(entry.path)] = true
+      end
+    end
   end
 
   if mode == "prompt" then
@@ -515,7 +560,7 @@ end
 -- ── Hooks and commands ──────────────────────────────────────────────────────
 
 iota.hook.add("buffer-open", function()
-  dirty = true
+  mark_dirty()
 end, { id = "session.buffer-open" })
 
 -- The snapshot is what the server read off a view just before closing it,
@@ -543,6 +588,12 @@ iota.hook.add("before-quit", function(ev)
   local file, text, body = stage_final({ client = ev and ev.client })
   if file then publish(file, text, body) end
 end, { id = "session.before-quit" })
+
+-- The tick fires outside any coroutine and the write parks, so it is spawned.
+iota.hook.add("journal-tick", function()
+  if not dirty or write_failed then return end
+  iota.command.spawn(tick_save)
+end, { id = "session.journal-tick" })
 
 iota.command.define("session-save", function(ctx)
   local ok, err = iota.session.save(ctx)

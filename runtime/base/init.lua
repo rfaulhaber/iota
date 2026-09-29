@@ -110,6 +110,11 @@ iota.command.define("edit", function(ctx)
     iota.hook.run("buffer-open", { view = view, buffer = buffer, path = path })
   end
   iota.status(status)
+  -- Last, since it may park on a prompt for as long as the person takes: a
+  -- journal a crash left for this file is offered back (WS-22).
+  if kind == "loaded" and iota.recovery and iota.recovery.offer_file then
+    iota.recovery.offer_file(ctx, buffer)
+  end
 end, { desc = "Open a file, switching to it if already open: edit <path>" })
 
 -- Load a file into the current buffer *in place*, replacing its content as

@@ -16,8 +16,9 @@
 //! Concurrency contract: the staging map is *read and mutated on the main
 //! thread* by the staging/consume primitives, and *mutated off-thread* only by
 //! the job-side helpers ([`finish_write`], [`finish_put`], [`stash_loaded`],
-//! [`stash_listed`], [`stash_text`], [`drop_entry`]). Only writes are tracked
-//! for in-flight draining; reads are droppable on shutdown.
+//! [`stash_listed`], [`stash_text`], [`stash_journals`], [`stash_journal`],
+//! [`drop_entry`], [`release_path`]). Only writes are tracked for in-flight
+//! draining; reads are droppable on shutdown.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -30,6 +31,8 @@ use iota_core::io::{Expected, FileIdentity};
 use iota_core::textstore::TextStore;
 use mlua::{Lua, Table, Value};
 use parking_lot::{Condvar, Mutex};
+
+use crate::journal::{JournalQuery, JournalRow, RecoveredJournal};
 
 /// A save's not-yet-written content, staged at `stage_save` time.
 ///
@@ -87,6 +90,20 @@ enum Staged {
     },
     /// A file removal for `iota.fs.remove` (WS-15) that has not completed.
     PendingRemove { path: Utf8PathBuf },
+    /// A listing of the foreign crash-recovery journals (WS-22) that has not
+    /// completed; the job replaces this with [`Staged::Journals`].
+    PendingJournals(JournalQuery),
+    /// A completed journal listing, ready for `iota.recovery.__take_list`.
+    Journals(Vec<JournalRow>),
+    /// A journal read for a recovery that has not completed; the job
+    /// replaces this with [`Staged::Journal`].
+    PendingJournal {
+        file: Utf8PathBuf,
+        path: Option<Utf8PathBuf>,
+    },
+    /// A completed journal read: `__matches` compares it without consuming
+    /// it, `__apply` consumes it.
+    Journal(Box<RecoveredJournal>),
 }
 
 /// What the staging map knows of a write to a path, for the file watcher to
@@ -155,6 +172,15 @@ pub(crate) enum IoJobStart {
     Put { path: Utf8PathBuf, bytes: Vec<u8> },
     /// Remove the file at `path` (WS-15).
     Remove { path: Utf8PathBuf },
+    /// List the foreign journals `query` describes, staging the rows back
+    /// (WS-22).
+    Journals { query: JournalQuery },
+    /// Read the journal `file` whole and look at the file `path` as it is
+    /// now, staging both back (WS-22).
+    Journal {
+        file: Utf8PathBuf,
+        path: Option<Utf8PathBuf>,
+    },
     /// No live entry for the token (a stale or double-spawned effect); the
     /// caller resumes the command with an error rather than spawning.
     Unknown,
@@ -478,9 +504,66 @@ pub(crate) fn stage_remove(lua: &Lua, path: Utf8PathBuf) -> mlua::Result<Option<
     Ok(Some(token))
 }
 
+/// Register intent to list the foreign crash-recovery journals (WS-22).
+pub(crate) fn stage_journals(lua: &Lua, query: JournalQuery) -> mlua::Result<u64> {
+    let staging = lua.app_data_ref::<IoStaging>().ok_or_else(not_installed)?;
+    let mut inner = staging.inner.lock();
+    let token = inner.next_token;
+    inner.next_token += 1;
+    inner.entries.insert(token, Staged::PendingJournals(query));
+    Ok(token)
+}
+
+/// Register intent to read the journal `file` for a recovery of `path`
+/// (WS-22).
+pub(crate) fn stage_journal(
+    lua: &Lua,
+    file: Utf8PathBuf,
+    path: Option<Utf8PathBuf>,
+) -> mlua::Result<u64> {
+    let staging = lua.app_data_ref::<IoStaging>().ok_or_else(not_installed)?;
+    let mut inner = staging.inner.lock();
+    let token = inner.next_token;
+    inner.next_token += 1;
+    inner
+        .entries
+        .insert(token, Staged::PendingJournal { file, path });
+    Ok(token)
+}
+
+/// Claim `path` for a write or removal no staged entry describes — the
+/// crash-recovery journal's own jobs (WS-20), which run outside any command.
+/// The claim joins the one-writer-per-path set, so a save, an `iota.fs` job
+/// or another journal job on the same file waits its turn and the shutdown
+/// drain waits for it (AL2-5). `false` when a write to `path` is already in
+/// flight. The C-g sweep never touches a claim: only [`release_path`], from
+/// the job, clears it.
+pub(crate) fn claim_path(staging: &IoStaging, path: &Utf8Path) -> bool {
+    let mut inner = staging.inner.lock();
+    if inner.writes_in_flight.contains(path) {
+        return false;
+    }
+    inner.writes_in_flight.insert(path.to_owned());
+    true
+}
+
+/// Job side: release a [`claim_path`] claim, waking drainers if that empties
+/// the in-flight set. Off-thread.
+pub(crate) fn release_path(staging: &IoStaging, path: &Utf8Path) {
+    let drained = {
+        let mut inner = staging.inner.lock();
+        inner.writes_in_flight.remove(path);
+        inner.writes_in_flight.is_empty()
+    };
+    if drained {
+        staging.drained.notify_all();
+    }
+}
+
 /// Resolve a yielded token into the job to spawn (AL2-1). A write's or put's
 /// payload is *taken* (a write's entry stays for `commit_save`; a put's goes
-/// when it lands); a read, listing, text read or removal yields its path.
+/// when it lands); a read, listing, text read, removal or journal read
+/// yields what its job needs.
 pub(crate) fn begin_job(lua: &Lua, token: u64) -> IoJobStart {
     let Some(staging) = lua.app_data_ref::<IoStaging>() else {
         return IoJobStart::Unknown;
@@ -512,7 +595,21 @@ pub(crate) fn begin_job(lua: &Lua, token: u64) -> IoJobStart {
             None => IoJobStart::Unknown,
         },
         Some(Staged::PendingRemove { path }) => IoJobStart::Remove { path: path.clone() },
-        Some(Staged::Loaded(_) | Staged::Listed(_) | Staged::Text(_)) | None => IoJobStart::Unknown,
+        Some(Staged::PendingJournals(query)) => IoJobStart::Journals {
+            query: query.clone(),
+        },
+        Some(Staged::PendingJournal { file, path }) => IoJobStart::Journal {
+            file: file.clone(),
+            path: path.clone(),
+        },
+        Some(
+            Staged::Loaded(_)
+            | Staged::Listed(_)
+            | Staged::Text(_)
+            | Staged::Journals(_)
+            | Staged::Journal(_),
+        )
+        | None => IoJobStart::Unknown,
     }
 }
 
@@ -558,11 +655,11 @@ pub(crate) fn consume_loaded(lua: &Lua, token: u64) -> Option<LoadedFile> {
     }
 }
 
-/// Drop a read-side entry (a read, listing or text read, pending or
-/// completed) that its owner decided not to apply. Writes, puts and removals
-/// are never dropped here: their jobs and commits own them. A token with no
-/// entry, or a job still running, is fine — the job's stash finds no
-/// placeholder and discards its result.
+/// Drop a read-side entry (a read, listing, text read, journal listing or
+/// journal read, pending or completed) that its owner decided not to apply.
+/// Writes, puts and removals are never dropped here: their jobs and commits
+/// own them. A token with no entry, or a job still running, is fine — the
+/// job's stash finds no placeholder and discards its result.
 pub(crate) fn discard(lua: &Lua, token: u64) {
     let Some(staging) = lua.app_data_ref::<IoStaging>() else {
         return;
@@ -577,6 +674,10 @@ pub(crate) fn discard(lua: &Lua, token: u64) {
                 | Staged::Listed(_)
                 | Staged::PendingText { .. }
                 | Staged::Text(_)
+                | Staged::PendingJournals(_)
+                | Staged::Journals(_)
+                | Staged::PendingJournal { .. }
+                | Staged::Journal(_)
         )
     ) {
         inner.entries.remove(&token);
@@ -628,6 +729,74 @@ pub(crate) fn stash_text(staging: &IoStaging, token: u64, text: String) {
     let mut inner = staging.inner.lock();
     if matches!(inner.entries.get(&token), Some(Staged::PendingText { .. })) {
         inner.entries.insert(token, Staged::Text(text));
+    }
+}
+
+/// Consume a completed journal listing on the resumed segment. `None` when
+/// the token names no listing (stale token, swept, or the listing failed).
+pub(crate) fn consume_journals(lua: &Lua, token: u64) -> Option<Vec<JournalRow>> {
+    let staging = lua.app_data_ref::<IoStaging>()?;
+    let mut inner = staging.inner.lock();
+    match inner.entries.remove(&token) {
+        Some(Staged::Journals(rows)) => Some(rows),
+        Some(other) => {
+            inner.entries.insert(token, other);
+            None
+        }
+        None => None,
+    }
+}
+
+/// Job side: stash a journal listing, dropped if the placeholder was swept.
+/// Off-thread.
+pub(crate) fn stash_journals(staging: &IoStaging, token: u64, rows: Vec<JournalRow>) {
+    let mut inner = staging.inner.lock();
+    if matches!(inner.entries.get(&token), Some(Staged::PendingJournals(_))) {
+        inner.entries.insert(token, Staged::Journals(rows));
+    }
+}
+
+/// Look at a completed journal read without consuming it. `None` when the
+/// token names no journal read.
+pub(crate) fn with_journal<T>(
+    lua: &Lua,
+    token: u64,
+    f: impl FnOnce(&RecoveredJournal) -> T,
+) -> Option<T> {
+    let staging = lua.app_data_ref::<IoStaging>()?;
+    let inner = staging.inner.lock();
+    match inner.entries.get(&token) {
+        Some(Staged::Journal(recovered)) => Some(f(recovered)),
+        _ => None,
+    }
+}
+
+/// Consume a completed journal read. `None` when the token names none
+/// (stale token, swept, discarded, or the read failed).
+pub(crate) fn consume_journal(lua: &Lua, token: u64) -> Option<RecoveredJournal> {
+    let staging = lua.app_data_ref::<IoStaging>()?;
+    let mut inner = staging.inner.lock();
+    match inner.entries.remove(&token) {
+        Some(Staged::Journal(recovered)) => Some(*recovered),
+        Some(other) => {
+            inner.entries.insert(token, other);
+            None
+        }
+        None => None,
+    }
+}
+
+/// Job side: stash a journal read, dropped if the placeholder was swept.
+/// Off-thread.
+pub(crate) fn stash_journal(staging: &IoStaging, token: u64, recovered: RecoveredJournal) {
+    let mut inner = staging.inner.lock();
+    if matches!(
+        inner.entries.get(&token),
+        Some(Staged::PendingJournal { .. })
+    ) {
+        inner
+            .entries
+            .insert(token, Staged::Journal(Box::new(recovered)));
     }
 }
 
@@ -703,7 +872,7 @@ pub(crate) async fn read_text(path: &Utf8Path) -> Result<String, ReadTextError> 
 pub(crate) async fn put_bytes(path: &Utf8Path, bytes: Vec<u8>) -> Result<(), String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_str().is_empty()) {
         let parent = parent.to_owned();
-        tokio::task::spawn_blocking(move || create_private_dirs(&parent))
+        tokio::task::spawn_blocking(move || iota_core::io::create_private_dirs(&parent))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
@@ -712,20 +881,6 @@ pub(crate) async fn put_bytes(path: &Utf8Path, bytes: Vec<u8>) -> Result<(), Str
         .await
         .map(|_| ())
         .map_err(|e| e.to_string())
-}
-
-#[cfg(unix)]
-fn create_private_dirs(dir: &Utf8Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir.as_std_path())
-}
-
-#[cfg(not(unix))]
-fn create_private_dirs(dir: &Utf8Path) -> std::io::Result<()> {
-    fs_err::create_dir_all(dir.as_std_path())
 }
 
 /// Job side: remove `path`. A file that is already gone counts as removed —
@@ -1646,5 +1801,62 @@ mod tests {
         remove_path(&target).await.unwrap();
         assert!(!target.exists());
         remove_path(&target).await.unwrap();
+    }
+
+    /// A journal job claims its file with no staged entry (WS-20). The C-g
+    /// sweep must not free the path under it: only the job's release does,
+    /// and until then another writer waits and shutdown waits for it.
+    #[test]
+    fn the_cancel_sweep_leaves_a_claim_to_its_job() {
+        let lua = lua_with_staging();
+        let staging = handle(&lua).unwrap();
+        let path = Utf8Path::new("/state/journal/k-i.journal");
+        assert!(claim_path(&staging, path));
+        assert!(!claim_path(&staging, path), "one writer per path");
+        assert!(
+            stage_put(&lua, path.to_owned(), vec![1]).unwrap().is_none(),
+            "a put waits its turn too"
+        );
+
+        clear(&lua);
+
+        assert_eq!(pending_writes(&lua), 1);
+        assert!(!drain_writes(&lua, Duration::from_millis(10)));
+        release_path(&staging, path);
+        assert_eq!(pending_writes(&lua), 0);
+        assert!(drain_writes(&lua, Duration::ZERO));
+        assert!(claim_path(&staging, path));
+    }
+
+    #[test]
+    fn journal_reads_are_discarded_and_swept_like_other_reads() {
+        let lua = lua_with_staging();
+        let staging = handle(&lua).unwrap();
+        let query = crate::journal::JournalQuery {
+            dir: Utf8PathBuf::from("/state/journal"),
+            key: None,
+            instance: "abcp1i0".to_owned(),
+            adopted: HashSet::new(),
+        };
+        let listing = stage_journals(&lua, query.clone()).unwrap();
+        let read =
+            stage_journal(&lua, Utf8PathBuf::from("/state/journal/x.journal"), None).unwrap();
+
+        discard(&lua, read);
+        assert!(matches!(begin_job(&lua, read), IoJobStart::Unknown));
+        assert!(matches!(
+            begin_job(&lua, listing),
+            IoJobStart::Journals { .. }
+        ));
+        stash_journals(&staging, listing, Vec::new());
+        discard(&lua, listing);
+        assert!(consume_journals(&lua, listing).is_none());
+
+        let listed = stage_journals(&lua, query).unwrap();
+        stash_journals(&staging, listed, Vec::new());
+        let pending = stage_journal(&lua, Utf8PathBuf::from("/j"), None).unwrap();
+        clear(&lua);
+        assert!(consume_journals(&lua, listed).is_none());
+        assert!(matches!(begin_job(&lua, pending), IoJobStart::Unknown));
     }
 }

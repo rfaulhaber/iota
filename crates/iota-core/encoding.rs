@@ -30,6 +30,28 @@ pub enum Encoding {
     Utf8Bom,
 }
 
+impl Encoding {
+    /// The encoding's name in a crash-recovery journal header
+    /// (workspaces_sessions.org WS-19). Journals outlive the process that
+    /// wrote them, so a name, once shipped, never changes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Encoding::Utf8 => "utf-8",
+            Encoding::Utf8Bom => "utf-8-bom",
+        }
+    }
+
+    /// The encoding [`name`](Self::name) spells as `name`; `None` for a name
+    /// this build does not know.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "utf-8" => Some(Encoding::Utf8),
+            "utf-8-bom" => Some(Encoding::Utf8Bom),
+            _ => None,
+        }
+    }
+}
+
 /// Detect the encoding of a byte slice from its prefix.
 ///
 /// Only BOM-based detection is implemented; the fallback is [`Encoding::Utf8`].
@@ -157,6 +179,17 @@ mod tests {
         let bytes = encode("hello", Encoding::Utf8Bom);
         assert_eq!(&bytes[..3], &UTF8_BOM);
         assert_eq!(&bytes[3..], b"hello");
+    }
+
+    #[test]
+    fn names_round_trip_and_unknown_names_are_none() {
+        for encoding in [Encoding::Utf8, Encoding::Utf8Bom] {
+            assert_eq!(Encoding::from_name(encoding.name()), Some(encoding));
+        }
+        assert_eq!(Encoding::Utf8.name(), "utf-8");
+        assert_eq!(Encoding::Utf8Bom.name(), "utf-8-bom");
+        assert_eq!(Encoding::from_name("latin-1"), None);
+        assert_eq!(Encoding::from_name("UTF-8"), None);
     }
 
     #[test]

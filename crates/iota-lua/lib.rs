@@ -5,6 +5,9 @@ mod buffers;
 pub mod client_request;
 pub mod command;
 pub mod completion;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod crash_recovery;
 pub mod diagnostics;
 pub mod error;
 #[cfg(test)]
@@ -12,6 +15,7 @@ pub mod error;
 mod graphemes;
 pub mod highlight;
 pub mod io_effects;
+pub mod journal;
 pub mod keymap;
 pub mod lsp;
 #[cfg(test)]

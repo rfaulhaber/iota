@@ -52,6 +52,78 @@ impl FileIdentity {
             ino: metadata.ino(),
         }
     }
+
+    /// The identity as one field of a crash-recovery journal's header
+    /// (workspaces_sessions.org WS-19): the modification time, the length
+    /// and, on Unix, the device and inode, comma-separated. The time is
+    /// `none` when the platform reported none, else seconds and nanoseconds
+    /// from the epoch, with a leading `-` for a time before it. Never holds a
+    /// tab or a newline.
+    pub fn to_header(&self) -> String {
+        let modified = match self.modified {
+            None => "none".to_owned(),
+            Some(time) => match time.duration_since(SystemTime::UNIX_EPOCH) {
+                Ok(after) => format!("{}.{:09}", after.as_secs(), after.subsec_nanos()),
+                Err(before) => {
+                    let before = before.duration();
+                    format!("-{}.{:09}", before.as_secs(), before.subsec_nanos())
+                }
+            },
+        };
+        #[cfg(unix)]
+        let field = format!("{modified},{},{},{}", self.len, self.dev, self.ino);
+        #[cfg(not(unix))]
+        let field = format!("{modified},{}", self.len);
+        field
+    }
+
+    /// Parse [`to_header`](Self::to_header)'s form; `None` for anything else.
+    /// A Unix build needs the device and inode — without them the identity
+    /// could never compare equal to a stat's — and any other build ignores
+    /// them.
+    pub fn from_header(field: &str) -> Option<Self> {
+        let mut parts = field.split(',');
+        let modified = match parts.next()? {
+            "none" => None,
+            time => Some(parse_header_time(time)?),
+        };
+        let len = parts.next()?.parse().ok()?;
+        #[cfg(unix)]
+        {
+            let dev = parts.next()?.parse().ok()?;
+            let ino = parts.next()?.parse().ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(Self {
+                modified,
+                len,
+                dev,
+                ino,
+            })
+        }
+        #[cfg(not(unix))]
+        Some(Self { modified, len })
+    }
+}
+
+/// `secs.nanos` after the epoch, or `-secs.nanos` before it.
+fn parse_header_time(text: &str) -> Option<SystemTime> {
+    let (before, magnitude) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (secs, nanos) = magnitude.split_once('.')?;
+    let nanos: u32 = nanos.parse().ok()?;
+    if nanos >= 1_000_000_000 {
+        return None;
+    }
+    let offset = std::time::Duration::new(secs.parse().ok()?, nanos);
+    if before {
+        SystemTime::UNIX_EPOCH.checked_sub(offset)
+    } else {
+        SystemTime::UNIX_EPOCH.checked_add(offset)
+    }
 }
 
 /// What a save expects to find at its target before replacing it (F1-3).
@@ -392,6 +464,245 @@ fn parent_dir_for_temp(target: &Utf8Path) -> Utf8PathBuf {
         Some(p) if !p.as_str().is_empty() => p.to_owned(),
         _ => Utf8PathBuf::from("."),
     }
+}
+
+/// Create `dir` and any missing parents. A state directory holds the user's
+/// history and text, so on Unix each directory made is `0o700` (the XDG rule
+/// for a state home); directories already there keep their mode.
+#[cfg(unix)]
+pub fn create_private_dirs(dir: &Utf8Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir.as_std_path())
+}
+
+#[cfg(not(unix))]
+pub fn create_private_dirs(dir: &Utf8Path) -> std::io::Result<()> {
+    fs_err::create_dir_all(dir.as_std_path())
+}
+
+// ── Crash-recovery journals (workspaces_sessions.org WS-19) ──────────
+
+/// The most buffer text a journal holds: a larger buffer is not journaled
+/// (WS-20), and a larger journal is not read.
+pub const JOURNAL_TEXT_CAP: usize = 16 * 1024 * 1024;
+
+/// How much of a journal is read for its header, and the allowance for the
+/// header beside [`JOURNAL_TEXT_CAP`] when the whole file is read.
+const JOURNAL_HEADER_LIMIT: usize = 64 * 1024;
+
+const JOURNAL_MAGIC: &str = "iota-journal";
+
+/// The header format this build writes and the newest it reads.
+const JOURNAL_VERSION: u32 = 1;
+
+/// What a journal is a snapshot of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JournalKind {
+    /// A buffer bound to this file, by its resolved path.
+    File(Utf8PathBuf),
+    /// A pathless buffer of the workspace with this resolved root, or of one
+    /// with no root.
+    Scratch { root: Option<Utf8PathBuf> },
+}
+
+/// A journal's first line: what the buffer was and what it believed about
+/// its file, so a recovery restores the metadata as well as the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalHeader {
+    pub kind: JournalKind,
+    pub encoding: encoding::Encoding,
+    pub lossy: bool,
+    /// The file the buffer last read or wrote, as it recorded it.
+    pub identity: Option<FileIdentity>,
+}
+
+/// A whole journal: its header and the buffer's text as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Journal {
+    pub header: JournalHeader,
+    pub text: String,
+}
+
+impl JournalHeader {
+    /// The header line, newline included: tab-separated magic, format
+    /// version, kind, encoding name, lossy flag, identity (or `-`), and the
+    /// path, the root, or nothing.
+    pub fn to_line(&self) -> String {
+        let (kind, place) = match &self.kind {
+            JournalKind::File(path) => ("file", path.as_str()),
+            JournalKind::Scratch { root } => {
+                ("scratch", root.as_deref().map_or("", Utf8Path::as_str))
+            }
+        };
+        let identity = self
+            .identity
+            .map_or_else(|| "-".to_owned(), |identity| identity.to_header());
+        format!(
+            "{JOURNAL_MAGIC}\t{JOURNAL_VERSION}\t{kind}\t{}\t{}\t{identity}\t{place}\n",
+            self.encoding.name(),
+            u8::from(self.lossy),
+        )
+    }
+
+    /// Parse a header line without its newline; the error is why it is not
+    /// one this build reads.
+    fn parse(line: &str) -> std::result::Result<Self, String> {
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.first() != Some(&JOURNAL_MAGIC) {
+            return Err("not a journal".to_owned());
+        }
+        let version: u32 = fields
+            .get(1)
+            .and_then(|field| field.parse().ok())
+            .ok_or_else(|| "no format version".to_owned())?;
+        if version > JOURNAL_VERSION {
+            return Err(format!(
+                "format version {version} is newer than this editor's {JOURNAL_VERSION}"
+            ));
+        }
+        let &[_, _, kind, encoding, lossy, identity, place] = fields.as_slice() else {
+            return Err(format!("{} header fields, not 7", fields.len()));
+        };
+        let kind = match (kind, place) {
+            ("file", "") => return Err("a file journal with no path".to_owned()),
+            ("file", path) => JournalKind::File(Utf8PathBuf::from(path)),
+            ("scratch", "") => JournalKind::Scratch { root: None },
+            ("scratch", root) => JournalKind::Scratch {
+                root: Some(Utf8PathBuf::from(root)),
+            },
+            (other, _) => return Err(format!("unknown kind {other:?}")),
+        };
+        let encoding = encoding::Encoding::from_name(encoding)
+            .ok_or_else(|| format!("unknown encoding {encoding:?}"))?;
+        let lossy = match lossy {
+            "0" => false,
+            "1" => true,
+            other => return Err(format!("bad lossy flag {other:?}")),
+        };
+        // An identity this build cannot compare (another platform's, say)
+        // costs only the disk check; the text is still the journal's.
+        let identity = match identity {
+            "-" => None,
+            field => FileIdentity::from_header(field),
+        };
+        Ok(Self {
+            kind,
+            encoding,
+            lossy,
+            identity,
+        })
+    }
+}
+
+fn malformed(path: &Utf8Path, reason: String) -> Error {
+    Error::MalformedJournal {
+        path: path.to_owned(),
+        reason,
+    }
+}
+
+/// Write a journal atomically: a temp file in the same directory, the
+/// header and the text, an fsync of the file, a rename. The directory is
+/// created (owner-only) if missing and the file lands owner-only, since it
+/// holds the user's text. Unlike [`write_atomic`] the directory is not
+/// fsynced after the rename: a journal that loses its last few seconds on
+/// power loss is still a journal (WS-20). A path or root holding a tab or a
+/// newline cannot be written into the one-line header and is refused.
+pub async fn write_journal(
+    path: &Utf8Path,
+    header: &JournalHeader,
+    text: impl Into<String>,
+) -> Result<()> {
+    let place = match &header.kind {
+        JournalKind::File(path) => Some(path),
+        JournalKind::Scratch { root } => root.as_ref(),
+    };
+    if place.is_some_and(|place| place.as_str().contains(['\t', '\n'])) {
+        return Err(malformed(
+            path,
+            "a path holding a tab or a newline cannot be journaled".to_owned(),
+        ));
+    }
+    let line = header.to_line();
+    let text = text.into();
+    let target = path.to_owned();
+    tokio::task::spawn_blocking(move || write_journal_blocking(&target, &line, &text))
+        .await
+        .map_err(|join_err| Error::Io(std::io::Error::other(join_err)))?
+}
+
+fn write_journal_blocking(target: &Utf8Path, line: &str, text: &str) -> Result<()> {
+    let parent = parent_dir_for_temp(target);
+    create_private_dirs(&parent)?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(PRIVATE_FILE_MODE));
+    }
+    let mut temp = builder.tempfile_in(&parent)?;
+    std::io::Write::write_all(&mut temp, line.as_bytes())?;
+    std::io::Write::write_all(&mut temp, text.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(target).map_err(|e| Error::Io(e.error))?;
+    Ok(())
+}
+
+/// Read a whole journal. A file past the size cap, or one that is not a
+/// regular file, is refused rather than read.
+pub async fn read_journal(path: &Utf8Path) -> Result<Journal> {
+    read_journal_within(path, JOURNAL_TEXT_CAP + JOURNAL_HEADER_LIMIT).await
+}
+
+async fn read_journal_within(path: &Utf8Path, limit: usize) -> Result<Journal> {
+    let bytes = read_prefix(path, limit + 1).await?;
+    if bytes.len() > limit {
+        return Err(malformed(path, format!("over the {limit}-byte size cap")));
+    }
+    let Some(newline) = bytes.iter().position(|&byte| byte == b'\n') else {
+        return Err(malformed(path, "no header line".to_owned()));
+    };
+    let header = parse_header_bytes(path, &bytes[..newline])?;
+    let mut bytes = bytes;
+    let text = String::from_utf8(bytes.split_off(newline + 1))
+        .map_err(|_| malformed(path, "the text is not UTF-8".to_owned()))?;
+    Ok(Journal { header, text })
+}
+
+/// Read a journal's header alone, from at most its first 64 KiB.
+pub async fn read_journal_header(path: &Utf8Path) -> Result<JournalHeader> {
+    let bytes = read_prefix(path, JOURNAL_HEADER_LIMIT).await?;
+    let Some(newline) = bytes.iter().position(|&byte| byte == b'\n') else {
+        return Err(malformed(path, "no header line".to_owned()));
+    };
+    parse_header_bytes(path, &bytes[..newline])
+}
+
+fn parse_header_bytes(path: &Utf8Path, line: &[u8]) -> Result<JournalHeader> {
+    let line = std::str::from_utf8(line)
+        .map_err(|_| malformed(path, "the header is not UTF-8".to_owned()))?;
+    JournalHeader::parse(line).map_err(|reason| malformed(path, reason))
+}
+
+/// The first `limit` bytes of the regular file at `path`. A FIFO or a device
+/// would block or never end, so anything else is refused.
+async fn read_prefix(path: &Utf8Path, limit: usize) -> Result<Vec<u8>> {
+    let owned = path.to_owned();
+    tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        use std::io::Read;
+        let file = fs_err::File::open(owned.as_std_path())?;
+        if !file.metadata()?.is_file() {
+            return Err(malformed(&owned, "not a regular file".to_owned()));
+        }
+        let mut bytes = Vec::new();
+        file.take(limit as u64).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+    .await
+    .map_err(|join_err| Error::Io(std::io::Error::other(join_err)))?
 }
 
 #[cfg(test)]
@@ -851,5 +1162,233 @@ mod tests {
 
         assert!(matches!(err, Error::ChangedOnDisk { .. }), "{err}");
         assert_eq!(fs_err::read(&referent).unwrap(), b"changed behind the link");
+    }
+
+    // ── Journals (workspaces_sessions.org WS-19) ─────────────────────
+
+    #[test]
+    fn an_identity_round_trips_through_its_header_field() {
+        let dir = tempdir();
+        let path = path_in(&dir, "a.txt");
+        fs_err::write(&path, b"abc").unwrap();
+        let identity = identity_of(&path);
+
+        let field = identity.to_header();
+
+        assert!(!field.contains(['\t', '\n']), "{field}");
+        assert_eq!(FileIdentity::from_header(&field), Some(identity));
+    }
+
+    #[test]
+    fn a_missing_and_a_pre_epoch_mtime_round_trip() {
+        let dir = tempdir();
+        let path = path_in(&dir, "a.txt");
+        fs_err::write(&path, b"abc").unwrap();
+        let base = identity_of(&path);
+        let before_epoch = SystemTime::UNIX_EPOCH - std::time::Duration::new(5, 500);
+        for modified in [None, Some(before_epoch), Some(SystemTime::UNIX_EPOCH)] {
+            let identity = FileIdentity { modified, ..base };
+            let field = identity.to_header();
+            assert_eq!(FileIdentity::from_header(&field), Some(identity), "{field}");
+        }
+        assert!(
+            FileIdentity {
+                modified: Some(before_epoch),
+                ..base
+            }
+            .to_header()
+            .starts_with("-5.000000500,"),
+        );
+        assert!(
+            FileIdentity {
+                modified: None,
+                ..base
+            }
+            .to_header()
+            .starts_with("none,"),
+        );
+    }
+
+    #[test]
+    fn a_malformed_identity_field_reads_as_none() {
+        for field in [
+            "",
+            "-",
+            "none",
+            "1.5,3",
+            "x,3,1,2",
+            "1.1000000000,3,1,2",
+            "1.0,3,1,2,9",
+        ] {
+            assert_eq!(FileIdentity::from_header(field), None, "{field:?}");
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            FileIdentity::from_header("1.000000000,3"),
+            None,
+            "a Unix build needs the device and inode"
+        );
+    }
+
+    fn file_header(path: &str, identity: Option<FileIdentity>) -> JournalHeader {
+        JournalHeader {
+            kind: JournalKind::File(Utf8PathBuf::from(path)),
+            encoding: Encoding::Utf8Bom,
+            lossy: true,
+            identity,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_journal_round_trips_its_header_and_text() {
+        let dir = tempdir();
+        let target = path_in(&dir, "a.txt");
+        fs_err::write(&target, b"on disk").unwrap();
+        let journal = path_in(&dir, "journal/k-i.journal");
+        let text = "caf\u{e9}\n\ttabbed\nno newline at the end";
+        let headers = [
+            file_header(target.as_str(), Some(identity_of(&target))),
+            JournalHeader {
+                kind: JournalKind::Scratch { root: None },
+                encoding: Encoding::Utf8,
+                lossy: false,
+                identity: None,
+            },
+            JournalHeader {
+                kind: JournalKind::Scratch {
+                    root: Some(Utf8PathBuf::from("/some root")),
+                },
+                encoding: Encoding::Utf8,
+                lossy: false,
+                identity: None,
+            },
+        ];
+        for header in headers {
+            write_journal(&journal, &header, text).await.unwrap();
+
+            let read = read_journal(&journal).await.unwrap();
+            assert_eq!(read.header, header);
+            assert_eq!(read.text, text);
+            assert_eq!(read_journal_header(&journal).await.unwrap(), header);
+            assert_eq!(
+                fs_err::metadata(&journal).unwrap().len() as usize,
+                header.to_line().len() + text.len()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_journal_and_its_new_directory_are_owner_only() {
+        let dir = tempdir();
+        let journal = path_in(&dir, "state/journal/k-i.journal");
+
+        write_journal(&journal, &file_header("/a", None), "x")
+            .await
+            .unwrap();
+
+        assert_eq!(mode_of(&journal), 0o600);
+        assert_eq!(mode_of(&path_in(&dir, "state/journal")), 0o700);
+        assert_eq!(mode_of(&path_in(&dir, "state")), 0o700);
+    }
+
+    #[tokio::test]
+    async fn a_journal_path_holding_a_tab_or_a_newline_is_refused() {
+        let dir = tempdir();
+        let journal = path_in(&dir, "k-i.journal");
+        for path in ["/a\tb", "/a\nb"] {
+            let err = write_journal(&journal, &file_header(path, None), "x")
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::MalformedJournal { .. }), "{err}");
+        }
+        let scratch = JournalHeader {
+            kind: JournalKind::Scratch {
+                root: Some(Utf8PathBuf::from("/r\too")),
+            },
+            encoding: Encoding::Utf8,
+            lossy: false,
+            identity: None,
+        };
+        assert!(write_journal(&journal, &scratch, "x").await.is_err());
+        assert!(!journal.exists(), "nothing was written");
+    }
+
+    #[tokio::test]
+    async fn a_journal_over_the_size_cap_is_refused() {
+        let dir = tempdir();
+        let journal = path_in(&dir, "k-i.journal");
+        let header = file_header("/a", None);
+        let limit = header.to_line().len() + 4;
+        write_journal(&journal, &header, "1234").await.unwrap();
+        assert_eq!(
+            read_journal_within(&journal, limit).await.unwrap().text,
+            "1234"
+        );
+
+        write_journal(&journal, &header, "12345").await.unwrap();
+        let err = read_journal_within(&journal, limit).await.unwrap_err();
+
+        assert!(matches!(err, Error::MalformedJournal { .. }), "{err}");
+    }
+
+    /// The identity is metadata about the disk, not the journal's content:
+    /// one this build cannot read is dropped, and the journal still reads.
+    #[tokio::test]
+    async fn an_identity_this_build_cannot_read_is_none() {
+        let dir = tempdir();
+        let journal = path_in(&dir, "k-i-1.journal");
+        let good = file_header("/a", None).to_line();
+        let mut fields = vec!["not an identity"];
+        if cfg!(unix) {
+            // Another platform's identity: no device or inode.
+            fields.push("1.000000000,3");
+        }
+        for field in fields {
+            let line = good.replacen("\t-\t", &format!("\t{field}\t"), 1);
+            fs_err::write(&journal, format!("{line}text")).unwrap();
+
+            let read = read_journal(&journal).await.unwrap();
+
+            assert_eq!(read.header.identity, None, "{field:?}");
+            assert_eq!(read.header.kind, JournalKind::File(Utf8PathBuf::from("/a")));
+            assert_eq!(read.text, "text");
+            assert_eq!(read_journal_header(&journal).await.unwrap(), read.header);
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_and_newer_journals_are_refused() {
+        let dir = tempdir();
+        let journal = path_in(&dir, "k-i.journal");
+        let good = file_header("/a", None).to_line();
+        let newer = good.replacen("\t1\t", "\t2\t", 1);
+        let cases = [
+            "no header line at all".to_owned(),
+            "iota-journal\t1\tfile\n".to_owned(),
+            good.replacen("iota-journal", "vim-swap", 1),
+            good.replacen("utf-8-bom", "latin-1", 1),
+            good.replacen("\tfile\t", "\tfolder\t", 1),
+            good.replacen("\t/a\n", "\t\n", 1),
+            good.replacen("\t1\t", "\tone\t", 1),
+            newer.clone(),
+        ];
+        for case in &cases {
+            fs_err::write(&journal, format!("{case}text")).unwrap();
+            let err = read_journal(&journal).await.unwrap_err();
+            assert!(
+                matches!(err, Error::MalformedJournal { .. }),
+                "{case:?}: {err}"
+            );
+            assert!(read_journal_header(&journal).await.is_err(), "{case:?}");
+        }
+        fs_err::write(&journal, format!("{newer}text")).unwrap();
+        let err = read_journal_header(&journal).await.unwrap_err().to_string();
+        assert!(err.contains("newer"), "{err}");
+
+        let mut bytes = good.into_bytes();
+        bytes.extend_from_slice(b"\xff not UTF-8");
+        fs_err::write(&journal, bytes).unwrap();
+        assert!(read_journal(&journal).await.is_err());
     }
 }

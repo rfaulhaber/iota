@@ -35,6 +35,7 @@ use parking_lot::Mutex;
 
 use crate::client_request::{self, ClientRequestEffect};
 use crate::io_effects::{self, IoJobStart};
+use crate::journal;
 use crate::replace_jobs;
 use crate::scheduler::{JobId, Scheduler};
 use crate::stale::{self, StaleGuard};
@@ -875,6 +876,50 @@ impl Dispatcher {
                                 .await
                                 .map_err(|err| format!("remove failed: {err}"));
                             io_effects::drop_entry(&staging, token);
+                            gate.send(Resumption {
+                                id,
+                                value: ResumeValue::Outcome(outcome.map_err(JobFailure::from)),
+                            });
+                            Ok::<(), JobError>(())
+                        }))
+                    }
+                    // The recovery reads (WS-22): the foreign journals'
+                    // headers, or one journal whole with its file's identity
+                    // now, stage back like a listing for the `iota.recovery`
+                    // privates to consume.
+                    IoJobStart::Journals { query } => {
+                        Some(self.scheduler.spawn(move |_cancel| async move {
+                            let outcome: Result<(), String> =
+                                match journal::list_journals(query).await {
+                                    Ok(rows) => {
+                                        io_effects::stash_journals(&staging, token, rows);
+                                        Ok(())
+                                    }
+                                    Err(err) => {
+                                        io_effects::drop_entry(&staging, token);
+                                        Err(format!("list failed: {err}"))
+                                    }
+                                };
+                            gate.send(Resumption {
+                                id,
+                                value: ResumeValue::Outcome(outcome.map_err(JobFailure::from)),
+                            });
+                            Ok::<(), JobError>(())
+                        }))
+                    }
+                    IoJobStart::Journal { file, path } => {
+                        Some(self.scheduler.spawn(move |_cancel| async move {
+                            let outcome: Result<(), String> =
+                                match journal::read_recovery(file, path).await {
+                                    Ok(recovered) => {
+                                        io_effects::stash_journal(&staging, token, recovered);
+                                        Ok(())
+                                    }
+                                    Err(err) => {
+                                        io_effects::drop_entry(&staging, token);
+                                        Err(format!("read failed: {err}"))
+                                    }
+                                };
                             gate.send(Resumption {
                                 id,
                                 value: ResumeValue::Outcome(outcome.map_err(JobFailure::from)),

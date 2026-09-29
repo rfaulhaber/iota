@@ -1,13 +1,21 @@
--- External change and recovery policy (docs/workspaces_sessions.org WS-17, §5).
+-- External change and crash recovery policy (docs/workspaces_sessions.org
+-- WS-17, WS-19..WS-22, §5, §6).
 --
 -- Rust watches the directories of open files and fires `file-changed` when a
--- buffer's file no longer matches what the buffer read or wrote. This module
--- is the default answer to it: a buffer without unsaved changes reloads in
--- place with its carets kept, one with unsaved changes keeps its text and
--- says so (the save prompt is the conflict UI), a removed file is a message.
+-- buffer's file no longer matches what the buffer read or wrote. The first half
+-- of this module is the default answer to it: a buffer without unsaved changes
+-- reloads in place with its carets kept, one with unsaved changes keeps its text
+-- and says so (the save prompt is the conflict UI), a removed file is a message.
 -- Every report is addressed to the buffer (WS-18), so each client showing it
 -- sees it. A user who wants another policy removes the `recovery.autoread`
 -- handler and adds their own.
+--
+-- The second half is the policy over the crash-recovery journal. Rust writes a
+-- snapshot of each modified buffer under the state directory and leaves those
+-- of a process that died behind; here is which buffers are journaled, the
+-- offers to bring foreign journals back (at `edit` and at session restore), and
+-- the commands that list and delete them. Recovery is offered, never forced:
+-- declining keeps the journal.
 
 iota.settings.define{
   name = "file.autoread",
@@ -64,3 +72,452 @@ iota.hook.add("file-changed", function(ev)
     schedule_reload(buf)
   end
 end, { id = "recovery.autoread" })
+
+-- ── Crash recovery ──────────────────────────────────────────────────────────
+
+-- The engine (`iota.recovery.__*`, crates/iota-lua/journal.rs) installs its
+-- bindings into this table, before or after this module loads.
+iota.recovery = iota.recovery or {}
+
+iota.settings.define{
+  name = "recovery.journal",
+  type = "boolean",
+  default = true,
+  doc = "Journal this buffer's unsaved changes so a crash does not lose them",
+}
+
+-- Asked by the journal's drain, at each tick, of every modified buffer that has
+-- changed since it was journaled. The setting turns journaling off, not the tick.
+function iota.recovery.__journal_policy(buf)
+  return iota.settings.get("recovery.journal", { buffer = buf }) ~= false
+    and not iota.buffer.is_transient(buf)
+end
+
+local function resolve(path)
+  if iota.io and iota.io.resolve then return iota.io.resolve(path) end
+  return path
+end
+
+-- Every wrapper that parks refuses a context that cannot, before it stages
+-- anything, as the `iota.fs` shims do.
+local function must_park(name)
+  if not coroutine.isyieldable() then
+    error(name .. ": must run inside a command (it parks)", 3)
+  end
+end
+
+local function unavailable()
+  return nil, { code = "unavailable", message = "recovery unavailable" }
+end
+
+-- The foreign journals — those another process wrote, not ones this process
+-- wrote or adopted — newest first [yields]: `{ file, kind = "file"|"scratch",
+-- path | root, at, size, encoding, lossy, disk }`. `opts.path` limits the list
+-- to one file's. Returns `nil, { code, message }` without a state directory
+-- (`unavailable`) or when the listing failed or was swept (C-g).
+function iota.recovery.journals(opts)
+  must_park("iota.recovery.journals")
+  if iota.recovery.__stage_list == nil then return unavailable() end
+  local token, err = iota.recovery.__stage_list(opts and opts.path)
+  if not token then return nil, err end
+  local ok, why = coroutine.yield({ __effect = "io", token = token })
+  if not ok then return nil, { code = "io_list", message = why } end
+  local rows = iota.recovery.__take_list(token)
+  if rows == nil then return nil, { code = "io_list", message = "listing was cancelled" } end
+  return rows
+end
+
+-- Read a journal whole [yields]. Returns a handle for `matches` and `apply`,
+-- or `nil, { code, message }`. A file's identity is read with it, as it is
+-- now, so `apply` records what a later save should check the disk against.
+function iota.recovery.read(row)
+  must_park("iota.recovery.read")
+  if iota.recovery.__stage_read == nil then return unavailable() end
+  local token = iota.recovery.__stage_read(row.file, row.kind == "file" and row.path or nil)
+  local ok, why = coroutine.yield({ __effect = "io", token = token })
+  if not ok then return nil, { code = "io_read", message = why } end
+  return token
+end
+
+-- Whether a read journal's text is the buffer's.
+function iota.recovery.matches(buf, handle)
+  return iota.recovery.__matches(buf, handle)
+end
+
+-- Replace the buffer's text with a read journal's as one undo node, modified,
+-- and take the journal over as the buffer's own. Consumes the handle either
+-- way. Every window's carets stay where they were, as a reload keeps them; the
+-- replacement itself would carry them to the end of the new text. Returns
+-- `true`, or `nil, { code, message }`.
+function iota.recovery.apply(buf, handle)
+  local views, carets = buf:views(), {}
+  for i, view in ipairs(views) do carets[i] = iota.window.__cursor_rows(view) end
+  local ok, err = iota.recovery.__apply(buf, handle)
+  if not ok then return nil, err end
+  -- The replacement is an edit the acting command has not acknowledged.
+  buf:sync()
+  for i, view in ipairs(views) do iota.window.__apply_cursors(view, carets[i]) end
+  return true
+end
+
+-- Drop a read journal that will not be applied.
+function iota.recovery.release(handle)
+  iota.io.__discard(handle)
+end
+
+-- Read a journal and apply it to `buf` [yields]. Refuses (`closed`,
+-- `modified`) when the buffer was closed or edited while the read ran.
+function iota.recovery.recover(buf, row)
+  must_park("iota.recovery.recover")
+  local version, name = buf:version(), iota.buffer.name(buf)
+  local handle, err = iota.recovery.read(row)
+  if not handle then return nil, err end
+  if not iota.buffer.is_open(buf) then
+    iota.recovery.release(handle)
+    return nil, { code = "closed", message = name .. " was closed" }
+  end
+  if buf:version() ~= version then
+    iota.recovery.release(handle)
+    return nil, { code = "modified", message = name .. " changed while its journal was read" }
+  end
+  return iota.recovery.apply(buf, handle)
+end
+
+-- Delete a journal file [yields].
+function iota.recovery.discard(row)
+  must_park("iota.recovery.discard")
+  return iota.fs.remove(row.file)
+end
+
+-- Journal files whose recovery the user declined, for this process: `n` stops
+-- the asking, never the journal (WS-22).
+local declined = {}
+
+-- The client that was asked has left: nobody remains to answer, or to be told.
+local function departed(ctx)
+  return ctx ~= nil and ctx.client ~= nil and iota.window.is_departed(ctx.client)
+end
+
+local function release_all(offers)
+  for _, offer in ipairs(offers) do
+    if offer.handle then iota.recovery.release(offer.handle) end
+  end
+end
+
+local function stamp(at)
+  return os.date("%Y-%m-%d %H:%M", at)
+end
+
+local function declined_message()
+  iota.message("unsaved changes not recovered; recover-list shows them, recover-discard deletes them")
+end
+
+-- The edit-time offer [yields]: `buf` has just loaded its file, and a foreign
+-- journal for it may hold work a crash cost. A journal equal to the file is
+-- deleted unasked; a different one is offered by time. The listing, the read
+-- and the prompt all come first, and the apply checks once more that the buffer
+-- is still open and untouched, since a prompt waits as long as a person does.
+-- Only the newest journal of a file is offered; older ones stay in
+-- `recover-list`.
+function iota.recovery.offer_file(ctx, buf)
+  must_park("iota.recovery.offer_file")
+  local path = buf:file_path()
+  if path == nil or iota.recovery.__stage_list == nil then return end
+  local version = buf:version()
+  local function untouched()
+    return iota.buffer.is_open(buf) and not buf:is_modified() and buf:version() == version
+  end
+
+  local rows = iota.recovery.journals({ path = path })
+  if not rows then return end
+  local row = rows[1]
+  if row == nil or declined[row.file] then return end
+  local handle = iota.recovery.read(row)
+  if not handle then return end
+  if not untouched() then return iota.recovery.release(handle) end
+  if iota.recovery.matches(buf, handle) then
+    iota.recovery.release(handle)
+    iota.recovery.discard(row)
+    return
+  end
+
+  local name = iota.buffer.name(buf)
+  local answer = iota.prompt(string.format("Recover unsaved changes to %s from %s? (y/n) ", name, stamp(row.at)))
+  if departed(ctx) then return iota.recovery.release(handle) end
+  if not (answer and answer:match("^%s*[yY]")) then
+    iota.recovery.release(handle)
+    declined[row.file] = true
+    return declined_message()
+  end
+  if not untouched() then
+    iota.recovery.release(handle)
+    if iota.buffer.is_open(buf) then
+      iota.message("recovery: " .. name .. " changed while asked; its journal is kept (recover-list)")
+    end
+    return
+  end
+  local ok, err = iota.recovery.apply(buf, handle)
+  if not ok then
+    iota.message("recovery: " .. err.message)
+    return
+  end
+  iota.status("recovered unsaved changes to " .. name)
+end
+
+-- The foreign journals `ws` should be asked about: the newest for each file
+-- the session listed or that lies in the workspace, and the scratch journals
+-- of its root.
+local function workspace_rows(ws, listed, rows)
+  local root = ws:root() and resolve(ws:root())
+  local seen, wanted = {}, {}
+  for _, row in ipairs(rows) do
+    local mine = false
+    if row.kind == "file" then
+      -- Newest first, so the first row for a file is the one offered.
+      if not seen[row.path] then
+        seen[row.path] = true
+        local owner = iota.workspace.for_path(row.path)
+        mine = listed[row.path] or (owner ~= nil and owner:id() == ws:id())
+      end
+    else
+      mine = row.root == root
+    end
+    if mine and not declined[row.file] then wanted[#wanted + 1] = row end
+  end
+  return wanted
+end
+
+-- Bring one offered journal back [yields for a file not open]. Returns the
+-- buffer it was applied to, or `nil, reason`; a journal that could not be
+-- applied is kept.
+local function apply_offer(ctx, ws, offer)
+  local row = offer.row
+  if row.kind == "scratch" then
+    local buf = iota.create_buffer("", { workspace = ws })
+    local ok, err = iota.recovery.apply(buf, offer.handle)
+    if not ok then
+      buf:close()
+      return nil, err.message
+    end
+    return buf
+  end
+
+  local buf = offer.buffer
+  if buf == nil then
+    -- Opened meanwhile by someone else: not the buffer that was checked.
+    if iota.buffer.find(row.path) then
+      iota.recovery.release(offer.handle)
+      return nil, row.path .. " was opened while asked"
+    end
+    local status
+    buf, status = iota.buffer.load(ctx, row.path)
+    if not buf then
+      iota.recovery.release(offer.handle)
+      return nil, status.message
+    end
+    iota.hook.run("buffer-open", { buffer = buf, path = row.path })
+  elseif not iota.buffer.is_open(buf) then
+    iota.recovery.release(offer.handle)
+    return nil, row.path .. " was closed while asked"
+  elseif buf:is_modified() or buf:version() ~= offer.version then
+    iota.recovery.release(offer.handle)
+    return nil, row.path .. " changed while asked"
+  end
+  local ok, err = iota.recovery.apply(buf, offer.handle)
+  if not ok then return nil, err.message end
+  return buf
+end
+
+-- The restore-time offer [yields]: the foreign journals for the files a
+-- session listed (`listed`, a set of resolved paths) or that lie in `ws`, and
+-- for its root's scratch buffers, in one question. Journals equal to their open
+-- buffer are deleted unasked; a modified open buffer is left alone. As at
+-- `edit`, every read and the prompt come before any apply, and each apply
+-- checks its own buffer again.
+function iota.recovery.offer_workspace(ctx, ws, listed)
+  must_park("iota.recovery.offer_workspace")
+  if iota.recovery.__stage_list == nil then return end
+  local rows = iota.recovery.journals()
+  if not rows then return end
+
+  local offers = {}
+  for _, row in ipairs(workspace_rows(ws, listed or {}, rows)) do
+    offers[#offers + 1] = { row = row, handle = iota.recovery.read(row) }
+  end
+
+  local asked, equal = {}, {}
+  for _, offer in ipairs(offers) do
+    local row = offer.row
+    if offer.handle then
+      local buf = row.kind == "file" and iota.buffer.find(row.path) or nil
+      if buf and buf:is_modified() then
+        iota.recovery.release(offer.handle)
+      elseif buf and iota.recovery.matches(buf, offer.handle) then
+        iota.recovery.release(offer.handle)
+        equal[#equal + 1] = row
+      else
+        offer.buffer = buf
+        offer.version = buf and buf:version()
+        asked[#asked + 1] = offer
+      end
+    end
+  end
+  for _, row in ipairs(equal) do iota.recovery.discard(row) end
+  if #asked == 0 or departed(ctx) then return release_all(asked) end
+
+  local answer = iota.prompt(string.format("Recover unsaved changes in %d %s? (y/n) ", #asked,
+    #asked == 1 and "buffer" or "buffers"))
+  if departed(ctx) then return release_all(asked) end
+  if not (answer and answer:match("^%s*[yY]")) then
+    release_all(asked)
+    for _, offer in ipairs(asked) do declined[offer.row.file] = true end
+    return declined_message()
+  end
+
+  local recovered, kept = 0, {}
+  for _, offer in ipairs(asked) do
+    local buf, why = apply_offer(ctx, ws, offer)
+    if buf then
+      recovered = recovered + 1
+    else
+      kept[#kept + 1] = why
+    end
+  end
+  if recovered > 0 then
+    iota.status(string.format("recovered unsaved changes in %d %s", recovered,
+      recovered == 1 and "buffer" or "buffers"))
+  end
+  for _, why in ipairs(kept) do
+    iota.message("recovery: " .. why .. "; its journal is kept (recover-list)")
+  end
+end
+
+-- Quitting with unsaved changes is allowed (WS-21): the journal keeps them and
+-- the next start offers them back. Saying so is what tells the user the work
+-- was not lost. Only what the journal will actually hold is counted: the
+-- engine's `__journalable` answers for what it can write (a state directory,
+-- unsaved text, under the cap, a path a header can carry) and the policy for
+-- what it may.
+iota.hook.add("before-quit", function()
+  local journalable = iota.recovery.__journalable
+  if not journalable then return end
+  local kept = 0
+  for _, buf in ipairs(iota.buffers()) do
+    if journalable(buf) and iota.recovery.__journal_policy(buf) then
+      kept = kept + 1
+    end
+  end
+  if kept > 0 then
+    iota.message(string.format("%d unsaved %s kept for recovery", kept, kept == 1 and "buffer" or "buffers"))
+  end
+end, { id = "recovery.hot-exit" })
+
+-- ── Commands ────────────────────────────────────────────────────────────────
+
+local DISK = { same = "unchanged", changed = "changed", missing = "removed" }
+
+local function row_line(index, row)
+  local what = row.kind == "file" and row.path or ("[scratch]" .. (row.root and ("  " .. row.root) or ""))
+  return string.format("%3d  %s  %7d B  %-9s  %s", index, stamp(row.at), row.size,
+    row.disk and DISK[row.disk] or "", what)
+end
+
+-- The open workspace rooted at `root`, else `fallback`.
+local function workspace_rooted_at(root, fallback)
+  if root then
+    for _, ws in ipairs(iota.workspace.list()) do
+      if ws:root() and resolve(ws:root()) == root then return ws end
+    end
+  end
+  return fallback
+end
+
+-- `<cr>` on a `recover-list` row [yields]: the journal's text goes into a
+-- buffer shown in the window the list came from. A file opens (or switches) as
+-- `edit` would; a scratch journal gets a scratch buffer of the workspace it
+-- was written in when that is open, else of the acting one. A buffer with
+-- unsaved changes is refused rather than overwritten.
+local function recover_row(ctx, session, row)
+  if session.origin_view then iota.window.focus_view(ctx, session.origin_view:id()) end
+  if row.kind == "scratch" then
+    local buf = iota.create_buffer("", { workspace = workspace_rooted_at(row.root, ctx.workspace) })
+    local ok, err = iota.recovery.recover(buf, row)
+    if not ok then
+      buf:close()
+      iota.message("recover-list: " .. err.message)
+      return
+    end
+    iota.buffer.show(ctx, buf)
+    iota.status("recovered unsaved changes in a scratch buffer")
+    return
+  end
+
+  local open = iota.buffer.find(row.path)
+  if open and open:is_modified() then
+    iota.message("recover-list: " .. row.path .. " has unsaved changes; save or reload it first")
+    return
+  end
+  local view, status, kind = iota.buffer.open(ctx, row.path)
+  if not view then
+    iota.message("recover-list: " .. status.message)
+    return
+  end
+  local buf = view:buffer()
+  buf:sync()
+  if kind == "loaded" then
+    iota.hook.run("buffer-open", { view = view, buffer = buf, path = row.path })
+  end
+  local ok, err = iota.recovery.recover(buf, row)
+  if not ok then
+    iota.message("recover-list: " .. err.message)
+    return
+  end
+  iota.status("recovered unsaved changes to " .. row.path)
+end
+
+iota.command.define("recover-list", function(ctx)
+  local rows, err = iota.recovery.journals()
+  if not rows then
+    iota.message("recover-list: " .. err.message)
+    return
+  end
+  if #rows == 0 then
+    iota.status("no journals to recover")
+    return
+  end
+  local lines = {}
+  for i, row in ipairs(rows) do lines[i] = row_line(i, row) end
+  local session = iota.project.results_session(ctx, { on_select = function(sctx, s, line)
+    local row = rows[tonumber(line:match("^%s*(%d+)")) or 0]
+    if not row then iota.message("no journal on this line"); return end
+    recover_row(sctx, s, row)
+  end })
+  local buf = session.buffer
+  buf:sync()
+  buf:insert(0, table.concat(lines, "\n") .. "\n")
+  session.view:set_selections({ { anchor = 0, head = 0 } })
+  iota.status(#lines .. (#lines == 1 and " journal" or " journals"))
+end, { desc = "List the journals of unsaved changes left by earlier sessions; <cr> recovers one" })
+
+iota.command.define("recover-discard", function(ctx)
+  local path = ctx.args and ctx.args[1] or ctx.buffer:file_path()
+  if path == nil then
+    iota.message("usage: recover-discard [path] (this buffer has no file)")
+    return
+  end
+  local rows, err = iota.recovery.journals({ path = path })
+  if not rows then
+    iota.message("recover-discard: " .. err.message)
+    return
+  end
+  local removed = 0
+  for _, row in ipairs(rows) do
+    local ok, why = iota.recovery.discard(row)
+    if ok then
+      removed = removed + 1
+    else
+      iota.message("recover-discard: " .. row.file .. ": " .. why.message)
+    end
+  end
+  iota.status(string.format("discarded %d %s for %s", removed, removed == 1 and "journal" or "journals", path))
+end, { desc = "Delete the journals of unsaved changes to a file: recover-discard [path]" })

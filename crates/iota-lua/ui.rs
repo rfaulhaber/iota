@@ -229,7 +229,7 @@ fn addressed_buffer(opts: Option<mlua::Table>) -> mlua::Result<Option<BufferId>>
     Ok(buffer.map(|buffer| buffer.id()))
 }
 
-fn push(lua: &Lua, effect: UiEffect) -> mlua::Result<()> {
+pub(crate) fn push(lua: &Lua, effect: UiEffect) -> mlua::Result<()> {
     let effects = lua
         .app_data_ref::<UiEffects>()
         .ok_or_else(|| mlua::Error::external("ui effects queue not initialized"))?;

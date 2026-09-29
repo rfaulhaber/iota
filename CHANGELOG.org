@@ -230,6 +230,24 @@ runs one scenario set under vim, emacs and cua.
   saving it then asks before overwriting; a removed file is reported,
   and saving recreates it. Every client showing the buffer sees the
   report. Your own saves never announce themselves.
+- Unsaved changes survive a crash and a quit
+  (=docs/workspaces_sessions.org= PS-5): iota keeps a journal of every
+  buffer with unsaved changes — files, and scratch buffers with text —
+  under the state directory, written three seconds after typing stops
+  (thirty at most while it goes on) and removed whenever the buffer is
+  saved, reloaded or closed. Quitting with unsaved changes is allowed
+  and says "N unsaved buffers kept for recovery". At the next start
+  the restore asks once whether to bring back what an earlier session
+  left, and opening a file that has a journal asks for that file,
+  naming the journal's time: yes puts the text back as one undoable
+  change (undo returns the file on disk) with the buffer still
+  unsaved, no keeps the journal. =recover-list= shows the journals
+  (=<cr>= recovers one), =recover-discard [path]= deletes a file's;
+  =recovery.journal= (default on, settable per buffer) turns
+  journaling off. The session is now also saved a few seconds after
+  it changes, not only when a client leaves.
+- The debug client shows the server's last words — a quit's report —
+  before it exits.
 
 ** Protocol
 - Wire 1.x → 2.0 (GC-P), breaking: the GU-1 =Style= widening

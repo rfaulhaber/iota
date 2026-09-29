@@ -2116,6 +2116,32 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     rewritten. Sixty-two tests; workspace green, clippy clean; live
     smoke: a temp-and-rename replacement reloads with the caret kept,
     a modified buffer keeps its text, the =reload= prompt.
+    PS-5 landed 2026-09-29 — the crash-recovery journal
+    (=crates/iota-lua/journal.rs=: a snapshot of every modified buffer
+    under =<state>/journal/=, named per process and buffer so no
+    process overwrites another's, written three seconds after the last
+    change or at a thirty-second ceiling on a Rust timer, removed on
+    every transition to clean by the per-segment sweep, flushed twice
+    at the serve loop's exit — hot exit), the journal format and
+    =FileIdentity='s header form in core, the foreign listing and the
+    journal read as staged io jobs, and in Lua the recovery offers (one
+    prompt at the end of every restore, one per file at =edit=; equal
+    journals deleted unasked; =y= one undo node, modified, the adopted
+    journal replaced by the buffer's own once that lands; =n= keeps
+    it), =recover-list=/=recover-discard=, =recovery.journal=, the hot-
+    exit report, and the session's save on the journal tick. The
+    design was amended first: a journal keyed by path alone would have
+    been overwritten the moment a user who declined its recovery typed.
+    One opus verification pass the same day refuted adoption on three
+    shapes (the same row recovered twice, two buffers on one path, a
+    journal discarded while asked) — fixed with provisional adoption
+    and names that carry the buffer, the reproductions kept as tests;
+    integration had caught a replaced journal left behind at exit.
+    A hundred and thirteen new tests across Lua, engine, core, staging
+    and server; workspace green, clippy clean; live smoke: =kill -9=
+    after typing, restart, the text back with =y=, the file untouched,
+    a quit that keeps it, and a quit a moment after typing that the
+    exit flush still journals.
 82. [ ] (opened 2026-09-29): *Interactive commands* — design opened as
     =docs/commands.org= (decisions MX-1..MX-12, slices MXS-1..MXS-2),
     a digression between PS-2 and PS-3 pulled forward from Phase 12's

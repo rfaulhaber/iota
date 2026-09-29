@@ -78,11 +78,18 @@ pub fn run<R: BufRead + 'static, W: Write + 'static>(
                 // The server pushes unsolicited state while the REPL idles at
                 // its prompt (a demoted command resuming, a background parse
                 // installing — docs/async-loop.org AL1-2): apply whatever has
-                // arrived so the reprint shows the present, not the past.
-                if client.drain().is_err() {
+                // arrived so the reprint shows the present, not the past. A
+                // server that has left delivered its last words (a quit's
+                // report, then `Shutdown`) before its transport closed; they
+                // are applied by the time the drain errs, so print them too.
+                let drained = client.drain();
+                render(client, &mut *output.borrow_mut())?;
+                if drained.is_err() || !client.is_running() {
+                    if drained.is_ok() {
+                        writeln!(output.borrow_mut(), "server shut down")?;
+                    }
                     break;
                 }
-                render(client, &mut *output.borrow_mut())?;
                 continue;
             }
             Action::Clip => {
@@ -203,11 +210,13 @@ pub fn run<R: BufRead + 'static, W: Write + 'static>(
         // the REPL idled (docs/async-loop.org AL1-2), and `tick` returns on the
         // *first* render in the queue — drain the rest so the print below is
         // the latest state, not a stale intermediate.
-        if client.tick().is_err() || client.drain().is_err() {
-            break;
-        }
-        if !client.is_running() {
-            writeln!(output.borrow_mut(), "server shut down")?;
+        let failed = client.tick().is_err() || client.drain().is_err();
+        if failed || !client.is_running() {
+            // As at a refresh: what arrived before the goodbye is applied.
+            render(client, &mut *output.borrow_mut())?;
+            if !failed {
+                writeln!(output.borrow_mut(), "server shut down")?;
+            }
             break;
         }
         render(client, &mut *output.borrow_mut())?;

@@ -30,6 +30,7 @@ use iota_core::view::ViewId as CoreViewId;
 use iota_lua::client_request::{ClientRequestEffect, ClientRequests};
 use iota_lua::command::{CommandId, Dispatcher};
 use iota_lua::completion;
+use iota_lua::journal;
 use iota_lua::keymap::InputRouter;
 use iota_lua::lsp;
 use iota_lua::project_search;
@@ -170,6 +171,9 @@ impl Server {
         // instances, and debounced document sync. CORE_LSP's policy wrappers
         // (loaded by keymap::install below) bind to it.
         lsp::install(runtime.lua(), Arc::clone(&scheduler))?;
+        // The crash-recovery journal (workspaces_sessions.org WS-19..WS-21):
+        // its timer and its writes ride the same scheduler.
+        journal::install(runtime.lua(), Arc::clone(&scheduler))?;
         syntax_jobs::install(runtime.lua(), scheduler);
         // The file watcher (workspaces_sessions.org WS-16): its thread starts
         // with the first buffer that has a path.
@@ -331,6 +335,7 @@ impl Server {
         search_jobs::set_waker(runtime.lua(), Arc::clone(&waker));
         lsp::set_waker(runtime.lua(), Arc::clone(&waker));
         watch::set_waker(runtime.lua(), Arc::clone(&waker));
+        journal::set_waker(runtime.lua(), Arc::clone(&waker));
         syntax_jobs::set_waker(runtime.lua(), waker);
 
         // P4-15: persistence is a property of *having a listener*, captured
@@ -455,6 +460,13 @@ impl ServeLoop {
         initial: Vec<ServerTransport>,
     ) -> Result<(), Disconnected> {
         let result = self.run_inner(events_rx, initial);
+        // Hot exit (WS-21): every way the loop ends lands here, so the journal
+        // catches up on the last seconds of typing before the drain below
+        // waits for it. Two rounds: the second retires the journals the
+        // first round's writes replaced, which waits on their landing.
+        journal::flush(self.runtime.lua());
+        iota_lua::io_effects::drain_writes(self.runtime.lua(), std::time::Duration::from_secs(5));
+        journal::flush(self.runtime.lua());
         // AL2-5: an in-flight atomic write survives the loop's return only if
         // we wait for it — dropping the runtime aborts its task at the next
         // await point, which is not corruption (temp + rename) but *is* a
@@ -714,6 +726,19 @@ impl ServeLoop {
             }
             self.broadcast_to_observers(None, None);
         }
+        // The journal tick (WS-20): at its deadline the drain writes and fires
+        // `journal-tick`, whose handlers spawn (the session save) and report
+        // to buffers (the size cap); the tail dispatches and routes them.
+        let ticked = {
+            let Self { runtime, .. } = &mut *self;
+            journal::drain(runtime.lua())
+        };
+        if ticked {
+            if self.after_segment(None).shutdown {
+                return true;
+            }
+            self.broadcast_to_observers(None, None);
+        }
         false
     }
 
@@ -782,6 +807,9 @@ impl ServeLoop {
         // The watcher's sweep (WS-16): watch the paths of newly opened or
         // re-pointed buffers, release closed ones.
         watch::note_paths(self.runtime.lua());
+        // The journal's sweep (WS-20/WS-21): note changed buffers for the idle
+        // tick and remove the journals of buffers that became clean or closed.
+        journal::note_edits(self.runtime.lua());
         // The completion-session sweep (docs/completion.org CP-3): re-derive
         // each live session's prefix and liveness. One map check when no
         // session is open. The owner's focused view is the acting view — the
@@ -7779,5 +7807,228 @@ mod tests {
             .send(FromClient::Notification(ClientNotification::Goodbye))
             .unwrap();
         handle.join().unwrap().unwrap();
+    }
+
+    // ── The crash-recovery journal (WS-19..WS-21) ────────────────────
+
+    /// A server with a state directory under `dir`, its journal on `idle`,
+    /// recording `journal-tick` as `tick`. Sends back the journal's instance.
+    fn journaling_server(
+        dir: &camino::Utf8Path,
+        idle: Duration,
+        tx: crossbeam_channel::Sender<String>,
+    ) -> Server {
+        let srv = Server::new().unwrap();
+        srv.set_paths(None, Some(&dir.join("state"))).unwrap();
+        journal::set_timing(srv.runtime.lua(), idle, Duration::from_secs(30));
+        let _ = tx.send(journal::instance(srv.runtime.lua()).unwrap());
+        install_recorder(&srv, tx);
+        srv.load_config(r#"iota.hook.add("journal-tick", function() record("tick") end)"#)
+            .unwrap();
+        srv
+    }
+
+    /// This process's journals of the file at `path`, under `dir`'s state
+    /// directory. A name carries the buffer too, which a test out here cannot
+    /// know, so they are found by the `<key>-<instance>-` prefix.
+    fn journals_of(dir: &camino::Utf8Path, path: &str, instance: &str) -> Vec<camino::Utf8PathBuf> {
+        let prefix = format!(
+            "{:016x}-{instance}-",
+            iota_lua::paths::fnv1a_64(path.as_bytes())
+        );
+        let journals = dir.join("state/journal");
+        let Ok(entries) = fs_err::read_dir(journals.as_std_path()) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.starts_with(&prefix) && name.ends_with(".journal"))
+            .map(|name| journals.join(name))
+            .collect()
+    }
+
+    /// The text of a journal, without its header line.
+    fn journal_text(file: &camino::Utf8Path) -> Option<String> {
+        let written = fs_err::read_to_string(file.as_std_path()).ok()?;
+        Some(written.split_once('\n')?.1.to_owned())
+    }
+
+    /// Poll until `done` holds, for up to five seconds.
+    fn eventually(done: &dyn Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if done() {
+                return true;
+            }
+            let _ = crossbeam_channel::after(Duration::from_millis(5)).recv();
+        }
+        false
+    }
+
+    /// Poll for `path`'s one journal to hold `text`.
+    fn journal_holds(dir: &camino::Utf8Path, path: &str, instance: &str, text: &str) -> bool {
+        eventually(&|| {
+            let files = journals_of(dir, path, instance);
+            files.len() == 1 && journal_text(&files[0]).as_deref() == Some(text)
+        })
+    }
+
+    /// The idle timer rings the loop's doorbell; the wake's drain writes the
+    /// journal and fires `journal-tick` in an ownerless segment.
+    #[test]
+    fn the_journal_tick_writes_through_the_wake_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = camino::Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+        let path = format!("{dir}/a.txt");
+        fs_err::write(&path, "one\n").unwrap();
+        let (client, server) = in_process();
+        let (tx, log) = crossbeam_channel::unbounded::<String>();
+        let handle = std::thread::spawn({
+            let dir = dir.clone();
+            move || journaling_server(&dir, Duration::from_millis(50), tx).run(server)
+        });
+        let instance = log.recv().unwrap();
+
+        hello(&client);
+        client.send(execute_with("edit", &[&path])).unwrap();
+        recv_render_containing(&client, "one");
+        // The open's own tick, with nothing to journal.
+        assert_eq!(log.recv_timeout(Duration::from_secs(5)).unwrap(), "tick");
+        assert!(journals_of(&dir, &path, &instance).is_empty());
+        client.send(text_input("typed ")).unwrap();
+        recv_render_containing(&client, "typed one");
+
+        assert_eq!(log.recv_timeout(Duration::from_secs(5)).unwrap(), "tick");
+        assert!(journal_holds(&dir, &path, &instance, "typed one\n"));
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    /// Hot exit (WS-21): the last client leaving before the idle deadline
+    /// still leaves the latest text journaled by the time the server returns.
+    #[test]
+    fn an_exit_before_the_idle_deadline_journals_the_latest_text() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = camino::Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+        let path = format!("{dir}/a.txt");
+        fs_err::write(&path, "one\n").unwrap();
+        let (client, server) = in_process();
+        let (tx, log) = crossbeam_channel::unbounded::<String>();
+        let handle = std::thread::spawn({
+            let dir = dir.clone();
+            move || journaling_server(&dir, Duration::from_secs(60), tx).run(server)
+        });
+        let instance = log.recv().unwrap();
+
+        hello(&client);
+        client.send(execute_with("edit", &[&path])).unwrap();
+        recv_render_containing(&client, "one");
+        client.send(text_input("typed ")).unwrap();
+        recv_render_containing(&client, "typed one");
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+
+        let journals = journals_of(&dir, &path, &instance);
+        assert_eq!(journals.len(), 1, "{journals:?}");
+        let written = fs_err::read_to_string(journals[0].as_std_path()).unwrap();
+        let (header, text) = written.split_once('\n').unwrap();
+        assert!(header.starts_with("iota-journal\t1\tfile\t"), "{header:?}");
+        assert_eq!(text, "typed one\n");
+    }
+
+    /// A buffer saved before the exit leaves no journal behind: the save's
+    /// sweep removes it, and the exit waits for the removal.
+    #[test]
+    fn a_saved_buffers_journal_is_gone_after_the_exit() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = camino::Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+        let path = format!("{dir}/a.txt");
+        fs_err::write(&path, "one\n").unwrap();
+        let (client, server) = in_process();
+        let (tx, log) = crossbeam_channel::unbounded::<String>();
+        let handle = std::thread::spawn({
+            let dir = dir.clone();
+            move || journaling_server(&dir, Duration::from_millis(20), tx).run(server)
+        });
+        let instance = log.recv().unwrap();
+
+        hello(&client);
+        client.send(execute_with("edit", &[&path])).unwrap();
+        recv_render_containing(&client, "one");
+        client.send(text_input("typed ")).unwrap();
+        recv_render_containing(&client, "typed one");
+        assert!(journal_holds(&dir, &path, &instance, "typed one\n"));
+        client.send(execute("save")).unwrap();
+        let rx = client.receiver_clone();
+        assert!(wait_for(&rx, Duration::from_secs(5), &|m| matches!(
+            m,
+            FromServer::Notification(ServerNotification::StatusUpdate { text })
+                if text.starts_with("wrote ")
+        )));
+        // The save's own segment removes it; the exit is not needed for that.
+        assert!(eventually(
+            &|| journals_of(&dir, &path, &instance).is_empty()
+        ));
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+
+        assert!(journals_of(&dir, &path, &instance).is_empty());
+    }
+
+    /// A write at the exit that replaces a buffer's journal under another name
+    /// retires the old one before the server returns: one file, the latest
+    /// text. The replacement here is a rebind; a recovered journal replaced by
+    /// the buffer's own-named one takes the same path.
+    #[test]
+    fn a_journal_replaced_at_the_exit_is_retired_before_the_server_returns() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = camino::Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+        let path = format!("{dir}/a.txt");
+        let moved = format!("{dir}/b.txt");
+        fs_err::write(&path, "one\n").unwrap();
+        let (client, server) = in_process();
+        let (tx, log) = crossbeam_channel::unbounded::<String>();
+        let handle = std::thread::spawn({
+            let dir = dir.clone();
+            move || {
+                let srv = journaling_server(&dir, Duration::from_millis(200), tx);
+                srv.load_config(
+                    r#"iota.command.define("rebind", function(ctx)
+                         ctx.buffer:set_file_path(ctx.args[1])
+                       end)"#,
+                )
+                .unwrap();
+                srv.run(server)
+            }
+        });
+        let instance = log.recv().unwrap();
+
+        hello(&client);
+        client.send(execute_with("edit", &[&path])).unwrap();
+        recv_render_containing(&client, "one");
+        client.send(text_input("typed ")).unwrap();
+        recv_render_containing(&client, "typed one");
+        assert!(journal_holds(&dir, &path, &instance, "typed one\n"));
+        // Well inside the idle wait: only the exit journals the new name.
+        client.send(execute_with("rebind", &[&moved])).unwrap();
+        client.send(text_input("x")).unwrap();
+        recv_render_containing(&client, "typed xone");
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+
+        let new = journals_of(&dir, &moved, &instance);
+        assert_eq!(new.len(), 1, "{new:?}");
+        assert_eq!(journal_text(&new[0]).as_deref(), Some("typed xone\n"));
+        let old = journals_of(&dir, &path, &instance);
+        assert!(old.is_empty(), "{old:?}");
     }
 }

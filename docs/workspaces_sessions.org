@@ -544,40 +544,68 @@ register persistence (WS-10), a quit guard for modified buffers
 
 ** Crash recovery
 - WS-19 :: *The journal is a content snapshot per modified buffer, in
-  the state directory.* =<state>/journal/<key>.journal= with =key= the
-  path's =iota.paths.key=, one header line — =iota-journal=, format
-  version, encoding, lossy flag, the recorded disk identity, the path
-  — then the bytes. Modified scratch buffers with text are journaled
-  too, keyed by the workspace root and a counter; the session's
-  =scratch= list records the ids in use so a new process allocates
-  above them, and they come back as scratch buffers. The undo tree is
-  not journaled. =FileIdentity= gains =to_header=/=from_header= in
-  core — its fields are private and the Unix pair is =cfg=-gated —
-  encoding =None= and a pre-epoch mtime explicitly.
+  the state directory, named for the process that wrote it.*
+  =<state>/journal/<key>-<instance>-<buffer>.journal= with =key= the
+  resolved path's =iota.paths.key=, =instance= fixed per process (its
+  start time and pid) and =buffer= the buffer's id, since two buffers
+  can be bound to one path. One header line, tab-separated — =iota-journal=,
+  format version, kind (=file= | =scratch=), encoding, lossy flag, the
+  recorded disk identity or =-=, the path — then the buffer's UTF-8
+  text. Modified scratch buffers with text are journaled too, as
+  =scratch-<key of the workspace root>-<instance>-<buffer>.journal=
+  with the root in the path field, and they come back as scratch
+  buffers of that workspace. A process writes and deletes only the
+  journals it wrote or adopted (WS-22), which it holds in memory;
+  every other journal in the directory is /foreign/, and only foreign
+  journals are offered. The undo tree is not journaled.
+  =FileIdentity= gains =to_header=/=from_header= in core — its fields
+  are private and the Unix pair is =cfg=-gated — encoding a missing
+  mtime and a pre-epoch one explicitly.
 
   /Rationale:/ =Edit= and =UndoTree= have no serialization and
   =UndoCursors= holds view ids that die with the process; a
   snapshot is what Emacs auto-save and VS Code hot exit write, and
   what the Helix issue history shows users losing without. Scratch
   journals are VS Code's untitled backups; the content is the point.
+  A name keyed by path alone would let the next process overwrite a
+  journal the user declined to recover the moment they typed into
+  the file — the text WS-22's "declining keeps the journal" exists
+  to protect — and would let two servers on one workspace overwrite
+  each other; per-process names need no counter in the session.
 
 - WS-20 :: *Cadence: idle-driven with a maximum interval, on a Rust
   timer.* =crates/iota-lua/journal.rs=: after each segment a scan
   (the L-4 =note_edits= shape, over every open buffer rather than the
-  LSP's attached ones) marks buffers whose version moved past their
-  journaled version and keeps one deadline at =min(last edit + 3 s,
-  first unjournaled edit + 30 s)= — extended on each edit, unlike
-  L-4's set-once deadline, so a wake that arrives before the moved
-  deadline re-arms instead of writing; the drain snapshots each dirty
-  buffer under one borrow (=snapshot_store=, version, encoding, lossy,
-  identity) and spawns =write_journal= — temp file, rename, fsync of
-  the file, no parent fsync and no mode copy — registered in
-  =writes_in_flight= under the journal path so shutdown waits for it.
-  Buffers over =journal.max_bytes= (16 MiB) are not journaled, once
-  reported, and neither are results buffers (=iota.buffer.is_transient=).
-  A =recovery.journal= boolean setting turns the tick off. Journal
-  writes are not in the =C-g= sweep: they are work the user did not
-  start and would not want thrown away.
+  LSP's attached ones) notes buffers whose version moved and keeps one
+  deadline at =min(last change + 3 s, first unjournaled change +
+  30 s)= — extended on each change, unlike L-4's set-once deadline, so
+  the one outstanding timer that fires before the moved deadline
+  re-arms instead of writing. =iota.recovery.__arm()= counts as a
+  change, which is how the session's dirty flag reaches the tick
+  without an edit. At the deadline the drain asks the Lua predicate
+  =iota.recovery.__journal_policy(buf)= of each modified buffer whose
+  version moved past its journaled one — the =recovery.journal=
+  boolean setting, resolvable per buffer, and not a results buffer
+  (=iota.buffer.is_transient=) — snapshots the rest under one borrow
+  (=snapshot_store=, version, encoding, lossy, identity) and spawns
+  =write_journal= — temp file, rename, fsync of the file, no parent
+  fsync, owner-only like every state file — registered in
+  =writes_in_flight= under the journal path so shutdown waits for it
+  and a second write or a removal of the same file waits its turn; a
+  tick whose write had to wait stays due and runs again on the
+  doorbell the holding job rings as it lands. A journal the buffer had
+  under another name (its path changed, or it was adopted) is removed
+  once the new one has landed, and kept if the write fails. The first
+  failed write in a process is reported to the buffer, the rest
+  logged; the buffer is retried at the next tick. Then the drain
+  fires =journal-tick= ={}=, on which the session saves (WS-13). Buffers over 16 MiB are not journaled, reported once per
+  buffer; a path holding a tab or a newline is not journaled, logged
+  once; either way a journal the buffer already had goes, as it does
+  when the policy declines, since a journal must not go on offering
+  text older than the buffer as its unsaved changes. The setting turns
+  journaling off, not the tick. Journal writes
+  are not in the =C-g= sweep: they are work the user did not start
+  and would not want thrown away.
 
   /Rationale:/ Emacs writes after 30 s idle or 300 characters, vim
   after 4 s or 200 keystrokes; three seconds idle with a thirty-second
@@ -585,37 +613,63 @@ register persistence (WS-10), a quit guard for modified buffers
   while nothing is modified. The keystroke path pays one version
   compare per open buffer, the same scan the LSP already runs. The
   journal write skips AL2-8's directory fsync because a journal that
-  loses the last few seconds on power loss is still a journal.
+  loses the last few seconds on power loss is still a journal. The
+  predicate is asked at the tick, never per keystroke, so the policy
+  stays in Lua at no keystroke cost.
 
-- WS-21 :: *Cleanup on clean, on close, and at a clean quit; a
-  modified buffer at quit keeps its journal — hot exit.* The journal
-  is removed when the buffer becomes clean at its path
-  (=commit_save= with a matching version, =apply_load=), on
-  =kill-buffer= even when forced, and by the quit-time save for every
-  clean buffer. Quitting with modified buffers is allowed and reports
-  "N unsaved buffers kept for recovery" (results buffers excepted);
-  the next =session-restore= offers them (WS-22). No modified-buffer quit guard is added in
-  core; vim's =:q= refusal is package policy for a later slice.
+- WS-21 :: *Cleanup on every transition to clean, by sweep; a
+  modified buffer at exit keeps its journal — hot exit.* The same
+  per-segment scan removes a buffer's own journal once the buffer is
+  no longer modified, is an emptied scratch, or is closed — so a save
+  (=commit_save= with a matching version), a load or =reload=, a
+  =kill-buffer= even when forced and a =workspace-close= all delete it
+  without a call at each site. When the serve loop ends — the last
+  client leaving, =shutdown=, a client's hangup — the journal first writes
+  every modified buffer whose last changes are not yet journaled and
+  removes the journals of clean ones, then AL2-5's drain waits, so hot
+  exit keeps the last seconds of typing too. Quitting with modified
+  buffers is allowed and reports "N unsaved buffers kept for
+  recovery" (results buffers excepted); the next start offers them
+  (WS-22). No modified-buffer quit guard is added in core; vim's =:q=
+  refusal is package policy for a later slice. A signal that ends the
+  process (a closed terminal's =SIGHUP=, a =SIGTERM=) is not caught:
+  it is a crash, and the journal holds what the last tick wrote.
 
   /Rationale:/ VS Code's hot exit is the recovery model that never
   loses text and never nags; the journal makes it free. A guard on a
   buffer that would be recovered anyway protects nothing. Swap-file
   litter is the failure mode to design against, so every transition
-  to clean deletes.
+  to clean deletes, and a sweep finds every such transition by
+  construction where calls at each site would miss one (WS-16's
+  argument).
 
 - WS-22 :: *Recovery is offered, never forced; declining keeps the
-  journal.* On =session-restore=, after the gather, a journal whose
-  text equals the freshly loaded buffer is deleted silently; the rest prompt
-  once, "Recover unsaved changes in N buffers? (y/n)". On an
-  interactive =edit= of a path with a journal the prompt is per file
-  and names the journal's time. =y= replaces the content as one undo
-  node with =modified = true=, the lossy flag from the header, and
+  journal.* =session-restore= ends, whatever it restored, with a
+  recovery pass before its file argument opens: the foreign journals
+  for files the session listed or that lie under the workspace root,
+  and the root's scratch journals. A journal whose text equals the
+  buffer open for its file is deleted silently; the rest prompt once,
+  "Recover unsaved changes in N buffers? (y/n)". On an interactive
+  =edit= that loads a path with a foreign journal the prompt is per
+  file and names the journal's time. Where one file has several, the
+  newest is offered. =y= replaces the content as one undo node with
+  =modified = true=, the encoding and lossy flag from the header, and
   =disk_identity= set to the file as it is now — a third writer of
   the identity beside the load and the write, which amends F1-1 for
   this one path — so the next save goes through F1's check against
-  today's disk, and =undo= returns to the disk text. =n= keeps the journal and stops asking for this
-  process; =recover-list= shows journals, =recover-discard [path]=
-  deletes one.
+  today's disk, and =undo= returns to the disk text. The journal
+  becomes the buffer's own (/adopted/) provisionally: the next tick,
+  or the exit, writes the buffer's own-named journal with today's
+  identity and retires the adopted file once that has landed, so the
+  text is on disk throughout — even when the adopted file was deleted
+  while the prompt waited — and a later crash offers the new name. A
+  journal another buffer has already adopted is refused (=adopted=).
+  A file that is gone comes back as a
+  buffer bound to its path; a scratch journal, as a scratch buffer. A
+  buffer changed or closed while the prompt waited is skipped and its
+  journal kept. =n= keeps the journal and stops asking for this
+  process; =recover-list= shows every foreign journal (=<cr>=
+  recovers one), =recover-discard [path]= deletes a file's.
 
   /Rationale:/ A wrong =n= that deleted would lose the text; a wrong
   =y= is one undo. Silent restore (VS Code) is rejected because a
@@ -623,7 +677,10 @@ register persistence (WS-10), a quit guard for modified buffers
   exists to prevent, and vim's six-way prompt is more than a line
   prompt should carry. Byte equality, not identity equality, decides
   "nothing to recover": a journal written after the last save records
-  the same identity and different text.
+  the same identity and different text. Adoption followed by a
+  rewrite, rather than a delete and a rewrite, leaves no moment where
+  the recovered text is on disk nowhere, and never leaves a recovered
+  buffer settled on a file it does not hold alone.
 
 ** Workspace-edit preview
 - WS-23 :: *The touched-file list gates the apply with one
@@ -705,7 +762,6 @@ return {
   buffers = { { path = "/home/x/proj/src/lib.rs", cursors = { ... } }, ... },
   positions = { { path = "/home/x/proj/Cargo.toml", cursors = { ... }, at = 1789999000 }, ... },
   history = { command = { "w", "e src/main.rs" }, search = { "fn " } },
-  scratch = { 3, 7 },
 }
 #+end_src
 =layout= is =iota.window.save(ctx, { cursors = true })= verbatim, so
@@ -773,21 +829,47 @@ vim's =:e!= runs =reload!=.
 * 6. Crash recovery
 ** 6.1 Rust
 =crates/iota-lua/journal.rs=: =install(lua, scheduler)=, =set_waker=,
-=note_edits(lua)= (per segment), =drain(lua)=, =discard(lua, buffer)=
-(the cleanup); no sweep leg. =iota_core::io::write_journal(path,
-bytes) -> Result<()>= and =read_journal(path) -> Result<Journal {
-path, encoding, lossy, identity, text }>= over
-=FileIdentity::to_header=/=from_header=. Constants: idle 3 s, ceiling
-30 s, cap 16 MiB.
+=note_edits(lua)= (per segment: the change scan, the deadline, the
+cleanup sweep), =drain(lua) -> bool= (landed writes settled, and at
+the deadline the policy predicate, the writes, =journal-tick=; returns
+whether Lua ran so the server drains the tail ownerless), =flush(lua)=
+(at the serve loop's exit, twice with the writes drained between: the
+second round retires the journals the first round's writes replaced);
+no =C-g= leg. The directory is read from
+=iota.paths.state= at each tick, so a runtime without one writes
+nothing. =iota_core::io::write_journal(path, &JournalHeader, text)=,
+=read_journal(path) -> Journal { header, text }= and
+=read_journal_header(path)= over =FileIdentity::to_header=/
+=from_header= and =Encoding::name=/=from_name=. Constants: idle 3 s,
+ceiling 30 s, cap 16 MiB, each settable for tests. Two staged io jobs
+beside WS-15's three — a listing of the foreign journals (headers
+only, each file-kind row's file stat'ed for =disk=) and a whole-journal
+read (with the target file's identity as it is now) — so the sweep,
+the tokens and the stale-token rules come for free.
 
 ** 6.2 Lua surface
 #+begin_src lua
-iota.recovery.journals(ws)               -- [yields]; { { path, at, size } }
-iota.recovery.recover(ctx, buf, journal) -- [yields]; one undo node, modified
-iota.recovery.discard(path)              -- [yields]
+iota.recovery.journals({ path = p })  -- [yields]; foreign journals, newest first:
+  -- { file, kind = "file"|"scratch", path | root, at, size, encoding, lossy,
+  --   disk = "same"|"changed"|"missing" (file rows) }
+iota.recovery.read(row)               -- [yields]; a handle, or nil, err
+iota.recovery.matches(buf, handle)    -- the journal's text is the buffer's
+iota.recovery.apply(buf, handle)      -- one undo node, modified, adopted
+iota.recovery.release(handle)         -- drop an unapplied read
+iota.recovery.recover(buf, row)       -- [yields]; read + apply
+iota.recovery.discard(row)            -- [yields]; delete the journal file
+iota.recovery.offer_file(ctx, buf)    -- [yields]; the edit-time prompt
+iota.recovery.offer_workspace(ctx, ws, listed)  -- [yields]; the restore pass
+iota.hook: "journal-tick" {}          -- fired at the deadline, outside any coroutine
 #+end_src
-Settings: =recovery.journal= (boolean, default =true=). Commands:
-=recover-list=, =recover-discard [path]=.
+Privates: =__arm()=, =__journal_policy(buf)= (Lua, asked by the
+drain), =__journalable(buf)= (whether the tick could write the buffer:
+a state directory, unsaved text, under the cap, a path a header can
+carry — the hot-exit count asks it),
+=__stage_list=/=__take_list=/=__stage_read=/=__matches=/=__apply=
+(Rust; =__apply= refuses =stale_token=, =no_buffer=, =path_changed=,
+=adopted=). Settings: =recovery.journal= (boolean, default
+=true=). Commands: =recover-list=, =recover-discard [path]=.
 
 * 7. Workspace-edit preview
 Lua only: =runtime/core/lsp.lua='s =lsp-rename= and =lsp-code-action=
@@ -802,17 +884,22 @@ Setting: =lsp.confirm_edits=.
   recovery are off; one message at startup; everything else works.
 - *State directory unwritable*: the first write reports; the session
   module stops retrying for this process.
-- *Two servers on one workspace*: last session writer wins; journals
-  for a shared path overwrite each other, so recovery after one
-  crashes shows the other's latest snapshot. Accepted; a lock file is
-  the vim answer and a later slice if it bites.
+- *Two servers on one workspace*: last session writer wins. Journals
+  are per process, so neither overwrites the other's; each sees the
+  other's live journals as foreign and offers them at its start, and
+  =n= is the answer. Accepted; a lock file or a pid check is the vim
+  answer and a later slice if it bites.
+- *Two journals for one file* (a declined recovery, then another
+  crash): the newest is offered; the older stays in =recover-list=
+  until recovered or discarded.
 - *A session whose files moved*: missing paths are dropped with a
   count; the layout collapses to what resolved; the file is rewritten
   on the next save.
 - *A path with a newline or tab*: not journaled (the header is one
   line); logged once.
-- *A buffer over the journal cap*: not journaled; reported once per
-  buffer.
+- *A buffer over the journal cap*: not journaled, and a journal it
+  had before is removed; reported once per buffer, and not counted in
+  the hot-exit report.
 - *Network filesystems*: =notify= may deliver nothing; F1's save-time
   check remains the backstop, and =reload= is manual.
 - *A symlinked file*: watched in its own directory and its target's,
@@ -910,7 +997,8 @@ temp-and-rename replacement is seen; removal; the flag clears; the
 Smoke: =iota --debug= on a file, =cp= over it from another shell, the
 next refresh shows the new text and the message.
 
-** TODO PS-5 — journal and recovery
+** DONE PS-5 — journal and recovery
+CLOSED: [2026-09-29 Tue]
 WS-19..WS-22: =journal.rs=, =write_journal=/=read_journal=, the tick
 and the session hook from PS-3, cleanup on every clean transition,
 scratch journals, the restore-time and edit-time prompts,
@@ -1281,3 +1369,84 @@ fixed: a symlink whose target's directory does not exist yet is not
 retried, a re-pointed directory symlink is seen only through another
 watch in its parent, and bind-mount spellings still share a watch
 (§8).
+
+*PS-5 (2026-09-29).* Built as §2 reads after this slice's
+amendments, in two halves that met at a fixed seam (the
+=iota.recovery.__*= bindings, =__journal_policy=, =journal-tick=).
+Rust: =crates/iota-lua/journal.rs= — per-buffer entries (seen and
+journaled versions, the own file), the per-segment =note_edits= (one
+version compare and one map lookup per open buffer; a timer spawned
+only on a window's first change) with the cleanup sweep, one
+outstanding timer, =drain= (landed writes settled, orphans retried,
+and at the deadline the policy, one borrow of snapshots, claimed
+=write_journal= jobs, =journal-tick=), =flush= run twice at the loop's
+exit, =__journalable=; journal names =<key>-<instance>-<buffer>= and
+=scratch-<root key>-<instance>-<buffer>=, the instance from the start
+time, pid and an install counter; =claim_path=/=release_path= in
+=io_effects= so journal jobs share the one-writer-per-path rule and
+the shutdown drain without a staged token; two staged kinds (the
+foreign listing, a whole-journal read with the target file's identity
+now) and their spawn arms; in core, =JournalHeader=/=Journal=,
+=write_journal= (temp, file fsync, rename, =0o600= in a =0o700=
+directory, no parent fsync), =read_journal=/=read_journal_header=
+(bounded), =FileIdentity::to_header=/=from_header= (a missing or
+pre-epoch mtime explicit; an identity this build cannot read is
+absent, not a malformed journal) and =Encoding::name=/=from_name=.
+Lua: =runtime/core/recovery.lua= gains the setting, the policy
+predicate, the §6.2 wrappers (the parking ones refuse a context that
+cannot park), =offer_file=, =offer_workspace=, the declined set, the
+hot-exit report and the two commands; =session.lua= a =mark_dirty=
+that arms the tick, the =journal-tick= save (spawned; a write still
+landing is retried quietly) and the recovery pass at the end of every
+restore but a departed client's; =edit= offers after a fresh load's
+status. Decided while building: a recovery keeps every window's
+carets, as a reload does (the replacement alone carries them to the
+end of the text); only the newest journal of a file is offered, the
+rest wait in =recover-list=; the hot-exit count asks =__journalable=,
+so a buffer over the cap, with journaling off or emptied is not
+promised; the restore pass offers a file that is not open without an
+equality check and brings it back into a buffer no window shows; a
+journal file already being retired when a replacement is about to
+land is kept while any buffer still names it. The debug client now
+prints what a departing server said last (the quit's report) before
+it exits. Fifty-five Lua tests, forty-two engine, ten core, two
+staging, four server; workspace green, clippy clean under =-D
+warnings=. Live smoke through the release binary, four starts over
+one scratch =IOTA_STATE=: type, =kill -9= after four seconds →
+"Recover unsaved changes in 1 buffer?", =y= shows the text with the
+file untouched; =quit= with it unsaved → "1 unsaved buffer kept for
+recovery" and the journal stays; =n= keeps it; =y=, type and quit at
+once → one journal, the latest text. =:bench 500= on a 205 KB
+syntax-attached buffer with the journal and the watcher armed: p50
+489 µs, p99 784 µs.
+
+*Verification (2026-09-29).* One opus pass with probes in a cloned
+tree. Held: recovery's undo node, flags, identity and carets, and the
+watcher staying quiet over it; the keystroke-path cost; no
+self-sustaining tick; the C-g sweep leaving journal claims alone; the
+Lua flows' re-validation; the degenerate directories. Refuted, all one
+cause — a journal adopted without being held alone or while it no
+longer existed was settled for good, so neither the tick nor the exit
+wrote that buffer again: the same scratch row recovered twice lost the
+first buffer's text when the second retired the file; two buffers
+bound to one path shared one journal name; a journal discarded while
+its prompt waited was adopted anyway. Fixed by provisional adoption,
+the =adopted= refusal and the buffer in the name, each with the
+verifier's reproduction as a test. Integration had already found one:
+a journal replaced at the exit was left behind, since its retirement
+waits on the replacement's landing and the loop had stopped settling
+(the exit now flushes twice). Tests that could not fail, now able to:
+all four server journal tests passed with the per-segment sweep
+unwired, and the idle test with drain's deadline guard removed.
+Nits taken: a buffer over the cap drops its earlier journal and is
+not counted as kept; a tick that waited on a claim keeps its first
+change's ceiling; a recovered scratch row goes to the workspace
+rooted where it was written. Recorded, not fixed: a signal that ends
+the process (a closed terminal's =SIGHUP= to the in-process TUI) is
+a crash, not a hot exit, and can lose up to one idle wait of typing;
+the tick's session save writes the current workspace's session while
+the dirty flag is one for all of them (the hook-time follow-up of
+PS-3, widened); a path change alone renames a buffer's journal only at
+its next change; a live second server's journals read as foreign and
+are offered (§8); the policy declining a recovered buffer at its first
+tick removes the adopted journal while the text stays in the buffer.

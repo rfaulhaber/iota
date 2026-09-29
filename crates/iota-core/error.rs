@@ -71,6 +71,15 @@ pub enum Error {
         appeared: bool,
     },
 
+    #[error("journal {path}: {reason}")]
+    MalformedJournal {
+        path: camino::Utf8PathBuf,
+        /// What is wrong with it: a header this build cannot read (another
+        /// format, a newer version, a bad field), a file over the size cap,
+        /// or text that is not UTF-8.
+        reason: String,
+    },
+
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
