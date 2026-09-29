@@ -337,11 +337,11 @@ local function save_then_quit(ctx, only_if_modified)
     iota.hook.run("buffer-save", { view = ctx.view, buffer = ctx.buffer, path = ctx.buffer:file_path() })
     iota.status(status)
   end
-  iota.quit()
+  iota.quit(ctx)
 end
 iota.command.define("wq", function(ctx) save_then_quit(ctx, false) end, { desc = "Save and leave" })
 iota.command.define("x", function(ctx) save_then_quit(ctx, true) end, { desc = "Save if changed, then leave" })
-iota.command.define("q!", function() iota.quit() end, { desc = "Leave without saving" })
+iota.command.define("q!", function(ctx) iota.quit(ctx) end, { desc = "Leave without saving" })
 -- `:w!` answers the changed-on-disk question up front (async-loop.org §8.5).
 iota.command.define("w!", function(ctx)
   local args = { force = true }

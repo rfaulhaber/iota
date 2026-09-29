@@ -203,6 +203,23 @@ runs one scenario set under vim, emacs and cua.
   as a loose file; settings at the workspace scope
   (=set-workspace-option=) resolve per buffer through its workspace,
   and the LSP's fallback root follows the buffer's workspace.
+- Sessions (=docs/workspaces_sessions.org= PS-3): the window layout
+  with every window's cursors, the workspace's open buffers, the
+  positions of files closed earlier and the command and search
+  history are written to one Lua-literal file per workspace root
+  under the state directory — when a client leaves (=:q=, a hangup,
+  a window closing), on =quit=/=shutdown=, before =workspace-close=,
+  and on =session-save= — and read back by =session-restore [file]=,
+  which the binary runs at startup in place of opening the file
+  argument alone: the split, carets and buffers come back, then the
+  file opens. =session.restore= (=auto= | =prompt= | =never=) gates
+  it; a second client on a live server, =--mirror=, a missing state
+  directory and a session whose files moved all fall through to a
+  plain open. Leaving a buffer's window now remembers its whole cursor
+  set and showing it again restores it; =edit= of a file closed
+  earlier reopens it where it was left, while a jump into it keeps
+  its target.
+  A view's first render scrolls a caret placed off-screen into view.
 
 ** Protocol
 - Wire 1.x → 2.0 (GC-P), breaking: the GU-1 =Style= widening

@@ -160,9 +160,12 @@ fn notify_session_end(lua: &Lua, view_id: ViewId) {
 /// otherwise never be collected, and nothing above `Editor::close_view`
 /// notices a view disappearing.
 ///
+/// `snapshot` is the view's last position for the hook's payload
+/// (workspaces_sessions.org WS-11); `None` when the caller captured none.
+///
 /// Must not run under an `Editor` or `CompletionState` borrow: every leg
 /// calls Lua.
-pub fn forget_view(lua: &Lua, view_id: ViewId) {
+pub fn forget_view(lua: &Lua, view_id: ViewId, snapshot: Option<crate::view::ViewSnapshot>) {
     close(lua, view_id);
     with_state(lua, |state| {
         // `close` bumps the epoch and may arm the auto suppression, so the
@@ -171,7 +174,7 @@ pub fn forget_view(lua: &Lua, view_id: ViewId) {
         state.auto_seen.remove(&view_id);
         state.auto_suppressed.remove(&view_id);
     });
-    crate::view::notify_view_closed(lua, view_id);
+    crate::view::notify_view_closed_with(lua, view_id, snapshot);
 }
 
 /// Whether any per-view completion state survives for `view` — the
@@ -2854,7 +2857,7 @@ mod tests {
             let mut editor = lua.app_data_mut::<Editor>().unwrap();
             editor.close_view(view).unwrap();
         }
-        forget_view(runtime.lua(), view);
+        forget_view(runtime.lua(), view, None);
         assert_eq!(meta_count(&runtime), 0);
         assert!(!has_view_state(runtime.lua(), view));
         // The view released its own cursors; the session anchor is the one
@@ -2888,7 +2891,7 @@ mod tests {
             let mut editor = lua.app_data_mut::<Editor>().unwrap();
             editor.close_view(view2).unwrap();
         }
-        forget_view(runtime.lua(), view2);
+        forget_view(runtime.lua(), view2, None);
         // Reached through the general `view-closed` hook, not a completion
         // seam: the entry holds the line, the prompt, and the resting state
         // of a view that no longer exists.

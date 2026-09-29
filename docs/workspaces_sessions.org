@@ -698,7 +698,7 @@ iota.session.restore(ctx, file?)          -- [yields]; the command's body
 iota.session.positions.record(view) / lookup(path)
 iota.window.save(ctx, { cursors = true })
 iota.hook: "before-quit" { client, kind = "quit" | "shutdown" }
-iota.hook: "client-detach" { client }     -- fired by the server, no coroutine
+iota.hook: "client-detach" { client }     -- fired by the server as an ownerless coroutine; handlers may park
 iota.hook: "view-closed" gains payload.snapshot = { path, cursors } | nil
 buffer:views()                            -- every view on the buffer
 #+end_src
@@ -834,7 +834,8 @@ root; =workspace-list= rows; the =setting-changed= payload.
 Smoke: launch in a subdirectory of a git repo, =describe-workspace=
 shows the repo root, =workspace-open= a second directory, list, switch.
 
-** TODO PS-3 — sessions
+** DONE PS-3 — sessions
+CLOSED: [2026-09-29 Tue]
 WS-8, WS-10..WS-13: the position store folding =last_pos=, the
 view-closed snapshot in both server close paths
 (=notify_view_closed_with=), =iota.window.save= with cursors and the
@@ -1040,3 +1041,112 @@ opened =proj= at the marker, the list marked it current, and
 one buffer. Deviations from the draft, each recorded above: the root
 stays optional in the type; roots are lexical; the walk is
 synchronous; =set-workspace-option= is its own command.
+
+*PS-3 (2026-09-29).* Built as §2 reads, with the surfaces §4.2
+lists, in two halves that met at the hook payloads. Lua:
+=runtime/core/session.lua= (the file under =<state>/sessions/
+<name>-<key>.lua=, =save=, =restore=, the position store, the dirty
+flag, the four hook handlers, the two commands, =session.restore=);
+=window.lua='s =last_pos= became full cursor sets held as marks per
+buffer, remembered wherever a leaf stops showing a view and restored
+wherever one starts, turned into offsets on =kill=; =iota.window.save
+(ctx, { cursors = true })= and a restore that syncs, clamps and snaps
+every offset before =set_selections=; =iota.buffer.load= (load
+without showing) extracted from =open=; =iota.window.__forget_client=
+prunes a departed client's tree and its jump-ring marks;
+=iota.history.entries=/=replace=. Rust: =ViewSnapshot= captured under
+the =Editor= borrow before =close_view= in both =apply_layout= and
+=remove_session= and carried as a parameter through
+=completion::forget_view= (which fires =view-closed=) to
+=notify_view_closed_with=; =buffer:views()=; the first-render
+follow-caret clamp; =iota.__quit=/=__shutdown= primitives under Lua
+wrappers that run =before-quit= inside the quitting coroutine;
+=run_client= sending =session-restore [file]= unless =--mirror=.
+Decisions the draft left open, as built: =client-detach= runs as an
+/ownerless dispatched coroutine/ (§4.2 said "no coroutine"), because
+the =iota.fs= shims refuse a context that cannot park; the session's
+handler serializes and prunes synchronously and hands the write to
+=iota.command.spawn=, so a parked write never holds the handlers
+after it (=hook.run= is one loop, and a yield inside it suspends every
+later handler). The server drains that segment narrowly — spawns and
+UI effects, never the request relay or the injection queue — since
+=remove_session= is reached from inside other segments' drains and a
+nested relay would resolve the enclosing owner's prompt =nil=. A
+departed client is recorded: a command of its that was parked across
+the detach raises on its next window call instead of rebuilding a
+tree nobody will close, and a restore parked across the departure
+applies nothing. The session-end saves (=before-quit=,
+=client-detach=) always build the table and skip the write only when
+the body, minus the =saved= stamp, equals the last one this process
+wrote — a caret-only change is written, an unchanged state is not;
+before the first write a clean session is skipped, so an untouched
+session never overwrites the saved one. =session-save= and
+=workspace-close= always write. Automatic saves stop for the process
+after a failed write until a =session-save= succeeds. Save-place
+applies in =edit= alone, after its fresh-load caret reset, so
+=:e=/=C-x C-f= reopen where the file was left while a project-search
+or LSP jump keeps its target and a =reload= never moves. Hook-time
+saves name their client (=iota.quit(ctx)= at every call site) and act
+on the default workspace; a non-default acting workspace at detach is
+a follow-up. The session file is keyed on the root's canonical
+spelling (=iota.io.canonical=: =realpath=, the Windows verbatim prefix
+dropped), so two spellings of one project share a session; the file
+records the lexical root. A missing file during restore is an
+=apply_load= status that does not start with =opened =; a typed flag
+is a follow-up. The gather reuses a buffer already open for a path
+and tracks the buffers it created; just before the apply it checks
+again for files opened meanwhile (a second client, an =edit= typed
+during the loads) and, finding any, closes what it created and opens
+only the file argument — so two concurrent restores yield one applied
+and one "not restored". Buffers a cancelled gather left open do not
+count as "already open" for the next restore. Positions and history
+merge behind the in-process store even when nothing is left to open.
+Every loaded buffer's saved cursors go into the position store before
+the layout applies, so a leaf without cursors (the fallback when no
+saved leaf resolves) starts from them. =workspace-close= saves before
+its kills. Without a state directory the binary logs one warning at
+startup. The tick save waits for PS-5's timer; =buffer:views()=
+exists for PS-4. Twenty-eight Lua tests (the round trip with two
+windows and a two-cursor set, the live-daemon skip, the fall-through
+with and without a state directory or a session file, missing paths
+and every path missing, an unreadable and a newer file, the prompt
+setting, the file argument after a restore, cursors of an unshown
+buffer, positions on switch and on =edit= after a kill, a jump
+keeping its target, the history rings, clamp-and-snap, detach pruning
+and writing, a parked write not holding later handlers, =before-quit=,
+a caret-only change written and an unchanged state skipped, two
+restores sharing buffers, an =edit= during the gather winning, the
+fallback leaf's cursors, a =[new file]= directory name, a departed
+client's commands and parked restore, a cancel after the first load
+followed by a successful restore, the canonical key), three for
+=iota.io.canonical=, six server tests (detach before the views close
+and naming the quitting client, the snapshot on detach and on a
+window close, =buffer:views()=, a detach write landing before exit,
+=before-quit= ahead of the teardown) and one render test; workspace
+green, clippy clean under =-D warnings=. Live smoke through the debug
+client: two files, a split, a moved caret, =:q=; the restart reported
+"restored 2 buffers (0 missing)" and a probe command showed the same
+split with the same carets.
+
+*Verification (2026-09-29).* One opus pass over the slice's diff,
+with live repros. Three claims held (snapshot capture and delivery,
+the quit wrappers and their install order, startup), and the fixes
+above answer what it refuted, each with a test that fails without
+it: save-place overrode project-search and LSP jump targets (it
+applied on every =buffer-open=); the session's parked write
+suspended every later =client-detach= handler, which on the last
+client's exit never ran; session-end saves skipped a caret-only
+change; two clients on a fresh daemon both restored, and an =edit=
+typed during the gather lost its layout; the fallback leaf dropped
+its cursors; =before-quit= never named its client; a cancelled
+gather's buffers blocked every retry; a =[new file]= path component
+read as a missing file; a departed client's parked command could
+rebuild its tree. Six tests could not fail as written (a cancel
+before any load asserting an untouched file, a detach test without a
+state directory, a quit test not checking the client, among them);
+they were rewritten or joined by ones that can. Recorded, not fixed:
+the first-render clamp keys on a connection's first render of a
+view, not the view's first render anywhere, so a mirror attaching
+after the owner wheel-scrolled the caret off-screen snaps the owner's
+viewport back — a mirror-only edge, left for a server-side
+"rendered once" set if it bites.

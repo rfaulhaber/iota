@@ -4,7 +4,8 @@
 -- accepted inputs with a walk cursor. `prev`/`next` step older/newer from the
 -- most recent entry; pushing (or resetting) rewinds the walk. The search
 -- state and the command line each own a named ring — the first two consumers
--- the codebase has wanted. Persistence belongs to sessions (Phase 11).
+-- the codebase has wanted. The session file carries them across runs through
+-- `entries`/`replace` (docs/workspaces_sessions.org WS-10).
 
 iota.history = iota.history or {}
 
@@ -23,6 +24,7 @@ function Ring:push(text)
   if self.entries[#self.entries] == text then return end
   self.entries[#self.entries + 1] = text
   if #self.entries > self.cap then table.remove(self.entries, 1) end
+  if iota.session then iota.session.__touch() end
 end
 
 -- The next-older entry, or nil at the oldest (the walk stays put there).
@@ -57,4 +59,29 @@ function iota.history.ring(name, cap)
     rings[name] = ring
   end
   return ring
+end
+
+-- A copy of the named ring's entries, oldest first (empty for a ring never
+-- used). The copy keeps a caller's edits from reaching the live ring.
+function iota.history.entries(name)
+  local ring = rings[name]
+  local out = {}
+  if ring then
+    for i, text in ipairs(ring.entries) do out[i] = text end
+  end
+  return out
+end
+
+-- Replace the named ring's entries with `entries` (oldest first), keeping the
+-- newest `cap` of them and dropping anything that is not a non-empty string —
+-- the contents come from a file a person may have edited. Rewinds the walk.
+function iota.history.replace(name, entries)
+  local ring = iota.history.ring(name)
+  ring.entries = {}
+  ring.walk = 0
+  if type(entries) ~= "table" then return end
+  for _, text in ipairs(entries) do
+    if type(text) == "string" and #text > 0 then ring.entries[#ring.entries + 1] = text end
+  end
+  while #ring.entries > ring.cap do table.remove(ring.entries, 1) end
 end

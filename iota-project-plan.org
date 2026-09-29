@@ -2073,7 +2073,29 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     the default as the bufferless answer, the LSP fallback root per
     buffer, the Phase 1 test un-ignored unchanged. Eleven Lua tests,
     six core, one marker walk; live smoke from a repository
-    subdirectory.
+    subdirectory. PS-3 landed 2026-09-29 — the session module
+    (=runtime/core/session.lua=: one file per root under =sessions/=,
+    save, restore, the position store, the =client-detach= and
+    =before-quit= handlers), =last_pos= folded into full cursor sets
+    kept as marks, =iota.window.save(ctx, { cursors = true })= with
+    the clamp-and-snap restore, snapshots captured before both server
+    close paths and carried on =view-closed=, =client-detach= as an
+    ownerless dispatched coroutine before every =remove_session=,
+    =iota.quit=/=shutdown= as Lua wrappers over =iota.__quit=/
+    =__shutdown= running =before-quit=, =buffer:views()=, the
+    first-render viewport clamp, =session-restore [file]= from
+    =run_client= with the =--mirror= gate, a save before
+    =workspace-close=, the session key from the canonical root
+    (=iota.io.canonical=). One opus verification pass the same day
+    reproduced save-place overriding jump targets, a parked session
+    write holding later detach handlers, caret-only changes skipped at
+    session end and double restores on a fresh daemon, among ten
+    refutations — all fixed with discriminating tests before the
+    commit; a mirror-only first-render clamp edge is recorded.
+    Twenty-eight Lua tests, three canonical-path, six server, one
+    render; workspace green, clippy clean; live smoke: two files, a
+    split, a moved caret, =:q=, restart → "restored 2 buffers (0
+    missing)" and the same split and carets through a probe command.
 82. [ ] (opened 2026-09-29): *Interactive commands* — design opened as
     =docs/commands.org= (decisions MX-1..MX-12, slices MXS-1..MXS-2),
     a digression between PS-2 and PS-3 pulled forward from Phase 12's

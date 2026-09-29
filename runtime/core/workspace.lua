@@ -173,6 +173,14 @@ local function close_workspace(ctx, what, force)
     return
   end
   local name = ws:name()
+  -- The session is written while its buffers still exist (WS-13), so the
+  -- workspace reopens where it was left; a failed write only reports.
+  if iota.session then
+    local saved, serr = iota.session.save({ client = ctx.client, workspace = ws })
+    if not saved and serr.code ~= "unavailable" then
+      iota.message("session: not saved: " .. serr.message)
+    end
+  end
   for _, buf in ipairs(ws:buffers()) do
     iota.buffer.kill(ctx, buf, true)
   end

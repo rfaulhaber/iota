@@ -375,16 +375,7 @@ impl UserData for ViewHandle {
                 .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
             let view = editor.view(this.id).ok_or_else(view_closed)?;
             let buffer = editor.buffer(view.buffer_id()).ok_or_else(view_closed)?;
-            let primary = view.primary_index();
-            let cursors = lua.create_table()?;
-            for (i, resolved) in view.resolved_cursors(buffer).iter().enumerate() {
-                let entry = lua.create_table()?;
-                entry.set("anchor", resolved.anchor)?;
-                entry.set("head", resolved.head)?;
-                entry.set("kind", kind_str(resolved.kind))?;
-                entry.set("primary", i == primary)?;
-                cursors.set(i + 1, entry)?;
-            }
+            let cursors = cursor_rows(lua, &view.resolved_cursors(buffer), view.primary_index())?;
             // Live positions re-synchronize a resumed command's staleness
             // guard (DESIGN §4.2): these offsets are current by construction.
             stale::bless(lua, view.buffer_id(), buffer.version());
@@ -815,6 +806,42 @@ pub(crate) fn io_refusal(lua: &mlua::Lua, code: &str, message: String) -> mlua::
     (Value::Nil, table).into_lua_multi(lua)
 }
 
+/// What a view was showing when the server destroyed it: its buffer's path
+/// and its resolved cursors, read before [`Editor::close_view`] frees the
+/// marks they hang on (workspaces_sessions.org WS-11).
+#[derive(Debug, Clone)]
+pub struct ViewSnapshot {
+    path: Option<String>,
+    cursors: Vec<ResolvedCursor>,
+    primary: usize,
+}
+
+impl ViewSnapshot {
+    /// Capture `view` from `editor`. `None` for a view that is already gone,
+    /// whose buffer is gone, or that has no resolvable cursor: there is no
+    /// position to remember.
+    pub fn capture(editor: &Editor, view: ViewId) -> Option<Self> {
+        let view = editor.view(view)?;
+        let buffer = editor.buffer(view.buffer_id())?;
+        let cursors = view.resolved_cursors(buffer);
+        if cursors.is_empty() {
+            return None;
+        }
+        Some(Self {
+            path: buffer.file_path().map(|path| path.to_string()),
+            cursors,
+            primary: view.primary_index(),
+        })
+    }
+
+    fn to_table(&self, lua: &mlua::Lua) -> mlua::Result<Table> {
+        let table = lua.create_table()?;
+        table.set("path", self.path.as_deref())?;
+        table.set("cursors", cursor_rows(lua, &self.cursors, self.primary)?)?;
+        Ok(table)
+    }
+}
+
 /// Fire the typed `view-closed` event for a view the editor has just
 /// destroyed. A view id is a table key all over the Lua layer — command-line
 /// entries, per-view session bookkeeping — and `Editor::close_view` is
@@ -824,6 +851,13 @@ pub(crate) fn io_refusal(lua: &mlua::Lua, code: &str, message: String) -> mlua::
 ///
 /// Runs Lua: the caller must hold no `app_data` borrow.
 pub fn notify_view_closed(lua: &mlua::Lua, view: ViewId) {
+    notify_view_closed_with(lua, view, None);
+}
+
+/// [`notify_view_closed`] with the view's last position as `payload.snapshot`
+/// (`{ path, cursors }`, the cursors in `view:cursors()`'s row shape). The
+/// field is absent for `None`.
+pub fn notify_view_closed_with(lua: &mlua::Lua, view: ViewId, snapshot: Option<ViewSnapshot>) {
     let run = lua
         .globals()
         .get::<Table>("iota")
@@ -834,6 +868,9 @@ pub fn notify_view_closed(lua: &mlua::Lua, view: ViewId) {
     };
     let fired = lua.create_table().and_then(|payload| {
         payload.set("view", lua.create_userdata(ViewHandle::new(view))?)?;
+        if let Some(snapshot) = &snapshot {
+            payload.set("snapshot", snapshot.to_table(lua)?)?;
+        }
         run.call::<()>(("view-closed", payload))
     });
     if let Err(err) = fired {
@@ -929,6 +966,22 @@ fn parse_selections(selections: &Table) -> mlua::Result<Vec<ResolvedCursor>> {
         });
     }
     Ok(parsed)
+}
+
+/// The cursor rows `view:cursors()` returns and a `view-closed` snapshot
+/// carries: `{ anchor, head, kind, primary }` each, `primary` marking the row
+/// at index `primary`.
+fn cursor_rows(lua: &mlua::Lua, cursors: &[ResolvedCursor], primary: usize) -> mlua::Result<Table> {
+    let rows = lua.create_table()?;
+    for (i, resolved) in cursors.iter().enumerate() {
+        let entry = lua.create_table()?;
+        entry.set("anchor", resolved.anchor)?;
+        entry.set("head", resolved.head)?;
+        entry.set("kind", kind_str(resolved.kind))?;
+        entry.set("primary", i == primary)?;
+        rows.set(i + 1, entry)?;
+    }
+    Ok(rows)
 }
 
 /// The Lua string name for a cursor kind.

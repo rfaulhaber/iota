@@ -15,7 +15,7 @@ use super::io_effects;
 use super::replace_jobs;
 use super::stale;
 use super::syntax;
-use crate::view::io_refusal;
+use crate::view::{ViewHandle, io_refusal};
 
 #[derive(Debug)]
 pub struct BufferHandle {
@@ -557,6 +557,20 @@ impl UserData for BufferHandle {
                 .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
             editor.close_buffer(this.id);
             Ok(())
+        });
+
+        // Every live view on the buffer, whichever client owns it, sorted by
+        // id — the view set is a hash set, and a caller that walks it (a
+        // reload re-placing each view's carets) should not depend on its
+        // iteration order. Raises on a dead buffer like the other reads.
+        methods.add_method("views", |lua, this, ()| {
+            this.with_buffer(lua, |_| Ok(()))?;
+            let editor = lua
+                .app_data_ref::<Editor>()
+                .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+            let mut ids: Vec<_> = editor.views_of(this.id).collect();
+            ids.sort();
+            Ok(ids.into_iter().map(ViewHandle::new).collect::<Vec<_>>())
         });
 
         // ── Syntax (docs/treesitter.org §5) ───────────────────────────────

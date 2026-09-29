@@ -249,3 +249,15 @@ function iota.fs.remove(path)
   end
   return true
 end
+
+-- Leaving runs `before-quit` first so a session can be written from inside the
+-- quitting command's coroutine (workspaces_sessions.org WS-13); the effect is
+-- pushed only after every handler — and any write it parked on — has finished.
+function iota.quit(ctx)
+  iota.hook.run("before-quit", { kind = "quit", client = ctx and ctx.client or nil })
+  iota.__quit()
+end
+function iota.shutdown(ctx)
+  iota.hook.run("before-quit", { kind = "shutdown", client = ctx and ctx.client or nil })
+  iota.__shutdown()
+end

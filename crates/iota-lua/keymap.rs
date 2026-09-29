@@ -134,6 +134,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // detection and the command family, over the settings registry, the
     // window tree and the results session loaded above.
     lua.load(CORE_WORKSPACE).exec()?;
+    // Sessions (docs/workspaces_sessions.org §4): the by-path position store,
+    // save and restore, and their hooks, over the window tree and workspace
+    // policy above, the history rings (CORE_HISTORY) and the state codec
+    // (CORE_SERIALIZE).
+    lua.load(CORE_SESSION).exec()?;
     // Explainable keys and the registry browsers (docs/keybinding_packages.org
     // §3): over the results session (CORE_PROJECT), the settings registry and
     // the command registry, all loaded above.
@@ -1106,6 +1111,7 @@ const CORE_SEARCH: &str = include_str!("../../runtime/core/search.lua");
 const CORE_WINDOW: &str = include_str!("../../runtime/core/window.lua");
 const CORE_PROJECT: &str = include_str!("../../runtime/core/project.lua");
 const CORE_WORKSPACE: &str = include_str!("../../runtime/core/workspace.lua");
+const CORE_SESSION: &str = include_str!("../../runtime/core/session.lua");
 const CORE_INTROSPECT: &str = include_str!("../../runtime/core/introspect.lua");
 const CORE_SYNTAX: &str = include_str!("../../runtime/core/syntax.lua");
 const CORE_COMPLETION: &str = include_str!("../../runtime/core/completion.lua");
@@ -7059,6 +7065,1170 @@ pub(crate) mod tests {
         }
     }
 
+    // ── Phase 11 PS-3: sessions (docs/workspaces_sessions.org WS-8..WS-13) ──
+
+    /// A temp directory holding a workspace root and a state directory, wired
+    /// into the runtime the way the binary wires them: `iota.paths.state` set
+    /// and the default workspace rooted at the returned `root`.
+    fn session_fixture(rt: &LuaRuntime) -> (tempfile::TempDir, camino::Utf8PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let root = wire_session_dirs(rt, &base);
+        (dir, root)
+    }
+
+    /// Point `rt` at the state directory and workspace root under `base`, so a
+    /// second runtime over the same `base` is a restart of the first.
+    fn wire_session_dirs(rt: &LuaRuntime, base: &camino::Utf8Path) -> camino::Utf8PathBuf {
+        let root = base.join("proj");
+        fs_err::create_dir_all(&root).unwrap();
+        let globals = rt.lua().globals();
+        globals.set("STATE", base.join("state").as_str()).unwrap();
+        globals.set("ROOT", root.as_str()).unwrap();
+        rt.exec("iota.paths.state = STATE; iota.workspace.current():set_root(ROOT)")
+            .unwrap();
+        root
+    }
+
+    fn session_file(rt: &LuaRuntime) -> camino::Utf8PathBuf {
+        let file: String = rt
+            .eval("return iota.session.file(iota.workspace.current())")
+            .unwrap();
+        camino::Utf8PathBuf::from(file)
+    }
+
+    /// Write a session file whose table is the Lua expression `table`
+    /// (evaluated with the test's globals in scope), returning its path.
+    fn write_session(rt: &LuaRuntime, table: &str) -> camino::Utf8PathBuf {
+        let text: String = rt.eval(&format!("return iota.serialize({table})")).unwrap();
+        let file = session_file(rt);
+        fs_err::create_dir_all(file.parent().unwrap()).unwrap();
+        fs_err::write(&file, text).unwrap();
+        file
+    }
+
+    /// The saved session, decoded into the global `SESSION`.
+    fn load_session(rt: &LuaRuntime, file: &camino::Utf8Path) {
+        rt.lua()
+            .globals()
+            .set("SESSION_TEXT", fs_err::read_to_string(file).unwrap())
+            .unwrap();
+        rt.exec("SESSION = assert(iota.deserialize(SESSION_TEXT))")
+            .unwrap();
+    }
+
+    /// A view's cursors as `(anchor, head)` pairs in display order, and the
+    /// primary's index.
+    fn cursor_set(rt: &LuaRuntime, view: ViewId) -> (Vec<(usize, usize)>, usize) {
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let view = editor.view(view).unwrap();
+        let buffer = editor.buffer(view.buffer_id()).unwrap();
+        let snapshot = view.snapshot(buffer);
+        (
+            snapshot
+                .cursors
+                .iter()
+                .map(|c| (c.anchor, c.head))
+                .collect(),
+            snapshot.primary,
+        )
+    }
+
+    fn pathed_buffers(rt: &LuaRuntime) -> Vec<String> {
+        rt.eval(
+            r#"local out = {}
+               for _, b in ipairs(iota.buffers()) do
+                 if b:file_path() then out[#out + 1] = b:file_path() end
+               end
+               return out"#,
+        )
+        .unwrap()
+    }
+
+    fn buffer_count(rt: &LuaRuntime) -> usize {
+        rt.eval("return #iota.buffers()").unwrap()
+    }
+
+    fn view_count(rt: &LuaRuntime) -> usize {
+        rt.lua()
+            .app_data_ref::<Editor>()
+            .unwrap()
+            .view_ids()
+            .count()
+    }
+
+    /// Resume parked commands one segment at a time until `done` holds,
+    /// checking after each, so a test can stop a command between two of its
+    /// segments.
+    async fn pump_until(rt: &LuaRuntime, d: &mut Dispatcher, done: impl Fn(&LuaRuntime) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let pumped = d.pump_one(rt.lua()).unwrap();
+            if let Some(pumped) = &pumped {
+                assert!(pumped.error.is_none(), "{:?}", pumped.error);
+            }
+            if done(rt) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the condition never held"
+            );
+            if pumped.is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    }
+
+    const CARET_AT: &str = r#"iota.command.define("caret_at", function(ctx)
+         local at = tonumber(ctx.args[1])
+         ctx.view:set_selections({ { anchor = at, head = at } })
+       end)"#;
+
+    const QUIT_HOOK: &str = r#"iota.command.define("quit_hook", function(ctx)
+         iota.hook.run("before-quit", { kind = "quit", client = ctx.client })
+       end)"#;
+
+    #[tokio::test]
+    async fn session_save_and_restore_round_trips_two_windows_and_multicursor_sets() {
+        let (rt, mut d, mut r, v) = setup();
+        let (_dir, root) = session_fixture(&rt);
+        runtime_define(
+            &rt,
+            r#"iota.command.define("two_cursors", function(ctx)
+                 ctx.view:set_selections({ { anchor = 0, head = 0 }, { anchor = 6, head = 10 } }, 2)
+               end)
+               iota.command.define("one_cursor", function(ctx)
+                 ctx.view:set_selections({ { anchor = 17, head = 17 } })
+               end)"#,
+        );
+        let file = root.join("a.txt");
+        edit(
+            &mut r,
+            &rt,
+            &mut d,
+            v,
+            file.as_str(),
+            "alpha beta gamma\nsecond line\n",
+        )
+        .await;
+        cmd(&mut r, &rt, &mut d, v, "one_cursor", &[]);
+        cmd(&mut r, &rt, &mut d, v, "split", &[]);
+        let (_c, split, _w) = last_layout(&rt);
+        cmd(&mut r, &rt, &mut d, split, "two_cursors", &[]);
+        cmd(&mut r, &rt, &mut d, split, "session-save", &[]);
+        drive_io(&rt, &mut d).await;
+
+        let saved = session_file(&rt);
+        let key: String = rt
+            .eval("return iota.paths.key(iota.io.canonical(ROOT) or ROOT)")
+            .unwrap();
+        assert_eq!(saved.file_name().unwrap(), format!("proj-{key}.lua"));
+        assert_eq!(saved.parent().unwrap().file_name(), Some("sessions"));
+        rt.lua().globals().set("FILE", file.as_str()).unwrap();
+        load_session(&rt, &saved);
+        rt.exec(
+            r#"
+            assert(SESSION.version == 1)
+            assert(math.type(SESSION.saved) == "integer")
+            assert(SESSION.root == ROOT)
+            assert(#SESSION.buffers == 1 and SESSION.buffers[1].path == FILE)
+            local layout = SESSION.layout
+            assert(layout.dir == "h" and #layout.children == 2)
+            assert(layout.children[1].focused == true and layout.children[1].path == FILE)
+            assert(#layout.children[1].cursors == 2 and layout.children[1].cursors[2].primary == true)
+            assert(layout.children[2].cursors[1].head == 17)
+            "#,
+        )
+        .unwrap();
+
+        // Start over: no file open, the windows fallen back to a scratch.
+        cmd(&mut r, &rt, &mut d, split, "kill-buffer", &["!"]);
+        assert!(pathed_buffers(&rt).is_empty());
+        let (_c, now, _w) = last_layout(&rt);
+        cmd(&mut r, &rt, &mut d, now, "session-restore", &[]);
+        drive_io(&rt, &mut d).await;
+
+        let (seen, layout) = statuses_and_layout(&rt);
+        let (_c, focused, windows) = layout.unwrap();
+        assert!(
+            seen.iter().any(|s| s == "restored 1 buffers (0 missing)"),
+            "{seen:?}"
+        );
+        assert_eq!(windows.len(), 2);
+        assert_eq!(focused, windows[0].view);
+        assert_eq!(cursor_set(&rt, windows[0].view), (vec![(0, 0), (6, 10)], 1));
+        assert_eq!(cursor_set(&rt, windows[1].view), (vec![(17, 17)], 0));
+        for w in &windows {
+            assert_eq!(buffer_path(&rt, w.view).as_deref(), Some(file.as_str()));
+        }
+        assert_eq!(pathed_buffers(&rt), vec![file.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn session_restore_skips_when_a_pathed_buffer_is_already_open() {
+        // A live daemon or a second client: the workspace has a file open, so
+        // the saved layout is not put over it and only the argument opens.
+        let (rt, mut d, mut r, v) = setup();
+        let (_dir, root) = session_fixture(&rt);
+        let open = root.join("open.txt");
+        let other = root.join("other.txt");
+        let wanted = root.join("wanted.txt");
+        fs_err::write(&other, "other\n").unwrap();
+        fs_err::write(&wanted, "wanted\n").unwrap();
+        edit(&mut r, &rt, &mut d, v, open.as_str(), "open\n").await;
+        rt.lua().globals().set("OTHER", other.as_str()).unwrap();
+        write_session(
+            &rt,
+            r#"{ version = 1, root = ROOT, buffers = { { path = OTHER } },
+                 layout = { dir = "v", weights = { 1, 1 },
+                            children = { { path = OTHER, focused = true }, { path = OTHER } } } }"#,
+        );
+        drain_layouts(&rt);
+
+        cmd(
+            &mut r,
+            &rt,
+            &mut d,
+            v,
+            "session-restore",
+            &[wanted.as_str()],
+        );
+        drive_io(&rt, &mut d).await;
+
+        let paths = pathed_buffers(&rt);
+        assert_eq!(paths, vec![open.to_string(), wanted.to_string()]);
+        let (_c, _focused, windows) = last_layout(&rt);
+        assert_eq!(windows.len(), 1, "the saved split was not applied");
+    }
+
+    #[tokio::test]
+    async fn session_restore_without_a_session_file_falls_through_to_edit() {
+        // The first run: no session file yet. The command still opens the
+        // file, and a missing session is not worth a message.
+        let (rt, mut d, mut r, v) = setup();
+        let (_dir, root) = session_fixture(&rt);
+        let file = root.join("first.txt");
+        fs_err::write(&file, "first\n").unwrap();
+        ui_effects(&rt);
+
+        cmd(&mut r, &rt, &mut d, v, "session-restore", &[file.as_str()]);
+        drive_io(&rt, &mut d).await;
+
+        assert_eq!(buffer_path(&rt, v).as_deref(), Some(file.as_str()));
+        let effects = ui_effects(&rt);
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, ui::UiEffect::Message(_))),
+            "{effects:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_restore_without_a_state_directory_only_opens_the_file() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("plain.txt").to_str().unwrap().to_owned();
+        fs_err::write(&file, "plain\n").unwrap();
+        rt.exec("assert(iota.paths.state == nil)").unwrap();
+
+        cmd(&mut r, &rt, &mut d, v, "session-restore", &[file.as_str()]);
+        drive_io(&rt, &mut d).await;
+
+        assert_eq!(buffer_path(&rt, v).as_deref(), Some(file.as_str()));
+        rt.exec(
+            r#"
+            local text, err = iota.session.save(nil)
+            assert(text == nil and err.code == "unavailable")
+            assert(iota.session.file(iota.workspace.current()) == nil)
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_restore_reports_missing_paths() {
+        let (rt, mut d, mut r, v) = setup();
+        let (_dir, root) = session_fixture(&rt);
+        let kept = root.join("kept.txt");
+        let gone = root.join("gone.txt");
+        fs_err::write(&kept, "kept\n").unwrap();
+        rt.lua().globals().set("KEPT", kept.as_str()).unwrap();
+        rt.lua().globals().set("GONE", gone.as_str()).unwrap();
+        let file = write_session(
+            &rt,
+            r#"{ version = 1, root = ROOT,
+                 buffers = { { path = KEPT }, { path = GONE } },
+                 layout = { dir = "v", weights = { 1, 1 },
+                            children = { { path = KEPT, focused = true }, { path = GONE } } } }"#,
+        );
+        let before = fs_err::read(&file).unwrap();
+        drain_layouts(&rt);
+
+        cmd(&mut r, &rt, &mut d, v, "session-restore", &[]);
+        drive_io(&rt, &mut d).await;
+
+        let (seen, layout) = statuses_and_layout(&rt);
+        assert!(
+            seen.iter().any(|s| s == "restored 1 buffers (1 missing)"),
+            "{seen:?}"
+        );
+        let (_c, _focused, windows) = layout.unwrap();
+        assert_eq!(windows.len(), 1, "the layout collapses to what resolved");
+        assert_eq!(
+            buffer_path(&rt, windows[0].view).as_deref(),
+            Some(kept.as_str())
+        );
+        assert_eq!(pathed_buffers(&rt), vec![kept.to_string()]);
+        assert!(!gone.exists(), "a missing file is skipped, not created");
+        assert_eq!(
+            fs_err::read(&file).unwrap(),
+            before,
+            "the file is left as it was"
+        );
+    }
+
+    /// A session with nothing left to open still hands over its positions
+    /// and history, so the next save does not drop them.
+    #[tokio::test]
+    async fn a_restore_with_every_file_missing_keeps_positions_and_history() {
+        let (rt, mut d, mut r, v) = setup();
+        let (_dir, root) = session_fixture(&rt);
+        let gone = root.join("gone.txt");
+        let elsewhere = root.join("elsewhere.txt");
+        rt.lua().globals().set("GONE", gone.as_str()).unwrap();
+        rt.lua()
+            .globals()
+            .set("ELSEWHERE", elsewhere.as_str())
+            .unwrap();
+        write_session(
+            &rt,
+            r#"{ version = 1, root = ROOT,
+                 buffers = { { path = GONE } },
+                 layout = { path = GONE, focused = true },
+                 positions = { { path = ELSEWHERE, at = 1,
+                                 cursors = { { anchor = 7, head = 7, primary = true } } } },
+                 history = { command = { "w" }, search = { "needle" } } }"#,
+        );
+        ui_effects(&rt);
+
+        cmd(&mut r, &rt, &mut d, v, "session-restore", &[]);
+        drive_io(&rt, &mut d).await;
+
+        assert!(
+            rt.eval::<bool>(
+                r#"local rows = iota.session.positions.lookup(ELSEWHERE)
+                   return rows ~= nil and rows[1].head == 7"#
+            )
+            .unwrap(),
+            "the position of a file closed before the save survives"
+        );
+        assert_eq!(
+            rt.eval::<Vec<String>>(r#"return iota.history.entries("search")"#)
+                .unwrap(),
+            vec!["needle".to_owned()]
+        );
+        assert_eq!(
+            rt.eval::<Vec<String>>(r#"return iota.history.entries("command")"#)
+                .unwrap(),
+            vec!["w".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn session_restore_reports_an_unreadable_or_newer_file_and_leaves_it() {
+        for (text, fragment) in [
+            ("this is not lua (", "unreadable"),
+            ("return { version = 2 }\n", "newer iota"),
+        ] {
+            let (rt, mut d, mut r, v) = setup();
+            let (_dir, root) = session_fixture(&rt);
+            let file = root.join("f.txt");
+            fs_err::write(&file, "f\n").unwrap();
+            let session = session_file(&rt);
+            fs_err::create_dir_all(session.parent().unwrap()).unwrap();
+            fs_err::write(&session, text).unwrap();
+            ui_effects(&rt);
+
+            cmd(&mut r, &rt, &mut d, v, "session-restore", &[file.as_str()]);
+            drive_io(&rt, &mut d).await;
+
+            let messages: Vec<String> = ui_effects(&rt)
+                .into_iter()
+                .filter_map(|e| match e {
+                    ui::UiEffect::Message(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(messages.len(), 1, "{messages:?}");
+            assert!(messages[0].contains(fragment), "{messages:?}");
+            assert_eq!(fs_err::read_to_string(&session).unwrap(), text);
+            assert_eq!(buffer_path(&rt, v).as_deref(), Some(file.as_str()));
+        }
+    }
+
+    #[tokio::test]
+    async fn session_restore_prompt_setting_asks_before_restoring() {
+        for (answer, restored) in [("n", false), ("y", true)] {
+            let (rt, mut d, mut r, v) = setup();
+            let (_dir, root) = session_fixture(&rt);
+            let kept = root.join("kept.txt");
+            fs_err::write(&kept, "kept\n").unwrap();
+            rt.lua().globals().set("KEPT", kept.as_str()).unwrap();
+            write_session(
+                &rt,
+                r#"{ version = 1, root = ROOT, buffers = { { path = KEPT } },
+                     layout = { path = KEPT, focused = true } }"#,
+            );
+            rt.exec(r#"iota.settings.set("session.restore", "prompt")"#)
+                .unwrap();
+
+            cmd(&mut r, &rt, &mut d, v, "session-restore", &[]);
+            // The read parks first; the prompt follows on the resumed segment.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let id = loop {
+                d.pump(rt.lua()).unwrap();
+                let asked = client_requests(&rt).into_iter().find_map(|e| match e {
+                    crate::client_request::ClientRequestEffect::Prompt {
+                        message, command, ..
+                    } if message == "Restore session? (y/n) " => Some(command),
+                    _ => None,
+                });
+                if let Some(id) = asked {
+                    break id;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the prompt never came"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            };
+            d.resolve(id, Some(answer.to_owned()));
+            drive_io(&rt, &mut d).await;
+
+            assert_eq!(pathed_buffers(&rt).is_empty(), !restored, "answer {answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn session_restore_opens_the_file_argument_after_restoring() {
+        let (rt, mut d, mut r, v) = setup();
+        let (_dir, root) = session_fixture(&rt);
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        fs_err::write(&a, "a\n").unwrap();
+        fs_err::write(&b, "b\n").unwrap();
+        rt.lua().globals().set("A", a.as_str()).unwrap();
+        write_session(
+            &rt,
+            r#"{ version = 1, root = ROOT, buffers = { { path = A } },
+                 layout = { path = A, focused = true } }"#,
+        );
+        drain_layouts(&rt);
+
+        cmd(&mut r, &rt, &mut d, v, "session-restore", &[b.as_str()]);
+        drive_io(&rt, &mut d).await;
+
+        let (_c, focused, windows) = last_layout(&rt);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(buffer_path(&rt, focused).as_deref(), Some(b.as_str()));
+        assert_eq!(pathed_buffers(&rt), vec![a.to_string(), b.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn session_keeps_the_cursors_of_a_buffer_no_window_shows() {
+        let (rt, mut d, mut r, v) = setup();
+        let (dir, root) = session_fixture(&rt);
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        runtime_define(
+            &rt,
+            r#"iota.command.define("two_cursors", function(ctx)
+                 ctx.view:set_selections({ { anchor = 2, head = 2 }, { anchor = 5, head = 7 } }, 2)
+               end)"#,
+        );
+        edit(&mut r, &rt, &mut d, v, a.as_str(), "alpha beta gamma\n").await;
+        cmd(&mut r, &rt, &mut d, v, "two_cursors", &[]);
+        edit(&mut r, &rt, &mut d, v, b.as_str(), "bravo\n").await;
+        let (_c, on_b, _w) = last_layout(&rt);
+        cmd(&mut r, &rt, &mut d, on_b, "session-save", &[]);
+        drive_io(&rt, &mut d).await;
+        load_session(&rt, &session_file(&rt));
+        rt.exec(
+            r#"
+            assert(#SESSION.buffers == 2)
+            local cursors = SESSION.buffers[1].cursors
+            assert(#cursors == 2 and cursors[2].head == 7 and cursors[2].primary == true)
+            assert(SESSION.layout.path == SESSION.buffers[2].path, "only the second is shown")
+            "#,
+        )
+        .unwrap();
+
+        // A restart: a new runtime over the same directories.
+        let (rt2, mut d2, mut r2, v2) = setup();
+        let base = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        wire_session_dirs(&rt2, &base);
+        cmd(&mut r2, &rt2, &mut d2, v2, "session-restore", &[]);
+        drive_io(&rt2, &mut d2).await;
+        let (_c, restored_b, _w) = last_layout(&rt2);
+        assert_eq!(buffer_path(&rt2, restored_b).as_deref(), Some(b.as_str()));
+
+        cmd(&mut r2, &rt2, &mut d2, restored_b, "buffer", &[a.as_str()]);
+        let (_c, restored_a, _w) = last_layout(&rt2);
+        assert_eq!(buffer_path(&rt2, restored_a).as_deref(), Some(a.as_str()));
+        assert_eq!(cursor_set(&rt2, restored_a), (vec![(2, 2), (5, 7)], 1));
+    }
+
+    #[tokio::test]
+    async fn positions_restore_on_buffer_switch_and_on_reopen() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt").to_str().unwrap().to_owned();
+        let b = dir.path().join("b.txt").to_str().unwrap().to_owned();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("two_cursors", function(ctx)
+                 ctx.view:set_selections({ { anchor = 2, head = 2 }, { anchor = 5, head = 7 } }, 2)
+               end)"#,
+        );
+        edit(&mut r, &rt, &mut d, v, &a, "alpha beta gamma\n").await;
+        cmd(&mut r, &rt, &mut d, v, "two_cursors", &[]);
+        edit(&mut r, &rt, &mut d, v, &b, "bravo\n").await;
+        let (_c, on_b, _w) = last_layout(&rt);
+        assert_eq!(buffer_path(&rt, on_b).as_deref(), Some(b.as_str()));
+        assert_eq!(cursor_set(&rt, on_b), (vec![(0, 0)], 0));
+
+        // Switching back lands on the whole set the window left.
+        cmd(&mut r, &rt, &mut d, on_b, "buffer", &["1"]);
+        let (_c, on_a, _w) = last_layout(&rt);
+        assert_eq!(buffer_path(&rt, on_a).as_deref(), Some(a.as_str()));
+        assert_eq!(cursor_set(&rt, on_a), (vec![(2, 2), (5, 7)], 1));
+
+        // Closing the buffer keeps its cursors by path; opening the file again
+        // starts from them, though `edit` puts a fresh load's caret at the top.
+        cmd(&mut r, &rt, &mut d, on_a, "kill-buffer", &[]);
+        let (_c, after_kill, _w) = last_layout(&rt);
+        assert_eq!(buffer_path(&rt, after_kill).as_deref(), Some(b.as_str()));
+        rt.lua().globals().set("A", a.as_str()).unwrap();
+        rt.exec("assert(iota.session.positions.lookup(A) ~= nil)")
+            .unwrap();
+        edit(&mut r, &rt, &mut d, after_kill, &a, "alpha beta gamma\n").await;
+        let (_c, reopened, _w) = last_layout(&rt);
+        assert_eq!(buffer_path(&rt, reopened).as_deref(), Some(a.as_str()));
+        assert_eq!(cursor_set(&rt, reopened), (vec![(2, 2), (5, 7)], 1));
+    }
+
+    #[tokio::test]
+    async fn history_rings_round_trip_through_the_session() {
+        let (rt, mut d, mut r, v) = setup();
+        let (_dir, root) = session_fixture(&rt);
+        let file = root.join("a.txt");
+        edit(&mut r, &rt, &mut d, v, file.as_str(), "a\n").await;
+        rt.exec(
+            r#"
+            iota.history.ring("command"):push("w")
+            iota.history.ring("command"):push("e a.txt")
+            iota.history.ring("search"):push("gamma")
+            local copy = iota.history.entries("command")
+            copy[1] = "clobbered"
+            assert(iota.history.entries("command")[1] == "w", "entries is a copy")
+            "#,
+        )
+        .unwrap();
+        cmd(&mut r, &rt, &mut d, v, "session-save", &[]);
+        drive_io(&rt, &mut d).await;
+
+        // `replace` keeps only non-empty strings.
+        rt.exec(
+            r#"
+            iota.history.replace("command", {})
+            iota.history.replace("search", { 7, "" })
+            assert(#iota.history.entries("command") == 0 and #iota.history.entries("search") == 0)
+            "#,
+        )
+        .unwrap();
+        cmd(&mut r, &rt, &mut d, v, "kill-buffer", &["!"]);
+        let (_c, now, _w) = last_layout(&rt);
+        cmd(&mut r, &rt, &mut d, now, "session-restore", &[]);
+        drive_io(&rt, &mut d).await;
+
+        rt.exec(
+            r#"
+            local command = iota.history.entries("command")
+            assert(#command == 2 and command[1] == "w" and command[2] == "e a.txt")
+            local search = iota.history.entries("search")
+            assert(#search == 1 and search[1] == "gamma")
+            assert(iota.history.ring("command"):prev() == "e a.txt")
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn layout_save_with_cursors_clamps_and_snaps_stale_offsets() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt").to_str().unwrap().to_owned();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("layout_prep", function(ctx)
+                 ctx.view:set_selections({ { anchor = 2, head = 2 }, { anchor = 11, head = 11 } }, 2)
+               end)
+               iota.command.define("layout_save", function(ctx)
+                 PLAIN = iota.window.save(ctx)
+                 SAVED = iota.window.save(ctx, { cursors = true })
+               end)
+               iota.command.define("layout_restore", function(ctx)
+                 iota.window.restore(ctx, SAVED)
+               end)"#,
+        );
+        edit(&mut r, &rt, &mut d, v, &file, "hello world\n").await;
+        cmd(&mut r, &rt, &mut d, v, "layout_prep", &[]);
+        cmd(&mut r, &rt, &mut d, v, "layout_save", &[]);
+        rt.exec(
+            r#"
+            assert(PLAIN.cursors == nil, "the plain shape is unchanged")
+            assert(#SAVED.cursors == 2)
+            assert(SAVED.cursors[1].anchor == 2 and SAVED.cursors[1].primary == nil)
+            assert(SAVED.cursors[2].head == 11 and SAVED.cursors[2].primary == true)
+            "#,
+        )
+        .unwrap();
+
+        // The file changes underneath: shorter, and with a two-byte character
+        // across offset 2. Neither stale offset may raise.
+        reload(&mut r, &rt, &mut d, v, &file, "h\u{e9}!\n").await;
+        cmd(&mut r, &rt, &mut d, v, "layout_restore", &[]);
+        let (_c, focused, windows) = last_layout(&rt);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(cursor_set(&rt, focused), (vec![(1, 1), (5, 5)], 1));
+    }
+
+    #[tokio::test]
+    async fn client_detach_prunes_the_tree_and_writes_the_session() {
+        let (rt, mut d, mut r, v) = setup();
+        let (_dir, root) = session_fixture(&rt);
+        let file = root.join("a.txt");
+        edit(&mut r, &rt, &mut d, v, file.as_str(), "a\n").await;
+        cmd(&mut r, &rt, &mut d, v, "split", &[]);
+        let (_c, split, _w) = last_layout(&rt);
+        runtime_define(
+            &rt,
+            r#"iota.command.define("detach", function(ctx)
+                 iota.hook.run("client-detach", { client = ctx.client })
+               end)"#,
+        );
+        assert!(!session_file(&rt).exists());
+
+        cmd(&mut r, &rt, &mut d, split, "detach", &[]);
+        d.drain_spawns(rt.lua());
+        drive_io(&rt, &mut d).await;
+
+        let saved = session_file(&rt);
+        assert!(saved.exists());
+        load_session(&rt, &saved);
+        rt.exec(
+            r#"
+            assert(SESSION.layout.dir == "h" and #SESSION.layout.children == 2,
+              "the tree is read before it is dropped")
+            assert(iota.window.layout_client(nil) == nil, "and dropped")
+            assert(not iota.session.is_dirty())
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_parked_session_write_does_not_hold_later_client_detach_handlers() {
+        let (rt, mut d, mut r, v) = setup();
+        let (_dir, root) = session_fixture(&rt);
+        let file = root.join("a.txt");
+        edit(&mut r, &rt, &mut d, v, file.as_str(), "a\n").await;
+        runtime_define(
+            &rt,
+            r#"iota.hook.add("client-detach", function() LATER_RAN = true end,
+                 { id = "test.later-detach", after = { "session.client-detach" } })
+               iota.command.define("detach", function(ctx)
+                 iota.hook.run("client-detach", { client = ctx.client })
+               end)"#,
+        );
+
+        cmd(&mut r, &rt, &mut d, v, "detach", &[]);
+
+        assert!(
+            rt.eval::<bool>("return LATER_RAN == true").unwrap(),
+            "the later handler ran in the detaching segment"
+        );
+        assert_eq!(d.parked_count(), 0, "the write is queued, not awaited");
+        d.drain_spawns(rt.lua());
+        assert_eq!(d.parked_count(), 1, "and in flight once the queue drains");
+        drive_io(&rt, &mut d).await;
+        assert!(session_file(&rt).exists());
+    }
+
+    #[tokio::test]
+    async fn a_departed_clients_commands_cannot_rebuild_its_tree() {
+        let (rt, mut d, mut r, v) = setup();
+        cmd(&mut r, &rt, &mut d, v, "split", &[]);
+        assert!(
+            r.feed_command(rt.lua(), &mut d, 7, v, "split", &[])
+                .unwrap()
+        );
+        drain_layouts(&rt);
+        rt.exec("iota.window.__forget_client(0)").unwrap();
+        rt.exec(
+            r#"
+            assert(iota.window.is_departed(0) and not iota.window.is_departed(7))
+            assert(iota.window.layout_client(nil) == 7)
+            "#,
+        )
+        .unwrap();
+
+        let views = view_count(&rt);
+        let err = r
+            .feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "split", &[])
+            .unwrap_err();
+
+        assert!(err.to_string().contains("client 0 has departed"), "{err}");
+        assert_eq!(view_count(&rt), views, "no view was opened");
+        assert!(drain_layouts(&rt).is_empty());
+        rt.exec("assert(iota.window.layout_client(nil) == 7, 'the tree did not come back')")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restore_parked_across_its_clients_departure_applies_nothing() {
+        let (rt, mut d, mut r, v) = setup();
+        let (_dir, root) = session_fixture(&rt);
+        let file = root.join("a.txt");
+        fs_err::write(&file, "a\n").unwrap();
+        rt.lua().globals().set("FILE", file.as_str()).unwrap();
+        write_session(
+            &rt,
+            r#"{ version = 1, root = ROOT, buffers = { { path = FILE } },
+                 layout = { path = FILE, focused = true } }"#,
+        );
+        drain_layouts(&rt);
+        let (buffers, views) = (buffer_count(&rt), view_count(&rt));
+
+        cmd(&mut r, &rt, &mut d, v, "session-restore", &[]);
+        pump_until(&rt, &mut d, |rt| buffer_count(rt) == buffers + 1).await;
+        rt.exec("iota.window.__forget_client(0)").unwrap();
+        drive_io(&rt, &mut d).await;
+
+        assert!(pathed_buffers(&rt).is_empty(), "what it loaded is closed");
+        assert_eq!(buffer_count(&rt), buffers);
+        assert_eq!(view_count(&rt), views, "and it opened no view");
+        assert!(drain_layouts(&rt).is_empty(), "no layout was applied");
+    }
+
+    #[tokio::test]
+    async fn before_quit_saves_the_session() {
+        let (rt, mut d, mut r, v) = setup();
+        let (_dir, root) = session_fixture(&rt);
+        runtime_define(
+            &rt,
+            r#"iota.command.define("quit_hook", function(ctx)
+                 iota.hook.run("before-quit", { kind = "quit", client = ctx.client })
+               end)"#,
+        );
+
+        // A session nothing has touched does not overwrite the saved one.
+        rt.exec("assert(not iota.session.is_dirty())").unwrap();
+        cmd(&mut r, &rt, &mut d, v, "quit_hook", &[]);
+        drive_io(&rt, &mut d).await;
+        assert!(!session_file(&rt).exists());
+
+        let file = root.join("a.txt");
+        edit(&mut r, &rt, &mut d, v, file.as_str(), "a\n").await;
+        cmd(&mut r, &rt, &mut d, v, "quit_hook", &[]);
+        drive_io(&rt, &mut d).await;
+
+        let saved = session_file(&rt);
+        assert!(saved.exists());
+        load_session(&rt, &saved);
+        rt.exec(
+            r#"
+            assert(SESSION.root == ROOT and #SESSION.buffers == 1)
+            assert(not iota.session.is_dirty())
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_end_save_writes_a_caret_only_change() {
+        let (rt, mut d, mut r, v) = setup();
+        let (_dir, root) = session_fixture(&rt);
+        runtime_define(&rt, CARET_AT);
+        runtime_define(&rt, QUIT_HOOK);
+        let file = root.join("a.txt");
+        edit(&mut r, &rt, &mut d, v, file.as_str(), &"x".repeat(200)).await;
+        cmd(&mut r, &rt, &mut d, v, "caret_at", &["30"]);
+        cmd(&mut r, &rt, &mut d, v, "session-save", &[]);
+        drive_io(&rt, &mut d).await;
+
+        cmd(&mut r, &rt, &mut d, v, "caret_at", &["100"]);
+        rt.exec(
+            "assert(not iota.session.is_dirty(), 'a caret move does not mark the session dirty')",
+        )
+        .unwrap();
+        cmd(&mut r, &rt, &mut d, v, "quit_hook", &[]);
+        drive_io(&rt, &mut d).await;
+
+        load_session(&rt, &session_file(&rt));
+        rt.exec(
+            r#"
+            assert(SESSION.layout.cursors[1].head == 100, SESSION.layout.cursors[1].head)
+            assert(SESSION.buffers[1].cursors[1].head == 100)
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_end_save_skips_an_unchanged_state() {
+        let (rt, mut d, mut r, v) = setup();
+        let (_dir, root) = session_fixture(&rt);
+        runtime_define(&rt, CARET_AT);
+        runtime_define(&rt, QUIT_HOOK);
+        let file = root.join("a.txt");
+        edit(&mut r, &rt, &mut d, v, file.as_str(), &"x".repeat(200)).await;
+        rt.exec(
+            r#"WRITES = 0
+               local write = iota.fs.write
+               iota.fs.write = function(...)
+                 WRITES = WRITES + 1
+                 return write(...)
+               end"#,
+        )
+        .unwrap();
+
+        for _ in 0..2 {
+            cmd(&mut r, &rt, &mut d, v, "quit_hook", &[]);
+            drive_io(&rt, &mut d).await;
+        }
+        assert_eq!(rt.eval::<i64>("return WRITES").unwrap(), 1);
+
+        cmd(&mut r, &rt, &mut d, v, "caret_at", &["1"]);
+        cmd(&mut r, &rt, &mut d, v, "quit_hook", &[]);
+        drive_io(&rt, &mut d).await;
+        assert_eq!(rt.eval::<i64>("return WRITES").unwrap(), 2);
+    }
+
+    /// `a` opened, moved to offset five, switched away from and killed, so the
+    /// only trace of its caret is the position store. Returns the view left
+    /// showing `b`.
+    async fn leave_a_file_at_offset_five(
+        r: &mut InputRouter,
+        rt: &LuaRuntime,
+        d: &mut Dispatcher,
+        v: ViewId,
+        a: &str,
+        b: &str,
+    ) -> ViewId {
+        runtime_define(rt, CARET_AT);
+        edit(r, rt, d, v, a, "0123456789abcdef\n").await;
+        cmd(r, rt, d, v, "caret_at", &["5"]);
+        edit(r, rt, d, v, b, "bravo\n").await;
+        let (_c, on_b, _w) = last_layout(rt);
+        cmd(r, rt, d, on_b, "buffer", &["1"]);
+        let (_c, on_a, _w) = last_layout(rt);
+        cmd(r, rt, d, on_a, "kill-buffer", &[]);
+        let (_c, left, _w) = last_layout(rt);
+        left
+    }
+
+    #[tokio::test]
+    async fn a_jump_into_a_closed_file_keeps_the_jump_target() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt").to_str().unwrap().to_owned();
+        let b = dir.path().join("b.txt").to_str().unwrap().to_owned();
+        // What a project-search or LSP jump does: open, place the caret, then
+        // announce the load.
+        runtime_define(
+            &rt,
+            r#"iota.command.define("jump_into", function(ctx)
+                 local dest, _, kind = iota.buffer.open(ctx, ctx.args[1])
+                 local buffer = dest:buffer()
+                 buffer:sync()
+                 local at = tonumber(ctx.args[2])
+                 dest:set_selections({ { anchor = at, head = at } })
+                 if kind == "loaded" then
+                   iota.hook.run("buffer-open", { view = dest, buffer = buffer, path = ctx.args[1] })
+                 end
+               end)"#,
+        );
+        let left = leave_a_file_at_offset_five(&mut r, &rt, &mut d, v, &a, &b).await;
+        rt.lua().globals().set("A", a.as_str()).unwrap();
+        rt.exec("assert(iota.session.positions.lookup(A) ~= nil)")
+            .unwrap();
+
+        cmd(&mut r, &rt, &mut d, left, "jump_into", &[a.as_str(), "9"]);
+        drive_io(&rt, &mut d).await;
+
+        let (_c, jumped, _w) = last_layout(&rt);
+        assert_eq!(buffer_path(&rt, jumped).as_deref(), Some(a.as_str()));
+        assert_eq!(cursor_set(&rt, jumped), (vec![(9, 9)], 0));
+    }
+
+    #[tokio::test]
+    async fn edit_of_a_killed_file_restores_its_recorded_position() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt").to_str().unwrap().to_owned();
+        let b = dir.path().join("b.txt").to_str().unwrap().to_owned();
+        let left = leave_a_file_at_offset_five(&mut r, &rt, &mut d, v, &a, &b).await;
+
+        edit(&mut r, &rt, &mut d, left, &a, "0123456789abcdef\n").await;
+
+        let (_c, reopened, _w) = last_layout(&rt);
+        assert_eq!(buffer_path(&rt, reopened).as_deref(), Some(a.as_str()));
+        assert_eq!(cursor_set(&rt, reopened), (vec![(5, 5)], 0));
+    }
+
+    /// A session naming `count` files in `root`, all present, with the first
+    /// two side by side; the paths are in the global `FILES`.
+    fn write_many_file_session(
+        rt: &LuaRuntime,
+        root: &camino::Utf8Path,
+        count: usize,
+    ) -> (Vec<camino::Utf8PathBuf>, camino::Utf8PathBuf) {
+        let files: Vec<_> = (0..count).map(|i| root.join(format!("f{i}.txt"))).collect();
+        for file in &files {
+            fs_err::write(file, "x\n").unwrap();
+        }
+        let list: Vec<_> = files.iter().map(|f| format!("\"{f}\"")).collect();
+        rt.exec(&format!("FILES = {{ {} }}", list.join(", ")))
+            .unwrap();
+        let saved = write_session(
+            rt,
+            r#"(function()
+                 local buffers = {}
+                 for i, path in ipairs(FILES) do buffers[i] = { path = path } end
+                 return { version = 1, root = ROOT, buffers = buffers,
+                          layout = { dir = "v", weights = { 1, 1 },
+                                     children = { { path = FILES[1], focused = true },
+                                                  { path = FILES[2] } } } }
+               end)()"#,
+        );
+        (files, saved)
+    }
+
+    #[tokio::test]
+    async fn two_restores_on_one_runtime_share_buffers() {
+        let (rt, mut d, mut r, v) = setup();
+        let (_dir, root) = session_fixture(&rt);
+        let (files, _saved) = write_many_file_session(&rt, &root, 2);
+        ui_effects(&rt);
+
+        // Two clients arrive on a fresh daemon before either has read the file.
+        for client in [0, 7] {
+            assert!(
+                r.feed_command(rt.lua(), &mut d, client, v, "session-restore", &[])
+                    .unwrap()
+            );
+        }
+        assert_eq!(d.parked_count(), 2);
+        drive_io(&rt, &mut d).await;
+
+        let effects = ui_effects(&rt);
+        let reported = |want: &str| {
+            effects
+                .iter()
+                .filter(|e| {
+                    matches!(e, ui::UiEffect::Status(s) | ui::UiEffect::Message(s) if s == want)
+                })
+                .count()
+        };
+        assert_eq!(reported("restored 2 buffers (0 missing)"), 1, "{effects:?}");
+        assert_eq!(
+            reported("session: not restored: files were opened meanwhile"),
+            1,
+            "{effects:?}"
+        );
+        let mut paths = pathed_buffers(&rt);
+        paths.sort();
+        assert_eq!(
+            paths,
+            files.iter().map(|f| f.to_string()).collect::<Vec<_>>(),
+            "one buffer per file"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edit_during_the_gather_wins() {
+        let (rt, mut d, mut r, v) = setup();
+        let (_dir, root) = session_fixture(&rt);
+        // Enough files that the gather is still loading when the edit lands.
+        let (_files, _saved) = write_many_file_session(&rt, &root, 6);
+        let typed = root.join("typed.txt");
+        fs_err::write(&typed, "typed\n").unwrap();
+        ui_effects(&rt);
+        let baseline = buffer_count(&rt);
+
+        cmd(&mut r, &rt, &mut d, v, "session-restore", &[]);
+        pump_until(&rt, &mut d, |rt| buffer_count(rt) == baseline + 1).await;
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "edit",
+                &[typed.to_string()]
+            )
+            .unwrap()
+        );
+        let typed_path = typed.to_string();
+        pump_until(&rt, &mut d, |rt| pathed_buffers(rt).contains(&typed_path)).await;
+        drive_io(&rt, &mut d).await;
+
+        let effects = ui_effects(&rt);
+        assert!(
+            effects.iter().any(|e| matches!(
+                e,
+                ui::UiEffect::Message(s) if s == "session: not restored: files were opened meanwhile"
+            )),
+            "{effects:?}"
+        );
+        assert!(
+            !effects.iter().any(|e| matches!(
+                e,
+                ui::UiEffect::Status(s) if s.starts_with("restored")
+            )),
+            "{effects:?}"
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, ui::UiEffect::Layout { .. })),
+            "no layout replaced the edit's"
+        );
+        assert_eq!(pathed_buffers(&rt), vec![typed_path.clone()]);
+        assert_eq!(buffer_path(&rt, v), Some(typed_path));
+    }
+
+    #[tokio::test]
+    async fn restore_with_an_unusable_layout_keeps_the_buffers_saved_cursors() {
+        let (rt, mut d, mut r, v) = setup();
+        let (_dir, root) = session_fixture(&rt);
+        let file = root.join("a.txt");
+        fs_err::write(&file, "0123456789".repeat(10)).unwrap();
+        rt.lua().globals().set("FILE", file.as_str()).unwrap();
+        write_session(
+            &rt,
+            r#"{ version = 1, root = ROOT,
+                 buffers = { { path = FILE, cursors = { { anchor = 60, head = 60, primary = true } } } },
+                 layout = { dir = "sideways", children = {} } }"#,
+        );
+        drain_layouts(&rt);
+
+        cmd(&mut r, &rt, &mut d, v, "session-restore", &[]);
+        drive_io(&rt, &mut d).await;
+
+        let (_c, focused, windows) = last_layout(&rt);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(buffer_path(&rt, focused).as_deref(), Some(file.as_str()));
+        assert_eq!(cursor_set(&rt, focused), (vec![(60, 60)], 0));
+    }
+
+    #[tokio::test]
+    async fn session_restore_keeps_a_file_whose_name_holds_the_new_file_marker() {
+        let (rt, mut d, mut r, v) = setup();
+        let (_dir, root) = session_fixture(&rt);
+        let odd = root.join("odd[new file].txt");
+        fs_err::write(&odd, "odd\n").unwrap();
+        rt.lua().globals().set("ODD", odd.as_str()).unwrap();
+        write_session(
+            &rt,
+            r#"{ version = 1, root = ROOT, buffers = { { path = ODD } },
+                 layout = { path = ODD, focused = true } }"#,
+        );
+        ui_effects(&rt);
+
+        cmd(&mut r, &rt, &mut d, v, "session-restore", &[]);
+        drive_io(&rt, &mut d).await;
+
+        assert!(
+            statuses(&rt)
+                .iter()
+                .any(|s| s == "restored 1 buffers (0 missing)")
+        );
+        assert_eq!(pathed_buffers(&rt), vec![odd.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn cancel_after_the_first_load_lets_a_later_restore_succeed() {
+        // Cancelled while parked on the first file's read, and on the second's
+        // with the first already loaded and unshown.
+        for parked_load in [1, 2] {
+            let (rt, mut d, mut r, v) = setup();
+            let (_dir, root) = session_fixture(&rt);
+            let (files, saved) = write_many_file_session(&rt, &root, 2);
+            let before = fs_err::read(&saved).unwrap();
+            drain_layouts(&rt);
+            let baseline = buffer_count(&rt);
+
+            cmd(&mut r, &rt, &mut d, v, "session-restore", &[]);
+            assert_eq!(d.parked_count(), 1, "parked on the read");
+            // A load creates its buffer before it parks on the read.
+            pump_until(&rt, &mut d, |rt| buffer_count(rt) == baseline + parked_load).await;
+            assert_eq!(d.parked_count(), 1);
+            d.cancel_all();
+            d.pump(rt.lua()).unwrap();
+
+            assert_eq!(d.parked_count(), 0);
+            assert_eq!(fs_err::read(&saved).unwrap(), before);
+            assert!(drain_layouts(&rt).is_empty(), "no layout was applied");
+            assert_eq!(buffer_path(&rt, v), None, "the scratch is still shown");
+
+            cmd(&mut r, &rt, &mut d, v, "session-restore", &[]);
+            drive_io(&rt, &mut d).await;
+
+            let (seen, layout) = statuses_and_layout(&rt);
+            assert!(
+                seen.iter().any(|s| s == "restored 2 buffers (0 missing)"),
+                "after {parked_load}: {seen:?}"
+            );
+            assert_eq!(layout.unwrap().2.len(), 2);
+            let mut paths = pathed_buffers(&rt);
+            paths.sort();
+            assert_eq!(
+                paths,
+                files.iter().map(|f| f.to_string()).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_file_is_keyed_on_the_canonical_root() {
+        let (rt, _d, _r, _v) = setup();
+        let (dir, _root) = session_fixture(&rt);
+        let base = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let real = base.join("real-root");
+        let alias = base.join("alias-root");
+        fs_err::create_dir_all(&real).unwrap();
+        fs_err::os::unix::fs::symlink(&real, &alias).unwrap();
+        rt.lua().globals().set("REAL", real.as_str()).unwrap();
+        rt.lua().globals().set("ALIAS", alias.as_str()).unwrap();
+
+        rt.exec(
+            r#"
+            local ws = iota.workspace.current()
+            ws:set_root(REAL)
+            local by_real = iota.session.file(ws)
+            ws:set_root(ALIAS)
+            assert(iota.session.file(ws) == by_real, "one root, one file")
+            assert(by_real:find("real-root-", 1, true), by_real)
+            "#,
+        )
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn iota_buffers_enumerates_open_buffers() {
         let (rt, _d, _r, _v) = setup();
@@ -10108,9 +11278,9 @@ pub(crate) mod tests {
     // the segment's effects rather than taken as the last.
     // One drain serves both readbacks: the helpers share the effects queue,
     // so a status read followed by a layout read would find the layout gone.
-    fn statuses_and_layout(
-        rt: &LuaRuntime,
-    ) -> (Vec<String>, Option<(u64, ViewId, Vec<ui::LayoutWindow>)>) {
+    type LayoutRecord = (u64, ViewId, Vec<ui::LayoutWindow>);
+
+    fn statuses_and_layout(rt: &LuaRuntime) -> (Vec<String>, Option<LayoutRecord>) {
         let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
         let mut statuses = Vec::new();
         let mut layout = None;

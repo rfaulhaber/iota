@@ -207,6 +207,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "resolve",
         lua.create_function(|_lua, path: String| Ok(resolve_path(&path).into_string()))?,
     )?;
+    // `iota.io.canonical(path)`: the filesystem's own spelling — symlinks
+    // followed, the Windows verbatim prefix dropped — or nil when the path
+    // does not exist or is not UTF-8. One synchronous `realpath`; it keys a
+    // session file per workspace root (workspaces_sessions.org WS-8), never
+    // a keystroke.
+    io.set(
+        "canonical",
+        lua.create_function(|_lua, path: String| Ok(canonical_path(&path)))?,
+    )?;
     io.set(
         "__take_list",
         lua.create_function(|lua, token: u64| {
@@ -329,6 +338,27 @@ pub(crate) fn resolve_path(path: &str) -> Utf8PathBuf {
         }
     }
     out
+}
+
+/// The filesystem's spelling of `path`: lexically resolved, then every
+/// symlink followed. `None` when the path does not exist or is not UTF-8.
+/// Windows reports a `\\?\` verbatim path, which Win32 never normalizes and
+/// nothing else in the tree spells, so the prefix comes off (the `iota-lsp`
+/// URI code's rule).
+pub(crate) fn canonical_path(path: &str) -> Option<String> {
+    let canonical = fs_err::canonicalize(resolve_path(path).as_std_path()).ok()?;
+    let text = Utf8PathBuf::from_path_buf(canonical).ok()?.into_string();
+    Some(strip_verbatim(text))
+}
+
+fn strip_verbatim(text: String) -> String {
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return rest.to_owned();
+    }
+    text
 }
 
 /// Register intent to open `path`. The read runs later, off-thread.
@@ -797,6 +827,37 @@ mod tests {
     fn some_identity() -> FileIdentity {
         let dir = tempfile::tempdir().unwrap();
         FileIdentity::from_metadata(&fs_err::metadata(dir.path()).unwrap())
+    }
+
+    #[test]
+    fn canonical_strips_the_windows_verbatim_prefixes() {
+        assert_eq!(strip_verbatim(r"\\?\C:\x\y".to_owned()), r"C:\x\y");
+        assert_eq!(
+            strip_verbatim(r"\\?\UNC\server\share\y".to_owned()),
+            r"\\server\share\y"
+        );
+        assert_eq!(strip_verbatim("/x/y".to_owned()), "/x/y");
+    }
+
+    #[test]
+    fn canonical_is_none_for_a_missing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope");
+        assert_eq!(canonical_path(missing.to_str().unwrap()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_follows_a_symlink_to_its_referent() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs_err::create_dir(&real).unwrap();
+        let alias = dir.path().join("alias");
+        fs_err::os::unix::fs::symlink(&real, &alias).unwrap();
+        let via_alias = canonical_path(alias.to_str().unwrap()).unwrap();
+        let via_real = canonical_path(real.to_str().unwrap()).unwrap();
+        assert_eq!(via_alias, via_real);
+        assert!(via_real.ends_with("/real"), "{via_real}");
     }
 
     #[test]

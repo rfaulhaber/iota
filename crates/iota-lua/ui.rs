@@ -109,12 +109,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "message",
         lua.create_function(|lua, text: String| push(lua, UiEffect::Message(text)))?,
     )?;
+    // The primitives are `__`-prefixed because `iota.quit`/`iota.shutdown` are
+    // Lua wrappers (`command.lua`) that run `before-quit` before pushing them.
     iota.set(
-        "quit",
+        "__quit",
         lua.create_function(|lua, ()| push(lua, UiEffect::Quit))?,
     )?;
     iota.set(
-        "shutdown",
+        "__shutdown",
         lua.create_function(|lua, ()| push(lua, UiEffect::Shutdown))?,
     )?;
 

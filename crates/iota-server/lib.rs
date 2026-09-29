@@ -40,6 +40,7 @@ use iota_lua::search_jobs;
 use iota_lua::state::ModeChanges;
 use iota_lua::syntax_jobs;
 use iota_lua::ui::{self, LayoutWindow, UiEffect, UiEffects};
+use iota_lua::view::ViewSnapshot;
 use iota_lua::word_jobs;
 use iota_lua::{keymap, register};
 use iota_protocol::{
@@ -1403,8 +1404,10 @@ impl ServeLoop {
             if let Some(session) = sessions.get_mut(&id) {
                 unregister_views(&mut session.conn, &to_close);
             }
+            let mut snapshots = HashMap::new();
             if let Some(mut editor) = runtime.lua().app_data_mut::<Editor>() {
                 for &core in &to_close {
+                    capture_snapshot(&editor, core, &mut snapshots);
                     // A buffer close (`kill-buffer`, `workspace-close`) takes
                     // its views with it before the diff runs; the view being
                     // gone already is the outcome the close wanted.
@@ -1416,7 +1419,7 @@ impl ServeLoop {
                     }
                 }
             }
-            forget_view_state(runtime, &to_close);
+            forget_view_state(runtime, &to_close, snapshots);
         }
         gone
     }
@@ -1427,6 +1430,8 @@ impl ServeLoop {
     /// view another live session still references. A no-op for an unknown id (a
     /// session already removed by its `quit` flow, then reported disconnected).
     ///
+    /// `client-detach` fires before anything is torn down (WS-13).
+    ///
     /// P4-21 tail: any server request this connection still owes an answer to is
     /// resolved with `nil` first, so a command parked on a prompt/clipboard read
     /// resumes rather than waiting forever on a vanished client.
@@ -1435,6 +1440,9 @@ impl ServeLoop {
     /// overflowed is torn down by exactly this path (P4-31), distinguished only
     /// by the warning it logs.
     fn remove_session(&mut self, id: ConnId) {
+        if self.sessions.contains_key(&id) {
+            self.fire_client_detach(id);
+        }
         let owed: Vec<RequestId> = self
             .pending_requests
             .iter()
@@ -1471,11 +1479,13 @@ impl ServeLoop {
         if to_close.is_empty() {
             return;
         }
+        let mut snapshots = HashMap::new();
         {
             let Some(mut editor) = self.runtime.lua().app_data_mut::<Editor>() else {
                 return;
             };
             for &core in &to_close {
+                capture_snapshot(&editor, core, &mut snapshots);
                 match editor.close_view(core) {
                     Ok(()) | Err(iota_core::error::Error::ViewNotFound) => {}
                     Err(err) => {
@@ -1484,7 +1494,43 @@ impl ServeLoop {
                 }
             }
         }
-        forget_view_state(&self.runtime, &to_close);
+        forget_view_state(&self.runtime, &to_close, snapshots);
+    }
+
+    /// Fire `client-detach` `{ client }` for session `id` (WS-13), before any
+    /// of its teardown so its views are still alive to the handlers. Half the
+    /// ways a session ends never run a Lua command — a `Goodbye`, a hangup —
+    /// so this is the seam that lets session state be saved for them.
+    ///
+    /// Runs as an ownerless dispatched coroutine rather than a bare hook call
+    /// so a handler may park: the `iota.fs.*` shims refuse a context that
+    /// cannot. A write it stages is spawned by the dispatch itself, and lands
+    /// in the in-flight set AL2-5's shutdown drain waits on. What the segment
+    /// queues drains here, ownerless and narrowly — spawns and UI effects
+    /// only, so nothing bleeds into the next segment's owner. The full
+    /// `after_segment` tail must not run here: `remove_session` is reached
+    /// from inside other segments' drains (a failed send to a non-owner), and
+    /// a nested request relay would resolve the enclosing owner's own prompt
+    /// `nil`. A detach handler therefore cannot prompt, inject keys, cancel
+    /// or ask for a shutdown; those are dropped with a warning.
+    fn fire_client_detach(&mut self, id: ConnId) {
+        {
+            let Self {
+                runtime,
+                dispatcher,
+                ..
+            } = &mut *self;
+            if let Err(err) = dispatch_client_detach(runtime.lua(), dispatcher, id) {
+                log::warn!("client-detach hook failed: {err}");
+            }
+            dispatcher.drain_spawns(runtime.lua());
+            // Ownerless: a handler that parked has no owner to record.
+            let _ = dispatcher.take_newly_demoted();
+        }
+        let (outcome, _) = self.emit_ui_effects(None);
+        if outcome.shutdown || outcome.quit || outcome.cancel_pending {
+            log::warn!("a client-detach handler asked for a shutdown, quit or cancel; ignored");
+        }
     }
 
     /// Notify every session the server is stopping (P4-19 `shutdown`).
@@ -1524,15 +1570,49 @@ fn views_to_close(
     to_close
 }
 
+/// Dispatch `iota.hook.run("client-detach", { client })` as one coroutine.
+fn dispatch_client_detach(
+    lua: &mlua::Lua,
+    dispatcher: &mut Dispatcher,
+    client: ConnId,
+) -> mlua::Result<()> {
+    let payload = lua.create_table()?;
+    payload.set("client", client)?;
+    let run = lua
+        .load(r#"iota.hook.run("client-detach", ...)"#)
+        .set_name("=client-detach")
+        .into_function()?;
+    dispatcher.dispatch_function(lua, run, mlua::Value::Table(payload))?;
+    Ok(())
+}
+
+/// Read `core`'s resolved cursors and its buffer's path into `snapshots`
+/// (WS-11). Must run before `Editor::close_view`, which frees the marks the
+/// cursors resolve through.
+fn capture_snapshot(
+    editor: &Editor,
+    core: CoreViewId,
+    snapshots: &mut HashMap<CoreViewId, ViewSnapshot>,
+) {
+    if let Some(snapshot) = ViewSnapshot::capture(editor, core) {
+        snapshots.insert(core, snapshot);
+    }
+}
+
 /// Release the per-view state that lives outside the `Editor` for views the
 /// server has just destroyed: the background search scan and the completion
 /// session (plus its bookkeeping) directly, everything else through the
-/// `view-closed` hook `completion::forget_view` fires last. Runs after the
-/// `Editor` borrow drops — every leg but the search one calls Lua.
-fn forget_view_state<'a>(runtime: &LuaRuntime, closed: impl IntoIterator<Item = &'a CoreViewId>) {
+/// `view-closed` hook `completion::forget_view` fires last, carrying the
+/// view's entry in `snapshots`. Runs after the `Editor` borrow drops — every
+/// leg but the search one calls Lua.
+fn forget_view_state<'a>(
+    runtime: &LuaRuntime,
+    closed: impl IntoIterator<Item = &'a CoreViewId>,
+    mut snapshots: HashMap<CoreViewId, ViewSnapshot>,
+) {
     for &core in closed {
         search_jobs::forget_view(runtime.lua(), core);
-        completion::forget_view(runtime.lua(), core);
+        completion::forget_view(runtime.lua(), core, snapshots.remove(&core));
     }
 }
 
@@ -5211,7 +5291,7 @@ mod tests {
             let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
             editor.close_view(view_id).unwrap();
         }
-        forget_view_state(&runtime, std::iter::once(&view_id));
+        forget_view_state(&runtime, std::iter::once(&view_id), HashMap::new());
 
         for _ in 0..25 {
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -6918,5 +6998,336 @@ mod tests {
             drop(client);
             handle.join().unwrap().unwrap();
         }
+    }
+
+    // ── Session lifecycle seams (workspaces_sessions.org WS-11, WS-13) ───
+
+    /// Install a `record(text)` global in `srv`'s Lua that sends each call down
+    /// `tx`, so a test reads what its handlers saw once the server thread has
+    /// finished — an order the assertions then judge by position, never by
+    /// recv sequence.
+    fn install_recorder(srv: &Server, tx: crossbeam_channel::Sender<String>) {
+        let lua = srv.runtime.lua();
+        let record = lua
+            .create_function(move |_, text: String| {
+                let _ = tx.send(text);
+                Ok(())
+            })
+            .unwrap();
+        lua.globals().set("record", record).unwrap();
+    }
+
+    /// The index of the first record equal to or starting with `prefix`.
+    fn position_of(log: &[String], prefix: &str) -> usize {
+        log.iter()
+            .position(|entry| entry.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no record starting with {prefix:?} in {log:?}"))
+    }
+
+    /// A `Goodbye` — which never runs a Lua command — still fires
+    /// `client-detach` naming the departing client, and fires it while that
+    /// client's views are alive to the handler: the hook precedes the
+    /// `view-closed` its teardown produces. Client B's own view is the one that
+    /// closes; A's is the session primary and survives.
+    #[test]
+    fn goodbye_fires_client_detach_before_the_views_close() {
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let (tx, log) = crossbeam_channel::unbounded::<String>();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            install_recorder(&srv, tx);
+            srv.load_config(
+                r#"
+                    iota.command.define("remember", function(ctx)
+                      seen = ctx.view
+                      record("client " .. ctx.client)
+                    end)
+                    iota.hook.add("client-detach", function(ev)
+                      local alive = pcall(function() return seen:buffer() end)
+                      record("detach " .. ev.client .. " alive=" .. tostring(alive))
+                    end)
+                    iota.hook.add("view-closed", function() record("closed") end)
+                "#,
+            )
+            .unwrap();
+            srv.serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        hello(&client_b);
+        client_b.send(execute("remember")).unwrap();
+        recv_render(&client_b);
+
+        client_b
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        assert!(recv_until_shutdown(&client_b));
+        client_a
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+
+        let log: Vec<String> = log.try_iter().collect();
+        let client = &log[position_of(&log, "client ")]["client ".len()..];
+        let detach = position_of(&log, &format!("detach {client} alive=true"));
+        let closed = position_of(&log, "closed");
+        assert!(
+            detach < closed,
+            "the hook fires before the view closes: {log:?}"
+        );
+    }
+
+    /// A hangup closes the departing client's view with the position it held:
+    /// `view-closed` carries `snapshot = { path, cursors }`, the cursor rows in
+    /// the shape `view:cursors()` returns, read before the close freed them.
+    #[test]
+    fn view_closed_carries_a_snapshot_on_detach() {
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let (tx, log) = crossbeam_channel::unbounded::<String>();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            install_recorder(&srv, tx);
+            srv.load_config(
+                r#"
+                    iota.command.define("prep", function(ctx)
+                      ctx.view:insert("hello world")
+                      ctx.buffer:set_file_path("/tmp/iota-snapshot.txt")
+                      ctx.view:add_cursor(3)
+                    end)
+                    iota.hook.add("view-closed", function(ev)
+                      local snapshot = ev.snapshot
+                      if snapshot == nil then
+                        record("closed without a snapshot")
+                        return
+                      end
+                      local heads, primaries = {}, 0
+                      for _, row in ipairs(snapshot.cursors) do
+                        heads[#heads + 1] = row.head
+                        if row.primary then primaries = primaries + 1 end
+                      end
+                      table.sort(heads)
+                      record("closed path=" .. tostring(snapshot.path)
+                        .. " heads=" .. table.concat(heads, ",")
+                        .. " primaries=" .. primaries)
+                    end)
+                "#,
+            )
+            .unwrap();
+            srv.serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        hello(&client_b);
+        client_b.send(execute("prep")).unwrap();
+        recv_render(&client_b);
+
+        drop(client_b);
+        client_a
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+
+        let log: Vec<String> = log.try_iter().collect();
+        assert_eq!(
+            log,
+            vec!["closed path=/tmp/iota-snapshot.txt heads=3,11 primaries=1".to_owned()],
+        );
+    }
+
+    /// The visibility diff's close (G3-4) captures its snapshot too: a
+    /// `close-window` after a split closes the split's view, and its
+    /// `view-closed` carries the path and cursor it held.
+    #[test]
+    fn apply_layout_close_carries_a_snapshot() {
+        let (client, server) = in_process();
+        let (tx, log) = crossbeam_channel::unbounded::<String>();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            install_recorder(&srv, tx);
+            srv.load_config(
+                r#"
+                    iota.command.define("bind", function(ctx)
+                      ctx.buffer:set_file_path("/tmp/iota-layout.txt")
+                    end)
+                    iota.hook.add("view-closed", function(ev)
+                      local snapshot = ev.snapshot
+                      record("closed path=" .. tostring(snapshot and snapshot.path)
+                        .. " cursors=" .. tostring(snapshot and #snapshot.cursors))
+                    end)
+                "#,
+            )
+            .unwrap();
+            srv.run(server)
+        });
+
+        hello(&client);
+        resize(&client, 80, 24);
+        client.send(text_input("hello")).unwrap();
+        recv_render(&client);
+        client.send(execute("bind")).unwrap();
+        recv_render(&client);
+
+        client.send(execute("split")).unwrap();
+        recv_layout(&client);
+        recv_render(&client);
+        recv_render(&client);
+
+        client.send(execute("close-window")).unwrap();
+        recv_layout(&client);
+        recv_render(&client);
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+
+        let log: Vec<String> = log.try_iter().collect();
+        assert_eq!(
+            log,
+            vec!["closed path=/tmp/iota-layout.txt cursors=1".to_owned()],
+        );
+    }
+
+    /// `buffer:views()` lists every live view on the buffer, whichever client
+    /// owns it, and forgets a view once its client leaves.
+    #[test]
+    fn buffer_views_lists_every_view_on_the_buffer() {
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let (tx, log) = crossbeam_channel::unbounded::<String>();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            install_recorder(&srv, tx);
+            srv.load_config(
+                r#"
+                    iota.command.define("count", function(ctx)
+                      local mine = false
+                      local views = ctx.buffer:views()
+                      for _, view in ipairs(views) do
+                        if view:id() == ctx.view:id() then mine = true end
+                      end
+                      record("views n=" .. #views .. " mine=" .. tostring(mine))
+                    end)
+                "#,
+            )
+            .unwrap();
+            srv.serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        hello(&client_b);
+        client_a.send(execute("count")).unwrap();
+        recv_render(&client_a);
+
+        // B's Shutdown is sent while handling its Goodbye, so A's next command
+        // is dequeued after B's teardown has finished.
+        client_b
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        assert!(recv_until_shutdown(&client_b));
+        client_a.send(execute("count")).unwrap();
+        recv_render(&client_a);
+
+        client_a
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+
+        let log: Vec<String> = log.try_iter().collect();
+        assert_eq!(
+            log,
+            vec![
+                "views n=2 mine=true".to_owned(),
+                "views n=1 mine=true".to_owned()
+            ],
+        );
+    }
+
+    /// A `client-detach` handler may park on a file write: the ownerless
+    /// segment spawns the job and registers it in flight, so the non-persistent
+    /// exit that follows the last client's departure still waits for it
+    /// (AL2-5) and the file is on disk once the server has returned.
+    #[test]
+    fn a_client_detach_write_lands_before_the_server_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/state/sessions/detached.txt", dir.path().display());
+        let (client, server) = in_process();
+        let handle = std::thread::spawn({
+            let path = path.clone();
+            move || {
+                let srv = Server::new().unwrap();
+                srv.load_config(&format!(
+                    r#"
+                        iota.hook.add("client-detach", function(ev)
+                          iota.fs.write("{path}", "detached " .. ev.client)
+                        end)
+                    "#
+                ))
+                .unwrap();
+                srv.run(server)
+            }
+        });
+
+        hello(&client);
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+
+        let written = fs_err::read_to_string(&path).unwrap();
+        assert!(
+            written.starts_with("detached "),
+            "unexpected contents: {written:?}"
+        );
+    }
+
+    /// `iota.quit` runs `before-quit` first, in the quitting command's
+    /// coroutine, and the departure's `client-detach` follows once the quit
+    /// effect has been applied.
+    #[test]
+    fn quit_runs_before_quit_ahead_of_the_teardown() {
+        let (client, server) = in_process();
+        let (tx, log) = crossbeam_channel::unbounded::<String>();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            install_recorder(&srv, tx);
+            srv.load_config(
+                r#"
+                    iota.hook.add("before-quit", function(ev)
+                      record("before-quit " .. ev.kind .. " " .. tostring(ev.client))
+                    end)
+                    iota.hook.add("client-detach", function(ev) record("detach " .. tostring(ev.client)) end)
+                "#,
+            )
+            .unwrap();
+            srv.run(server)
+        });
+
+        hello(&client);
+        client.send(execute("quit")).unwrap();
+        assert!(recv_until_shutdown(&client));
+        handle.join().unwrap().unwrap();
+
+        let log: Vec<String> = log.try_iter().collect();
+        // The quitting command's own client rides the payload (the `quit`
+        // command passes its ctx), and the detach names the same one.
+        let before = log
+            .iter()
+            .find(|line| line.starts_with("before-quit quit "));
+        let detach = log.iter().find(|line| line.starts_with("detach "));
+        assert!(before.is_some() && detach.is_some(), "{log:?}");
+        let client_id = before.unwrap().trim_start_matches("before-quit quit ");
+        assert_ne!(client_id, "nil", "{log:?}");
+        assert_eq!(
+            detach.unwrap().trim_start_matches("detach "),
+            client_id,
+            "{log:?}"
+        );
+        assert!(
+            position_of(&log, before.unwrap()) < position_of(&log, detach.unwrap()),
+            "{log:?}"
+        );
     }
 }

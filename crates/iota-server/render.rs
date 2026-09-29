@@ -143,10 +143,13 @@ pub(crate) fn render(
     // at the bottom row) and render from the corrected top. The caret-moved
     // gate is the crux: an unconditional clamp would snap a wheel peek (G1-4)
     // back on the very next render — the mirror broadcast included — before it
-    // was ever seen. This runs before the viewport-changed test below, so a
-    // clamped render naturally re-snapshots.
-    if let (Some(prev), Some((caret_line, _))) = (last.as_ref(), caret)
-        && prev.caret != caret
+    // was ever seen. A view's first render counts as a move: no peek can exist
+    // yet, and a caret placed before the view was ever drawn (a restored
+    // session, a buffer switch) must not start off-screen
+    // (workspaces_sessions.org WS-10). This runs before the viewport-changed
+    // test below, so a clamped render naturally re-snapshots.
+    if let Some((caret_line, _)) = caret
+        && last.as_ref().is_none_or(|prev| prev.caret != caret)
         && (caret_line < top_line || caret_line >= top_line + height)
     {
         top_line = if caret_line < top_line {
@@ -1074,5 +1077,44 @@ mod tests {
                 .flat_map(|line| line.spans.iter())
                 .all(|span| span.style != StyleId(selection))
         );
+    }
+
+    // ── First-render clamp (workspaces_sessions.org WS-10) ───────────────
+
+    /// A caret placed before its view was ever drawn — a restored session, a
+    /// buffer switch — is inside the viewport of the view's first frame, and
+    /// the corrected scroll is the view's own from then on.
+    #[tokio::test]
+    async fn a_first_render_reveals_a_caret_placed_off_screen() {
+        let text: String = (0..300).map(|i| format!("line {i}\n")).collect();
+        let (runtime, id, core_view) = runtime_with_view(&text).await;
+        let lua = runtime.lua();
+        {
+            let mut editor = lua.app_data_mut::<Editor>().unwrap();
+            let (view, buffer) = editor.view_and_buffer_mut(core_view).unwrap();
+            let offset = buffer.line_to_byte(200).unwrap();
+            view.primary().move_to(buffer, offset).unwrap();
+        }
+
+        let (first, state) = render(lua, core_view, WireViewId(0), None).unwrap();
+        assert_eq!(state.caret.map(|(line, _)| line), Some(200));
+        assert!(
+            (state.top_line..state.top_line + state.height).contains(&200),
+            "the caret line is inside the first frame's viewport"
+        );
+        let Render::Snapshot(snapshot) = first else {
+            panic!("a first render is a snapshot");
+        };
+        assert_eq!(snapshot.top_line, state.top_line);
+        assert!(snapshot.lines.iter().any(|line| line.line == 200));
+
+        let editor = lua.app_data_ref::<Editor>().unwrap();
+        let scroll_top = editor.view(core_view).unwrap().scroll_top();
+        let expected = editor
+            .buffer(id)
+            .unwrap()
+            .line_to_byte(state.top_line as usize)
+            .unwrap();
+        assert_eq!(scroll_top, expected, "the clamp persists the new scroll");
     }
 }

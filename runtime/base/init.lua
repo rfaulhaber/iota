@@ -62,16 +62,17 @@ end, { desc = "Save the buffer, prompting for a path if needed" })
 -- Session lifecycle (P4-19). `quit` leaves this client (the server shuts its
 -- session down); `shutdown` stops the whole server. Both enqueue a session
 -- effect the server turns into flow control after the command runs.
-iota.command.define("quit", function() iota.quit() end, { desc = "Close this client, ending its session" })
-iota.command.define("shutdown", function() iota.shutdown() end, { desc = "Stop the whole server" })
+iota.command.define("quit", function(ctx) iota.quit(ctx) end, { desc = "Close this client, ending its session" })
+iota.command.define("shutdown", function(ctx) iota.shutdown(ctx) end, { desc = "Stop the whole server" })
 
 -- Open a file in the focused window (item 79's navigation contract): a file
 -- already open is switched to, an untouched unnamed scratch buffer is loaded
 -- in place, otherwise the file gets a buffer of its own and the buffer shown
 -- before stays open (reachable through `list-buffers`, `buffer-alternate`).
--- On a fresh load the caret starts at the top; a switch lands where the
--- buffer was last left. A failure (missing file, bad path) reports via the
--- message area and leaves the window alone.
+-- On a fresh load the caret starts at the top, or where the file was last
+-- left when a position was kept; a switch lands where the buffer was last
+-- left. A failure (missing file, bad path) reports via the message area and
+-- leaves the window alone.
 iota.command.define("edit", function(ctx)
   local path = ctx.args and ctx.args[1]
   -- Bare `:e` (no path): ask the client (P4-23). The prompt yields, so the
@@ -97,6 +98,13 @@ iota.command.define("edit", function(ctx)
   if kind == "loaded" then
     view:collapse_cursors()
     view:apply_operator({}, { 0 })
+    -- A file opened before starts where it was left. This is here and not in
+    -- `iota.buffer.open` because jumps open files through that and then place
+    -- their own caret.
+    if iota.session then
+      local rows = iota.session.positions.lookup(path)
+      if rows then iota.window.__apply_cursors(view, rows) end
+    end
     -- The seam modes hang activation off (E-2): a real file was loaded, so
     -- its type can now be detected and its language attached.
     iota.hook.run("buffer-open", { view = view, buffer = buffer, path = path })

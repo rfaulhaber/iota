@@ -89,10 +89,24 @@ local function layout_windows(node, fx, fy, fw, fh, out)
   return out
 end
 
+-- Clients `__forget_client` has dropped. A command of theirs still parked
+-- across the detach resumes into `tree_for`, which would seed a new tree —
+-- and open views the server, having no session for them, never closes.
+-- Connection ids are not reused, so a departed client stays departed.
+local departed = {}
+
+function iota.window.is_departed(client)
+  return departed[client] == true
+end
+
 -- Seed a client's tree from its focused view on first use, returning the tree.
+-- Raises for a departed client.
 local function tree_for(ctx)
   local t = trees[ctx.client]
   if not t then
+    if departed[ctx.client] then
+      error("window: client " .. tostring(ctx.client) .. " has departed", 0)
+    end
     local leaf = { view = ctx.view }
     t = { root = leaf, focus = leaf }
     trees[ctx.client] = t
@@ -100,11 +114,137 @@ local function tree_for(ctx)
   return t
 end
 
--- Recompute the fractional layout and hand it to the server (G3-3). Called after
--- every mutation; the server diffs visibility, closes orphaned views, and paints.
+-- Each client's latest layout emit, as a sequence number: the session
+-- describes the client laid out most recently when no other is named.
+local laid_out = {}
+local layout_sequence = 0
+
+-- This module loads before `core/session.lua`, so its hooks are optional.
+local function touch_session()
+  if iota.session then iota.session.__touch() end
+end
+
+-- Recompute `client`'s fractional layout and hand it to the server (G3-3).
+-- Called after every mutation; the server diffs visibility, closes orphaned
+-- views, and paints.
+local function emit_tree(client, t)
+  layout_sequence = layout_sequence + 1
+  laid_out[client] = layout_sequence
+  touch_session()
+  iota.window.__emit(client, t.focus.view, layout_windows(t.root, 0, 0, 1, 1, {}))
+end
+
 local function emit(ctx, t)
-  local windows = layout_windows(t.root, 0, 0, 1, 1, {})
-  iota.window.__emit(ctx.client, t.focus.view, windows)
+  emit_tree(ctx.client, t)
+end
+
+-- ── Cursor sets: layout snapshots and the position store ────────────────────
+-- A cursor set travels as rows shaped like `view:cursors()`'s, without the
+-- `false` flags: `{ anchor, head, kind, primary = true }`. A layout snapshot
+-- carries them (`save` with `cursors`), and the position store keeps them:
+-- when a window stops showing a view its buffer's cursor set is held as
+-- marks, so edits made through other views remap it, and the next window to
+-- show the buffer starts from it (plan item 79, WS-11).
+
+local function cursor_rows(view)
+  local rows = {}
+  for i, cur in ipairs(view:cursors()) do
+    rows[i] = { anchor = cur.anchor, head = cur.head, kind = cur.kind, primary = cur.primary or nil }
+  end
+  return rows
+end
+iota.window.__cursor_rows = cursor_rows
+
+-- Put `rows` on `view`. They may describe an older text than the buffer now
+-- holds (a session's, a closed window's), so each offset is clamped to the
+-- buffer and moved back to a character boundary, which `set_selections`
+-- insists on. Returns whether any row was usable.
+local function apply_cursors(view, rows)
+  local buf = view:buffer()
+  buf:sync()
+  local len = buf:len_bytes()
+  local function place(offset)
+    if math.type(offset) ~= "integer" then return nil end
+    offset = math.max(0, math.min(offset, len))
+    while offset > 0 and not buf:is_char_boundary(offset) do offset = offset - 1 end
+    return offset
+  end
+  local selections, primary = {}, 1
+  for _, row in ipairs(rows) do
+    local anchor, head = place(row.anchor), place(row.head)
+    if anchor and head then
+      selections[#selections + 1] = { anchor = anchor, head = head, kind = row.kind }
+      if row.primary then primary = #selections end
+    end
+  end
+  if #selections == 0 then return false end
+  view:set_selections(selections, primary)
+  return true
+end
+iota.window.__apply_cursors = apply_cursors
+
+-- buffer id -> the cursor set a window last left it with:
+-- `{ primary = <index>, cursors = { { anchor = <mark>, head = <mark>, kind } } }`.
+local last_pos = {}
+
+local function free_held(held)
+  for _, cur in ipairs(held.cursors) do
+    pcall(function() cur.anchor:free() end)
+    pcall(function() cur.head:free() end)
+  end
+end
+
+-- The held set as rows at the marks' current offsets, or nil when one no
+-- longer resolves.
+local function held_rows(held)
+  local rows = {}
+  for i, cur in ipairs(held.cursors) do
+    local ok_anchor, anchor = pcall(function() return cur.anchor:position() end)
+    local ok_head, head = pcall(function() return cur.head:position() end)
+    if not (ok_anchor and ok_head) then return nil end
+    rows[i] = { anchor = anchor, head = head, kind = cur.kind, primary = i == held.primary or nil }
+  end
+  return rows
+end
+
+-- The rows held for `buf`, left in place: what a session save reads for a
+-- buffer no window shows.
+function iota.window.__held_cursors(buf)
+  local held = last_pos[buf:id()]
+  return held and held_rows(held) or nil
+end
+
+local function remember_position(view)
+  local buf = view:buffer()
+  local id = buf:id()
+  local rows = view:cursors()
+  if last_pos[id] then free_held(last_pos[id]) end
+  local held = { primary = 1, cursors = {} }
+  for i, row in ipairs(rows) do
+    local head = buf:create_mark(row.head)
+    -- A collapsed caret needs one mark for both ends.
+    local anchor = row.anchor == row.head and head or buf:create_mark(row.anchor)
+    held.cursors[i] = { anchor = anchor, head = head, kind = row.kind }
+    if row.primary then held.primary = i end
+  end
+  last_pos[id] = held
+end
+
+-- Start `view`, new on `buf`, from where a window last left `buf`: the held
+-- marks first, else the session's position for the buffer's file.
+local function restore_position(view, buf)
+  local id = buf:id()
+  local held = last_pos[id]
+  local rows
+  if held then
+    last_pos[id] = nil
+    rows = held_rows(held)
+    free_held(held)
+  elseif iota.session then
+    local path = buf:file_path()
+    rows = path and iota.session.positions.lookup(path)
+  end
+  if rows then apply_cursors(view, rows) end
 end
 
 -- Split the focused window, showing a new view on `buffer` (the focused
@@ -177,6 +317,7 @@ function iota.window.close(ctx)
     if leaf == t.focus then i = j break end
   end
   local neighbour = leaves[i - 1] or leaves[i + 1]
+  remember_position(t.focus.view)
 
   local parent, idx = find_parent(t.root, t.focus)
   table.remove(parent.children, idx)
@@ -264,6 +405,9 @@ end
 function iota.window.close_others(ctx)
   local t = tree_for(ctx)
   if t.root == t.focus then return end
+  for _, leaf in ipairs(collect_leaves(t.root)) do
+    if leaf ~= t.focus then remember_position(leaf.view) end
+  end
   t.root = t.focus
   emit(ctx, t)
 end
@@ -335,26 +479,30 @@ end
 -- Snapshot helper for `save` (W1-4): internal nodes as `{ dir, weights,
 -- children }`, leaves as `{ path, focused }` — no userdata, so the result can
 -- be held in a variable, edited, serialized by caller policy, or fed back to
--- `restore`. `path` is nil for pathless buffers.
-local function snapshot(node, focus)
+-- `restore`. `path` is nil for pathless buffers; `cursors` adds each leaf's
+-- cursor rows.
+local function snapshot(node, focus, cursors)
   if is_leaf(node) then
     local out = { path = node.view:buffer():file_path() }
     if node == focus then out.focused = true end
+    if cursors then out.cursors = cursor_rows(node.view) end
     return out
   end
   local weights = weights_of(node)
   local children, ws = {}, {}
   for i, child in ipairs(node.children) do
-    children[i] = snapshot(child, focus)
+    children[i] = snapshot(child, focus, cursors)
     ws[i] = weights[i]
   end
   return { dir = node.dir, children = children, weights = ws }
 end
 
--- This client's layout as a plain table (W1-4).
-function iota.window.save(ctx)
+-- This client's layout as a plain table (W1-4). `opts.cursors` adds each
+-- leaf's cursor set, which `restore` applies; without it the shape is the
+-- original one.
+function iota.window.save(ctx, opts)
   local t = tree_for(ctx)
-  return snapshot(t.root, t.focus)
+  return snapshot(t.root, t.focus, opts and opts.cursors)
 end
 
 -- Rebuild this client's layout from a `save`-shaped table (W1-4). Leaf paths
@@ -362,11 +510,14 @@ end
 -- a fresh empty scratch buffer — never a stamped path, which would make its
 -- first save truncate the real file — and the unresolved paths are returned
 -- so caller policy can load them (restore itself does no IO). New views
--- inherit the acting view's state (the G-3 rule); focus lands on the first
--- `focused` leaf, else the first leaf. Replaced views leave via the server's
--- visibility diff (G3-4). Malformed tables raise.
+-- inherit the acting view's state (the G-3 rule); a leaf's `cursors` are
+-- applied to its view, else the view starts where a window last left its
+-- buffer. Focus lands on the first `focused` leaf, else the first leaf.
+-- Replaced views leave via the server's visibility diff (G3-4). Malformed
+-- tables raise.
 function iota.window.restore(ctx, layout)
   assert(type(layout) == "table", "restore: layout must be a table")
+  local t = tree_for(ctx)
   local by_path = {}
   for _, buf in ipairs(iota.buffers()) do
     local p = buf:file_path()
@@ -374,14 +525,21 @@ function iota.window.restore(ctx, layout)
   end
   local state = ctx.view:state()
   local unresolved, focus = {}, nil
+  for _, leaf in ipairs(collect_leaves(t.root)) do remember_position(leaf.view) end
 
   local function build(node)
     assert(type(node) == "table", "restore: every node must be a table")
     if node.dir == nil then
       local buffer = node.path and by_path[node.path]
       if node.path and not buffer then unresolved[#unresolved + 1] = node.path end
-      local view = iota.open_view(buffer or iota.create_buffer("", { workspace = ctx.workspace }))
+      local target = buffer or iota.create_buffer("", { workspace = ctx.workspace })
+      local view = iota.open_view(target)
       view:set_state(state)
+      if type(node.cursors) == "table" then
+        apply_cursors(view, node.cursors)
+      else
+        restore_position(view, target)
+      end
       local leaf = { view = view }
       if node.focused and not focus then focus = leaf end
       return leaf
@@ -405,11 +563,32 @@ function iota.window.restore(ctx, layout)
   end
 
   local root = build(layout)
-  local t = tree_for(ctx)
   t.root = root
   t.focus = focus or collect_leaves(root)[1]
   emit(ctx, t)
   return unresolved
+end
+
+-- The views this client's windows show, in tree order.
+function iota.window.views(ctx)
+  local views = {}
+  for i, leaf in ipairs(collect_leaves(tree_for(ctx).root)) do views[i] = leaf.view end
+  return views
+end
+
+-- The client whose tree describes the session: `preferred` when it has one,
+-- else the one laid out most recently, else nil. A tree seeded but never
+-- emitted counts as laid out before all others.
+function iota.window.layout_client(preferred)
+  if preferred ~= nil and trees[preferred] then return preferred end
+  local best, best_sequence
+  for client in pairs(trees) do
+    local sequence = laid_out[client] or 0
+    if not departed[client] and (best_sequence == nil or sequence > best_sequence) then
+      best, best_sequence = client, sequence
+    end
+  end
+  return best
 end
 
 -- Click-to-caret (G4-4). The server resolves the wire `view` from the mouse
@@ -484,7 +663,7 @@ end, { desc = "Resize the focused window: resize-window width|height <delta>" })
 -- A window can change the buffer it shows without touching the buffer it
 -- showed before: the leaf gets a fresh view on the target, the old view is
 -- left to the server's visibility diff (G3-4, which keeps a session's
--- primary view alive), and the old buffer's caret is kept as a mark so
+-- primary view alive), and the old buffer's cursors are kept as marks so
 -- switching back lands where it left. Buffers therefore keep their
 -- identity, unsaved text, undo history and diagnostics across navigation;
 -- `edit` opens a file into a *new* buffer unless it is already open (then it
@@ -493,7 +672,6 @@ end, { desc = "Resize the focused window: resize-window width|height <delta>" })
 
 iota.buffer = iota.buffer or {}
 
-local last_pos = {}   -- buffer id -> mark at the caret when a window last left it
 local alternate = {}  -- view id -> the buffer handle that view's window showed before
 
 iota.hook.add("view-closed", function(ev)
@@ -552,26 +730,10 @@ local function primary_head_of(view)
   return cursors[1] and cursors[1].head or 0
 end
 
-local function remember_position(view)
-  local buf = view:buffer()
-  local id = buf:id()
-  if last_pos[id] then pcall(function() last_pos[id]:free() end) end
-  last_pos[id] = buf:create_mark(primary_head_of(view))
-end
-
-local function restore_position(view, buf)
-  local mark = last_pos[buf:id()]
-  if not mark then return end
-  last_pos[buf:id()] = nil
-  local ok, at = pcall(function() return mark:position() end)
-  pcall(function() mark:free() end)
-  if ok and at then view:set_selections({ { anchor = at, head = at } }) end
-end
-
 -- Swap a leaf's view for a fresh view on `buf`, inheriting the state; the
--- previous view's caret is remembered on its buffer, and the new view's
--- caret restored from any earlier visit. Returns the new view (the old
--- handle stays valid only until the server's diff runs).
+-- previous view's cursors are remembered on its buffer, and the new view's
+-- restored from any earlier visit. Returns the new view (the old handle stays
+-- valid only until the server's diff runs).
 local function swap_leaf(client, t, leaf, buf)
   local old = leaf.view
   local old_buf = old:buffer()
@@ -583,7 +745,7 @@ local function swap_leaf(client, t, leaf, buf)
   alternate[view:id()] = old_buf
   leaf.view = view
   if t.focus == leaf then t.focus = leaf end
-  iota.window.__emit(client, t.focus.view, layout_windows(t.root, 0, 0, 1, 1, {}))
+  emit_tree(client, t)
   return view
 end
 
@@ -602,6 +764,32 @@ function iota.buffer.alternate_of(ctx)
   local buf = alternate[t.focus.view:id()]
   if is_open(buf) then return buf end
   return nil
+end
+
+-- Load `path` into a new buffer no window shows [yields]. Returns `buf,
+-- status`, or `nil, { code, message }` after closing the buffer again. The
+-- buffer is placed in the file's workspace (WS-3): the one whose root is the
+-- longest prefix of the path, else the acting one as a loose file.
+function iota.buffer.load(ctx, path)
+  assert(type(path) == "string", "iota.buffer.load: path must be a string")
+  local buf = iota.create_buffer("", { workspace = ctx.workspace })
+  local token = buf:stage_read(path)
+  local ok, why = coroutine.yield({ __effect = "io", token = token })
+  if not ok then
+    buf:close()
+    return nil, { code = "io_read", message = why }
+  end
+  local status, err = buf:apply_load(token)
+  if not status then
+    buf:close()
+    return nil, err
+  end
+  -- A command resumed from the yield sees the load as an edit it has not
+  -- acknowledged; accepting it keeps later positional calls on this buffer
+  -- from raising E_STALE.
+  buf:sync()
+  iota.workspace.place(buf, path, ctx.workspace)
+  return buf, status
 end
 
 -- Open `path` in the focused window [yields]: an already-open buffer is
@@ -626,21 +814,8 @@ function iota.buffer.open(ctx, path)
     iota.workspace.place(cur, path, ctx.workspace)
     return view, status, "loaded"
   end
-  local buf = iota.create_buffer("", { workspace = ctx.workspace })
-  local token = buf:stage_read(path)
-  local ok, why = coroutine.yield({ __effect = "io", token = token })
-  if not ok then
-    buf:close()
-    return nil, { code = "io_read", message = why }
-  end
-  local status, lerr = buf:apply_load(token)
-  if not status then
-    buf:close()
-    return nil, lerr
-  end
-  -- The file's workspace, now that it has a path (WS-3): the one whose root
-  -- is the longest prefix, else the acting one as a loose file.
-  iota.workspace.place(buf, path, ctx.workspace)
+  local buf, status = iota.buffer.load(ctx, path)
+  if not buf then return nil, status end
   return iota.buffer.show(ctx, buf), status, "loaded"
 end
 
@@ -711,13 +886,14 @@ function iota.buffer.kill(ctx, buf, force)
   for client, t in pairs(trees) do
     local changed = false
     for _, leaf in ipairs(collect_leaves(t.root)) do
-      -- A departed client's tree is never pruned, and its views are gone:
-      -- a leaf whose view raises is left alone rather than taking the kill
-      -- down with it.
+      -- A departed client's tree outlives its views until `client-detach`
+      -- prunes it: a leaf whose view raises is left alone rather than taking
+      -- the kill down with it.
       local alive, shown = pcall(function() return leaf.view:buffer():id() end)
       if alive and shown == id then
         local target = fallback_for(leaf.view)
         local old = leaf.view
+        remember_position(old)
         local view = iota.open_view(target)
         view:set_state(old:state())
         restore_position(view, target)
@@ -726,13 +902,21 @@ function iota.buffer.kill(ctx, buf, force)
       end
     end
     if changed then
+      -- Not `emit_tree`: a kill re-lays-out every client that showed the
+      -- buffer, which says nothing about which was laid out most recently.
       iota.window.__emit(client, t.focus.view, layout_windows(t.root, 0, 0, 1, 1, {}))
     end
   end
-  if last_pos[id] then
-    pcall(function() last_pos[id]:free() end)
+  -- The buffer's marks die with it, so a file's cursors leave as offsets the
+  -- session keeps by path: reopening the file starts from them.
+  local held = last_pos[id]
+  if held then
     last_pos[id] = nil
+    local rows, path = held_rows(held), buf:file_path()
+    free_held(held)
+    if rows and path and iota.session then iota.session.positions.record_cursors(path, rows) end
   end
+  touch_session()
   buf:close()
   return true
 end
@@ -923,6 +1107,22 @@ function iota.jumps.list(ctx)
     out[j] = { buffer = entry.buffer, position = ok and at or nil }
   end
   return out, ring.index
+end
+
+-- Drop a departed client's tree, and the jump marks its windows hold, and
+-- refuse it a new tree. Its views go with the client; a later command over
+-- the tree would raise on them.
+function iota.window.__forget_client(client)
+  departed[client] = true
+  local t = trees[client]
+  if not t then return end
+  for _, leaf in ipairs(collect_leaves(t.root)) do
+    if leaf.jumps then
+      for _, entry in ipairs(leaf.jumps.entries) do free_entry(entry) end
+    end
+  end
+  trees[client] = nil
+  laid_out[client] = nil
 end
 
 iota.command.define("jump-back", function(ctx)

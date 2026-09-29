@@ -91,7 +91,7 @@ fn run_in_process(ui: Ui, file: Option<Utf8PathBuf>, config: Option<Utf8PathBuf>
     });
 
     match Client::connect(client_transport, "iota") {
-        Ok(client) => run_client(client, ui, file),
+        Ok(client) => run_client(client, ui, file, false),
         Err(err) => log::error!("failed to connect: {err}"),
     }
 
@@ -148,7 +148,7 @@ fn run_connect(ui: Ui, mirror: bool, file: Option<Utf8PathBuf>) {
         log::error!("failed to mirror the shared view: {err}");
         return;
     }
-    run_client(client, ui, file);
+    run_client(client, ui, file, mirror);
 }
 
 /// Build the server and apply the config policy (E-4): load the config file
@@ -189,6 +189,12 @@ fn build_server(config_file: Option<Utf8PathBuf>) -> Option<Server> {
     if let Err(err) = server.set_paths(config_dir.as_deref(), state_dir.as_deref()) {
         log::error!("failed to publish the config and state directories: {err}");
     }
+    if state_dir.is_none() {
+        log::warn!(
+            "no state directory (none of IOTA_STATE, XDG_STATE_HOME, HOME is set): \
+             sessions and journals are off"
+        );
+    }
     let loaded = match &config_file {
         Some(file) => server
             .load_user_config_file(file)
@@ -218,15 +224,25 @@ fn build_server(config_file: Option<Utf8PathBuf>) -> Option<Server> {
     Some(server)
 }
 
-/// Open the requested file, then run the chosen client to completion.
-fn run_client(mut client: Client, ui: Ui, file: Option<Utf8PathBuf>) {
-    // Open the requested file before the first paint (one render per input, so
-    // tick to fold the load into the cache). A load error surfaces in the
-    // message area; the editor still opens on an empty buffer. This blocking
-    // tick is safe for the GUI too: its forwarder thread (GU-5) only starts
-    // inside `iota_gui::run`.
-    if let Some(file) = file {
-        let _ = client.execute_command("edit", vec![file.to_string()]);
+/// Restore the workspace's session and open the requested file, then run the
+/// chosen client to completion. A `mirror` client attaches to another client's
+/// view, so it restores nothing.
+fn run_client(mut client: Client, ui: Ui, file: Option<Utf8PathBuf>, mirror: bool) {
+    // Do this before the first paint (one render per input, so tick to fold the
+    // load into the cache). A load error surfaces in the message area; the
+    // editor still opens on an empty buffer. One command restores and opens the
+    // file because the tick returns at the first render, before a parked command
+    // finishes: a separate `edit` would race the restore (workspaces_sessions.org
+    // WS-12). This blocking tick is safe for the GUI too: its forwarder thread
+    // (GU-5) only starts inside `iota_gui::run`.
+    if mirror {
+        if let Some(file) = file {
+            let _ = client.execute_command("edit", vec![file.to_string()]);
+            let _ = client.tick();
+        }
+    } else {
+        let args = file.map(|file| vec![file.to_string()]).unwrap_or_default();
+        let _ = client.execute_command("session-restore", args);
         let _ = client.tick();
     }
 
