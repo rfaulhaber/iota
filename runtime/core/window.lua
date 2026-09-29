@@ -580,6 +580,11 @@ function iota.window.restore(ctx, layout)
   return unresolved
 end
 
+-- The view in this client's focused window.
+function iota.window.focused(ctx)
+  return tree_for(ctx).focus.view
+end
+
 -- The views this client's windows show, in tree order.
 function iota.window.views(ctx)
   local views = {}

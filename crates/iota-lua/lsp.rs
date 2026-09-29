@@ -39,6 +39,7 @@ use iota_core::buffer::{Buffer, BufferId};
 use iota_core::completion::CANDIDATE_CAP;
 use iota_core::edit::EditOp;
 use iota_core::editor::Editor;
+use iota_core::io::FileIdentity;
 use iota_core::textstore::TextStore;
 use iota_core::view::ViewId;
 use iota_lsp::ResponseError;
@@ -282,6 +283,11 @@ struct StagedFileEdits {
     /// time — the all-or-nothing guard re-checks it at apply. `None` marks
     /// a gather target Lua loads into a detached buffer.
     open: Option<(BufferId, u64)>,
+    /// A gather target's file as it was when the edit was staged, `None`
+    /// when there was none: the gather must load that same file, since the
+    /// server's positions index its text. The workspace-edit preview holds
+    /// a staged edit for as long as a person takes to answer.
+    disk: Option<FileIdentity>,
 }
 
 /// A workspace edit between its three stages: staged by the response,
@@ -1907,6 +1913,15 @@ fn classify_target(
     Ok(None)
 }
 
+/// The file at `path` as the gather's load will see it, symlinks followed:
+/// one synchronous stat per file a staged edit reaches that no buffer
+/// holds — a response being staged, never a keystroke.
+fn disk_identity_of(path: &Utf8Path) -> Option<FileIdentity> {
+    fs_err::metadata(path)
+        .ok()
+        .map(|metadata| FileIdentity::from_metadata(&metadata))
+}
+
 /// Stage a normalized workspace edit (the response side of L-9 stage 1):
 /// classify every target, pin the guards, and hand Lua the summary —
 /// `{ edit = token, files = { { path, open, edits } … } }`. The edits
@@ -1937,7 +1952,17 @@ fn stage_edit_summary(
                 Ok(open) => open,
                 Err((code, message)) => return lsp_failure(lua, code, message),
             };
-            staged_files.push(StagedFileEdits { path, edits, open });
+            let disk = if open.is_none() {
+                disk_identity_of(&path)
+            } else {
+                None
+            };
+            staged_files.push(StagedFileEdits {
+                path,
+                edits,
+                open,
+                disk,
+            });
         }
         let rows: Vec<_> = staged_files
             .iter()
@@ -2080,6 +2105,10 @@ fn apply_staged_edit(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
             let message = format!("{} was closed mid-edit", file.path);
             return fail(editor, lua, "stale", message);
         };
+        if file.open.is_none() && buffer.disk_identity() != file.disk {
+            let message = format!("{} changed on disk during the edit — rerun", file.path);
+            return fail(editor, lua, "stale", message);
+        }
         match convert_file_edits(buffer, &file.edits, staged.utf16) {
             Ok(converted) => batches.push((id, converted)),
             Err(message) => return fail(editor, lua, "lsp_error", message),
@@ -4688,6 +4717,48 @@ mod tests {
         prompt
     }
 
+    /// Crank the loop until the parked command asks its next question,
+    /// answer it with `answer`, and return the question.
+    async fn answer_prompt(
+        runtime: &LuaRuntime,
+        dispatcher: &mut Dispatcher,
+        answer: &str,
+    ) -> String {
+        let (cid, message) = next_prompt(runtime, dispatcher).await;
+        dispatcher.resolve(cid, Some(answer.to_owned()));
+        dispatcher.pump(runtime.lua()).unwrap();
+        message
+    }
+
+    /// Crank the loop until the parked command asks its next question.
+    async fn next_prompt(
+        runtime: &LuaRuntime,
+        dispatcher: &mut Dispatcher,
+    ) -> (crate::command::CommandId, String) {
+        for _ in 0..400 {
+            drain(runtime.lua());
+            let _ = dispatcher
+                .pump_blocking(runtime.lua(), Duration::from_millis(5))
+                .unwrap();
+            let asked = {
+                let requests = runtime
+                    .lua()
+                    .app_data_ref::<crate::client_request::ClientRequests>()
+                    .unwrap();
+                requests.drain().into_iter().find_map(|e| match e {
+                    crate::client_request::ClientRequestEffect::Prompt {
+                        message, command, ..
+                    } => Some((command, message)),
+                    _ => None,
+                })
+            };
+            if let Some(asked) = asked {
+                return asked;
+            }
+        }
+        panic!("the command never asked");
+    }
+
     /// Pump until the L-9 gather has parked on its io read: a staged edit
     /// exists and the command is still parked.
     async fn pump_until_gathering(runtime: &LuaRuntime, dispatcher: &mut Dispatcher) {
@@ -4998,6 +5069,9 @@ mod tests {
         })
         .await
         .unwrap();
+        // Two files, one unopened: the preview gate asks (WS-23).
+        let question = answer_prompt(&runtime, &mut dispatcher, "y").await;
+        assert_eq!(question, "Apply 2 edits in 2 files? (y/n) ");
         resolve_parked(&runtime, &mut dispatcher).await;
         assert_eq!(text_of(&runtime, id), "fn new_name() {}\n");
         // The unopened file went through load → apply → save → close.
@@ -5150,6 +5224,7 @@ mod tests {
             ],
         )
         .await;
+        answer_prompt(&runtime, &mut dispatcher, "y").await;
         resolve_parked(&runtime, &mut dispatcher).await;
 
         let texts = ui_texts(&runtime);
@@ -5322,6 +5397,7 @@ mod tests {
         let answers: Vec<(&Utf8Path, u32, u32, u32)> =
             targets.iter().map(|p| (p.as_path(), 0, 0, 0)).collect();
         answer_rename(&mut peer, &answers).await;
+        answer_prompt(&runtime, &mut dispatcher, "y").await;
         resolve_parked(&runtime, &mut dispatcher).await;
 
         let mut windows = 0;
@@ -5628,6 +5704,7 @@ mod tests {
         let (cid, _) = code_action_to_prompt(&runtime, &mut dispatcher, &mut peer, actions).await;
         dispatcher.resolve(cid, Some("1".to_owned()));
         dispatcher.pump(runtime.lua()).unwrap();
+        answer_prompt(&runtime, &mut dispatcher, "y").await;
         resolve_parked(&runtime, &mut dispatcher).await;
 
         assert_eq!(text_of(&runtime, id), "fn fixed() {}\n");
@@ -5669,6 +5746,698 @@ mod tests {
         assert!(texts[0].starts_with("lsp: "), "{texts:?}");
         assert!(texts[0].contains("rejected"), "{texts:?}");
         assert_eq!(staged_counts(&runtime), (0, 0));
+    }
+
+    // ── PS-6: the workspace-edit preview (docs/workspaces_sessions.org WS-23) ──
+
+    /// Run the real `lsp-rename` from client 1's window over `v1` and answer
+    /// it with one edit per file: `main.rs` (open) and each of `more`, whose
+    /// text is `pub fn old_name() {}`.
+    async fn rename_through_the_command(
+        runtime: &LuaRuntime,
+        dispatcher: &mut Dispatcher,
+        peer: &mut ScriptedPeer,
+        root: &Utf8Path,
+        more: &[&Utf8Path],
+    ) {
+        start_rename(runtime, dispatcher);
+        let main = root.join("src").join("main.rs");
+        let mut files = vec![(main.as_path(), 0, 3, 7)];
+        files.extend(more.iter().map(|path| (*path, 0, 7, 15)));
+        answer_rename(peer, &files).await;
+    }
+
+    /// Run the real `lsp-rename` from client 1's window over `v1` up to the
+    /// request: the new name answered, the server not yet.
+    fn start_rename(runtime: &LuaRuntime, dispatcher: &mut Dispatcher) {
+        dispatch_body(
+            runtime,
+            dispatcher,
+            r#"iota.command.run({ view = v1, buffer = v1:buffer(), client = 1 },
+                                "lsp-rename")"#,
+        );
+        let (cid, _) = take_prompt(runtime);
+        dispatcher.resolve(cid, Some("new_name".to_owned()));
+        dispatcher.pump(runtime.lua()).unwrap();
+    }
+
+    /// Put the caret of the results window on `path`'s row, focus that
+    /// window, and return its view.
+    fn caret_on_row(runtime: &LuaRuntime, path: &Utf8Path) -> ViewId {
+        runtime.lua().globals().set("ROW", path.as_str()).unwrap();
+        let results: mlua::AnyUserData = runtime
+            .lua()
+            .load(
+                r#"for _, b in ipairs(iota.buffers()) do
+                     if iota.buffer.is_transient(b) then
+                       local at = b:text():find(ROW .. "  ", 1, true) - 1
+                       local v = b:views()[1]
+                       v:set_selections({ { anchor = at, head = at } })
+                       iota.window.focus_view({ client = 1, view = v, buffer = b }, v:id())
+                       return v
+                     end
+                   end"#,
+            )
+            .eval()
+            .unwrap();
+        results
+            .borrow::<crate::view::ViewHandle>()
+            .unwrap()
+            .view_id()
+    }
+
+    /// The results buffer's text — the preview's rows — if one exists.
+    fn results_text(runtime: &LuaRuntime) -> Option<String> {
+        runtime
+            .lua()
+            .load(
+                r#"for _, b in ipairs(iota.buffers()) do
+                     if iota.buffer.is_transient(b) then return b:text() end
+                   end"#,
+            )
+            .eval()
+            .unwrap()
+    }
+
+    /// The preview's rows, sorted: the server's file order is its own.
+    fn result_rows(runtime: &LuaRuntime) -> Vec<String> {
+        let text = results_text(runtime).expect("no results buffer");
+        let mut rows: Vec<String> = text.lines().map(str::to_owned).collect();
+        rows.sort();
+        rows
+    }
+
+    /// Every status and message since the last drain, and the last layout:
+    /// its focused view and every view it shows.
+    fn drain_ui(runtime: &LuaRuntime) -> (Vec<String>, Option<(ViewId, Vec<ViewId>)>) {
+        let effects = runtime
+            .lua()
+            .app_data_ref::<ui::UiEffects>()
+            .unwrap()
+            .drain();
+        let mut texts = Vec::new();
+        let mut layout = None;
+        for effect in effects {
+            match effect {
+                ui::UiEffect::Status(s) | ui::UiEffect::Message(s) => texts.push(s),
+                ui::UiEffect::Layout {
+                    focused, windows, ..
+                } => layout = Some((focused, windows.iter().map(|w| w.view).collect())),
+                _ => {}
+            }
+        }
+        (texts, layout)
+    }
+
+    fn view_of(runtime: &LuaRuntime, id: BufferId) -> ViewId {
+        let lua = runtime.lua();
+        let editor = lua.app_data_ref::<Editor>().unwrap();
+        editor.views_of(id).next().expect("no view on the buffer")
+    }
+
+    fn path_in(runtime: &LuaRuntime, view: ViewId) -> Option<Utf8PathBuf> {
+        let lua = runtime.lua();
+        let editor = lua.app_data_ref::<Editor>().unwrap();
+        let buffer = editor.view(view)?.buffer_id();
+        editor.buffer(buffer)?.file_path().map(Utf8Path::to_owned)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_two_file_rename_shows_its_files_and_applies_on_yes() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let main = root.join("src").join("main.rs");
+        let lib = root.join("src").join("lib.rs");
+        fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
+        open_view(&runtime, id, "v1");
+        rename_through_the_command(&runtime, &mut dispatcher, &mut peer, &root, &[&lib]).await;
+
+        let (cid, question) = next_prompt(&runtime, &mut dispatcher).await;
+        assert_eq!(question, "Apply 2 edits in 2 files? (y/n) ");
+        assert_eq!(
+            result_rows(&runtime),
+            vec![
+                format!("{lib}  1 edit  load"),
+                format!("{main}  1 edit  open")
+            ]
+        );
+        assert_eq!(
+            text_of(&runtime, id),
+            "fn main() {}\n",
+            "nothing applied yet"
+        );
+        dispatcher.resolve(cid, Some("y".to_owned()));
+        dispatcher.pump(runtime.lua()).unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        assert_eq!(text_of(&runtime, id), "fn new_name() {}\n");
+        assert_eq!(
+            fs_err::read_to_string(lib.as_std_path()).unwrap(),
+            "pub fn new_name() {}\n"
+        );
+        assert_eq!(
+            result_rows(&runtime),
+            vec![format!("{lib}  saved"), format!("{main}  edited")]
+        );
+        let (texts, layout) = drain_ui(&runtime);
+        assert!(
+            texts
+                .iter()
+                .any(|m| m == "renamed in 2 buffers (1 loaded, saved)"),
+            "{texts:?}"
+        );
+        assert_eq!(
+            layout.map(|(focused, _)| focused),
+            Some(view_of(&runtime, id)),
+            "the answer hands focus back to the window the rename ran from"
+        );
+        assert_eq!(staged_counts(&runtime), (0, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rename_confined_to_the_open_buffer_applies_without_asking() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        open_view(&runtime, id, "v1");
+        rename_through_the_command(&runtime, &mut dispatcher, &mut peer, &root, &[]).await;
+        // A prompt would leave the command parked, and this would panic.
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        assert_eq!(text_of(&runtime, id), "fn new_name() {}\n");
+        assert_eq!(results_text(&runtime), None, "no preview window");
+        assert!(
+            ui_texts(&runtime)
+                .iter()
+                .any(|m| m == "renamed in 1 buffer")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn always_asks_even_for_the_open_buffer() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        open_view(&runtime, id, "v1");
+        runtime
+            .exec(r#"iota.settings.set("lsp.confirm_edits", "always")"#)
+            .unwrap();
+        rename_through_the_command(&runtime, &mut dispatcher, &mut peer, &root, &[]).await;
+        let question = answer_prompt(&runtime, &mut dispatcher, "y").await;
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        assert_eq!(question, "Apply 1 edit in 1 file? (y/n) ");
+        assert_eq!(text_of(&runtime, id), "fn new_name() {}\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn never_applies_a_two_file_rename_without_asking() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let lib = root.join("src").join("lib.rs");
+        fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
+        open_view(&runtime, id, "v1");
+        runtime
+            .exec(r#"iota.settings.set("lsp.confirm_edits", "never")"#)
+            .unwrap();
+        rename_through_the_command(&runtime, &mut dispatcher, &mut peer, &root, &[&lib]).await;
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        assert_eq!(text_of(&runtime, id), "fn new_name() {}\n");
+        assert_eq!(
+            fs_err::read_to_string(lib.as_std_path()).unwrap(),
+            "pub fn new_name() {}\n"
+        );
+        assert_eq!(results_text(&runtime), None, "no preview window");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_declined_preview_discards_the_staged_edit() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let main = root.join("src").join("main.rs");
+        let lib = root.join("src").join("lib.rs");
+        fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
+        open_view(&runtime, id, "v1");
+        let baseline = buffer_count(&runtime);
+        rename_through_the_command(&runtime, &mut dispatcher, &mut peer, &root, &[&lib]).await;
+        answer_prompt(&runtime, &mut dispatcher, "n").await;
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        assert_eq!(staged_counts(&runtime), (0, 0), "the staged edit is gone");
+        assert_eq!(text_of(&runtime, id), "fn main() {}\n");
+        assert_eq!(
+            fs_err::read_to_string(lib.as_std_path()).unwrap(),
+            "pub fn old_name() {}\n"
+        );
+        assert_eq!(
+            buffer_count(&runtime),
+            baseline + 1,
+            "only the results buffer"
+        );
+        assert_eq!(
+            result_rows(&runtime),
+            vec![
+                format!("{lib}  not applied"),
+                format!("{main}  not applied")
+            ]
+        );
+        assert!(ui_texts(&runtime).iter().any(|m| m == "rename cancelled"));
+    }
+
+    /// The question waits on a person; another client typing into a target
+    /// meanwhile trips the apply's version guard, an ordinary outcome.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_edit_while_the_preview_waits_reports_stale_and_discards() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let main = root.join("src").join("main.rs");
+        let lib = root.join("src").join("lib.rs");
+        fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
+        open_view(&runtime, id, "v1");
+        let baseline = buffer_count(&runtime);
+        rename_through_the_command(&runtime, &mut dispatcher, &mut peer, &root, &[&lib]).await;
+        let (cid, _) = next_prompt(&runtime, &mut dispatcher).await;
+        runtime
+            .exec("local b = v1:buffer(); b:sync(); b:insert(0, '// ')")
+            .unwrap();
+        dispatcher.resolve(cid, Some("y".to_owned()));
+        dispatcher.pump(runtime.lua()).unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        assert_eq!(text_of(&runtime, id), "// fn main() {}\n");
+        assert_eq!(
+            fs_err::read_to_string(lib.as_std_path()).unwrap(),
+            "pub fn old_name() {}\n"
+        );
+        assert_eq!(staged_counts(&runtime), (0, 0));
+        assert_eq!(
+            buffer_count(&runtime),
+            baseline + 1,
+            "the gather's buffer closed; only the results buffer stays"
+        );
+        assert_eq!(
+            result_rows(&runtime),
+            vec![
+                format!("{lib}  not applied"),
+                format!("{main}  not applied")
+            ]
+        );
+        let texts = ui_texts(&runtime);
+        assert!(
+            texts
+                .iter()
+                .any(|m| *m == format!("lsp: {main} changed during the edit — rerun")),
+            "{texts:?}"
+        );
+    }
+
+    /// A file the edit would load, opened elsewhere while the question
+    /// waited: loading it again would leave two buffers on one path.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_opened_while_the_preview_waits_refuses_the_edit() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let lib = root.join("src").join("lib.rs");
+        fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
+        open_view(&runtime, id, "v1");
+        rename_through_the_command(&runtime, &mut dispatcher, &mut peer, &root, &[&lib]).await;
+        let (cid, _) = next_prompt(&runtime, &mut dispatcher).await;
+        {
+            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+            let opened = editor.create_buffer_from_text("pub fn old_name() {}\n");
+            editor
+                .buffer_mut(opened)
+                .unwrap()
+                .set_file_path(Some(lib.clone()));
+        }
+        dispatcher.resolve(cid, Some("y".to_owned()));
+        dispatcher.pump(runtime.lua()).unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        assert_eq!(text_of(&runtime, id), "fn main() {}\n");
+        assert_eq!(
+            fs_err::read_to_string(lib.as_std_path()).unwrap(),
+            "pub fn old_name() {}\n"
+        );
+        assert_eq!(staged_counts(&runtime), (0, 0));
+        let on_lib = {
+            let lua = runtime.lua();
+            let editor = lua.app_data_ref::<Editor>().unwrap();
+            editor
+                .buffer_ids()
+                .filter(|b| editor.buffer(*b).and_then(Buffer::file_path) == Some(lib.as_path()))
+                .count()
+        };
+        assert_eq!(on_lib, 1, "no second buffer on the path");
+        let texts = ui_texts(&runtime);
+        assert!(
+            texts
+                .iter()
+                .any(|m| *m == format!("lsp: {lib} was opened while the edit waited — rerun")),
+            "{texts:?}"
+        );
+    }
+
+    /// A rename across `main.rs` and `lib.rs` whose question waits while
+    /// another program takes `lib.rs` from `before` to `after` (`None`: no
+    /// file). The server's positions index the text it saw, so the gather
+    /// loading anything else refuses the whole edit and leaves the disk as
+    /// the other program left it.
+    async fn disk_change_while_the_preview_waits(before: Option<&str>, after: Option<&str>) {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let lib = root.join("src").join("lib.rs");
+        if let Some(text) = before {
+            fs_err::write(lib.as_std_path(), text).unwrap();
+        }
+        open_view(&runtime, id, "v1");
+        let baseline = buffer_count(&runtime);
+        rename_through_the_command(&runtime, &mut dispatcher, &mut peer, &root, &[&lib]).await;
+        let (cid, _) = next_prompt(&runtime, &mut dispatcher).await;
+        match after {
+            Some(text) => fs_err::write(lib.as_std_path(), text).unwrap(),
+            None => fs_err::remove_file(lib.as_std_path()).unwrap(),
+        }
+        dispatcher.resolve(cid, Some("y".to_owned()));
+        dispatcher.pump(runtime.lua()).unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        assert_eq!(
+            fs_err::read_to_string(lib.as_std_path()).ok().as_deref(),
+            after,
+            "the other program's disk stands"
+        );
+        assert_eq!(text_of(&runtime, id), "fn main() {}\n", "all or nothing");
+        assert_eq!(staged_counts(&runtime), (0, 0));
+        assert_eq!(
+            buffer_count(&runtime),
+            baseline + 1,
+            "the gather's buffer closed; only the results buffer stays"
+        );
+        let texts = ui_texts(&runtime);
+        assert!(
+            texts
+                .iter()
+                .any(|m| *m == format!("lsp: {lib} changed on disk during the edit — rerun")),
+            "{texts:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_rewritten_while_the_preview_waits_refuses_the_edit() {
+        disk_change_while_the_preview_waits(
+            Some("pub fn old_name() {}\n"),
+            Some("// moved\npub fn old_name() {}\n"),
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_created_while_the_preview_waits_refuses_the_edit() {
+        disk_change_while_the_preview_waits(None, Some("pub fn old_name() {}\n")).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_removed_while_the_preview_waits_refuses_the_edit() {
+        disk_change_while_the_preview_waits(Some("pub fn old_name() {}\n"), None).await;
+    }
+
+    /// The same file opened during the wait under a symlinked directory's
+    /// spelling is still a second buffer on it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_symlinked_spelling_opened_while_the_preview_waits_refuses_the_edit() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let lib = root.join("src").join("lib.rs");
+        fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
+        let alias = root.join("alias");
+        fs_err::os::unix::fs::symlink(root.join("src").as_std_path(), alias.as_std_path()).unwrap();
+        open_view(&runtime, id, "v1");
+        rename_through_the_command(&runtime, &mut dispatcher, &mut peer, &root, &[&lib]).await;
+        let (cid, _) = next_prompt(&runtime, &mut dispatcher).await;
+        {
+            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+            let opened = editor.create_buffer_from_text("pub fn old_name() {}\n");
+            editor
+                .buffer_mut(opened)
+                .unwrap()
+                .set_file_path(Some(alias.join("lib.rs")));
+        }
+        dispatcher.resolve(cid, Some("y".to_owned()));
+        dispatcher.pump(runtime.lua()).unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        assert_eq!(
+            fs_err::read_to_string(lib.as_std_path()).unwrap(),
+            "pub fn old_name() {}\n"
+        );
+        let texts = ui_texts(&runtime);
+        assert!(
+            texts
+                .iter()
+                .any(|m| *m == format!("lsp: {lib} was opened while the edit waited — rerun")),
+            "{texts:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn multi_asks_for_two_open_buffers() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let main = root.join("src").join("main.rs");
+        let lib = root.join("src").join("lib.rs");
+        let b2 = open_rust_buffer_with(&runtime, &lib, "b2", "pub fn old_name() {}\n");
+        let Message::Notification { method, .. } = recv_msg(&mut peer).await else {
+            panic!("expected didOpen for lib.rs");
+        };
+        assert_eq!(method, "textDocument/didOpen");
+        open_view(&runtime, id, "v1");
+        rename_through_the_command(&runtime, &mut dispatcher, &mut peer, &root, &[&lib]).await;
+        let question = answer_prompt(&runtime, &mut dispatcher, "y").await;
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        assert_eq!(question, "Apply 2 edits in 2 files? (y/n) ");
+        assert_eq!(text_of(&runtime, b2), "pub fn new_name() {}\n");
+        assert_eq!(
+            result_rows(&runtime),
+            vec![format!("{lib}  edited"), format!("{main}  edited")]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn multi_asks_for_one_file_not_open() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let lib = root.join("src").join("lib.rs");
+        fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
+        open_view(&runtime, id, "v1");
+        start_rename(&runtime, &mut dispatcher);
+        answer_rename(&mut peer, &[(&lib, 0, 7, 15)]).await;
+        let question = answer_prompt(&runtime, &mut dispatcher, "y").await;
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        assert_eq!(question, "Apply 1 edit in 1 file? (y/n) ");
+        assert_eq!(
+            fs_err::read_to_string(lib.as_std_path()).unwrap(),
+            "pub fn new_name() {}\n"
+        );
+    }
+
+    /// Another command filling the results window while the question waits
+    /// owns it from then on: the outcome rows are not written over it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_results_refill_while_the_preview_waits_keeps_the_new_results() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let lib = root.join("src").join("lib.rs");
+        fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
+        open_view(&runtime, id, "v1");
+        rename_through_the_command(&runtime, &mut dispatcher, &mut peer, &root, &[&lib]).await;
+        let (cid, _) = next_prompt(&runtime, &mut dispatcher).await;
+        runtime
+            .exec(
+                r#"local s = iota.project.results_session({ view = v1, buffer = v1:buffer(), client = 1 })
+                   s.buffer:sync(); s.buffer:insert(0, "other\n")"#,
+            )
+            .unwrap();
+        dispatcher.resolve(cid, Some("y".to_owned()));
+        dispatcher.pump(runtime.lua()).unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        assert_eq!(results_text(&runtime).as_deref(), Some("other\n"));
+        assert_eq!(text_of(&runtime, id), "fn new_name() {}\n");
+    }
+
+    /// The rows are cosmetic: a results buffer killed outright while the
+    /// question waits does not stop the apply or its report.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_killed_results_buffer_does_not_stop_the_apply() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let lib = root.join("src").join("lib.rs");
+        fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
+        open_view(&runtime, id, "v1");
+        rename_through_the_command(&runtime, &mut dispatcher, &mut peer, &root, &[&lib]).await;
+        let (cid, _) = next_prompt(&runtime, &mut dispatcher).await;
+        runtime
+            .exec(
+                r#"for _, b in ipairs(iota.buffers()) do
+                     if iota.buffer.is_transient(b) then b:close() end
+                   end"#,
+            )
+            .unwrap();
+        dispatcher.resolve(cid, Some("y".to_owned()));
+        dispatcher.pump(runtime.lua()).unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        assert_eq!(text_of(&runtime, id), "fn new_name() {}\n");
+        assert!(
+            ui_texts(&runtime)
+                .iter()
+                .any(|m| m == "renamed in 2 buffers (1 loaded, saved)")
+        );
+    }
+
+    /// Moving to another window while the server works is where the user
+    /// is; the answer returns there, not to the window the rename ran from.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_answer_returns_focus_to_the_window_focused_when_asked() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let main = root.join("src").join("main.rs");
+        let lib = root.join("src").join("lib.rs");
+        fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
+        open_view(&runtime, id, "v1");
+        start_rename(&runtime, &mut dispatcher);
+        let other: mlua::AnyUserData = runtime
+            .lua()
+            .load(
+                r#"return iota.window.split({ client = 1, view = v1, buffer = v1:buffer() },
+                                            "v", v1:buffer())"#,
+            )
+            .eval()
+            .unwrap();
+        let other = other.borrow::<crate::view::ViewHandle>().unwrap().view_id();
+        answer_rename(&mut peer, &[(&main, 0, 3, 7), (&lib, 0, 7, 15)]).await;
+        answer_prompt(&runtime, &mut dispatcher, "y").await;
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        let (_, layout) = drain_ui(&runtime);
+        assert_eq!(layout.map(|(focused, _)| focused), Some(other));
+    }
+
+    /// Until the saves land, the gather's buffers are the ones bound to the
+    /// rows' paths, and each closes once written: `<cr>` waits rather than
+    /// switch a window onto one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn enter_on_a_row_waits_until_the_edit_settles() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let lib = root.join("src").join("lib.rs");
+        fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
+        open_view(&runtime, id, "v1");
+        rename_through_the_command(&runtime, &mut dispatcher, &mut peer, &root, &[&lib]).await;
+        answer_prompt(&runtime, &mut dispatcher, "y").await;
+        pump_until_save_tail(&runtime, &mut dispatcher).await;
+
+        let results = caret_on_row(&runtime, &lib);
+        drain_ui(&runtime);
+        let mut router = crate::keymap::InputRouter::new();
+        router
+            .feed_key(runtime.lua(), &mut dispatcher, 1, results, "<cr>", None)
+            .unwrap();
+        let (texts, layout) = drain_ui(&runtime);
+        assert!(
+            texts
+                .iter()
+                .any(|m| m == "the edit has not finished; its files open once it has"),
+            "{texts:?}"
+        );
+        assert_eq!(layout, None, "no window switched");
+
+        resolve_parked(&runtime, &mut dispatcher).await;
+        assert!(
+            buffer_for_path(&runtime, &lib).is_none(),
+            "saved and closed"
+        );
+        router
+            .feed_key(runtime.lua(), &mut dispatcher, 1, results, "<cr>", None)
+            .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        let (_, layout) = drain_ui(&runtime);
+        let (focused, _) = layout.expect("the open emits a layout");
+        assert_eq!(path_in(&runtime, focused), Some(lib.clone()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn enter_on_a_preview_row_opens_its_file_in_the_origin_window() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let lib = root.join("src").join("lib.rs");
+        fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
+        open_view(&runtime, id, "v1");
+        rename_through_the_command(&runtime, &mut dispatcher, &mut peer, &root, &[&lib]).await;
+        answer_prompt(&runtime, &mut dispatcher, "y").await;
+        resolve_parked(&runtime, &mut dispatcher).await;
+        assert!(
+            buffer_for_path(&runtime, &lib).is_none(),
+            "saved and closed"
+        );
+
+        let results = caret_on_row(&runtime, &lib);
+        drain_ui(&runtime);
+        let mut router = crate::keymap::InputRouter::new();
+        router
+            .feed_key(runtime.lua(), &mut dispatcher, 1, results, "<cr>", None)
+            .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        let (_, layout) = drain_ui(&runtime);
+        let (focused, shown) = layout.expect("the open emits a layout");
+        assert_eq!(path_in(&runtime, focused), Some(lib.clone()));
+        assert!(
+            shown.contains(&results),
+            "opened in the origin window; the list stays on screen"
+        );
+        let shown = buffer_for_path(&runtime, &lib).expect("lib.rs is open again");
+        assert_eq!(text_of(&runtime, shown), "pub fn new_name() {}\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_two_file_code_action_asks_and_a_no_discards_it() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        open_view(&runtime, id, "v1");
+        let lib = root.join("src").join("lib.rs");
+        fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
+        let main_uri = file_uri(&root.join("src").join("main.rs"));
+        let lib_uri = file_uri(&lib);
+        let actions = json!([{"title": "fix it", "edit": {"changes": {
+            main_uri: [{"range": {"start": {"line": 0, "character": 3},
+                                  "end": {"line": 0, "character": 7}},
+                        "newText": "fixed"}],
+            lib_uri: [{"range": {"start": {"line": 0, "character": 7},
+                                 "end": {"line": 0, "character": 15}},
+                       "newText": "fixed"}],
+        }}}]);
+        let (cid, _) = code_action_to_prompt(&runtime, &mut dispatcher, &mut peer, actions).await;
+        dispatcher.resolve(cid, Some("1".to_owned()));
+        dispatcher.pump(runtime.lua()).unwrap();
+        let question = answer_prompt(&runtime, &mut dispatcher, "n").await;
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        assert_eq!(question, "Apply 2 edits in 2 files? (y/n) ");
+        assert_eq!(text_of(&runtime, id), "fn main() {}\n");
+        assert_eq!(
+            fs_err::read_to_string(lib.as_std_path()).unwrap(),
+            "pub fn old_name() {}\n"
+        );
+        assert_eq!(staged_counts(&runtime), (0, 0));
+        assert!(
+            ui_texts(&runtime)
+                .iter()
+                .any(|m| m == "code action cancelled")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

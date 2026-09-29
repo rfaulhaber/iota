@@ -246,6 +246,19 @@ runs one scenario set under vim, emacs and cua.
   =recovery.journal= (default on, settable per buffer) turns
   journaling off. The session is now also saved a few seconds after
   it changes, not only when a client leaves.
+- A rename or code action that reaches beyond the buffer you are in
+  asks first (=docs/workspaces_sessions.org= PS-6): the files it
+  touches are listed in the results window — each with its edit count
+  and whether it is open or will be loaded and saved — above "Apply N
+  edits in M files? (y/n)"; =n= applies nothing. Afterwards each row
+  says what happened to its file (=edited=, =saved=, =kept: <reason>=)
+  and =<cr>= opens it. =lsp.confirm_edits= is =multi= (the default:
+  ask when the edit reaches a second file or one not open), =always=
+  or =never=. A file changed while the question waits — edited,
+  opened, or rewritten, created or removed on disk by another program
+  — makes the edit refuse as stale rather than land at positions the
+  server computed for the old text, and that now holds for every
+  workspace edit that loads a file not open, asked or not.
 - The debug client shows the server's last words — a quit's report —
   before it exits.
 
@@ -477,6 +490,8 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
   workspace-scope =set= naming none writes the default workspace (the
   old flat layer's meaning); the =setting-changed= payload carries
   =workspace=; =iota.buffer.is_transient(buffer)=.
+- =iota.window.focused(ctx)=: the view in the client's focused window.
+  The =lsp.confirm_edits= setting.
 - =iota.status(text, opts)= / =iota.message(text, opts)=: with
   =opts.buffer= the text goes to every client showing that buffer,
   from any segment. The =file-changed= hook ={ buffer, path, kind =

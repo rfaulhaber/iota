@@ -331,18 +331,24 @@ local function jump_to_location(ctx, loc, utf16)
   end
 end
 
+-- A path as a results row shows it: relative to the acting workspace's
+-- root when under it, else as given.
+local function display_path(ctx, path)
+  local root = ctx.workspace and ctx.workspace:root()
+  if root and path:sub(1, #root + 1) == root .. "/" then
+    return path:sub(#root + 2)
+  end
+  return path
+end
+
 -- Location rows into the shared results window — `path:line:col: text`,
 -- the SR-6 grammar, so the existing jump parser and `search-results`
 -- mode work unchanged.
 local function fill_locations(ctx, locations, what)
-  local root = ctx.workspace and ctx.workspace:root()
   local lines = {}
   for _, loc in ipairs(locations) do
-    local path = loc.path
-    if root and path:sub(1, #root + 1) == root .. "/" then
-      path = path:sub(#root + 2)
-    end
-    lines[#lines + 1] = string.format("%s:%d:%d: %s", path, loc.line, loc.col, loc.text)
+    lines[#lines + 1] = string.format("%s:%d:%d: %s",
+      display_path(ctx, loc.path), loc.line, loc.col, loc.text)
   end
   local session = iota.project.results_session(ctx)
   local buf = session.buffer
@@ -468,13 +474,193 @@ local function rename_echo(result)
   return msg
 end
 
+-- ── Workspace-edit preview (docs/workspaces_sessions.org WS-23) ──────
+
+iota.settings.define{
+  name = "lsp.confirm_edits",
+  type = "string",
+  default = "multi",
+  doc = "Ask before a rename or code action applies: multi (when it reaches another file or one not open), always or never",
+}
+
+-- `multi` lets through only an edit confined to one open buffer, which a
+-- single undo takes back; one that reaches a second file, or writes a file
+-- no buffer holds, asks first.
+local function wants_confirm(ctx, summary)
+  local mode = iota.settings.get("lsp.confirm_edits", { buffer = ctx.buffer })
+  if mode == "never" then return false end
+  if mode == "always" or #summary.files > 1 then return true end
+  return summary.files[1] ~= nil and not summary.files[1].open
+end
+
+-- Write the preview's rows into its results buffer. Cosmetic, so it never
+-- raises into the command: a results window another command refilled or
+-- `q` closed while the edit parked has moved on (its generation says so),
+-- and a results buffer killed outright is skipped.
+local function show_rows(preview)
+  if preview.session.generation ~= preview.generation then return end
+  local lines = {}
+  for i, row in ipairs(preview.rows) do lines[i] = row.text end
+  pcall(function()
+    local buf = preview.session.buffer
+    buf:sync()
+    if buf:len_bytes() > 0 then buf:delete(0, buf:len_bytes()) end
+    buf:insert(0, table.concat(lines, "\n") .. "\n")
+    preview.session.view:set_selections({ { anchor = 0, head = 0 } })
+  end)
+end
+
+-- Rewrite each row with what the apply did to its file: `edited` for an
+-- open buffer (changed, unsaved, as any edit leaves it), `saved` for a file
+-- loaded and written back, `kept: <reason>` for one whose save failed.
+-- `result` nil means nothing was applied.
+local function settle_preview(preview, result)
+  if not preview then return end
+  preview.settled = true
+  local kept = {}
+  for _, entry in ipairs(result and result.failed or {}) do
+    kept[entry.path] = entry.message
+  end
+  for _, row in ipairs(preview.rows) do
+    local outcome
+    if not result then
+      outcome = "not applied"
+    elseif row.open then
+      outcome = "edited"
+    elseif kept[row.path] then
+      outcome = "kept: " .. kept[row.path]
+    else
+      outcome = "saved"
+    end
+    row.text = row.display .. "  " .. outcome
+  end
+  show_rows(preview)
+end
+
+-- `<cr>` on a preview row: the row's file, in the window the command ran
+-- from while it is still on screen. Not before the edit settles: until its
+-- saves land, the gather's buffers are the ones bound to those paths, and
+-- each closes once its file is written — a window switched to one would be
+-- left on a dead view.
+local function open_row(ctx, session, preview, line)
+  if not preview.settled then
+    iota.message("the edit has not finished; its files open once it has")
+    return
+  end
+  local text = line:gsub("\r?\n$", "")
+  local row
+  for _, candidate in ipairs(preview.rows) do
+    if candidate.text == text then row = candidate break end
+  end
+  if not row then iota.message("no file on this line"); return end
+  if session.origin_view then iota.window.focus_view(ctx, session.origin_view:id()) end
+  local view, status, kind = iota.buffer.open(ctx, row.path)
+  if not view then
+    iota.message("open: " .. status.message)
+    return
+  end
+  if kind == "loaded" then
+    local buf = view:buffer()
+    buf:sync()
+    iota.hook.run("buffer-open", { view = view, buffer = buf, path = row.path })
+  end
+  iota.status(status)
+end
+
+-- Whether some buffer holds the file at `path`: by its spelling, or, for a
+-- file that exists, by the file itself, so a spelling through a symlinked
+-- directory counts.
+local function held(path)
+  if iota.buffer.find(path) then return true end
+  local canonical = iota.io and iota.io.canonical
+  local want = canonical and canonical(path)
+  if not want then return false end
+  for _, buf in ipairs(iota.buffers()) do
+    local other = buf:file_path()
+    if other and canonical(other) == want then return true end
+  end
+  return false
+end
+
+-- The gate between a staged edit and its apply (WS-23): the touched files as
+-- rows in the client's results window — `<path>  <n> edits  open|load` —
+-- then one y/n question. Returns true and the preview to settle after the
+-- apply (nil when no rows were shown), or false, nil, err once the staged
+-- edit is discarded: `err` nil when declined, set when a file the edit meant
+-- to load was opened in a buffer while the question waited (the gather
+-- would load a second one).
+local function confirm_edit(ctx, summary)
+  if not wants_confirm(ctx, summary) then return true, nil end
+  local preview, focused
+  if ctx.client and not iota.window.is_departed(ctx.client) then
+    focused = iota.window.focused(ctx)
+    local rows = {}
+    for i, file in ipairs(summary.files) do
+      local display = display_path(ctx, file.path)
+      rows[i] = {
+        path = file.path,
+        open = file.open,
+        display = display,
+        text = string.format("%s  %s  %s", display, plural(file.edits, "edit"),
+          file.open and "open" or "load"),
+      }
+    end
+    local shown = { rows = rows, settled = false }
+    local ok, session = pcall(iota.project.results_session, ctx, {
+      on_select = function(sctx, s, line) open_row(sctx, s, shown, line) end,
+    })
+    if ok then
+      shown.session, shown.generation = session, session.generation
+      preview = shown
+      show_rows(preview)
+    else
+      iota.message("lsp: could not show the files this edit touches: " .. tostring(session))
+    end
+  end
+
+  local edits, unheld = 0, {}
+  for _, file in ipairs(summary.files) do
+    edits = edits + file.edits
+    if not file.open and not held(file.path) then
+      unheld[#unheld + 1] = file.path
+    end
+  end
+  local answer = iota.prompt(string.format("Apply %s in %s? (y/n) ",
+    plural(edits, "edit"), plural(#summary.files, "file")))
+  -- Back to the window that had focus before the preview split, so a kept
+  -- buffer's window splits from there rather than from the preview.
+  if focused and not iota.window.is_departed(ctx.client) then
+    iota.window.focus_view(ctx, focused:id())
+  end
+
+  local refused
+  if answer and answer:match("^%s*[yY]") then
+    for _, path in ipairs(unheld) do
+      if held(path) then
+        refused = { code = "stale", message = path .. " was opened while the edit waited — rerun" }
+        break
+      end
+    end
+    if not refused then return true, preview end
+  end
+  iota.lsp.__discard_edit(summary.edit)
+  settle_preview(preview, nil)
+  return false, nil, refused
+end
+
 iota.command.define("lsp-rename", function(ctx)
   local name = iota.prompt("Rename to: ")
   if not name or name == "" then iota.message("rename cancelled"); return end
   local summary, err = iota.lsp.rename(ctx.view, name)
   if err then iota.message("lsp: " .. err.message); return end
   if not summary then iota.message("nothing to rename"); return end
+  local go, preview, refused = confirm_edit(ctx, summary)
+  if not go then
+    iota.message(refused and "lsp: " .. refused.message or "rename cancelled")
+    return
+  end
   local result, aerr = iota.lsp.apply_edit(summary, ctx)
+  settle_preview(preview, result)
   if not result then iota.message("lsp: " .. aerr.message); return end
   iota.message(rename_echo(result))
 end, { desc = "Rename the symbol under the cursor across the workspace" })
@@ -502,7 +688,13 @@ iota.command.define("lsp-code-action", function(ctx)
   local step, perr = iota.lsp.__action_pick(outcome.pick, choice)
   while step do
     if step.edit then
+      local go, preview, refused = confirm_edit(ctx, step)
+      if not go then
+        iota.message(refused and "lsp: " .. refused.message or "code action cancelled")
+        return
+      end
       local result, aerr = iota.lsp.apply_edit(step, ctx)
+      settle_preview(preview, result)
       if not result then iota.message("lsp: " .. aerr.message); return end
       local edits = plural(result.applied, "edit")
       if #result.failed > 0 then

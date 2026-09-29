@@ -2142,6 +2142,25 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     after typing, restart, the text back with =y=, the file untouched,
     a quit that keeps it, and a quit a moment after typing that the
     exit flush still journals.
+    PS-6 landed 2026-09-29 — the workspace-edit preview: =lsp-rename=
+    and =lsp-code-action= list the files a staged edit touches in the
+    results window (=<path>  <n> edits  open|load=) and ask once
+    before applying (=lsp.confirm_edits=, =multi= by default: asked
+    when the edit reaches a second file or one not open); =n= discards
+    the staging, the rows are rewritten with each file's outcome and
+    =<cr>= opens one. A target changing during the human-paced wait
+    refuses the whole edit as stale: the version guard for open
+    buffers, a new disk-identity pin in the L-9 staging for files not
+    open (so a file another program rewrote never takes the server's
+    edits at stale positions), and a check for a file opened
+    meanwhile under any spelling. One opus verification pass the same
+    day reproduced =<cr>= on a row switching a window onto a gather
+    buffer the save then closed, and a symlinked spelling escaping the
+    opened-meanwhile check — both fixed with the reproductions as
+    tests, and five untested behaviors pinned. Nineteen scripted-peer
+    tests, each behavior mutation-checked; workspace green, clippy
+    clean; live smoke under a scripted LSP fixture: decline, then
+    accept, across an open and an unopened file.
 82. [ ] (opened 2026-09-29): *Interactive commands* — design opened as
     =docs/commands.org= (decisions MX-1..MX-12, slices MXS-1..MXS-2),
     a digression between PS-2 and PS-3 pulled forward from Phase 12's

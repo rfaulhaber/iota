@@ -689,13 +689,20 @@ register persistence (WS-10), a quit guard for modified buffers
   file — path, edit count, =open= or =load= — and asks "Apply N edits
   in M files? (y/n)"; =y= calls =apply_edit=, anything else calls
   =__discard_edit=. After the apply the rows are rewritten with the
-  outcome (=saved=, =kept: <reason>=) and =<cr>= opens the file.
-  =lsp.confirm_edits= is ="multi"= | ="always"= | ="never"=, default
-  ="multi"=: prompt when more than one file or any unopened file is
-  touched. The batch saves still never prompt per file (F1-5); a
-  version guard tripped during the human-paced confirm reports
-  "stale, rerun" as an ordinary outcome (L-9). A diff preview waits
-  for a diff engine and demand.
+  outcome (=edited= for an open buffer, =saved=, =kept: <reason>=, or
+  =not applied= after a decline or a refusal) and =<cr>= opens the
+  file — once the edit has settled, since until its saves land the
+  gather's own buffers are the ones bound to those paths. =lsp.confirm_edits= is ="multi"= | ="always"= | ="never"=,
+  default ="multi"=: prompt when more than one file or any unopened
+  file is touched. The batch saves still never prompt per file (F1-5).
+  A target that changes during the human-paced confirm refuses the
+  whole edit with "stale, rerun" as an ordinary outcome (L-9): an open
+  buffer by the version guard, an unopened file by its disk identity
+  pinned when the edit is staged (the gather must load the file the
+  server's positions index), and an unopened file some buffer has
+  opened meanwhile, under any spelling of the file, by a check after
+  the answer (the gather would load a second buffer on the path). A diff preview waits for a diff engine
+  and demand.
 
   /Rationale:/ =stage_edit_summary= already returns the list before
   anything is touched and the results session's =on_select= is
@@ -872,12 +879,21 @@ carry — the hot-exit count asks it),
 =true=). Commands: =recover-list=, =recover-discard [path]=.
 
 * 7. Workspace-edit preview
-Lua only: =runtime/core/lsp.lua='s =lsp-rename= and =lsp-code-action=
-gain the confirm step; a =confirm_edit(ctx, summary)= helper fills the
-results session and prompts; =__discard_edit= on decline. Row grammar:
-=<path>  <n> edit(s)  open|load=, rewritten after apply to =<path>
-saved= or =<path>  kept: <reason>=; =on_select= opens the row's file.
-Setting: =lsp.confirm_edits=.
+=runtime/core/lsp.lua='s =lsp-rename= and =lsp-code-action= gain the
+confirm step; a =confirm_edit(ctx, summary)= helper fills the results
+session and prompts; =__discard_edit= on decline. Row grammar:
+=<path>  <n> edit(s)  open|load=, the path relative to the acting
+workspace's root, rewritten after apply to =<path>  edited=, =<path>
+saved=, =<path>  kept: <reason>= or =<path>  not applied=; =on_select=
+opens the row's file in the window the command ran from, and refuses
+until the rows are settled. The answer hands focus back to the window
+focused when the preview opened (=iota.window.focused=, added here), so
+a kept buffer's window splits from it as before. A context without a
+client (a script) gets the question without the rows. Setting: =lsp.confirm_edits=. The one Rust change is
+the L-9 staging's disk pin: =StagedFileEdits= records each unopened
+target's =FileIdentity= when the response is staged, and
+=apply_staged_edit= refuses a gathered buffer whose load recorded
+another.
 
 * 8. Degenerate cases
 - *No state directory* (=iota.paths.state= nil): sessions, journals and
@@ -942,6 +958,17 @@ Setting: =lsp.confirm_edits=.
 - *A hostile session file*: cannot reach the editor (empty
   environment), can loop or allocate; the state directory is the
   user's own.
+- *A rename's target changed while the preview waits*: an open buffer
+  edited or reloaded, a file not open rewritten, created or removed on
+  disk, or opened in a buffer — the whole edit is refused as stale and
+  the rows read =not applied=; rerun. A change between the server
+  reading a file and the edit being staged is not seen (the server
+  sends no version for a file not open).
+- *The preview's results window refilled or closed while the edit
+  applies*: the outcome rows are not written; the echo still reports.
+- *C-g while the preview asks or the edit applies*: the command is
+  dropped, so its rows are never settled; they keep the preview's text
+  and =<cr>= on them only says the edit has not finished.
 
 * 9. Slice plan [/]
 ** DONE PS-1 — foundations: state dir, =iota.fs=, serializer
@@ -1011,7 +1038,8 @@ for a journal write.
 Smoke: type into a file, =kill -9= the server after four seconds,
 restart, accept recovery, see the text.
 
-** TODO PS-6 — workspace-edit preview
+** DONE PS-6 — workspace-edit preview
+CLOSED: [2026-09-29 Tue]
 WS-23: the confirm helper, the two commands, the setting, the row
 rewrite. Tests: =multi= prompts on two files and not on one open file;
 =y= applies and rewrites rows; =n= discards and the staged edit is
@@ -1450,3 +1478,73 @@ PS-3, widened); a path change alone renames a buffer's journal only at
 its next change; a live second server's journals read as foreign and
 are offered (§8); the policy declining a recovered buffer at its first
 tick removes the adopted journal while the text stays in the buffer.
+
+*PS-6 (2026-09-29).* Built as §2 reads after this slice's amendments
+(WS-23's outcome rows and its stale refusals, §7, three §8 cases).
+Lua: =runtime/core/lsp.lua= gains =lsp.confirm_edits=, =wants_confirm=,
+=confirm_edit= (the rows through =iota.project.results_session= with an
+=on_select= that opens the row's file in the origin window once the
+rows are settled, one prompt, focus handed back to the window focused
+when the preview opened, =__discard_edit= on anything but =y=),
+=settle_preview= (the outcome rows, written only while the results
+session's generation is unchanged, so a search run while the saves
+park keeps its results) and a =display_path= shared with the location
+lists; =lsp-rename= and =lsp-code-action= call the gate after staging
+and settle after the apply; =iota.window.focused(ctx)= in
+=window.lua=. Rust, added while building: the L-9 staging's disk pin —
+=StagedFileEdits.disk=, one stat per unopened target when the response
+is staged, compared with the gathered buffer's recorded identity at
+apply. The gate holds a staged edit for as long as a person reads, and
+a file not open that another program rewrote meanwhile would otherwise
+take the server's edits at positions into text it never saw, then be
+saved; the version guard never covered files not open. The pin guards
+every gathered edit, asked or not. Decided while building: a file not
+open at the question that a buffer holds after it refuses too, the
+buffer found by spelling or by =iota.io.canonical= (the gather would
+load a second buffer on the file); a decline or a refusal rewrites
+every row =not applied=; an open buffer's row reads =edited= (its
+change unsaved, as any edit leaves it); =<cr>= finds its row by the
+row's whole text, not a parsed path; a context without a client is
+asked without rows. Nineteen scripted-peer tests (the gate on two
+files, two open buffers and one file not open, and not on one open
+buffer; =always=; =never=; =y= with the rewritten rows and focus back;
+=n= discarding the staging; an edit, an open, a symlinked open and a
+disk rewrite, creation and removal during the wait; a results refill
+and a killed results buffer during it; =<cr>= before and after the
+edit settles; a code action declined), four existing command-level
+tests answering the new question, twenty-one mutations of the new
+behavior each caught by a test. Workspace green, clippy clean. Live
+smoke through the release binary under a scripted Python LSP fixture
+(full sync; a rename of every =old_name= under the root), =main.rs=
+open and =util.rs= not: the rows =src/main.rs  1 edit  open= /
+=src/util.rs  1 edit  load=, =n= → "rename cancelled" with =util.rs=
+untouched; again, the results window reused, =y= → "renamed in 2
+buffers (1 loaded, saved)", rows =edited= / =saved=, =<cr>= on the
+second opens =util.rs=, renamed, in the origin window. §10's parity
+row for a declined rename is left with the =reload= row for PS-7.
+
+*Verification (2026-09-29).* One opus pass with probes in a cloned
+tree. Held: no path leaks a staged edit (a client departing during
+the request or the question resolves the prompt nil and discards; C-g
+drops the command and the sweep clears the staging); the pin raises no
+false refusal (a symlinked target, a dangling link and a missing file
+all apply; formatting and completion stage only open targets); rows
+never clobber another fill; the no-question paths are unchanged.
+Refuted, both fixed with the reproduction as a test: =<cr>= on a row
+while the saves parked switched the origin window to the gather's
+buffer, which the save then closed under it (rows now wait for the
+edit to settle); a file opened during the wait through a symlinked
+directory's spelling escaped the lexical check and the gather loaded a
+second buffer on it (the check now also compares canonical paths). It
+found five untested behaviors — the generation check, =multi= on two
+open files and on one file not open, the pin on a file created or
+removed, a killed results buffer — each now pinned. Nits taken: focus
+returns to the window focused when the preview opened, not always the
+rename's. Recorded, not fixed: the pin's stat is synchronous on the
+interactive thread, once per unopened target when a response is
+staged, so a hung network mount stalls it as it would stall
+=iota.io.canonical=; =lsp.confirm_edits= accepts any string and treats
+an unknown value as =multi=; any answer starting with =y= accepts, the
+session prompt's rule; a file opened under a symlinked spelling
+/before/ the command is still classified unopened by the Rust stage
+(=classify_target= compares spellings), as before this slice.
