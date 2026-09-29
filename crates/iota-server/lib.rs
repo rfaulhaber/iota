@@ -41,6 +41,7 @@ use iota_lua::state::ModeChanges;
 use iota_lua::syntax_jobs;
 use iota_lua::ui::{self, LayoutWindow, UiEffect, UiEffects};
 use iota_lua::view::ViewSnapshot;
+use iota_lua::watch;
 use iota_lua::word_jobs;
 use iota_lua::{keymap, register};
 use iota_protocol::{
@@ -170,6 +171,9 @@ impl Server {
         // (loaded by keymap::install below) bind to it.
         lsp::install(runtime.lua(), Arc::clone(&scheduler))?;
         syntax_jobs::install(runtime.lua(), scheduler);
+        // The file watcher (workspaces_sessions.org WS-16): its thread starts
+        // with the first buffer that has a path.
+        watch::install(runtime.lua());
         keymap::install(runtime.lua())?;
         // Make the shipped packages `require`-able so a user's `init.lua` can
         // `require("vim")` (E-4, C-2); this does not load them.
@@ -326,6 +330,7 @@ impl Server {
         dispatcher.set_waker(Arc::clone(&waker));
         search_jobs::set_waker(runtime.lua(), Arc::clone(&waker));
         lsp::set_waker(runtime.lua(), Arc::clone(&waker));
+        watch::set_waker(runtime.lua(), Arc::clone(&waker));
         syntax_jobs::set_waker(runtime.lua(), waker);
 
         // P4-15: persistence is a property of *having a listener*, captured
@@ -366,6 +371,7 @@ impl Server {
             next_request: 0,
             pending_requests: HashMap::new(),
             command_owners: HashMap::new(),
+            detaching: HashSet::new(),
         }
         .run(&events_rx, initial)
     }
@@ -436,6 +442,10 @@ struct ServeLoop {
     /// running; its owner-targeted effects simply find no session. C-g
     /// cancellation, once wired, must clear the cancelled ids here too.
     command_owners: HashMap<CommandId, ConnId>,
+    /// Sessions whose teardown is under way. A `client-detach` handler's
+    /// effects may address the departing session itself, whose dead transport
+    /// fails the send and routes back into [`Self::remove_session`].
+    detaching: HashSet<ConnId>,
 }
 
 impl ServeLoop {
@@ -688,6 +698,22 @@ impl ServeLoop {
         for buffer in repainted {
             self.render_buffer_windows(buffer);
         }
+        // The file watcher (WS-16): files that changed on disk fire
+        // `file-changed`. The handlers ran outside any segment, so the tail
+        // runs ownerless: it dispatches what they spawned (the reload) and
+        // routes their buffer-addressed reports (WS-18); an edit a handler
+        // made directly reaches every session through the observer gate. The
+        // default reload's content renders when its own resumed segment lands.
+        let changed = {
+            let Self { runtime, .. } = &mut *self;
+            watch::drain(runtime.lua())
+        };
+        if !changed.is_empty() {
+            if self.after_segment(None).shutdown {
+                return true;
+            }
+            self.broadcast_to_observers(None, None);
+        }
         false
     }
 
@@ -753,6 +779,9 @@ impl ServeLoop {
         // segment here, so a version compare against the sync ledger is the
         // whole keystroke-path cost of document sync.
         lsp::note_edits(self.runtime.lua());
+        // The watcher's sweep (WS-16): watch the paths of newly opened or
+        // re-pointed buffers, release closed ones.
+        watch::note_paths(self.runtime.lua());
         // The completion-session sweep (docs/completion.org CP-3): re-derive
         // each live session's prefix and liveness. One map check when no
         // session is open. The owner's focused view is the acting view — the
@@ -1051,11 +1080,14 @@ impl ServeLoop {
 
     /// Drain the UI-effect queue after a Lua segment (P4-19/25, AL1-4).
     /// Status/message effects go to the segment's owner only — `None` (the
-    /// owner already left) drops them; a [`UiEffect::CursorStyle`] goes to
-    /// every session focused on the tagged view — mirrors included, since a shared
-    /// caret shares its shape — translated to each session's own wire id. `quit`
-    /// / `shutdown` verbs are reported via [`EffectOutcome`]. Returns whether a
-    /// send to the owner failed; other sessions that fail are torn down.
+    /// owner already left) drops them; the buffer-addressed forms
+    /// ([`UiEffect::BufferStatus`], [`UiEffect::BufferMessage`], WS-18) go to
+    /// every session with a visible window on the buffer, owner or not. A
+    /// [`UiEffect::CursorStyle`] goes to every session focused on the tagged
+    /// view — mirrors included, since a shared caret shares its shape —
+    /// translated to each session's own wire id. `quit` / `shutdown` verbs are
+    /// reported via [`EffectOutcome`]. Returns whether a send to the owner
+    /// failed; other sessions that fail are torn down.
     fn emit_ui_effects(&mut self, owner: Option<ConnId>) -> (EffectOutcome, bool) {
         let effects = match self.runtime.lua().app_data_ref::<UiEffects>() {
             Some(queue) => queue.drain(),
@@ -1089,6 +1121,24 @@ impl ServeLoop {
                     {
                         acting_gone = true;
                     }
+                }
+                UiEffect::BufferStatus { buffer, text } => {
+                    let (owner_gone, others) = self.notify_showing(
+                        buffer,
+                        &ServerNotification::StatusUpdate { text },
+                        owner,
+                    );
+                    acting_gone |= owner_gone;
+                    failed.extend(others);
+                }
+                UiEffect::BufferMessage { buffer, text } => {
+                    let (owner_gone, others) = self.notify_showing(
+                        buffer,
+                        &ServerNotification::MessageArea { text },
+                        owner,
+                    );
+                    acting_gone |= owner_gone;
+                    failed.extend(others);
                 }
                 UiEffect::Quit => outcome.quit = true,
                 UiEffect::Shutdown => outcome.shutdown = true,
@@ -1144,6 +1194,40 @@ impl ServeLoop {
             self.remove_session(sid);
         }
         (outcome, acting_gone)
+    }
+
+    /// Send `notification` once to every session with a visible window
+    /// showing `buffer` (WS-18). Returns whether the send to `owner` failed,
+    /// and the other sessions it failed for.
+    fn notify_showing(
+        &self,
+        buffer: BufferId,
+        notification: &ServerNotification,
+        owner: Option<ConnId>,
+    ) -> (bool, Vec<ConnId>) {
+        let mut owner_gone = false;
+        let mut failed = Vec::new();
+        let Some(editor) = self.runtime.lua().app_data_ref::<Editor>() else {
+            return (owner_gone, failed);
+        };
+        for (&id, session) in &self.sessions {
+            let shows_buffer = visible_views(&session.conn)
+                .into_iter()
+                .any(|(_, core)| editor.view(core).map(|view| view.buffer_id()) == Some(buffer));
+            if shows_buffer
+                && session
+                    .transport
+                    .send(FromServer::Notification(notification.clone()))
+                    .is_err()
+            {
+                if Some(id) == owner {
+                    owner_gone = true;
+                } else {
+                    failed.push(id);
+                }
+            }
+        }
+        (owner_gone, failed)
     }
 
     /// Relay the client requests a segment queued to its owner (P4-21/22,
@@ -1439,7 +1523,18 @@ impl ServeLoop {
     /// F-6 routes slow-client *eviction* here too: a peer whose outbound queue
     /// overflowed is torn down by exactly this path (P4-31), distinguished only
     /// by the warning it logs.
+    ///
+    /// Re-entry for a session already being removed is a no-op: its detach
+    /// handlers may send to it, fail, and ask for its removal again.
     fn remove_session(&mut self, id: ConnId) {
+        if !self.detaching.insert(id) {
+            return;
+        }
+        self.teardown_session(id);
+        self.detaching.remove(&id);
+    }
+
+    fn teardown_session(&mut self, id: ConnId) {
         if self.sessions.contains_key(&id) {
             self.fire_client_detach(id);
         }
@@ -7329,5 +7424,360 @@ mod tests {
             position_of(&log, before.unwrap()) < position_of(&log, detach.unwrap()),
             "{log:?}"
         );
+    }
+
+    // ── The file watcher and buffer-addressed reports (WS-16..WS-18) ─────
+
+    /// Whether a message satisfying `wanted` arrives on `rx` within
+    /// `timeout`; what precedes it is consumed.
+    fn wait_for(
+        rx: &crossbeam_channel::Receiver<FromServer>,
+        timeout: Duration,
+        wanted: &dyn Fn(&FromServer) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok(message) if wanted(&message) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    /// Rewrite `path` with ever-longer text until `wanted` arrives on `rx`.
+    /// A rewrite of the length the file had, inside one timestamp tick, would
+    /// keep its identity (the F1-1 hole), so each write differs from the last
+    /// in length and none can pass for it.
+    fn rewrite_until(
+        path: &str,
+        rx: &crossbeam_channel::Receiver<FromServer>,
+        wanted: &dyn Fn(&FromServer) -> bool,
+    ) {
+        for attempt in 1..=20 {
+            fs_err::write(path, format!("{}\n", "two ".repeat(attempt))).unwrap();
+            if wait_for(rx, Duration::from_millis(300), wanted) {
+                return;
+            }
+        }
+        panic!("no report of a change to {path}");
+    }
+
+    fn is_status(message: &FromServer, want: &str) -> bool {
+        matches!(
+            message,
+            FromServer::Notification(ServerNotification::StatusUpdate { text }) if text == want
+        )
+    }
+
+    fn is_message(message: &FromServer, want: &str) -> bool {
+        matches!(
+            message,
+            FromServer::Notification(ServerNotification::MessageArea { text }) if text == want
+        )
+    }
+
+    fn shows_text(message: &FromServer, needle: &str) -> bool {
+        render_parts(message).is_some_and(|(_, text, _)| text.contains(needle))
+    }
+
+    /// `iota.status` and `iota.message` with `{ buffer = ctx.buffer }` reach
+    /// every session with a window on that buffer — the acting client and a
+    /// mirror alike — and no session showing another buffer.
+    #[test]
+    fn a_buffer_addressed_report_reaches_the_sessions_showing_the_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = format!("{}/elsewhere.txt", dir.path().display());
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let (client_c, server_c) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(
+                r#"
+                    iota.command.define("tell", function(ctx)
+                      iota.status("told status", { buffer = ctx.buffer })
+                      iota.message("told message", { buffer = ctx.buffer })
+                    end)
+                "#,
+            )
+            .unwrap();
+            srv.serve(None, vec![server_a, server_b, server_c])
+        });
+
+        hello(&client_a);
+        hello(&client_b);
+        hello(&client_c);
+        // Typing makes the shared scratch worth keeping, so C's `edit` opens
+        // its file in a buffer of its own instead of loading it in place.
+        client_a.send(text_input("x")).unwrap();
+        recv_render(&client_a);
+        client_c.send(execute_with("edit", &[&elsewhere])).unwrap();
+        loop {
+            if let FromServer::Notification(ServerNotification::ViewInfo(info)) =
+                client_c.recv().unwrap()
+                && info.path.as_deref() == Some(elsewhere.as_str())
+            {
+                break;
+            }
+        }
+
+        client_a.send(execute("tell")).unwrap();
+        let a = client_a.receiver_clone();
+        let b = client_b.receiver_clone();
+        for rx in [&a, &b] {
+            let timeout = Duration::from_secs(5);
+            assert!(wait_for(rx, timeout, &|m| is_status(m, "told status")));
+            assert!(wait_for(rx, timeout, &|m| is_message(m, "told message")));
+        }
+
+        // C's own input is handled after A's command, so anything the command
+        // sent C is already queued ahead of this render.
+        client_c.send(text_input("z")).unwrap();
+        let mut seen = Vec::new();
+        loop {
+            let message = client_c.recv().unwrap();
+            let done = shows_text(&message, "z");
+            seen.push(message);
+            if done {
+                break;
+            }
+        }
+        assert!(
+            !seen
+                .iter()
+                .any(|m| is_status(m, "told status") || is_message(m, "told message")),
+            "a session showing another buffer was told: {seen:?}"
+        );
+
+        for client in [&client_a, &client_b, &client_c] {
+            client
+                .send(FromClient::Notification(ClientNotification::Goodbye))
+                .unwrap();
+        }
+        handle.join().unwrap().unwrap();
+    }
+
+    /// A `file-changed` handler runs from the watcher's wake, in no client's
+    /// segment. Its buffer-addressed message still reaches every session that
+    /// shows the file.
+    #[test]
+    fn a_file_changed_handler_reports_to_every_session_showing_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/a.txt", dir.path().display());
+        fs_err::write(&path, "one\n").unwrap();
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(
+                r#"
+                    pcall(iota.hook.remove, "file-changed", "recovery.autoread")
+                    iota.hook.add("file-changed", function(ev)
+                      iota.message("handler saw " .. ev.kind, { buffer = ev.buffer })
+                    end)
+                "#,
+            )
+            .unwrap();
+            srv.serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        hello(&client_b);
+        client_a.send(execute_with("edit", &[&path])).unwrap();
+        recv_render_containing(&client_a, "one");
+        recv_render_containing(&client_b, "one");
+
+        let a = client_a.receiver_clone();
+        let b = client_b.receiver_clone();
+        rewrite_until(&path, &a, &|m| is_message(m, "handler saw modified"));
+        assert!(wait_for(&b, Duration::from_secs(5), &|m| is_message(
+            m,
+            "handler saw modified"
+        )));
+
+        for client in [&client_a, &client_b] {
+            client
+                .send(FromClient::Notification(ClientNotification::Goodbye))
+                .unwrap();
+        }
+        handle.join().unwrap().unwrap();
+    }
+
+    /// The default policy end to end: a file rewritten behind two clients'
+    /// backs reloads in the buffer they share, and both are told and shown
+    /// the new text.
+    #[test]
+    fn an_external_write_reloads_the_buffer_for_every_client_showing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/a.txt", dir.path().display());
+        fs_err::write(&path, "one\n").unwrap();
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            Server::new().unwrap().serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        hello(&client_b);
+        client_a.send(execute_with("edit", &[&path])).unwrap();
+        recv_render_containing(&client_a, "one");
+        recv_render_containing(&client_b, "one");
+
+        let a = client_a.receiver_clone();
+        let b = client_b.receiver_clone();
+        let reloaded = format!("reloaded {path} (changed on disk)");
+        rewrite_until(&path, &a, &|m| is_status(m, &reloaded));
+        let timeout = Duration::from_secs(5);
+        assert!(wait_for(&a, timeout, &|m| shows_text(m, "two")));
+        assert!(wait_for(&b, timeout, &|m| is_status(m, &reloaded)));
+        assert!(wait_for(&b, timeout, &|m| shows_text(m, "two")));
+
+        for client in [&client_a, &client_b] {
+            client
+                .send(FromClient::Notification(ClientNotification::Goodbye))
+                .unwrap();
+        }
+        handle.join().unwrap().unwrap();
+    }
+
+    /// A `file-changed` handler that edits the buffer itself, in no client's
+    /// segment, still reaches every session showing it: the ownerless tail
+    /// after the watcher's drain broadcasts like a resumed segment does.
+    #[test]
+    fn a_file_changed_handlers_edit_renders_everywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/a.txt", dir.path().display());
+        fs_err::write(&path, "one\n").unwrap();
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(
+                r#"
+                    pcall(iota.hook.remove, "file-changed", "recovery.autoread")
+                    iota.hook.add("file-changed", function(ev)
+                      ev.buffer:sync()
+                      ev.buffer:insert(0, "EDITED ")
+                    end)
+                "#,
+            )
+            .unwrap();
+            srv.serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        hello(&client_b);
+        client_a.send(execute_with("edit", &[&path])).unwrap();
+        recv_render_containing(&client_a, "one");
+        recv_render_containing(&client_b, "one");
+
+        let a = client_a.receiver_clone();
+        let b = client_b.receiver_clone();
+        rewrite_until(&path, &a, &|m| shows_text(m, "EDITED "));
+        assert!(wait_for(&b, Duration::from_secs(5), &|m| shows_text(
+            m, "EDITED "
+        )));
+
+        for client in [&client_a, &client_b] {
+            client
+                .send(FromClient::Notification(ClientNotification::Goodbye))
+                .unwrap();
+        }
+        handle.join().unwrap().unwrap();
+    }
+
+    /// A `client-detach` handler that reports to a buffer the departing
+    /// client shows sends to that client's dead transport too. The failed
+    /// send must not start the same session's removal again (it recursed
+    /// until the stack overflowed); the survivors are still told.
+    #[test]
+    fn a_detach_report_to_the_departing_clients_buffer_does_not_recurse() {
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(
+                r#"
+                    iota.hook.add("client-detach", function()
+                      iota.message("a client left", { buffer = iota.buffers()[1] })
+                    end)
+                "#,
+            )
+            .unwrap();
+            srv.serve(None, vec![server_a, server_b])
+        });
+
+        hello(&client_a);
+        hello(&client_b);
+        drop(client_b);
+        let a = client_a.receiver_clone();
+        assert!(wait_for(&a, Duration::from_secs(5), &|m| is_message(
+            m,
+            "a client left"
+        )));
+        client_a.send(text_input("still here")).unwrap();
+        recv_render_containing(&client_a, "still here");
+
+        client_a
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    /// A save through the command path never fires `file-changed`, though its
+    /// rename is exactly what the watcher sees; a later outside write does.
+    #[test]
+    fn a_save_from_a_client_never_fires_file_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/a.txt", dir.path().display());
+        fs_err::write(&path, "one\n").unwrap();
+        let (client, server) = in_process();
+        let (tx, log) = crossbeam_channel::unbounded::<String>();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            install_recorder(&srv, tx);
+            srv.load_config(
+                r#"
+                    pcall(iota.hook.remove, "file-changed", "recovery.autoread")
+                    iota.hook.add("file-changed", function(ev) record("file-changed " .. ev.kind) end)
+                "#,
+            )
+            .unwrap();
+            srv.run(server)
+        });
+
+        hello(&client);
+        client.send(execute_with("edit", &[&path])).unwrap();
+        recv_render_containing(&client, "one");
+        client.send(text_input("typed ")).unwrap();
+        recv_render_containing(&client, "typed one");
+        client.send(execute("save")).unwrap();
+        let rx = client.receiver_clone();
+        assert!(wait_for(&rx, Duration::from_secs(5), &|m| matches!(
+            m,
+            FromServer::Notification(ServerNotification::StatusUpdate { text })
+                if text.starts_with("wrote ")
+        )));
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "typed one\n");
+
+        // Several debounces, with the save's events long since reported.
+        assert!(
+            log.recv_timeout(Duration::from_millis(500)).is_err(),
+            "the save announced itself"
+        );
+
+        // The watch is alive: an outside write is seen.
+        fs_err::write(&path, "outside write\n").unwrap();
+        assert_eq!(
+            log.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "file-changed modified"
+        );
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
     }
 }

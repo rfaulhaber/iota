@@ -114,24 +114,35 @@ end, { desc = "Open a file, switching to it if already open: edit <path>" })
 
 -- Load a file into the current buffer *in place*, replacing its content as
 -- one undo node (what `:e!` means): the file the buffer already names, or
--- `reload <path>` to adopt another. The old contents are gone but undoable.
-iota.command.define("reload", function(ctx)
-  local path = (ctx.args and ctx.args[1]) or ctx.buffer:file_path()
-  if path == nil then
+-- `reload <path>` to adopt another. Every window's carets are kept. A buffer
+-- with unsaved changes asks before discarding them, the way `save` asks before
+-- overwriting; `reload!` skips the question. The old contents are gone but
+-- undoable.
+local function reload(ctx, ask)
+  local buf = ctx.buffer
+  local path = ctx.args and ctx.args[1]
+  if path == nil and buf:file_path() == nil then
     iota.message("reload: the buffer has no file")
     return
   end
-  local status, err = iota.io.edit(ctx.view, path)
+  if ask and buf:is_modified() and not iota.buffer.is_transient(buf) then
+    local answer = iota.prompt("discard unsaved changes to " .. iota.buffer.name(buf) .. "? (y/n) ")
+    if answer == nil or not answer:match("^%s*[yY]") then
+      iota.message("reload: cancelled")
+      return
+    end
+  end
+  local status, err = iota.buffer.reload(ctx, buf, { force = true, path = path })
   if err then
     iota.message(err.message)
     return
   end
-  ctx.buffer:sync()
-  ctx.view:collapse_cursors()
-  ctx.view:apply_operator({}, { 0 })
   iota.status(status)
-  iota.hook.run("buffer-open", { view = ctx.view, buffer = ctx.buffer, path = path })
-end, { desc = "Reload the file into this buffer in place: reload [path]" })
+end
+iota.command.define("reload", function(ctx) reload(ctx, true) end,
+  { desc = "Reload the file into this buffer in place, asking before discarding changes: reload [path]" })
+iota.command.define("reload!", function(ctx) reload(ctx, false) end,
+  { desc = "Reload the file into this buffer in place, discarding changes: reload! [path]" })
 
 -- Auto-indents when a language is attached; a plain newline otherwise
 -- (docs/treesitter.org §8, IN-6) — still paradigm-neutral either way.

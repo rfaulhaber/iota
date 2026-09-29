@@ -155,12 +155,12 @@ local function cursor_rows(view)
 end
 iota.window.__cursor_rows = cursor_rows
 
--- Put `rows` on `view`. They may describe an older text than the buffer now
--- holds (a session's, a closed window's), so each offset is clamped to the
--- buffer and moved back to a character boundary, which `set_selections`
--- insists on. Returns whether any row was usable.
-local function apply_cursors(view, rows)
-  local buf = view:buffer()
+-- `rows` as selections valid in `buf` as it is now, and the primary's index;
+-- nil when no row was usable. They may describe an older text than the buffer
+-- holds (a session's, a closed window's, the text before a reload), so each
+-- offset is clamped to the buffer and moved back to a character boundary,
+-- which `set_selections` insists on.
+local function place_rows(buf, rows)
   buf:sync()
   local len = buf:len_bytes()
   local function place(offset)
@@ -177,7 +177,14 @@ local function apply_cursors(view, rows)
       if row.primary then primary = #selections end
     end
   end
-  if #selections == 0 then return false end
+  if #selections == 0 then return nil end
+  return selections, primary
+end
+
+-- Put `rows` on `view`, placed as above. Returns whether any row was usable.
+local function apply_cursors(view, rows)
+  local selections, primary = place_rows(view:buffer(), rows)
+  if not selections then return false end
   view:set_selections(selections, primary)
   return true
 end
@@ -214,10 +221,10 @@ function iota.window.__held_cursors(buf)
   return held and held_rows(held) or nil
 end
 
-local function remember_position(view)
-  local buf = view:buffer()
+-- Hold `rows` (offsets valid in `buf` now) as the buffer's remembered cursor
+-- set, freeing the marks of the set it replaces.
+local function hold_rows(buf, rows)
   local id = buf:id()
-  local rows = view:cursors()
   if last_pos[id] then free_held(last_pos[id]) end
   local held = { primary = 1, cursors = {} }
   for i, row in ipairs(rows) do
@@ -228,6 +235,10 @@ local function remember_position(view)
     if row.primary then held.primary = i end
   end
   last_pos[id] = held
+end
+
+local function remember_position(view)
+  hold_rows(view:buffer(), view:cursors())
 end
 
 -- Start `view`, new on `buf`, from where a window last left `buf`: the held
@@ -817,6 +828,82 @@ function iota.buffer.open(ctx, path)
   local buf, status = iota.buffer.load(ctx, path)
   if not buf then return nil, status end
   return iota.buffer.show(ctx, buf), status, "loaded"
+end
+
+-- Load `opts.path` (default: the buffer's own file) into `buf` in place
+-- [yields], replacing its content as one undo node with every window's carets
+-- kept: those of every view on the buffer, wherever it is shown, and the
+-- position store's held set (WS-17). Without `opts.force` a buffer with
+-- unsaved changes is refused, both before the read and again after it, since
+-- the user may have typed while the read ran. `opts.guard`, a function, is
+-- asked after the read whether the load is still wanted; false discards it
+-- (`superseded`). `ctx` may be nil (the external change policy reloads from a
+-- spawned command); it only picks which view the re-fired `buffer-open`
+-- names. Returns the load's status, or `nil, { code, message }` — `no_path`,
+-- `modified`, `io_read`, `closed`, `superseded`, or the load's own refusal
+-- (`not_found` when the buffer's own file is gone: a reload that finds
+-- nothing must not empty the buffer) — with the buffer left as it was.
+function iota.buffer.reload(ctx, buf, opts)
+  opts = opts or {}
+  local force = opts.force == true
+  local path = opts.path or buf:file_path()
+  if path == nil then
+    return nil, { code = "no_path", message = "reload: the buffer has no file" }
+  end
+  local name = iota.buffer.name(buf)
+  local function modified()
+    return nil, { code = "modified", message = name .. " has unsaved changes" }
+  end
+  if not force and buf:is_modified() then return modified() end
+
+  local token = buf:stage_read(path)
+  local ok, why = coroutine.yield({ __effect = "io", token = token })
+  if not ok then
+    return nil, { code = "io_read", message = why }
+  end
+
+  -- Everything from here is one non-yielding segment: what was checked
+  -- cannot change before the load applies.
+  if not is_open(buf) then
+    iota.io.__discard(token)
+    return nil, { code = "closed", message = name .. " was closed" }
+  end
+  if opts.guard and not opts.guard() then
+    iota.io.__discard(token)
+    return nil, { code = "superseded", message = "a newer reload of " .. name .. " replaced this one" }
+  end
+  if not force and buf:is_modified() then
+    iota.io.__discard(token)
+    return modified()
+  end
+
+  -- Snapshot after the read, so carets moved meanwhile are the ones kept.
+  local views = buf:views()
+  local snapshots = {}
+  for i, view in ipairs(views) do snapshots[i] = cursor_rows(view) end
+  local held = last_pos[buf:id()]
+  local held_at = held and held_rows(held)
+
+  -- Only a load of the buffer's own file must find it; `reload <path>` of
+  -- another adopts that path, as a new file if need be.
+  local own = buf:file_path()
+  local must_exist = own ~= nil and resolve(path) == resolve(own)
+  local status, err = buf:apply_load(token, { must_exist = must_exist })
+  if not status then return nil, err end
+  buf:sync()
+  for i, view in ipairs(views) do apply_cursors(view, snapshots[i]) end
+  if held_at then
+    local selections, primary = place_rows(buf, held_at)
+    if selections then
+      for i, sel in ipairs(selections) do sel.primary = i == primary or nil end
+      hold_rows(buf, selections)
+    end
+  end
+
+  local shown = ctx and ctx.view
+  if not (shown and shown:buffer():id() == buf:id()) then shown = views[1] end
+  iota.hook.run("buffer-open", { view = shown, buffer = buf, path = path })
+  return status
 end
 
 -- Every open buffer in editor order, as `{ index, buffer, name, modified }`.

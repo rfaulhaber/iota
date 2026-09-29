@@ -23,6 +23,9 @@ pub mod node;
 mod parity;
 pub mod paths;
 pub mod project_search;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod recovery;
 pub mod register;
 pub mod replace_jobs;
 pub mod runtime;
@@ -39,5 +42,6 @@ pub(crate) mod test_support;
 pub(crate) mod text;
 pub mod ui;
 pub mod view;
+pub mod watch;
 pub mod word_jobs;
 pub mod workspace;

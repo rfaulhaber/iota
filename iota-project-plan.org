@@ -2096,6 +2096,26 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     render; workspace green, clippy clean; live smoke: two files, a
     split, a moved caret, =:q=, restart → "restored 2 buffers (0
     missing)" and the same split and carets through a probe command.
+    PS-4 landed 2026-09-29 — the file watcher (=crates/iota-lua/
+    watch.rs=: a =notify= owner thread routing by the directory's
+    filesystem spelling, a debounce deadline and a retry tick, a
+    per-segment path reconcile, the self-trigger guard over pending
+    writes), =DiskState= in core, the =file-changed= hook, the
+    =recovery.lua= policy (a clean buffer reloads with every window's
+    carets kept, a modified one keeps its text and says so, a removal
+    is a message; racing reloads resolved by generation),
+    =iota.buffer.reload=, =reload= asking before it discards and
+    =reload!=, and buffer-addressed =iota.status=/=message= reaching
+    every client showing the buffer. One opus verification pass the
+    same day reproduced a detach-report recursion that crashed the
+    server, directories removed and made again never re-watched, two
+    spellings of one directory losing events, symlinked files
+    unwatched, a stale announcement, =reload <own path>= emptying a
+    buffer and a C-g-orphaned save reported as foreign — all fixed
+    with discriminating tests, three tests that could not fail
+    rewritten. Sixty-two tests; workspace green, clippy clean; live
+    smoke: a temp-and-rename replacement reloads with the caret kept,
+    a modified buffer keeps its text, the =reload= prompt.
 82. [ ] (opened 2026-09-29): *Interactive commands* — design opened as
     =docs/commands.org= (decisions MX-1..MX-12, slices MXS-1..MXS-2),
     a digression between PS-2 and PS-3 pulled forward from Phase 12's

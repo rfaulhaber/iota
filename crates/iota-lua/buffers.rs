@@ -8,9 +8,12 @@ use iota_core::editor::Editor;
 use iota_core::view::ViewId;
 use std::time::Duration;
 
+use crate::client_request::ClientRequestEffect;
 use crate::command::Dispatcher;
 use crate::runtime::LuaRuntime;
-use crate::test_support::{TEST_CLIENT, cmd, key, set_state, setup, setup_emacs, view_text};
+use crate::test_support::{
+    TEST_CLIENT, client_requests, cmd, key, set_state, setup, setup_emacs, view_text,
+};
 use crate::ui;
 
 /// Pump the dispatcher until every parked command (a read, a prompt) has
@@ -159,8 +162,8 @@ async fn edit_of_an_open_file_switches_and_alternate_returns_to_the_left_caret()
     assert_eq!(view_text(&rt, va2), "Xalpha\nsecond");
 }
 
-/// `reload` (vim's `:e!`) is the old in-place load: the buffer's text is
-/// replaced from disk and the view stays.
+/// `reload` is the in-place load: the buffer's text is replaced from disk
+/// and the view stays. The unsaved "junk" makes it ask first.
 #[tokio::test]
 async fn reload_replaces_the_buffer_in_place() {
     let (rt, mut d, mut r, v) = setup();
@@ -171,6 +174,14 @@ async fn reload_replaces_the_buffer_in_place() {
     r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "junk")
         .unwrap();
     cmd(&mut r, &rt, &mut d, v, "reload", &[]);
+    let prompt = client_requests(&rt)
+        .into_iter()
+        .find_map(|e| match e {
+            ClientRequestEffect::Prompt { command, .. } => Some(command),
+            _ => None,
+        })
+        .expect("reload on a modified buffer asks first");
+    d.resolve(prompt, Some("y".to_owned()));
     drive_io(&rt, &mut d).await;
     assert_eq!(view_text(&rt, v), "alpha");
     assert_eq!(buffer_count(&rt), 1);

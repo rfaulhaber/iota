@@ -22,6 +22,20 @@ new_key_type! {
     pub struct BufferId;
 }
 
+/// How the file at a buffer's path compares with what the buffer last read
+/// or wrote there (WS-16, WS-17). Set by the file watcher; every fresh
+/// [`disk_identity`](Buffer::disk_identity) starts over at `InSync`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiskState {
+    /// The file is what the buffer believes it is.
+    #[default]
+    InSync,
+    /// The file changed behind the buffer's back.
+    Changed,
+    /// The file no longer exists.
+    Removed,
+}
+
 /// A text buffer: UTF-8 text behind a [`TextStore`], plus undo-relevant
 /// metadata and a version counter.
 ///
@@ -65,6 +79,8 @@ pub struct Buffer {
     /// written; `None` when no file is expected there (docs/async-loop.org
     /// §8.5, F1-1). A save compares against it before replacing the file.
     disk_identity: Option<FileIdentity>,
+    /// Whether the file has moved on from `disk_identity` (WS-17).
+    disk_state: DiskState,
 }
 
 impl Default for Buffer {
@@ -82,6 +98,7 @@ impl Default for Buffer {
             encoding: Encoding::default(),
             lossy_load: false,
             disk_identity: None,
+            disk_state: DiskState::InSync,
         }
     }
 }
@@ -101,6 +118,7 @@ impl From<&str> for Buffer {
             encoding: Encoding::default(),
             lossy_load: false,
             disk_identity: None,
+            disk_state: DiskState::InSync,
         }
     }
 }
@@ -806,6 +824,7 @@ impl Buffer {
     pub fn set_file_path(&mut self, path: Option<Utf8PathBuf>) {
         if self.file_path != path {
             self.disk_identity = None;
+            self.disk_state = DiskState::InSync;
         }
         self.file_path = path;
     }
@@ -853,9 +872,23 @@ impl Buffer {
         self.disk_identity
     }
 
-    /// Record what the load read or the save wrote (F1-1).
+    /// Record what the load read or the save wrote (F1-1). The new identity
+    /// is the buffer's belief about the disk again, so any recorded drift is
+    /// cleared.
     pub fn set_disk_identity(&mut self, identity: Option<FileIdentity>) {
         self.disk_identity = identity;
+        self.disk_state = DiskState::InSync;
+    }
+
+    /// How the file on disk compares with [`disk_identity`](Self::disk_identity)
+    /// (WS-16).
+    pub fn disk_state(&self) -> DiskState {
+        self.disk_state
+    }
+
+    /// Record what the watcher found on disk (WS-16).
+    pub fn set_disk_state(&mut self, state: DiskState) {
+        self.disk_state = state;
     }
 
     /// Construct a freshly loaded buffer.
@@ -881,6 +914,7 @@ impl Buffer {
             encoding,
             lossy_load,
             disk_identity: None,
+            disk_state: DiskState::InSync,
         }
     }
 }
@@ -1700,6 +1734,40 @@ mod tests {
         buf.set_file_path(Some(Utf8PathBuf::from("/tmp/a.txt")));
 
         assert_eq!(buf.disk_identity(), Some(id));
+    }
+
+    #[test]
+    fn a_new_disk_identity_resets_the_disk_state() {
+        let mut buf = Buffer::from("x");
+        assert_eq!(buf.disk_state(), DiskState::InSync);
+        buf.set_disk_state(DiskState::Changed);
+        assert_eq!(buf.disk_state(), DiskState::Changed);
+
+        buf.set_disk_identity(Some(some_identity()));
+
+        assert_eq!(buf.disk_state(), DiskState::InSync);
+    }
+
+    #[test]
+    fn set_file_path_to_another_path_resets_the_disk_state() {
+        let mut buf = Buffer::from("x");
+        buf.set_file_path(Some(Utf8PathBuf::from("/tmp/a.txt")));
+        buf.set_disk_state(DiskState::Removed);
+
+        buf.set_file_path(Some(Utf8PathBuf::from("/tmp/b.txt")));
+
+        assert_eq!(buf.disk_state(), DiskState::InSync);
+    }
+
+    #[test]
+    fn set_file_path_to_the_same_path_keeps_the_disk_state() {
+        let mut buf = Buffer::from("x");
+        buf.set_file_path(Some(Utf8PathBuf::from("/tmp/a.txt")));
+        buf.set_disk_state(DiskState::Changed);
+
+        buf.set_file_path(Some(Utf8PathBuf::from("/tmp/a.txt")));
+
+        assert_eq!(buf.disk_state(), DiskState::Changed);
     }
 
     #[test]

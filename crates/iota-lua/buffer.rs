@@ -1,5 +1,5 @@
 use iota_core::{
-    buffer::BufferId,
+    buffer::{BufferId, DiskState},
     edit::{ByteRange, EditOp},
     editor::Editor,
     error::Error as CoreError,
@@ -420,6 +420,18 @@ impl UserData for BufferHandle {
             this.with_buffer(lua, |buf| Ok(buf.is_lossy_load()))
         });
 
+        // How the file on disk compares with what this buffer last read or
+        // wrote (WS-16): `"in_sync"`, `"changed"` or `"removed"`.
+        methods.add_method("disk_state", |lua, this, ()| {
+            this.with_buffer(lua, |buf| {
+                Ok(match buf.disk_state() {
+                    DiskState::InSync => "in_sync",
+                    DiskState::Changed => "changed",
+                    DiskState::Removed => "removed",
+                })
+            })
+        });
+
         // ── View-less file IO (docs/lsp.org L-9) ──────────────────────────
         // The buffer-level halves of the save/open effects, for detached
         // buffers a workspace-edit gather creates: same staging protocol as
@@ -433,7 +445,18 @@ impl UserData for BufferHandle {
         // Apply a completed open: replace the content as one undo node and
         // adopt path/encoding/lossy. Cursors of any views on the buffer
         // follow through mark remapping; there is no acting view to clamp.
-        methods.add_method("apply_load", |lua, this, token: u64| {
+        //
+        // `opts.must_exist` refuses a read that found no file, leaving the
+        // buffer untouched: a reload must not empty a buffer whose file was
+        // deleted since the read was staged (WS-17).
+        methods.add_method("apply_load", |lua, this, args: (u64, Option<Table>)| {
+            let (token, opts) = args;
+            let must_exist = opts
+                .as_ref()
+                .map(|opts| opts.get::<Option<bool>>("must_exist"))
+                .transpose()?
+                .flatten()
+                .unwrap_or(false);
             let Some(loaded) = io_effects::consume_loaded(lua, token) else {
                 return io_refusal(
                     lua,
@@ -441,6 +464,13 @@ impl UserData for BufferHandle {
                     "no loaded file for this token".to_owned(),
                 );
             };
+            if must_exist && loaded.new_file {
+                return io_refusal(
+                    lua,
+                    "not_found",
+                    format!("{} no longer exists", loaded.path),
+                );
+            }
             let io_effects::LoadedFile {
                 path,
                 text,
@@ -994,4 +1024,119 @@ pub(crate) fn search_failure(lua: &mlua::Lua, err: CoreError) -> mlua::Result<ml
     table.set("code", code)?;
     table.set("message", err.to_string())?;
     (mlua::Value::Nil, mlua::Value::Table(table)).into_lua_multi(lua)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use iota_core::buffer::DiskState;
+    use iota_core::editor::Editor;
+
+    use crate::command::Dispatcher;
+    use crate::runtime::LuaRuntime;
+    use crate::test_support::{cmd, setup, view_text};
+
+    /// Pump the dispatcher until every parked command has resumed.
+    async fn drive_io(rt: &LuaRuntime, d: &mut Dispatcher) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while d.parked_count() > 0 {
+            d.pump(rt.lua()).unwrap();
+            if d.parked_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert!(Instant::now() < deadline, "io command never completed");
+        }
+    }
+
+    /// `probe <path> [must]` reads `path` into the command's buffer and
+    /// records what `apply_load` answered in `RESULT`, and what a second
+    /// `apply_load` of the same token answered in `AGAIN`.
+    const PROBE: &str = r#"
+        iota.command.define("probe", function(ctx)
+          local token = ctx.buffer:stage_read(ctx.args[1])
+          coroutine.yield({ __effect = "io", token = token })
+          local status, err = ctx.buffer:apply_load(token, { must_exist = ctx.args[2] == "must" })
+          RESULT = status or (err.code .. ": " .. err.message)
+          AGAIN = select(2, ctx.buffer:apply_load(token)).code
+        end)
+    "#;
+
+    fn result(rt: &LuaRuntime) -> String {
+        rt.eval("return RESULT").unwrap()
+    }
+
+    #[tokio::test]
+    async fn apply_load_that_must_exist_refuses_a_missing_file_and_keeps_the_text() {
+        let (rt, mut d, mut r, v) = setup();
+        rt.exec(PROBE).unwrap();
+        rt.exec("iota.buffers()[1]:insert(0, 'keep')").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let gone = format!("{}/gone.txt", dir.path().display());
+
+        cmd(&mut r, &rt, &mut d, v, "probe", &[&gone, "must"]);
+        drive_io(&rt, &mut d).await;
+
+        assert_eq!(result(&rt), format!("not_found: {gone} no longer exists"));
+        assert_eq!(
+            rt.eval::<String>("return AGAIN").unwrap(),
+            "stale_token",
+            "the refusal consumed the staged read"
+        );
+        assert_eq!(view_text(&rt, v), "keep");
+        assert!(
+            rt.eval::<bool>("return iota.buffers()[1]:file_path() == nil")
+                .unwrap(),
+            "the refused load did not adopt the path"
+        );
+
+        // Without the option a missing file is a new file, as an open's is.
+        cmd(&mut r, &rt, &mut d, v, "probe", &[&gone]);
+        drive_io(&rt, &mut d).await;
+        assert_eq!(result(&rt), format!("\"{gone}\" [new file]"));
+        assert_eq!(view_text(&rt, v), "");
+    }
+
+    #[tokio::test]
+    async fn apply_load_that_must_exist_loads_an_existing_file() {
+        let (rt, mut d, mut r, v) = setup();
+        rt.exec(PROBE).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/a.txt", dir.path().display());
+        fs_err::write(&path, "on disk\n").unwrap();
+
+        cmd(&mut r, &rt, &mut d, v, "probe", &[&path, "must"]);
+        drive_io(&rt, &mut d).await;
+
+        assert_eq!(result(&rt), format!("opened {path}"));
+        assert_eq!(view_text(&rt, v), "on disk\n");
+    }
+
+    #[test]
+    fn disk_state_names_the_buffers_state() {
+        let mut editor = Editor::new();
+        let id = editor.create_buffer_from_text("x");
+        let rt = LuaRuntime::new(editor).unwrap();
+        let state = || {
+            rt.eval::<String>("return iota.buffers()[1]:disk_state()")
+                .unwrap()
+        };
+        assert_eq!(state(), "in_sync");
+
+        for (set, name) in [
+            (DiskState::Changed, "changed"),
+            (DiskState::Removed, "removed"),
+            (DiskState::InSync, "in_sync"),
+        ] {
+            rt.lua()
+                .app_data_mut::<Editor>()
+                .unwrap()
+                .buffer_mut(id)
+                .unwrap()
+                .set_disk_state(set);
+            assert_eq!(state(), name);
+        }
+    }
 }

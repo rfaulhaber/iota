@@ -10,14 +10,22 @@
 //! and message effects into protocol notifications and the lifecycle verbs into
 //! flow control (P4-19).
 //!
+//! `iota.status` / `iota.message` also take `{ buffer = handle }` to address the
+//! text to every session showing that buffer rather than to the acting client:
+//! work that outlives its command (a reload the file watcher started) has no
+//! owner to answer to, and its result belongs to whoever is looking at the
+//! buffer (workspaces_sessions.org WS-18).
+//!
 //! This is deliberately small. The general "commands emit effects" system
 //! (keymap design §8) will subsume it; until then it keeps the server free of
 //! any knowledge of *which* Lua command set a status.
 
+use iota_core::buffer::BufferId;
 use iota_core::view::ViewId;
 use mlua::Lua;
 use parking_lot::Mutex;
 
+use crate::buffer::BufferHandle;
 use crate::view::ViewHandle;
 
 /// A user-facing or session effect a command asked the editor to perform.
@@ -30,6 +38,11 @@ pub enum UiEffect {
     Status(String),
     /// Transient message-area text (e.g. an error).
     Message(String),
+    /// Status text for every session showing `buffer` (WS-18), from any
+    /// segment — including one with no owner.
+    BufferStatus { buffer: BufferId, text: String },
+    /// Message-area text for every session showing `buffer` (WS-18).
+    BufferMessage { buffer: BufferId, text: String },
     /// This client asked to leave (P4-19): the server sends it `Shutdown` and
     /// removes its session; other clients keep editing.
     Quit,
@@ -103,11 +116,21 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
 
     iota.set(
         "status",
-        lua.create_function(|lua, text: String| push(lua, UiEffect::Status(text)))?,
+        lua.create_function(|lua, (text, opts): (String, Option<mlua::Table>)| {
+            match addressed_buffer(opts)? {
+                Some(buffer) => push(lua, UiEffect::BufferStatus { buffer, text }),
+                None => push(lua, UiEffect::Status(text)),
+            }
+        })?,
     )?;
     iota.set(
         "message",
-        lua.create_function(|lua, text: String| push(lua, UiEffect::Message(text)))?,
+        lua.create_function(|lua, (text, opts): (String, Option<mlua::Table>)| {
+            match addressed_buffer(opts)? {
+                Some(buffer) => push(lua, UiEffect::BufferMessage { buffer, text }),
+                None => push(lua, UiEffect::Message(text)),
+            }
+        })?,
     )?;
     // The primitives are `__`-prefixed because `iota.quit`/`iota.shutdown` are
     // Lua wrappers (`command.lua`) that run `before-quit` before pushing them.
@@ -195,6 +218,17 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
+/// The buffer `opts.buffer` addresses, if any. A value that is not a buffer
+/// handle raises: it is a programmer error, not an environmental failure
+/// (DESIGN §9).
+fn addressed_buffer(opts: Option<mlua::Table>) -> mlua::Result<Option<BufferId>> {
+    let Some(opts) = opts else {
+        return Ok(None);
+    };
+    let buffer = opts.get::<Option<mlua::UserDataRef<BufferHandle>>>("buffer")?;
+    Ok(buffer.map(|buffer| buffer.id()))
+}
+
 fn push(lua: &Lua, effect: UiEffect) -> mlua::Result<()> {
     let effects = lua
         .app_data_ref::<UiEffects>()
@@ -206,6 +240,8 @@ fn push(lua: &Lua, effect: UiEffect) -> mlua::Result<()> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use iota_core::editor::Editor;
+
     use super::*;
 
     fn lua_with_iota() -> Lua {
@@ -233,5 +269,61 @@ mod tests {
         );
         // Draining is destructive.
         assert!(effects.drain().is_empty());
+    }
+
+    #[test]
+    fn a_buffer_address_queues_the_buffer_effects() {
+        let lua = lua_with_iota();
+        let id = Editor::new().create_buffer_from_text("");
+        lua.globals()
+            .set("b", lua.create_userdata(BufferHandle::new(id)).unwrap())
+            .unwrap();
+        lua.load(
+            r#"
+            iota.status("s", { buffer = b })
+            iota.message("m", { buffer = b })
+            iota.status("plain", {})
+            iota.message("plain", nil)
+        "#,
+        )
+        .exec()
+        .unwrap();
+
+        let effects = lua.app_data_ref::<UiEffects>().unwrap();
+        assert_eq!(
+            effects.drain(),
+            vec![
+                UiEffect::BufferStatus {
+                    buffer: id,
+                    text: "s".to_owned()
+                },
+                UiEffect::BufferMessage {
+                    buffer: id,
+                    text: "m".to_owned()
+                },
+                UiEffect::Status("plain".to_owned()),
+                UiEffect::Message("plain".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_buffer_address_that_is_not_a_handle_raises() {
+        let lua = lua_with_iota();
+        assert!(
+            lua.load(r#"iota.status("s", { buffer = 3 })"#)
+                .exec()
+                .is_err()
+        );
+        assert!(
+            lua.load(r#"iota.message("m", { buffer = "b" })"#)
+                .exec()
+                .is_err()
+        );
+        assert!(
+            lua.load(r#"iota.message("m", "b")"#).exec().is_err(),
+            "opts must be a table"
+        );
+        assert!(lua.app_data_ref::<UiEffects>().unwrap().drain().is_empty());
     }
 }

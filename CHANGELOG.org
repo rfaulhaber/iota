@@ -220,6 +220,16 @@ runs one scenario set under vim, emacs and cua.
   earlier reopens it where it was left, while a jump into it keeps
   its target.
   A view's first render scrolls a caret placed off-screen into view.
+- Files changed by another program are noticed
+  (=docs/workspaces_sessions.org= PS-4): iota watches the directories
+  of open files — through symlinks, and again after a directory is
+  removed and made again (a branch switch). A buffer without unsaved
+  changes reloads in place with
+  every window's carets kept (=file.autoread=, default on; off, it only
+  says so); one with unsaved changes keeps its text and says so, and
+  saving it then asks before overwriting; a removed file is reported,
+  and saving recreates it. Every client showing the buffer sees the
+  report. Your own saves never announce themselves.
 
 ** Protocol
 - Wire 1.x → 2.0 (GC-P), breaking: the GU-1 =Style= widening
@@ -421,6 +431,13 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
   TU-2); on ASCII and precomposed text nothing changes. Pass
   =unit = "char"= — a second argument to the buffer pair, an =opts= table
   to the view methods — for the scalar step.
+- The =reload= command asks "discard unsaved changes to <name>? (y/n)"
+  before replacing a modified buffer, and keeps every window's carets
+  where it discarded silently and put the caret at the start of the
+  buffer; =reload!= replaces without asking, and vim's =:e!= now runs
+  it. A =reload= of a buffer whose own file is gone reports "<path> no
+  longer exists" and leaves the buffer as it was, where it emptied it
+  (=docs/workspaces_sessions.org= WS-17).
 
 ** Changed (Lua surface — additive, nothing breaks)
 - =iota.paths.config= / =iota.paths.state= (directories or =nil=) and
@@ -442,6 +459,13 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
   workspace-scope =set= naming none writes the default workspace (the
   old flat layer's meaning); the =setting-changed= payload carries
   =workspace=; =iota.buffer.is_transient(buffer)=.
+- =iota.status(text, opts)= / =iota.message(text, opts)=: with
+  =opts.buffer= the text goes to every client showing that buffer,
+  from any segment. The =file-changed= hook ={ buffer, path, kind =
+  "modified" | "removed" }=; =buffer:disk_state()= (="in_sync"=,
+  ="changed"=, ="removed"=); =iota.buffer.reload(ctx, buf, opts)=
+  (=force=, =path=, =guard=); =buffer:apply_load(token, { must_exist
+  })=; the =file.autoread= setting.
 - =buffer:next_boundary(offset, unit?)= / =prev_boundary(offset, unit?)=
   and =view:move(direction, opts?)=, =view:delete_backward(opts?)=,
   =view:delete_forward(opts?)= take a unit — ="grapheme"= (the default)

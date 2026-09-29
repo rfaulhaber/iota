@@ -139,6 +139,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // policy above, the history rings (CORE_HISTORY) and the state codec
     // (CORE_SERIALIZE).
     lua.load(CORE_SESSION).exec()?;
+    // The external-change policy (docs/workspaces_sessions.org WS-17): the
+    // default `file-changed` handler and the `reload` family, over the
+    // window module's `iota.buffer.reload` and the settings registry above.
+    lua.load(CORE_RECOVERY).exec()?;
     // Explainable keys and the registry browsers (docs/keybinding_packages.org
     // §3): over the results session (CORE_PROJECT), the settings registry and
     // the command registry, all loaded above.
@@ -1112,6 +1116,7 @@ const CORE_WINDOW: &str = include_str!("../../runtime/core/window.lua");
 const CORE_PROJECT: &str = include_str!("../../runtime/core/project.lua");
 const CORE_WORKSPACE: &str = include_str!("../../runtime/core/workspace.lua");
 const CORE_SESSION: &str = include_str!("../../runtime/core/session.lua");
+const CORE_RECOVERY: &str = include_str!("../../runtime/core/recovery.lua");
 const CORE_INTROSPECT: &str = include_str!("../../runtime/core/introspect.lua");
 const CORE_SYNTAX: &str = include_str!("../../runtime/core/syntax.lua");
 const CORE_COMPLETION: &str = include_str!("../../runtime/core/completion.lua");

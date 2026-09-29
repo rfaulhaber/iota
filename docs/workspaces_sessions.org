@@ -426,27 +426,44 @@ register persistence (WS-10), a quit guard for modified buffers
 ** External change
 - WS-16 :: *The watcher is a =notify= subsystem on the AL1-1 pattern,
   watching the parent directories of open files.* =crates/iota-lua/
-  watch.rs=: =install(lua, scheduler)=, =set_waker=, =drain=, the same
-  shape as =lsp=. A =RecommendedWatcher= runs on its own OS thread (the
-  accept-thread precedent); each open pathed buffer holds a refcount
-  on a non-recursive watch of its parent directory, taken by
-  =apply_load=, re-pointed by =set_file_path= on a path change,
-  released by buffer close. Events are coalesced per path under a =parking_lot= mutex;
-  the first event arms one =scheduler.spawn(sleep(150 ms))= job (the
-  L-4 debounce template) that stats every coalesced path off the main
-  thread and rings the doorbell. =drain= on the main thread compares
+  watch.rs=: =install=, =set_waker=, =note_paths=, =drain=, the same
+  shape as =lsp=. One OS thread owns the =RecommendedWatcher= (the
+  accept-thread precedent), started with the first file that needs a
+  watch; the main thread only ever sends it commands, since =notify='s
+  =watch()= is a blocking round trip to its own event loop. Each open
+  pathed buffer holds a refcount on its file name in a non-recursive
+  watch of its parent directory. =note_paths= runs in every segment's
+  tail beside =lsp::note_edits= and reconciles the tracked set with
+  the buffers' paths — one string compare per buffer in the steady
+  state — so a load, a save-as, a =reload <path>=, an LSP rename and a
+  close all re-point or release the watch without a call at each site.
+  A buffer that recorded a disk identity gets one look at its file
+  once its watch is in place, which covers a change landing between
+  the load and the watch. The owner thread coalesces events per file
+  and stats them once per 150 ms debounce (a =select!= deadline, not a
+  sleep), then rings the doorbell. =drain= on the main thread compares
   each ={ path, identity }= with the buffer's =disk_identity=: equal
   is dropped (our own save, or a touch); a path with our write in
-  flight is re-armed — and so is one whose staged write has landed
-  but whose =commit_save= has not yet run, by comparing against the
-  entry's =landed= identity too, since =finish_write= clears the
-  marker before the resumed segment records it; a mismatch or a
-  missing file fires the =file-changed= hook ={ buffer, path, kind =
-  "modified" | "removed" }= once per identity. The identity itself
-  stays engine-side (F1-1 holds: Lua never sees it). Events are
-  matched by watched directory and file name, not the full event
-  path, since a backend may report a canonical path for a watched
-  alias. =workspace/didChangeWatchedFiles= stays deferred (L-12): the
+  flight is re-armed — and a staged write that has landed but whose
+  =commit_save= has not yet run is judged by its =landed= identity
+  too, since =finish_write= clears the marker before the resumed
+  segment records it (at most twenty re-arms, so a write never
+  committed cannot defer the path for good); a mismatch or a missing
+  file fires the =file-changed= hook ={ buffer, path, kind =
+  "modified" | "removed" }= once per identity against the buffer's
+  current belief (an announcement stops counting once a save or a
+  reload moves the belief). The identity itself stays engine-side
+  (F1-1 holds: Lua never sees it). Watches and routes are keyed by
+  the directory's filesystem spelling and the file name, each route
+  naming the lexical paths it reports for, never the full event path:
+  inotify hands two spellings of one directory a single watch
+  descriptor that =notify= files under the last, and a backend reports
+  under the spelling it watched. A symlinked file is routed at its
+  target's directory too. Each file is re-resolved at every look, and
+  a file whose directory is missing or whose watch was refused is
+  retried every second — a watch dies with its directory's inode, so
+  a directory removed and made again (a branch switch) is watched
+  afresh. =workspace/didChangeWatchedFiles= stays deferred (L-12): the
   watcher covers open files, not trees.
 
   /Rationale:/ Directory watches, because atomic-rename writers
@@ -458,9 +475,13 @@ register persistence (WS-10), a quit guard for modified buffers
   successful =commit_save= records the landed identity before the
   watcher's debounce expires, and the in-flight check covers the
   window where it has not. A plain thread is allowed where a thread
-  sleep is not (=clippy.toml=); cancellation is a stop flag plus
-  dropping the watcher, since a blocking OS thread has no await point
-  to observe a token at.
+  sleep is not (=clippy.toml=); cancellation is the command channel
+  closing when the Lua state drops, which ends the thread and drops
+  the watcher, since a blocking OS thread has no await point to
+  observe a token at. A per-segment sweep rather than calls at each
+  path-setting site because those sites are many (load, save-as, the
+  LSP's renames, project search) and a missed one is a silent stale
+  watch; the sweep catches every one by construction.
 
 - WS-17 :: *Policy: a clean buffer reloads in place with its carets
   kept; a dirty buffer is flagged and the save prompt handles the
@@ -468,13 +489,20 @@ register persistence (WS-10), a quit guard for modified buffers
   registers the default =file-changed= handler: with =file.autoread=
   (default =true=) a clean buffer reloads through =iota.buffer.reload=
   — spawned with =iota.command.spawn=, since the hook runs outside
-  any coroutine and the reload parks; every view of the buffer
-  (=buffer:views()=, a new binding over =Editor::views_of=, which
-  reaches views no window tree lists) has its cursors snapshotted
-  along with the position store's marks, then =apply_load=,
-  =buffer:sync()=, offsets clamped and snapped to a boundary and
-  restored, =buffer-open= re-fired so the LSP re-syncs and modes
-  re-detect — and reports "reloaded <name> (changed on disk)". A
+  any coroutine and the reload parks. When the read resumes, a buffer
+  modified meanwhile is left alone (the user typed during the read);
+  otherwise every view of the buffer (=buffer:views()=, a new binding
+  over =Editor::views_of=, which reaches views no window tree lists)
+  has its cursors snapshotted then — so carets moved during the read
+  are the ones kept — along with the position store's held set, then
+  =apply_load= (refusing, not emptying the buffer, when its own file
+  has gone), =buffer:sync()=, offsets clamped and snapped to a
+  boundary and restored, =buffer-open= re-fired so the LSP re-syncs
+  and modes re-detect — and reports "reloaded <name> (changed on
+  disk)". Each change bumps the buffer's generation and spawns its
+  own reload, and only the newest applies, so two reads finishing out
+  of order cannot land the older text, and a reload a C-g swept
+  leaves nothing behind to block the next. A
   modified buffer keeps its text; =buffer:disk_state()= becomes
   ="changed"= and the message names =reload=; the F1-5 prompt at save
   time is the conflict UI. ="removed"= is a message and a flag;
@@ -716,25 +744,31 @@ waits for the write either way.
 
 * 5. External change
 ** 5.1 Rust
-=crates/iota-lua/watch.rs=: =install(lua, scheduler)=, =set_waker=,
-=watch(lua, path)= / =unwatch(lua, path)= (refcounted per parent
-directory), =drain(lua) -> Vec<BufferId>=. =Buffer= gains
-=disk_state() -> DiskState { InSync, Changed, Removed }= and
-=set_disk_state=, beside =disk_identity= (the same class of metadata,
-F1-1). =notify= joins the workspace dependencies at the version
-current in September 2026. =UiEffect::BufferStatus= /
-=BufferMessage= and their routing (WS-18).
+=crates/iota-lua/watch.rs=: =install(lua)= (and
+=install_with_debounce= for tests), =set_waker=, =note_paths(lua)=
+(the per-segment reconcile), =drain(lua) -> Vec<BufferId>=.
+=Buffer= gains =disk_state() -> DiskState { InSync, Changed, Removed
+}= and =set_disk_state=, beside =disk_identity= (the same class of
+metadata, F1-1); recording a new identity or binding another path
+resets it to =InSync=. =io_effects::pending_write= reports a staged
+write to a path as in flight or landed. =notify= 8.2 joins the
+workspace dependencies. =UiEffect::BufferStatus= / =BufferMessage=
+and their routing (WS-18).
 
 ** 5.2 Lua surface
 #+begin_src lua
 iota.hook: "file-changed" { buffer, path, kind = "modified" | "removed" }
-iota.buffer.reload(ctx, buf, opts?)      -- [yields]; carets kept; opts.force
+iota.buffer.reload(ctx, buf, opts?)      -- [yields]; carets kept; ctx may be nil
+                                         -- opts: force, path, guard (checked after the read)
 buffer:disk_state()                      -- "in_sync" | "changed" | "removed"
+buf:apply_load(token, { must_exist })    -- refuse, don't empty, when the file is gone
+iota.io.__discard(token)                 -- drop a staged read without applying it
 iota.status(text, { buffer = buf })      -- to every session showing buf
 iota.message(text, { buffer = buf })
 #+end_src
 Settings: =file.autoread= (boolean, default =true=). Commands:
-=reload [path]= now prompts on a modified buffer; =reload!= does not.
+=reload [path]= now prompts on a modified buffer; =reload!= does not;
+vim's =:e!= runs =reload!=.
 
 * 6. Crash recovery
 ** 6.1 Rust
@@ -781,6 +815,16 @@ Setting: =lsp.confirm_edits=.
   buffer.
 - *Network filesystems*: =notify= may deliver nothing; F1's save-time
   check remains the backstop, and =reload= is manual.
+- *A symlinked file*: watched in its own directory and its target's,
+  re-resolved at each look so a retargeted link is followed. A link
+  whose target's directory does not exist yet is not retried; a
+  re-pointed /directory/ symlink is seen only when the link's parent
+  is watched for another file. Two bind-mount spellings of one
+  directory still share one inotify watch.
+- *A buffer bound to a path it never read* (an LSP rename, a
+  =set_file_path=): no first look when its watch is taken, since it
+  recorded no identity and any file there would read as a change; the
+  first event there does read as one.
 - *Windows*: =FileIdentity= has no inode there (mtime and length);
   parent-directory watches work; rename semantics match AL2-8's.
 - *=C-g= during restore*: the gather stops; nothing is applied; the
@@ -853,7 +897,8 @@ Smoke: debug client — open two files, split, quit; restart; the split
 and carets are back (assert through =:cmd= status lines, since the
 debug client prints no layout).
 
-** TODO PS-4 — watcher and reload policy
+** DONE PS-4 — watcher and reload policy
+CLOSED: [2026-09-29 Tue]
 WS-16..WS-18: =notify=, =watch.rs=, =disk_state=, the hook, the
 policy module (the reload spawned), =iota.buffer.reload= over
 =buffer:views()= and the position store, the =reload= prompt, the
@@ -1150,3 +1195,89 @@ view, not the view's first render anywhere, so a mirror attaching
 after the owner wheel-scrolled the caret off-screen snaps the owner's
 viewport back — a mirror-only edge, left for a server-side
 "rendered once" set if it bites.
+
+*PS-4 (2026-09-29).* Built as §2 reads after the amendments, in two
+halves that met at a fixed interface (the hook payload,
+=disk_state=, the buffer-addressed effects, =must_exist=,
+=__discard=, the user-visible strings). Rust: =crates/iota-lua/
+watch.rs= — the owner thread started with the first watched file,
+its table routing (filesystem-spelled directory, name) to lexical
+paths, events coalesced into a set and stat'ed at a 150 ms
+=select!= deadline, a one-second retry tick for files without a live
+watch, and on the main thread =note_paths= (the per-segment
+reconcile, with the first look for a buffer that recorded an
+identity) and =drain=, whose decision is a pure =judge= over the
+pending write, the observed and believed identities, the
+announcement and the re-arm count (twenty); =DiskState= in core,
+reset whenever an identity is recorded or another path bound;
+=io_effects::pending_write= and =iota.io.__discard=; =buffer:
+disk_state()=, =apply_load(token, { must_exist })=;
+=UiEffect::BufferStatus=/=BufferMessage= routed by =notify_showing=;
+the wake handler's =watch::drain= followed by an ownerless tail and
+an observer broadcast. Lua: =runtime/core/recovery.lua= (the setting,
+the =recovery.autoread= handler, generation-ordered reloads);
+=iota.buffer.reload= in =window.lua=, over =place_rows=/=hold_rows=
+factored out of the cursor helpers; =reload=/=reload!= in base and
+=:e!= → =reload!= in vim. Deviations from the draft, each now in
+§2: a sweep instead of =watch=/=unwatch= calls at every path-setting
+site; a thread deadline instead of a scheduler sleep; routes keyed by
+the filesystem's spelling, re-resolved at each look, with a retry
+tick; the first look on watch start; the once-per-identity rule keyed
+on the belief too; racing reloads resolved by generation instead of
+one-at-a-time with a rerun flag, since a C-g sweep drops a parked
+reload without its tail and an in-flight flag would then block the
+buffer for good; the snapshot taken after the read. The C-g sweep
+now records what an evicted landed write wrote on its buffer, as
+=commit_save= would have, leaving =modified= set. Sixty-two tests:
+twenty watcher (the decision table, the routing table and its keys,
+the lazy thread, a change before the watch, a rebound buffer left
+alone, a write fired once with the flag set, two rename replacements,
+removal and return, a removal after a save announced again, a
+directory removed and made again, one replaced within a debounce, a
+directory that appears later, two spellings of one directory, a
+symlinked file and a retargeted link, our own save, and our own save
+judged between its landing and its commit, the in-flight and landed
+re-arm rule, the path reconcile), twenty-one policy (a clean reload
+with the report addressed and =buffer-open= re-fired, every view's
+cursors kept, clamp, snap, one undo node, a modified buffer, removal,
+=file.autoread= off at both scopes, typing during the read, racing
+reloads, a swept reload, a close during the read, an unreadable
+file, the held position, the prompt answered =n=, =y= and dismissed,
+no prompt when nothing is lost, a pathless buffer, =reload <path>=
+adopting a new file, a deleted own file under two spellings), seven
+io staging, three core, three buffer bindings, two effects, six
+server (routing to the sessions showing a buffer and no other, an
+ownerless handler's report, the default policy end to end in two
+clients, a client's save never announcing itself, a handler's own
+edit rendering everywhere, a detach report to the departing client's
+buffer); workspace green, clippy clean under =-D warnings=. Live
+smoke through the debug client: a caret moved, the file replaced by
+a temp-and-rename behind it — the new text with the caret in place
+and "reloaded … (changed on disk)"; typing, another outside write —
+the text kept and the unsaved-changes message; =reload= on the
+modified buffer asked, =n= cancelled, =y= reloaded with the caret
+kept; a removal reported.
+
+*Verification (2026-09-29).* One opus pass over the slice with probe
+tests against the real inotify backend. Held: blocking and teardown
+of the watcher thread, the per-segment reconcile's steady-state cost,
+the reload's caret keeping and dirty refusal. Refuted, each now fixed
+with a test that fails without the fix: a =client-detach= handler
+reporting to a buffer the departing client showed recursed through
+=remove_session= until the stack overflowed (a re-entry guard); a
+directory removed and made again, or one missing when its watch was
+first asked for, was never watched again; two spellings of one
+directory shared an inotify watch descriptor and lost one buffer's
+events; a symlinked file's target was never watched (the three by the
+canonical routing and the retry tick); an announcement made before a
+save suppressed the next removal; =reload <own path>= of a deleted
+file emptied the buffer; a C-g between a save's landing and its
+commit made the watcher report the editor's own write. Three tests
+could not fail as written — two own-save tests passed with the
+self-trigger guard deleted, since the commit always beat the stat,
+and a map-order-dependent staging test — and one change had no test
+(the post-drain broadcast); each now has one that can. Recorded, not
+fixed: a symlink whose target's directory does not exist yet is not
+retried, a re-pointed directory symlink is seen only through another
+watch in its parent, and bind-mount spellings still share a watch
+(§8).

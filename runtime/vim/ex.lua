@@ -350,7 +350,7 @@ iota.command.define("w!", function(ctx)
 end, { desc = "Save the buffer, overwriting a file that changed on disk" })
 iota.command.define("noh", function(ctx) iota.command.run(ctx, "search-clear", {}) end, { desc = "Clear the search highlight" })
 -- Buffers (item 79): the neutral switcher under vim's spellings.
-iota.command.define("e!", function(ctx) iota.command.run(ctx, "reload", ctx.args) end, { desc = "Reload the file, discarding changes" })
+iota.command.define("e!", function(ctx) iota.command.run(ctx, "reload!", ctx.args) end, { desc = "Reload the file, discarding changes" })
 iota.command.define("b", function(ctx) iota.command.run(ctx, "buffer", ctx.args) end, { desc = "Show a buffer: b <n|name>" })
 iota.command.define("bn", function(ctx) iota.command.run(ctx, "buffer-next", {}) end, { desc = "Show the next buffer" })
 iota.command.define("bp", function(ctx) iota.command.run(ctx, "buffer-prev", {}) end, { desc = "Show the previous buffer" })

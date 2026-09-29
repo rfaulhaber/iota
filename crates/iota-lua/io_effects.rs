@@ -89,6 +89,18 @@ enum Staged {
     PendingRemove { path: Utf8PathBuf },
 }
 
+/// What the staging map knows of a write to a path, for the file watcher to
+/// tell the editor's own save from an outside change (WS-16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingWrite {
+    /// The write has not finished; whatever is on disk may be mid-replace.
+    InFlight,
+    /// The write landed this file but `commit_save` has not run yet. The
+    /// in-flight marker is already clear, and the buffer does not know the
+    /// identity until the resumed segment records it.
+    Landed(FileIdentity),
+}
+
 /// The most `iota.fs.read` will hand Lua. The primitive exists for the
 /// editor's own state files, kilobytes each; a larger read is an error, not a
 /// truncation, so a misuse surfaces instead of silently losing a tail.
@@ -232,6 +244,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(Value::Table(list))
         })?,
     )?;
+    // `iota.io.__discard(token)`: drop a staged read the caller decided not to
+    // apply (a reload that found its buffer closed or edited meanwhile).
+    io.set(
+        "__discard",
+        lua.create_function(|lua, token: u64| {
+            discard(lua, token);
+            Ok(())
+        })?,
+    )?;
     // The `iota.fs.*` privates (WS-15): whole-file text read, atomic write
     // and removal for the editor's own state files, staged like every other
     // io effect so the same spawn arm, sweep and shutdown drain cover them.
@@ -277,6 +298,35 @@ pub(crate) fn handle(lua: &Lua) -> mlua::Result<IoStaging> {
         Some(staging) => Ok((*staging).clone()),
         None => Err(not_installed()),
     }
+}
+
+/// The state of a staged write to `path`, if any. `path` is compared as
+/// stored — the spelling [`stage_write`] was given, which is the buffer's own
+/// `file_path()`. A write still running outranks a landed one, since it may
+/// yet replace the file again.
+pub(crate) fn pending_write(lua: &Lua, path: &Utf8Path) -> Option<PendingWrite> {
+    let staging = lua.app_data_ref::<IoStaging>()?;
+    let inner = staging.inner.lock();
+    let mut landed = None;
+    for staged in inner.entries.values() {
+        match staged {
+            Staged::Write {
+                path: staged_path,
+                landed: Some(identity),
+                ..
+            } if staged_path == path => landed = Some(*identity),
+            Staged::Write {
+                path: staged_path, ..
+            }
+            | Staged::Put {
+                path: staged_path, ..
+            } if staged_path == path && inner.writes_in_flight.contains(path) => {
+                return Some(PendingWrite::InFlight);
+            }
+            _ => {}
+        }
+    }
+    landed.map(PendingWrite::Landed)
 }
 
 /// Register a save: record the staged `content`, the buffer `version` at
@@ -505,6 +555,31 @@ pub(crate) fn consume_loaded(lua: &Lua, token: u64) -> Option<LoadedFile> {
             None
         }
         None => None,
+    }
+}
+
+/// Drop a read-side entry (a read, listing or text read, pending or
+/// completed) that its owner decided not to apply. Writes, puts and removals
+/// are never dropped here: their jobs and commits own them. A token with no
+/// entry, or a job still running, is fine — the job's stash finds no
+/// placeholder and discards its result.
+pub(crate) fn discard(lua: &Lua, token: u64) {
+    let Some(staging) = lua.app_data_ref::<IoStaging>() else {
+        return;
+    };
+    let mut inner = staging.inner.lock();
+    if matches!(
+        inner.entries.get(&token),
+        Some(
+            Staged::PendingRead { .. }
+                | Staged::Loaded(_)
+                | Staged::PendingList { .. }
+                | Staged::Listed(_)
+                | Staged::PendingText { .. }
+                | Staged::Text(_)
+        )
+    ) {
+        inner.entries.remove(&token);
     }
 }
 
@@ -772,10 +847,17 @@ pub fn drain_writes(lua: &Lua, timeout: Duration) -> bool {
 /// never spawned — its payload still here, because the yield after staging
 /// never reached the dispatcher — has no job to clear its marker, so the
 /// sweep frees the path itself.
+///
+/// An evicted write that landed still wrote the file, so its identity is
+/// recorded on the buffer as `commit_save` would have (F1-1); only the
+/// `modified` flag, which the cancelled command never got to clear, stays.
+/// Otherwise the watcher would take the editor's own write for another
+/// program's (WS-16).
 pub fn clear(lua: &Lua) {
     let Some(staging) = lua.app_data_ref::<IoStaging>() else {
         return;
     };
+    let mut landed_orphans = Vec::new();
     let drained = {
         let mut inner = staging.inner.lock();
         let Inner {
@@ -801,6 +883,21 @@ pub fn clear(lua: &Lua) {
                     false
                 }
             }
+            Staged::Write {
+                buffer,
+                path,
+                version,
+                landed: Some(identity),
+                ..
+            } => {
+                landed_orphans.push(StagedWrite {
+                    buffer: *buffer,
+                    path: path.clone(),
+                    version: *version,
+                    identity: Some(*identity),
+                });
+                false
+            }
             _ => false,
         });
         for path in never_spawned {
@@ -810,6 +907,16 @@ pub fn clear(lua: &Lua) {
     };
     if drained {
         staging.drained.notify_all();
+    }
+    drop(staging);
+    if !landed_orphans.is_empty()
+        && let Some(mut editor) = lua.app_data_mut::<iota_core::editor::Editor>()
+    {
+        for write in &landed_orphans {
+            if let Some(buffer) = editor.buffer_mut(write.buffer) {
+                crate::view::record_landed(buffer, write);
+            }
+        }
     }
 }
 
@@ -1051,6 +1158,207 @@ mod tests {
             consume_write(&lua, token).is_none(),
             "landed-but-uncommitted write metadata must be evicted"
         );
+    }
+
+    /// The evicted write still landed: the buffer records what it wrote, so
+    /// the watcher does not take the file for another program's, while
+    /// `modified` — the cancelled commit's to clear — stays.
+    #[test]
+    fn clear_records_what_an_evicted_write_landed() {
+        let lua = lua_with_staging();
+        let mut editor = iota_core::editor::Editor::new();
+        let buffer = editor.create_buffer_from_text("text");
+        if let Some(buf) = editor.buffer_mut(buffer) {
+            buf.set_file_path(Some(Utf8PathBuf::from("/w")));
+            buf.set_modified(true);
+        }
+        lua.set_app_data(editor);
+        let token = stage_write(
+            &lua,
+            buffer,
+            Utf8PathBuf::from("/w"),
+            0,
+            PendingContent::Bytes(vec![1]),
+            Expected::Any,
+        )
+        .unwrap()
+        .unwrap();
+        let landed = some_identity();
+        finish_write(
+            &handle(&lua).unwrap(),
+            token,
+            Utf8Path::new("/w"),
+            Some(landed),
+        );
+
+        clear(&lua);
+
+        let editor = lua.app_data_ref::<iota_core::editor::Editor>().unwrap();
+        let buf = editor.buffer(buffer).unwrap();
+        assert_eq!(buf.disk_identity(), Some(landed));
+        assert!(buf.is_modified());
+    }
+
+    fn stage_bytes_write(lua: &Lua, path: &str) -> u64 {
+        stage_write(
+            lua,
+            BufferId::default(),
+            Utf8PathBuf::from(path),
+            0,
+            PendingContent::Bytes(vec![1]),
+            Expected::Any,
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn pending_write_reports_in_flight_landed_and_nothing() {
+        let lua = lua_with_staging();
+        let staging = handle(&lua).unwrap();
+        assert_eq!(pending_write(&lua, Utf8Path::new("/w")), None);
+
+        let token = stage_bytes_write(&lua, "/w");
+        assert_eq!(
+            pending_write(&lua, Utf8Path::new("/w")),
+            Some(PendingWrite::InFlight)
+        );
+        assert_eq!(
+            pending_write(&lua, Utf8Path::new("/other")),
+            None,
+            "only the staged path is reported"
+        );
+
+        // The marker clears when the write lands, but the entry stays for the
+        // commit: the identity is all the watcher has to go on until then.
+        let landed = some_identity();
+        finish_write(&staging, token, Utf8Path::new("/w"), Some(landed));
+        assert_eq!(
+            pending_write(&lua, Utf8Path::new("/w")),
+            Some(PendingWrite::Landed(landed))
+        );
+
+        consume_write(&lua, token).unwrap();
+        assert_eq!(pending_write(&lua, Utf8Path::new("/w")), None);
+    }
+
+    #[test]
+    fn a_failed_write_leaves_nothing_pending() {
+        let lua = lua_with_staging();
+        let token = stage_bytes_write(&lua, "/w");
+
+        finish_write(&handle(&lua).unwrap(), token, Utf8Path::new("/w"), None);
+
+        assert_eq!(pending_write(&lua, Utf8Path::new("/w")), None);
+    }
+
+    #[test]
+    fn pending_write_sees_a_put_in_flight() {
+        let lua = lua_with_staging();
+        let token = stage_put(&lua, Utf8PathBuf::from("/p"), vec![1])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pending_write(&lua, Utf8Path::new("/p")),
+            Some(PendingWrite::InFlight)
+        );
+
+        finish_put(&handle(&lua).unwrap(), token, Utf8Path::new("/p"));
+
+        assert_eq!(pending_write(&lua, Utf8Path::new("/p")), None);
+    }
+
+    #[test]
+    fn a_running_write_outranks_an_earlier_landed_one() {
+        // A save that landed but has not committed, then a second save to the
+        // same path: the newer write may still replace the file. The entries
+        // sit in a map whose order each instance seeds at random, so the
+        // scenario repeats over fresh maps until both orders have come up.
+        for _ in 0..32 {
+            let lua = lua_with_staging();
+            let first = stage_bytes_write(&lua, "/w");
+            finish_write(
+                &handle(&lua).unwrap(),
+                first,
+                Utf8Path::new("/w"),
+                Some(some_identity()),
+            );
+            stage_bytes_write(&lua, "/w");
+
+            assert_eq!(
+                pending_write(&lua, Utf8Path::new("/w")),
+                Some(PendingWrite::InFlight)
+            );
+        }
+    }
+
+    #[test]
+    fn discard_drops_a_loaded_entry_and_ignores_a_write() {
+        let lua = Lua::new();
+        lua.globals()
+            .set("iota", lua.create_table().unwrap())
+            .unwrap();
+        install(&lua).unwrap();
+
+        let read = stage_read(&lua, Utf8PathBuf::from("/r")).unwrap();
+        stash_loaded(
+            &handle(&lua).unwrap(),
+            read,
+            LoadedFile {
+                path: Utf8PathBuf::from("/r"),
+                text: "x".to_owned(),
+                encoding: Encoding::Utf8,
+                lossy: false,
+                identity: None,
+                new_file: false,
+            },
+        );
+        let write = stage_bytes_write(&lua, "/w");
+        let put = stage_put(&lua, Utf8PathBuf::from("/p"), vec![1])
+            .unwrap()
+            .unwrap();
+        let remove = stage_remove(&lua, Utf8PathBuf::from("/x"))
+            .unwrap()
+            .unwrap();
+
+        for token in [read, write, put, remove] {
+            lua.load(format!("iota.io.__discard({token})"))
+                .exec()
+                .unwrap();
+        }
+
+        assert!(
+            consume_loaded(&lua, read).is_none(),
+            "a staged read is dropped"
+        );
+        assert!(
+            consume_write(&lua, write).is_some(),
+            "a write is not the discarder's to drop"
+        );
+        assert!(matches!(begin_job(&lua, put), IoJobStart::Put { .. }));
+        assert!(matches!(begin_job(&lua, remove), IoJobStart::Remove { .. }));
+    }
+
+    #[test]
+    fn a_discarded_pending_read_drops_its_late_result() {
+        let lua = lua_with_staging();
+        let token = stage_read(&lua, Utf8PathBuf::from("/r")).unwrap();
+
+        discard(&lua, token);
+        stash_loaded(
+            &handle(&lua).unwrap(),
+            token,
+            LoadedFile {
+                path: Utf8PathBuf::from("/r"),
+                text: "late".to_owned(),
+                encoding: Encoding::Utf8,
+                lossy: false,
+                identity: None,
+                new_file: false,
+            },
+        );
+
+        assert!(consume_loaded(&lua, token).is_none());
     }
 
     #[test]
