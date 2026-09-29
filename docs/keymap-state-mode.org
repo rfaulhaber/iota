@@ -671,6 +671,9 @@ paradigm-neutral and lives in =runtime/core= (like the neutral =insert= state):
   =ctx.args=, calls =iota.command.__defs[name]=; unknown name → =iota.message=
   an error, no raise). Returns to =normal= if that state exists, else the
   package's resting state (stored at entry).
+- What =run= does once it reaches a command that declares parameters — the
+  registry's front door, the multi-prompt reader in this same state, the
+  =iota.prompt= boundary — is =docs/commands.org= (MX-2, MX-3, MX-11).
 
 The *=:= binding is vim policy* (=runtime/vim=, in the =normal= state), as is
 the ex-command vocabulary. Emacs would bind =M-x= to the same

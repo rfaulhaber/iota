@@ -2074,6 +2074,20 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     buffer, the Phase 1 test un-ignored unchanged. Eleven Lua tests,
     six core, one marker walk; live smoke from a repository
     subdirectory.
+82. [ ] (opened 2026-09-29): *Interactive commands* — design opened as
+    =docs/commands.org= (decisions MX-1..MX-12, slices MXS-1..MXS-2),
+    a digression between PS-2 and PS-3 pulled forward from Phase 12's
+    "command discovery". Commands declare their parameters as data
+    (=params= on =define=; the body receives them as function
+    arguments; =ctx.args= unchanged); a front door in the registry
+    slot coerces what was given and reads the rest in the
+    =command-line= state — one entry, N prompts, per-type completion
+    and history, the continuation in the submitting keystroke's
+    segment so macros replay — and =iota.prompt= stays for
+    confirmations only. No Rust change, no wire change. MXS-1 is the
+    mechanism with eight commands converted; MXS-2 the migration of
+    every argument-shaped prompt (emacs =C-x C-w=, =C-x b=, =M-%=, LSP
+    rename and symbols, the settings browser) and the reconcile.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:

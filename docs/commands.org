@@ -1,0 +1,531 @@
+#+TITLE: Commands — the registry, parameters, and interactive invocation
+#+AUTHOR: iota
+#+STARTUP: overview
+
+#+begin_quote
+Drafted 2026-09-29 against =0eab685= (Phase 11 in progress, PS-2
+landed) as a digression between PS-2 and PS-3: the M-x question. What
+exists at that baseline: a flat command registry
+(=iota.command.define(name, fn, { desc })=, =runtime/core/command.lua=)
+whose bodies read positional strings off =ctx.args=; the neutral
+=command-line= state (=runtime/core/commandline.lua=, keymap-state-mode
+§9.7) that vim's =:= and the emacs package's =M-x= both enter, with
+history and =<tab>= completion of the first token through the
+completion framework's second site (completion.org CP-10); the
+=list-commands= browser whose =<cr>= runs a row with no arguments; and
+=iota.prompt=, the client-side modal line (P4-21), which seven commands
+call by hand when an argument is missing. So =M-x sav<tab><cr>= already
+works. What does not: no command declares what it takes, so
+=M-x replace-interactive= prints usage, =edit= prompts through a modal
+that cannot complete, =set-option= prints a different usage, and a
+keyboard macro cannot replay any of the modal answers.
+
+This document owns the command registry from here: how a command
+declares its parameters, how every caller — a key, the command line,
+a browser row, an alias, the Rust test driver — reaches the body, and
+how missing arguments are read. It expands =DESIGN.org= §9's naming of
+=iota.command= and extends keymap-state-mode §9.7's "Submit parses the
+line…" with what happens once =run= reaches a command that declares
+parameters. ~70%
+quality per the standing timebox; the as-built notes (§12) correct it.
+The two-domain rules (=DESIGN.org= §4), the completion framework's
+site model (completion.org CP-3, CP-6, CP-10) and the macro bound
+(keybinding_packages.org §7) are adopted, not re-litigated.
+#+end_quote
+
+* 1. Scope and shape
+The ask: an interactive way to call a defined command, in the sense
+Emacs's =M-x= gives — name it, and be asked for what it needs, with
+completion. Three gaps were on the table against the baseline; this
+document closes the first and names the other two as non-goals:
+
+- *A. Interactive arguments* (this document). Commands declare their
+  parameters; invoking one with arguments missing prompts for each,
+  completing by type.
+- *B. Richer discovery* — descriptions and current bindings beside the
+  candidates, a fuzzy palette. Phase 12's generic panel (F5,
+  =iota-project-plan.org=); the parameter data this document adds is
+  what such a palette would render.
+- *C. Arbitrary Lua* — an =M-:= style evaluate-an-expression line. Not
+  requested; nothing here precludes it.
+
+The shape, in one paragraph: a parameter list on the definition, as
+data; a front door stored where the body used to be, so every existing
+caller gains the behaviour without changing; and a reader that is the
+existing =command-line= state with N prompts per entry instead of one,
+whose continuation runs in the submitting keystroke's own segment. No
+Rust changes. No wire change.
+
+* 2. Decisions
+
+- MX-1 :: *Parameters are declared on the definition as data, and the
+  body receives them as function arguments after =ctx=.*
+  #+begin_src lua
+  iota.command.define("replace-interactive", function(ctx, pattern, replacement)
+    iota.search.replace_interactive(ctx, pattern, replacement)
+  end, {
+    desc = "Replace matches one at a time",
+    params = {
+      { "pattern",     prompt = "Replace: " },
+      { "replacement", prompt = "With: " },
+    },
+  })
+  #+end_src
+  =params= is an array; position /i/ of the array is argument /i/ of
+  the body. =ctx.args= is untouched: it still carries the raw strings
+  the caller passed, in order, plus any named keys (vim's =w!= passes
+  ={ force = true, [1] = path }= today; =s= passes ={ range, body }=),
+  so a body that reads =ctx.args= keeps working and a command with no
+  =params= is stored and called exactly as before. =iota.command.
+  describe(name)= returns ={ desc, params }=; =list-commands= renders
+  the signature from =params= (=edit <path>=, =save [path]=), and the
+  usage text now hand-written into descriptions
+  (="…: replace-interactive <pat> <rep>"=) goes.
+
+  /Rationale:/ Emacs's =(interactive SPEC)= is the precedent, but as a
+  table rather than a spec string: it is introspectable (the signature,
+  which-key and help in Phase 12, a palette) and it is data the Lua
+  layer interprets, which is the "Lua all the way down" shape. The name
+  =params= rather than =args= keeps "what the command declares" distinct
+  from "what the caller passed" (=ctx.args=). Positional function
+  arguments are the Lua-native way to say "this command is a function
+  with parameters"; a named table would be a second calling convention.
+
+- MX-2 :: *The registry owns the missing-argument policy: a command
+  with =params= is stored in =iota.command.__defs= as an interactive
+  front door, its body beside it in =iota.command.__bodies=.* Every
+  caller reaches =__defs[name]= with a =ctx= — the Rust trie for a
+  =run = "name"= binding, =feed_command=, =iota.command.run=, and
+  through =run= vim's ex aliases and the browsers — so all of them get
+  the front door without a change. The front door coerces the
+  positional strings on =ctx.args= against =params=; when every
+  required parameter is satisfied it calls the body at once, in the
+  caller's segment, exactly as a plain body runs today; otherwise it
+  hands the missing ones to the reader (MX-3). A command without
+  =params= is stored raw — the hot path of every bound movement command
+  gains no call.
+
+  /Rationale:/ Today each body owns its own policy and the three
+  policies disagree (=edit= prompts, =replace-interactive= prints
+  usage, =set-option= prints a different usage, =set-language= passes
+  =nil= through). The registry owning it is the same move the settings
+  registry made with typed =define= specs and one =coerce=. Interposing
+  in Lua at the =__defs= slot rather than in Rust's =command_def= keeps
+  the change in the policy layer and the Rust lookups unchanged; only
+  commands that declare parameters pay the extra call.
+
+- MX-3 :: *Missing arguments are read in the =command-line= state,
+  server-side, as one entry with N prompts — never through the
+  client-side modal.* The reader is the existing state grown a prompt
+  queue: entering it for a command shows the first missing parameter's
+  prompt; a non-final submit swaps the prompt without leaving the state;
+  the final submit leaves the state and calls the body inside the
+  submitting keystroke's coroutine — the same place today's M-x'd body
+  runs. =<esc>= and =C-g= cancel the whole invocation.
+
+  /Rationale:/ Four things follow only from reading server-side. (1)
+  Completion and history come from the state's existing =<tab>= and
+  =<up>=/=<down>= (MX-7, MX-8); the client modal has neither and the
+  protocol is frozen. (2) Semantic meaning stays on the server
+  (CLAUDE.md decision 8): every client shows the same prompt and the
+  same candidates. (3) A keyboard macro records the answers as keys and
+  replays them; a modal answer never enters the keymap. (4) The body
+  runs in the interactive domain with a synchronous continuation, and
+  there is no window between two prompts in which a key could land in
+  the resting state — this is why the reader is a continuation and not
+  a yield: the dispatcher's resumptions land on the next pump, and
+  =drain_injection= (=crates/iota-lua/keymap.rs=) feeds every replayed
+  macro key back-to-back with no pump between, so a yield-based read
+  would see a two-parameter macro submit its second answer into the
+  resting state. A yield-based =iota.read= remains a named non-goal
+  (§8) that this vocabulary can host later.
+
+- MX-4 :: *The invocation line's parse is unchanged; a prompted value
+  is the whole line.* =M-x replace-interactive foo bar= still splits on
+  whitespace (or through vim's ex grammar) into two raw arguments, and
+  nothing is prompted. =M-x replace-interactive= alone prompts twice,
+  and =Replace: foo bar= is the one value =foo bar=.
+
+  /Rationale:/ Tokenizing the invocation line is package policy
+  (keymap-state-mode §9.7) and vim's grammar owns it there. A prompt is
+  =read-string=: a pattern with a space is the common case, and the
+  line has no quoting syntax to invent.
+
+- MX-5 :: *Types validate only what a registry can decide.* =number=,
+  =choice=, =command= and =setting= reject text that is not one of
+  theirs; =path=, =buffer= and =string= accept any text and leave the
+  decision to the body. An empty answer is the parameter's =default=
+  when it has one (MX-6); with none, only =string= accepts it. Invalid
+  text — from a prompt or from the invocation line — re-prompts with
+  the message in the status line, the line cleared.
+
+  /Rationale:/ A new file and a new buffer are legitimate answers, and
+  Emacs's =f=/=F= and =b=/=B= pairs are two spellings of one parameter
+  that the body already disambiguates (=buffer= resolves a name or a
+  number and reports its own "no such buffer"). =replace-interactive=
+  with an empty replacement deletes matches, so the empty string is a
+  value for =string=; for every other type it is a mistake to say so
+  early. Re-prompting on a bad invocation-line value rather than
+  printing usage is the uniform rule: the caller cannot be told apart
+  from a key.
+
+- MX-6 :: *=optional= is a boolean or a predicate over the entry
+  context; =default= is a string or a function of the values read so
+  far; both synchronous, both called under =pcall=.* An optional
+  parameter that is missing is =nil= to the body and never prompted. A
+  default is shown in the prompt (=Switch to buffer (default *scratch*):
+  =) and taken on an empty submit — it is not pre-filled into the line.
+  A callback that raises cancels the invocation with its message.
+
+  /Rationale:/ =save= wants =path= only when the buffer has none —
+  today's hand-rolled rule, now a predicate; =set-option='s value wants
+  the current value of the name just read. Emacs's computed
+  =interactive= form covers both cases with arbitrary code; two narrow
+  hooks cover them without a second calling convention. Shown-not-
+  prefilled because the line is append/backspace only (§9.7's v1
+  editing), where a pre-filled path costs a backspace per character.
+
+- MX-7 :: *Completion inside a prompt runs through the existing
+  commandline engine site, with =ctx.param= marking the prompt.* The
+  engine knows two sites (=SessionSite::{Buffer, CommandLine}=,
+  =crates/iota-lua/completion.rs=), so the site name stays
+  ="commandline"=; the Lua ctx the reader hands =iota.completion.
+  __trigger_site= carries =param = { type, complete, sofar }=. The three
+  commandline sources (command, buffer, path) return =nil= when
+  =ctx.param= is set; one new =argument= source returns =nil= unless it
+  is, and serves the parameter's =complete= if given, else its type:
+  =buffer= → =iota.buffer.list()= names, =command= → =iota.command.
+  definitions()=, =setting= → =iota.settings.definitions()=, =choice= →
+  =choices=, =path= → the path source's own =complete= called with the
+  same ctx (it parks on =iota.io.list_dir= and already runs as a
+  spawned command in this site, CS-3), =string=/=number= → nothing. The
+  completion prefix is the line's trailing run after the last =/= for
+  =path=, the whole line otherwise.
+
+  /Rationale:/ A third engine site would need Rust for no engine-side
+  difference; a Lua flag is the smallest change and the existing
+  sources' "am I relevant" checks already inspect the ctx. Reusing the
+  path source rather than re-listing directories keeps one parker.
+
+- MX-8 :: *One history ring per parameter type, named by =history=
+  when a parameter wants its own.* The reader resets and walks
+  =iota.history.ring(param.history or param.type or "string")= on
+  =<up>=/=<down>= and pushes the accepted value on submit. The
+  invocation line keeps the =command= ring.
+
+  /Rationale:/ Emacs's =file-name-history= shared across every file
+  prompt is the useful behaviour and it is free with the named rings.
+
+- MX-9 :: *Cancel drops the whole invocation silently.* =<esc>=, =C-g=
+  and =<bs>= on an empty line (the state's existing rule) leave the
+  state, clear the status and call nothing; values already read are
+  discarded. A view closed mid-read (the =view-closed= hook) drops its
+  session and continuation the same way.
+
+  /Rationale:/ The command line cancels silently today and Emacs says
+  only "Quit"; a partial call is never right.
+
+- MX-10 :: *The body's context is the entry context, refreshed.* The
+  front door captures the =ctx= it was called with; the final submit
+  calls the body with that table, its =buffer= re-read from the view,
+  =state= set to the resting state the reader returns to, =key= and
+  =text= cleared, =count= and =register= as captured, and =args=
+  keeping its named keys with its positions the raw strings as given
+  or read, in parameter order. The body is looked
+  up in =__bodies= at that moment, so a command redefined during a read
+  runs its new body (or reports "unknown command" if it was removed).
+
+  /Rationale:/ Today's submit hands the body the =<cr>= key's ctx
+  (=state == "command-line"=, =key == "<cr>"=), which is the wrong
+  shape; and a count or register given before the invocation is the
+  invocation's. The buffer is re-read because a demoted command (an
+  earlier =edit= resuming) may have swapped the view's buffer under the
+  read. There is no Lua accessor for a buffer's workspace today, so
+  =workspace= stays as captured — recorded in §8.
+
+- MX-11 :: *=iota.prompt= stays for confirmations; it stops reading
+  arguments.* The overwrite question in =save=, the numbered code-action
+  pick, the MC-6 threshold and PS-4's reload question are mid-body
+  questions whose answers are not parameters; they keep the client
+  modal. Every argument-shaped call (§7) migrates to =params=.
+
+  /Rationale:/ The protocol request and both clients' modal
+  implementations are frozen and correct; a y/n has nothing to
+  complete. The code-action pick is the model case for the non-goal in
+  §8: its choices come from an LSP round trip inside the body, which is
+  a mid-body read.
+
+- MX-12 :: *Non-goals now:* the fuzzy palette (F5, Phase 12); a
+  yield-based =iota.read(prompt, opts)= for mid-body reads (demand-
+  gated, §8); an =M-:= evaluator; =args= on a keymap entry (a closure
+  =run = function(ctx) iota.command.run(ctx, "edit", { "~/x" }) end=
+  already does it); in-line cursor editing of the prompt (§9.7's v1
+  limit, unchanged).
+
+* 3. The parameter vocabulary
+Each entry of =params= is a table. Position 1 is the name; the rest are
+optional fields:
+
+| Field      | Value                                                     | Meaning                                                              |
+|------------+-----------------------------------------------------------+----------------------------------------------------------------------|
+| =[1]=      | string                                                    | The parameter's name: the signature word and the default prompt      |
+| =type=     | =string= (default), =number=, =path=, =buffer=, =command=, =setting=, =choice= | Completion candidates and coercion (§3.1)                |
+| =choices=  | array of strings (=type = "choice"=)                      | The candidates and the validation set                                |
+| =prompt=   | string; default =name .. ": "=                            | The prompt prefix; a default shows as =(default X)= before the =: = (MX-6) |
+| =optional= | boolean or =fn(ctx) → boolean=; default =false=           | Never prompted; =nil= to the body when missing                       |
+| =default=  | string or =fn(ctx, sofar) → string?=                      | Shown in the prompt, taken on an empty submit                        |
+| =complete= | =fn(ctx, prefix, sofar) → array of strings?=              | Replaces the type's candidates                                       |
+| =validate= | =fn(raw, ctx, sofar) → value \vert nil, message=          | Replaces the type's coercion                                         |
+| =history=  | string; default the type name                             | The =iota.history= ring the prompt walks                             |
+
+=sofar= is the table of values already read or given for the
+parameters before this one, keyed by name and by position.
+
+** 3.1 Types
+| Type      | Candidates                          | Coercion                                          | Empty answer     |
+|-----------+-------------------------------------+---------------------------------------------------+------------------|
+| =string=  | none                                | as typed                                          | =""=             |
+| =number=  | none                                | =tonumber=; else "not a number: X"                | re-prompt        |
+| =path=    | the path source (files and dirs)    | as typed                                          | re-prompt        |
+| =buffer=  | open buffer names                   | as typed (the body resolves name or number)       | re-prompt        |
+| =command= | registry names                      | must be registered; else "unknown command: X"     | re-prompt        |
+| =setting= | settings names                      | must be defined; else "unknown setting: X"        | re-prompt        |
+| =choice=  | =choices=                           | must be one; else "expected one of …"             | re-prompt        |
+
+"Empty answer" is after the default rule: an empty submit takes the
+default when one exists. A value passed on the invocation line or by a
+Lua caller that is already of the coerced type (a number for =number=)
+passes through.
+
+* 4. The front door
+=iota.command.define(name, fn, opts)= with =opts.params= stores
+=__bodies[name] = fn= and =__defs[name] = front_door=, and
+=__meta[name] = { desc, params }=. Without =params= nothing changes:
+=__defs[name] = fn=. Redefinition replaces all three, so a stale front
+door never outlives its body.
+
+The front door, called with =ctx=:
+
+1. =raw= is the array part of =ctx.args= (or empty); named keys stay
+   on =ctx.args= for the body.
+2. Walk =params= in order. For parameter /i/: if =raw[i]= is present,
+   coerce it (§3.1, or =validate=) — a failure makes /i/ *pending* with
+   the message; else if =optional= (evaluated) it is =nil=; else /i/ is
+   pending.
+3. If nothing is pending, call =__bodies[name](ctx, v1, …, vn)= now
+   (=table.unpack= over the declared count, so trailing =nil=s arrive).
+4. Otherwise hand the pending list, the captured =ctx= and the values
+   so far to the reader with a continuation that performs MX-10 and
+   step 3.
+
+Because the walk is positional, "the first missing required parameter
+and everything required after it" is the usual pending set; an
+optional parameter in between is skipped, and a present-but-invalid one
+anywhere is re-read. Extra raw arguments beyond =params= stay on
+=ctx.args= and are ignored by the parameters, as today.
+
+* 5. The reader
+=runtime/core/commandline.lua='s per-view session gains =prompts= (the
+pending parameters), =values=, =param= (the current one), =sofar=,
+=entry= (the captured ctx and resting state) and =on_done=. The public
+surface does not grow: the reader is reached only through a front
+door. (=iota.commandline.enter= keeps its signature for the invocation
+line; the reader is a second, module-private entry.)
+
+- *Enter.* Record the resting state, set =command-line=, show the first
+  prompt: =prefix = param.prompt= plus =(default X)= when MX-6 yields
+  one; =line = ""=; reset the parameter's ring.
+- *Submit.* =raw= is the line, or the default when the line is empty
+  and a default exists. Coerce. On failure: =iota.message(err)=, clear
+  the line, stay. On success: push the raw text to the ring, record the
+  value, and either show the next prompt (stay in the state — no
+  =set_state=, no hook, no gap) or finish.
+- *Finish.* =leave= (the existing helper: clear the session, return to
+  the resting state), =iota.status("")=, then the continuation: MX-10
+  and the body call, inside this same keystroke's coroutine. A body
+  that yields demotes the =<cr>= command, as today's M-x body does.
+- *Cancel.* MX-9, through the existing =cancel=/=backspace= paths.
+- *Completion.* =iota.commandline.complete= builds its site ctx with
+  =param= (MX-7) when a read is open and the path-aware prefix rule.
+  =<cr>= with a selected row accepts it (the CP-6 convention the state
+  already re-makes); a second =<cr>= submits.
+- *History.* MX-8, through the existing =history_prev=/=history_next=,
+  on the parameter's ring.
+- *Typed text.* The state's =fallback= and =commit= append as today, so
+  pasted answers and the debug client's committed lines work.
+
+The state's keymap is unchanged. =ctx.state= inside the body is the
+resting state (MX-10), so a =when= predicate or a package wrapper that
+reads it sees the invocation's state, not =command-line=.
+
+* 6. Surfaces
+- =iota.command.define(name, fn, { desc, params })= — MX-1.
+- =iota.command.describe(name) → { desc, params } | nil=.
+- =iota.command.__bodies= — the raw bodies of commands with =params=
+  (introspection and tests; not an API).
+- =iota.command.run(ctx, name, args)= — unchanged in signature; a
+  string array reaches the front door as before.
+- =iota.settings.coerce(name, raw) → value | nil, message= — the
+  registry's existing local =coerce= exposed, so a =setting= value
+  parameter (=set-option='s second) validates through it.
+- =iota.completion=: the =argument= source; the =param= field on the
+  commandline site ctx; the three commandline sources' stand-down
+  check.
+- =list-commands= rows: =name <required> [optional] — desc=.
+- Nothing on the wire; nothing in Rust.
+
+* 7. Migration
+Every command that reads =ctx.args= at the baseline, and every
+=iota.prompt= call, with its disposition. "Declare" means adding
+=params= (and the body signature) with no behaviour change beyond the
+prompt; "keep" means the command reads =ctx.args= as today.
+
+| Command                  | Params                                                                                   | Slice | Note                                                            |
+|--------------------------+------------------------------------------------------------------------------------------+-------+-----------------------------------------------------------------|
+| =edit=                   | =path: path "File: "=                                                                    | MXS-1 | replaces the =iota.prompt=; gains path completion               |
+| =save=                   | =path: path "Save as: " optional = buffer has a path=                                     | MXS-1 | replaces the "Save as:" prompt; the overwrite y/n stays (MX-11) |
+| =set-option=             | =name: setting=; =value: string, default = current value, validate = settings.coerce=    | MXS-1 |                                                                 |
+| =set-workspace-option=   | same                                                                                     | MXS-1 |                                                                 |
+| =describe-setting=       | =name: setting=                                                                          | MXS-1 |                                                                 |
+| =replace-interactive=    | =pattern "Replace: "=; =replacement "With: "=                                            | MXS-1 |                                                                 |
+| =replace=                | =pattern "Replace all: "=; =replacement "With: "=                                        | MXS-1 |                                                                 |
+| =buffer=                 | =name: buffer "Buffer: " default = the alternate buffer's name=                          | MXS-1 | the emacs =C-x b= body becomes a call with no args              |
+| =kill-buffer=            | =name: buffer optional=; =force: string optional=                                        | MXS-2 | declare for the signature; no prompt                            |
+| =set-language=           | =name: string=                                                                           | MXS-2 | no grammar list accessor today; =complete= when one exists      |
+| =project-search=         | =pattern "Project search: "=                                                             | MXS-2 | today joins every token; the whole prompted line is one pattern |
+| =workspace-open=         | =dir: path "Workspace: "=                                                                | MXS-2 |                                                                 |
+| =workspace-close=, =…!=  | =name: string optional=                                                                  | MXS-2 | declare; =complete= from =iota.workspace.list= names            |
+| =focus-direction=        | =dir: choice { left, right, up, down }=                                                  | MXS-2 |                                                                 |
+| =resize-window=          | =dim: choice { width, height }=; =delta: number=                                         | MXS-2 |                                                                 |
+| =lsp-rename=             | =name: string "Rename to: "=                                                             | MXS-2 | replaces the prompt                                             |
+| =lsp-symbols=            | =query: string "Symbol: "=                                                               | MXS-2 | replaces the prompt                                             |
+| =list-commands=          | =filter: string optional=                                                                | MXS-2 | declare                                                         |
+| =list-settings=          | =filter: string optional=                                                                | MXS-2 | declare                                                         |
+| =reload=                 | =path: path optional=                                                                    | MXS-2 | declare; PS-4 owns its prompt                                   |
+| emacs =C-x C-w=          | new named =write-file=: =path: path "Write file: " default = the buffer's path=          | MXS-2 | replaces the prompt; bound by name                              |
+| emacs =M-%=              | bind =replace-interactive=                                                               | MXS-2 | its two prompts are the spec's                                  |
+| emacs =C-x b=            | call =buffer= with no args                                                               | MXS-2 | gains buffer completion                                         |
+| settings browser =<cr>=  | =run("set-option", { name })=                                                            | MXS-2 | the value prompt is the spec's, default the current value       |
+| =describe-key=           | keep                                                                                     | —     | its no-argument form is the live capture state                  |
+| =goto-line=, =s=, =ex-range-error= | keep                                                                           | —     | named =ctx.args= keys from vim's grammar                        |
+| =mouse-click=            | keep                                                                                     | —     | client-driven, never interactive                                |
+| vim aliases (=b=, =bd=, =e!=, …) | keep                                                                             | —     | pass =ctx.args= through; the target's front door prompts        |
+| =lsp-code-action=        | keep =iota.prompt=                                                                       | —     | MX-11: a mid-body pick over an LSP result                       |
+| =save= overwrite y/n     | keep =iota.prompt=                                                                       | —     | MX-11                                                           |
+
+Package effects worth naming: vim's =:e<cr>= and =:b<cr>= now prompt
+with completion where =:e= prompted modally and =:b= showed the
+alternate (the default rule keeps that: empty submit → alternate).
+The emacs package marks =execute-extended-command= =keeps_arg= so
+=C-u 3 M-x forward-char= keeps its count (today the =cmd= wrapper
+clears it when =M-x= returns).
+
+* 8. Degenerate cases
+- *A parameter given on the line but invalid* (=:goto-line abc=):
+  re-prompted (MX-5), from any caller. A Rust test that passes bad
+  arguments gets a prompt state, not a message — tests type the answer.
+- *More arguments than parameters:* the extras stay on =ctx.args=,
+  the body's parameters ignore them (today's behaviour).
+- *Named keys on =ctx.args=* (=force=, =range=): untouched by the
+  front door; the body reads them as today.
+- *Two clients mirroring one view:* the reader is per view like the
+  state; both see the prompt, either answers — the existing command-
+  line rule.
+- *A body that calls another command with =params= from the final
+  submit:* the session was cleared by =leave=, the new front door
+  starts a fresh read on the same view inside the same segment. Fine;
+  the state hooks fire twice.
+- *A demoted command swaps the view's buffer during a read:* MX-10
+  re-reads =buffer=; =workspace= is as captured (no Lua accessor for a
+  buffer's workspace) — a workspace-scoped body run this way could act
+  on the entry buffer's workspace. Accepted; fixed when a
+  =buffer:workspace()= accessor lands (Phase 11 has reason to add one).
+- *Macro replay:* recorded keys include the prompt answers; replay is
+  exact because every continuation is synchronous (MX-3).
+- *=C-g= while reading:* the state binds it to the local cancel
+  (MX-9); the global sweep is not involved.
+- *A =default=/=optional=/=complete=/=validate= that raises:* =pcall=;
+  the invocation cancels with the message (MX-6).
+- *The command redefined or removed mid-read:* MX-10 looks the body up
+  at finish.
+- *=<tab>= on a =string= parameter:* no candidates, nothing opens.
+- *Mid-body reads* (a body that learns what to ask only after a yield,
+  like the code-action pick): out of scope; =iota.prompt= (MX-11), or
+  the demand-gated =iota.read= — a park effect woken by a Lua
+  =iota.command.__wake(token, value)= over the existing =ResumeGate=,
+  whose reads would share this vocabulary but resume on the next pump.
+
+* 9. Slice plan [/]
+** TODO MXS-1 — the vocabulary, the front door, the reader
+MX-1..MX-10: =params= on =define=, =describe= and =__bodies=, the
+front door and coercion table, the reader's prompt queue, the
+=argument= completion source and the =param= flag, per-type history,
+=iota.settings.coerce=, =list-commands= signatures. Convert =edit=,
+=save=, =set-option=, =set-workspace-option=, =describe-setting=,
+=replace=, =replace-interactive=, =buffer=. Tests (§10). Smoke: the
+debug client under =require("emacs")=: =M-x edit<cr>=, =<tab>= in the
+prompt, an answer; =M-x replace-interactive<cr> foo<cr> bar<cr>=;
+under vim =:e<cr>= and =:b<cr>= with an empty submit.
+
+** TODO MXS-2 — migration and reconcile
+The rest of §7: the remaining declarations, =write-file=, the emacs
+=M-%=/=C-x b= rebinding and =keeps_arg=, the settings browser row,
+descriptions stripped of usage text. Docs: this file's §12, plan
+item 82's progress note, CHANGELOG under =[Unreleased]= (no Breaking
+entry: additive). Smoke: =C-x b <tab>= completes buffers; =C-u 3
+M-x forward-char= moves three; a recorded macro replays a two-prompt
+invocation.
+
+** Dependencies
+MXS-2 after MXS-1. Neither blocks PS-3; PS-4's reload prompt (a y/n)
+is MX-11 and unaffected.
+
+* 10. Tests beyond the slice table
+All in =crates/iota-lua/keymap.rs= through the existing =key=/
+=feed_text=/=feed_command= harness, plus one in =macros.rs=:
+- Typed arguments skip the reader: =feed_command("edit", ["a.txt"])=
+  runs the body at once; the view's state never changes.
+- One prompt: =M-x edit<cr>= → state =command-line=, status =File: =;
+  =a.txt<cr>= → body called with ="a.txt"=, resting state, status
+  cleared.
+- Two prompts: after the first =<cr>= the state is still
+  =command-line= and the status is the second prompt; after the second
+  the body has both values.
+- Cancel after the first value: no body call, resting state.
+- Validation: a test command with a =number= parameter; =abc<cr>=
+  leaves the state open with the message; =12<cr>= calls with =12=.
+- Optional predicate: =save= on a pathed buffer never prompts; on a
+  pathless one prompts =Save as: =.
+- Default: the prompt shows =(default X)=; an empty =<cr>= passes =X=.
+- Completion: in a =buffer= prompt =<tab>= opens a session whose
+  candidates are the open buffers and contain no command name.
+- Named keys pass through: =w!= → =save= sees =ctx.args.force=.
+- Browser: =list-commands=, =<cr>= on =edit= → the origin view is in
+  =command-line= with =File: =.
+- Macro (=macros.rs=): record an =M-x= invocation with two answers,
+  replay it, the body ran twice with the same values.
+- The tests that today expect a =Prompt= effect for a missing argument
+  (four assertions across =keymap.rs= and =lsp.rs=) type the answer
+  instead.
+- MXS-2: =C-u 3 M-x forward-char= under emacs moves three
+  (=keeps_arg=); =C-x b= completes; =write-file= shows the buffer's
+  path as its default.
+
+* 11. Done criteria [/]
+- [ ] MXS-1 and MXS-2 landed, each with its live smoke.
+- [ ] =M-x edit=, =:e= and =C-x C-f= all read through the reader with
+  path completion; =C-x b= completes buffer names.
+- [ ] No =iota.prompt= call in =runtime/= reads an argument: every
+  remaining call is a confirmation or a mid-body pick (§7).
+- [ ] =list-commands= shows signatures; no description carries usage
+  text.
+- [ ] A recorded macro replays a two-prompt invocation exactly.
+- [ ] No wire change: the golden corpus and =PROTOCOL_VERSION= are
+  untouched; no Rust file changes outside tests.
+- [ ] The keystroke path of a =params=-less command is byte-for-byte
+  the same call sequence (=__defs= holds the raw body).
+- [ ] CHANGELOG carries the entry; CI green on Linux, macOS and
+  Windows on the closing push.
+
+* 12. As-built notes
+/(Filled per slice.)/
