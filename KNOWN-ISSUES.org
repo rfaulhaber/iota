@@ -5,7 +5,9 @@ The alpha checkpoint's scope triage (=iota-project-plan.org=, AC-2,
 adopter will notice, shipped deliberately rather than blocking the
 release. Each entry names the design section that owns the future fix.
 Re-read at the BETA checkpoint (2026-09-28, =docs/keybinding_packages.org=
-§12): every entry stands.
+§12): every entry stands. Phase 11's closing reconcile (2026-10-12,
+=docs/workspaces_sessions.org= PS-7) added the three persistence
+limitations it shipped with.
 
 * TODO Injections highlight — but only highlight
 
@@ -71,6 +73,40 @@ vertical motions and the deletes never land inside one (a search match
 can begin anywhere), and the TUI maps a click to a cluster's first
 column — the scalar column is what the wire carries, not where the
 caret goes.
+
+* TODO A restored session puts the carets back, not the scroll position
+
+The session file (=docs/workspaces_sessions.org= WS-10) carries every
+window's cursor set, and a restored window's first render scrolls its
+caret into view — so you return to where you were, not necessarily to
+what you were looking at: a window scrolled to show context above or
+below the caret comes back with the caret placed by the follow-caret
+clamp. Scroll stays out by design: scroll intent flows through motions
+(=docs/tui.org= G1-2) and the view deliberately has no scroll setter to
+restore through.
+
+* TODO Buffers over 16 MiB have no crash-recovery journal
+
+The journal (=docs/workspaces_sessions.org= WS-20, §8) snapshots a
+modified buffer's whole text, so a buffer over the cap — 16 MiB — is
+not journaled, a journal it had before is removed, and it is not
+counted in the "N unsaved buffers kept for recovery" report at quit;
+the refusal is reported once per buffer. A crash loses such a buffer's
+unsaved changes as it did before Phase 11. Save-time conflict detection
+and the external-change watcher still cover it.
+
+* TODO Two servers on one workspace: the last to save wins the session
+
+Session files are keyed by workspace root, one per root
+(=docs/workspaces_sessions.org= WS-8, §8). Two servers running on the
+same root — two terminals, each with its own in-process server — both
+write that one file, and the last writer's layout is what the next
+start restores. Nothing else is lost: journals are per process, so
+neither server overwrites the other's, and each sees the other's live
+journals as foreign and offers them at its start (answer =n=). A lock
+file or a pid check is the vim answer, and a later slice if it bites; a
+second client attached to one daemon shares a server and has no such
+race.
 
 * TODO A damaged line reaches the client whole, however long
 

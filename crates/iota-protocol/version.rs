@@ -95,4 +95,14 @@ mod tests {
     fn different_major_is_incompatible() {
         assert!(!ProtocolVersion::new(0, 1).is_compatible_with(ProtocolVersion::new(1, 0)));
     }
+
+    /// Phase 11 — workspaces, sessions, the file watcher, the crash-recovery
+    /// journal and the workspace-edit preview — shipped with no wire change
+    /// (docs/workspaces_sessions.org §11): the version is where CS-1 left
+    /// it. A bump is the deliberate act described above, and updates this
+    /// line with it.
+    #[test]
+    fn phase_11_left_the_wire_at_2_1() {
+        assert_eq!(PROTOCOL_VERSION, ProtocolVersion::new(2, 1));
+    }
 }

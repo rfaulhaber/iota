@@ -156,9 +156,15 @@ grows the top window.
 ** Not in this slice
 - Mouse-drag separator resize (the shipped known issue: a TUI gesture that
   would drive W1-3).
-- Cursor/scroll capture in saved layouts — views rebuild fresh.
-- Layout persistence to disk: the table is the interface; serialization
-  format is user policy.
+- +Cursor/scroll capture in saved layouts — views rebuild fresh.+
+  /Cursors landed 2026-09-29 (Phase 11 PS-3, =docs/workspaces_sessions.org=
+  WS-10): =iota.window.save(ctx, { cursors = true })= carries every window's
+  cursor set and the restore clamps and snaps them; scroll stays out by
+  design (G1-2)./
+- +Layout persistence to disk: the table is the interface; serialization
+  format is user policy.+ /Superseded 2026-09-29 (PS-3): the session file
+  under the state directory persists the layout per workspace root
+  (WS-8..WS-10); the table remains the interface./
 - +Counts on the vim resize chords (=3 C-w +=); Phase 10 vim-parser work.+
   /Landed 2026-09-10 (KS-5, =docs/keybinding_packages.org= §4.2)./
 - vim's give-space-to-neighbour close semantics (buildable over W1-3).

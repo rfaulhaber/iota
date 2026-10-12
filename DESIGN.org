@@ -31,9 +31,11 @@ pub struct Editor {
 #+end_src
 
 - *Workspace* — a settings scope and a buffer membership set (root
-  directory, environment, workspace-local modes/keybindings). Exactly one
-  implicit workspace exists until Phase 11, but the API is plural from
-  Phase 1 (see §10).
+  directory, environment, workspace-local modes/keybindings). Plural since
+  Phase 11 (=docs/workspaces_sessions.org= WS-1..WS-5): membership is
+  exclusive per buffer with a reverse index, the active workspace is the
+  buffer's, loose files join a default workspace, and settings key the
+  workspace layer by id (see §10). The API was plural from Phase 1.
 - *Buffer* — text (rope behind the abstraction layer, §2.2), undo tree,
   metadata (path, encoding, =lossy_load=, modified flag, version counter),
   attached modes, buffer-local settings, marks (§4.3). *Buffers do not own
@@ -101,9 +103,11 @@ to views.
   the same view.
 - Edits are buffer-level: every view of a buffer sees an edit immediately;
   non-acting views' cursors remap via marks.
-- View lifecycle: a view with no attached windows is garbage-collected after
-  a grace period (its cursor state is snapshotted into session persistence,
-  Phase 11).
+- View lifecycle: a view closes with its last window. Its cursor set is
+  snapshotted first and kept per path by the session layer, so a window that
+  returns to the buffer — or a restored session — gets the cursors back
+  without a live view (=docs/workspaces_sessions.org= WS-11). The grace-period
+  GC this once described was retired by Phase 11.
 
 The keybinding dispatch context is always =(client, view)= — =when=
 predicates can ask "which view, which buffer, which client capabilities."

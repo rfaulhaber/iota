@@ -32,7 +32,7 @@
 | `docs/completion.org`                | Completion framework design: sessions, the anchored-panel protocol addition, candidate engine, sources, both completion sites, slice plan (consumes `docs/lsp.org` §12). Drafted 2026-08-24. |
 | `docs/keybinding_packages.org`       | Phase 10 design: explainable keys (describe-key, desc, browsers), the vim package's completion, the emacs package, parity, macros and jump-list sketches, slice plan, BETA criteria. Drafted 2026-09-10. |
 | `docs/text-units.org`                | The editing unit: grapheme clusters as the default step/delete unit, the `unit` option, package policy, the TUI/GUI column-math fixture. Drafted 2026-09-28. |
-| `docs/workspaces_sessions.org`       | Phase 11 design: plural workspaces (membership, detection, keyed settings), per-root sessions in a state directory, the file watcher and reload policy, the crash-recovery journal, the workspace-edit preview, slice plan PS-1..PS-7. Drafted 2026-09-28. |
+| `docs/workspaces_sessions.org`       | Phase 11 design: plural workspaces (membership, detection, keyed settings), per-root sessions in a state directory, the file watcher and reload policy, the crash-recovery journal, the workspace-edit preview, slice plan PS-1..PS-7. Drafted 2026-09-28; closed 2026-10-12 (PS-7). |
 | `docs/commands.org`                  | The command registry: declared parameters (`params`), the interactive front door, the multi-prompt reader over the command-line state, the `iota.prompt` boundary, slices MXS-1..MXS-2. Drafted 2026-09-29. |
 | `docs/divergences.org`               | Living tracker of code↔DESIGN divergences (D1–D8) and their resolutions.                                        |
 
@@ -380,9 +380,10 @@ resolved in the 2026-06 review. Full rationale in the decision log below and
    meaning lives on the server. MessagePack-RPC over Unix sockets / named
    pipes (`interprocess`), or an in-memory channel in-process.
 9. **Settings hierarchy**: global → workspace → mode → buffer-local.
-   Workspace plurality is supported by the API from Phase 1 (with an
-   `#[ignore]`d two-workspace test) even though the UI exposes one implicit
-   workspace until Phase 11.
+   Workspace plurality was supported by the API from Phase 1 (with an
+   `#[ignore]`d two-workspace test) while the UI exposed one implicit
+   workspace; Phase 11 (2026-09-28..10-12, `docs/workspaces_sessions.org`)
+   made workspaces plural end to end and un-ignored the test unchanged.
 10. **Buffer abstraction layer** over `ropey`, permitting a future
     CRDT-backed implementation without rewriting the Lua API.
 11. **Encoding**: UTF-8 internal; detect/transcode on I/O; invalid bytes

@@ -5,19 +5,55 @@
 //! is a documented non-goal for that package, not a failure. This table is
 //! the phase's exit test and the regression net for every later keymap
 //! change; rows accrete as later slices add more of the packages' surface.
+//!
+//! Phase 11 (docs/workspaces_sessions.org §10) added rows that need more
+//! than the startup scratch buffer: a file on disk for `reload`, and a
+//! rust project under a scripted language server for a rename. A row names
+//! its [`Stage`]; the runner builds it and settles whatever the keys park
+//! on — prompts, reads and writes, the server's one request.
 
+use std::time::Duration;
+
+use camino::Utf8PathBuf;
+use crossbeam_channel::unbounded;
 use iota_core::editor::Editor;
 use iota_core::view::ViewId;
+use iota_lsp::message::{Message, RequestId};
+use iota_lsp::transport::{ScriptedPeer, scripted_pair};
+use iota_lsp::uri::file_uri;
+use serde_json::json;
 
 use crate::client_request::ClientRequestEffect;
 use crate::command::Dispatcher;
+use crate::keymap::InputRouter;
+use crate::lsp::TransportFactory;
 use crate::runtime::LuaRuntime;
 use crate::test_support::{
-    TEST_CLIENT, client_requests, key, set_state, setup, setup_cua, setup_emacs, view_text,
+    Package, TEST_CLIENT, client_requests, cmd, key, set_state, setup_package, ui_effects,
+    view_text,
 };
+use crate::ui::UiEffect;
+
+/// What a row runs over.
+enum Stage {
+    /// The startup scratch buffer, `text` typed into it.
+    Scratch,
+    /// A file whose content on disk is `disk`, opened with `edit`, then
+    /// `text` typed over it — so the buffer starts modified.
+    File { disk: &'static str },
+    /// A rust project under a scripted language server: `src/main.rs`
+    /// ([`MAIN_BEFORE`]) open in the window, `src/lib.rs` ([`LIB_BEFORE`])
+    /// not open. The peer answers the one rename it is asked with an edit
+    /// in each file; `lib` is what `lib.rs` must hold on disk afterwards.
+    Rename { lib: &'static str },
+}
+
+const MAIN_BEFORE: &str = "fn old_name() {}\n";
+const LIB_BEFORE: &str = "pub fn old_name() {}\n";
 
 struct Row {
     name: &'static str,
+    stage: Stage,
     text: &'static str,
     caret: usize,
     vim: Option<&'static [&'static str]>,
@@ -33,11 +69,16 @@ struct Row {
     /// for the pattern and the replacement through client requests, not
     /// typed keys), consumed in order by whichever run prompts.
     answers: &'static [&'static str],
+    /// A status or message the run must have shown — what pins a row whose
+    /// text is meant to come out unchanged (a declined prompt) to the prompt
+    /// having been asked at all.
+    expect_message: Option<&'static str>,
 }
 
 const ROWS: &[Row] = &[
     Row {
         name: "delete the word under the caret",
+        stage: Stage::Scratch,
         text: "foo bar",
         caret: 0,
         vim: Some(&["d", "i", "w"]),
@@ -50,9 +91,11 @@ const ROWS: &[Row] = &[
         expect_caret: Some(0),
         vim_caret: None,
         answers: &[],
+        expect_message: None,
     },
     Row {
         name: "delete to the end of the line",
+        stage: Stage::Scratch,
         text: "hello world",
         caret: 0,
         vim: Some(&["D"]),
@@ -62,9 +105,11 @@ const ROWS: &[Row] = &[
         expect_caret: Some(0),
         vim_caret: None,
         answers: &[],
+        expect_message: None,
     },
     Row {
         name: "yank a line and paste it below",
+        stage: Stage::Scratch,
         text: "one\ntwo",
         caret: 0,
         vim: Some(&["y", "y", "p"]),
@@ -79,9 +124,11 @@ const ROWS: &[Row] = &[
         expect_caret: Some(8),
         vim_caret: Some(4),
         answers: &[],
+        expect_message: None,
     },
     Row {
         name: "move a word then delete a character",
+        stage: Stage::Scratch,
         text: "foo bar",
         caret: 0,
         vim: Some(&["w", "x"]),
@@ -91,9 +138,11 @@ const ROWS: &[Row] = &[
         expect_caret: Some(4),
         vim_caret: None,
         answers: &[],
+        expect_message: None,
     },
     Row {
         name: "undo a change",
+        stage: Stage::Scratch,
         text: "abc",
         caret: 0,
         vim: Some(&["x", "u"]),
@@ -103,9 +152,11 @@ const ROWS: &[Row] = &[
         expect_caret: Some(0),
         vim_caret: None,
         answers: &[],
+        expect_message: None,
     },
     Row {
         name: "select a word and type over it",
+        stage: Stage::Scratch,
         text: "foo bar",
         caret: 0,
         vim: Some(&["v", "e", "c", "X", "<esc>"]),
@@ -116,9 +167,11 @@ const ROWS: &[Row] = &[
         // vim's `<esc>` steps back onto the `X` (KS-4).
         vim_caret: Some(0),
         answers: &[],
+        expect_message: None,
     },
     Row {
         name: "go to the line start and insert",
+        stage: Stage::Scratch,
         text: "abc",
         caret: 2,
         vim: Some(&["0", "i", "X", "<esc>"]),
@@ -129,9 +182,11 @@ const ROWS: &[Row] = &[
         // vim's `<esc>` steps back onto the `X` (KS-4).
         vim_caret: Some(0),
         answers: &[],
+        expect_message: None,
     },
     Row {
         name: "delete a whole line",
+        stage: Stage::Scratch,
         text: "one\ntwo\nthree",
         caret: 4,
         vim: Some(&["d", "d"]),
@@ -141,9 +196,11 @@ const ROWS: &[Row] = &[
         expect_caret: Some(4),
         vim_caret: None,
         answers: &[],
+        expect_message: None,
     },
     Row {
         name: "search forward and land on the next match",
+        stage: Stage::Scratch,
         text: "foo bar foo",
         caret: 0,
         vim: Some(&["/", "f", "o", "o", "<cr>"]),
@@ -158,9 +215,11 @@ const ROWS: &[Row] = &[
         expect_caret: None,
         vim_caret: None,
         answers: &[],
+        expect_message: None,
     },
     Row {
         name: "join this line with the next",
+        stage: Stage::Scratch,
         text: "foo\nbar",
         caret: 0,
         vim: Some(&["J"]),
@@ -172,9 +231,11 @@ const ROWS: &[Row] = &[
         expect_caret: Some(4),
         vim_caret: Some(3),
         answers: &[],
+        expect_message: None,
     },
     Row {
         name: "replace the character under the caret",
+        stage: Stage::Scratch,
         text: "abc",
         caret: 0,
         vim: Some(&["r", "X"]),
@@ -185,9 +246,11 @@ const ROWS: &[Row] = &[
         // vim's `r` stays on the replaced character (KS-4).
         vim_caret: Some(0),
         answers: &[],
+        expect_message: None,
     },
     Row {
         name: "upcase the word under the caret",
+        stage: Stage::Scratch,
         text: "foo bar",
         caret: 0,
         vim: Some(&["g", "U", "i", "w"]),
@@ -200,9 +263,11 @@ const ROWS: &[Row] = &[
         expect_caret: Some(3),
         vim_caret: Some(0),
         answers: &[],
+        expect_message: None,
     },
     Row {
         name: "open a line below and type on it",
+        stage: Stage::Scratch,
         text: "foo\nbar",
         caret: 0,
         vim: Some(&["o", "X", "<esc>"]),
@@ -213,9 +278,11 @@ const ROWS: &[Row] = &[
         // vim's `<esc>` steps back onto the `X` (KS-4).
         vim_caret: Some(4),
         answers: &[],
+        expect_message: None,
     },
     Row {
         name: "substitute every match on the line",
+        stage: Stage::Scratch,
         text: "foo",
         caret: 0,
         vim: Some(&[":", "s", "/", "o", "/", "0", "/", "g", "<cr>"]),
@@ -231,9 +298,11 @@ const ROWS: &[Row] = &[
         expect_caret: Some(3),
         vim_caret: Some(0),
         answers: &["o", "0"],
+        expect_message: None,
     },
     Row {
         name: "search forward, then jump back to where you were",
+        stage: Stage::Scratch,
         text: "foo\nbar\nfoo",
         caret: 0,
         vim: Some(&["/", "f", "o", "o", "<cr>", "C-o"]),
@@ -244,11 +313,13 @@ const ROWS: &[Row] = &[
         expect_caret: Some(0),
         vim_caret: None,
         answers: &[],
+        expect_message: None,
     },
     Row {
         // "e" + COMBINING ACUTE ACCENT is one character to every package: the
         // editing unit is the grapheme cluster (docs/text-units.org TU-4).
         name: "delete the character under the caret when it is a composed sequence",
+        stage: Stage::Scratch,
         text: "ae\u{301}b",
         caret: 1,
         vim: Some(&["x"]),
@@ -258,8 +329,96 @@ const ROWS: &[Row] = &[
         expect_caret: Some(1),
         vim_caret: None,
         answers: &[],
+        expect_message: None,
+    },
+    Row {
+        // `reload` on a modified buffer asks first (docs/workspaces_sessions.org
+        // WS-17); `n` keeps every change. Both command lines reach the neutral
+        // command by name; cua binds no command line, so it cannot.
+        name: "reload a modified buffer and keep your changes",
+        stage: Stage::File { disk: "disk\n" },
+        text: "typed ",
+        caret: 0,
+        vim: Some(&[":", "r", "e", "l", "o", "a", "d", "<cr>"]),
+        emacs: Some(&["M-x", "r", "e", "l", "o", "a", "d", "<cr>"]),
+        cua: None,
+        expect_text: "typed disk\n",
+        expect_caret: Some(0),
+        vim_caret: None,
+        answers: &["n"],
+        expect_message: Some("reload: cancelled"),
+    },
+    Row {
+        name: "reload a modified buffer and discard your changes",
+        stage: Stage::File { disk: "disk\n" },
+        text: "typed ",
+        caret: 0,
+        vim: Some(&[":", "r", "e", "l", "o", "a", "d", "<cr>"]),
+        emacs: Some(&["M-x", "r", "e", "l", "o", "a", "d", "<cr>"]),
+        cua: None,
+        expect_text: "disk\n",
+        // The caret is kept, not reset to the top (WS-17).
+        expect_caret: Some(0),
+        vim_caret: None,
+        answers: &["y"],
+        expect_message: None,
+    },
+    Row {
+        // A rename that reaches a second file is previewed and asked about
+        // (docs/workspaces_sessions.org WS-23); `n` applies nothing anywhere.
+        // `lsp-rename` prompts for the new name first.
+        name: "rename a symbol across files, then decline",
+        stage: Stage::Rename { lib: LIB_BEFORE },
+        text: "",
+        caret: 3,
+        vim: Some(&[
+            ":", "l", "s", "p", "-", "r", "e", "n", "a", "m", "e", "<cr>",
+        ]),
+        emacs: Some(&[
+            "M-x", "l", "s", "p", "-", "r", "e", "n", "a", "m", "e", "<cr>",
+        ]),
+        cua: None,
+        expect_text: MAIN_BEFORE,
+        expect_caret: Some(3),
+        vim_caret: None,
+        answers: &["new_name", "n"],
+        expect_message: Some("rename cancelled"),
+    },
+    Row {
+        name: "rename a symbol across files and accept",
+        stage: Stage::Rename {
+            lib: "pub fn new_name() {}\n",
+        },
+        text: "",
+        caret: 3,
+        vim: Some(&[
+            ":", "l", "s", "p", "-", "r", "e", "n", "a", "m", "e", "<cr>",
+        ]),
+        emacs: Some(&[
+            "M-x", "l", "s", "p", "-", "r", "e", "n", "a", "m", "e", "<cr>",
+        ]),
+        cua: None,
+        expect_text: "fn new_name() {}\n",
+        // Where a caret inside the replaced name lands is mark gravity, not
+        // package policy.
+        expect_caret: None,
+        vim_caret: None,
+        answers: &["new_name", "y"],
+        expect_message: Some("renamed in 2 buffers (1 loaded, saved)"),
     },
 ];
+
+/// One row's run under one package: the runtime, and for the staged rows
+/// the directory holding the file or the project and the server's peer.
+struct Run {
+    rt: LuaRuntime,
+    d: Dispatcher,
+    r: InputRouter,
+    v: ViewId,
+    _dir: Option<tempfile::TempDir>,
+    root: Option<Utf8PathBuf>,
+    peer: Option<ScriptedPeer>,
+}
 
 /// The primary caret's byte offset, read from the editor directly so the
 /// assertion doesn't route through the seam under test.
@@ -279,112 +438,310 @@ fn set_caret(rt: &LuaRuntime, v: ViewId, offset: usize) {
     view.primary().move_to(buffer, offset).unwrap();
 }
 
-/// Settle the client requests a key parked on: a clipboard read is
-/// declined the way a client without a clipboard does (the yank falls back
-/// to the kill ring), a prompt takes the row's next answer. A prompt with
-/// no answer left is a wrong row, not a package difference.
-fn settle(
-    rt: &LuaRuntime,
-    d: &mut Dispatcher,
+/// Pump until no command is parked — the read an `edit` waits on.
+async fn settle_io(rt: &LuaRuntime, d: &mut Dispatcher) {
+    for _ in 0..400 {
+        d.pump(rt.lua()).unwrap();
+        if d.parked_count() == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    panic!("an io command never completed");
+}
+
+/// Build the row's stage under `package`, with `row.text` typed and the
+/// caret at `row.caret`.
+async fn start(row: &Row, package: Package) -> Run {
+    let mut run = match row.stage {
+        Stage::Scratch => {
+            let (rt, d, r, v) = setup_package(package, None);
+            Run {
+                rt,
+                d,
+                r,
+                v,
+                _dir: None,
+                root: None,
+                peer: None,
+            }
+        }
+        Stage::File { disk } => {
+            let (rt, mut d, mut r, v) = setup_package(package, None);
+            let dir = tempfile::tempdir().unwrap();
+            let path = Utf8PathBuf::from_path_buf(dir.path().join("row.txt")).unwrap();
+            fs_err::write(path.as_std_path(), disk).unwrap();
+            cmd(&mut r, &rt, &mut d, v, "edit", &[path.as_str()]);
+            settle_io(&rt, &mut d).await;
+            Run {
+                rt,
+                d,
+                r,
+                v,
+                _dir: Some(dir),
+                root: None,
+                peer: None,
+            }
+        }
+        Stage::Rename { .. } => {
+            let (peers_tx, peers) = unbounded();
+            let factory: TransportFactory = Box::new(move |_, _, _| {
+                let (transport, peer) = scripted_pair();
+                let _ = peers_tx.send(peer);
+                Ok(Box::new(transport))
+            });
+            let (rt, mut d, mut r, v) = setup_package(package, Some(factory));
+            let dir = tempfile::tempdir().unwrap();
+            let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+            fs_err::write(root.join("Cargo.toml").as_std_path(), "[package]").unwrap();
+            fs_err::create_dir_all(root.join("src").as_std_path()).unwrap();
+            let main = root.join("src").join("main.rs");
+            fs_err::write(main.as_std_path(), MAIN_BEFORE).unwrap();
+            fs_err::write(root.join("src").join("lib.rs").as_std_path(), LIB_BEFORE).unwrap();
+            rt.exec(
+                r#"iota.lsp.register{
+                     name = "scripted", cmd = "scripted", languages = { "rust" },
+                     root_markers = { "Cargo.toml" },
+                   }"#,
+            )
+            .unwrap();
+            cmd(&mut r, &rt, &mut d, v, "edit", &[main.as_str()]);
+            settle_io(&rt, &mut d).await;
+            let mut peer = peers
+                .try_recv()
+                .expect("opening a rust file under a registered server spawns it");
+            handshake(&rt, &mut peer).await;
+            Run {
+                rt,
+                d,
+                r,
+                v,
+                _dir: Some(dir),
+                root: Some(root),
+                peer: Some(peer),
+            }
+        }
+    };
+    if !row.text.is_empty() {
+        run.r
+            .feed_text(run.rt.lua(), &mut run.d, TEST_CLIENT, run.v, row.text)
+            .unwrap();
+    }
+    if package == Package::Vim {
+        set_state(&run.rt, run.v, "normal");
+    }
+    set_caret(&run.rt, run.v, row.caret);
+    run
+}
+
+/// The opening dance from the server's side: answer `initialize` as a
+/// rename-capable server, then crank the client until it has sent
+/// `initialized` and the `didOpen` for the file — requests are refused
+/// until the instance is ready.
+async fn handshake(rt: &LuaRuntime, peer: &mut ScriptedPeer) {
+    let Message::Request { id, method, .. } = recv(peer).await else {
+        panic!("expected the initialize request");
+    };
+    assert_eq!(method, "initialize");
+    peer.send(Message::Response {
+        id,
+        result: Ok(json!({ "capabilities": { "renameProvider": true } })),
+    })
+    .await
+    .unwrap();
+    for _ in 0..400 {
+        crate::lsp::drain(rt.lua());
+        match tokio::time::timeout(Duration::from_millis(5), peer.recv()).await {
+            Ok(Some(Message::Notification { method, .. })) if method == "textDocument/didOpen" => {
+                return;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("the peer saw EOF during the handshake"),
+            Err(_) => {}
+        }
+    }
+    panic!("the server never sent didOpen");
+}
+
+async fn recv(peer: &mut ScriptedPeer) -> Message {
+    tokio::time::timeout(Duration::from_secs(2), peer.recv())
+        .await
+        .expect("timed out waiting for a message")
+        .expect("the peer saw EOF")
+}
+
+/// Answer the rename with `new_name` over `old_name` in both files: `main.rs`
+/// (open) at columns 3..11, `lib.rs` (not open) at 7..15.
+async fn answer_rename(peer: &mut ScriptedPeer, id: RequestId, root: &Utf8PathBuf) {
+    let edit = |line: u32, from: u32, to: u32| {
+        json!([{
+            "range": { "start": { "line": line, "character": from },
+                       "end": { "line": line, "character": to } },
+            "newText": "new_name",
+        }])
+    };
+    let mut changes = serde_json::Map::new();
+    changes.insert(file_uri(&root.join("src").join("main.rs")), edit(0, 3, 11));
+    changes.insert(file_uri(&root.join("src").join("lib.rs")), edit(0, 7, 15));
+    peer.send(Message::Response {
+        id,
+        result: Ok(json!({ "changes": changes })),
+    })
+    .await
+    .unwrap();
+}
+
+/// Settle what a key parked on, until nothing is parked and nothing new
+/// arrived: a clipboard read is declined the way a client without a
+/// clipboard does (the yank falls back to the kill ring), a prompt takes the
+/// row's next answer, a read or a write lands, the peer answers the server's
+/// one request. A prompt with no answer left is a wrong row, not a package
+/// difference. A resolution can park the next request (the second `M-%`
+/// prompt is raised only once the first is answered), hence the loop.
+async fn settle(
+    run: &mut Run,
     row: &Row,
-    package: &str,
+    package: Package,
     answers: &mut std::slice::Iter<'_, &str>,
 ) {
-    // A resolution can park the next request (the second `M-%` prompt is
-    // raised only once the first is answered), so settle until a pass
-    // resolves nothing.
-    loop {
-        let mut resolved = false;
-        for effect in client_requests(rt) {
+    for _ in 0..400 {
+        let mut progressed = false;
+        for effect in client_requests(&run.rt) {
             match effect {
                 ClientRequestEffect::ClipboardRead { command, .. } => {
-                    d.resolve(command, None);
-                    resolved = true;
+                    run.d.resolve(command, None);
+                    progressed = true;
                 }
                 ClientRequestEffect::Prompt { command, .. } => {
                     let answer = answers.next();
                     assert!(
                         answer.is_some(),
-                        "{}: {package} prompted with no answer left",
-                        row.name
+                        "{}: {} prompted with no answer left",
+                        row.name,
+                        package.name()
                     );
-                    d.resolve(command, Some((*answer.unwrap()).to_owned()));
-                    resolved = true;
+                    run.d.resolve(command, Some((*answer.unwrap()).to_owned()));
+                    progressed = true;
                 }
                 _ => {}
             }
         }
-        d.pump(rt.lua()).unwrap();
-        if !resolved {
-            break;
+        if let Some(peer) = run.peer.as_mut() {
+            match tokio::time::timeout(Duration::from_millis(1), peer.recv()).await {
+                Ok(Some(Message::Request { id, method, .. })) => {
+                    assert_eq!(method, "textDocument/rename", "{}", row.name);
+                    answer_rename(peer, id, run.root.as_ref().unwrap()).await;
+                    progressed = true;
+                }
+                // Document sync notifications: nothing to answer.
+                Ok(Some(_)) => progressed = true,
+                Ok(None) => panic!("{}: the peer saw EOF", row.name),
+                Err(_) => {}
+            }
+            crate::lsp::drain(run.rt.lua());
+        }
+        if run.d.parked_count() > 0
+            && run
+                .d
+                .pump_blocking(run.rt.lua(), Duration::from_millis(2))
+                .unwrap()
+        {
+            progressed = true;
+        }
+        run.d.pump(run.rt.lua()).unwrap();
+        run.d.drain_spawns(run.rt.lua());
+        if !progressed && run.d.parked_count() == 0 {
+            return;
         }
     }
+    panic!("{}: {} never settled", row.name, package.name());
 }
 
-fn check(rt: &LuaRuntime, v: ViewId, row: &Row, package: &str) {
+fn check(run: &Run, row: &Row, package: Package) {
     assert_eq!(
-        view_text(rt, v),
+        view_text(&run.rt, run.v),
         row.expect_text,
-        "{}: {package} text",
-        row.name
+        "{}: {} text",
+        row.name,
+        package.name()
     );
     let expect = match (package, row.vim_caret) {
-        ("vim", Some(caret)) => Some(caret),
+        (Package::Vim, Some(caret)) => Some(caret),
         _ => row.expect_caret,
     };
     if let Some(caret) = expect {
-        assert_eq!(caret_offset(rt, v), caret, "{}: {package} caret", row.name);
+        assert_eq!(
+            caret_offset(&run.rt, run.v),
+            caret,
+            "{}: {} caret",
+            row.name,
+            package.name()
+        );
+    }
+    if let Some(message) = row.expect_message {
+        let shown: Vec<String> = ui_effects(&run.rt)
+            .into_iter()
+            .filter_map(|effect| match effect {
+                UiEffect::Status(text) | UiEffect::Message(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            shown.iter().any(|text| text == message),
+            "{}: {} never showed {message:?}; shown: {shown:?}",
+            row.name,
+            package.name()
+        );
+    }
+    if let Stage::Rename { lib } = row.stage {
+        let on_disk = fs_err::read_to_string(
+            run.root
+                .as_ref()
+                .unwrap()
+                .join("src")
+                .join("lib.rs")
+                .as_std_path(),
+        )
+        .unwrap();
+        assert_eq!(
+            on_disk,
+            lib,
+            "{}: {} lib.rs on disk",
+            row.name,
+            package.name()
+        );
     }
 }
 
-#[tokio::test]
+async fn run_rows(package: Package) {
+    for row in ROWS {
+        let keys = match package {
+            Package::Vim => row.vim,
+            Package::Emacs => row.emacs,
+            Package::Cua => row.cua,
+        };
+        let Some(keys) = keys else { continue };
+        let mut run = start(row, package).await;
+        let mut answers = row.answers.iter();
+        for token in keys {
+            key(&mut run.r, &run.rt, &mut run.d, run.v, token);
+            settle(&mut run, row, package, &mut answers).await;
+        }
+        check(&run, row, package);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn parity_vim() {
-    for row in ROWS {
-        let Some(keys) = row.vim else { continue };
-        let (rt, mut d, mut r, v) = setup();
-        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, row.text)
-            .unwrap();
-        set_state(&rt, v, "normal");
-        set_caret(&rt, v, row.caret);
-        let mut answers = row.answers.iter();
-        for token in keys {
-            key(&mut r, &rt, &mut d, v, token);
-            settle(&rt, &mut d, row, "vim", &mut answers);
-        }
-        check(&rt, v, row, "vim");
-    }
+    run_rows(Package::Vim).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn parity_emacs() {
-    for row in ROWS {
-        let Some(keys) = row.emacs else { continue };
-        let (rt, mut d, mut r, v) = setup_emacs();
-        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, row.text)
-            .unwrap();
-        set_caret(&rt, v, row.caret);
-        let mut answers = row.answers.iter();
-        for token in keys {
-            key(&mut r, &rt, &mut d, v, token);
-            settle(&rt, &mut d, row, "emacs", &mut answers);
-        }
-        check(&rt, v, row, "emacs");
-    }
+    run_rows(Package::Emacs).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn parity_cua() {
-    for row in ROWS {
-        let Some(keys) = row.cua else { continue };
-        let (rt, mut d, mut r, v) = setup_cua();
-        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, row.text)
-            .unwrap();
-        set_caret(&rt, v, row.caret);
-        let mut answers = row.answers.iter();
-        for token in keys {
-            key(&mut r, &rt, &mut d, v, token);
-            settle(&rt, &mut d, row, "cua", &mut answers);
-        }
-        check(&rt, v, row, "cua");
-    }
+    run_rows(Package::Cua).await;
 }

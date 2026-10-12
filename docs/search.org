@@ -470,7 +470,9 @@ state binds =<up>=/=<down>= to the ="search"= ring. The command line —
 whose v1 gap list has carried "history" since G2 — adopts the ="command"=
 ring in the same slice; one primitive, two consumers, which is the reason
 it is a module and not a session field (S-8). Persistence across restarts
-is deferred with session persistence (Phase 11).
+landed with Phase 11's sessions (2026-09-29, PS-3): the session file
+carries both rings, restored before the file argument opens
+(=docs/workspaces_sessions.org= WS-10).
 
 * 11. Keybindings — the paradigm map
 - =runtime/core= :: Commands + the =search=/=replace-pending= state keymaps
@@ -574,7 +576,7 @@ search-related.
   line share it
 
   /Rationale:/ First consumer builds the primitive both need; persistence
-  belongs to Phase 11 sessions
+  belongs to Phase 11 sessions (landed PS-3, 2026-09-29)
 
 - S-9 — Query builder :: Lua sugar producing a plain spec table; the spec is
   the boundary contract
@@ -668,7 +670,8 @@ fmt, live smoke) and reconciles this doc + the project plan.
   2026-09-10 (KS-6): =C-s=/=C-r= and the regexp pair, a second =C-s=
   stepping inside the search, =M-%= over =replace-pending= —
   =docs/keybinding_packages.org= §5./
-- *Search history persistence* — Phase 11 sessions.
+- +*Search history persistence* — Phase 11 sessions.+ /Landed 2026-09-29
+  (PS-3)./
 - *=regex-cursor= / materialized-text cache / windowed scanning* —
   named contingencies, built only on harness evidence.
 - *Overlay adoption for selection painting* — the store supports it;

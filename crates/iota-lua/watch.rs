@@ -928,6 +928,18 @@ mod tests {
     use crate::runtime::LuaRuntime;
     use crate::test_support::{TEST_CLIENT, cmd, setup, view_text};
 
+    /// The owner thread never reaches Lua: its body takes the command
+    /// channel, the result channel and the doorbell, and nothing else
+    /// (docs/workspaces_sessions.org §10) — every `&Lua`-taking entry point
+    /// of this module runs on the main thread. `Lua` is `Send` under mlua's
+    /// `send` feature, so the compiler would let a parameter through; this
+    /// coercion would not.
+    #[test]
+    fn the_owner_thread_takes_only_channels_and_the_waker() {
+        let _: fn(&Receiver<Command>, &Sender<Observed>, &Mutex<Waker>, Duration, Duration) =
+            owner_thread;
+    }
+
     /// Two distinct identities: two files have different inodes.
     fn identities() -> (FileIdentity, FileIdentity) {
         let dir = tempfile::tempdir().unwrap();

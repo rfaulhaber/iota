@@ -175,7 +175,8 @@ results buffers (SR-6), and the styled-span render bake (TS-3/SR-2).
 
   /Rationale:/ Mechanism/policy is the house split (M-1, S-11, CG1-8). Keying
   by (server, root) is what makes two workspaces sharing a server name get
-  separate instances — the Phase 11 workspace story inherits it. Deferring
+  separate instances — the Phase 11 workspace story inherited it (PS-2: the
+  fallback root is the buffer's workspace root). Deferring
   multi-server routing is honest scope control: it is pure additive policy
   atop this design, and building it against zero real use cases is how APIs go
   wrong (the reference-extension lesson).
@@ -290,7 +291,9 @@ results buffers (SR-6), and the styled-span render bake (TS-3/SR-2).
   (Phase 8; source API shape in §12), semantic tokens (tree-sitter owns
   highlighting; revisit never, probably), inlay hints (needs virtual text =
   client affordance = wire; queued behind the same trigger as L-2's revisit),
-  =workspace/didChangeWatchedFiles= (needs the =notify= integration, unbuilt),
+  =workspace/didChangeWatchedFiles= (the =notify= watcher exists since Phase
+  11 — =docs/workspaces_sessions.org= WS-16 — but forwarding its events to
+  servers was excluded there; still out),
   snippets (needs placeholder infrastructure, Phase 8+), =willSaveWaitUntil=
   (synchronous-blocking by design — conflicts with goal #2; declined in
   capabilities). A =buffer-save= typed event lands in LS-2 (closing the E-2

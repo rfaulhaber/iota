@@ -3,6 +3,7 @@
 //! readbacks.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use iota_core::editor::Editor;
 use iota_core::view::ViewId;
@@ -10,6 +11,7 @@ use tokio::runtime::Handle;
 
 use crate::command::Dispatcher;
 use crate::keymap::{InputRouter, install, install_cua, install_emacs, install_vim};
+use crate::lsp::TransportFactory;
 use crate::runtime::LuaRuntime;
 use crate::scheduler::Scheduler;
 use crate::ui;
@@ -19,23 +21,65 @@ use crate::ui;
 /// per-client isolation.
 pub(crate) const TEST_CLIENT: u64 = 0;
 
-pub(crate) fn setup() -> (LuaRuntime, Dispatcher, InputRouter, ViewId) {
+/// Which keybinding package a test runtime loads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Package {
+    Vim,
+    Emacs,
+    Cua,
+}
+
+impl Package {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Package::Vim => "vim",
+            Package::Emacs => "emacs",
+            Package::Cua => "cua",
+        }
+    }
+}
+
+/// The runtime every `setup*` builds: one empty buffer in one view, the
+/// dispatcher and the keymap layer, then `package`. With `lsp`, the LSP
+/// layer is installed over that transport factory before the runtime files
+/// load (lsp.lua binds `iota.lsp` as it loads), on the scheduler the
+/// dispatcher runs; the sync debounce is long enough that no `didChange`
+/// fires mid-test.
+pub(crate) fn setup_package(
+    package: Package,
+    lsp: Option<TransportFactory>,
+) -> (LuaRuntime, Dispatcher, InputRouter, ViewId) {
     let mut editor = Editor::new();
     let buffer = editor.create_buffer_from_text("");
     let view = editor.open_view(buffer).unwrap();
+    if package == Package::Emacs {
+        editor.view_mut(view).unwrap().set_viewport_height(10);
+    }
 
     let runtime = LuaRuntime::new(editor).unwrap();
     ui::install(runtime.lua()).unwrap();
     crate::register::install(runtime.lua()).unwrap();
     let scheduler = Arc::new(Scheduler::new(Handle::current()));
-    let dispatcher = Dispatcher::new(scheduler);
+    let dispatcher = Dispatcher::new(Arc::clone(&scheduler));
     dispatcher.install(runtime.lua()).unwrap();
+    if let Some(factory) = lsp {
+        crate::lsp::install_with(runtime.lua(), scheduler, Duration::from_secs(60), factory)
+            .unwrap();
+    }
     install(runtime.lua()).unwrap();
-    // Most tests exercise the vim package (normal mode, operators), so load
-    // it; `baseline_default_is_neutral` builds its own neutral runtime.
-    install_vim(runtime.lua()).unwrap();
+    match package {
+        Package::Vim => install_vim(runtime.lua()).unwrap(),
+        Package::Emacs => install_emacs(runtime.lua()).unwrap(),
+        Package::Cua => install_cua(runtime.lua()).unwrap(),
+    }
 
     (runtime, dispatcher, InputRouter::new(), view)
+}
+
+/// Most tests exercise the vim package (normal mode, operators), so this
+/// loads it; `baseline_default_is_neutral` builds its own neutral runtime.
+pub(crate) fn setup() -> (LuaRuntime, Dispatcher, InputRouter, ViewId) {
+    setup_package(Package::Vim, None)
 }
 
 pub(crate) fn view_text(runtime: &LuaRuntime, view: ViewId) -> String {
@@ -98,20 +142,7 @@ pub(crate) fn caret_line(rt: &LuaRuntime, v: ViewId) -> usize {
 /// Like [`setup`], but loads the opt-in cua package instead of vim. cua
 /// stays in the modeless `insert` state, so tests never switch state.
 pub(crate) fn setup_cua() -> (LuaRuntime, Dispatcher, InputRouter, ViewId) {
-    let mut editor = Editor::new();
-    let buffer = editor.create_buffer_from_text("");
-    let view = editor.open_view(buffer).unwrap();
-
-    let runtime = LuaRuntime::new(editor).unwrap();
-    ui::install(runtime.lua()).unwrap();
-    crate::register::install(runtime.lua()).unwrap();
-    let scheduler = Arc::new(Scheduler::new(Handle::current()));
-    let dispatcher = Dispatcher::new(scheduler);
-    dispatcher.install(runtime.lua()).unwrap();
-    install(runtime.lua()).unwrap();
-    install_cua(runtime.lua()).unwrap();
-
-    (runtime, dispatcher, InputRouter::new(), view)
+    setup_package(Package::Cua, None)
 }
 
 pub(crate) fn cmd(
@@ -130,19 +161,7 @@ pub(crate) fn cmd(
 }
 
 pub(crate) fn setup_emacs() -> (LuaRuntime, Dispatcher, InputRouter, ViewId) {
-    let mut editor = Editor::new();
-    let buffer = editor.create_buffer_from_text("");
-    let view = editor.open_view(buffer).unwrap();
-    editor.view_mut(view).unwrap().set_viewport_height(10);
-    let runtime = LuaRuntime::new(editor).unwrap();
-    ui::install(runtime.lua()).unwrap();
-    crate::register::install(runtime.lua()).unwrap();
-    let scheduler = Arc::new(Scheduler::new(Handle::current()));
-    let dispatcher = Dispatcher::new(scheduler);
-    dispatcher.install(runtime.lua()).unwrap();
-    install(runtime.lua()).unwrap();
-    install_emacs(runtime.lua()).unwrap();
-    (runtime, dispatcher, InputRouter::new(), view)
+    setup_package(Package::Emacs, None)
 }
 
 /// Answer the clipboard read a yank parks on (P4-21) the way a client

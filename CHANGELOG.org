@@ -20,7 +20,11 @@ async model and yield-effect vocabulary — a slow server or a slow
 source never blocks a keystroke. Phase 10 (keybinding packages)
 follows: explainable keys, the emacs package, the vim package's
 completion, a buffer switcher and jump list, and a parity table that
-runs one scenario set under vim, emacs and cua.
+runs one scenario set under vim, emacs and cua. Phase 11 (workspaces
+and sessions) closes the set: plural workspaces, a session restored at
+the next start, files changed by other programs noticed, unsaved
+changes kept across a crash, and a preview before a multi-file edit
+lands.
 
 ** LSP
 - Server lifecycle: =iota.lsp.register=/=ensure=, spawn,
@@ -261,6 +265,8 @@ runs one scenario set under vim, emacs and cua.
   workspace edit that loads a file not open, asked or not.
 - The debug client shows the server's last words — a quit's report —
   before it exits.
+- Phase 11 closed 2026-10-12 (=docs/workspaces_sessions.org= PS-7)
+  with no wire change: the protocol stays at 2.1.
 
 ** Protocol
 - Wire 1.x → 2.0 (GC-P), breaking: the GU-1 =Style= widening
@@ -273,6 +279,15 @@ runs one scenario set under vim, emacs and cua.
   negotiated (2, 0).
 - Both bumps done under the beta interoperability waiver and re-pinned
   in the golden-message corpus; neither is a Lua-surface break.
+
+** Fixed (2026-10-12 Phase 11 closing)
+- vim's =:= line reaches every command by name, hyphens included:
+  =:set-option=, =:workspace-open=, =:lsp-rename=, =:recover-list=. The
+  ex parser cut a name at its first hyphen and ran the prefix
+  (=:lsp-rename= ran =lsp= with =-rename= as its argument: "unknown
+  command: lsp"). =:b2= is still =:b 2=, and =:s-a-b-= is still a
+  substitute with =-= as its delimiter. Found by the parity table's new
+  rename rows.
 
 ** Fixed (2026-09-08 review remediation)
 - An atomic save no longer rewrites what it saves onto: an existing

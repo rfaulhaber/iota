@@ -533,7 +533,9 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     buffer-local (mode scope read-only); =get=, =describe=, =definitions=.
     Workspace is a single implicit instance (decision #9); Phase 11 keys it by id
     and resolves the active workspace from the view/client context — the
-    =#[ignore]=d two-workspace core test stays the anchor. *First consumer
+    =#[ignore]=d two-workspace core test stays the anchor /(done, PS-2
+    2026-09-28: keyed by id, the active workspace resolved from the buffer,
+    the test un-ignored unchanged)/. *First consumer
     (S-5):* =iota.syntax.indent_unit= now takes the buffer and resolves
     =indent_width= *over* =indent_units[lang]= (nil default falls through, so the
     neutral =:set-language= indent path is unchanged); neutral =set-option=/
@@ -1892,8 +1894,9 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
       each successful write; the write job compares before
       =write_atomic= and fails with a =changed_on_disk= code; the
       =save= command prompts to overwrite and retries with =force=.
-      The watcher-driven /reload/ prompt is Phase 11 (below); this is
-      the cheap half, the one that prevents the loss.
+      The watcher-driven /reload/ prompt is Phase 11 (below; landed
+      PS-4, 2026-09-29); this is the cheap half, the one that prevents
+      the loss.
     - [X] /F7 — grapheme boundaries as a motion unit/ (~1 slice, core
       + Lua, no wire). /Landed 2026-09-28 as one slice
       (=docs/text-units.org=): =TextUnit::{Char, Grapheme}= and
@@ -2027,7 +2030,7 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     CHANGELOG's Phase 10 header and ARCHITECTURE's status read beta; §12
     stands at 8/8 — BETA.
 
-81. [ ] (opened 2026-09-28): *Workspaces and sessions* (Phase 11) — design
+81. [X] (opened 2026-09-28, closed 2026-10-12): *Workspaces and sessions* (Phase 11) — design
     opened as =docs/workspaces_sessions.org= (decisions WS-1..WS-23,
     slices PS-1..PS-7). One doc for the phase's four families:
     workspaces (exclusive per-buffer membership in core with a reverse
@@ -2161,6 +2164,21 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     tests, each behavior mutation-checked; workspace green, clippy
     clean; live smoke under a scripted LSP fixture: decline, then
     accept, across an open and an unopened file.
+    PS-7 landed 2026-10-12 — the closing reconcile. The parity table
+    gained a per-row stage and four rows (=reload= on a modified file
+    answered =n= and =y=; a two-file rename declined and accepted) under
+    vim's =:= and emacs's =M-x=, and those rows found vim's ex parser
+    cutting every hyphenated command name at the hyphen (=:lsp-rename=
+    ran =lsp=) — fixed with a test; the serializer's userdata refusal,
+    the =PROTOCOL_VERSION= (2, 1) pin, the watcher's owner-thread
+    coercion pin and the journal's spawned-body scan close §10. Every
+    doc pointer in PS-7's list reconciled, three KNOWN-ISSUES entries,
+    README and ARCHITECTURE at Phase 11. Live smoke: a split layout
+    with a two-cursor set restored across a quit, a journal offered and
+    accepted after =kill -9=; =:bench 500= on a 319 KB buffer with the
+    journal and the watcher armed, p50 197 µs. 1739 tests, clippy and
+    fmt clean. Phase 11 DONE; CI on the three hosts recorded after the
+    push.
 82. [ ] (opened 2026-09-29): *Interactive commands* — design opened as
     =docs/commands.org= (decisions MX-1..MX-12, slices MXS-1..MXS-2),
     a digression between PS-2 and PS-3 pulled forward from Phase 12's
@@ -2667,7 +2685,7 @@ completion → LSP → vim/emacs → workspaces → docs. The real questions:
     comfortable doing so, probably after some time of daily driving, and then make an announcement when I feel that that is solid
     enough
 
-* TODO Post-Core Phases [2/5]
+* TODO Post-Core Phases [3/5]
 (Sequencing below is intent, not schedule. Re-plan at alpha.)
 
 ** DONE Phase 8: Completion Framework (1-2 months)
@@ -2739,7 +2757,13 @@ decisions K-1..K-14, slices KS-1..KS-9; plan item 80. Closed
 2026-09-28: KS-1..KS-9 and item 79's three now-slices landed, and the
 closing commit flipped the status lines to beta.)/
 
-** TODO Phase 11: Workspaces and Sessions (1-2 months)
+** DONE Phase 11: Workspaces and Sessions (1-2 months)
+CLOSED: [2026-10-12 Mon]
+/Closed 2026-10-12 (PS-7, =docs/workspaces_sessions.org= §11): PS-1..PS-7
+landed between 2026-09-28 and 2026-10-12, each with its live smoke; the
+two-workspace test runs un-ignored; the protocol stays at 2.1; the
+keystroke budget holds with the journal and the watcher armed. Release
+stage stays /beta/; Phase 12 → 1.0./
 Workspace management UI over the already-plural settings API; switching;
 session persistence (incl. detached-view cursor snapshots); project
 detection. Un-ignore the Phase 1 two-workspace test — it must pass without
@@ -2833,7 +2857,8 @@ scheduled; each gets a design pass before code.
 | 7. Search                | 1-2 mo           | ~20 mo         | Sequencing only                   |
 | ALPHA                    |                  | ~20 mo nominal | Externally: say "when it's ready" |
 | BETA (8-10)              |                  | 2026-09-28     | Reached                           |
-| 11-12 → 1.0              |                  | ~33 mo nominal | Re-plan at beta                   |
+| 11. Workspaces/sessions  |                  | 2026-10-12     | Done                              |
+| 12 → 1.0                 |                  | ~33 mo nominal | Re-plan at beta                   |
 
 Solo-project reality: nominal numbers assume sustained focus with no
 surprises. For any external commitment, multiply by 1.5–2 or, better, commit

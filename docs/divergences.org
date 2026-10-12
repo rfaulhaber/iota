@@ -114,7 +114,7 @@ captures, and scroll anchors.
 - [ ] Consider migrating the invariant test to =proptest= for shrinking (the
   deterministic LCG covers the invariant today without a new dependency).
 
-** TODO D5 — View / Workspace / Client entities [/]
+** TODO D5 — View / Workspace / Client entities [5/8]
 /Status: largely resolved 2026-06-28; clients deferred to Phase 4./
 
 =DESIGN.org= §2.1: =Editor= owns =workspaces=, =buffers=, =views=, =clients=,
@@ -126,19 +126,22 @@ and a =buffer_views= reverse index. *Cursors live in views* (decision #4).
 - [X] =Cursor= rebuilt on marks (=crates/iota-core/cursor.rs=): =(anchor: Mark, head: Mark, kind)= resolving against the buffer. Cursors remap for free
   across edits from any view — covered by =edit_remaps_cursors_in_all_views=.
 - [X] =Workspace= (=crates/iota-core/workspace.rs=): root + buffer membership;
-  plural API with one implicit default. =#[ignore]=d two-workspace test
-  present (un-ignore when settings resolution lands, Phase 3/11).
+  plural API with one implicit default. The =#[ignore]=d two-workspace test
+  was un-ignored unchanged by Phase 11 (PS-2, 2026-09-28) — it passed against
+  the API it was written for; membership became exclusive with a reverse
+  index (=docs/workspaces_sessions.org= WS-1).
 - [X] =EditorState= → =Editor= (=crates/iota-core/editor.rs=): owns buffers,
   views, workspaces, and the =buffer_views= reverse index; created buffers
   join the default workspace; =iota-lua= updated to the new name.
 - [ ] =view-local highlights= / soft-wrap state on =View= — deferred to their
   feature phases (search highlights Phase 7, soft-wrap with the TUI).
-- [ ] Shared-view attachment (mirroring, §3.2) and view GC after a grace period
-  with cursor snapshotting (§3.2 / Phase 11) — deferred. /Phase 11 (2026-09-28):
-  the grace period is retired — a snapshot taken before the close and a
-  per-path position store give a returning client its cursors back
-  without a live view (=docs/workspaces_sessions.org= WS-11); closes at
-  PS-7. Mirroring itself shipped as F-3 (=docs/protocol.org=)./
+- [X] Shared-view attachment (mirroring, §3.2) and view GC after a grace period
+  with cursor snapshotting (§3.2 / Phase 11). /Closed 2026-10-12 (PS-7) as
+  superseded: the grace period is retired — a snapshot taken before the
+  close and a per-path position store give a returning client its cursors
+  back without a live view (=docs/workspaces_sessions.org= WS-11, landed
+  PS-3), and =DESIGN.org= §3.2 now reads that way. Mirroring itself shipped
+  as F-3 (=docs/protocol.org=)./
 - [ ] =ClientConn= / =clients= — deferred to Phase 4, when the protocol exists
   and there is something concrete for a client to be.
 - [ ] Scroll anchor is a plain byte offset; revisit as a mark-backed anchor

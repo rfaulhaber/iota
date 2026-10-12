@@ -23,7 +23,7 @@ pub mod lsp;
 mod macros;
 pub mod node;
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod parity;
 pub mod paths;
 pub mod project_search;

@@ -122,10 +122,18 @@ function iota.vim.ex.parse(line)
     if range then return "goto-line", { range = range } end
     return nil
   end
-  -- The command name: letters, optionally `!`-suffixed; or a lone symbol.
-  local name, body = rest:match("^(%a+!?)(.*)$")
+  -- The command name: letters with inner hyphens — every core command is
+  -- reachable by name (`set-option`, `lsp-rename`) — optionally `!`-suffixed;
+  -- or a lone symbol. A digit ends the name, so `:b2` stays `:b 2`.
+  local name, body = rest:match("^(%a[%a%-]*!?)(.*)$")
   if not name then
     name, body = rest:match("^(%S+)(.*)$")
+  end
+  -- `:s-a-b-` is a substitute with `-` as its delimiter, not a command
+  -- named `s-a-b-`.
+  local head = name and name:match("^(%a+)")
+  if head == "s" or head == "substitute" then
+    name, body = head, rest:sub(#head + 1)
   end
   if name == "s" or name == "substitute" or name == "&" then
     return "s", { range = range, body = body }

@@ -3050,6 +3050,51 @@ pub(crate) mod tests {
         assert_eq!(rt.eval::<i64>("return PINGS").unwrap(), 2);
     }
 
+    /// Every core command is reachable from the ex line by name
+    /// (docs/keybinding_packages.org §4.1), hyphens included — `:set-option`,
+    /// `:lsp-rename`, `:workspace-close!`. Digits still end the name, so
+    /// `:b2` is `:b 2`, and `:s` with `-` as its delimiter is still a
+    /// substitute.
+    #[tokio::test]
+    async fn ex_line_reaches_hyphenated_command_names() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"PONGS = {}
+               iota.command.define("ping-pong", function(ctx)
+                 PONGS[#PONGS + 1] = table.concat(ctx.args, ",")
+               end)"#,
+        );
+        set_state(&rt, v, "normal");
+        for token in [
+            ":", "p", "i", "n", "g", "-", "p", "o", "n", "g", " ", "x", "<cr>",
+        ] {
+            key(&mut r, &rt, &mut d, v, token);
+        }
+        assert_eq!(
+            rt.eval::<String>("return table.concat(PONGS, ';')")
+                .unwrap(),
+            "x"
+        );
+        rt.exec(
+            r#"
+            local function parsed(line)
+              local name, args = iota.vim.ex.parse(line)
+              return name, args
+            end
+            local name, args = parsed("workspace-close! proj")
+            assert(name == "workspace-close!" and args[1] == "proj", name)
+            name, args = parsed("b2")
+            assert(name == "b" and args[1] == "2", name)
+            name, args = parsed("s-a-b-")
+            assert(name == "s" and args.body == "-a-b-", tostring(name) .. " " .. tostring(args.body))
+            name, args = parsed("3,5s/x/y/")
+            assert(name == "s" and args.range and args.body == "/x/y/", name)
+            "#,
+        )
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn select_all_matches_accepts_spec_flags() {
         let (rt, mut d, mut r, v) = setup();
@@ -11175,6 +11220,8 @@ pub(crate) mod tests {
             end
             raises(function() end, "cannot serialize a function")
             raises({ f = print }, "cannot serialize a function")
+            raises(iota.buffers()[1], "cannot serialize a userdata")
+            raises({ b = iota.buffers()[1] }, "cannot serialize a userdata")
             raises(0/0, "NaN")
             assert(iota.deserialize(iota.serialize(math.huge)) == math.huge)
             assert(iota.deserialize(iota.serialize(-math.huge)) == -math.huge)

@@ -603,7 +603,10 @@ nothing recorded what was on disk when a buffer was read, and nothing
 checked before a save, so a file another program edited after it was
 opened was overwritten silently. The watcher-driven /reload/ prompt over
 the same identity is Phase 11's; this is the cheap half, the one that
-prevents the loss.
+prevents the loss. /The watcher landed 2026-09-29 (Phase 11 PS-4,
+=docs/workspaces_sessions.org= WS-16..WS-18): a clean buffer reloads in
+place with its carets kept, a modified one is flagged for this check, and
+=reload= asks before discarding./
 #+end_quote
 
 *** 8.5.1 Decisions
@@ -654,7 +657,8 @@ prevents the loss.
   the design can make it — one closure, one thread, no await between. A
   separate "is it changed?" primitive Lua calls before staging would leave
   the write itself unguarded. Deleted-is-fine follows vim (=:w= recreates;
-  the warning is on focus, which is Phase 11's watcher).
+  the warning is on focus, which is Phase 11's watcher — landed as PS-4:
+  a removal is reported when it happens, and saving recreates the file).
 
 - F1-4 :: *The failure crosses the resume boundary with a code.* AL2-2's
   =Outcome(Err)= grows an optional code: the coroutine resumes =nil,

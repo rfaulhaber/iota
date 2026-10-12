@@ -14,7 +14,8 @@ client of a frozen protocol.
 *Status: beta.* Daily-drivable: editing, syntax highlighting,
 structural navigation, search/replace, splits, LSP and completion, vim,
 emacs and CUA keymaps, explainable keys, macros, a buffer switcher and
-jump list. The gaps we ship knowingly are
+jump list, workspaces and sessions, crash recovery. The gaps we ship
+knowingly are
 in [[file:KNOWN-ISSUES.org][=KNOWN-ISSUES.org=]]; everything that breaks a
 config is recorded in [[file:CHANGELOG.org][=CHANGELOG.org=]].
 #+end_quote
@@ -63,6 +64,10 @@ Wire protocol: 2.1 (frozen discipline, see CHANGELOG) · Release stage: beta
 | =:s= in the vim package                              | ✅             |
 | Explainable keys (=describe-key=, command browsers)  | ✅             |
 | Buffer switcher and jump list                        | ✅             |
+| Workspaces (project roots, per-workspace settings)   | ✅             |
+| Sessions: layout, carets and history restored        | ✅             |
+| Reload on external change, crash-recovery journal    | ✅             |
+| Preview before a multi-file rename or code action    | ✅             |
 | Mouse-drag window resize                             | ❌ known issue |
 
 * Install

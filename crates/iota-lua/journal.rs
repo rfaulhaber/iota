@@ -1474,6 +1474,51 @@ mod tests {
             .unwrap();
     }
 
+    // ── The thread boundary (docs/workspaces_sessions.org §10) ───────
+
+    /// The journal has no thread of its own; its off-main-thread work is
+    /// the closures it hands the scheduler — the timer, a write, an orphan
+    /// removal — and none of them may reach Lua: every `&Lua`-taking entry
+    /// point of this module runs on the main thread. `Lua` is `Send` under
+    /// mlua's `send` feature, so a captured handle would compile; each
+    /// spawned body is scanned for one instead.
+    #[test]
+    fn spawned_bodies_never_name_lua() {
+        const SOURCE: &str = include_str!("journal.rs");
+        let production = SOURCE.split("#[cfg(test)]").next().unwrap();
+        let mut bodies = 0;
+        let mut rest = production;
+        while let Some(at) = rest.find(".spawn(") {
+            let body = &rest[at + ".spawn(".len()..];
+            let mut depth = 1usize;
+            let mut end = body.len();
+            for (i, c) in body.char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = i;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let closure = &body[..end];
+            assert!(
+                !closure.to_ascii_lowercase().contains("lua"),
+                "a spawned body names Lua:\n{closure}"
+            );
+            bodies += 1;
+            rest = &body[end..];
+        }
+        assert_eq!(
+            bodies, 3,
+            "the spawn sites: the timer, a write, an orphan removal"
+        );
+    }
+
     // ── Cadence (WS-20) ──────────────────────────────────────────────
 
     #[tokio::test]

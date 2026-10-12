@@ -970,7 +970,7 @@ another.
   dropped, so its rows are never settled; they keep the preview's text
   and =<cr>= on them only says the edit has not finished.
 
-* 9. Slice plan [/]
+* 9. Slice plan [7/7]
 ** DONE PS-1 — foundations: state dir, =iota.fs=, serializer
 CLOSED: [2026-09-28 Mon]
 =resolve_state_dir= and =iota.paths= (WS-14); the three =iota.fs= jobs
@@ -1047,7 +1047,8 @@ gone; a stale version after confirm reports and discards; =<cr>=
 opens the row's file.
 Smoke: a rename across two files under a scripted LSP fixture.
 
-** TODO PS-7 — closing reconcile
+** DONE PS-7 — closing reconcile
+CLOSED: [2026-10-12 Mon]
 The plan item DONE, =docs/divergences.org= D5 (grace period closed as
 superseded, the ignored test ticked), =DESIGN.org= §3.2's lifecycle
 sentence, =docs/tui.org= W-1's open list, =docs/async-loop.org= §8.5's
@@ -1067,32 +1068,60 @@ PS-1 and can land any time after it. PS-7 last.
 * 10. Tests beyond the slice table
 - A property test: any sequence of opens, moves and closes keeps
   =buffer_workspace= and each =Workspace::buffers= mutually consistent.
+  /PS-2: a 400-step random walk in =iota-core='s editor tests./
 - =iota.serialize= round-trips every value it accepts and raises on
-  every value it rejects (userdata, functions, cycles, NaN).
+  every value it rejects (userdata, functions, cycles, NaN). /PS-1's
+  four codec tests; PS-7 added the userdata refusal (a buffer handle,
+  bare and nested), which they had not covered./
 - The three-package parity table gains rows for =reload= on a modified
   buffer (prompt answered =n= keeps the text) and for a rename that
-  prompts and is declined.
+  prompts and is declined. /PS-7: four rows — =reload= answered =n=
+  and =y=, a two-file rename declined and accepted — under vim's =:=
+  line and emacs's =M-x= (cua binds no command line). The table grew a
+  per-row stage (a file on disk; a rust project under a scripted
+  language server) and an =expect_message= column, since a declined
+  prompt leaves the text unchanged and only the message proves the
+  question was asked. The vim rows failed first: the ex parser cut a
+  command name at its first hyphen and ran =lsp= with =-rename= as its
+  argument — every hyphenated core command (=set-option=,
+  =workspace-open=, =recover-list=) was unreachable from =:= despite
+  =docs/keybinding_packages.org= §4.1's promise. Fixed in =ex.lua= with
+  its own test (=:b2= stays =:b 2=, =:s-a-b-= stays a substitute)./
 - A boundary test that the watcher and journal /threads/ never call
   into Lua: every =&Lua=-taking entry point of those modules
   (=install=, =set_waker=, =drain=, =watch=/=unwatch=, =note_edits=,
   =discard=) runs on the main thread, and the thread bodies take only
-  the channel and the waker.
+  the channel and the waker. /PS-7: =Lua= is =Send= under mlua's =send=
+  feature, so the compiler enforces neither. The watcher's owner thread
+  is pinned by coercing =owner_thread= to a function-pointer type whose
+  parameters are the two channels, the doorbell and two durations; the
+  journal has no thread of its own, so its three scheduler closures (the
+  timer, a write, an orphan removal) are scanned in the source for any
+  =lua= reference, the way the golden corpus scans its pins./
 - The golden-message corpus is unchanged by the phase; a test asserts
-  =PROTOCOL_VERSION= is still =(2, 1)= at PS-7.
+  =PROTOCOL_VERSION= is still =(2, 1)= at PS-7. /PS-7:
+  =phase_11_left_the_wire_at_2_1= beside the version; the corpus digest
+  test never moved./
 
-* 11. Done criteria [/]
-- [ ] PS-1..PS-7 landed, each with its live smoke.
-- [ ] =two_workspaces_isolate_buffer_membership= runs un-ignored, and
-  a Lua test resolves one setting to two values in two workspaces.
-- [ ] A full restart round trip under =IOTA_STATE= restores a split
-  layout with multi-cursor sets and offers a journal after a =kill -9=.
-- [ ] No wire change: the golden corpus and =PROTOCOL_VERSION= are
-  untouched.
-- [ ] CHANGELOG carries the Phase 11 section and the =reload= Breaking
-  entry; KNOWN-ISSUES lists the accepted limitations.
-- [ ] Keystroke budget re-measured with the journal tick and the
-  watcher armed on a 200 KB buffer: within the G5-4 budget.
-- [ ] CI green on Linux, macOS and Windows on the closing push.
+* 11. Done criteria [6/7]
+- [X] PS-1..PS-7 landed, each with its live smoke (§12).
+- [X] =two_workspaces_isolate_buffer_membership= runs un-ignored, and
+  a Lua test resolves one setting to two values in two workspaces
+  (PS-2).
+- [X] A full restart round trip under =IOTA_STATE= restores a split
+  layout with multi-cursor sets and offers a journal after a =kill -9=
+  (PS-7's smoke, §12).
+- [X] No wire change: the golden corpus and =PROTOCOL_VERSION= are
+  untouched (=phase_11_left_the_wire_at_2_1=; the corpus digest never
+  moved).
+- [X] CHANGELOG carries the Phase 11 section and the =reload= Breaking
+  entry; KNOWN-ISSUES lists the accepted limitations (no scroll
+  restore, the journal cap, last-writer sessions).
+- [X] Keystroke budget re-measured with the journal tick and the
+  watcher armed on a 200 KB buffer: within the G5-4 budget (319 KB,
+  p50 197 µs, p99 382 µs — §12).
+- [ ] CI green on Linux, macOS and Windows on the closing push
+  (recorded after the push, as at BETA).
 
 * 12. As-built notes
 /(Filled per slice.)/
@@ -1548,3 +1577,62 @@ an unknown value as =multi=; any answer starting with =y= accepts, the
 session prompt's rule; a file opened under a symlinked spelling
 /before/ the command is still classified unopened by the Rust stage
 (=classify_target= compares spellings), as before this slice.
+
+*PS-7 (2026-10-12).* The closing reconcile, with the four §10 items it
+owed. Tests: the parity table (=crates/iota-lua/parity.rs=) gained a
+per-row /stage/ and four rows — =reload= on a modified file answered
+=n= (the text kept, "reload: cancelled" shown) and =y= (the disk text,
+the caret kept), a two-file rename declined (nothing applied, =lib.rs=
+untouched on disk) and accepted (both files renamed, the echo) — under
+vim's =:= line and emacs's =M-x=; the runner settles prompts, io and
+the scripted peer's one request after every key, and an
+=expect_message= column pins a declined prompt to the question having
+been asked. The vim rows failed first: =ex.lua='s name pattern
+=^(%a+!?)= cut =lsp-rename= to =lsp=, so every hyphenated core command
+(=set-option=, =workspace-open=, =recover-list=, =session-save=) was
+unreachable from =:= although =docs/keybinding_packages.org= §4.1
+promised "every core command by name" — the slices' smokes had all
+used the debug client's =:cmd=. Fixed with =^(%a[%a%-]*!?)= — a digit
+still ends the name, so =:b2= is =:b 2=, and a letters-only head of
+=s=/=substitute= keeps =-= as a substitute delimiter — and a keymap
+test over the parse and the keys. =test_support= grew =Package= and
+=setup_package(package, lsp)=, which the three setups now share; the
+LSP layer installs on the dispatcher's scheduler before the runtime
+files load. The serializer test refuses a userdata, bare and nested.
+=phase_11_left_the_wire_at_2_1= beside the version; the owner-thread
+coercion pin in =watch.rs=; the spawned-body source scan in
+=journal.rs= (three sites). Docs: plan item 81 and Phase 11 DONE with
+the timeline row; D5's grace-period box closed and the un-ignored test
+noted; =DESIGN.org= §2.1's workspace bullet and §3.2's lifecycle
+sentence; =docs/tui.org= W-1's two struck items; =docs/async-loop.org=
+§8.5's two pointers; =docs/lsp.org='s L-12 and its (server, root) note;
+=docs/search.org= §10, S-8 and the deferred list; CHANGELOG (the
+intro, the closing bullet, a Fixed subsection for the ex parser);
+KNOWN-ISSUES (the three entries); ARCHITECTURE's status; README's
+quote and four table rows; CLAUDE.md's decision 9 and doc-map row;
+=docs/keybinding_packages.org= §6. Live smoke through the release
+binary over a scratch =IOTA_STATE=/=IOTA_CONFIG= and a =.git=-marked
+project, driven by a prompt-aware Python driver: run 1 opened =a.txt=,
+set a two-cursor set, split, opened =b.txt= in the new window, probed
+the layout (=iota.window.save= with cursors, serialized into a message)
+and quit — one session file; run 2 started without a file argument,
+reported "restored 2 buffers (0 missing)", probed the same layout to
+the cursor, typed three characters, and after 4.5 s held one journal —
+=kill -9=; run 3 refreshed into "Recover unsaved changes in 1 buffer?
+(y/n)" and =y= showed the text. Keystroke budget: =:bench 500= on the
+319 KB =crates/iota-server/lib.rs= with syntax attached, the journal
+timer armed by a typed character and the watcher on the file: p50
+197 µs, p90 239 µs, p99 382 µs, max 648 µs — inside the 1 ms G5-4
+budget (PS-5's 489 µs was a 205 KB buffer measured beside a build; the
+=min=6µs= ticks are the lockstep client's one-behind phantom, AL-1).
+Workspace: 1739 tests passed, clippy clean under =-D warnings=, fmt
+clean on the touched files. The toolchain bump that preceded the slice
+(rustc 1.99) deprecated =fetch_update=; the socket writer's two calls
+moved to =try_update= in their own commit. CI on the three hosts is
+recorded after the push, as the BETA closing did. Two driver lessons
+worth keeping: a fresh open records a path as typed while a restore
+carries it resolved (§8's relative-path case), so a layout comparison
+across a restart compares file names; and a prompt raised after a
+restart is only seen when the lockstep client drains — refresh one
+empty line at a time until it shows, never two (a queued empty line
+answers the prompt as a cancel).

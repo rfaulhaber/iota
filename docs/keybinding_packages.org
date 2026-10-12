@@ -438,7 +438,16 @@ below, substitute on a line, search then jump back; vim's =J=
 column filled in). A =vim_caret= column records where vim's caret
 differs by design (the =<esc>= step-back, a paste, a join). A sixteenth row landed with
 F7 (2026-09-28): deleting a composed character under the caret, the
-same under every package (=docs/text-units.org= TU-4)./
+same under every package (=docs/text-units.org= TU-4). Phase 11's
+closing (2026-10-12, =docs/workspaces_sessions.org= §10) brought four
+more and a per-row /stage/: a file on disk for =reload= answered =n=
+and =y=, a rust project under a scripted language server for a two-file
+rename declined and accepted — each under vim's =:= and emacs's =M-x=,
+cua binding no command line — plus an =expect_message= column, since a
+declined prompt leaves the text unchanged and only the message proves
+the question was asked. The vim rename rows found the ex parser cutting
+a command name at its first hyphen (fixed; §4.1's "every core command
+by name" now holds for =set-option= and =lsp-rename= too)./
 
 * 7. Macros (K-14, built as KS-9)
 - Engine: =RouterState= gains a per-view /recording/ — the tokens fed
