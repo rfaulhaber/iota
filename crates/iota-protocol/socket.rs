@@ -281,14 +281,14 @@ impl<In: DeserializeOwned + Send + 'static> SocketEnd<In> {
         let admitted = if counted {
             self.state
                 .queued_bytes
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
                     (queued + size <= QUEUE_BYTES).then_some(queued + size)
                 })
                 .is_ok()
         } else {
             self.state
                 .oversized
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |slots| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |slots| {
                     (slots < OVERSIZED_SLOTS).then_some(slots + 1)
                 })
                 .is_ok()
