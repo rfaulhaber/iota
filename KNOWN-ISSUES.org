@@ -9,6 +9,17 @@ Re-read at the BETA checkpoint (2026-09-28, =docs/keybinding_packages.org=
 =docs/workspaces_sessions.org= PS-7) added the three persistence
 limitations it shipped with.
 
+* TODO The GUI draws no panel
+
+Completion, hover, signature help and the code-action pick all paint
+through the one server-rendered panel message (=docs/completion.org=
+CP-1, =docs/documentation_and_polish.org= DP-12). The TUI and the debug
+client draw it; the GUI client does not yet (=docs/completion.org=
+CS-1, =docs/gui.org=), so under =--gui= those four show nothing — and
+=lsp-code-action= enters its =pick= state with no list on screen
+(=<esc>= or =C-g= leaves it). The GUI is experimental at 1.0 (DP-29);
+drawing the panel is its next slice.
+
 * TODO Injections highlight — but only highlight
 
 Embedded languages parse and highlight through the injection forest

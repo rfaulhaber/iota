@@ -22,6 +22,7 @@ pub mod lsp;
 #[allow(clippy::unwrap_used)]
 mod macros;
 pub mod node;
+pub mod panel;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod parity;

@@ -2839,7 +2839,9 @@ trigger-gated (2, 2) additions, not built.)/
   today), hover (a one-line echo plus an overflow results buffer, L-2)
   and the code-action pick (a numbered prompt) migrate onto it. First
   cut: one panel per view, completion wins; two at once is CP-1's named
-  wire revisit (a panel id).
+  wire revisit (a panel id). /Landed 2026-10-12 as RS-1
+  (=docs/documentation_and_polish.org= §12): =iota.panel=, hover and
+  signature help on the panel, the pick as a =pick= state./
 - F3 — which-key pending-prefix candidates on that panel, once =desc=
   is backfilled (landed with Phase 10: core, vim and emacs bindings all
   carry one) and =walk= can enumerate continuations.

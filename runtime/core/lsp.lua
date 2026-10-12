@@ -358,23 +358,45 @@ local function fill_locations(ctx, locations, what)
   iota.status(#locations .. " " .. what)
 end
 
--- The last hover's full contents, kept for the overflow split (§7:
--- message-area rendering, multi-line overflow on demand).
+-- ── Panels (docs/documentation_and_polish.org DP-13, DP-14) ──────────
+
+-- Where a request was asked from — the primary caret's offset and the
+-- buffer's version — captured before the request parks. The panel anchors
+-- there, and the DP-13 sweep retires it unpainted when the buffer moved on
+-- or the caret left the line while the server thought.
+local function panel_origin(ctx)
+  return primary_cursor(ctx.view).head, ctx.buffer:version()
+end
+
+local function split_lines(text)
+  local lines = {}
+  for line in (text .. "\n"):gmatch("(.-)\n") do lines[#lines + 1] = line end
+  return lines
+end
+
+-- The last hover's full contents, kept for the overflow split: the panel
+-- shows the head, `lsp-hover-doc` the whole text in the results window.
 local last_hover = nil
 
 iota.command.define("lsp-hover", function(ctx)
+  local head, version = panel_origin(ctx)
   local hover, err = iota.lsp.hover(ctx.view)
   if err then iota.message("lsp: " .. err.message); return end
   if not hover then iota.message("no hover info"); return end
   last_hover = hover.contents
-  local first = hover.contents:match("[^\n]*")
-  local _, rest = hover.contents:gsub("\n", "")
-  if rest > 0 then
-    iota.message(string.format("%s  (%d more line%s — lsp-hover-doc)",
-      first, rest, rest == 1 and "" or "s"))
-  else
-    iota.message(first)
+  -- Markdown stays text (the panel paints rows, not documents). Past the
+  -- panel's height the tail folds into a footer naming where it went.
+  local lines = split_lines(hover.contents)
+  local max = iota.settings.get("panel.max_height", { buffer = ctx.buffer })
+  local rows = lines
+  if #lines > max then
+    rows = {}
+    for i = 1, max - 1 do rows[i] = lines[i] end
+    rows[max] = { { string.format("(%d more — lsp-hover-doc)", #lines - (max - 1)), "panel.detail" } }
   end
+  iota.panel.show(ctx.view, {
+    producer = "hover", anchor = { offset = head }, rows = rows, version = version,
+  })
 end, { desc = "Show hover info for the symbol under the cursor" })
 
 -- The rest of the last hover, in the shared results window (one results
@@ -426,10 +448,31 @@ iota.command.define("lsp-symbols", function(ctx)
 end, { desc = "Search workspace symbols, prompting for a query" })
 
 iota.command.define("lsp-signature", function(ctx)
+  local head, version = panel_origin(ctx)
   local sig, err = iota.lsp.signature(ctx.view)
   if err then iota.message("lsp: " .. err.message); return end
   if not sig then iota.message("no signature help"); return end
-  iota.message(sig.label:match("[^\n]*"))
+  -- One row for the label, the active parameter styled apart by its byte
+  -- range (a newline in a label is one byte, so a space keeps the ranges
+  -- true); one more for the documentation's first line when there is any.
+  local label = (sig.label:gsub("\n", " "))
+  local param = sig.active_parameter and sig.parameters[sig.active_parameter]
+  local row = label
+  if param then
+    row = {}
+    local before = label:sub(1, param.start)
+    local after = label:sub(param.stop + 1)
+    if #before > 0 then row[#row + 1] = { before, "panel.text" } end
+    row[#row + 1] = { label:sub(param.start + 1, param.stop), "panel.selected" }
+    if #after > 0 then row[#row + 1] = { after, "panel.text" } end
+  end
+  local rows = { row }
+  if sig.documentation then
+    rows[2] = { { sig.documentation:match("[^\n]*"), "panel.detail" } }
+  end
+  iota.panel.show(ctx.view, {
+    producer = "signature", anchor = { offset = head }, rows = rows, version = version,
+  })
 end, { desc = "Show signature help at the cursor" })
 
 -- ── Mutating commands (docs/lsp.org §8, LS-5) ───────────────────────
@@ -665,27 +708,69 @@ iota.command.define("lsp-rename", function(ctx)
   iota.message(rename_echo(result))
 end, { desc = "Rename the symbol under the cursor across the workspace" })
 
--- Code actions (§8): titles as a numbered message-area prompt; the pick
--- either stages an edit (applied via L-9), executes a command, or parks
--- again on a resolve round trip — the loop follows whichever chain the
--- server chose, every leg just another yield.
+-- ── The code-action pick (DP-14) ─────────────────────────────────────
+--
+-- `lsp-code-action` lists the server's actions on the panel and enters the
+-- `pick` state; `lsp-code-action-apply` runs the chosen one through the
+-- same chain the prompt used to: stage an edit (applied via L-9), execute
+-- a command, or park on a resolve round trip, every leg just another
+-- yield. A state rather than a mode because every package's state map
+-- outranks modes and claims exactly these keys (`<cr>`, `C-n`, digits as
+-- vim counts); a state is the one layer they all yield to — the command
+-- line's own pattern.
+
+-- Per-view pick: the engine's stash token, the titles, the selected row,
+-- the caret the list anchors at and the state to return to. Keyed by view
+-- id; a destroyed view takes its entry and the engine stash with it.
+local picks = {}
+
+iota.hook.add("view-closed", function(ev)
+  local id = ev and ev.view and ev.view:id()
+  local pick = id and picks[id]
+  if pick then
+    picks[id] = nil
+    iota.lsp.__action_discard(pick.token)
+  end
+end, { id = "lsp.view-closed" })
+
+local function show_pick(view, pick)
+  -- Sticky: the pick closes on accept or cancel, never by the DP-13 sweep.
+  iota.panel.show(view, {
+    producer = "pick", sticky = true, anchor = { offset = pick.head },
+    rows = pick.titles, selected = pick.selected,
+  })
+end
+
+-- Leave the pick: drop its panel and return the view to its resting state.
+local function leave_pick(ctx, pick)
+  picks[ctx.view:id()] = nil
+  iota.panel.close(ctx.view, "pick")
+  ctx.view:set_state(pick.resting)
+end
+
 iota.command.define("lsp-code-action", function(ctx)
+  local head = primary_cursor(ctx.view).head
   local outcome, err = iota.lsp.code_actions(ctx.view)
   if err then iota.message("lsp: " .. err.message); return end
   if not outcome then iota.message("no code actions"); return end
-  local parts = {}
-  for i, title in ipairs(outcome.titles) do
-    parts[#parts + 1] = i .. ") " .. title
-  end
-  local answer = iota.prompt("Code action: " .. table.concat(parts, "  "))
-  local choice = tonumber(answer)
-  local title = choice and outcome.titles[choice]
-  if not title then
-    iota.lsp.__action_discard(outcome.pick)
-    iota.message("code action cancelled")
-    return
-  end
-  local step, perr = iota.lsp.__action_pick(outcome.pick, choice)
+  local id = ctx.view:id()
+  -- Asking again from inside the pick replaces it; the resting state is
+  -- still the one the first pick entered from.
+  local previous = picks[id]
+  if previous then iota.lsp.__action_discard(previous.token) end
+  local pick = {
+    token = outcome.pick, titles = outcome.titles, selected = 0, head = head,
+    resting = previous and previous.resting or ctx.view:state(),
+  }
+  picks[id] = pick
+  show_pick(ctx.view, pick)
+  ctx.view:set_state("pick")
+end, { desc = "Choose and apply a code action at the cursor" })
+
+-- Run action `index` of `pick` — the chain a prompt answer used to start.
+local function run_action(ctx, pick, index)
+  local title = pick.titles[index]
+  local step, perr = iota.lsp.__action_pick(pick.token, index)
   while step do
     if step.edit then
       local go, preview, refused = confirm_edit(ctx, step)
@@ -720,7 +805,66 @@ iota.command.define("lsp-code-action", function(ctx)
   else
     iota.message("nothing to apply")
   end
-end, { desc = "Choose and apply a code action at the cursor" })
+end
+
+-- Apply the selected action, or the one numbered by the argument
+-- (`lsp-code-action-apply 2`). Leaves the pick first so the action runs in
+-- the resting state and owns the status line thereafter.
+iota.command.define("lsp-code-action-apply", function(ctx)
+  local pick = picks[ctx.view:id()]
+  if not pick then iota.message("no code action to apply"); return end
+  local index = tonumber(ctx.args and ctx.args[1]) or (pick.selected + 1)
+  if not pick.titles[index] then iota.message("no such code action"); return end
+  leave_pick(ctx, pick)
+  run_action(ctx, pick, index)
+end, { desc = "Apply the selected code action, or the one numbered by the argument" })
+
+local function move_pick(ctx, delta)
+  local pick = picks[ctx.view:id()]
+  if not pick then return end
+  pick.selected = (pick.selected + delta) % #pick.titles
+  show_pick(ctx.view, pick)
+end
+
+iota.command.define("lsp-code-action-next", function(ctx) move_pick(ctx, 1) end,
+  { desc = "Select the next code action" })
+iota.command.define("lsp-code-action-prev", function(ctx) move_pick(ctx, -1) end,
+  { desc = "Select the previous code action" })
+
+iota.command.define("lsp-code-action-cancel", function(ctx)
+  local pick = picks[ctx.view:id()]
+  if not pick then return end
+  leave_pick(ctx, pick)
+  iota.lsp.__action_discard(pick.token)
+  iota.message("code action cancelled")
+end, { desc = "Dismiss the code-action pick" })
+
+local function by_number(n)
+  return {
+    run = function(ctx) iota.command.run(ctx, "lsp-code-action-apply", { tostring(n) }) end,
+    desc = "Apply code action " .. n,
+  }
+end
+
+-- Exclusive so an unbound key is ignored rather than reaching a package's
+-- map, and `commit` swallows a paste so nothing edits under the list.
+iota.state.define("pick", {
+  exclusive = true,
+  fallback = function(_ctx) end,
+  commit = function(_ctx) end,
+  keymaps = {
+    ["C-n"]    = { run = "lsp-code-action-next" },
+    ["<down>"] = { run = "lsp-code-action-next" },
+    ["C-p"]    = { run = "lsp-code-action-prev" },
+    ["<up>"]   = { run = "lsp-code-action-prev" },
+    ["<cr>"]   = { run = "lsp-code-action-apply" },
+    ["<esc>"]  = { run = "lsp-code-action-cancel" },
+    ["C-g"]    = { run = "lsp-code-action-cancel" },
+    ["1"] = by_number(1), ["2"] = by_number(2), ["3"] = by_number(3),
+    ["4"] = by_number(4), ["5"] = by_number(5), ["6"] = by_number(6),
+    ["7"] = by_number(7), ["8"] = by_number(8), ["9"] = by_number(9),
+  },
+})
 
 -- ── The completion source (docs/completion.org CP-9, CS-3) ──────────
 

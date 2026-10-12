@@ -255,6 +255,10 @@ Rust changes. No wire change.
   §8: its choices come from an LSP round trip inside the body, which is
   a mid-body read.
 
+  /(Superseded for the code-action pick, 2026-10-12: it is a panel list
+  in a =pick= state — =docs/documentation_and_polish.org= DP-14, RS-1
+  as-built. The overwrite, threshold and reload questions stand.)/
+
 - MX-12 :: *Non-goals now:* the fuzzy palette (F5, Phase 12); a
   yield-based =iota.read(prompt, opts)= for mid-body reads (demand-
   gated, §8); an =M-:= evaluator; =args= on a keymap entry (a closure
@@ -410,7 +414,7 @@ prompt; "keep" means the command reads =ctx.args= as today.
 | =goto-line=, =s=, =ex-range-error= | keep                                                                           | —     | named =ctx.args= keys from vim's grammar                        |
 | =mouse-click=            | keep                                                                                     | —     | client-driven, never interactive                                |
 | vim aliases (=b=, =bd=, =e!=, …) | keep                                                                             | —     | pass =ctx.args= through; the target's front door prompts        |
-| =lsp-code-action=        | keep =iota.prompt=                                                                       | —     | MX-11: a mid-body pick over an LSP result                       |
+| =lsp-code-action=        | panel pick in a =pick= state (DP-14, RS-1 2026-10-12)                                    | —     | superseded MX-11's clause; no =iota.prompt= remains here        |
 | =save= overwrite y/n     | keep =iota.prompt=                                                                       | —     | MX-11                                                           |
 
 Package effects worth naming: vim's =:e<cr>= and =:b<cr>= now prompt
@@ -450,7 +454,7 @@ clears it when =M-x= returns).
   at finish.
 - *=<tab>= on a =string= parameter:* no candidates, nothing opens.
 - *Mid-body reads* (a body that learns what to ask only after a yield,
-  like the code-action pick): out of scope; =iota.prompt= (MX-11), or
+  like the code-action pick was before DP-14): out of scope; =iota.prompt= (MX-11), or
   the demand-gated =iota.read= — a park effect woken by a Lua
   =iota.command.__wake(token, value)= over the existing =ResumeGate=,
   whose reads would share this vocabulary but resume on the next pump.

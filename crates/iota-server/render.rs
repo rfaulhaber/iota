@@ -16,9 +16,9 @@
 use iota_core::buffer::{Buffer, BufferId};
 use iota_core::editor::Editor;
 use iota_core::view::{View, ViewId as CoreViewId};
-use iota_lua::completion;
 use iota_lua::diagnostics;
 use iota_lua::highlight::{self, LineSpan, StyleDef, UnderlineKind as EngineUnderline};
+use iota_lua::panel;
 use iota_protocol::{
     CursorMarker, LineUpdate, Panel, PanelAnchor, PanelRow, Rgb, Style, StyleId, StyleTableUpdate,
     StyledSpan, UnderlineKind, ViewDelta, ViewId as WireViewId, ViewSnapshot,
@@ -55,11 +55,12 @@ pub(crate) struct RenderState {
     /// damages no lines, so this is what makes every window showing the
     /// buffer repaint its squiggles independently.
     pub(crate) diag_epoch: u64,
-    /// The view's completion-panel epoch as of this render
-    /// (docs/completion.org CP-1) — the same mechanism, view-scoped. A
-    /// mismatch makes `render_view` re-emit the panel (or its close) ahead
-    /// of the render message; it does not force a snapshot, since the
-    /// panel rides its own notification.
+    /// The view's merged panel epoch as of this render (docs/completion.org
+    /// CP-1, documentation_and_polish.org DP-12: completion's epoch plus
+    /// the generic store's) — the same mechanism, view-scoped. A mismatch
+    /// makes `render_view` re-emit the panel (or its close) ahead of the
+    /// render message; it does not force a snapshot, since the panel rides
+    /// its own notification.
     pub(crate) panel_epoch: u64,
     /// A signature of the view's non-collapsed cursors — every `(anchor,
     /// head)` pair, hashed; `0` when every cursor is collapsed
@@ -173,7 +174,7 @@ pub(crate) fn render(
         path,
         overlay_epoch,
         diag_epoch,
-        panel_epoch: completion::epoch(lua, core_view),
+        panel_epoch: panel::epoch(lua, core_view),
         selection_sig,
     };
     // Snapshot on a viewport change (resize / scroll), on — the multi-client
@@ -246,17 +247,18 @@ pub(crate) fn render(
     Some((Render::Delta(delta), state))
 }
 
-/// Build `core_view`'s wire panel from the engine's session data (CP-1):
-/// rows arrive pre-paged and pre-styled, so this is a pure representation
-/// change. `None` when the view shows no panel (no session, or the filter
-/// matches nothing).
+/// Build `core_view`'s wire panel from the engine's winning producer
+/// (CP-1, DP-12): completion's session while it has rows, else the
+/// generic store's highest-priority one. Rows arrive pre-paged and
+/// pre-styled, so this is a pure representation change. `None` when the
+/// view shows no panel.
 pub(crate) fn panel(lua: &Lua, core_view: CoreViewId, wire_view: WireViewId) -> Option<Panel> {
-    let data = completion::panel(lua, core_view)?;
+    let data = panel::winner(lua, core_view)?;
     Some(Panel {
         view: wire_view,
         anchor: match data.anchor {
-            completion::PanelDataAnchor::Text { line, col } => PanelAnchor::Text { line, col },
-            completion::PanelDataAnchor::EchoArea => PanelAnchor::EchoArea,
+            panel::PanelDataAnchor::Text { line, col } => PanelAnchor::Text { line, col },
+            panel::PanelDataAnchor::EchoArea => PanelAnchor::EchoArea,
         },
         rows: data
             .rows

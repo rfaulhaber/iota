@@ -387,6 +387,8 @@ transient-UI framework's business, post-1.0); a dynamic grammar loader
   under =--gui= the pick is unusable until it does; the GUI is
   experimental at 1.0 (DP-29), and the as-built records this.
 
+  /(As built, RS-1: the pick is a =pick= *state*, not a mode — §12.)/
+
 ** Display polish
 - DP-15 :: *Tabs: the client expands a tab to the next stop of a
   client-local width; the server owns indentation policy.* TUI:
@@ -785,7 +787,8 @@ on programmer errors. Settings =panel.max_height=, =panel.max_width=.
 ** 4.3 Migrations
 =lsp.lua=: =lsp-hover= and =lsp-signature= become panel producers;
 =lsp-code-action= opens the pick; =lsp-code-action-apply= is new; the
-=pick= mode is defined lazily beside completion's. =lsp.rs=:
+=pick= mode is defined lazily beside completion's /(as built: a state —
+§12 RS-1)/. =lsp.rs=:
 =normalize_signature= widened; =normalize_hover= unchanged (one string,
 split into rows in Lua). Style groups =panel.*= registered in
 =syntax.lua='s theme table with completion defaults.
@@ -917,8 +920,9 @@ Phase 12 heading DONE; the timeline row.
 - A release tag pushed with a dirty CHANGELOG =[Unreleased]= heading:
   =release.yml= fails fast on a heading check before building.
 
-* 9. Slice plan [/]
-** TODO RS-1 — the panel seam and the LSP migrations
+* 9. Slice plan [1/13]
+** DONE RS-1 — the panel seam and the LSP migrations
+CLOSED: [2026-10-12 Mon]
 DP-12..DP-14: =panel.rs=, =runtime/core/panel.lua=, the merged epoch
 at both call sites, generic cleanup, the =panel.*= groups and
 settings; hover, signature help (=normalize_signature= widened) and the
@@ -1096,3 +1100,93 @@ The 1.0 bar. All of:
 
 * 12. As-built notes
 /(Filled per slice.)/
+
+*RS-1 (2026-10-12).* The seam as DP-12 reads: =crates/iota-lua/panel.rs=
+holds =PanelData= / =PanelDataAnchor= (moved out of =completion.rs=,
+which re-exports them) and a per-view =BTreeMap<producer, Producer>=
+with its own epoch; =winner= asks =completion::panel= first, =epoch= is
+the sum, =render::panel= / =RenderState.panel_epoch= / =needs_resync=
+read the merged pair, =panel::sweep= runs in =after_segment= right after
+completion's (every segment kind, resumes included — which is what makes
+"never painted" true for a late hover), =panel::clear= in the C-g sweep,
+=panel::forget_view= in =forget_view_state=, which now fires
+=view-closed= itself once every leg has run — the hook no longer rides
+=completion::forget_view=, and the command-line cleanup test moved to
+that seam. =iota.panel.active= says ="completion"= while a session has
+rows, through a row-free =completion::has_panel= probe, so a per-key
+=when= never builds a page. Theme: =panel.text/selected/detail/key= in
+the default table with completion's values, and the engine falls back
+to the completion group each shadows when a theme leaves them out.
+
+What the =show= spec gained over DP-12's sketch: =anchor = { offset }=
+(a byte offset the engine turns into line + scalar column, completion's
+conversion — producers hold offsets, not columns); =version= (the
+version the rows were computed against: hover and signature capture it
+/before/ parking, so a result landing after an edit is swept before any
+paint); =sticky= (opts a producer out of the DP-13 sweep — the pick);
+=priority= (shipped names fixed as DP-12 lists, anything else 50). Rows
+are paged around =selected= as completion pages candidates. =show= is
+=false=, not an error, for a view that is gone; a malformed spec
+raises. Rows must be non-empty.
+
+*The pick is a state, not a mode.* DP-14 sketched a completion-category
+mode gated by =when=; the state map outranks modes (keymap.lua
+=candidate_maps=), vim's normal state claims =<cr>= (deferring only to
+=ui=-category modes) and its router eats =1=..=9= as counts before any
+walk, emacs claims =C-n=/=C-p=/=<cr>=/=<up>=/=<down>= with no deferral
+at all. A state is the one layer every package already yields to — the
+command line's own pattern — so =lsp-code-action= enters an exclusive
+=pick= state (=fallback= and =commit= swallow unbound keys and pastes)
+and returns to the state it entered from, not to =normal=, so an
+insert-state invocation goes back to insert. Keys: =C-n=/=<down>=,
+=C-p=/=<up>= (wrapping), =<cr>= accepts the selection, =1=..=9= pick by
+number (a number past the list is refused and the pick stays), =<esc>=
+and =C-g= cancel (C-g is the state's local cancel, as in the command
+line). Commands: =lsp-code-action-apply [n]=, =-next=, =-prev=,
+=-cancel=. The per-view pick (token, titles, selection, anchor, resting
+state) lives in =lsp.lua=; a =view-closed= hook discards it and the
+engine stash; a second =lsp-code-action= from inside the pick replaces
+it and keeps the first's resting state. Degenerate case found while
+building: another client's =C-g= sweep clears the panel and the engine
+stash under an open pick — the next =<cr>= leaves the state and reports
+"code actions were cancelled" rather than applying anything.
+
+=normalize_signature= returns ={ label, parameters = { { start, stop }
+… }, active_parameter, documentation }=: =[start, stop)= byte offsets
+into the label (string parameter labels placed left to right so a
+repeated name finds its own occurrence; =[start, end]= labels converted
+from the negotiated encoding; a parameter the label cannot place is
+dropped and the active index follows the kept list); =active_parameter=
+1-based on the Lua side; the signature's own =activeParameter= (3.16)
+overrides the top-level one. A multi-line label flattens newlines to
+spaces (one byte each, so the ranges hold). Hover rows are the contents'
+lines up to =panel.max_height= with a =(N more — lsp-hover-doc)= footer
+in =panel.detail=; =lsp-hover-doc= is unchanged.
+
+Tests: fourteen in =panel.rs= (epoch on two producers and a winner
+change, completion over hover and back, close on caret-line and version
+change, the pre-park version, sticky and echo-anchored exemptions,
+replace, =forget_view=, =clear= idempotence, group fallbacks, geometry
+and paging, settings defaults, nine malformed specs); two server seam
+tests (a store producer's panel through =render::panel= with its epoch,
+=forget_view_state= dropping the store and firing the hook last); one
+normalizer test; eleven =lsp.rs= tests over the scripted peer (accept by
+=C-n <cr>=, by number with wrap and the out-of-range refusal, =C-g= and
+=<esc>= cancel, unbound keys and pastes ignored, a closed view's stash,
+a replacing re-ask, the seven existing code-action tests re-driven
+through the state, hover's footer and =lsp-hover-doc=, a late hover
+swept unpainted, the signature's active-parameter spans). Workspace
+green (983 iota-lua, 118 iota-server), clippy clean,
+=panels_are_suppressed_for_clients_that_negotiated_2_0= and the wire
+pins untouched. Live smoke against a scripted python LSP server over
+stdio (hover, signatureHelp, codeAction with a command and an edit),
+through the release binary's debug client: =:cmd lsp-hover= printed
+=panel (0:0):= with nine rows and =(3 more — lsp-hover-doc)=; =:cmd
+lsp-signature= the label row and "The entry point."; =:cmd
+lsp-code-action= two rows with the marker on the first, =:down= moved it
+(the debug client's =:key= sends bare characters only, so =<down>= stood
+in for =C-n= — the same binding), =:enter= applied "rename main to
+fixed" — the buffer read =fn fixed() {}=, the echo said =applied: … (1
+edit)=, and the server saw the =didChange= that followed. The GUI draws
+no panel (completion.org CS-1), so under =--gui= the pick enters its
+state with nothing on screen — recorded in =KNOWN-ISSUES.org=.

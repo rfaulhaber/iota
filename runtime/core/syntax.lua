@@ -133,6 +133,14 @@ iota.syntax.theme = {
   ["completion.matched"]  = { fg = "#61afef", bg = "#3e4452", bold = true },
   ["completion.kind"]     = { fg = "#c678dd", bg = "#3e4452" },
   ["completion.detail"]   = { fg = "#5c6370", bg = "#3e4452" },
+  -- Generic panel groups (docs/documentation_and_polish.org DP-12): hover,
+  -- signature help, the code-action pick and which-key paint through
+  -- these. The engine falls back to the completion group each one shadows
+  -- (text→label, selected, detail, key→kind) when a theme leaves them out.
+  ["panel.text"]          = { fg = "#abb2bf", bg = "#3e4452" },
+  ["panel.selected"]      = { fg = "#282c34", bg = "#61afef" },
+  ["panel.detail"]        = { fg = "#5c6370", bg = "#3e4452" },
+  ["panel.key"]           = { fg = "#c678dd", bg = "#3e4452" },
 }
 
 -- Resolve one theme group *name* to its spec — the overlay path

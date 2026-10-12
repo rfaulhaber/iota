@@ -33,6 +33,7 @@ use iota_lua::completion;
 use iota_lua::journal;
 use iota_lua::keymap::InputRouter;
 use iota_lua::lsp;
+use iota_lua::panel;
 use iota_lua::project_search;
 use iota_lua::replace_jobs;
 use iota_lua::runtime::LuaRuntime;
@@ -819,6 +820,10 @@ impl ServeLoop {
             .and_then(|session| session.conn.focused_core())
             .map(|(_, core)| core);
         completion::sweep(self.runtime.lua(), acting);
+        // The generic panel's sweep (docs/documentation_and_polish.org
+        // DP-13): a hover or signature panel whose caret left its line or
+        // whose buffer moved on closes here, before this segment's render.
+        panel::sweep(self.runtime.lua());
         // Dispatch what the segment queued via `iota.command.spawn` — parked
         // completion gathers, mainly (CS-3). Before the demotion drain, so a
         // spawned command that parks is owned by this segment's owner.
@@ -900,6 +905,7 @@ impl ServeLoop {
         // leaves a late batch nothing to land in (S-12). The epoch bumps reach
         // this same tick's render — every client's panel erases now.
         completion::clear(lua);
+        panel::clear(lua);
         if cancelled > 0
             && let Some(session) = owner.and_then(|id| self.sessions.get(&id))
         {
@@ -1723,11 +1729,11 @@ fn capture_snapshot(
 }
 
 /// Release the per-view state that lives outside the `Editor` for views the
-/// server has just destroyed: the background search scan and the completion
-/// session (plus its bookkeeping) directly, everything else through the
-/// `view-closed` hook `completion::forget_view` fires last, carrying the
-/// view's entry in `snapshots`. Runs after the `Editor` borrow drops — every
-/// leg but the search one calls Lua.
+/// server has just destroyed: the background search scan, the completion
+/// session (plus its bookkeeping) and the generic panel store directly,
+/// everything else through the `view-closed` hook, which fires last,
+/// carrying the view's entry in `snapshots`. Runs after the `Editor` borrow
+/// drops — every leg but the search and panel ones calls Lua.
 fn forget_view_state<'a>(
     runtime: &LuaRuntime,
     closed: impl IntoIterator<Item = &'a CoreViewId>,
@@ -1735,7 +1741,9 @@ fn forget_view_state<'a>(
 ) {
     for &core in closed {
         search_jobs::forget_view(runtime.lua(), core);
-        completion::forget_view(runtime.lua(), core, snapshots.remove(&core));
+        completion::forget_view(runtime.lua(), core);
+        panel::forget_view(runtime.lua(), core);
+        iota_lua::view::notify_view_closed_with(runtime.lua(), core, snapshots.remove(&core));
     }
 }
 
@@ -2449,7 +2457,7 @@ fn needs_resync(
     }
     // A panel change bumps no buffer version; without this a mirror showing
     // the session's view as a non-focused window would never learn of it.
-    if last.map_or(0, |state| state.panel_epoch) != completion::epoch(runtime.lua(), core) {
+    if last.map_or(0, |state| state.panel_epoch) != panel::epoch(runtime.lua(), core) {
         return true;
     }
     match (last, view_viewport(runtime, core)) {
@@ -5374,6 +5382,92 @@ mod tests {
         drop(client_a);
         drop(client_b);
         handle.join().unwrap().unwrap();
+    }
+
+    /// A runtime with the full core policy layer over one buffer in one
+    /// view (exposed to Lua as `buf` / `view`), without a server around
+    /// it — the construction the seam tests below drive directly.
+    fn policy_runtime(text: &str) -> (LuaRuntime, CoreViewId) {
+        let runtime = LuaRuntime::new(Editor::new()).unwrap();
+        ui::install(runtime.lua()).unwrap();
+        register::install(runtime.lua()).unwrap();
+        let dispatcher =
+            Dispatcher::new(Arc::new(Scheduler::new(tokio::runtime::Handle::current())));
+        dispatcher.install(runtime.lua()).unwrap();
+        keymap::install(runtime.lua()).unwrap();
+        runtime
+            .exec(&format!(
+                "buf = iota.create_buffer({text:?}); view = iota.open_view(buf)"
+            ))
+            .unwrap();
+        let view = {
+            let editor = runtime.lua().app_data_ref::<Editor>().unwrap();
+            let buffer = editor.buffer_ids().next().unwrap();
+            editor.views_of(buffer).next().unwrap()
+        };
+        (runtime, view)
+    }
+
+    #[tokio::test]
+    async fn a_store_producers_panel_reaches_the_render_seam() {
+        // DP-12: `render::panel` asks the generic store, not completion
+        // alone, and the epoch `RenderState` carries is the merged one.
+        let (runtime, core) = policy_runtime("hello\n");
+        let wire = iota_protocol::ViewId(0);
+        let (_, first) = render::render(runtime.lua(), core, wire, None).unwrap();
+        assert_eq!(first.panel_epoch, 0);
+        assert!(render::panel(runtime.lua(), core, wire).is_none());
+
+        runtime
+            .exec(
+                r#"iota.panel.show(view, { producer = "hover",
+                     anchor = { line = 0, col = 2 }, rows = { "doc" } })"#,
+            )
+            .unwrap();
+        let (_, second) = render::render(runtime.lua(), core, wire, Some(first.clone())).unwrap();
+        assert!(second.panel_epoch > first.panel_epoch);
+        let panel = render::panel(runtime.lua(), core, wire).unwrap();
+        assert_eq!(panel.view, wire);
+        assert_eq!(
+            panel.anchor,
+            iota_protocol::PanelAnchor::Text { line: 0, col: 2 }
+        );
+        assert_eq!(panel_row_text(&panel), ["doc"]);
+        assert_eq!(panel.selected, None);
+
+        // Closing it is a change too — the close must reach the client.
+        runtime.exec(r#"iota.panel.close(view, "hover")"#).unwrap();
+        let (_, third) = render::render(runtime.lua(), core, wire, Some(second.clone())).unwrap();
+        assert!(third.panel_epoch > second.panel_epoch);
+        assert!(render::panel(runtime.lua(), core, wire).is_none());
+    }
+
+    #[tokio::test]
+    async fn closing_a_view_drops_its_panels_and_fires_view_closed_last() {
+        // DP-12: the generic store is a `forget_view_state` leg of its own,
+        // and the `view-closed` hook fires from the seam after every leg,
+        // not from inside completion's.
+        let (runtime, view) = policy_runtime("hello\n");
+        runtime
+            .exec(
+                r#"iota.panel.show(view, { producer = "hover",
+                     anchor = { line = 0, col = 0 }, rows = { "doc" } })
+                   iota.commandline.enter({ view = view }, ':')
+                   assert(iota.commandline.line(view) == '')"#,
+            )
+            .unwrap();
+        assert!(iota_lua::panel::has_view_state(runtime.lua(), view));
+        {
+            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+            editor.close_view(view).unwrap();
+        }
+        forget_view_state(&runtime, std::iter::once(&view), HashMap::new());
+        assert!(!iota_lua::panel::has_view_state(runtime.lua(), view));
+        // The command-line entry goes through the hook, not a seam of its
+        // own: it holds the line of a view that no longer exists.
+        runtime
+            .exec("assert(iota.commandline.line(view) == nil)")
+            .unwrap();
     }
 
     #[tokio::test]

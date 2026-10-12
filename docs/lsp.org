@@ -404,7 +404,9 @@ SR-6 mode reused with a different fill.
 
 * 7. Read-only requests
 Hover, signature help: primary cursor, message-area rendering (L-2),
-multi-line overflow to an on-demand split. Goto-definition: single
+multi-line overflow to an on-demand split /(superseded 2026-10-12: both
+render on the generic panel at the caret, the overflow folded into a
+footer — =docs/documentation_and_polish.org= DP-13/DP-14, RS-1)/. Goto-definition: single
 target jumps directly (same buffer: caret move + follow-caret clamp;
 cross-file: the =edit= path then caret placement — composes with the
 prompt-and-io parking that =edit= already does); multiple targets fall
@@ -440,7 +442,7 @@ iota.lsp.instances()             -- for :lsp-status
 iota.lsp.hover(view)             -- → {contents} | nil, err        [parks]
 iota.lsp.definition(view)        -- → {locations} | nil, err       [parks]
 iota.lsp.references(view)        -- → {locations} | nil, err       [parks]
-iota.lsp.signature(view)         -- → {signatures} | nil, err      [parks]
+iota.lsp.signature(view)         -- → {label, parameters, active_parameter?, documentation?} | nil, err  [parks]
 iota.lsp.rename(view, name)     -- → {workspace_edit} | nil, err  [parks]
 iota.lsp.format(buffer)          -- → {edits} | nil, err           [parks]
 iota.lsp.code_actions(view)      -- → {actions} | nil, err         [parks]
@@ -450,7 +452,8 @@ buffer:diagnostic_counts()       -- {error=, warning=, info=, hint=}
 #+end_src
 
 Neutral commands (=lsp-hover=, =lsp-definition=, =lsp-references=,
-=lsp-rename=, =lsp-format=, =lsp-code-action=, =lsp-diagnostics=,
+=lsp-rename=, =lsp-format=, =lsp-code-action= (and its =pick= state's
+=-apply=/=-next=/=-prev=/=-cancel=, RS-1), =lsp-diagnostics=,
 =lsp-next/prev-diagnostic=, =lsp-symbols=, =lsp-status=,
 =lsp-restart=) live in core/base; keys are package policy — vim binds
 =K=, =gd=, =gr=, =]d=/=[d=; cua binds =F2= (rename), =F12= (goto),

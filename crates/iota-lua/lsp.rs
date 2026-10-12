@@ -1235,11 +1235,25 @@ fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
                 table.into_lua_multi(lua)
             }
         },
-        RequestKind::Signature => match normalize_signature(&result) {
+        RequestKind::Signature => match normalize_signature(&result, pending.utf16) {
             None => mlua::Value::Nil.into_lua_multi(lua),
-            Some(label) => {
+            Some(signature) => {
                 let table = lua.create_table()?;
-                table.set("label", label)?;
+                table.set("label", signature.label)?;
+                let parameters = lua.create_table()?;
+                for (i, (start, stop)) in signature.parameters.iter().enumerate() {
+                    let range = lua.create_table()?;
+                    range.set("start", *start)?;
+                    range.set("stop", *stop)?;
+                    parameters.set(i + 1, range)?;
+                }
+                table.set("parameters", parameters)?;
+                if let Some(active) = signature.active_parameter {
+                    table.set("active_parameter", active + 1)?;
+                }
+                if let Some(documentation) = signature.documentation {
+                    table.set("documentation", documentation)?;
+                }
                 table.into_lua_multi(lua)
             }
         },
@@ -2834,14 +2848,104 @@ fn symbol_kind_name(kind: Option<u64>) -> Option<&'static str> {
     })
 }
 
-/// The active signature's label. Parameter highlighting needs rendering
-/// affordances the message area lacks — the label alone is the alpha
-/// story.
-fn normalize_signature(result: &Value) -> Option<String> {
+/// The active signature, normalized for the panel (DP-14): its label, each
+/// parameter as a `[start, stop)` byte range into that label, which one is
+/// active, and its documentation flattened to text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SignatureHelp {
+    label: String,
+    parameters: Vec<(usize, usize)>,
+    /// 0-based index into `parameters` — the kept list, so a parameter the
+    /// label could not place never shifts the highlight onto a neighbour.
+    active_parameter: Option<usize>,
+    documentation: Option<String>,
+}
+
+/// A `string | MarkupContent` documentation field, trimmed; `None` when
+/// absent or blank.
+fn documentation_text(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::String(s) => s.as_str(),
+        Value::Object(_) => value["value"].as_str()?,
+        _ => return None,
+    };
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Map an offset in the negotiated encoding's units onto a byte offset of
+/// `label`; `None` past the end or inside a scalar.
+fn label_unit_to_byte(label: &str, unit: u64, utf16: bool) -> Option<usize> {
+    let unit = usize::try_from(unit).ok()?;
+    if !utf16 {
+        return (unit <= label.len() && label.is_char_boundary(unit)).then_some(unit);
+    }
+    let mut units = 0usize;
+    for (byte, c) in label.char_indices() {
+        if units == unit {
+            return Some(byte);
+        }
+        if units > unit {
+            return None;
+        }
+        units += c.len_utf16();
+    }
+    (units == unit).then_some(label.len())
+}
+
+/// The active signature with its parameters placed in the label.
+/// `ParameterInformation.label` is either a substring of the signature
+/// label — placed left to right, so a repeated name finds its own
+/// occurrence — or a `[start, end]` pair of offsets in the negotiated
+/// encoding. A parameter the label cannot place is dropped, and the
+/// active index follows the kept list.
+fn normalize_signature(result: &Value, utf16: bool) -> Option<SignatureHelp> {
     let signatures = result.get("signatures")?.as_array()?;
     let active = result["activeSignature"].as_u64().unwrap_or(0) as usize;
     let signature = signatures.get(active).or_else(|| signatures.first())?;
-    signature["label"].as_str().map(str::to_owned)
+    let label = signature["label"].as_str()?.to_owned();
+
+    let mut parameters = Vec::new();
+    // The wire index each kept parameter came from, for the active lookup.
+    let mut kept_from = Vec::new();
+    let mut cursor = 0usize;
+    if let Some(params) = signature["parameters"].as_array() {
+        for (index, param) in params.iter().enumerate() {
+            let range = match &param["label"] {
+                Value::String(name) if !name.is_empty() => label[cursor..]
+                    .find(name.as_str())
+                    .map(|at| (cursor + at, cursor + at + name.len())),
+                Value::Array(pair) => match (pair.first(), pair.get(1)) {
+                    (Some(start), Some(end)) => {
+                        let start = label_unit_to_byte(&label, start.as_u64()?, utf16);
+                        let end = label_unit_to_byte(&label, end.as_u64()?, utf16);
+                        match (start, end) {
+                            (Some(start), Some(end)) if start < end => Some((start, end)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((start, end)) = range {
+                cursor = cursor.max(end);
+                parameters.push((start, end));
+                kept_from.push(index);
+            }
+        }
+    }
+    // 3.16: the signature's own activeParameter overrides the top-level one.
+    let active_parameter = signature["activeParameter"]
+        .as_u64()
+        .or_else(|| result["activeParameter"].as_u64())
+        .and_then(|wire| kept_from.iter().position(|&from| from as u64 == wire));
+    Some(SignatureHelp {
+        label,
+        parameters,
+        active_parameter,
+        documentation: documentation_text(&signature["documentation"]),
+    })
 }
 
 /// The text-shaped reads position conversion needs, so one implementation
@@ -4179,7 +4283,7 @@ mod tests {
     // ── LS-4: requests ───────────────────────────────────────────────
 
     /// Open a view over `id` and expose it to Lua as global `name`.
-    fn open_view(runtime: &LuaRuntime, id: BufferId, name: &str) {
+    fn open_view(runtime: &LuaRuntime, id: BufferId, name: &str) -> ViewId {
         let lua = runtime.lua();
         let view = {
             let mut editor = lua.app_data_mut::<Editor>().unwrap();
@@ -4188,6 +4292,7 @@ mod tests {
         lua.globals()
             .set(name, crate::view::ViewHandle::new(view))
             .unwrap();
+        view
     }
 
     /// Define a probe command running `body` and dispatch it once.
@@ -4269,6 +4374,185 @@ mod tests {
         runtime
             .exec(r#"assert(got == "a **doc**", tostring(got))"#)
             .unwrap();
+    }
+
+    /// Run `name` as a command from `v1` with a real ctx.
+    fn run_command(runtime: &LuaRuntime, dispatcher: &mut Dispatcher, name: &str) {
+        dispatch_body(
+            runtime,
+            dispatcher,
+            &format!(
+                r#"iota.command.run({{ view = v1, buffer = v1:buffer(), client = 1 }}, "{name}")"#
+            ),
+        );
+    }
+
+    /// Answer the one request `method` the peer is about to see with `result`.
+    async fn answer_request(peer: &mut ScriptedPeer, method: &str, result: Value) {
+        let Message::Request {
+            id: rid,
+            method: seen,
+            ..
+        } = recv_msg(peer).await
+        else {
+            panic!("expected the {method} request");
+        };
+        assert_eq!(seen, method);
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(result),
+        })
+        .await
+        .unwrap();
+    }
+
+    /// DP-14: hover shows on the panel at the caret, the overflow folded
+    /// into a footer that names the command holding the rest.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hover_opens_a_panel_at_the_caret_with_an_overflow_footer() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let view = open_view(&runtime, id, "v1");
+        runtime
+            .exec("v1:set_selections({ { anchor = 3, head = 3 } })")
+            .unwrap();
+        run_command(&runtime, &mut dispatcher, "lsp-hover");
+        let twelve: Vec<String> = (1..=12).map(|i| format!("line {i}")).collect();
+        answer_request(
+            &mut peer,
+            "textDocument/hover",
+            json!({"contents": {"kind": "markdown", "value": twelve.join("\n")}}),
+        )
+        .await;
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        let data = crate::panel::winner(runtime.lua(), view).expect("the hover panel");
+        assert!(matches!(
+            data.anchor,
+            crate::panel::PanelDataAnchor::Text { line: 0, col: 3 }
+        ));
+        let texts = panel_texts(&data);
+        assert_eq!(texts.len(), 10, "panel.max_height rows");
+        assert_eq!(texts[..9], twelve[..9]);
+        assert_eq!(texts[9], "(3 more — lsp-hover-doc)");
+        assert_eq!(data.selected, None);
+        assert_eq!(view_state(&runtime, view), "insert", "hover is not modal");
+        // The full text is still the results window's.
+        run_command(&runtime, &mut dispatcher, "lsp-hover-doc");
+        let in_results: bool = runtime
+            .lua()
+            .load(
+                r#"for _, b in ipairs(iota.buffers()) do
+                     if b:text():find("^line 1\nline 2") then return true end
+                   end
+                   return false"#,
+            )
+            .eval()
+            .unwrap();
+        assert!(in_results, "lsp-hover-doc filled a results buffer");
+
+        // A short hover is its own rows, no footer; markdown stays text.
+        run_command(&runtime, &mut dispatcher, "lsp-hover");
+        answer_request(
+            &mut peer,
+            "textDocument/hover",
+            json!({"contents": "**bold** doc\nsecond"}),
+        )
+        .await;
+        resolve_parked(&runtime, &mut dispatcher).await;
+        let data = crate::panel::winner(runtime.lua(), view).unwrap();
+        assert_eq!(panel_texts(&data), ["**bold** doc", "second"]);
+    }
+
+    /// DP-13 for a parked producer: the caret moved while the server
+    /// thought, so the hover that lands is never painted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hover_landing_after_the_caret_left_the_line_is_swept_unpainted() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        edit_buffer(&runtime, id, "x\n");
+        let view = open_view(&runtime, id, "v1");
+        runtime
+            .exec("v1:set_selections({ { anchor = 0, head = 0 } })")
+            .unwrap();
+        run_command(&runtime, &mut dispatcher, "lsp-hover");
+        let Message::Notification { .. } = recv_msg(&mut peer).await else {
+            panic!("expected didChange");
+        };
+        runtime
+            .exec("v1:set_selections({ { anchor = 3, head = 3 } })")
+            .unwrap();
+        answer_request(&mut peer, "textDocument/hover", json!({"contents": "late"})).await;
+        resolve_parked(&runtime, &mut dispatcher).await;
+        assert!(
+            crate::panel::winner(runtime.lua(), view).is_some(),
+            "shown at the old anchor"
+        );
+        // The server runs this sweep before the segment's render.
+        crate::panel::sweep(runtime.lua());
+        assert!(crate::panel::winner(runtime.lua(), view).is_none());
+    }
+
+    /// DP-14: the active parameter is styled apart on the signature row,
+    /// the documentation's first line follows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn signature_help_highlights_the_active_parameter_on_the_panel() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let view = open_view(&runtime, id, "v1");
+        runtime
+            .exec("v1:set_selections({ { anchor = 3, head = 3 } })")
+            .unwrap();
+        run_command(&runtime, &mut dispatcher, "lsp-signature");
+        answer_request(
+            &mut peer,
+            "textDocument/signatureHelp",
+            json!({
+                "signatures": [{
+                    "label": "f(a: i32, b: String) -> u8",
+                    "parameters": [{"label": "a: i32"}, {"label": "b: String"}],
+                    "documentation": "Adds things.\nAt length.",
+                }],
+                "activeParameter": 1,
+            }),
+        )
+        .await;
+        resolve_parked(&runtime, &mut dispatcher).await;
+
+        let data = crate::panel::winner(runtime.lua(), view).expect("the signature panel");
+        let style = |group: &str| {
+            crate::highlight::style_for_group(runtime.lua(), group)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(
+            data.rows[0],
+            vec![
+                ("f(a: i32, ".to_owned(), style("panel.text")),
+                ("b: String".to_owned(), style("panel.selected")),
+                (") -> u8".to_owned(), style("panel.text")),
+            ]
+        );
+        assert_eq!(
+            data.rows[1],
+            vec![("Adds things.".to_owned(), style("panel.detail"))]
+        );
+        assert_eq!(data.rows.len(), 2);
+
+        // No active parameter: the label alone, one span.
+        run_command(&runtime, &mut dispatcher, "lsp-signature");
+        answer_request(
+            &mut peer,
+            "textDocument/signatureHelp",
+            json!({"signatures": [{"label": "g()"}]}),
+        )
+        .await;
+        resolve_parked(&runtime, &mut dispatcher).await;
+        let data = crate::panel::winner(runtime.lua(), view).unwrap();
+        assert_eq!(
+            data.rows,
+            vec![vec![("g()".to_owned(), style("panel.text"))]]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4591,6 +4875,84 @@ mod tests {
         runtime.exec(r#"assert(got:find("E_STALE"), got)"#).unwrap();
     }
 
+    /// DP-14: signature help carries its parameters as byte offsets into
+    /// the label, the active one resolved, and its documentation flattened
+    /// — enough for the panel to style the active parameter apart.
+    #[test]
+    fn signature_help_normalizes_parameters_to_label_offsets() {
+        // String parameter labels are substrings of the signature label.
+        let sig = normalize_signature(
+            &json!({
+                "signatures": [{
+                    "label": "f(a: i32, b: String) -> u8",
+                    "parameters": [{"label": "a: i32"}, {"label": "b: String"}],
+                    "documentation": "Adds things.",
+                }],
+                "activeSignature": 0,
+                "activeParameter": 1,
+            }),
+            true,
+        )
+        .unwrap();
+        assert_eq!(sig.label, "f(a: i32, b: String) -> u8");
+        assert_eq!(sig.parameters, vec![(2, 8), (10, 19)]);
+        assert_eq!(sig.active_parameter, Some(1));
+        assert_eq!(sig.documentation.as_deref(), Some("Adds things."));
+
+        // Offset labels count in the negotiated encoding (UTF-16 here):
+        // "αβ" is two units for four bytes, so the parameter lands at byte
+        // 6..9. The signature's own activeParameter (3.16) overrides the
+        // top-level one; MarkupContent documentation flattens like hover.
+        let sig = normalize_signature(
+            &json!({
+                "signatures": [{
+                    "label": "g(αβ, c)",
+                    "parameters": [{"label": [2, 4]}, {"label": [6, 7]}],
+                    "activeParameter": 1,
+                    "documentation": {"kind": "markdown", "value": "**doc**"},
+                }],
+                "activeParameter": 0,
+            }),
+            true,
+        )
+        .unwrap();
+        assert_eq!(sig.parameters, vec![(2, 6), (8, 9)]);
+        assert_eq!(sig.active_parameter, Some(1));
+        assert_eq!(sig.documentation.as_deref(), Some("**doc**"));
+
+        // The same offsets under a UTF-8 negotiation are bytes already.
+        let sig = normalize_signature(
+            &json!({
+                "signatures": [{
+                    "label": "g(αβ, c)",
+                    "parameters": [{"label": [2, 6]}],
+                }],
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(sig.parameters, vec![(2, 6)]);
+        assert_eq!(sig.active_parameter, None);
+        assert_eq!(sig.documentation, None);
+
+        // A parameter the label does not contain, an out-of-range active
+        // index, and an offset past the label are dropped rather than
+        // guessed; a label with no parameters has none.
+        let sig = normalize_signature(
+            &json!({
+                "signatures": [{
+                    "label": "h(x)",
+                    "parameters": [{"label": "nope"}, {"label": "x"}, {"label": [3, 99]}],
+                }],
+                "activeParameter": 7,
+            }),
+            true,
+        )
+        .unwrap();
+        assert_eq!(sig.parameters, vec![(2, 3)]);
+        assert_eq!(sig.active_parameter, None);
+    }
+
     #[test]
     fn normalization_flattens_the_wire_shapes() {
         assert_eq!(normalize_hover(&json!(null)), None);
@@ -4613,20 +4975,26 @@ mod tests {
         );
         assert_eq!(normalize_hover(&json!({"contents": "  "})), None);
 
-        assert_eq!(normalize_signature(&json!(null)), None);
+        assert_eq!(normalize_signature(&json!(null), true), None);
         assert_eq!(
-            normalize_signature(&json!({
-                "signatures": [{"label": "f(a)"}, {"label": "f(a, b)"}],
-                "activeSignature": 1,
-            }))
-            .as_deref(),
-            Some("f(a, b)")
+            normalize_signature(
+                &json!({
+                    "signatures": [{"label": "f(a)"}, {"label": "f(a, b)"}],
+                    "activeSignature": 1,
+                }),
+                true
+            )
+            .map(|s| s.label),
+            Some("f(a, b)".to_owned())
         );
         // An out-of-range active index falls back to the first signature.
         assert_eq!(
-            normalize_signature(&json!({"signatures": [{"label": "f()"}], "activeSignature": 9}))
-                .as_deref(),
-            Some("f()")
+            normalize_signature(
+                &json!({"signatures": [{"label": "f()"}], "activeSignature": 9}),
+                true
+            )
+            .map(|s| s.label),
+            Some("f()".to_owned())
         );
 
         assert_eq!(
@@ -5513,27 +5881,30 @@ mod tests {
         assert_eq!(staged_counts(&runtime), (0, 0));
     }
 
-    /// Drive `lsp-code-action` to its prompt: dispatch with a real ctx,
-    /// answer the codeAction request with `actions`, pump to the prompt.
-    async fn code_action_to_prompt(
+    /// Drive `lsp-code-action` to its pick (DP-14): dispatch with a real
+    /// ctx, answer the codeAction request with `actions`, pump until the
+    /// pick panel is up on `view`. Returns the panel's row texts.
+    async fn code_action_to_pick(
         runtime: &LuaRuntime,
         dispatcher: &mut Dispatcher,
         peer: &mut ScriptedPeer,
+        view: ViewId,
         actions: Value,
-    ) -> (crate::command::CommandId, String) {
+    ) -> Vec<String> {
+        let before = crate::panel::epoch(runtime.lua(), view);
         dispatch_body(
             runtime,
             dispatcher,
             r#"iota.command.run({ view = v1, buffer = v1:buffer(), client = 1 },
                                 "lsp-code-action")"#,
         );
-        let Message::Request {
-            id: rid,
-            method,
-            params,
-        } = recv_msg(peer).await
-        else {
-            panic!("expected the codeAction request");
+        // A dirty buffer flushes first (the L-4 barrier): skip the didChange.
+        let (rid, method, params) = loop {
+            match recv_msg(peer).await {
+                Message::Request { id, method, params } => break (id, method, params),
+                Message::Notification { .. } => continue,
+                other => panic!("expected the codeAction request, got {other:?}"),
+            }
         };
         assert_eq!(method, "textDocument/codeAction");
         assert_eq!(params["context"]["diagnostics"], json!([]));
@@ -5548,11 +5919,40 @@ mod tests {
             let _ = dispatcher
                 .pump_blocking(runtime.lua(), Duration::from_millis(5))
                 .unwrap();
-            if staged_counts(runtime).1 == 1 {
-                return take_prompt(runtime);
+            // The new pick's panel, not one already open: its show moves the
+            // epoch past where this call started.
+            if staged_counts(runtime).1 == 1
+                && crate::panel::epoch(runtime.lua(), view) > before
+                && let Some(data) = crate::panel::winner(runtime.lua(), view)
+            {
+                assert_eq!(view_state(runtime, view), "pick");
+                assert_eq!(data.selected, Some(0), "the first row starts selected");
+                return panel_texts(&data);
             }
         }
-        panic!("the pick prompt never arrived");
+        panic!("the pick panel never arrived");
+    }
+
+    fn panel_texts(data: &crate::panel::PanelData) -> Vec<String> {
+        data.rows
+            .iter()
+            .map(|row| row.iter().map(|(text, _)| text.as_str()).collect())
+            .collect()
+    }
+
+    fn view_state(runtime: &LuaRuntime, view: ViewId) -> String {
+        let lua = runtime.lua();
+        let editor = lua.app_data_ref::<Editor>().unwrap();
+        editor.view(view).unwrap().state().to_owned()
+    }
+
+    /// One key through the router into `view` — the pick is a state, so
+    /// its keys arrive the way a client's do.
+    fn pick_key(runtime: &LuaRuntime, dispatcher: &mut Dispatcher, view: ViewId, token: &str) {
+        let text = (token.len() == 1).then_some(token);
+        crate::keymap::InputRouter::new()
+            .feed_key(runtime.lua(), dispatcher, 1, view, token, text)
+            .unwrap();
     }
 
     fn two_actions(edit_uri: &str) -> Value {
@@ -5570,16 +5970,28 @@ mod tests {
     async fn a_picked_code_action_applies_its_edit() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
-        open_view(&runtime, id, "v1");
+        let view = open_view(&runtime, id, "v1");
         let uri = file_uri(&root.join("src").join("main.rs"));
-        let (cid, message) =
-            code_action_to_prompt(&runtime, &mut dispatcher, &mut peer, two_actions(&uri)).await;
-        assert!(
-            message.contains("1) run it") && message.contains("2) fix it"),
-            "numbered prompt, got: {message}"
+        let titles = code_action_to_pick(
+            &runtime,
+            &mut dispatcher,
+            &mut peer,
+            view,
+            two_actions(&uri),
+        )
+        .await;
+        assert_eq!(titles, ["run it", "fix it"]);
+        // The smoke's recipe: `C-n` moves the selection, `<cr>` accepts it.
+        pick_key(&runtime, &mut dispatcher, view, "C-n");
+        let data = crate::panel::winner(runtime.lua(), view).unwrap();
+        assert_eq!(data.selected, Some(1));
+        assert_eq!(
+            text_of(&runtime, id),
+            "fn main() {}\n",
+            "moving applies nothing"
         );
-        dispatcher.resolve(cid, Some("2".to_owned()));
-        dispatcher.pump(runtime.lua()).unwrap();
+        pick_key(&runtime, &mut dispatcher, view, "<cr>");
+        resolve_parked(&runtime, &mut dispatcher).await;
         assert_eq!(text_of(&runtime, id), "fn fixed() {}\n");
         assert_eq!(staged_counts(&runtime), (0, 0));
         assert!(
@@ -5588,20 +6000,218 @@ mod tests {
                 .any(|m| m == "applied: fix it (1 edit)"),
             "missing the applied echo"
         );
+        // Accepting leaves the pick: panel gone, resting state back.
+        assert!(crate::panel::winner(runtime.lua(), view).is_none());
+        assert_eq!(view_state(&runtime, view), "insert");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_pick_accepts_by_number_and_wraps_its_selection() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let view = open_view(&runtime, id, "v1");
+        let uri = file_uri(&root.join("src").join("main.rs"));
+        code_action_to_pick(
+            &runtime,
+            &mut dispatcher,
+            &mut peer,
+            view,
+            two_actions(&uri),
+        )
+        .await;
+        // `C-p` from the first row wraps to the last; `<up>`/`<down>` are
+        // the same motions.
+        pick_key(&runtime, &mut dispatcher, view, "C-p");
+        assert_eq!(
+            crate::panel::winner(runtime.lua(), view).unwrap().selected,
+            Some(1)
+        );
+        pick_key(&runtime, &mut dispatcher, view, "<down>");
+        assert_eq!(
+            crate::panel::winner(runtime.lua(), view).unwrap().selected,
+            Some(0)
+        );
+        pick_key(&runtime, &mut dispatcher, view, "<up>");
+        assert_eq!(
+            crate::panel::winner(runtime.lua(), view).unwrap().selected,
+            Some(1)
+        );
+        // A digit picks by number regardless of the selection.
+        pick_key(&runtime, &mut dispatcher, view, "2");
+        resolve_parked(&runtime, &mut dispatcher).await;
+        assert_eq!(text_of(&runtime, id), "fn fixed() {}\n");
+        assert_eq!(view_state(&runtime, view), "insert");
+        // A number past the list is refused and keeps the pick open.
+        code_action_to_pick(
+            &runtime,
+            &mut dispatcher,
+            &mut peer,
+            view,
+            two_actions(&uri),
+        )
+        .await;
+        pick_key(&runtime, &mut dispatcher, view, "9");
+        assert!(
+            ui_texts(&runtime)
+                .iter()
+                .any(|m| m == "no such code action")
+        );
+        assert_eq!(view_state(&runtime, view), "pick");
+        assert_eq!(staged_counts(&runtime), (0, 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pick_ignores_unbound_keys_and_pastes() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let view = open_view(&runtime, id, "v1");
+        let uri = file_uri(&root.join("src").join("main.rs"));
+        code_action_to_pick(
+            &runtime,
+            &mut dispatcher,
+            &mut peer,
+            view,
+            two_actions(&uri),
+        )
+        .await;
+        pick_key(&runtime, &mut dispatcher, view, "x");
+        pick_key(&runtime, &mut dispatcher, view, "<tab>");
+        runtime
+            .exec(
+                r#"iota.keymap.commit_text({ view = v1, buffer = v1:buffer(), client = 1,
+                                            state = v1:state(), text = "zz" })"#,
+            )
+            .unwrap();
+        assert_eq!(
+            text_of(&runtime, id),
+            "fn main() {}\n",
+            "the buffer is untouched"
+        );
+        assert_eq!(view_state(&runtime, view), "pick");
+        assert_eq!(staged_counts(&runtime), (0, 1));
+        assert!(crate::panel::winner(runtime.lua(), view).is_some());
+        expect_silence(&mut peer).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn escape_cancels_the_pick() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let view = open_view(&runtime, id, "v1");
+        let uri = file_uri(&root.join("src").join("main.rs"));
+        code_action_to_pick(
+            &runtime,
+            &mut dispatcher,
+            &mut peer,
+            view,
+            two_actions(&uri),
+        )
+        .await;
+        pick_key(&runtime, &mut dispatcher, view, "<esc>");
+        assert_eq!(staged_counts(&runtime), (0, 0), "stash discarded");
+        assert!(crate::panel::winner(runtime.lua(), view).is_none());
+        assert_eq!(view_state(&runtime, view), "insert");
+        assert!(
+            ui_texts(&runtime)
+                .iter()
+                .any(|m| m == "code action cancelled")
+        );
+        expect_silence(&mut peer).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_view_closed_with_a_pick_open_drops_its_stash() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let view = open_view(&runtime, id, "v1");
+        let uri = file_uri(&root.join("src").join("main.rs"));
+        code_action_to_pick(
+            &runtime,
+            &mut dispatcher,
+            &mut peer,
+            view,
+            two_actions(&uri),
+        )
+        .await;
+        {
+            let lua = runtime.lua();
+            let mut editor = lua.app_data_mut::<Editor>().unwrap();
+            editor.close_view(view).unwrap();
+        }
+        // The server's seam: the store leg, then the hook the Lua stash
+        // listens on.
+        crate::panel::forget_view(runtime.lua(), view);
+        crate::view::notify_view_closed(runtime.lua(), view);
+        assert_eq!(
+            staged_counts(&runtime),
+            (0, 0),
+            "the engine stash died with the view"
+        );
+        // An apply against the dead view is a no-op with a message.
+        dispatch_body(
+            &runtime,
+            &mut dispatcher,
+            r#"iota.command.run({ view = v1, buffer = iota.buffers()[1], client = 1 },
+                                "lsp-code-action-apply")"#,
+        );
+        assert!(
+            ui_texts(&runtime)
+                .iter()
+                .any(|m| m == "no code action to apply")
+        );
+        expect_silence(&mut peer).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_code_action_request_replaces_an_open_pick() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let view = open_view(&runtime, id, "v1");
+        let uri = file_uri(&root.join("src").join("main.rs"));
+        code_action_to_pick(
+            &runtime,
+            &mut dispatcher,
+            &mut peer,
+            view,
+            two_actions(&uri),
+        )
+        .await;
+        pick_key(&runtime, &mut dispatcher, view, "C-n");
+        // Re-asking from inside the pick: the old stash goes, the new pick
+        // starts fresh and still returns to the state the first entered from.
+        let titles = code_action_to_pick(
+            &runtime,
+            &mut dispatcher,
+            &mut peer,
+            view,
+            json!([{"title": "only", "command": "test.cmd", "arguments": []}]),
+        )
+        .await;
+        assert_eq!(titles, ["only"]);
+        assert_eq!(staged_counts(&runtime), (0, 1), "one stash, not two");
+        pick_key(&runtime, &mut dispatcher, view, "<esc>");
+        assert_eq!(view_state(&runtime, view), "insert");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_declined_pick_discards_the_stash_without_traffic() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
-        open_view(&runtime, id, "v1");
+        let view = open_view(&runtime, id, "v1");
         let uri = file_uri(&root.join("src").join("main.rs"));
-        let (cid, _) =
-            code_action_to_prompt(&runtime, &mut dispatcher, &mut peer, two_actions(&uri)).await;
-        dispatcher.resolve(cid, None);
-        dispatcher.pump(runtime.lua()).unwrap();
+        code_action_to_pick(
+            &runtime,
+            &mut dispatcher,
+            &mut peer,
+            view,
+            two_actions(&uri),
+        )
+        .await;
+        pick_key(&runtime, &mut dispatcher, view, "C-g");
         assert_eq!(text_of(&runtime, id), "fn main() {}\n");
         assert_eq!(staged_counts(&runtime), (0, 0), "stash discarded");
+        assert!(crate::panel::winner(runtime.lua(), view).is_none());
+        assert_eq!(view_state(&runtime, view), "insert");
         assert!(
             ui_texts(&runtime)
                 .iter()
@@ -5614,12 +6224,17 @@ mod tests {
     async fn a_command_action_executes_via_the_server() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
-        open_view(&runtime, id, "v1");
+        let view = open_view(&runtime, id, "v1");
         let uri = file_uri(&root.join("src").join("main.rs"));
-        let (cid, _) =
-            code_action_to_prompt(&runtime, &mut dispatcher, &mut peer, two_actions(&uri)).await;
-        dispatcher.resolve(cid, Some("1".to_owned()));
-        dispatcher.pump(runtime.lua()).unwrap();
+        code_action_to_pick(
+            &runtime,
+            &mut dispatcher,
+            &mut peer,
+            view,
+            two_actions(&uri),
+        )
+        .await;
+        pick_key(&runtime, &mut dispatcher, view, "1");
         let Message::Request {
             id: rid,
             method,
@@ -5645,12 +6260,11 @@ mod tests {
     async fn a_lazy_action_resolves_then_applies() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
-        open_view(&runtime, id, "v1");
+        let view = open_view(&runtime, id, "v1");
         let uri = file_uri(&root.join("src").join("main.rs"));
         let lazy = json!([{"title": "lazy fix", "data": {"k": 1}}]);
-        let (cid, _) = code_action_to_prompt(&runtime, &mut dispatcher, &mut peer, lazy).await;
-        dispatcher.resolve(cid, Some("1".to_owned()));
-        dispatcher.pump(runtime.lua()).unwrap();
+        code_action_to_pick(&runtime, &mut dispatcher, &mut peer, view, lazy).await;
+        pick_key(&runtime, &mut dispatcher, view, "1");
         // The pick found neither edit nor command: a resolve round trip,
         // carrying the raw action as params — just another yield.
         let Message::Request {
@@ -5689,7 +6303,7 @@ mod tests {
     async fn a_code_action_reports_the_save_it_could_not_make() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
-        open_view(&runtime, id, "v1");
+        let view = open_view(&runtime, id, "v1");
         let unwritable = root.join("no-such-dir").join("gone.rs");
         let main_uri = file_uri(&root.join("src").join("main.rs"));
         let bad_uri = file_uri(&unwritable);
@@ -5701,9 +6315,8 @@ mod tests {
                                  "end": {"line": 0, "character": 0}},
                        "newText": "fixed"}],
         }}}]);
-        let (cid, _) = code_action_to_prompt(&runtime, &mut dispatcher, &mut peer, actions).await;
-        dispatcher.resolve(cid, Some("1".to_owned()));
-        dispatcher.pump(runtime.lua()).unwrap();
+        code_action_to_pick(&runtime, &mut dispatcher, &mut peer, view, actions).await;
+        pick_key(&runtime, &mut dispatcher, view, "1");
         answer_prompt(&runtime, &mut dispatcher, "y").await;
         resolve_parked(&runtime, &mut dispatcher).await;
 
@@ -5730,15 +6343,14 @@ mod tests {
     async fn a_code_action_refuses_a_malformed_edit_and_leaves_the_buffer_untouched() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
-        open_view(&runtime, id, "v1");
+        let view = open_view(&runtime, id, "v1");
         let uri = file_uri(&root.join("src").join("main.rs"));
         let actions = json!([{"title": "fix it", "edit": {"changes": {
             uri: [{"range": {"start": {"line": 0, "character": 3},
                              "end": {"line": 0, "character": 7}}}],
         }}}]);
-        let (cid, _) = code_action_to_prompt(&runtime, &mut dispatcher, &mut peer, actions).await;
-        dispatcher.resolve(cid, Some("1".to_owned()));
-        dispatcher.pump(runtime.lua()).unwrap();
+        code_action_to_pick(&runtime, &mut dispatcher, &mut peer, view, actions).await;
+        pick_key(&runtime, &mut dispatcher, view, "1");
 
         assert_eq!(text_of(&runtime, id), "fn main() {}\n");
         let texts = ui_texts(&runtime);
@@ -6407,7 +7019,7 @@ mod tests {
     async fn a_two_file_code_action_asks_and_a_no_discards_it() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
-        open_view(&runtime, id, "v1");
+        let view = open_view(&runtime, id, "v1");
         let lib = root.join("src").join("lib.rs");
         fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
         let main_uri = file_uri(&root.join("src").join("main.rs"));
@@ -6420,9 +7032,8 @@ mod tests {
                                  "end": {"line": 0, "character": 15}},
                        "newText": "fixed"}],
         }}}]);
-        let (cid, _) = code_action_to_prompt(&runtime, &mut dispatcher, &mut peer, actions).await;
-        dispatcher.resolve(cid, Some("1".to_owned()));
-        dispatcher.pump(runtime.lua()).unwrap();
+        code_action_to_pick(&runtime, &mut dispatcher, &mut peer, view, actions).await;
+        pick_key(&runtime, &mut dispatcher, view, "1");
         let question = answer_prompt(&runtime, &mut dispatcher, "n").await;
         resolve_parked(&runtime, &mut dispatcher).await;
 

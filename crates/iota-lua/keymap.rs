@@ -78,6 +78,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // panel data): before CORE_COMPLETION wraps them. Self-contained (no
     // scheduler, no transport), so it installs unconditionally.
     crate::completion::register_bindings(lua)?;
+    // The generic panel store and its privates (`iota.panel.__*`,
+    // docs/documentation_and_polish.org DP-12): beside the completion
+    // engine it consults first, before CORE_PANEL wraps them.
+    crate::panel::install(lua)?;
     // The parked buffer-word scan's staging map, and the byte threshold the
     // source reads to pick its tier (docs/completion.org §6). Like the
     // engine bindings it needs no scheduler of its own — the dispatcher's
@@ -148,6 +152,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // the command registry, all loaded above.
     lua.load(CORE_INTROSPECT).exec()?;
     lua.load(CORE_SYNTAX).exec()?;
+    // The generic panel's Lua face (DP-12): validation and the geometry
+    // settings over the engine store installed above. Before CORE_COMPLETION
+    // and CORE_LSP, whose producers show through it.
+    lua.load(CORE_PANEL).exec()?;
     // Completion policy (docs/completion.org): the source registry, session
     // verbs, the completion-category keymap layer, and the buffer-word
     // source. Needs `iota.mode` (the category slot), `iota.command`, and the
@@ -1119,6 +1127,7 @@ const CORE_SESSION: &str = include_str!("../../runtime/core/session.lua");
 const CORE_RECOVERY: &str = include_str!("../../runtime/core/recovery.lua");
 const CORE_INTROSPECT: &str = include_str!("../../runtime/core/introspect.lua");
 const CORE_SYNTAX: &str = include_str!("../../runtime/core/syntax.lua");
+const CORE_PANEL: &str = include_str!("../../runtime/core/panel.lua");
 const CORE_COMPLETION: &str = include_str!("../../runtime/core/completion.lua");
 const CORE_LSP: &str = include_str!("../../runtime/core/lsp.lua");
 const BASE: &str = include_str!("../../runtime/base/init.lua");

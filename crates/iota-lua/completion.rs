@@ -30,6 +30,8 @@ use iota_core::view::ViewId;
 use mlua::{Function, Lua, Table, UserDataRef};
 
 use crate::buffer::BufferHandle;
+use crate::panel::push_span;
+pub use crate::panel::{PanelData, PanelDataAnchor};
 use crate::view::ViewHandle;
 
 /// Engine fallbacks when `__open` receives no geometry — the same numbers as
@@ -154,18 +156,12 @@ fn notify_session_end(lua: &Lua, view_id: ViewId) {
 
 /// Drop every trace of `view` — the session (through [`close`], so the
 /// policy layer hears about it), the panel epoch, and the auto-trigger
-/// bookkeeping — then let the rest of the runtime hear that the view is
-/// gone through the `view-closed` hook. Called by the server from both
-/// view-destruction sites: a view keys several per-view tables that would
-/// otherwise never be collected, and nothing above `Editor::close_view`
-/// notices a view disappearing.
+/// bookkeeping. One leg of the server's `forget_view_state` seam, which
+/// fires the `view-closed` hook itself once every leg has run.
 ///
-/// `snapshot` is the view's last position for the hook's payload
-/// (workspaces_sessions.org WS-11); `None` when the caller captured none.
-///
-/// Must not run under an `Editor` or `CompletionState` borrow: every leg
+/// Must not run under an `Editor` or `CompletionState` borrow: the close
 /// calls Lua.
-pub fn forget_view(lua: &Lua, view_id: ViewId, snapshot: Option<crate::view::ViewSnapshot>) {
+pub fn forget_view(lua: &Lua, view_id: ViewId) {
     close(lua, view_id);
     with_state(lua, |state| {
         // `close` bumps the epoch and may arm the auto suppression, so the
@@ -174,7 +170,6 @@ pub fn forget_view(lua: &Lua, view_id: ViewId, snapshot: Option<crate::view::Vie
         state.auto_seen.remove(&view_id);
         state.auto_suppressed.remove(&view_id);
     });
-    crate::view::notify_view_closed_with(lua, view_id, snapshot);
 }
 
 /// Whether any per-view completion state survives for `view` — the
@@ -197,6 +192,20 @@ pub fn epoch(lua: &Lua, view: ViewId) -> u64 {
         .unwrap_or(0)
 }
 
+/// Whether [`panel`] would return rows for `view` — the generic panel
+/// store's priority check (docs/documentation_and_polish.org DP-12), kept
+/// row-free so a per-keystroke `when` predicate never pays for the page.
+pub(crate) fn has_panel(lua: &Lua, view: ViewId) -> bool {
+    lua.app_data_ref::<CompletionState>()
+        .and_then(|state| {
+            state
+                .sessions
+                .get(&view)
+                .map(|session| !session.store.ranked().is_empty())
+        })
+        .unwrap_or(false)
+}
+
 /// Whether `view` has a live session — the Lua `when`-predicate backing.
 fn is_active(lua: &Lua, view: ViewId) -> bool {
     lua.app_data_ref::<CompletionState>()
@@ -204,36 +213,6 @@ fn is_active(lua: &Lua, view: ViewId) -> bool {
 }
 
 // ── Panel data for the render pass ───────────────────────────────────
-
-/// One panel as the render pass consumes it: rows of `(text, style id)`
-/// spans plus a logical anchor. `iota-lua` does not depend on
-/// `iota-protocol`, so the server converts this to the wire `Panel`.
-pub struct PanelData {
-    pub anchor: PanelDataAnchor,
-    pub rows: Vec<Vec<(String, u32)>>,
-    pub selected: Option<u32>,
-}
-
-/// The engine half of the wire `PanelAnchor` (CP-1/CP-10): a text
-/// position for buffer sessions, the echo area for commandline ones.
-pub enum PanelDataAnchor {
-    Text { line: u64, col: u64 },
-    EchoArea,
-}
-
-/// Append `text` to the row within the char budget, merging into the
-/// previous span when the style repeats.
-fn push_span(spans: &mut Vec<(String, u32)>, text: &str, style: u32, budget: &mut usize) {
-    if *budget == 0 || text.is_empty() {
-        return;
-    }
-    let clipped: String = text.chars().take(*budget).collect();
-    *budget -= clipped.chars().count();
-    match spans.last_mut() {
-        Some((last, last_style)) if *last_style == style => last.push_str(&clipped),
-        _ => spans.push((clipped, style)),
-    }
-}
 
 /// One panel row: the label with matched characters styled apart (the bold
 /// run), then the kind and detail columns when the candidate carries them.
@@ -2857,47 +2836,12 @@ mod tests {
             let mut editor = lua.app_data_mut::<Editor>().unwrap();
             editor.close_view(view).unwrap();
         }
-        forget_view(runtime.lua(), view, None);
+        forget_view(runtime.lua(), view);
         assert_eq!(meta_count(&runtime), 0);
         assert!(!has_view_state(runtime.lua(), view));
         // The view released its own cursors; the session anchor is the one
         // mark `close_view` knows nothing about, and it goes here.
         assert_eq!(mark_count(&runtime, id), 0);
-    }
-
-    #[tokio::test]
-    async fn a_closed_view_clears_its_commandline_session() {
-        let (runtime, id, _view) = setup("hello");
-        let view2 = {
-            let lua = runtime.lua();
-            let mut editor = lua.app_data_mut::<Editor>().unwrap();
-            editor.open_view(id).unwrap()
-        };
-        runtime
-            .lua()
-            .globals()
-            .set("view2", ViewHandle::new(view2))
-            .unwrap();
-        runtime
-            .exec(
-                r#"
-                iota.commandline.enter({ view = view2 }, ':')
-                assert(iota.commandline.line(view2) == '')
-                "#,
-            )
-            .unwrap();
-        {
-            let lua = runtime.lua();
-            let mut editor = lua.app_data_mut::<Editor>().unwrap();
-            editor.close_view(view2).unwrap();
-        }
-        forget_view(runtime.lua(), view2, None);
-        // Reached through the general `view-closed` hook, not a completion
-        // seam: the entry holds the line, the prompt, and the resting state
-        // of a view that no longer exists.
-        runtime
-            .exec("assert(iota.commandline.line(view2) == nil)")
-            .unwrap();
     }
 
     // ── CS-5: the C-g sweep leg and the §11 interleaving property ────

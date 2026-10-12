@@ -26,6 +26,24 @@ the next start, files changed by other programs noticed, unsaved
 changes kept across a crash, and a preview before a multi-file edit
 lands.
 
+** Panels (Phase 12, RS-1)
+- A generic anchored panel for extensions: =iota.panel.show= /
+  =close= / =active=, settings =panel.max_height= and
+  =panel.max_width=, theme groups =panel.text= / =panel.selected= /
+  =panel.detail= / =panel.key= (which default to the completion groups,
+  so existing themes need no change). One panel per view; completion
+  wins over every other producer; a text-anchored panel closes by
+  itself when the caret leaves its line or the buffer changes.
+- Hover and signature help render on the panel at the caret: hover's
+  overflow folds into a =(N more — lsp-hover-doc)= footer, signature
+  help highlights the active parameter and shows the first line of its
+  documentation. =iota.lsp.signature= returns =parameters=,
+  =active_parameter= and =documentation= beside =label=.
+- The code-action pick is a panel list in a =pick= state instead of a
+  numbered prompt: =C-n=/=C-p= and the arrows move, =<cr>= or a digit
+  accepts, =<esc>=/=C-g= cancels. New commands
+  =lsp-code-action-apply=, =-next=, =-prev=, =-cancel=.
+
 ** LSP
 - Server lifecycle: =iota.lsp.register=/=ensure=, spawn,
   initialize/shutdown/crash, capability storage, debounced full-text
