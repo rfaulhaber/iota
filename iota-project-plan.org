@@ -2844,7 +2844,13 @@ trigger-gated (2, 2) additions, not built.)/
   signature help on the panel, the pick as a =pick= state./
 - F3 — which-key pending-prefix candidates on that panel, once =desc=
   is backfilled (landed with Phase 10: core, vim and emacs bindings all
-  carry one) and =walk= can enumerate continuations.
+  carry one) and =walk= can enumerate continuations. /Landed 2026-10-12
+  as RS-2 (=docs/documentation_and_polish.org= §12):
+  =iota.keymap.continuations=, which-key as a second router deadline
+  with =which_key.delay=, a painted pure-prefix hint cancelling the
+  ambiguity timeout, the base/cua/command-line/search and operator
+  registry =desc= backfill; a closed view's pending entry no longer
+  spins the loop./
 - F7 — tab stops: a client-local display width (=\t= counts one cell
   in =width.rs=; the GUI has no tab code) and a Lua =expandtab=
   setting; a server-authoritative width shares the settings-on-the-wire

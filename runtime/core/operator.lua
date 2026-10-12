@@ -7,18 +7,46 @@
 -- selection-first package may ignore the operator-pending pieces entirely and
 -- build verbs over selections instead.
 
+-- Each registry keeps a `desc` beside its values, never inside them (the K-3
+-- rule commands and bindings follow), in `__meta[name] = { desc }`, read by
+-- `describe(name)` → `{ desc }` or nil. `opts.desc` on `define` sets it; the
+-- help pages and the manual's tables are its consumers.
+local function describe_in(meta, name)
+  local m = meta[name]
+  return m and { desc = m.desc } or nil
+end
+
 iota.motion = iota.motion or {}
 iota.motion.__defs = iota.motion.__defs or {}
-function iota.motion.define(name, fn) iota.motion.__defs[name] = fn end
+iota.motion.__meta = iota.motion.__meta or {}
+-- A motion is `function(buf, head, count) -> to, inclusive[, "linewise"]`;
+-- `opts`: `{ desc }`.
+function iota.motion.define(name, fn, opts)
+  iota.motion.__defs[name] = fn
+  iota.motion.__meta[name] = { desc = opts and opts.desc or nil }
+end
+function iota.motion.describe(name) return describe_in(iota.motion.__meta, name) end
 
 iota.textobject = iota.textobject or {}
 iota.textobject.__defs = iota.textobject.__defs or {}
-function iota.textobject.define(name, fn) iota.textobject.__defs[name] = fn end
+iota.textobject.__meta = iota.textobject.__meta or {}
+-- A text object is `function(buf, head) -> region`; `opts`: `{ desc }`.
+function iota.textobject.define(name, fn, opts)
+  iota.textobject.__defs[name] = fn
+  iota.textobject.__meta[name] = { desc = opts and opts.desc or nil }
+end
+function iota.textobject.describe(name) return describe_in(iota.textobject.__meta, name) end
 
 iota.operator = iota.operator or {}
 iota.operator.__defs = iota.operator.__defs or {}
--- An operator is { apply = function(region, ctx) -> edits, after = state }.
-function iota.operator.define(name, def) iota.operator.__defs[name] = def end
+iota.operator.__meta = iota.operator.__meta or {}
+-- An operator is { apply = function(region, ctx) -> edits, after = state,
+-- collect?, rest?, desc? }; `desc` is lifted out of the def into the meta.
+function iota.operator.define(name, def)
+  iota.operator.__defs[name] = def
+  iota.operator.__meta[name] = { desc = def.desc }
+end
+function iota.operator.describe(name) return describe_in(iota.operator.__meta, name) end
 
 iota.op = iota.op or {}
 iota.op.__pending = iota.op.__pending or {}   -- view id -> { operator, collect, after, rest, count, register, name }

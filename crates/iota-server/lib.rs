@@ -509,12 +509,14 @@ impl ServeLoop {
             match event {
                 // Keymap ambiguity timeout: fire due prefixes — each firing is
                 // its own attributed segment of the connection that armed the
-                // pending sequence (AL1-4) — then re-render all.
+                // pending sequence (AL1-4) — then any due which-key hint (a
+                // panel change, no segment of its own), then re-render all.
                 None => {
                     if self.fire_due_segments() {
                         self.shutdown_all();
                         return Ok(());
                     }
+                    self.fire_which_key();
                     self.render_all();
                 }
                 Some(ServerEvent::Accepted(transport)) => {
@@ -587,6 +589,18 @@ impl ServeLoop {
             if failed {
                 return false;
             }
+        }
+    }
+
+    /// Paint every due which-key hint (docs/documentation_and_polish.org
+    /// DP-7). The producer only writes the panel store, so this is no
+    /// segment: the `render_all` that follows the deadline branch carries
+    /// the panel to every connection showing the view. A failed paint is
+    /// logged; its deadline is already consumed.
+    fn fire_which_key(&mut self) {
+        let Self { runtime, input, .. } = &mut *self;
+        if let Err(err) = input.fire_which_key_due(runtime.lua(), Instant::now()) {
+            log::warn!("which-key failed: {err}");
         }
     }
 
@@ -1729,17 +1743,19 @@ fn capture_snapshot(
 }
 
 /// Release the per-view state that lives outside the `Editor` for views the
-/// server has just destroyed: the background search scan, the completion
-/// session (plus its bookkeeping) and the generic panel store directly,
-/// everything else through the `view-closed` hook, which fires last,
-/// carrying the view's entry in `snapshots`. Runs after the `Editor` borrow
-/// drops — every leg but the search and panel ones calls Lua.
+/// server has just destroyed: the router's pending input, the background
+/// search scan, the completion session (plus its bookkeeping) and the
+/// generic panel store directly, everything else through the `view-closed`
+/// hook, which fires last, carrying the view's entry in `snapshots`. Runs
+/// after the `Editor` borrow drops — every leg but the router, search and
+/// panel ones calls Lua.
 fn forget_view_state<'a>(
     runtime: &LuaRuntime,
     closed: impl IntoIterator<Item = &'a CoreViewId>,
     mut snapshots: HashMap<CoreViewId, ViewSnapshot>,
 ) {
     for &core in closed {
+        InputRouter::forget_view(runtime.lua(), core);
         search_jobs::forget_view(runtime.lua(), core);
         completion::forget_view(runtime.lua(), core);
         panel::forget_view(runtime.lua(), core);
@@ -6213,6 +6229,99 @@ mod tests {
         // No second key: after the ~500ms ambiguity deadline the short binding
         // fires and its status arrives with nothing else sent.
         assert_eq!(recv_status(&client), "timed");
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn which_key_reaches_the_client_after_its_delay_and_waits_for_the_key() {
+        // DP-7 end to end: a pending prefix arms the which-key deadline, the
+        // loop wakes for it, the hint goes out as the panel ahead of a
+        // render, and — the prefix having no binding of its own — the
+        // ambiguity timeout is cancelled so the hint waits for its key, which
+        // then closes it.
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(
+                r#"
+                iota.settings.set("which_key.delay", 50)
+                iota.keymap.base["g"] = {
+                  ["x"] = { run = function() iota.status("ran gx") end, desc = "Probe x" },
+                }
+                "#,
+            )
+            .unwrap();
+            srv.run(server)
+        });
+
+        hello(&client);
+        client
+            .send(FromClient::Notification(ClientNotification::Key(
+                KeyEvent::new(KeyCode::Char('g'), Modifiers::NONE),
+            )))
+            .unwrap();
+
+        // The hint arrives on the panel, echo-anchored, before anything else
+        // the prefix could have produced.
+        let panel = loop {
+            match client.recv().unwrap() {
+                FromServer::Notification(ServerNotification::PanelUpdate(panel)) => break panel,
+                FromServer::Notification(ServerNotification::PanelClose { .. }) => {
+                    panic!("the hint closed before it showed")
+                }
+                _ => continue,
+            }
+        };
+        assert_eq!(panel.anchor, iota_protocol::PanelAnchor::EchoArea);
+        assert_eq!(panel_row_text(&panel), ["x  Probe x"]);
+        // The render the hint rode ahead of.
+        while render_parts(&client.recv().unwrap()).is_none() {}
+
+        // Past the 500ms ambiguity window the prefix is still pending — no
+        // close and no flush reach the client while the window elapses —
+        // then `x` completes it, the hint closes, and the binding's status
+        // follows.
+        let window = Instant::now() + Duration::from_millis(700);
+        while Instant::now() < window {
+            if let Some(message) = client.try_recv().unwrap() {
+                assert!(
+                    !matches!(
+                        message,
+                        FromServer::Notification(ServerNotification::PanelClose { .. })
+                    ),
+                    "the hint must outlive the ambiguity window"
+                );
+            }
+            std::thread::yield_now();
+        }
+        client
+            .send(FromClient::Notification(ClientNotification::Key(
+                KeyEvent::new(KeyCode::Char('x'), Modifiers::NONE),
+            )))
+            .unwrap();
+        // The status is an effect of the segment and the close rides the
+        // segment's render (CP-1 orders it ahead of the render message), so
+        // read through to that render and check both.
+        let (mut closed, mut status) = (false, None);
+        loop {
+            let message = client.recv().unwrap();
+            match &message {
+                FromServer::Notification(ServerNotification::PanelClose { .. }) => closed = true,
+                FromServer::Notification(ServerNotification::StatusUpdate { text }) => {
+                    status = Some(text.clone())
+                }
+                _ => {}
+            }
+            if render_parts(&message).is_some() {
+                break;
+            }
+        }
+        assert_eq!(status.as_deref(), Some("ran gx"));
+        assert!(closed, "the hint closes with the entry");
 
         client
             .send(FromClient::Notification(ClientNotification::Goodbye))

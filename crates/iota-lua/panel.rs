@@ -377,8 +377,9 @@ fn show(lua: &Lua, view_id: ViewId, raw: &Table) -> mlua::Result<bool> {
     Ok(true)
 }
 
-/// Close `producer`'s panel on `view`; `true` when there was one.
-fn close(lua: &Lua, view_id: ViewId, producer: &str) -> bool {
+/// Close `producer`'s panel on `view`; `true` when there was one. Crate-
+/// visible for the router, which closes which-key's with its pending entry.
+pub(crate) fn close(lua: &Lua, view_id: ViewId, producer: &str) -> bool {
     with_state(lua, |state| {
         let Some(panels) = state.views.get_mut(&view_id) else {
             return false;

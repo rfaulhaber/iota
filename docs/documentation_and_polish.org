@@ -186,6 +186,10 @@ transient-UI framework's business, post-1.0); a dynamic grammar loader
   the "what can I press here" page. which-key (DP-7) and the manual's
   generator (DP-20) read the same function.
 
+  /(As built, RS-2: =when= is never ="skipped"= — first-wins elides the
+  candidates below a winner, and a token every map declines reports its
+  first candidate with =when = false= — §12.)/
+
   /Rationale:/ =walk= breaks at the first non-metadata key
   (=keymap.lua:94-96=) because dispatch needs only "is there more"; the
   three maps are plain nested tables, so enumeration is a second
@@ -229,6 +233,11 @@ transient-UI framework's business, post-1.0); a dynamic grammar loader
   is a state switch to =operator-pending=, not a prefix (=operator.lua:
   158-170=): =pending()= is nil there and nothing shows; the state's
   bindings are a =list-bindings= page (§8).
+
+  /(As built, RS-2: a hint painted for a prefix with no binding of its
+  own cancels that prefix's ambiguity timeout; =which_key.delay= is an
+  =integer|boolean= setting; columns are clipped to their share of
+  =panel.max_width=; the producer lives in =introspect.lua= — §12.)/
 
   /Rationale:/ Nothing fires when a prefix becomes pending today — the
   router waits and records a deadline. A timer, not an immediate
@@ -716,11 +725,15 @@ transient-UI framework's business, post-1.0); a dynamic grammar loader
   index page, the apropos matcher, the =on_select= router.
 - =runtime/core/introspect.lua= — keeps =describe-key=,
   =list-commands=, =list-settings=; its private =show= becomes
-  =iota.project.results_fill= (DP-10).
+  =iota.project.results_fill= (DP-10). /(As built, RS-2: also the
+  which-key producer — =which_key.delay=, the column packer and
+  =iota.keymap.__which_key= — since the settings registry loads after
+  keymap.lua.)/
 - =runtime/core/hook.lua= — =declare=, =events=, the undeclared-event
   log (DP-2).
 - =runtime/core/keymap.lua= — =continuations=, =bindings_for=,
-  =is_metadata=, =__which_key= (DP-5..DP-7).
+  =is_metadata= (DP-5, DP-6); =__which_key= moved to introspect.lua
+  (RS-2).
 - =runtime/core/command.lua= — =source= stamping, =alias=, the
   =describe= shape (DP-2, DP-4).
 - =runtime/core/mode.lua= — =desc= on the record.
@@ -763,7 +776,9 @@ loop's deadline computation takes the minimum of the two. Firing calls
 builds the context exactly as the timeout dispatch does (the stamped
 client, G3-2), calls =continuations=, and shows the panel. =panel.close=
 for =which-key= happens in Rust where the pending entry is removed or
-replaced, so there is exactly one close path.
+replaced, so there is exactly one close path. /(As built, RS-2: the
+deadline is also armed for a capture's argument and a register name;
+a painted hint for a pure prefix clears =pending.deadline= — §12.)/
 
 * 4. Panel
 ** 4.1 Rust
@@ -920,7 +935,7 @@ Phase 12 heading DONE; the timeline row.
 - A release tag pushed with a dirty CHANGELOG =[Unreleased]= heading:
   =release.yml= fails fast on a heading check before building.
 
-* 9. Slice plan [1/13]
+* 9. Slice plan [2/13]
 ** DONE RS-1 — the panel seam and the LSP migrations
 CLOSED: [2026-10-12 Mon]
 DP-12..DP-14: =panel.rs=, =runtime/core/panel.lua=, the merged epoch
@@ -935,7 +950,8 @@ number and cancels on =C-g=; signature parameters' offsets. Smoke:
 hover in the debug client prints =panel (line:col):= rows; a scripted
 LSP server's code action is picked with =C-n <cr>=.
 
-** TODO RS-2 — which-key and keymap enumeration
+** DONE RS-2 — which-key and keymap enumeration
+CLOSED: [2026-10-12 Mon]
 DP-5, DP-7, the =desc= backfill for base, cua, the command-line and
 search states and the operator registry: =continuations=,
 =is_metadata=, the router's second deadline, =__which_key=, settings
@@ -1190,3 +1206,94 @@ fixed" — the buffer read =fn fixed() {}=, the echo said =applied: … (1
 edit)=, and the server saw the =didChange= that followed. The GUI draws
 no panel (completion.org CS-1), so under =--gui= the pick enters its
 state with nothing on screen — recorded in =KNOWN-ISSUES.org=.
+
+*RS-2 (2026-10-12).* Enumeration as DP-5 reads:
+=iota.keymap.continuations(ctx, tokens)= in =keymap.lua= walks the
+same candidate maps =walk= does, merges per token first-wins with the
+=when= fallthrough (a state binding that declines or raises does not
+hide the base binding under it), ORs =more= across maps, and resolves
+=desc= as K-3 says — the binding's, else its command's. Two deviations
+from the sketch: =when= is never ="skipped"= (first-wins elides what
+sits below a winner), and a token every map declines keeps its first
+candidate with =when = false= (or the ="error: …"= that raised) so the
+row names what refused rather than vanishing; an unknown command name
+reads =name (unknown command)= as =explain= prints it. =origin= carries
+=explain='s exact labels, category included (=mode:rust (language)=).
+=iota.keymap.is_metadata= is public.
+
+which-key as DP-7 reads, with one semantic addition found on the first
+run: the router's =Pending= gains =which_key: Option<Instant>= and
+=pure_prefix: bool=; =next_deadline= is the minimum over both
+deadlines; the server's timeout branch fires due ambiguity segments
+first, then =fire_which_key_due= (a panel change, no segment of its
+own), then renders all. The deadline is armed whenever the entry waits
+for a key — a prefix (=more=), a capture's argument, a register name —
+and a delay of 0 paints inside the keystroke. One close path:
+=forget_pending= drops the entry and closes the producer at every site
+that used to call =pending.remove=, a prefix that extends closes the
+stale hint and re-arms, and the C-g sweep's =panel::clear= covers the
+rest. *The addition:* vim's =C-w=, =g=, =]= are prefixes with no
+binding of their own under the 500 ms ambiguity timeout, so at the
+400 ms default the hint painted and was erased 100 ms later when the
+prefix flushed — a hint nobody can read. Once a hint has painted for a
+=pure_prefix= entry (=more= without =run=), the ambiguity timeout is
+cancelled and the prefix waits for its key, the which-key.nvim
+behaviour; an ambiguous node (base's =g= against =gx=, =d= against
+=dd=) keeps its timeout, the hint closes when it dispatches. With
+=which_key.delay = false= nothing changes from before.
+
+The setting is =integer|boolean=, which did not exist: =settings.lua=
+grew =|=-unions of its four scalar types (=type_members=, the checks
+and the command-line =coerce= trying members in order), so =set-option
+which_key.delay false= coerces to the boolean and ="soon"= is refused
+at =set=. =true= means the default delay. The producer lives in
+=introspect.lua= (the settings registry loads after keymap.lua); rows
+are =token  desc= spans (=panel.key=, =panel.text=, the =+= in
+=panel.detail=), filled top to bottom then left to right in as few
+columns as fit =panel.max_height=, each column clipped to its share of
+=panel.max_width= with an ellipsis — the server knows no viewport
+width (TU-7), and 13 =C-w= continuations with 30-character
+descriptions did not fit 60 cells in one column. A row whose =when=
+declined or raised is left out unless the token continues; a prefix
+without =desc= reads =+prefix=; a closure without =desc= shows the
+token alone; the awaiting rows read =awaiting register= and =awaiting
+argument=. Whether a which-key-specific width setting is wanted is an
+RS-11 dogfood question.
+
+The backfill: every base, cua, command-line, search and
+replace-pending binding that runs a closure carries a =desc= (the ones
+that name a command report the command's); the operator registry
+stores =desc= beside its values — =iota.motion.define(name, fn, {
+desc })=, =iota.textobject.define(name, fn, { desc })=,
+=iota.operator.define(name, { …, desc })= — with =describe(name)= on
+each, and vim's motions, text objects and operators are all described
+(a test pins that no registry entry is left without one).
+
+Found and fixed beside the slice: a view destroyed with a prefix
+pending kept a past-due deadline the loop woke for and
+=resolve_on_timeout= could never clear — its context build failed on
+the closed view before the entry was dropped — so the server would
+spin at 100 % until the next C-g. =InputRouter::forget_view= now drops
+the view's pending entry, recording and queued replay from
+=forget_view_state=, and the timeout path drops the entry however the
+context build ends.
+
+Tests: sixteen in =keymap.rs= (merge order across state, mode and base
+with first-wins and the K-3 desc fallback; =when= fallthrough, a
+declined-everywhere token, an unknown name, a raise with and without a
+fallback; an exclusive state; the deadline fires once at its delay and
+not before, never under =false=, inside the key under 0; the hint
+closes on the completing key, on the ambiguity timeout for an
+ambiguous node, and when the prefix extends — re-arming for the longer
+one; a painted pure prefix cancels its timeout and stays pending; the
+count and register ride the entry without reaching the rows; the
+capture and register awaiting rows; a state switch arms nothing; the
+packer's column count, clipping and width bound; =forget_view=; a
+timeout on a closed view drops its entry; the union setting from the
+command line and at =set=; every registry entry described), one wire
+test in =lib.rs= (the hint reaches the client echo-anchored ahead of a
+render, the prefix outlives the 500 ms window, the key closes it and
+runs), the seven existing timeout tests re-pointed at a test-only
+=next_timeout_deadline= (the merged =next_deadline= is now the hint's
+at the defaults). Workspace green, clippy clean, the wire pins
+untouched.

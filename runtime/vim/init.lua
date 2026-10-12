@@ -15,22 +15,22 @@ iota.motion.define("l", function(buf, head, count)
   local pos = head
   for _ = 1, count do pos = buf:next_boundary(pos) or pos end
   return pos, false
-end)
+end, { desc = "Right one character" })
 iota.motion.define("h", function(buf, head, count)
   local pos = head
   for _ = 1, count do pos = buf:prev_boundary(pos) or pos end
   return pos, false
-end)
+end, { desc = "Left one character" })
 iota.motion.define("0", function(buf, head, _count)
   return buf:line_to_byte(buf:byte_to_line(head)), false
-end)
+end, { desc = "To the start of the line" })
 iota.motion.define("$", function(buf, head, _count)
   local line = buf:byte_to_line(head)
   return buf:line_to_byte(line) + buf:line_content_len(line), false
-end)
+end, { desc = "To the end of the line" })
 iota.motion.define("^", function(buf, head, _count)
   return iota.text.first_non_blank(buf, buf:byte_to_line(head)), false
-end)
+end, { desc = "To the first non-blank character of the line" })
 
 -- Word motions (K-8): `w`/`b`/`e` are the three-class scanner ("word");
 -- `W`/`B`/`E` are the two-class one ("WORD"), moved into runtime/core/text.lua
@@ -46,12 +46,18 @@ local function word_motion(scan, mode, inclusive, opts)
     return pos, inclusive
   end
 end
-iota.motion.define("w", word_motion(iota.text.next_word_start, "word", false, WORD_OPTS))
-iota.motion.define("b", word_motion(iota.text.prev_word_start, "word", false, WORD_OPTS))
-iota.motion.define("e", word_motion(iota.text.next_word_end, "word", true))
-iota.motion.define("W", word_motion(iota.text.next_word_start, "WORD", false, WORD_OPTS))
-iota.motion.define("B", word_motion(iota.text.prev_word_start, "WORD", false, WORD_OPTS))
-iota.motion.define("E", word_motion(iota.text.next_word_end, "WORD", true))
+iota.motion.define("w", word_motion(iota.text.next_word_start, "word", false, WORD_OPTS),
+  { desc = "To the next word start" })
+iota.motion.define("b", word_motion(iota.text.prev_word_start, "word", false, WORD_OPTS),
+  { desc = "To the previous word start" })
+iota.motion.define("e", word_motion(iota.text.next_word_end, "word", true),
+  { desc = "To the next word end (inclusive)" })
+iota.motion.define("W", word_motion(iota.text.next_word_start, "WORD", false, WORD_OPTS),
+  { desc = "To the next WORD start" })
+iota.motion.define("B", word_motion(iota.text.prev_word_start, "WORD", false, WORD_OPTS),
+  { desc = "To the previous WORD start" })
+iota.motion.define("E", word_motion(iota.text.next_word_end, "WORD", true),
+  { desc = "To the next WORD end (inclusive)" })
 
 -- `gg`/`G`: absolute line `count` (1-based, clamped), first non-blank,
 -- linewise as an operator motion (`dG`, `dgg` operate on whole lines). Both
@@ -65,8 +71,8 @@ local function goto_line_motion(buf, _head, count)
   local line = math.min(math.max(count - 1, 0), last)
   return iota.text.first_non_blank(buf, line), false, "linewise"
 end
-iota.motion.define("gg", goto_line_motion)
-iota.motion.define("G", goto_line_motion)
+iota.motion.define("gg", goto_line_motion, { desc = "To the first line, or line N (linewise)" })
+iota.motion.define("G", goto_line_motion, { desc = "To the last line, or line N (linewise)" })
 
 -- vim's last line: the rope counts the empty line after a trailing newline
 -- as a line of its own, vim does not — `G` and the ex `$` both stop on the
@@ -115,7 +121,7 @@ iota.motion.define("}", function(buf, head, count)
     end
   end
   return pos, false
-end)
+end, { desc = "To the next paragraph boundary" })
 iota.motion.define("{", function(buf, head, count)
   local pos = head
   for _ = 1, count do
@@ -125,7 +131,7 @@ iota.motion.define("{", function(buf, head, count)
     pos = buf:line_to_byte(l)
   end
   return pos, false
-end)
+end, { desc = "To the previous paragraph boundary" })
 
 -- ── Structural motions (TS-4): next/prev function start ─────────────────────
 -- Built on the neutral `iota.syntax` toolbox; with no language attached the
@@ -139,7 +145,7 @@ iota.motion.define("]f", function(buf, head, count)
     pos = nxt
   end
   return pos, false
-end)
+end, { desc = "To the next function start" })
 iota.motion.define("[f", function(buf, head, count)
   local pos = head
   for _ = 1, count do
@@ -148,7 +154,7 @@ iota.motion.define("[f", function(buf, head, count)
     pos = prev
   end
   return pos, false
-end)
+end, { desc = "To the previous function start" })
 
 -- ── Bracket matching (`%`) ────────────────────────────────────────────────
 -- Forward scan from an opener's position to its matching closer, and backward
@@ -210,7 +216,7 @@ iota.motion.define("%", function(buf, head, _count)
     or match_backward(buf, pos, BRACKET_CLOSE[ch], ch)
   if not target then return head, false end
   return target, true
-end)
+end, { desc = "To the bracket matching the first one on the line (inclusive)" })
 
 -- ── Text objects: function(buf, head) -> { from, to } ───────────────────────
 
@@ -245,13 +251,15 @@ end
 iota.textobject.define("iw", function(buf, head)
   local from, to = iota.text.word_at(buf, head, "word")
   return { from = from, to = to }
-end)
-iota.textobject.define("aw", function(buf, head) return around_word(buf, head, "word") end)
+end, { desc = "Inner word" })
+iota.textobject.define("aw", function(buf, head) return around_word(buf, head, "word") end,
+  { desc = "A word, with its trailing blanks" })
 iota.textobject.define("iW", function(buf, head)
   local from, to = iota.text.word_at(buf, head, "WORD")
   return { from = from, to = to }
-end)
-iota.textobject.define("aW", function(buf, head) return around_word(buf, head, "WORD") end)
+end, { desc = "Inner WORD" })
+iota.textobject.define("aW", function(buf, head) return around_word(buf, head, "WORD") end,
+  { desc = "A WORD, with its trailing blanks" })
 
 -- Function text objects (TS-4): `af` is the whole enclosing function, `if`
 -- its body's contents. Outside any function (or with no tree) the object is
@@ -262,8 +270,8 @@ local function fn_object(inner)
       or { from = head, to = head }
   end
 end
-iota.textobject.define("af", fn_object(false))
-iota.textobject.define("if", fn_object(true))
+iota.textobject.define("af", fn_object(false), { desc = "A function (the whole definition)" })
+iota.textobject.define("if", fn_object(true), { desc = "Inner function (its body)" })
 
 -- Whole-line span `[from_line, to_line]` as a linewise region; mirrors
 -- `iota.op.region_linewise`'s last-line rule (eat the preceding newline
@@ -298,7 +306,7 @@ iota.textobject.define("ip", function(buf, head)
   local line = math.min(buf:byte_to_line(head), iota.vim.last_line(buf))
   local from, to = paragraph_run(buf, line, line_empty(buf, line))
   return line_span(buf, from, to)
-end)
+end, { desc = "Inner paragraph" })
 iota.textobject.define("ap", function(buf, head)
   local last = iota.vim.last_line(buf)
   local line = math.min(buf:byte_to_line(head), last)
@@ -317,7 +325,7 @@ iota.textobject.define("ap", function(buf, head)
     from = from2
   end
   return line_span(buf, from, to)
-end)
+end, { desc = "A paragraph, with the blank lines after it" })
 
 -- ── Bracket and quote text objects ──────────────────────────────────────────
 -- Pair keys → the two delimiter characters, plus vim's `b`/`B` aliases.
@@ -416,12 +424,16 @@ local function quote_region(buf, head, quote, inner)
 end
 
 for key, p in pairs(PAIR_KEYS) do
-  iota.textobject.define("i" .. key, function(buf, head) return pair_region(buf, head, p[1], p[2], true, 1) end)
-  iota.textobject.define("a" .. key, function(buf, head) return pair_region(buf, head, p[1], p[2], false, 1) end)
+  iota.textobject.define("i" .. key, function(buf, head) return pair_region(buf, head, p[1], p[2], true, 1) end,
+    { desc = "Inside the enclosing " .. p[1] .. p[2] })
+  iota.textobject.define("a" .. key, function(buf, head) return pair_region(buf, head, p[1], p[2], false, 1) end,
+    { desc = "The enclosing " .. p[1] .. p[2] .. " and its contents" })
 end
 for key, q in pairs(QUOTE_KEYS) do
-  iota.textobject.define("i" .. key, function(buf, head) return quote_region(buf, head, q, true) end)
-  iota.textobject.define("a" .. key, function(buf, head) return quote_region(buf, head, q, false) end)
+  iota.textobject.define("i" .. key, function(buf, head) return quote_region(buf, head, q, true) end,
+    { desc = "Inside the enclosing " .. q .. " quotes" })
+  iota.textobject.define("a" .. key, function(buf, head) return quote_region(buf, head, q, false) end,
+    { desc = "The enclosing " .. q .. " quotes and their contents" })
 end
 
 -- ── Registers: the vim register model (keymap-state-mode.org §9.4) ────────────
@@ -551,9 +563,12 @@ end
 local function cut_collect(ctx, regions) collect_register(ctx, regions, true) end
 local function yank_collect(ctx, regions) collect_register(ctx, regions, false) end
 
-iota.operator.define("delete", { after = "normal", collect = cut_collect, apply = delete_edits })
-iota.operator.define("change", { after = "insert", collect = cut_collect, apply = delete_edits })
-iota.operator.define("yank",   { after = "normal", collect = yank_collect, apply = function() return {} end })
+iota.operator.define("delete", { after = "normal", collect = cut_collect, apply = delete_edits,
+  desc = "Delete into the register" })
+iota.operator.define("change", { after = "insert", collect = cut_collect, apply = delete_edits,
+  desc = "Delete into the register and enter insert" })
+iota.operator.define("yank",   { after = "normal", collect = yank_collect, apply = function() return {} end,
+  desc = "Copy into the register" })
 
 -- `>`/`<`/`=`/`g~`/`gu`/`gU` (docs/keybinding_packages.org §4): indent, reindent,
 -- and case operators. None touch a register — `iota.op.run` only calls
@@ -699,12 +714,18 @@ local function rest_region_start(ctx, regions)
   return targets
 end
 
-iota.operator.define("indent-right", { after = "normal", apply = indent_apply(1), rest = rest_first_non_blank })
-iota.operator.define("indent-left", { after = "normal", apply = indent_apply(-1), rest = rest_first_non_blank })
-iota.operator.define("reindent", { after = "normal", apply = reindent_apply, rest = rest_first_non_blank })
-iota.operator.define("case-toggle", { after = "normal", apply = case_apply("toggle"), rest = rest_region_start })
-iota.operator.define("case-lower", { after = "normal", apply = case_apply("lower"), rest = rest_region_start })
-iota.operator.define("case-upper", { after = "normal", apply = case_apply("upper"), rest = rest_region_start })
+iota.operator.define("indent-right", { after = "normal", apply = indent_apply(1), rest = rest_first_non_blank,
+  desc = "Indent the lines one level" })
+iota.operator.define("indent-left", { after = "normal", apply = indent_apply(-1), rest = rest_first_non_blank,
+  desc = "Unindent the lines one level" })
+iota.operator.define("reindent", { after = "normal", apply = reindent_apply, rest = rest_first_non_blank,
+  desc = "Reindent the lines by the language's rules" })
+iota.operator.define("case-toggle", { after = "normal", apply = case_apply("toggle"), rest = rest_region_start,
+  desc = "Toggle the case of the text" })
+iota.operator.define("case-lower", { after = "normal", apply = case_apply("lower"), rest = rest_region_start,
+  desc = "Lowercase the text" })
+iota.operator.define("case-upper", { after = "normal", apply = case_apply("upper"), rest = rest_region_start,
+  desc = "Uppercase the text" })
 
 -- The char-boundary-snapped byte offset of (line, col), clamped to the row.
 local function row_pos(buf, line, col)
@@ -742,20 +763,20 @@ end
 -- these exist only for operator-pending and visual (charwise extend).
 iota.motion.define("j", function(buf, head, count)
   return vertical_n(buf, head, count, true), false, "linewise"
-end)
+end, { desc = "Down a line (linewise)" })
 iota.motion.define("k", function(buf, head, count)
   return vertical_n(buf, head, count, false), false, "linewise"
-end)
+end, { desc = "Up a line (linewise)" })
 -- `+`/`-`: a line down/up onto its first non-blank, linewise like `j`/`k`;
 -- `<cr>` is vim's other spelling of `+`.
 iota.motion.define("+", function(buf, head, count)
   local pos = vertical_n(buf, head, count, true)
   return iota.text.first_non_blank(buf, buf:byte_to_line(pos)), false, "linewise"
-end)
+end, { desc = "Down a line, onto its first non-blank (linewise)" })
 iota.motion.define("-", function(buf, head, count)
   local pos = vertical_n(buf, head, count, false)
   return iota.text.first_non_blank(buf, buf:byte_to_line(pos)), false, "linewise"
-end)
+end, { desc = "Up a line, onto its first non-blank (linewise)" })
 
 -- A page-motion closure for `C-f`/`C-b`: a full page scaled by `count` (vim:
 -- count = number of pages, e.g. `3 C-f`).

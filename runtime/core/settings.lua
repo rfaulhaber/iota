@@ -37,19 +37,40 @@ local TYPE_CHECK = {
   string = function(v) return type(v) == "string" end,
 }
 
+-- The members of a type name: one scalar, or a `|`-joined union of them
+-- (`"integer|boolean"` for a setting that is a number or a switch, like
+-- `which_key.delay`). nil for a name that is not made of known scalars.
+local function type_members(t)
+  local members = {}
+  for member in t:gmatch("[^|]+") do
+    if not TYPE_CHECK[member] then return nil end
+    members[#members + 1] = member
+  end
+  if #members == 0 then return nil end
+  return members
+end
+
+local function type_check(t, v)
+  for _, member in ipairs(type_members(t)) do
+    if TYPE_CHECK[member](v) then return true end
+  end
+  return false
+end
+
 -- Register a setting. `spec`: `{ name, type?, default?, doc?, scope? }`. `type`
--- (when given) is one of `number`/`integer`/`boolean`/`string`; a value that
--- fails it raises on `set` (§9: a type error is a programmer error). `default`
--- is optional — nil means "no opinion", letting a consumer layer its own
--- fallback. `scope` is the finest scope the setting is meant for (stored for
--- introspection; not enforced in v1).
+-- (when given) is one of `number`/`integer`/`boolean`/`string`, or a union of
+-- them joined with `|`; a value that fails it raises on `set` (§9: a type
+-- error is a programmer error). `default` is optional — nil means "no
+-- opinion", letting a consumer layer its own fallback. `scope` is the finest
+-- scope the setting is meant for (stored for introspection; not enforced in
+-- v1).
 function iota.settings.define(spec)
   assert(type(spec) == "table", "setting definition must be a table")
   assert(type(spec.name) == "string", "setting must have a string name")
   local t = spec.type
-  assert(t == nil or TYPE_CHECK[t], "unknown setting type: " .. tostring(t))
+  assert(t == nil or type_members(t), "unknown setting type: " .. tostring(t))
   if spec.default ~= nil and t then
-    assert(TYPE_CHECK[t](spec.default),
+    assert(type_check(t, spec.default),
       "default for '" .. spec.name .. "' is not a " .. t)
   end
   iota.settings.__defs[spec.name] = {
@@ -76,7 +97,7 @@ function iota.settings.set(name, value, opts)
   opts = opts or {}
   local def = require_def(name)
   if def.type and value ~= nil then
-    assert(TYPE_CHECK[def.type](value),
+    assert(type_check(def.type, value),
       "setting '" .. name .. "' expects a " .. def.type)
   end
   local scope = opts.scope or (opts.buffer and "buffer") or "global"
@@ -156,24 +177,40 @@ function iota.settings.definitions()
   return names
 end
 
--- Coerce a command-line string to the setting's type. Returns the value, or nil
--- plus an error message when the string does not parse.
-local function coerce(def, raw)
-  if raw == nil then return nil, "missing value" end
-  if def.type == "integer" then
+-- Parse a command-line string as one scalar type: the value, or nil plus
+-- why not.
+local COERCE = {
+  integer = function(raw)
     local n = tonumber(raw)
     if not n then return nil, "not a number: " .. raw end
     return math.floor(n)
-  elseif def.type == "number" then
+  end,
+  number = function(raw)
     local n = tonumber(raw)
     if not n then return nil, "not a number: " .. raw end
     return n
-  elseif def.type == "boolean" then
+  end,
+  boolean = function(raw)
     if raw == "true" then return true end
     if raw == "false" then return false end
     return nil, "not a boolean: " .. raw
+  end,
+  string = function(raw) return raw end,
+}
+
+-- Coerce a command-line string to the setting's type — for a union, the first
+-- member that parses, in the order the type names them. Returns the value, or
+-- nil plus an error message when the string does not parse.
+local function coerce(def, raw)
+  if raw == nil then return nil, "missing value" end
+  if def.type == nil then return raw end
+  local err
+  for _, member in ipairs(type_members(def.type)) do
+    local value, why = COERCE[member](raw)
+    if value ~= nil then return value end
+    err = err or why
   end
-  return raw -- string / untyped
+  return nil, err
 end
 
 -- Set a buffer-local setting from the command line: `set-option <name> <value>`.

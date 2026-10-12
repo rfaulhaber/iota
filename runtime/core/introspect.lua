@@ -257,3 +257,121 @@ iota.command.define("list-settings", function(ctx)
   show(ctx, lines, set_setting_row)
   iota.status(#lines .. (#lines == 1 and " setting" or " settings"))
 end, { desc = "Browse the settings registry: list-settings [filter]" })
+
+-- ── which-key ────────────────────────────────────────────────────────
+-- The pending-prefix hint (docs/documentation_and_polish.org DP-7): once a
+-- key leaves a prefix pending, the router arms a second deadline beside the
+-- ambiguity timeout and, when it fires, calls `iota.keymap.__which_key` to
+-- paint the prefix's continuations on the echo-anchored panel. The router
+-- owns every close: the next key, the ambiguity timeout, C-g. Lives here
+-- rather than in keymap.lua because the settings registry loads after it.
+
+-- `integer|boolean`: milliseconds, `0` paints at once, `false` never;
+-- `true` is the default delay.
+iota.settings.define{
+  name = "which_key.delay", type = "integer|boolean", default = 400,
+  doc = "Milliseconds a pending prefix waits before its continuations show (0 = at once, false = never)",
+}
+
+local function display_width(s)
+  return utf8.len(s) or #s
+end
+
+-- The rows which-key paints for `entries` (from `iota.keymap.continuations`),
+-- packed into columns: `token  desc`, prefixes marked `+`, filled top to
+-- bottom then left to right in as few columns as fit `max_height` — the
+-- which-key convention — each column clipped to its share of `max_width`
+-- with an ellipsis, so every continuation is on the panel even when the
+-- descriptions are long. A binding that would not run now (its `when`
+-- declined or raised) is left out unless the token also continues; a
+-- prefix with no `desc` reads `+prefix`; a closure with no `desc` shows its
+-- token alone.
+local function which_key_rows(entries, max_width, max_height)
+  local cells = {}
+  for _, e in ipairs(entries) do
+    if e.when == true or e.more then
+      local label = e.desc
+      if label == nil then
+        if e.run == nil then label = "prefix"
+        elseif e.run ~= "<function>" then label = e.run
+        else label = "" end
+      end
+      local spans = { { e.token, "panel.key" } }
+      if label ~= "" then
+        spans[#spans + 1] = { "  ", "panel.text" }
+        if e.more then spans[#spans + 1] = { "+", "panel.detail" } end
+        spans[#spans + 1] = { label, "panel.text" }
+      end
+      cells[#cells + 1] = spans
+    end
+  end
+  if #cells == 0 then return {} end
+  local gap = 2
+  local columns = math.max(1, math.ceil(#cells / math.max(1, max_height)))
+  local cell_width = math.max(1, (max_width + gap) // columns - gap)
+  local height = math.ceil(#cells / columns)
+  local rows = {}
+  for i, spans in ipairs(cells) do
+    local col, row = (i - 1) // height, (i - 1) % height + 1
+    local out = rows[row]
+    if out == nil then
+      out = {}
+      rows[row] = out
+    end
+    -- Clip from the end: the label shrinks first, then the token; a span
+    -- that no longer fits at all is dropped.
+    local width = 0
+    for _, span in ipairs(spans) do width = width + display_width(span[1]) end
+    local over = width - cell_width
+    local j = #spans
+    while over > 0 and j > 0 do
+      local text = spans[j][1]
+      local keep = display_width(text) - over - 1
+      if keep > 0 then
+        spans[j][1] = text:sub(1, utf8.offset(text, keep + 1) - 1) .. "…"
+        over = 0
+      else
+        over = over - display_width(text)
+        table.remove(spans, j)
+        j = j - 1
+      end
+    end
+    width = 0
+    for _, span in ipairs(spans) do
+      width = width + display_width(span[1])
+      out[#out + 1] = span
+    end
+    local last_in_row = col == columns - 1 or i + height > #cells
+    if not last_in_row then
+      out[#out + 1] = { (" "):rep(cell_width - width + gap), "panel.text" }
+    end
+  end
+  return rows
+end
+
+-- Paint the which-key panel for `ctx.view`'s pending input, or close it
+-- when there is nothing to show. Called by the router when its which-key
+-- deadline fires (and at once under `which_key.delay = 0`), with the
+-- context the timeout dispatch would build. Returns whether a panel shows.
+function iota.keymap.__which_key(ctx)
+  local view = ctx.view
+  local p = iota.keymap.pending(view)
+  local rows
+  if p == nil then
+    rows = nil
+  elseif p.awaiting == "register" then
+    rows = { { { "awaiting register", "panel.detail" } } }
+  elseif p.awaiting == "arg" then
+    rows = { { { "awaiting argument", "panel.detail" } } }
+  elseif #p.tokens > 0 then
+    local scope = { buffer = ctx.buffer }
+    rows = which_key_rows(iota.keymap.continuations(ctx, p.tokens),
+      iota.settings.get("panel.max_width", scope),
+      iota.settings.get("panel.max_height", scope))
+  end
+  if rows == nil or #rows == 0 then
+    iota.panel.close(view, "which-key")
+    return false
+  end
+  return iota.panel.show(view, { producer = "which-key", anchor = "echo", rows = rows })
+end

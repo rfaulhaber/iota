@@ -26,6 +26,23 @@ the next start, files changed by other programs noticed, unsaved
 changes kept across a crash, and a preview before a multi-file edit
 lands.
 
+** which-key and keymap enumeration (Phase 12, RS-2)
+- A pending prefix shows what can follow it: after =which_key.delay=
+  milliseconds (default 400; =0= at once, =false= never) the panel
+  lists each continuation as =key  description=, prefixes marked =+=,
+  in columns. The hint closes with the next key, =C-g=, or — for a
+  prefix that is also a binding — the ambiguity timeout; a prefix with
+  no binding of its own waits for its key once the hint is up.
+- =iota.keymap.continuations(ctx, tokens)= enumerates a prefix's next
+  keys across the active state, modes and base exactly as dispatch
+  resolves them (first wins per key, =when= evaluated, =desc= falling
+  back to the command's); =iota.keymap.is_metadata= is public.
+- Settings may declare a union type (=integer|boolean=); =set-option=
+  coerces to the first member that parses.
+- Every base, cua, command-line, search and replace-pending binding
+  carries a description; motions, text objects and operators take
+  =desc= on =define= and answer =describe(name)=.
+
 ** Panels (Phase 12, RS-1)
 - A generic anchored panel for extensions: =iota.panel.show= /
   =close= / =active=, settings =panel.max_height= and

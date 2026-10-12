@@ -27,6 +27,15 @@
 //! Register selection (`"a`, §6) rides the pending state like the count: a
 //! state with `register = "prefix"` lets `"` await a single-character register
 //! name, delivered to the next command as `ctx.register`.
+//!
+//! which-key (docs/documentation_and_polish.org DP-7) is a second deadline on
+//! the same entry: armed whenever the entry waits for a key, folded into the
+//! same `next_deadline` minimum, and fired through `iota.keymap.__which_key`,
+//! which paints the prefix's continuations on the panel. The panel closes
+//! wherever the entry changes or ends, so the router is its one close path.
+//! A hint up for a prefix with no binding of its own cancels that prefix's
+//! ambiguity timeout — there is nothing left to disambiguate, so the hint
+//! waits for its key rather than being dropped mid-read.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -239,6 +248,17 @@ struct Pending {
     awaiting_arg: Option<Function>,
     /// Set when the sequence is an incomplete prefix awaiting disambiguation.
     deadline: Option<Instant>,
+    /// The which-key deadline (docs/documentation_and_polish.org DP-7): armed
+    /// beside `deadline` whenever the entry waits for a key — a prefix, a
+    /// capture's argument, a register name — and taken when it fires, so it
+    /// fires once. The panel it opens closes with the entry.
+    which_key: Option<Instant>,
+    /// The pending prefix has no complete binding of its own (`more` without
+    /// `run`): the timeout could only drop it. Once which-key has painted
+    /// such a prefix there is nothing to disambiguate, so the timeout is
+    /// cancelled and the hint waits for its key; an ambiguous node (`d`
+    /// against `dd`) keeps its timeout and the hint closes when it fires.
+    pure_prefix: bool,
     /// The connection that armed this sequence (G3-2). Recorded alongside the
     /// deadline so a command dispatched by
     /// [`fire_next_due`](InputRouter::fire_next_due) on timeout carries the same
@@ -296,6 +316,25 @@ fn token_text(token: &str) -> Option<&str> {
 fn router_state(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, RouterState>> {
     lua.app_data_mut::<RouterState>()
         .ok_or_else(|| mlua::Error::external("router state not installed"))
+}
+
+/// The panel producer which-key paints as (DP-7, DP-12).
+const WHICH_KEY: &str = "which-key";
+
+/// Close the which-key panel on `view`, if one shows. Idempotent and free
+/// when nothing shows (no epoch bump), so every path that changes a pending
+/// entry can call it unconditionally.
+fn close_which_key(lua: &Lua, view: ViewId) {
+    crate::panel::close(lua, view, WHICH_KEY);
+}
+
+/// Drop `view`'s pending entry and the which-key panel it may have opened —
+/// the one close path for a sequence that ended (DP-7: the panel lives
+/// exactly as long as the entry).
+fn forget_pending(lua: &Lua, view: ViewId) -> mlua::Result<()> {
+    router_state(lua)?.pending.remove(&view);
+    close_which_key(lua, view);
+    Ok(())
 }
 
 /// Multiply the counts on either side of a register prefix (§9.4). Absent
@@ -441,6 +480,7 @@ impl InputRouter {
             taken
         };
         if let Some((run, count)) = captured {
+            close_which_key(lua, view);
             if token.chars().count() == 1 {
                 let ctx = build_context(lua, client, view, Some(token), text, count, None, &[])?;
                 ctx.set("arg", token)?;
@@ -459,18 +499,25 @@ impl InputRouter {
             let pending = router.pending.entry(view).or_default();
             if pending.awaiting_register {
                 pending.awaiting_register = false;
+                pending.which_key = None;
                 if token.chars().count() == 1 {
                     pending.register = Some(token.to_owned());
                     // A count typed before `"reg` multiplies with one typed
                     // after it (§9.4): stash it and let later digits start fresh.
                     pending.count_before_register = pending.count.take();
+                    drop(router);
+                    close_which_key(lua, view);
                 } else {
-                    router.pending.remove(&view);
+                    drop(router);
+                    forget_pending(lua, view)?;
                 }
                 return Ok(());
             }
             if pending.tokens.is_empty() && token == "\"" {
                 pending.awaiting_register = true;
+                pending.client = client;
+                drop(router);
+                self.arm_which_key(lua, view)?;
                 return Ok(());
             }
         }
@@ -518,7 +565,7 @@ impl InputRouter {
         let outcome = match walk(lua, &ctx, &tokens) {
             Ok(outcome) => outcome,
             Err(err) => {
-                router_state(lua)?.pending.remove(&view);
+                forget_pending(lua, view)?;
                 return Err(err);
             }
         };
@@ -528,39 +575,175 @@ impl InputRouter {
             // binding at this node (or the fallback) fires if no key follows —
             // unless the active state opts out (`timeout = false`), the
             // emacs-style "prefix keys wait forever" behaviour (§13). Stamp the
-            // acting client (G3-2) so the timeout dispatch carries it.
+            // acting client (G3-2) so the timeout dispatch carries it. The
+            // which-key panel for the shorter prefix, if it was showing, is
+            // stale now: close it and arm afresh for this one (DP-7).
             let deadline =
                 state_timeout(lua, &state, self.timeout)?.map(|window| Instant::now() + window);
-            let mut router = router_state(lua)?;
-            let pending = router.pending.entry(view).or_default();
-            pending.deadline = deadline;
-            pending.client = client;
-            Ok(())
+            {
+                let mut router = router_state(lua)?;
+                let pending = router.pending.entry(view).or_default();
+                pending.deadline = deadline;
+                pending.client = client;
+                pending.pure_prefix = outcome.run.is_none();
+            }
+            close_which_key(lua, view);
+            self.arm_which_key(lua, view)
         } else if let Some(run) = outcome.run {
             if outcome.capture {
                 // The binding wants one more key as its argument (§6.1): park it
                 // and wait, keeping count/register for the captured command. The
                 // resolved tokens are consumed, so drop them (and any deadline).
-                let mut router = router_state(lua)?;
-                if let Some(pending) = router.pending.get_mut(&view) {
-                    pending.tokens.clear();
-                    pending.texts.clear();
-                    pending.deadline = None;
-                    pending.awaiting_arg = Some(run);
+                // which-key shows the wait as its one `awaiting argument` row.
+                {
+                    let mut router = router_state(lua)?;
+                    if let Some(pending) = router.pending.get_mut(&view) {
+                        pending.tokens.clear();
+                        pending.texts.clear();
+                        pending.deadline = None;
+                        pending.pure_prefix = false;
+                        pending.awaiting_arg = Some(run);
+                        pending.client = client;
+                    }
                 }
-                return Ok(());
+                close_which_key(lua, view);
+                return self.arm_which_key(lua, view);
             }
             // The entry outlives the dispatch on purpose: a command may read
             // the sequence that invoked it through `iota.keymap.pending`. It is
             // dropped whether or not the dispatch raised.
             let result = self.dispatch_and_fire(lua, dispatcher, client, run, Value::Table(ctx));
-            router_state(lua)?.pending.remove(&view);
+            forget_pending(lua, view)?;
             result
         } else {
             let result =
                 self.flush_to_fallback(lua, dispatcher, client, view, outcome.fallback.as_ref());
-            router_state(lua)?.pending.remove(&view);
+            forget_pending(lua, view)?;
             result
+        }
+    }
+
+    /// Arm which-key for `view`'s pending entry (DP-7): `which_key.delay`
+    /// milliseconds out, at once when the delay is 0, never when it is
+    /// `false`. A setting that cannot be read — a bad value, a runtime
+    /// without the producer — is logged and leaves the key handled as if
+    /// which-key were off; it must not turn a prefix key into an error.
+    fn arm_which_key(&mut self, lua: &Lua, view: ViewId) -> mlua::Result<()> {
+        let delay = match which_key_delay(lua, view) {
+            Ok(delay) => delay,
+            Err(err) => {
+                log::warn!("which_key.delay: {err}");
+                None
+            }
+        };
+        let Some(delay) = delay else {
+            return Ok(());
+        };
+        if delay.is_zero() {
+            return self.paint_which_key(lua, view);
+        }
+        let mut router = router_state(lua)?;
+        if let Some(pending) = router.pending.get_mut(&view) {
+            pending.which_key = Some(Instant::now() + delay);
+        }
+        Ok(())
+    }
+
+    /// Paint which-key for `view` now and, when a hint is up for a pure
+    /// prefix, cancel the ambiguity timeout that would only have dropped
+    /// the prefix out from under it (`Pending::pure_prefix`).
+    fn paint_which_key(&mut self, lua: &Lua, view: ViewId) -> mlua::Result<()> {
+        if !self.show_which_key(lua, view)? {
+            return Ok(());
+        }
+        let mut router = router_state(lua)?;
+        if let Some(pending) = router.pending.get_mut(&view)
+            && pending.pure_prefix
+        {
+            pending.deadline = None;
+        }
+        Ok(())
+    }
+
+    /// Paint which-key for `view` through `iota.keymap.__which_key`, with
+    /// the context the ambiguity timeout would build for the same entry
+    /// (the stamped client, G3-2). Returns whether a hint shows; a gone
+    /// entry, or a runtime without the producer, shows nothing.
+    fn show_which_key(&mut self, lua: &Lua, view: ViewId) -> mlua::Result<bool> {
+        let snapshot = {
+            let router = router_state(lua)?;
+            router.pending.get(&view).map(|pending| {
+                (
+                    pending.tokens.last().cloned(),
+                    pending.texts.last().cloned().flatten(),
+                    combine_counts(pending.count_before_register, pending.count),
+                    pending.register.clone(),
+                    pending.client,
+                )
+            })
+        };
+        let Some((last_token, last_text, count, register, client)) = snapshot else {
+            return Ok(false);
+        };
+        let Some(show) = keymap_fn_opt(lua, "__which_key")? else {
+            return Ok(false);
+        };
+        let ctx = build_context(
+            lua,
+            client,
+            view,
+            last_token.as_deref(),
+            last_text.as_deref(),
+            count,
+            register.as_deref(),
+            &[],
+        )?;
+        show.call::<bool>(Value::Table(ctx))
+    }
+
+    /// Fire every which-key deadline due as of `now`, each exactly once.
+    /// Returns whether any fired — a panel changed and the server should
+    /// render. A view whose paint fails is logged and skipped; its deadline
+    /// is already taken, so nothing re-fires.
+    pub fn fire_which_key_due(&mut self, lua: &Lua, now: Instant) -> mlua::Result<bool> {
+        let due: Vec<ViewId> = {
+            let mut router = router_state(lua)?;
+            router
+                .pending
+                .iter_mut()
+                .filter(|(_, p)| p.which_key.is_some_and(|d| d <= now))
+                .map(|(&view, p)| {
+                    p.which_key = None;
+                    view
+                })
+                .collect()
+        };
+        for &view in &due {
+            if let Err(err) = self.paint_which_key(lua, view) {
+                log::warn!("which-key failed: {err}");
+            }
+        }
+        Ok(!due.is_empty())
+    }
+
+    /// The earliest armed ambiguity timeout alone, for tests that drive the
+    /// timeout without first letting which-key paint.
+    #[cfg(test)]
+    pub(crate) fn next_timeout_deadline(&self, lua: &Lua) -> Option<Instant> {
+        lua.app_data_ref::<RouterState>()
+            .and_then(|router| router.pending.values().filter_map(|p| p.deadline).min())
+    }
+
+    /// Drop every router entry for a destroyed view — its pending input, its
+    /// recording and its queued replay — the `forget_view_state` seam. A
+    /// pending entry that outlived its view would keep an armed deadline the
+    /// loop wakes for and the timeout can never resolve (the context build
+    /// fails on a closed view), so this is what keeps the loop from spinning.
+    pub fn forget_view(lua: &Lua, view: ViewId) {
+        if let Ok(mut router) = router_state(lua) {
+            router.pending.remove(&view);
+            router.recording.remove(&view);
+            router.injection.retain(|(owner, _)| *owner != view);
         }
     }
 
@@ -575,7 +758,7 @@ impl InputRouter {
         view: ViewId,
         text: &str,
     ) -> mlua::Result<()> {
-        router_state(lua)?.pending.remove(&view);
+        forget_pending(lua, view)?;
         let ctx = build_context(lua, client, view, None, Some(text), None, None, &[])?;
         let commit = keymap_fn(lua, "commit_text")?;
         self.dispatch_and_fire(lua, dispatcher, client, commit, Value::Table(ctx))?;
@@ -683,11 +866,18 @@ impl InputRouter {
         self.fire_state_hooks(lua, dispatcher, client)
     }
 
-    /// The earliest armed timeout deadline across all views, if any. The server
-    /// passes this to `recv_deadline` so the loop wakes to service it.
+    /// The earliest armed deadline across all views — ambiguity timeouts and
+    /// which-key alike — if any. The server passes this to `recv_deadline` so
+    /// the loop wakes to service it, then fires whichever kind is due.
     pub fn next_deadline(&self, lua: &Lua) -> Option<Instant> {
-        lua.app_data_ref::<RouterState>()
-            .and_then(|router| router.pending.values().filter_map(|p| p.deadline).min())
+        lua.app_data_ref::<RouterState>().and_then(|router| {
+            router
+                .pending
+                .values()
+                .flat_map(|p| [p.deadline, p.which_key])
+                .flatten()
+                .min()
+        })
     }
 
     /// Fire the single earliest-due pending sequence as of `now`, returning the
@@ -743,7 +933,11 @@ impl InputRouter {
         };
         let last_token = tokens.last().cloned();
 
-        let ctx = build_context(
+        // Drop the entry however the context build, the re-walk and the
+        // dispatch end: a raise here would otherwise leave a past-due
+        // deadline armed, and the loop would wake to re-fire it until the
+        // next C-g — or forever, for a view that closed under the entry.
+        let result = build_context(
             lua,
             client,
             view,
@@ -752,18 +946,16 @@ impl InputRouter {
             count,
             register.as_deref(),
             &[],
-        )?;
-        // Drop the entry however the re-walk and the dispatch end: a raise
-        // here would otherwise leave a past-due deadline armed, and the loop
-        // would wake to re-fire it until the next C-g.
-        let result = walk(lua, &ctx, &tokens).and_then(|outcome| {
+        )
+        .and_then(|ctx| {
+            let outcome = walk(lua, &ctx, &tokens)?;
             if let Some(run) = outcome.run {
                 self.dispatch_and_fire(lua, dispatcher, client, run, Value::Table(ctx))
             } else {
                 self.flush_to_fallback(lua, dispatcher, client, view, outcome.fallback.as_ref())
             }
         });
-        router_state(lua)?.pending.remove(&view);
+        forget_pending(lua, view)?;
         result
     }
 
@@ -1097,6 +1289,57 @@ fn keymap_fn(lua: &Lua, name: &str) -> mlua::Result<Function> {
     let iota: Table = lua.globals().get("iota")?;
     let keymap: Table = iota.get("keymap")?;
     keymap.get(name)
+}
+
+/// A `iota.keymap` function that a runtime may legitimately lack (a fixture
+/// that loads the core keymap without the which-key producer).
+fn keymap_fn_opt(lua: &Lua, name: &str) -> mlua::Result<Option<Function>> {
+    let iota: Table = lua.globals().get("iota")?;
+    let keymap: Table = iota.get("keymap")?;
+    keymap.get(name)
+}
+
+/// The which-key delay for `view` (DP-7): `which_key.delay` resolved at
+/// the view's buffer — `Some(ms)` to arm (zero paints at once), `None` for
+/// `false`, the setting's own default for `true`. A runtime without the
+/// setting (the producer not loaded) is `None`; a value of any other shape
+/// is an error the caller logs.
+fn which_key_delay(lua: &Lua, view: ViewId) -> mlua::Result<Option<Duration>> {
+    let buffer_id = {
+        let editor = lua
+            .app_data_ref::<Editor>()
+            .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+        editor
+            .view(view)
+            .ok_or_else(|| mlua::Error::external("view closed"))?
+            .buffer_id()
+    };
+    let iota: Table = lua.globals().get("iota")?;
+    let settings: Table = iota.get("settings")?;
+    let defs: Table = settings.get("__defs")?;
+    let Some(def) = defs.get::<Option<Table>>("which_key.delay")? else {
+        return Ok(None);
+    };
+    let get: Function = settings.get("get")?;
+    let scope = lua.create_table()?;
+    scope.set("buffer", BufferHandle::new(buffer_id))?;
+    let millis = |value: Value| -> mlua::Result<Option<u64>> {
+        match value {
+            Value::Boolean(false) => Ok(None),
+            Value::Integer(ms) if ms >= 0 => Ok(Some(ms as u64)),
+            Value::Number(ms) if ms >= 0.0 => Ok(Some(ms as u64)),
+            other => Err(mlua::Error::external(format!(
+                "which_key.delay must be a non-negative integer or false, got {}",
+                other.type_name()
+            ))),
+        }
+    };
+    let value = get.call::<Value>(("which_key.delay", scope))?;
+    let ms = match value {
+        Value::Boolean(true) | Value::Nil => millis(def.get::<Value>("default")?)?,
+        other => millis(other)?,
+    };
+    Ok(ms.map(Duration::from_millis))
 }
 
 fn command_def(lua: &Lua, name: &str) -> mlua::Result<Option<Function>> {
@@ -1629,7 +1872,7 @@ pub(crate) mod tests {
         set_state(&rt, v, "nav");
         key(&mut r, &rt, &mut d, v, "g");
         assert!(has_pending(rt.lua(), v));
-        let deadline = r.next_deadline(rt.lua()).unwrap();
+        let deadline = r.next_timeout_deadline(rt.lua()).unwrap();
 
         // Fire the timeout: `g` alone resolves to nothing (flush to no-op).
         let fired = r
@@ -1657,7 +1900,7 @@ pub(crate) mod tests {
             .unwrap();
         assert!(has_pending(rt.lua(), v));
         assert!(
-            r.next_deadline(rt.lua()).is_none(),
+            r.next_timeout_deadline(rt.lua()).is_none(),
             "disabled timeout should not arm"
         );
         // The sequence still completes on the next key.
@@ -1685,7 +1928,7 @@ pub(crate) mod tests {
         );
         set_state(&rt, v, "op");
         key(&mut r, &rt, &mut d, v, "d");
-        let deadline = r.next_deadline(rt.lua()).unwrap();
+        let deadline = r.next_timeout_deadline(rt.lua()).unwrap();
         r.fire_next_due(rt.lua(), &mut d, deadline + Duration::from_millis(1))
             .unwrap();
         assert_eq!(rt.eval::<String>("FIRED").unwrap(), "d");
@@ -8358,7 +8601,7 @@ pub(crate) mod tests {
         );
         set_state(&rt, v, "navc");
         r.feed_key(rt.lua(), &mut d, 42, v, "g", None).unwrap();
-        let deadline = r.next_deadline(rt.lua()).unwrap();
+        let deadline = r.next_timeout_deadline(rt.lua()).unwrap();
         assert_eq!(
             r.fire_next_due(rt.lua(), &mut d, deadline + Duration::from_millis(1))
                 .unwrap(),
@@ -8402,7 +8645,7 @@ pub(crate) mod tests {
         );
 
         // Both are due; each call fires exactly one, earliest deadline first.
-        let now = r.next_deadline(rt.lua()).unwrap() + Duration::from_millis(50);
+        let now = r.next_timeout_deadline(rt.lua()).unwrap() + Duration::from_millis(50);
         assert_eq!(
             r.fire_next_due(rt.lua(), &mut d, now).unwrap(),
             Some(1),
@@ -8998,7 +9241,7 @@ pub(crate) mod tests {
         // `g` is now both a binding and a prefix: the first walk passes and
         // arms the timeout; the re-walk on expiry raises.
         key(&mut r, &rt, &mut d, v, "g");
-        let deadline = r.next_deadline(rt.lua()).unwrap();
+        let deadline = r.next_timeout_deadline(rt.lua()).unwrap();
         assert!(
             r.fire_next_due(rt.lua(), &mut d, deadline + Duration::from_millis(1))
                 .is_err()
@@ -9721,7 +9964,7 @@ pub(crate) mod tests {
         key(&mut r, &rt, &mut d, v, "C-x");
         assert!(has_pending(rt.lua(), v));
         assert!(
-            r.next_deadline(rt.lua()).is_none(),
+            r.next_timeout_deadline(rt.lua()).is_none(),
             "a prefix must not arm a timeout"
         );
         key(&mut r, &rt, &mut d, v, "C-s");
@@ -11718,5 +11961,608 @@ pub(crate) mod tests {
                 .iter()
                 .any(|s| s.starts_with("switched to proj:"))
         );
+    }
+
+    // ── Slice RS-2: keymap enumeration and which-key ────────────────────
+    // (docs/documentation_and_polish.org DP-5, DP-7)
+
+    /// Run `body` as a one-off command in `v`'s context, so a probe can
+    /// call the `ctx`-taking enumeration API and stash its result globally.
+    fn in_context(rt: &LuaRuntime, d: &mut Dispatcher, r: &mut InputRouter, v: ViewId, body: &str) {
+        runtime_define(
+            rt,
+            &format!("iota.command.define('rs2_probe', function(ctx) {body} end)"),
+        );
+        assert!(
+            r.feed_command(rt.lua(), d, TEST_CLIENT, v, "rs2_probe", &[])
+                .unwrap()
+        );
+    }
+
+    /// `ROWS` (a `continuations` result) flattened to one comparable line per
+    /// entry: `token|run|desc|more|when|origin`.
+    fn rows_summary(rt: &LuaRuntime) -> Vec<String> {
+        rt.eval::<Vec<String>>(
+            r#"local out = {}
+               for _, e in ipairs(ROWS) do
+                 out[#out + 1] = table.concat({ e.token, tostring(e.run), tostring(e.desc),
+                   tostring(e.more), tostring(e.when), tostring(e.origin) }, "|")
+               end
+               return out"#,
+        )
+        .unwrap()
+    }
+
+    /// The which-key panel's rows as plain text, or `None` when no panel
+    /// (of any producer) shows on the view.
+    fn panel_text(rt: &LuaRuntime, v: ViewId) -> Option<Vec<String>> {
+        crate::panel::winner(rt.lua(), v).map(|data| {
+            data.rows
+                .iter()
+                .map(|spans| spans.iter().map(|(text, _)| text.as_str()).collect())
+                .collect()
+        })
+    }
+
+    /// Bind `v` as the Lua global `RS2_VIEW` for probes that take a handle.
+    fn bind_view(rt: &LuaRuntime, v: ViewId) {
+        rt.lua()
+            .globals()
+            .set("RS2_VIEW", ViewHandle::new(v))
+            .unwrap();
+    }
+
+    fn which_key_active(rt: &LuaRuntime, v: ViewId) -> bool {
+        bind_view(rt, v);
+        rt.eval::<Option<String>>("return iota.panel.active(RS2_VIEW)")
+            .unwrap()
+            .as_deref()
+            == Some("which-key")
+    }
+
+    #[tokio::test]
+    async fn is_metadata_is_public() {
+        let (rt, _d, _r, _v) = setup();
+        assert!(
+            rt.eval::<bool>(
+                r#"return iota.keymap.is_metadata("run") and iota.keymap.is_metadata("when")
+                   and iota.keymap.is_metadata("desc") and iota.keymap.is_metadata("capture")
+                   and not iota.keymap.is_metadata("C-x")"#
+            )
+            .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn continuations_merge_state_mode_and_base_first_wins_per_token() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("rs2_named", function() end, { desc = "From the command" })
+               iota.state.define("rs2", {
+                 fallback = function() end,
+                 keymaps = { ["C-x"] = {
+                   ["a"] = { run = function() end, desc = "State a" },
+                   ["b"] = { run = "rs2_named" },
+                   ["p"] = { ["q"] = { run = function() end } },
+                 } },
+               })
+               iota.keymap.base["C-x"] = {
+                 ["a"] = { run = function() end, desc = "Base a" },
+                 ["c"] = { run = function() end, desc = "Base c" },
+                 ["p"] = { run = function() end, desc = "Base p" },
+               }
+               iota.mode.define("rs2_mode", { category = "service", keybindings = {
+                 ["C-x"] = { ["m"] = { run = function() end, desc = "Mode m" } },
+               } })"#,
+        );
+        set_state(&rt, v, "rs2");
+        in_context(
+            &rt,
+            &mut d,
+            &mut r,
+            v,
+            r#"iota.mode.__active[ctx.buffer:id()] = { "rs2_mode" }
+               ROWS = iota.keymap.continuations(ctx, { "C-x" })"#,
+        );
+        assert_eq!(
+            rows_summary(&rt),
+            [
+                // Sorted by token; the state wins `a` over base.
+                "a|<function>|State a|false|true|state:rs2",
+                // A name with no binding desc reports its command's (K-3).
+                "b|rs2_named|From the command|false|true|state:rs2",
+                "c|<function>|Base c|false|true|base",
+                "m|<function>|Mode m|false|true|mode:rs2_mode (service)",
+                // The state only continues `p`; base completes it — `more`
+                // merges across maps, the run comes from the first that has one.
+                "p|<function>|Base p|true|true|base",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn continuations_evaluate_when_and_fall_through_like_walk() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"iota.state.define("rs2w", {
+                 fallback = function() end,
+                 keymaps = { ["C-x"] = {
+                   ["a"] = { run = function() end, when = function() return false end, desc = "Declined" },
+                   ["b"] = { run = function() end, when = function() error("boom") end, desc = "Raised" },
+                   ["c"] = { run = function() end, when = function() return false end, desc = "Only" },
+                   ["d"] = { run = "rs2_no_such", desc = "Ghost" },
+                   ["e"] = { run = function() end, when = function() error("alone") end, desc = "Alone" },
+                 } },
+               })
+               iota.keymap.base["C-x"] = {
+                 ["a"] = { run = function() end, desc = "Base a" },
+                 ["b"] = { run = function() end, desc = "Base b" },
+               }"#,
+        );
+        set_state(&rt, v, "rs2w");
+        in_context(
+            &rt,
+            &mut d,
+            &mut r,
+            v,
+            r#"ROWS = iota.keymap.continuations(ctx, { "C-x" })"#,
+        );
+        let rows = rows_summary(&rt);
+        assert_eq!(
+            rows[0], "a|<function>|Base a|false|true|base",
+            "a declined falls through"
+        );
+        assert_eq!(
+            rows[1], "b|<function>|Base b|false|true|base",
+            "a raise falls through"
+        );
+        assert_eq!(
+            rows[2], "c|<function>|Only|false|false|state:rs2w",
+            "nothing below: reported declined"
+        );
+        assert_eq!(
+            rows[3],
+            "d|rs2_no_such (unknown command)|Ghost|false|false|state:rs2w"
+        );
+        assert!(
+            rows[4].starts_with("e|<function>|Alone|false|error: ") && rows[4].contains("alone"),
+            "{}",
+            rows[4]
+        );
+    }
+
+    #[tokio::test]
+    async fn continuations_of_an_exclusive_state_see_only_its_map() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"iota.state.define("rs2x", {
+                 exclusive = true,
+                 fallback = function() end,
+                 keymaps = { ["C-x"] = { ["a"] = { run = function() end, desc = "Own" } } },
+               })
+               iota.keymap.base["C-x"] = { ["b"] = { run = function() end, desc = "Base b" } }"#,
+        );
+        set_state(&rt, v, "rs2x");
+        in_context(
+            &rt,
+            &mut d,
+            &mut r,
+            v,
+            r#"ROWS = iota.keymap.continuations(ctx, { "C-x" })"#,
+        );
+        assert_eq!(
+            rows_summary(&rt),
+            ["a|<function>|Own|false|true|state:rs2x"]
+        );
+    }
+
+    #[tokio::test]
+    async fn which_key_fires_once_after_its_delay_and_closes_with_the_entry() {
+        // emacs: `C-x` is a prefix that waits forever, so the which-key
+        // deadline is the only one armed.
+        let (rt, mut d, mut r, v) = setup_emacs();
+        runtime_define(&rt, r#"iota.settings.set("which_key.delay", 100)"#);
+        let armed_at = Instant::now();
+        key(&mut r, &rt, &mut d, v, "C-x");
+        assert!(has_pending(rt.lua(), v));
+        let deadline = r.next_deadline(rt.lua()).unwrap(); // which-key armed
+        assert!(deadline <= armed_at + Duration::from_millis(150));
+        assert!(!which_key_active(&rt, v), "nothing paints before the delay");
+        assert!(
+            !r.fire_which_key_due(rt.lua(), Instant::now()).unwrap(),
+            "not due yet"
+        );
+
+        assert!(
+            r.fire_which_key_due(rt.lua(), deadline + Duration::from_millis(1))
+                .unwrap()
+        );
+        assert!(which_key_active(&rt, v));
+        let rows = panel_text(&rt, v).unwrap();
+        assert!(
+            rows.iter().any(|row| row.contains("u  Undo")),
+            "rows carry token and desc: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("C-s  Save the buffer")),
+            "every continuation is on the panel: {rows:?}"
+        );
+        assert!(
+            r.next_deadline(rt.lua()).is_none(),
+            "fires once: the deadline is consumed"
+        );
+        assert!(
+            !r.fire_which_key_due(rt.lua(), deadline + Duration::from_secs(1))
+                .unwrap()
+        );
+
+        // The next key completes the sequence; the hint goes with the entry.
+        key(&mut r, &rt, &mut d, v, "u");
+        assert!(!has_pending(rt.lua(), v));
+        assert!(!which_key_active(&rt, v));
+    }
+
+    #[tokio::test]
+    async fn which_key_is_off_under_false_and_immediate_under_zero() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        runtime_define(&rt, r#"iota.settings.set("which_key.delay", false)"#);
+        key(&mut r, &rt, &mut d, v, "C-x");
+        assert!(has_pending(rt.lua(), v));
+        assert!(r.next_deadline(rt.lua()).is_none(), "false arms nothing");
+        key(&mut r, &rt, &mut d, v, "C-g"); // emacs: keyboard-quit drops the prefix
+        assert!(!has_pending(rt.lua(), v));
+
+        runtime_define(&rt, r#"iota.settings.set("which_key.delay", 0)"#);
+        key(&mut r, &rt, &mut d, v, "C-x");
+        assert!(which_key_active(&rt, v), "zero paints with the key");
+        assert!(r.next_deadline(rt.lua()).is_none());
+        key(&mut r, &rt, &mut d, v, "C-g");
+        assert!(!which_key_active(&rt, v));
+    }
+
+    #[tokio::test]
+    async fn which_key_closes_when_the_ambiguity_timeout_dispatches() {
+        // An ambiguous node (`g` runs and `gx` continues) keeps its timeout:
+        // the hint shows, then closes when the shorter binding fires.
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"iota.settings.set("which_key.delay", 100)
+               iota.state.define("rs2amb", {
+                 fallback = function() end,
+                 keymaps = { ["g"] = {
+                   run = function() FIRED = "g" end, desc = "Short",
+                   ["x"] = { run = function() FIRED = "gx" end, desc = "Long" },
+                 } },
+               })"#,
+        );
+        set_state(&rt, v, "rs2amb");
+        key(&mut r, &rt, &mut d, v, "g");
+        let hint = r.next_deadline(rt.lua()).unwrap();
+        let timeout = r.next_timeout_deadline(rt.lua()).unwrap();
+        assert!(hint < timeout, "the hint comes first at the defaults");
+        assert!(
+            r.fire_which_key_due(rt.lua(), hint + Duration::from_millis(1))
+                .unwrap()
+        );
+        assert_eq!(panel_text(&rt, v).unwrap(), ["x  Long"]);
+        assert_eq!(
+            r.next_timeout_deadline(rt.lua()),
+            Some(timeout),
+            "an ambiguous prefix keeps its timeout"
+        );
+        r.fire_next_due(rt.lua(), &mut d, timeout + Duration::from_millis(1))
+            .unwrap();
+        assert_eq!(rt.eval::<String>("FIRED").unwrap(), "g");
+        assert!(!has_pending(rt.lua(), v));
+        assert!(!which_key_active(&rt, v));
+    }
+
+    #[tokio::test]
+    async fn a_painted_pure_prefix_waits_for_its_key() {
+        // vim's `C-w` has no binding of its own: once the hint is up the
+        // timeout that would only have dropped the prefix is cancelled.
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(&rt, r#"iota.settings.set("which_key.delay", 100)"#);
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "C-w");
+        assert!(
+            r.next_timeout_deadline(rt.lua()).is_some(),
+            "armed until the hint paints"
+        );
+        let hint = r.next_deadline(rt.lua()).unwrap();
+        assert!(
+            r.fire_which_key_due(rt.lua(), hint + Duration::from_millis(1))
+                .unwrap()
+        );
+        let rows = panel_text(&rt, v).unwrap();
+        assert!(
+            rows.iter().any(|row| row.contains("q  Close the window")),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("s  Split the window")),
+            "{rows:?}"
+        );
+        assert!(
+            r.next_timeout_deadline(rt.lua()).is_none(),
+            "the timeout is cancelled"
+        );
+        assert!(r.next_deadline(rt.lua()).is_none());
+        assert!(has_pending(rt.lua(), v), "the prefix stays pending");
+        // `s` completes it (the split lands as a window effect; the hint closes).
+        key(&mut r, &rt, &mut d, v, "s");
+        assert!(!has_pending(rt.lua(), v));
+        assert!(!which_key_active(&rt, v));
+    }
+
+    #[tokio::test]
+    async fn which_key_closes_and_rearms_when_the_prefix_extends() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"iota.settings.set("which_key.delay", 100)
+               iota.state.define("rs2deep", {
+                 fallback = function() end,
+                 keymaps = { ["a"] = { desc = "Top",
+                   ["b"] = { desc = "Mid",
+                     ["c"] = { run = function() DONE = true end, desc = "Leaf" } } } },
+               })"#,
+        );
+        set_state(&rt, v, "rs2deep");
+        key(&mut r, &rt, &mut d, v, "a");
+        let hint = r.next_deadline(rt.lua()).unwrap();
+        r.fire_which_key_due(rt.lua(), hint + Duration::from_millis(1))
+            .unwrap();
+        assert_eq!(
+            panel_text(&rt, v).unwrap(),
+            ["b  +Mid"],
+            "a prefix row is marked +"
+        );
+
+        key(&mut r, &rt, &mut d, v, "b");
+        assert!(
+            !which_key_active(&rt, v),
+            "the stale hint closes with the key"
+        );
+        let hint = r.next_deadline(rt.lua()).unwrap(); // re-armed for the longer prefix
+        r.fire_which_key_due(rt.lua(), hint + Duration::from_millis(1))
+            .unwrap();
+        assert_eq!(panel_text(&rt, v).unwrap(), ["c  Leaf"]);
+
+        key(&mut r, &rt, &mut d, v, "c");
+        assert!(rt.eval::<bool>("DONE").unwrap());
+        assert!(!which_key_active(&rt, v));
+    }
+
+    #[tokio::test]
+    async fn which_key_rows_ignore_the_pending_count_and_register() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(&rt, r#"iota.settings.set("which_key.delay", 0)"#);
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "3");
+        assert!(!which_key_active(&rt, v), "a count alone is no prefix");
+        key(&mut r, &rt, &mut d, v, "\"");
+        assert_eq!(panel_text(&rt, v).unwrap(), ["awaiting register"]);
+        key(&mut r, &rt, &mut d, v, "a");
+        assert!(
+            !which_key_active(&rt, v),
+            "the register name closes the wait"
+        );
+        key(&mut r, &rt, &mut d, v, "g");
+        let rows = panel_text(&rt, v).unwrap();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("g  Go to the first line")),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| !row.contains("awaiting") && !row.starts_with('3')),
+            "{rows:?}"
+        );
+        bind_view(&rt, v);
+        assert_eq!(
+            rt.eval::<(u32, String)>(
+                r#"local p = iota.keymap.pending(RS2_VIEW)
+                   return p.count, p.register"#,
+            )
+            .unwrap(),
+            (3, "a".to_owned()),
+            "the count and register ride the entry untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn which_key_shows_the_awaiting_row_for_a_capture() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abc")
+            .unwrap();
+        runtime_define(&rt, r#"iota.settings.set("which_key.delay", 0)"#);
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "m");
+        assert_eq!(panel_text(&rt, v).unwrap(), ["awaiting argument"]);
+        assert!(
+            r.next_timeout_deadline(rt.lua()).is_none(),
+            "a capture has no timeout"
+        );
+        key(&mut r, &rt, &mut d, v, "a");
+        assert!(!has_pending(rt.lua(), v));
+        assert!(!which_key_active(&rt, v));
+    }
+
+    #[tokio::test]
+    async fn a_state_switch_is_not_a_prefix() {
+        // vim's `d` enters operator-pending: nothing is pending, nothing
+        // arms, nothing shows (DP-7's degenerate case).
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(&rt, r#"iota.settings.set("which_key.delay", 0)"#);
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "d");
+        assert!(!has_pending(rt.lua(), v));
+        assert!(r.next_deadline(rt.lua()).is_none());
+        assert!(!which_key_active(&rt, v));
+    }
+
+    #[tokio::test]
+    async fn forget_view_drops_the_pending_entry_and_its_deadlines() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        assert!(r.next_deadline(rt.lua()).is_some());
+        InputRouter::forget_view(rt.lua(), v);
+        assert!(!has_pending(rt.lua(), v));
+        assert!(
+            r.next_deadline(rt.lua()).is_none(),
+            "no deadline outlives its view"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timeout_on_a_closed_view_drops_the_entry() {
+        // Belt to forget_view's braces: even if a pending entry outlived its
+        // view, the timeout must consume it rather than leave a past-due
+        // deadline the loop would spin on.
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "g");
+        let deadline = r.next_timeout_deadline(rt.lua()).unwrap();
+        {
+            let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+            editor.close_view(v).unwrap();
+        }
+        assert!(
+            r.fire_next_due(rt.lua(), &mut d, deadline + Duration::from_millis(1))
+                .is_err(),
+            "the context build fails on the closed view"
+        );
+        assert!(
+            r.next_deadline(rt.lua()).is_none(),
+            "the entry went with the failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn which_key_delay_takes_integers_and_false_from_the_command_line() {
+        let (rt, mut d, mut r, v) = setup();
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "set-option",
+                &["which_key.delay".to_owned(), "250".to_owned()]
+            )
+            .unwrap()
+        );
+        in_context(
+            &rt,
+            &mut d,
+            &mut r,
+            v,
+            r#"GOT = iota.settings.get("which_key.delay", { buffer = ctx.buffer })"#,
+        );
+        assert_eq!(rt.eval::<i64>("GOT").unwrap(), 250);
+        assert!(
+            r.feed_command(
+                rt.lua(),
+                &mut d,
+                TEST_CLIENT,
+                v,
+                "set-option",
+                &["which_key.delay".to_owned(), "false".to_owned()]
+            )
+            .unwrap()
+        );
+        in_context(
+            &rt,
+            &mut d,
+            &mut r,
+            v,
+            r#"GOT = iota.settings.get("which_key.delay", { buffer = ctx.buffer })"#,
+        );
+        assert!(!rt.eval::<bool>("GOT").unwrap());
+        // The union type still refuses what neither member accepts.
+        assert!(
+            rt.exec(r#"iota.settings.set("which_key.delay", "soon")"#)
+                .unwrap_err()
+                .to_string()
+                .contains("expects a integer|boolean")
+        );
+    }
+
+    #[tokio::test]
+    async fn which_key_packs_columns_by_height_and_clips_to_the_width() {
+        let (rt, mut d, mut r, v) = setup();
+        // 25 continuations under `panel.max_height` 10: three columns of nine
+        // rows, each column a third of `panel.max_width` (60) less the gap —
+        // 18 cells — so a long description clips with an ellipsis while the
+        // short ones pad to the column.
+        runtime_define(
+            &rt,
+            r#"iota.settings.set("which_key.delay", 0)
+               local map = {}
+               for i = 1, 25 do
+                 local tok = string.char(string.byte("a") + i - 1)
+                 map[tok] = { run = function() end, desc = "D" .. i }
+               end
+               map["a"].desc = "A description far longer than its column"
+               map["z"] = { ["z"] = { run = function() end } }
+               iota.state.define("rs2pack", { fallback = function() end, keymaps = { ["x"] = map } })"#,
+        );
+        set_state(&rt, v, "rs2pack");
+        key(&mut r, &rt, &mut d, v, "x");
+        let rows = panel_text(&rt, v).unwrap();
+        assert_eq!(rows.len(), 9, "{rows:?}");
+        assert_eq!(rows[0], "a  A description …  j  D10              s  D19");
+        assert_eq!(rows[8], "i  D9               r  D18");
+        assert!(
+            rows.iter().any(|row| row.ends_with("z  +prefix")),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().all(|row| row.chars().count() <= 60),
+            "within panel.max_width: {rows:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_operator_registries_carry_a_desc() {
+        let (rt, _d, _r, _v) = setup();
+        assert_eq!(
+            rt.eval::<(String, String, String)>(
+                r#"return iota.motion.describe("w").desc, iota.textobject.describe("iw").desc,
+                          iota.operator.describe("delete").desc"#
+            )
+            .unwrap(),
+            (
+                "To the next word start".to_owned(),
+                "Inner word".to_owned(),
+                "Delete into the register".to_owned()
+            )
+        );
+        assert!(
+            rt.eval::<bool>(r#"return iota.motion.describe("nope") == nil"#)
+                .unwrap()
+        );
+        // Every shipped motion, text object and operator is described.
+        let missing: Vec<String> = rt
+            .eval(
+                r#"local out = {}
+                   for _, reg in ipairs({ "motion", "textobject", "operator" }) do
+                     for name in pairs(iota[reg].__defs) do
+                       local m = iota[reg].describe(name)
+                       if not (m and m.desc) then out[#out + 1] = reg .. ":" .. name end
+                     end
+                   end
+                   table.sort(out)
+                   return out"#,
+            )
+            .unwrap();
+        assert!(missing.is_empty(), "undescribed: {missing:?}");
     }
 }

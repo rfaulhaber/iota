@@ -232,16 +232,22 @@ iota.state.define("command-line", {
   fallback = accept,
   commit = accept,
   keymaps = {
-    ["<cr>"]    = { run = function(ctx) submit_or_accept(ctx) end },
-    ["<enter>"] = { run = function(ctx) submit_or_accept(ctx) end },
-    ["<tab>"]   = { run = function(ctx) iota.commandline.complete(ctx.view) end },
-    ["<esc>"]   = { run = function(ctx) cancel_or_dismiss(ctx) end },
+    ["<cr>"]    = { run = function(ctx) submit_or_accept(ctx) end,
+      desc = "Run the command line, or accept the selected completion" },
+    ["<enter>"] = { run = function(ctx) submit_or_accept(ctx) end,
+      desc = "Run the command line, or accept the selected completion" },
+    ["<tab>"]   = { run = function(ctx) iota.commandline.complete(ctx.view) end,
+      desc = "Complete the command line" },
+    ["<esc>"]   = { run = function(ctx) cancel_or_dismiss(ctx) end,
+      desc = "Dismiss the completion, or cancel the command line" },
     -- The C-g convention (§9, CG1-8): in a text-entry state it means the
     -- state's own local cancel, exactly like <esc> — not the global sweep.
-    ["C-g"]     = { run = function(ctx) cancel_or_dismiss(ctx) end },
-    ["<bs>"]    = { run = function(ctx) backspace(ctx) end },
-    ["<up>"]    = { run = function(ctx) history_prev(ctx) end },
-    ["<down>"]  = { run = function(ctx) history_next(ctx) end },
+    ["C-g"]     = { run = function(ctx) cancel_or_dismiss(ctx) end,
+      desc = "Dismiss the completion, or cancel the command line" },
+    ["<bs>"]    = { run = function(ctx) backspace(ctx) end,
+      desc = "Delete the character before the cursor" },
+    ["<up>"]    = { run = function(ctx) history_prev(ctx) end, desc = "Recall the previous command line" },
+    ["<down>"]  = { run = function(ctx) history_next(ctx) end, desc = "Recall the next command line" },
   },
 })
 

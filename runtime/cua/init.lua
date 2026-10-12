@@ -263,45 +263,57 @@ iota.state.define("insert", {
   keymaps = {
     -- Shift-arrow selection (G2-3): extend through the neutral op seam; a
     -- collapsed caret leaves its anchor here, so the first press anchors it.
-    ["S-<left>"]  = { run = function(ctx) iota.op.extend(ctx, char_left) end },
-    ["S-<right>"] = { run = function(ctx) iota.op.extend(ctx, char_right) end },
-    ["S-<up>"]    = { run = function(ctx) iota.op.extend(ctx, vertical(false)) end },
-    ["S-<down>"]  = { run = function(ctx) iota.op.extend(ctx, vertical(true)) end },
-    ["S-<home>"]  = { run = function(ctx) iota.op.extend(ctx, line_start) end },
-    ["S-<end>"]   = { run = function(ctx) iota.op.extend(ctx, line_end) end },
+    ["S-<left>"]  = { run = function(ctx) iota.op.extend(ctx, char_left) end,
+      desc = "Extend the selection left" },
+    ["S-<right>"] = { run = function(ctx) iota.op.extend(ctx, char_right) end,
+      desc = "Extend the selection right" },
+    ["S-<up>"]    = { run = function(ctx) iota.op.extend(ctx, vertical(false)) end,
+      desc = "Extend the selection up a line" },
+    ["S-<down>"]  = { run = function(ctx) iota.op.extend(ctx, vertical(true)) end,
+      desc = "Extend the selection down a line" },
+    ["S-<home>"]  = { run = function(ctx) iota.op.extend(ctx, line_start) end,
+      desc = "Extend the selection to the start of the line" },
+    ["S-<end>"]   = { run = function(ctx) iota.op.extend(ctx, line_end) end,
+      desc = "Extend the selection to the end of the line" },
     -- Ctrl-arrow word move; Ctrl-Shift-arrow word extend. Canonical token
     -- order is ctrl-before-shift (`C-S-<left>`), per the server's key_token.
-    ["C-<left>"]    = { run = function(ctx) iota.op.move(ctx, word_backward) end },
-    ["C-<right>"]   = { run = function(ctx) iota.op.move(ctx, word_forward) end },
-    ["C-S-<left>"]  = { run = function(ctx) iota.op.extend(ctx, word_backward) end },
-    ["C-S-<right>"] = { run = function(ctx) iota.op.extend(ctx, word_forward) end },
+    ["C-<left>"]    = { run = function(ctx) iota.op.move(ctx, word_backward) end,
+      desc = "Move to the previous word" },
+    ["C-<right>"]   = { run = function(ctx) iota.op.move(ctx, word_forward) end,
+      desc = "Move to the next word" },
+    ["C-S-<left>"]  = { run = function(ctx) iota.op.extend(ctx, word_backward) end,
+      desc = "Extend the selection to the previous word" },
+    ["C-S-<right>"] = { run = function(ctx) iota.op.extend(ctx, word_forward) end,
+      desc = "Extend the selection to the next word" },
     -- Plain arrows collapse then move (G2-3), overriding base's in-state.
-    ["<left>"]  = { run = function(ctx) collapse_move(ctx, "left") end },
-    ["<right>"] = { run = function(ctx) collapse_move(ctx, "right") end },
-    ["<up>"]    = { run = function(ctx) collapse_move(ctx, "up") end },
-    ["<down>"]  = { run = function(ctx) collapse_move(ctx, "down") end },
+    ["<left>"]  = { run = function(ctx) collapse_move(ctx, "left") end, desc = "Move left" },
+    ["<right>"] = { run = function(ctx) collapse_move(ctx, "right") end, desc = "Move right" },
+    ["<up>"]    = { run = function(ctx) collapse_move(ctx, "up") end, desc = "Move up a line" },
+    ["<down>"]  = { run = function(ctx) collapse_move(ctx, "down") end, desc = "Move down a line" },
     -- Buffer ends (G2-3).
-    ["C-<home>"] = { run = function(ctx) iota.op.move(ctx, buffer_start) end },
-    ["C-<end>"]  = { run = function(ctx) iota.op.move(ctx, buffer_end) end },
+    ["C-<home>"] = { run = function(ctx) iota.op.move(ctx, buffer_start) end,
+      desc = "Move to the start of the buffer" },
+    ["C-<end>"]  = { run = function(ctx) iota.op.move(ctx, buffer_end) end,
+      desc = "Move to the end of the buffer" },
     -- <esc> drops the selection but stays in insert — cua is modeless (G2-2).
-    ["<esc>"] = { run = function(ctx) ctx.view:collapse_selections() end },
+    ["<esc>"] = { run = function(ctx) ctx.view:collapse_selections() end, desc = "Drop the selection" },
     -- Backspace / forward-delete remove a selection when there is one, else the
     -- base character delete. The state map wins over base, so the non-selection
     -- fallthrough is replicated here rather than left to base (G2-3).
     ["<bs>"] = { run = function(ctx)
       if has_selection(ctx) then delete_selections(ctx) else ctx.view:delete_backward() end
-    end },
+    end, desc = "Delete the selection, or the character before the caret" },
     ["<del>"] = { run = function(ctx)
       if has_selection(ctx) then delete_selections(ctx) else ctx.view:delete_forward() end
-    end },
+    end, desc = "Delete the selection, or the character after the caret" },
     -- Select-all (G2-3): one selection spanning the whole buffer.
     ["C-a"] = { run = function(ctx)
       ctx.view:set_selections({ { anchor = 0, head = ctx.buffer:len_bytes() } })
-    end },
+    end, desc = "Select the whole buffer" },
     -- Clipboard (G2-4).
-    ["C-c"] = { run = function(ctx) copy(ctx) end },
-    ["C-x"] = { run = function(ctx) cut(ctx) end },
-    ["C-v"] = { run = function(ctx) paste(ctx) end },
+    ["C-c"] = { run = function(ctx) copy(ctx) end, desc = "Copy the selection" },
+    ["C-x"] = { run = function(ctx) cut(ctx) end, desc = "Cut the selection" },
+    ["C-v"] = { run = function(ctx) paste(ctx) end, desc = "Paste" },
     -- Open / quit (G2-5). C-o runs the F-5 `edit` command (bare → prompt);
     -- C-q runs the F-4 `quit` command (server-side session shutdown).
     ["C-o"] = { run = "edit" },
@@ -309,7 +321,8 @@ iota.state.define("insert", {
     -- Find (Phase 7, docs/search.org §11) — the C-f the G2-7 shipped-state
     -- notes reserved. F3 / S-F3 repeat, the Windows/VS Code idiom; the match
     -- lands selected, so typing replaces it (the cua insert state's rule).
-    ["C-f"] = { run = function(ctx) iota.search.start(ctx, { prefix = "Find: " }) end },
+    ["C-f"] = { run = function(ctx) iota.search.start(ctx, { prefix = "Find: " }) end,
+      desc = "Find text incrementally" },
     ["<f3>"] = { run = "search-next" },
     ["S-<f3>"] = { run = "search-prev" },
   },

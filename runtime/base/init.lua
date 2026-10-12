@@ -151,16 +151,22 @@ iota.command.define("reload!", function(ctx) reload(ctx, false) end,
 
 -- Auto-indents when a language is attached; a plain newline otherwise
 -- (docs/treesitter.org §8, IN-6) — still paradigm-neutral either way.
-iota.keymap.base["<cr>"]    = { run = function(ctx) iota.syntax.newline_and_indent(ctx) end }
-iota.keymap.base["<tab>"]   = { run = function(ctx) ctx.view:insert("\t", { coalesce = true }) end }
-iota.keymap.base["<bs>"]    = { run = function(ctx) ctx.view:delete_backward() end }
-iota.keymap.base["<del>"]   = { run = function(ctx) ctx.view:delete_forward() end }
-iota.keymap.base["<left>"]  = { run = function(ctx) ctx.view:move("left") end }
-iota.keymap.base["<right>"] = { run = function(ctx) ctx.view:move("right") end }
-iota.keymap.base["<up>"]    = { run = function(ctx) ctx.view:move("up") end }
-iota.keymap.base["<down>"]  = { run = function(ctx) ctx.view:move("down") end }
-iota.keymap.base["<home>"]  = { run = function(ctx) ctx.view:move("line_start") end }
-iota.keymap.base["<end>"]   = { run = function(ctx) ctx.view:move("line_end") end }
+iota.keymap.base["<cr>"]    = { run = function(ctx) iota.syntax.newline_and_indent(ctx) end,
+  desc = "Insert a newline, indenting it when a language is attached" }
+iota.keymap.base["<tab>"]   = { run = function(ctx) ctx.view:insert("\t", { coalesce = true }) end,
+  desc = "Insert a tab" }
+iota.keymap.base["<bs>"]    = { run = function(ctx) ctx.view:delete_backward() end,
+  desc = "Delete the character before the caret" }
+iota.keymap.base["<del>"]   = { run = function(ctx) ctx.view:delete_forward() end,
+  desc = "Delete the character after the caret" }
+iota.keymap.base["<left>"]  = { run = function(ctx) ctx.view:move("left") end, desc = "Move left" }
+iota.keymap.base["<right>"] = { run = function(ctx) ctx.view:move("right") end, desc = "Move right" }
+iota.keymap.base["<up>"]    = { run = function(ctx) ctx.view:move("up") end, desc = "Move up a line" }
+iota.keymap.base["<down>"]  = { run = function(ctx) ctx.view:move("down") end, desc = "Move down a line" }
+iota.keymap.base["<home>"]  = { run = function(ctx) ctx.view:move("line_start") end,
+  desc = "Move to the start of the line" }
+iota.keymap.base["<end>"]   = { run = function(ctx) ctx.view:move("line_end") end,
+  desc = "Move to the end of the line" }
 -- Page motions (G1-3): a full page is the view's row count, applied through
 -- the same single-line `view:move` primitive as the arrow keys (repeated,
 -- like a counted `<down>`) rather than a new engine seam — base has no
@@ -168,10 +174,10 @@ iota.keymap.base["<end>"]   = { run = function(ctx) ctx.view:move("line_end") en
 -- from the closure-motion seam the vim package's C-f/C-b/C-d/C-u use.
 iota.keymap.base["<pagedown>"] = { run = function(ctx)
   for _ = 1, ctx.view:viewport().height do ctx.view:move("down") end
-end }
+end, desc = "Move down a page" }
 iota.keymap.base["<pageup>"] = { run = function(ctx)
   for _ = 1, ctx.view:viewport().height do ctx.view:move("up") end
-end }
+end, desc = "Move up a page" }
 iota.keymap.base["C-s"]     = { run = "save" }
 -- Completion (docs/completion.org §8): trigger-or-cycle on one key. With a
 -- session open the completion-category layer claims these first; here they
@@ -182,5 +188,5 @@ iota.keymap.base["C-p"]     = { run = "completion-prev" }
 -- key means "cancel" is package policy (CG1-8); the neutral base picks C-g.
 iota.keymap.base["C-g"]     = { run = "cancel" }
 -- CUA-style undo/redo: paradigm-neutral defaults a package may rebind.
-iota.keymap.base["C-z"]     = { run = function(ctx) ctx.view:undo() end }
-iota.keymap.base["C-y"]     = { run = function(ctx) ctx.view:redo() end }
+iota.keymap.base["C-z"]     = { run = function(ctx) ctx.view:undo() end, desc = "Undo" }
+iota.keymap.base["C-y"]     = { run = function(ctx) ctx.view:redo() end, desc = "Redo" }

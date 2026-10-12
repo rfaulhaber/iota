@@ -44,7 +44,7 @@ iota.mode.define("markdown", {
     ["<tab>"] = { run = function(ctx)
       local width = iota.settings.get("indent_width", { buffer = ctx.buffer }) or 2
       ctx.view:insert((" "):rep(width), { coalesce = true })
-    end },
+    end, desc = "Insert an indent's worth of spaces" },
   },
   hooks = {
     enter = function(payload)

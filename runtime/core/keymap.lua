@@ -49,9 +49,13 @@ local function candidate_maps(ctx)
 end
 
 -- Binding metadata keys: everything else on a node is a continuation token.
-local function is_metadata(key)
+-- Public because every enumerator over a keymap — `continuations` below,
+-- `list-bindings`, the manual's generator — has to skip the same keys
+-- `walk` skips (docs/documentation_and_polish.org DP-5).
+function iota.keymap.is_metadata(key)
   return key == "run" or key == "when" or key == "desc" or key == "capture"
 end
+local is_metadata = iota.keymap.is_metadata
 
 -- Whether a resolved binding wants the next key as its literal argument
 -- (§6.1). `capture` is normally the flag `true`; a predicate decides per
@@ -213,6 +217,131 @@ function iota.keymap.explain(ctx, tokens)
     fallback = state ~= nil and state.fallback ~= nil,
     pending = iota.keymap.pending(ctx.view),
   }
+end
+
+-- The node `tokens` leads to in `map`, or nil when the path leaves the trie.
+local function reach(map, tokens)
+  local node = map
+  for _, tok in ipairs(tokens) do
+    if type(node) ~= "table" then return nil end
+    node = node[tok]
+    if node == nil then return nil end
+  end
+  return node
+end
+
+-- Whether a node has a child token, i.e. some longer binding continues.
+local function continues(node)
+  if type(node) ~= "table" then return false end
+  for k in pairs(node) do
+    if not is_metadata(k) then return true end
+  end
+  return false
+end
+
+-- A binding's description: its own `desc`, else its command's (K-3).
+local function binding_desc(node, run_name)
+  if type(node) == "table" and node.desc then return node.desc end
+  if type(run_name) == "string" and iota.command and iota.command.describe then
+    local meta = iota.command.describe(run_name)
+    return meta and meta.desc or nil
+  end
+  return nil
+end
+
+-- The tokens reachable in one step past `tokens`, for `ctx`'s view
+-- (docs/documentation_and_polish.org DP-5): the "what can I press now" page
+-- which-key, `list-bindings` and the manual's generator all read. Merged
+-- across the candidate maps in `walk`'s order (state, then active modes by
+-- category, then base; an exclusive state only its own), first-wins per
+-- token exactly as `walk` resolves — a binding whose `when` declines or
+-- raises falls through to the next map's binding for the same token, and
+-- a prefix continues if any map continues. Sorted by token. Each entry:
+--   token  = the key
+--   run    = the command name, "<function>" for a closure, nil for a pure
+--            prefix; a name no command owns reads "name (unknown command)"
+--   desc   = the binding's `desc`, else its command's (K-3), else nil
+--   more   = a longer binding continues past this token
+--   when   = true (no predicate, or it passed), false (every candidate
+--            declined), or "error: …" (the one that raised — reported, never
+--            propagated, the KS-1 rule)
+--   origin = the map the entry came from, labelled as `explain` labels them
+function iota.keymap.continuations(ctx, tokens)
+  assert(type(tokens) == "table", "iota.keymap.continuations: tokens must be a list")
+  local maps = candidate_maps(ctx)
+  local origins = candidate_origins(ctx)
+  local entries, order = {}, {}
+  for i, map in ipairs(maps) do
+    local node = reach(map, tokens)
+    if type(node) == "table" then
+      for tok, child in pairs(node) do
+        if not is_metadata(tok) then
+          local entry = entries[tok]
+          if entry == nil then
+            entry = { token = tok, more = false, when = true }
+            entries[tok] = entry
+            order[#order + 1] = tok
+          end
+          if continues(child) then entry.more = true end
+          if not entry.settled then
+            -- The candidate this map offers for the token: a bare function
+            -- leaf, a node with `run`, or a pure prefix (no candidate).
+            local run_name, resolved, verdict
+            if type(child) == "function" then
+              run_name, resolved, verdict = "<function>", true, true
+            elseif type(child) == "table" and child.run ~= nil then
+              local r = child.run
+              if type(r) == "string" then
+                run_name = r
+                r = iota.command.__defs[r]
+                if r == nil then run_name = run_name .. " (unknown command)" end
+              else
+                run_name = "<function>"
+              end
+              resolved = type(r) == "function"
+              if not resolved then
+                verdict = false
+              elseif child.when == nil then
+                verdict = true
+              else
+                local ok, pass = pcall(child.when, ctx)
+                if ok then
+                  verdict = pass and true or false
+                else
+                  verdict = "error: " .. tostring(pass)
+                end
+              end
+            end
+            if run_name ~= nil then
+              -- The first candidate is reported even when it declines, so a
+              -- token every map refuses still names what refused it; a later
+              -- candidate that passes replaces it and settles the token.
+              if verdict == true or entry.run == nil then
+                entry.run = run_name
+                entry.when = verdict
+                entry.origin = origins[i]
+                -- A prefix's own desc from a higher map stands when the
+                -- binding that completes the token has none.
+                entry.desc = binding_desc(child, run_name) or entry.desc
+              end
+              if verdict == true then entry.settled = true end
+            elseif entry.origin == nil then
+              entry.origin = origins[i]
+              entry.desc = type(child) == "table" and child.desc or nil
+            end
+          end
+        end
+      end
+    end
+  end
+  table.sort(order)
+  local out = {}
+  for n, tok in ipairs(order) do
+    local entry = entries[tok]
+    entry.settled = nil
+    out[n] = entry
+  end
+  return out
 end
 
 -- The router's live pending input for `view` (K-4): nil when idle, else

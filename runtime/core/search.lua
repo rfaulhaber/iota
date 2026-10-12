@@ -382,14 +382,14 @@ iota.state.define("search", {
   fallback = extend,
   commit = extend,
   keymaps = {
-    ["<cr>"]    = { run = accept },
-    ["<enter>"] = { run = accept },
-    ["<esc>"]   = { run = cancel },
+    ["<cr>"]    = { run = accept, desc = "Accept the search, leaving the caret at the match" },
+    ["<enter>"] = { run = accept, desc = "Accept the search, leaving the caret at the match" },
+    ["<esc>"]   = { run = cancel, desc = "Cancel the search, returning to where it began" },
     -- C-g in a text-entry state is the local cancel, like <esc> (§9, CG1-8).
-    ["C-g"]     = { run = cancel },
-    ["<bs>"]    = { run = backspace },
-    ["<up>"]    = { run = history_prev },
-    ["<down>"]  = { run = history_next },
+    ["C-g"]     = { run = cancel, desc = "Cancel the search, returning to where it began" },
+    ["<bs>"]    = { run = backspace, desc = "Delete the last pattern character" },
+    ["<up>"]    = { run = history_prev, desc = "Recall the previous search pattern" },
+    ["<down>"]  = { run = history_next, desc = "Recall the next search pattern" },
   },
 })
 
@@ -735,7 +735,7 @@ local function rp_all(ctx, session)
   rp_leave(ctx, session.replaced .. " replacement" .. (session.replaced == 1 and "" or "s"))
 end
 
-local function rp_key(handler)
+local function rp_key(handler, desc)
   return { run = function(ctx)
     local session = rsessions[ctx.view:id()]
     if not session then
@@ -743,7 +743,11 @@ local function rp_key(handler)
       return
     end
     handler(ctx, session)
-  end }
+  end, desc = desc }
+end
+
+local function rp_stop(ctx, s)
+  rp_leave(ctx, s.replaced .. " replacement" .. (s.replaced == 1 and "" or "s"))
 end
 
 iota.state.define("replace-pending", {
@@ -755,12 +759,12 @@ iota.state.define("replace-pending", {
     end
   end,
   keymaps = {
-    ["y"]     = rp_key(rp_accept),
-    ["n"]     = rp_key(rp_skip),
-    ["!"]     = rp_key(rp_all),
-    ["q"]     = rp_key(function(ctx, s) rp_leave(ctx, s.replaced .. " replacement" .. (s.replaced == 1 and "" or "s")) end),
-    ["<esc>"] = rp_key(function(ctx, s) rp_leave(ctx, s.replaced .. " replacement" .. (s.replaced == 1 and "" or "s")) end),
-    ["<cr>"]  = rp_key(function(ctx, s) rp_leave(ctx, s.replaced .. " replacement" .. (s.replaced == 1 and "" or "s")) end),
+    ["y"]     = rp_key(rp_accept, "Replace this match"),
+    ["n"]     = rp_key(rp_skip, "Skip this match"),
+    ["!"]     = rp_key(rp_all, "Replace this and every remaining match"),
+    ["q"]     = rp_key(rp_stop, "Stop replacing"),
+    ["<esc>"] = rp_key(rp_stop, "Stop replacing"),
+    ["<cr>"]  = rp_key(rp_stop, "Stop replacing"),
   },
 })
 
