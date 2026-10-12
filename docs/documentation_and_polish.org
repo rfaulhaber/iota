@@ -211,7 +211,9 @@ transient-UI framework's business, post-1.0); a dynamic grammar loader
   through its recording wrapper, so =M-x scroll-up-command= stops
   reporting "unknown command" and =bindings_for= finds it; a name a
   core command already owns keeps the core definition and the binding
-  stays a closure.
+  stays a closure. /(The emacs clause landed early, in MXS-2 —
+  2026-10-12, =docs/commands.org= §12 — whose =C-u 3 M-x forward-char=
+  smoke needed the names to exist; RS-3 inherits it.)/
 
 - DP-7 :: *which-key is a panel producer armed by a second deadline in
   the router.* When a key leaves a prefix pending (=outcome.more=,
@@ -712,8 +714,8 @@ transient-UI framework's business, post-1.0); a dynamic grammar loader
   on them. Recommendation: MXS-1 and MXS-2 run after RS-2 and before
   RS-3. If declined, help renders without signatures and §11 drops the
   signature line; nothing else moves. Item 82 is Ryan's; this is a
-  recommendation, not a decision. /(Accepted 2026-10-12: MXS-1 landed
-  the same day; MXS-2 follows, then RS-3.)/
+  recommendation, not a decision. /(Accepted 2026-10-12: MXS-1 and
+  MXS-2 landed the same day; RS-3 next.)/
 
 - DP-32 :: *Plan item 57 closes with the tag.* Its remaining
   "execution before the tag" is this phase's release slice; it is
@@ -963,17 +965,19 @@ the ambiguity timeout; the pending count and register do not leak into
 rows; capture shows the awaiting row. Smoke: emacs =C-x=, wait, the
 panel; vim =C-w=, the panel; type =s= and it closes.
 
-** TODO MXS-1 / MXS-2 — interactive commands (DP-31 accepted 2026-10-12)
-=docs/commands.org= §9, unchanged; their as-builts go there. MXS-1
-landed 2026-10-12 (its §12); MXS-2 is next, then RS-3.
+** DONE MXS-1 / MXS-2 — interactive commands (DP-31 accepted 2026-10-12)
+CLOSED: [2026-10-12 Mon]
+=docs/commands.org= §9, unchanged; their as-builts go there. Both
+landed 2026-10-12 (its §12). MXS-2 pulled DP-6's emacs =cmd()=
+registration forward; RS-3 inherits it.
 
 ** TODO RS-3 — help
 DP-1..DP-4, DP-6, DP-8..DP-11: =help.lua=, the hook registry and the
 twelve declarations, mode =desc=, command =source= and =alias=,
 =describe-command=/=describe-mode=/=list-modes=/=list-hooks=/
 =list-bindings=, =describe-setting= and =list-settings= fixes,
-=results_fill=, the command source's =detail=, the emacs =cmd()=
-registration, the package bindings (cua =<f1>=/=M-x=, vim =:help=,
+=results_fill=, the command source's =detail=, the package bindings
+(the emacs =cmd()= registration landed in MXS-2; cua =<f1>=/=M-x=, vim =:help=,
 emacs =C-h a/?/m/b=, base =<f1>=), the three error echoes. Tests:
 apropos matches a desc; =describe-command save= lists the vim, emacs
 and cua keys under each package (parity rows); =bindings_for= finds a

@@ -399,10 +399,10 @@ Alt arrives as =M-= from both clients already (=key_token=).
 | Numeric argument =C-u=, =M-<digit>=, =C-<digit>=, =M--= | per-view table (K-9) | =arg(ctx)= |
 | Mark & region =C-SPC C-x C-x C-x h C-g= | selection API; marks for the ring | region painted (K-10) |
 | Kill ring =C-k C-w M-w M-d M-<bs> C-y M-y C-M-w= | =iota.register=, clipboard write-through | K-12; =C-k= at EOL kills the newline |
-| Search =C-s C-r C-M-s C-M-r M-%= | =iota.search.start= (direction), =replace_interactive= | =C-s= inside search → next (added to the =search= state map) |
+| Search =C-s C-r C-M-s C-M-r M-%= | =iota.search.start= (direction), =replace_interactive= | =C-s= inside search → next (added to the =search= state map); =M-%= binds =replace-interactive= outright since MXS-2 |
 | Undo =C-/ C-_ C-x u=; redo =C-M-_= | =view:undo/redo= | — |
-| Files =C-x C-s C-x C-f C-x C-w C-x C-c= | =save=, =edit=, =iota.io.save(view, path)=, =quit= | =C-x C-w= is an explicit prompt |
-| Buffers =C-x b C-x k= | =iota.buffers()=, =buffer:close()= | =C-x b= binds item 79's switcher; =C-x k= adds a neutral =kill-buffer= |
+| Files =C-x C-s C-x C-f C-x C-w C-x C-c= | =save=, =edit=, =iota.io.save(view, path)=, =quit= | =C-x C-w= is the named =write-file= since MXS-2 (commands.org §7): its path read in the command line, the buffer's path as default |
+| Buffers =C-x b C-x k= | =iota.buffers()=, =buffer:close()= | =C-x b= binds item 79's switcher (=buffer= outright since MXS-2, reading a name with completion); =C-x k= adds a neutral =kill-buffer= |
 | Windows =C-x 0 1 2 3 o= | window commands; new =iota.window.close_others= | — |
 | =M-x= | =iota.commandline.enter(ctx, "M-x ")= | completion of names for free |
 | Help =C-h k C-h f C-h v= | =describe-key= (interactive), =list-commands=, =list-settings= | — |

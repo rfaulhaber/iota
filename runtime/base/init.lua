@@ -112,9 +112,8 @@ end, {
 -- with unsaved changes asks before discarding them, the way `save` asks before
 -- overwriting; `reload!` skips the question. The old contents are gone but
 -- undoable.
-local function reload(ctx, ask)
+local function reload(ctx, ask, path)
   local buf = ctx.buffer
-  local path = ctx.args and ctx.args[1]
   if path == nil and buf:file_path() == nil then
     iota.message("reload: the buffer has no file")
     return
@@ -133,10 +132,13 @@ local function reload(ctx, ask)
   end
   iota.status(status)
 end
-iota.command.define("reload", function(ctx) reload(ctx, true) end,
-  { desc = "Reload the file into this buffer in place, asking before discarding changes: reload [path]" })
-iota.command.define("reload!", function(ctx) reload(ctx, false) end,
-  { desc = "Reload the file into this buffer in place, discarding changes: reload! [path]" })
+-- The path is declared for the signature; the discard question above is a
+-- confirmation (docs/commands.org MX-11), not a parameter.
+local reload_params = { { "path", type = "path", optional = true } }
+iota.command.define("reload", function(ctx, path) reload(ctx, true, path) end,
+  { desc = "Reload the file into this buffer in place, asking before discarding changes", params = reload_params })
+iota.command.define("reload!", function(ctx, path) reload(ctx, false, path) end,
+  { desc = "Reload the file into this buffer in place, discarding changes", params = reload_params })
 
 -- Auto-indents when a language is attached; a plain newline otherwise
 -- (docs/treesitter.org §8, IN-6) — still paradigm-neutral either way.

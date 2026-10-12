@@ -5836,9 +5836,12 @@ pub(crate) mod tests {
 
         key(&mut r, &rt, &mut d, v, "C-x");
         key(&mut r, &rt, &mut d, v, "C-w");
-        let (id, message) = drive_to_prompt(&rt, &mut d).await.unwrap();
-        assert_eq!(message, "Write file: ");
-        d.resolve(id, Some(path.clone()));
+        // A pathless buffer offers no default: `write-file` reads the path
+        // in the command line (docs/commands.org §7); the overwrite question
+        // stays the client prompt (MX-11).
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "command-line");
+        assert!(statuses(&rt).iter().any(|s| s == "Write file: "));
+        type_line(&mut r, &rt, &mut d, v, &path);
         let prompt = drive_to_prompt(&rt, &mut d).await;
         assert!(prompt.is_some(), "the existing file must prompt");
         let (id, message) = prompt.unwrap();
@@ -9116,7 +9119,7 @@ pub(crate) mod tests {
     /// doc; `<cr>` prompts (pre-filled with the current value) and sets the
     /// answer buffer-locally on the origin buffer through `set-option`.
     #[tokio::test]
-    async fn list_settings_enter_prompts_for_a_value_and_sets_it_on_the_origin_buffer() {
+    async fn list_settings_enter_reads_a_value_and_sets_it_on_the_origin_buffer() {
         let (rt, mut d, mut r, v) = setup();
         set_state(&rt, v, "normal");
         rt.exec(
@@ -9127,22 +9130,12 @@ pub(crate) mod tests {
         let (results, _, text) = results_window(&rt);
         assert_eq!(text, "probe_width = 2 (integer, default 2) — A probe\n");
         key(&mut r, &rt, &mut d, results, "<cr>");
-        let id = client_requests(&rt)
-            .iter()
-            .find_map(|e| match e {
-                crate::client_request::ClientRequestEffect::Prompt {
-                    message,
-                    default,
-                    command,
-                } if message.starts_with("Set probe_width") => {
-                    assert_eq!(default.as_deref(), Some("2"));
-                    Some(*command)
-                }
-                _ => None,
-            })
-            .unwrap();
-        d.resolve(id, Some("7".to_owned()));
-        d.pump(rt.lua()).unwrap();
+        // The row runs `set-option <name>` in the origin view, so the value
+        // is read there with the current one as its default
+        // (docs/commands.org §7).
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "command-line");
+        assert!(statuses(&rt).iter().any(|s| s == "Value (default 2): "));
+        type_line(&mut r, &rt, &mut d, v, "7");
         rt.exec(
             r#"iota.command.define("probe-get", function(ctx)
                  _G.got = iota.settings.get("probe_width", { buffer = ctx.buffer })
@@ -10092,28 +10085,13 @@ pub(crate) mod tests {
             .unwrap();
         key(&mut r, &rt, &mut d, v, "M-<");
         key(&mut r, &rt, &mut d, v, "M-%");
-        let first = client_requests(&rt)
-            .iter()
-            .find_map(|e| match e {
-                crate::client_request::ClientRequestEffect::Prompt {
-                    message, command, ..
-                } if message == "Query replace: " => Some(*command),
-                _ => None,
-            })
-            .unwrap();
-        d.resolve(first, Some("a".to_owned()));
-        d.pump(rt.lua()).unwrap();
-        let second = client_requests(&rt)
-            .iter()
-            .find_map(|e| match e {
-                crate::client_request::ClientRequestEffect::Prompt { command, .. } => {
-                    Some(*command)
-                }
-                _ => None,
-            })
-            .unwrap();
-        d.resolve(second, Some("b".to_owned()));
-        d.pump(rt.lua()).unwrap();
+        // `M-%` is `replace-interactive`: its two parameters are read in the
+        // command line (docs/commands.org §7), no client modal.
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "command-line");
+        assert!(statuses(&rt).iter().any(|s| s == "Replace: "));
+        type_line(&mut r, &rt, &mut d, v, "a");
+        assert!(statuses(&rt).iter().any(|s| s == "With: "));
+        type_line(&mut r, &rt, &mut d, v, "b");
         assert_eq!(view_state(rt.lua(), v).unwrap(), "replace-pending");
         key(&mut r, &rt, &mut d, v, "!");
         assert_eq!(view_text(&rt, v), "b b");
@@ -12976,5 +12954,305 @@ pub(crate) mod tests {
                 .to_string()
                 .contains("unknown type")
         );
+    }
+
+    // ── Slice MXS-2: the migration ──────────────────────────────────────
+    // (docs/commands.org §7, §9 MXS-2, §10's last item)
+
+    /// `execute-extended-command` keeps the universal argument (§7): `C-u 3
+    /// M-x forward-char` moves three, and the next motion is a plain one.
+    /// The emacs names reach M-x because the package's `cmd()` wrapper
+    /// registers each free one (docs/documentation_and_polish.org DP-6).
+    #[tokio::test]
+    async fn emacs_universal_argument_survives_m_x() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcdefgh")
+            .unwrap();
+        key(&mut r, &rt, &mut d, v, "M-<");
+        key(&mut r, &rt, &mut d, v, "C-u");
+        key(&mut r, &rt, &mut d, v, "3");
+        key(&mut r, &rt, &mut d, v, "M-x");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "command-line");
+        type_line(&mut r, &rt, &mut d, v, "forward-char");
+        assert_eq!(caret_offset(&rt, v), 3, "the count survived M-x");
+        key(&mut r, &rt, &mut d, v, "C-f");
+        assert_eq!(caret_offset(&rt, v), 4, "and was consumed by it");
+        assert_eq!(
+            rt.eval::<String>(r#"return iota.command.describe("forward-char").desc"#)
+                .unwrap(),
+            "Move forward a character"
+        );
+    }
+
+    /// `C-x b` runs `buffer` with no arguments: the name is read in the
+    /// command line, `<tab>` completing buffer names and no command name
+    /// (§7, §9's smoke).
+    #[tokio::test]
+    async fn emacs_c_x_b_reads_a_buffer_name_with_completion() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/zeta.txt", dir.path().display());
+        fs_err::write(&path, "z").unwrap();
+        r.feed_command(
+            rt.lua(),
+            &mut d,
+            TEST_CLIENT,
+            v,
+            "edit",
+            std::slice::from_ref(&path),
+        )
+        .unwrap();
+        drive_io(&rt, &mut d).await;
+        key(&mut r, &rt, &mut d, v, "C-x");
+        key(&mut r, &rt, &mut d, v, "b");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "command-line");
+        assert!(
+            statuses(&rt).iter().any(|s| s.starts_with("Buffer")),
+            "the buffer prompt"
+        );
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "ze").unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<tab>", None)
+            .unwrap();
+        let rows = panel_text(&rt, v).unwrap_or_default();
+        assert!(rows.iter().any(|row| row.contains("zeta.txt")), "{rows:?}");
+        assert!(
+            rows.iter().all(|row| !row.contains("forward-char")),
+            "no command names in a buffer prompt: {rows:?}"
+        );
+        // <esc> closes the popup, a second one the read; nothing ran.
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "insert");
+    }
+
+    /// `C-x C-w` is the named `write-file` (§7): the buffer's path is the
+    /// prompt's default and an empty answer saves there.
+    #[tokio::test]
+    async fn emacs_write_file_shows_the_buffer_path_as_its_default() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/named.txt", dir.path().display());
+        fs_err::write(&path, "before").unwrap();
+        r.feed_command(
+            rt.lua(),
+            &mut d,
+            TEST_CLIENT,
+            v,
+            "edit",
+            std::slice::from_ref(&path),
+        )
+        .unwrap();
+        drive_io(&rt, &mut d).await;
+        assert_eq!(
+            view_text(&rt, v),
+            "before",
+            "loaded into the untouched scratch"
+        );
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "after ")
+            .unwrap();
+        key(&mut r, &rt, &mut d, v, "C-x");
+        key(&mut r, &rt, &mut d, v, "C-w");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "command-line");
+        let want = format!("Write file (default {path}): ");
+        assert!(
+            statuses(&rt).contains(&want),
+            "expected the prompt {want:?}"
+        );
+        type_line(&mut r, &rt, &mut d, v, "");
+        drive_io(&rt, &mut d).await;
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "after before");
+        assert_eq!(
+            rt.eval::<String>(r#"return iota.command.signature("write-file")"#)
+                .unwrap(),
+            "write-file <path>"
+        );
+    }
+
+    /// The §7 declarations render signatures, and no description carries
+    /// usage text any more (§11) — under vim and under emacs.
+    #[tokio::test]
+    async fn migrated_commands_declare_parameters_and_descriptions_drop_usage_text() {
+        for emacs in [false, true] {
+            let (rt, _d, _r, _v) = if emacs { setup_emacs() } else { setup() };
+            let mut expect = vec![
+                ("kill-buffer", "kill-buffer [name] [force]"),
+                ("set-language", "set-language <name>"),
+                ("project-search", "project-search <pattern>"),
+                ("workspace-open", "workspace-open <dir>"),
+                ("workspace-close", "workspace-close [name]"),
+                ("workspace-close!", "workspace-close! [name]"),
+                ("focus-direction", "focus-direction <dir>"),
+                ("resize-window", "resize-window <dim> <delta>"),
+                ("lsp-rename", "lsp-rename <name>"),
+                ("lsp-symbols", "lsp-symbols <query>"),
+                ("list-commands", "list-commands [filter]"),
+                ("list-settings", "list-settings [filter]"),
+                ("reload", "reload [path]"),
+                ("reload!", "reload! [path]"),
+                ("session-restore", "session-restore [file]"),
+                ("recover-discard", "recover-discard [path]"),
+            ];
+            if emacs {
+                expect.push(("write-file", "write-file <path>"));
+            }
+            for (name, signature) in expect {
+                assert_eq!(
+                    rt.eval::<String>(&format!(r#"return iota.command.signature("{name}")"#))
+                        .unwrap(),
+                    signature,
+                    "{name} under {}",
+                    if emacs { "emacs" } else { "vim" }
+                );
+            }
+            let offenders: Vec<String> = rt
+                .eval(
+                    r#"local out = {}
+                       for _, name in ipairs(iota.command.definitions()) do
+                         local meta = iota.command.describe(name)
+                         local desc = meta and meta.desc or ""
+                         if desc:find(": " .. name, 1, true) or desc:lower():find("usage", 1, true) then
+                           out[#out + 1] = name .. " — " .. desc
+                         end
+                       end
+                       return out"#,
+                )
+                .unwrap();
+            assert!(
+                offenders.is_empty(),
+                "usage text in descriptions: {offenders:?}"
+            );
+        }
+    }
+
+    /// A `choice` parameter rejects text outside its set from the
+    /// invocation line and re-prompts (MX-5); `resize-window`'s delta is a
+    /// number. The answers reach the window primitives.
+    #[tokio::test]
+    async fn focus_direction_validates_its_choice_and_resize_window_its_delta() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"iota.window.focus_direction = function(_ctx, dir) DIR = dir end
+               iota.window.resize = function(_ctx, dim, delta) DIM, DELTA = dim, delta; return true end"#,
+        );
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, ":");
+        type_line(&mut r, &rt, &mut d, v, "focus-direction sideways");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "command-line");
+        let effects = ui_effects(&rt);
+        assert!(
+            effects.iter().any(|e| matches!(e, ui::UiEffect::Message(m)
+                if m == "expected one of left, right, up, down")),
+            "{effects:?}"
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, ui::UiEffect::Status(s) if s == "Direction: ")),
+            "{effects:?}"
+        );
+        type_line(&mut r, &rt, &mut d, v, "left");
+        assert_eq!(rt.eval::<String>("return DIR").unwrap(), "left");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+
+        key(&mut r, &rt, &mut d, v, ":");
+        type_line(&mut r, &rt, &mut d, v, "resize-window height 2x");
+        let effects = ui_effects(&rt);
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, ui::UiEffect::Message(m) if m == "not a number: 2x")),
+            "{effects:?}"
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, ui::UiEffect::Status(s) if s == "Delta: ")),
+            "{effects:?}"
+        );
+        type_line(&mut r, &rt, &mut d, v, "2");
+        assert_eq!(
+            rt.eval::<(String, i64)>("return DIM, DELTA").unwrap(),
+            ("height".to_owned(), 2)
+        );
+    }
+
+    /// `lsp-rename` and `lsp-symbols` read their argument in the command
+    /// line before any server is involved; rename refuses an empty name.
+    #[tokio::test]
+    async fn lsp_rename_and_symbols_read_in_the_command_line() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, ":");
+        type_line(&mut r, &rt, &mut d, v, "lsp-rename");
+        assert!(statuses(&rt).iter().any(|s| s == "Rename to: "));
+        type_line(&mut r, &rt, &mut d, v, "");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "command-line");
+        assert!(
+            ui_effects(&rt)
+                .iter()
+                .any(|e| matches!(e, ui::UiEffect::Message(m) if m == "a name is required"))
+        );
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+        key(&mut r, &rt, &mut d, v, ":");
+        type_line(&mut r, &rt, &mut d, v, "lsp-symbols");
+        assert!(statuses(&rt).iter().any(|s| s == "Symbol: "));
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+    }
+
+    /// `project-search` reads one pattern — the whole prompted line — and
+    /// an invocation line with several tokens still searches the phrase.
+    #[tokio::test]
+    async fn project_search_reads_one_pattern_and_a_typed_phrase_stays_whole() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let root = fixture_root(&dir);
+        fs_err::write(root.join("a.txt"), "no match\ncat food\ncat").unwrap();
+        install_project_search(&rt, v, &root);
+        key(&mut r, &rt, &mut d, v, ":");
+        type_line(&mut r, &rt, &mut d, v, "project-search");
+        assert!(statuses(&rt).iter().any(|s| s == "Project search: "));
+        type_line(&mut r, &rt, &mut d, v, "cat food");
+        drive_io(&rt, &mut d).await;
+        let (results, _, text) = results_window(&rt);
+        assert!(text.contains("a.txt:2:1: cat food"), "got: {text}");
+        assert!(
+            !text.contains("a.txt:3:1"),
+            "the phrase, not its first word: {text}"
+        );
+        key(&mut r, &rt, &mut d, v, ":");
+        type_line(&mut r, &rt, &mut d, v, "project-search cat food");
+        drive_io(&rt, &mut d).await;
+        let text = view_text(&rt, results);
+        assert!(text.contains("a.txt:2:1: cat food"), "got: {text}");
+        assert!(!text.contains("a.txt:3:1"), "{text}");
+    }
+
+    /// `workspace-close` completes workspace names; `set-language` reads
+    /// a name and an empty answer detaches (the bare form of old).
+    #[tokio::test]
+    async fn workspace_close_completes_names_and_set_language_reads_one() {
+        let (rt, mut d, mut r, v) = setup();
+        let names: Vec<String> = rt
+            .eval(
+                r#"local p = iota.command.describe("workspace-close").params[1]
+                   return p.complete({}, "", {})"#,
+            )
+            .unwrap();
+        let current: String = rt.eval("return iota.workspace.current():name()").unwrap();
+        assert!(names.contains(&current), "{names:?}");
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, ":");
+        type_line(&mut r, &rt, &mut d, v, "set-language");
+        assert!(statuses(&rt).iter().any(|s| s == "Language: "));
+        type_line(&mut r, &rt, &mut d, v, "");
+        assert!(statuses(&rt).iter().any(|s| s == "language: none"));
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
     }
 }

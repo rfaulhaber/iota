@@ -605,6 +605,9 @@ iota.command.define("session-save", function(ctx)
   iota.status("saved " .. iota.session.file(acting_workspace(ctx)))
 end, { desc = "Write this workspace's session file now" })
 
-iota.command.define("session-restore", function(ctx)
-  iota.session.restore(ctx, ctx.args and ctx.args[1])
-end, { desc = "Restore this workspace's saved session, then open a file: session-restore [file]" })
+iota.command.define("session-restore", function(ctx, file)
+  iota.session.restore(ctx, file)
+end, {
+  desc = "Restore this workspace's saved session, then open a file",
+  params = { { "file", type = "path", optional = true } },
+})

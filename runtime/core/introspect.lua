@@ -168,7 +168,7 @@ iota.command.define("describe-key", function(ctx)
     return
   end
   report(ctx, iota.keymap.explain(ctx, tokens))
-end, { desc = "Explain how a key sequence resolves: describe-key [keys]" })
+end, { desc = "Explain how a key sequence resolves, pressed live or named" })
 
 -- ── Browsers ─────────────────────────────────────────────────────────
 
@@ -205,8 +205,7 @@ end
 -- (`name <required> [optional]`, docs/commands.org MX-1) and description,
 -- substring-filtered; `<cr>` runs the one under the caret with no
 -- arguments — a command with parameters then reads them.
-iota.command.define("list-commands", function(ctx)
-  local filter = ctx.args and ctx.args[1]
+iota.command.define("list-commands", function(ctx, filter)
   local lines = {}
   for _, name in ipairs(iota.command.definitions()) do
     if matches(name, filter) then
@@ -221,27 +220,20 @@ iota.command.define("list-commands", function(ctx)
   end
   show(ctx, lines, run_command_row)
   iota.status(#lines .. (#lines == 1 and " command" or " commands"))
-end, { desc = "Browse the command registry: list-commands [filter]" })
+end, { desc = "Browse the command registry", params = { { "filter", optional = true } } })
 
--- `<cr>` on a settings row prompts for a new value and sets it buffer-local
--- through `set-option`, so coercion and its messages are shared.
+-- `<cr>` on a settings row runs `set-option <name>` in the origin window:
+-- its front door reads the value there, the current one as the default
+-- (docs/commands.org §7), so coercion and its messages are shared.
 local function set_setting_row(ctx, session, line)
   local name = row_name(line)
   if not name or not iota.settings.describe(name) then return end
-  local target = origin_ctx(ctx, session)
-  local current = iota.settings.get(name, { buffer = target.buffer })
-  local answer = iota.prompt("Set " .. name .. " (buffer): ", tostring(current))
-  if answer == nil then
-    iota.message("list-settings: cancelled")
-    return
-  end
-  iota.command.run(target, "set-option", { name, answer })
+  iota.command.run(origin_ctx(ctx, session), "set-option", { name })
 end
 
 -- `list-settings [filter]`: every defined setting with its resolved value at
 -- the invoking buffer, type, default and doc; `<cr>` sets one.
-iota.command.define("list-settings", function(ctx)
-  local filter = ctx.args and ctx.args[1]
+iota.command.define("list-settings", function(ctx, filter)
   local lines = {}
   for _, name in ipairs(iota.settings.definitions()) do
     if matches(name, filter) then
@@ -259,7 +251,7 @@ iota.command.define("list-settings", function(ctx)
   end
   show(ctx, lines, set_setting_row)
   iota.status(#lines .. (#lines == 1 and " setting" or " settings"))
-end, { desc = "Browse the settings registry: list-settings [filter]" })
+end, { desc = "Browse the settings registry", params = { { "filter", optional = true } } })
 
 -- ── which-key ────────────────────────────────────────────────────────
 -- The pending-prefix hint (docs/documentation_and_polish.org DP-7): once a

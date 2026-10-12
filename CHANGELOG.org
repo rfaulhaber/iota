@@ -26,7 +26,7 @@ the next start, files changed by other programs noticed, unsaved
 changes kept across a crash, and a preview before a multi-file edit
 lands.
 
-** Interactive commands (Phase 12, MXS-1)
+** Interactive commands (Phase 12, MXS-1 and MXS-2)
 - A command can declare its parameters: =iota.command.define(name,
   function(ctx, a, b) … end, { params = { { "a", type = "path",
   prompt = "File: " }, … } })=. Invoked with arguments missing, it
@@ -43,6 +43,24 @@ lands.
 - =list-commands= shows each command's signature (=edit <path>=,
   =save [path]=); =iota.command.describe= returns =params=;
   =iota.command.signature(name)=; =iota.settings.coerce(name, raw)=.
+- Every argument-shaped prompt now reads in the command line:
+  =kill-buffer=, =set-language=, =project-search=, =workspace-open=,
+  =workspace-close=, =focus-direction=, =resize-window=, =lsp-rename=,
+  =lsp-symbols=, =list-commands=, =list-settings=, =reload=,
+  =session-restore= and =recover-discard= declare their parameters.
+  =focus-direction= and =resize-window= validate theirs (=expected one
+  of left, right, up, down=, =not a number: …=) and re-prompt instead
+  of printing usage. The client's modal prompt is left to y/n
+  questions.
+- emacs: =C-x C-w= is the named =write-file=, its prompt defaulting
+  to the buffer's path; =M-%= is =replace-interactive= and =C-x b= is
+  =buffer=, so both complete; =C-u 3 M-x forward-char= moves three
+  (=M-x= keeps the universal argument). Every emacs binding's name is
+  now a command — =M-x scroll-up-command= runs it, =list-commands=
+  lists it.
+- =<cr>= on a =list-settings= row reads the new value in the command
+  line, the current value as its default, instead of a modal.
+- Descriptions no longer carry usage text; the signature says it.
 
 ** which-key and keymap enumeration (Phase 12, RS-2)
 - A pending prefix shows what can follow it: after =which_key.delay=

@@ -286,9 +286,9 @@ const ROWS: &[Row] = &[
         text: "foo",
         caret: 0,
         vim: Some(&[":", "s", "/", "o", "/", "0", "/", "g", "<cr>"]),
-        // `M-%` prompts for the pattern and the replacement (the row's
-        // `answers`); `!` then replaces every match.
-        emacs: Some(&["M-%", "!"]),
+        // `M-%` reads the pattern and the replacement in the command line
+        // (docs/commands.org §7); `!` then replaces every match.
+        emacs: Some(&["M-%", "o", "<cr>", "0", "<cr>", "!"]),
         // cua has no replace binding; `replace` is reachable only through
         // the command line it does not bind.
         cua: None,
@@ -297,7 +297,7 @@ const ROWS: &[Row] = &[
         // vim's `:s` rests on the substituted line's first non-blank.
         expect_caret: Some(3),
         vim_caret: Some(0),
-        answers: &["o", "0"],
+        answers: &[],
         expect_message: None,
     },
     Row {
@@ -366,22 +366,25 @@ const ROWS: &[Row] = &[
     Row {
         // A rename that reaches a second file is previewed and asked about
         // (docs/workspaces_sessions.org WS-23); `n` applies nothing anywhere.
-        // `lsp-rename` prompts for the new name first.
+        // `lsp-rename` reads the new name in the command line first
+        // (docs/commands.org §7); the preview question stays a prompt.
         name: "rename a symbol across files, then decline",
         stage: Stage::Rename { lib: LIB_BEFORE },
         text: "",
         caret: 3,
         vim: Some(&[
-            ":", "l", "s", "p", "-", "r", "e", "n", "a", "m", "e", "<cr>",
+            ":", "l", "s", "p", "-", "r", "e", "n", "a", "m", "e", "<cr>", "n", "e", "w", "_", "n",
+            "a", "m", "e", "<cr>",
         ]),
         emacs: Some(&[
-            "M-x", "l", "s", "p", "-", "r", "e", "n", "a", "m", "e", "<cr>",
+            "M-x", "l", "s", "p", "-", "r", "e", "n", "a", "m", "e", "<cr>", "n", "e", "w", "_",
+            "n", "a", "m", "e", "<cr>",
         ]),
         cua: None,
         expect_text: MAIN_BEFORE,
         expect_caret: Some(3),
         vim_caret: None,
-        answers: &["new_name", "n"],
+        answers: &["n"],
         expect_message: Some("rename cancelled"),
     },
     Row {
@@ -392,10 +395,12 @@ const ROWS: &[Row] = &[
         text: "",
         caret: 3,
         vim: Some(&[
-            ":", "l", "s", "p", "-", "r", "e", "n", "a", "m", "e", "<cr>",
+            ":", "l", "s", "p", "-", "r", "e", "n", "a", "m", "e", "<cr>", "n", "e", "w", "_", "n",
+            "a", "m", "e", "<cr>",
         ]),
         emacs: Some(&[
-            "M-x", "l", "s", "p", "-", "r", "e", "n", "a", "m", "e", "<cr>",
+            "M-x", "l", "s", "p", "-", "r", "e", "n", "a", "m", "e", "<cr>", "n", "e", "w", "_",
+            "n", "a", "m", "e", "<cr>",
         ]),
         cua: None,
         expect_text: "fn new_name() {}\n",
@@ -403,7 +408,7 @@ const ROWS: &[Row] = &[
         // package policy.
         expect_caret: None,
         vim_caret: None,
-        answers: &["new_name", "y"],
+        answers: &["y"],
         expect_message: Some("renamed in 2 buffers (1 loaded, saved)"),
     },
 ];
@@ -596,8 +601,9 @@ async fn answer_rename(peer: &mut ScriptedPeer, id: RequestId, root: &Utf8PathBu
 /// clipboard does (the yank falls back to the kill ring), a prompt takes the
 /// row's next answer, a read or a write lands, the peer answers the server's
 /// one request. A prompt with no answer left is a wrong row, not a package
-/// difference. A resolution can park the next request (the second `M-%`
-/// prompt is raised only once the first is answered), hence the loop.
+/// difference. A resolution can park the next request (the rename's
+/// preview question is raised only once the server has answered), hence
+/// the loop.
 async fn settle(
     run: &mut Run,
     row: &Row,

@@ -115,7 +115,9 @@ end
 -- Every binding goes through `cmd`, which records this/last for the kill ring
 -- and yank-pop, clears a consumed argument, and deactivates the mark when the
 -- command edited the buffer (transient-mark-mode's rule: a modification ends
--- the region; motions keep it).
+-- the region; motions keep it). The emacs name is registered as a command
+-- when it is free (docs/documentation_and_polish.org DP-6), so `M-x
+-- forward-char` runs it and help can find the key that does.
 
 local function deactivate(ctx)
   local id = ctx.view:id()
@@ -127,7 +129,7 @@ end
 
 local function cmd(name, fn, opts)
   opts = opts or {}
-  return { run = function(ctx)
+  local run = function(ctx)
     local id = ctx.view:id()
     this[id] = name
     local before = ctx.buffer:version()
@@ -135,7 +137,16 @@ local function cmd(name, fn, opts)
     if not opts.keeps_arg then args[id] = nil end
     if not opts.keeps_mark and ctx.buffer:version() ~= before then deactivate(ctx) end
     last[id] = name
-  end, desc = opts.desc }
+  end
+  -- A free name is registered with this wrapper as its body and the key
+  -- binds it by name. A name already taken — by a core command, or by an
+  -- earlier key bound to the same emacs name — keeps that definition, and
+  -- this key stays a closure over its own wrapper.
+  if iota.command.__defs[name] == nil then
+    iota.command.define(name, run, { desc = opts.desc })
+    return { run = name, desc = opts.desc }
+  end
+  return { run = run, desc = opts.desc }
 end
 
 -- ── Motions ──────────────────────────────────────────────────────────────────
@@ -589,21 +600,21 @@ end
 
 -- ── Files, buffers, windows, search, help ────────────────────────────────────
 
--- The shared `save` command owns the rest: the overwrite question for a
--- file that already exists (async-loop.org §8.5) and the `buffer-save` hook.
-local function write_file(ctx)
-  local path = iota.prompt("Write file: ", ctx.buffer:file_path())
-  if path == nil then iota.message("cancelled"); return end
+-- `write-file` is `save` under a path read in the command line, the
+-- buffer's own path as the default (docs/commands.org §7). The shared `save`
+-- command owns the rest: the overwrite question for a file that already
+-- exists (async-loop.org §8.5) and the `buffer-save` hook. `M-%` and `C-x b`
+-- bind the shared `replace-interactive` and `buffer` outright; their prompts
+-- are the commands' own.
+iota.command.define("write-file", function(ctx, path)
   iota.command.run(ctx, "save", { path })
-end
-
-local function query_replace(ctx)
-  local pattern = iota.prompt("Query replace: ")
-  if pattern == nil or #pattern == 0 then iota.message("cancelled"); return end
-  local replacement = iota.prompt("Query replace " .. pattern .. " with: ")
-  if replacement == nil then iota.message("cancelled"); return end
-  iota.search.replace_interactive(ctx, pattern, replacement)
-end
+end, {
+  desc = "Save the buffer under a new name",
+  params = {
+    { "path", type = "path", prompt = "Write file: ",
+      default = function(ctx) return ctx.buffer:file_path() end },
+  },
+})
 
 local function keyboard_quit(ctx)
   deactivate(ctx)
@@ -637,8 +648,8 @@ local keymaps = {
   ["M-}"]       = motion("forward-paragraph", paragraph_forward, { desc = "Move forward a paragraph" }),
   ["C-v"]       = motion("scroll-up-command", function(ctx) return page(ctx.view, true) end, { desc = "Move down a page" }),
   ["M-v"]       = motion("scroll-down-command", function(ctx) return page(ctx.view, false) end, { desc = "Move up a page" }),
-  ["<left>"]    = motion("left-char", char_left),
-  ["<right>"]   = motion("right-char", char_right),
+  ["<left>"]    = motion("left-char", char_left, { desc = "Move left a character" }),
+  ["<right>"]   = motion("right-char", char_right, { desc = "Move right a character" }),
   ["<up>"]      = motion("previous-line", vertical(false)),
   ["<down>"]    = motion("next-line", vertical(true)),
   ["<home>"]    = motion("move-beginning-of-line", line_start),
@@ -683,9 +694,10 @@ local keymaps = {
   ["C-r"]       = cmd("isearch-backward", function(ctx) iota.search.start(ctx, { direction = "backward", prefix = "I-search backward: " }) end, { keeps_mark = true, desc = "Incremental search backward" }),
   ["C-M-s"]     = cmd("isearch-forward-regexp", function(ctx) iota.search.start(ctx, { direction = "forward", regex = true, prefix = "Regexp I-search: " }) end, { keeps_mark = true, desc = "Incremental regexp search forward" }),
   ["C-M-r"]     = cmd("isearch-backward-regexp", function(ctx) iota.search.start(ctx, { direction = "backward", regex = true, prefix = "Regexp I-search backward: " }) end, { keeps_mark = true, desc = "Incremental regexp search backward" }),
-  ["M-%"]       = cmd("query-replace", query_replace, { desc = "Replace matches one at a time" }),
-  -- M-x
-  ["M-x"]       = cmd("execute-extended-command", function(ctx) iota.commandline.enter(ctx, "M-x ") end, { keeps_mark = true, desc = "Run a command by name" }),
+  ["M-%"]       = { run = "replace-interactive", desc = "Replace matches one at a time" },
+  -- M-x keeps the argument: `C-u 3 M-x forward-char` is the count's command
+  -- (docs/commands.org §7), consumed when that command runs.
+  ["M-x"]       = cmd("execute-extended-command", function(ctx) iota.commandline.enter(ctx, "M-x ") end, { keeps_arg = true, keeps_mark = true, desc = "Run a command by name" }),
   -- Prefix maps: wait forever (timeout = false on the state).
   ["C-x"] = {
     ["("]   = cmd("kmacro-start-macro", kmacro_start, { keeps_mark = true, desc = "Start defining a keyboard macro" }),
@@ -693,7 +705,7 @@ local keymaps = {
     ["e"]   = cmd("kmacro-end-and-call-macro", kmacro_call, { keeps_mark = true, desc = "Replay the last keyboard macro" }),
     ["C-s"] = { run = "save", desc = "Save the buffer" },
     ["C-f"] = { run = "edit", desc = "Open a file" },
-    ["C-w"] = cmd("write-file", write_file, { desc = "Save the buffer under a new name" }),
+    ["C-w"] = { run = "write-file", desc = "Save the buffer under a new name" },
     ["C-c"] = { run = "quit", desc = "Leave the editor" },
     ["C-x"] = cmd("exchange-point-and-mark", exchange_point_and_mark, { keeps_mark = true, desc = "Swap point and mark" }),
     ["h"]   = cmd("mark-whole-buffer", mark_whole_buffer, { keeps_mark = true, desc = "Select the whole buffer" }),
@@ -703,15 +715,7 @@ local keymaps = {
     ["2"]   = { run = "split", desc = "Split the window horizontally" },
     ["3"]   = { run = "vsplit", desc = "Split the window vertically" },
     ["o"]   = { run = "focus-next", desc = "Focus the next window" },
-    ["b"]   = cmd("switch-to-buffer", function(ctx)
-      local alt = iota.buffer.alternate_of(ctx)
-      local answer = iota.prompt("Switch to buffer: ", alt and iota.buffer.name(alt) or nil)
-      if answer == nil or answer == "" then
-        if alt then iota.buffer.show(ctx, alt) end
-        return
-      end
-      iota.command.run(ctx, "buffer", { answer })
-    end, { desc = "Switch to a buffer by name" }),
+    ["b"]   = { run = "buffer", desc = "Switch to a buffer by name" },
     ["k"]   = { run = "kill-buffer", desc = "Close this buffer" },
     ["C-b"] = { run = "list-buffers", desc = "List the open buffers" },
   },

@@ -117,13 +117,14 @@ function iota.workspace.resolve(what)
   return nil, "more than one workspace named " .. tostring(what)
 end
 
-iota.command.define("workspace-open", function(ctx)
-  local dir = ctx.args and ctx.args[1]
-  if not dir then iota.message("usage: workspace-open <dir>"); return end
+iota.command.define("workspace-open", function(ctx, dir)
   local ws, created = iota.workspace.open(dir)
   iota.buffer.show(ctx, landing_buffer(ws))
   iota.status((created and "opened " or "switched to ") .. describe(ws))
-end, { desc = "Open (or switch to) the workspace at a directory's project root: workspace-open <dir>" })
+end, {
+  desc = "Open (or switch to) the workspace at a directory's project root",
+  params = { { "dir", type = "path", prompt = "Workspace: " } },
+})
 
 iota.command.define("workspace-list", function(ctx)
   local lines = {}
@@ -195,13 +196,23 @@ local function close_workspace(ctx, what, force)
   iota.status("closed workspace " .. name)
 end
 
-iota.command.define("workspace-close", function(ctx)
-  close_workspace(ctx, ctx.args and ctx.args[1], false)
-end, { desc = "Close a workspace and its buffers: workspace-close [name]" })
+-- The name is optional — the acting workspace closes without one — and
+-- declared for the signature, with the open workspaces' names as its
+-- completion.
+local function workspace_names()
+  local names = {}
+  for _, ws in ipairs(iota.workspace.list()) do names[#names + 1] = ws:name() end
+  return names
+end
+local close_params = { { "name", optional = true, complete = workspace_names } }
 
-iota.command.define("workspace-close!", function(ctx)
-  close_workspace(ctx, ctx.args and ctx.args[1], true)
-end, { desc = "Close a workspace, discarding unsaved changes: workspace-close! [name]" })
+iota.command.define("workspace-close", function(ctx, name)
+  close_workspace(ctx, name, false)
+end, { desc = "Close a workspace and its buffers", params = close_params })
+
+iota.command.define("workspace-close!", function(ctx, name)
+  close_workspace(ctx, name, true)
+end, { desc = "Close a workspace, discarding unsaved changes", params = close_params })
 
 iota.command.define("describe-workspace", function(ctx)
   iota.status(describe(ctx.workspace))

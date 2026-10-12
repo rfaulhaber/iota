@@ -499,10 +499,10 @@ iota.command.define("recover-list", function(ctx)
   iota.status(#lines .. (#lines == 1 and " journal" or " journals"))
 end, { desc = "List the journals of unsaved changes left by earlier sessions; <cr> recovers one" })
 
-iota.command.define("recover-discard", function(ctx)
-  local path = ctx.args and ctx.args[1] or ctx.buffer:file_path()
+iota.command.define("recover-discard", function(ctx, path)
+  path = path or ctx.buffer:file_path()
   if path == nil then
-    iota.message("usage: recover-discard [path] (this buffer has no file)")
+    iota.message("recover-discard: this buffer has no file; name one")
     return
   end
   local rows, err = iota.recovery.journals({ path = path })
@@ -520,4 +520,7 @@ iota.command.define("recover-discard", function(ctx)
     end
   end
   iota.status(string.format("discarded %d %s for %s", removed, removed == 1 and "journal" or "journals", path))
-end, { desc = "Delete the journals of unsaved changes to a file: recover-discard [path]" })
+end, {
+  desc = "Delete the journals of unsaved changes to a file",
+  params = { { "path", type = "path", optional = true } },
+})

@@ -406,6 +406,9 @@ prompt; "keep" means the command reads =ctx.args= as today.
 | =list-commands=          | =filter: string optional=                                                                | MXS-2 | declare                                                         |
 | =list-settings=          | =filter: string optional=                                                                | MXS-2 | declare                                                         |
 | =reload=                 | =path: path optional=                                                                    | MXS-2 | declare; PS-4 owns its prompt                                   |
+| =reload!=                | same                                                                                     | MXS-2 | declare                                                         |
+| =session-restore=        | =file: path optional=                                                                    | MXS-2 | declare (post-baseline, PS-3)                                   |
+| =recover-discard=        | =path: path optional=                                                                    | MXS-2 | declare (post-baseline, PS-5); its no-file refusal is a message |
 | emacs =C-x C-w=          | new named =write-file=: =path: path "Write file: " default = the buffer's path=          | MXS-2 | replaces the prompt; bound by name                              |
 | emacs =M-%=              | bind =replace-interactive=                                                               | MXS-2 | its two prompts are the spec's                                  |
 | emacs =C-x b=            | call =buffer= with no args                                                               | MXS-2 | gains buffer completion                                         |
@@ -422,7 +425,9 @@ with completion where =:e= prompted modally and =:b= showed the
 alternate (the default rule keeps that: empty submit → alternate).
 The emacs package marks =execute-extended-command= =keeps_arg= so
 =C-u 3 M-x forward-char= keeps its count (today the =cmd= wrapper
-clears it when =M-x= returns).
+clears it when =M-x= returns). For that command to exist at all the
+package's =cmd(name, fn)= wrapper registers each free name — DP-6's
+clause (=docs/documentation_and_polish.org=), pulled into MXS-2; §12.
 
 * 8. Degenerate cases
 - *A parameter given on the line but invalid* (=:goto-line abc=):
@@ -459,7 +464,7 @@ clears it when =M-x= returns).
   =iota.command.__wake(token, value)= over the existing =ResumeGate=,
   whose reads would share this vocabulary but resume on the next pump.
 
-* 9. Slice plan [1/2]
+* 9. Slice plan [2/2]
 ** DONE MXS-1 — the vocabulary, the front door, the reader
 CLOSED: [2026-10-12 Mon]
 MX-1..MX-10: =params= on =define=, =describe= and =__bodies=, the
@@ -472,7 +477,8 @@ debug client under =require("emacs")=: =M-x edit<cr>=, =<tab>= in the
 prompt, an answer; =M-x replace-interactive<cr> foo<cr> bar<cr>=;
 under vim =:e<cr>= and =:b<cr>= with an empty submit.
 
-** TODO MXS-2 — migration and reconcile
+** DONE MXS-2 — migration and reconcile
+CLOSED: [2026-10-12 Mon]
 The rest of §7: the remaining declarations, =write-file=, the emacs
 =M-%=/=C-x b= rebinding and =keeps_arg=, the settings browser row,
 descriptions stripped of usage text. Docs: this file's §12, plan
@@ -517,20 +523,23 @@ All in =crates/iota-lua/keymap.rs= through the existing =key=/
   path as its default.
 
 * 11. Done criteria [/]
-- [ ] MXS-1 and MXS-2 landed, each with its live smoke.
-- [ ] =M-x edit=, =:e= and =C-x C-f= all read through the reader with
+- [X] MXS-1 and MXS-2 landed, each with its live smoke.
+- [X] =M-x edit=, =:e= and =C-x C-f= all read through the reader with
   path completion; =C-x b= completes buffer names.
-- [ ] No =iota.prompt= call in =runtime/= reads an argument: every
-  remaining call is a confirmation or a mid-body pick (§7).
-- [ ] =list-commands= shows signatures; no description carries usage
-  text.
-- [ ] A recorded macro replays a two-prompt invocation exactly.
-- [ ] No wire change: the golden corpus and =PROTOCOL_VERSION= are
+- [X] No =iota.prompt= call in =runtime/= reads an argument: every
+  remaining call is a confirmation or a mid-body pick (§7). Six
+  remain, all y/n: the overwrite, the discard, the session restore,
+  the two recovery offers, the workspace-edit preview.
+- [X] =list-commands= shows signatures; no description carries usage
+  text (pinned by a sweep over every registered name under vim and
+  under emacs; vim's =s= keeps its grammar — §12).
+- [X] A recorded macro replays a two-prompt invocation exactly.
+- [X] No wire change: the golden corpus and =PROTOCOL_VERSION= are
   untouched; no Rust file changes outside tests.
-- [ ] The keystroke path of a =params=-less command is byte-for-byte
+- [X] The keystroke path of a =params=-less command is byte-for-byte
   the same call sequence (=__defs= holds the raw body).
-- [ ] CHANGELOG carries the entry; CI green on Linux, macOS and
-  Windows on the closing push.
+- [ ] CHANGELOG carries the entry (done); CI green on Linux, macOS and
+  Windows on the closing push (recorded after the push).
 
 * 12. As-built notes
 /(Filled per slice.)/
@@ -610,3 +619,93 @@ pathless, its cancel, =edit= bare, emacs =C-x C-s=) plus the
 testing gotcha recorded: under vim's =:=, the ex grammar reads a
 trailing digit as an argument (=:greet2= is =greet 2=), so probe
 commands must not end in a digit.
+
+*MXS-2 (2026-10-12).* The rest of §7 as the table reads, with these
+particulars:
+
+- /The declarations./ =kill-buffer [name] [force]= (both optional,
+  for the signature; vim's =:bd!= still passes =!= in the name's
+  place), =set-language <name>= (=Language: =; an empty answer
+  detaches, the bare form of old; no grammar list reaches Lua, so
+  nothing completes it), =project-search <pattern>= (=Project search:
+  =, an empty pattern refused; the prompted line is one pattern and an
+  invocation line typed with several tokens still re-joins them, so
+  =:project-search foo bar= searches the phrase — MX-4 both ways),
+  =workspace-open <dir>= (=Workspace: =, a path), =workspace-close
+  [name]= and =workspace-close! [name]= (=complete= lists the open
+  workspaces' names), =focus-direction <dir>= and =resize-window <dim>
+  <delta>= (choices and a number: =:focus-direction sideways=
+  re-prompts with =expected one of left, right, up, down= where it
+  printed usage), =lsp-rename <name>= (=Rename to: =, an empty name
+  refused; the preview question stays =iota.prompt=), =lsp-symbols
+  <query>= (=Symbol: =), =list-commands [filter]=, =list-settings
+  [filter]=, =reload [path]= and =reload! [path]= (the discard
+  question stays =iota.prompt=). Three commands that post-date the §7
+  baseline and read =ctx.args= the same way are declared too:
+  =session-restore [file]= and =recover-discard [path]=, whose no-file
+  refusal is now a message rather than usage text.
+- /The emacs package./ =write-file <path>= is a named command the
+  package defines (=Write file: =, default the buffer's path, body a
+  call to =save=), bound by name on =C-x C-w=; =M-%= binds
+  =replace-interactive= and =C-x b= binds =buffer= outright — the two
+  prompts and the alternate default are the shared commands' own, and
+  both complete. =execute-extended-command= is =keeps_arg=, so =C-u 3
+  M-x forward-char= moves three. For that to be reachable at all, the
+  package's =cmd(name, fn)= wrapper now registers each free name as a
+  command with the wrapper as its body and binds the key by name —
+  DP-6's clause, pulled forward from RS-3 because this slice's own
+  smoke needed it. The rule is the one DP-6 states: a name already
+  taken keeps its first definition and that key stays a closure (no
+  core name collides today; the package's own second uses of
+  =digit-argument=, =set-mark-command=, =delete-char=, =undo= and the
+  arrow-key motions do). =left-char= and =right-char= gained
+  descriptions on the way. Not done: =query-replace= and
+  =switch-to-buffer= as M-x names — RS-3's =iota.command.alias= is
+  where those belong.
+- /The settings browser./ =<cr>= on a row runs =set-option <name>= in
+  the origin window; the value reads there, the current one as its
+  default.
+- /Descriptions./ Every usage tail went; the signature renders it.
+  =describe-key=, =goto-line= and vim's =b=/=bd=/=bdelete= keep reading
+  =ctx.args= (§7's "keep" rows) and lost only the tail; =describe-key=
+  declares nothing because its arguments are a key sequence of any
+  length, which no single parameter renders. Vim's =s= keeps its
+  grammar in the description (=[range]s/…/…/[flags]=): a delimiter
+  syntax is not a signature.
+- /Reach of =complete= on an optional parameter./ The argument source
+  serves a parameter's =complete= only inside a prompt, which an
+  optional parameter never opens; =<tab>= on the invocation line still
+  goes to the path source. =workspace-close='s callback is declared as
+  §7 says and waits for an invocation-line completer (the palette,
+  F5).
+- /One edge, recorded not fixed./ With =keeps_arg=, an =M-x= cancelled
+  with =<esc>= or =C-g= leaves the universal argument standing for the
+  next command: the command line's cancel is the state's local one,
+  not the package's =keyboard-quit=, and the reader fires no hook the
+  package could listen on. =C-g= in the resting state clears it.
+- /No Rust change/ beyond tests; no wire change.
+
+Tests: nine new in =keymap.rs= (=C-u 3 M-x forward-char= moves three
+and the next motion one; =C-x b= reads with buffer completion and no
+command name; =write-file= shows the buffer's path as its default and
+an empty answer saves there; every migrated signature under vim and
+emacs plus a sweep asserting no description carries =: name= or
+"usage"; a choice re-prompting from the line and a number for the
+delta, both answers reaching the window primitives; =lsp-rename= and
+=lsp-symbols= prompting with no server and the empty name refused;
+=project-search= prompting and a typed phrase staying whole;
+=workspace-close='s candidates and =set-language='s empty answer),
+three prompt-effect tests rewritten (emacs =C-x C-w= onto an existing
+file types the path and still answers the overwrite question; =M-%=
+types both answers; the settings row types the value in the origin
+view), five =lsp.rs= rename tests passing the name on the invocation,
+=crash_recovery.rs='s refusal wording, and the parity rows for =M-%=
+and both renames typing their answers as keys. Live smoke through the
+release binary's debug client under =require("emacs")=: =C-x b= showed
+=Buffer (default alpha.txt): = and =<tab>= listed both buffers on the
+panel; =C-u 3 M-x forward-char<cr>= moved the caret to column 3; a
+macro recorded as =C-x ( M-% a<cr> b<cr> ! C-x )= turned =a a= into
+=b b=, and after typing two more =a=s and homing the caret, =C-x e=
+replayed it to =2 replacements= — the first replay attempt, run with
+the caret at the end of the line, found nothing after point, which is
+query-replace's own rule, not a replay fault.

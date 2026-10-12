@@ -1427,7 +1427,7 @@ async fn recover_discard_needs_a_path() {
     let out = said(&fx.rt);
     assert_eq!(out.len(), 1, "{out:?}");
     assert!(
-        out[0].starts_with("message: usage: recover-discard"),
+        out[0].starts_with("message: recover-discard: this buffer has no file"),
         "{out:?}"
     );
 }

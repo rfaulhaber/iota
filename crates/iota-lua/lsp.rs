@@ -5068,23 +5068,6 @@ mod tests {
             .collect()
     }
 
-    /// Drain the client-request queue and return the one pending prompt.
-    fn take_prompt(runtime: &LuaRuntime) -> (crate::command::CommandId, String) {
-        let lua = runtime.lua();
-        let requests = lua
-            .app_data_ref::<crate::client_request::ClientRequests>()
-            .unwrap();
-        let mut prompts = requests.drain().into_iter().filter_map(|e| match e {
-            crate::client_request::ClientRequestEffect::Prompt {
-                message, command, ..
-            } => Some((command, message)),
-            _ => None,
-        });
-        let prompt = prompts.next().expect("expected a pending prompt");
-        assert!(prompts.next().is_none(), "expected exactly one prompt");
-        prompt
-    }
-
     /// Crank the loop until the parked command asks its next question,
     /// answer it with `answer`, and return the question.
     async fn answer_prompt(
@@ -5348,16 +5331,12 @@ mod tests {
         assert_eq!(method, "textDocument/didOpen");
         open_view(&runtime, id, "v1");
         open_view(&runtime, b2, "v2");
-        // The real command end to end, prompt included.
+        // The real command end to end, the new name given.
         dispatch_body(
             &runtime,
             &mut dispatcher,
-            r#"iota.command.run({ view = v1, buffer = v1:buffer() }, "lsp-rename")"#,
+            r#"iota.command.run({ view = v1, buffer = v1:buffer() }, "lsp-rename", { "renamed" })"#,
         );
-        let (cid, message) = take_prompt(&runtime);
-        assert_eq!(message, "Rename to: ");
-        dispatcher.resolve(cid, Some("renamed".to_owned()));
-        dispatcher.pump(runtime.lua()).unwrap();
         let Message::Request {
             id: rid,
             method,
@@ -5402,16 +5381,12 @@ mod tests {
         fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
         open_view(&runtime, id, "v1");
         let baseline = buffer_count(&runtime);
-        // The real command end to end, prompt included.
+        // The real command end to end, the new name given.
         dispatch_body(
             &runtime,
             &mut dispatcher,
-            r#"iota.command.run({ view = v1, buffer = v1:buffer() }, "lsp-rename")"#,
+            r#"iota.command.run({ view = v1, buffer = v1:buffer() }, "lsp-rename", { "new_name" })"#,
         );
-        let (cid, message) = take_prompt(&runtime);
-        assert_eq!(message, "Rename to: ");
-        dispatcher.resolve(cid, Some("new_name".to_owned()));
-        dispatcher.pump(runtime.lua()).unwrap();
         let Message::Request {
             id: rid,
             method,
@@ -5579,11 +5554,8 @@ mod tests {
             &runtime,
             &mut dispatcher,
             r#"iota.command.run({ view = v1, buffer = v1:buffer(), client = 1 },
-                                "lsp-rename")"#,
+                                "lsp-rename", { "new_name" })"#,
         );
-        let (cid, _) = take_prompt(&runtime);
-        dispatcher.resolve(cid, Some("new_name".to_owned()));
-        dispatcher.pump(runtime.lua()).unwrap();
         answer_rename(
             &mut peer,
             &[
@@ -5757,11 +5729,8 @@ mod tests {
             &runtime,
             &mut dispatcher,
             r#"iota.command.run({ view = v1, buffer = v1:buffer(), client = 1 },
-                                "lsp-rename")"#,
+                                "lsp-rename", { "new_name" })"#,
         );
-        let (cid, _) = take_prompt(&runtime);
-        dispatcher.resolve(cid, Some("new_name".to_owned()));
-        dispatcher.pump(runtime.lua()).unwrap();
         let answers: Vec<(&Utf8Path, u32, u32, u32)> =
             targets.iter().map(|p| (p.as_path(), 0, 0, 0)).collect();
         answer_rename(&mut peer, &answers).await;
@@ -6380,17 +6349,14 @@ mod tests {
     }
 
     /// Run the real `lsp-rename` from client 1's window over `v1` up to the
-    /// request: the new name answered, the server not yet.
+    /// request: the new name given, the server not yet answered.
     fn start_rename(runtime: &LuaRuntime, dispatcher: &mut Dispatcher) {
         dispatch_body(
             runtime,
             dispatcher,
             r#"iota.command.run({ view = v1, buffer = v1:buffer(), client = 1 },
-                                "lsp-rename")"#,
+                                "lsp-rename", { "new_name" })"#,
         );
-        let (cid, _) = take_prompt(runtime);
-        dispatcher.resolve(cid, Some("new_name".to_owned()));
-        dispatcher.pump(runtime.lua()).unwrap();
     }
 
     /// Put the caret of the results window on `path`'s row, focus that

@@ -2179,7 +2179,7 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     journal and the watcher armed, p50 197 µs. 1739 tests, clippy and
     fmt clean. Phase 11 DONE; CI on the three hosts recorded after the
     push.
-82. [ ] (opened 2026-09-29): *Interactive commands* — design opened as
+82. [X] (opened 2026-09-29): *Interactive commands* — design opened as
     =docs/commands.org= (decisions MX-1..MX-12, slices MXS-1..MXS-2),
     a digression between PS-2 and PS-3 pulled forward from Phase 12's
     "command discovery". Commands declare their parameters as data
@@ -2196,7 +2196,15 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     /Scheduled into Phase 12 by DP-31 (accepted 2026-10-12); MXS-1
     landed 2026-10-12 (=docs/commands.org= §12): =params= on =define=,
     the front door, the reader with per-type completion and history,
-    the eight conversions. MXS-2 next./
+    the eight conversions. MXS-2 landed 2026-10-12 (its §12): the rest
+    of §7 declared — twelve core commands plus =reload!=,
+    =session-restore= and =recover-discard= — emacs =write-file= named,
+    =M-%= and =C-x b= bound to the shared commands, =M-x= keeping the
+    universal argument with the package's =cmd()= names registered
+    (DP-6's clause, pulled forward from RS-3), the settings browser row
+    through =set-option=, every description stripped of usage text. No
+    =iota.prompt= reads an argument; the six that remain are y/n
+    confirmations. Item closed./
 83. [ ] (opened 2026-10-12): *Documentation and polish → 1.0* (Phase 12) —
     design opened as =docs/documentation_and_polish.org= (decisions
     DP-1..DP-32, slices RS-1..RS-12). One doc for the phase's five

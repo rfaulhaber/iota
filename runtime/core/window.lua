@@ -651,29 +651,26 @@ iota.command.define("vsplit", function(ctx) iota.window.split(ctx, "v") end, { d
 iota.command.define("close-window", function(ctx) iota.window.close(ctx) end, { desc = "Close the focused window" })
 iota.command.define("focus-next", function(ctx) iota.window.focus_next(ctx) end, { desc = "Focus the next window" })
 iota.command.define("close-others", function(ctx) iota.window.close_others(ctx) end, { desc = "Close every window but this one" })
-iota.command.define("focus-direction", function(ctx)
-  local dir = ctx.args and ctx.args[1]
-  if not (dir == "left" or dir == "right" or dir == "up" or dir == "down") then
-    iota.message("usage: focus-direction left|right|up|down")
-    return
-  end
+iota.command.define("focus-direction", function(ctx, dir)
   iota.window.focus_direction(ctx, dir)
-end, { desc = "Focus the window in a direction: focus-direction <dir>" })
+end, {
+  desc = "Focus the window in a direction",
+  params = { { "dir", type = "choice", choices = { "left", "right", "up", "down" }, prompt = "Direction: " } },
+})
 iota.command.define("mouse-click", iota.window.mouse_click, { desc = "Move the caret to where the mouse clicked" })
 -- `resize-window width|height <delta>` (W1-6): the command-line spelling of
--- the resize primitive. Args are user input, so nonsense messages rather
--- than raising.
-iota.command.define("resize-window", function(ctx)
-  local dim = ctx.args and ctx.args[1]
-  local delta = tonumber(ctx.args and ctx.args[2])
-  if (dim ~= "width" and dim ~= "height") or not delta then
-    iota.message("usage: resize-window width|height <delta>")
-    return
-  end
+-- the resize primitive; the declaration validates both arguments.
+iota.command.define("resize-window", function(ctx, dim, delta)
   if not iota.window.resize(ctx, dim, delta) then
     iota.message("cannot resize: no split along " .. dim)
   end
-end, { desc = "Resize the focused window: resize-window width|height <delta>" })
+end, {
+  desc = "Resize the focused window",
+  params = {
+    { "dim", type = "choice", choices = { "width", "height" }, prompt = "Dimension: " },
+    { "delta", type = "number", prompt = "Delta: " },
+  },
+})
 
 -- ── What a window shows: the navigation contract (plan item 79) ─────────────
 -- A window can change the buffer it shows without touching the buffer it
@@ -1053,8 +1050,10 @@ iota.command.define("buffer-prev", function(ctx)
   if prev_buf then iota.buffer.show(ctx, prev_buf); iota.status(iota.buffer.name(prev_buf)) end
 end, { desc = "Show the previous buffer" })
 
-iota.command.define("kill-buffer", function(ctx)
-  local what = ctx.args and ctx.args[1]
+-- `kill-buffer [name] [!]`: both parameters are declared for the signature
+-- only — nothing is prompted, the focused buffer being what closes when no
+-- name is given, and vim's `:bd!` passes `!` in the name's place.
+iota.command.define("kill-buffer", function(ctx, what, bang)
   local buf, err
   if what == nil or what == "!" then
     buf = tree_for(ctx).focus.view:buffer()
@@ -1062,12 +1061,18 @@ iota.command.define("kill-buffer", function(ctx)
     buf, err = iota.buffer.resolve(what)
     if not buf then iota.message(err); return end
   end
-  local force = what == "!" or (ctx.args and ctx.args[2] == "!")
+  local force = what == "!" or bang == "!"
   local name = iota.buffer.name(buf)
   local ok, kerr = iota.buffer.kill(ctx, buf, force)
   if not ok then iota.message(kerr); return end
   iota.status("closed " .. name)
-end, { desc = "Close a buffer, its windows showing another: kill-buffer [n|name] [!]" })
+end, {
+  desc = "Close a buffer, its windows showing another",
+  params = {
+    { "name", type = "buffer", optional = true },
+    { "force", optional = true },
+  },
+})
 
 -- `list-buffers`: one row per buffer in the results window — index, a `+`
 -- for unsaved changes, name; `<cr>` shows that buffer in the window the list

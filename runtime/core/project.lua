@@ -204,15 +204,15 @@ iota.mode.define("search-results", {
 })
 
 -- `project-search <pattern>`: stream matches across the workspace into the
--- results window. Args re-join on single spaces (the command line tokenizes
--- on whitespace, the §8.2 rule); the pattern is literal — extensions pass
--- full specs through `workspace:search_async` directly. Smart-case follows
--- the incremental search's config switch (S-11).
-iota.command.define("project-search", function(ctx)
-  local pattern = table.concat(ctx.args or {}, " ")
-  if #pattern == 0 then
-    iota.message("usage: project-search <pattern>")
-    return
+-- results window. A prompted line is one pattern (docs/commands.org MX-4);
+-- an invocation line typed with several tokens re-joins them on single
+-- spaces (the command line tokenizes on whitespace, the §8.2 rule), so
+-- `:project-search foo bar` still searches the phrase. The pattern is
+-- literal — extensions pass full specs through `workspace:search_async`
+-- directly. Smart-case follows the incremental search's config switch (S-11).
+iota.command.define("project-search", function(ctx, pattern)
+  if ctx.args and #ctx.args > 1 then
+    pattern = table.concat(ctx.args, " ")
   end
   local case = false
   if iota.search.config.smart_case then
@@ -274,4 +274,12 @@ iota.command.define("project-search", function(ctx)
       return
     end
   end
-end, { desc = "Search the workspace for a pattern: project-search <pattern>" })
+end, {
+  desc = "Search the workspace for a pattern",
+  params = {
+    { "pattern", prompt = "Project search: ", validate = function(raw)
+      if raw == "" then return nil, "pattern is required" end
+      return raw
+    end },
+  },
+})

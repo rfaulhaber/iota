@@ -5,11 +5,16 @@
 -- Language *detection* (extension → language) belongs to the mode/hook layer;
 -- until that exists, attachment is explicit via `set-language`.
 
-iota.command.define("set-language", function(ctx)
-  local name = ctx.args and ctx.args[1]
+-- The name is read when missing; an empty answer detaches, the bare form of
+-- old. No grammar list reaches Lua yet, so nothing completes it.
+iota.command.define("set-language", function(ctx, name)
+  if name == "" then name = nil end
   ctx.buffer:set_language(name)
   iota.status(name and ("language: " .. name) or "language: none")
-end, { desc = "Attach a language to the buffer: set-language <name>" })
+end, {
+  desc = "Attach a language to the buffer",
+  params = { { "name", prompt = "Language: " } },
+})
 
 -- ── Capture → group mapping (TS-2) ─────────────────────────────────────
 --

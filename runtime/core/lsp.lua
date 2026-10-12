@@ -433,19 +433,20 @@ iota.command.define("lsp-references", function(ctx)
     #result.locations == 1 and "reference" or "references")
 end, { desc = "List references to the symbol under the cursor" })
 
--- Workspace symbols: prompt for the query, rows into the shared results
--- window in the server's relevance order. The row text is the symbol
+-- Workspace symbols: the query is read in the command line, rows into the
+-- shared results window in the server's relevance order. The row text is the symbol
 -- (`name [kind] — container`), not the line — the SR-6 jump grammar
 -- only reads the `path:line:col:` prefix, so the tail is free.
-iota.command.define("lsp-symbols", function(ctx)
-  local query = iota.prompt("Symbol: ")
-  if not query then iota.message("symbols cancelled"); return end
+iota.command.define("lsp-symbols", function(ctx, query)
   local result, err = iota.lsp.symbols(ctx.view, query)
   if err then iota.message("lsp: " .. err.message); return end
   if not result then iota.message("no symbols found"); return end
   fill_locations(ctx, result.locations,
     #result.locations == 1 and "symbol" or "symbols")
-end, { desc = "Search workspace symbols, prompting for a query" })
+end, {
+  desc = "Search workspace symbols",
+  params = { { "query", prompt = "Symbol: " } },
+})
 
 iota.command.define("lsp-signature", function(ctx)
   local head, version = panel_origin(ctx)
@@ -691,9 +692,7 @@ local function confirm_edit(ctx, summary)
   return false, nil, refused
 end
 
-iota.command.define("lsp-rename", function(ctx)
-  local name = iota.prompt("Rename to: ")
-  if not name or name == "" then iota.message("rename cancelled"); return end
+iota.command.define("lsp-rename", function(ctx, name)
   local summary, err = iota.lsp.rename(ctx.view, name)
   if err then iota.message("lsp: " .. err.message); return end
   if not summary then iota.message("nothing to rename"); return end
@@ -706,7 +705,15 @@ iota.command.define("lsp-rename", function(ctx)
   settle_preview(preview, result)
   if not result then iota.message("lsp: " .. aerr.message); return end
   iota.message(rename_echo(result))
-end, { desc = "Rename the symbol under the cursor across the workspace" })
+end, {
+  desc = "Rename the symbol under the cursor across the workspace",
+  params = {
+    { "name", prompt = "Rename to: ", validate = function(raw)
+      if raw == "" then return nil, "a name is required" end
+      return raw
+    end },
+  },
+})
 
 -- ── The code-action pick (DP-14) ─────────────────────────────────────
 --
