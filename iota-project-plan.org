@@ -2193,6 +2193,36 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     mechanism with eight commands converted; MXS-2 the migration of
     every argument-shaped prompt (emacs =C-x C-w=, =C-x b=, =M-%=, LSP
     rename and symbols, the settings browser) and the reconcile.
+83. [ ] (opened 2026-10-12): *Documentation and polish → 1.0* (Phase 12) —
+    design opened as =docs/documentation_and_polish.org= (decisions
+    DP-1..DP-32, slices RS-1..RS-12). One doc for the phase's five
+    kinds of work: a help system derived from the registries at
+    runtime (=help=/=apropos= as one front door, =describe-command= as
+    the unit, =iota.keymap.continuations= and =bindings_for= over the
+    three maps =walk= consults, a hook registry, a =source= on commands
+    stamped by the loader since the debug library is not loaded, every
+    package reaching help and the command line — cua has no route to
+    any command today); the generic panel seam (=iota.panel= as a
+    producer store with priorities and a merged epoch, completion the
+    highest-priority producer and otherwise untouched; hover, signature
+    help and the code-action pick migrate, which-key rides a second
+    router deadline); display polish (tabs expanded client-side at a
+    client-local width with =tab_width=/=indent.use_tabs= on the
+    server — the TUI paints a tab as one cell today and likely renders
+    tab-indented files shifted; horizontal scroll client-side with no
+    wire change; soft wrap decided post-1.0 with the design fork
+    recorded); the manual under =docs/manual/= (seven org files, the
+    binding, settings and hook tables generated between markers by
+    tests, the Lua API reference hand-written and pinned by an
+    inventory test over ~300 entries, surround as the extending
+    guide's worked example); measurement and release (=IOTA_STATS=,
+    budgets from first numbers, =1.0.0= as the first tag ever cut, the
+    1.0 promise, a tag-triggered binary workflow, the GUI labelled
+    experimental, Windows "tested in CI"). No wire change: the phase
+    leaves the protocol at (2, 1); the two F7 messages are recorded
+    with triggers. Recommends the parked item 82 (MXS-1/MXS-2) into the
+    phase between RS-2 and RS-3 — Ryan's call. Grounded by five
+    research passes over the tree.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:
@@ -2794,6 +2824,12 @@ Guides (getting started, configuration, mode authoring, both keybinding
 references, Lua API reference, contributor architecture overview); built-in
 searchable help, keybinding introspection, command discovery; profiling,
 memory/startup audits, dogfooding fixes. *Release: 1.0.*
+/(Design opened 2026-10-12 as =docs/documentation_and_polish.org= —
+decisions DP-1..DP-32, slices RS-1..RS-12, the 1.0 bar in its §11;
+plan item 83. The F7 pair below is resolved there as client-side
+horizontal scroll with no wire change and soft wrap post-1.0; the
+=LineUpdate= successor and a =ViewOptions= message are recorded as
+trigger-gated (2, 2) additions, not built.)/
 /Pulled in from the 2026-09-08 review's avenues (item 79):/
 - F5 — a generic anchored-panel API. Today =render::panel= consults
   only =completion::panel= and the re-emit is keyed to completion's

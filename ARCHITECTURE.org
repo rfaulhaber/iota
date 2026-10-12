@@ -131,6 +131,7 @@ is Lua; query execution is Rust. Design: =docs/treesitter.org=.
 | =docs/text-units.org=                | The editing unit: grapheme clusters for motion and deletes, the client column math |
 | =docs/workspaces_sessions.org=       | Workspaces, sessions, external-change detection, crash recovery, the workspace-edit preview |
 | =docs/commands.org=                  | Command parameters, the interactive front door and the argument reader (M-x)   |
+| =docs/documentation_and_polish.org=  | Help, which-key and the panel seam, tabs and horizontal scroll, the manual, the 1.0 release |
 | =docs/divergences.org=               | Where code and design currently disagree                                       |
 | =iota-project-plan.org=             | Phase history and current status, decision ledgers                             |
 
