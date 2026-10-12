@@ -459,8 +459,9 @@ clears it when =M-x= returns).
   =iota.command.__wake(token, value)= over the existing =ResumeGate=,
   whose reads would share this vocabulary but resume on the next pump.
 
-* 9. Slice plan [/]
-** TODO MXS-1 — the vocabulary, the front door, the reader
+* 9. Slice plan [1/2]
+** DONE MXS-1 — the vocabulary, the front door, the reader
+CLOSED: [2026-10-12 Mon]
 MX-1..MX-10: =params= on =define=, =describe= and =__bodies=, the
 front door and coercion table, the reader's prompt queue, the
 =argument= completion source and the =param= flag, per-type history,
@@ -533,3 +534,79 @@ All in =crates/iota-lua/keymap.rs= through the existing =key=/
 
 * 12. As-built notes
 /(Filled per slice.)/
+
+*MXS-1 (2026-10-12).* Scheduled into Phase 12 by DP-31's acceptance
+(=docs/documentation_and_polish.org=), between RS-2 and RS-3. Built as
+§2–§5 read, with these particulars:
+
+- /The registry./ =define= with =params= validates the declaration at
+  define time (a name, a known type, choices for a choice, the callback
+  shapes) and stores =__bodies[name] = fn=, =__defs[name] = front_door=,
+  =__meta[name] = { desc, params }=; without =params= the three tables
+  are as before (=__bodies[name]= cleared, so a redefinition without
+  params drops a stale body). The front door is §4 exactly, plus one
+  rule §4 implied: a given value that fails coercion is pending /with
+  its message/, and the reader shows that message when its prompt
+  opens — so =:times abc= re-prompts saying =not a number: abc=. The
+  helpers are =iota.command.__coerce / __optional / __default /
+  __sofar / __finish= (private; the reader calls them) and
+  =iota.command.signature(name)= (public: =edit <path>=, =save
+  [path]=, a predicate-optional parameter renders as optional).
+- /The reader./ =iota.commandline.__read(ctx, invocation)= is the one
+  module-private entry; the session carries a =read= record
+  ={ command, params, pending, values, given, at, ctx }=. The prompt
+  prefix is =param.prompt= or =name: =, with a default spliced before
+  the colon (=Buffer (default alpha.txt): =) or appended when the
+  prompt has none. Submit, cancel, backspace, history and completion
+  are the existing handlers, branching on =session.read=: the
+  invocation line keeps the =command= ring, a prompt walks
+  =param.history or param.type= (MX-8); the completion prefix is the
+  whole line in a prompt and the trailing path segment for a =path=
+  (MX-7). The body runs through =__finish= inside the submitting
+  keystroke's coroutine (MX-3, MX-10): =buffer= re-read, =state= the
+  state =leave= returned to, =key=/=text= cleared, =args= the raw
+  strings in parameter order with named keys kept.
+- /Completion./ The =argument= source (priority 7, commandline site)
+  serves =param.complete= (called with the entry ctx, the prefix and
+  =sofar=) or the type's candidates; the command, buffer and path
+  sources return nil under =ctx.param=. A =path= prompt whose line has
+  no separator yet completes against =./=, so =<tab>= on an empty
+  =File: = lists the working directory rather than nothing — the one
+  addition to MX-7's table.
+- /Settings./ =iota.settings.coerce(name, raw)= exposed; the two
+  =set-*-option= commands share one parameter pair whose value
+  defaults to the current value at the command's scope and validates
+  through =coerce=.
+- /The eight./ =edit=, =save= (=path= optional while the buffer has
+  one; the overwrite question stays =iota.prompt=), =set-option=,
+  =set-workspace-option=, =describe-setting=, =replace=,
+  =replace-interactive= (both patterns refuse an empty answer through
+  =validate=, since =string= would take it), =buffer= (default the
+  alternate's name). Their descriptions lost the usage text the
+  signature now renders. Package effects as §7 names them: =:e<cr>=
+  and =:b<cr>= prompt with completion, an empty =:b<cr>= still takes
+  the alternate; emacs =C-x C-s= on a pathless buffer reads a path in
+  the command line instead of the modal.
+- /No Rust change/ beyond tests; no wire change.
+
+Tests: thirteen in =keymap.rs= (typed arguments skip the reader and
+=ctx.args= keeps the raw strings; two prompts in one entry with the
+resting-state, cleared-key, =args= shape at the body; cancel after
+the first value, then a fresh invocation; a =number= parameter
+re-prompting from the line and from the prompt, and refusing an
+empty answer; =save='s optional predicate on a pathed buffer; a
+function default shown and taken, a string default after a
+colon-less prompt; a raising default cancelling with its message;
+=<tab>= in a =buffer= prompt listing buffers and no command, then
+accept and submit; =w!='s =force= reaching =save='s body; a
+=list-commands= row for =edit= opening the reader in the origin
+view; =set-option= reading name then value with the current value
+as default; signatures and a malformed declaration), one in
+=macros.rs= (a two-prompt invocation typed live then replayed
+through the injection queue, both calls identical), and the four
+prompt-effect tests rewritten to type their answers (=save=
+pathless, its cancel, =edit= bare, emacs =C-x C-s=) plus the
+=buffers.rs= alternate test pressing =<cr>= on the default. One
+testing gotcha recorded: under vim's =:=, the ex grammar reads a
+trailing digit as an argument (=:greet2= is =greet 2=), so probe
+commands must not end in a digit.

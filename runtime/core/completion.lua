@@ -768,11 +768,9 @@ local path_token_pattern = path_is_windows and "[%w%._%-~/\\:]+$" or "[%w%._%-~/
 local path_dirname_pattern = "^(.*" .. path_sep_class .. ")"
 local path_trigger_chars = path_is_windows and { "/", "\\" } or { "/" }
 
-iota.completion.register({
-  name = "path",
-  priority = 3,
-  trigger_chars = path_trigger_chars,
-  complete = function(ctx)
+-- The listing itself, shared with the argument source below (a `path`
+-- parameter completes through the same parker, MX-7).
+local function path_complete(ctx)
     local token = (ctx.text or ""):match(path_token_pattern)
     if token == nil then return nil end
     if not (token:find(path_sep_class) or token:match("^~")) then return nil end
@@ -810,6 +808,17 @@ iota.completion.register({
       end
     end
     return out
+end
+
+iota.completion.register({
+  name = "path",
+  priority = 3,
+  trigger_chars = path_trigger_chars,
+  complete = function(ctx)
+    -- Inside a parameter prompt the argument source owns the candidates
+    -- (docs/commands.org MX-7).
+    if ctx.param then return nil end
+    return path_complete(ctx)
   end,
 })
 
@@ -823,6 +832,7 @@ iota.completion.register({
   priority = 5,
   sites = { "commandline" },
   complete = function(ctx)
+    if ctx.param then return nil end
     local before = ctx.text:sub(1, #ctx.text - #ctx.prefix)
     if not before:match("^%s*$") then return nil end
     local out = {}
@@ -843,6 +853,7 @@ iota.completion.register({
   priority = 6,
   sites = { "commandline" },
   complete = function(ctx)
+    if ctx.param then return nil end
     local first = (ctx.text or ""):match("^%s*(%S+)%s+")
     if not (first and BUFFER_COMMANDS[first]) then return nil end
     local out = {}
@@ -850,5 +861,47 @@ iota.completion.register({
       out[#out + 1] = e.name
     end
     return out
+  end,
+})
+
+-- ── The argument source ──────────────────────────────────────────────────
+
+-- A parameter prompt's candidates (docs/commands.org MX-7): the
+-- parameter's own `complete` when it has one, else its type's — open
+-- buffer names, registry names, setting names, the declared choices, or
+-- the path listing above. A path with no separator yet lists the working
+-- directory, so `<tab>` on an empty `File: ` prompt is not a dead key.
+-- `string` and `number` have nothing to offer.
+iota.completion.register({
+  name = "argument",
+  priority = 7,
+  sites = { "commandline" },
+  complete = function(ctx)
+    local param = ctx.param
+    if param == nil then return nil end
+    if param.complete then
+      local ok, out = pcall(param.complete, param.ctx, ctx.prefix, param.sofar)
+      if not ok then return nil, { code = "complete", message = tostring(out) } end
+      return out
+    end
+    local t = param.type
+    if t == "buffer" then
+      local out = {}
+      for _, e in ipairs(iota.buffer.list()) do out[#out + 1] = e.name end
+      return out
+    elseif t == "command" then
+      return iota.command.definitions()
+    elseif t == "setting" then
+      return iota.settings.definitions()
+    elseif t == "choice" then
+      return param.choices
+    elseif t == "path" then
+      local text = ctx.text or ""
+      if not (text:find(path_sep_class) or text:match("^~")) then
+        text = "." .. (path_is_windows and "\\" or "/") .. text
+      end
+      return path_complete(setmetatable({ text = text }, { __index = ctx }))
+    end
+    return nil
   end,
 })

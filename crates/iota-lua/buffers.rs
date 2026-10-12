@@ -12,7 +12,7 @@ use crate::client_request::ClientRequestEffect;
 use crate::command::Dispatcher;
 use crate::runtime::LuaRuntime;
 use crate::test_support::{
-    TEST_CLIENT, client_requests, cmd, key, set_state, setup, setup_emacs, view_text,
+    TEST_CLIENT, client_requests, cmd, key, set_state, setup, setup_emacs, ui_effects, view_text,
 };
 use crate::ui;
 
@@ -157,7 +157,33 @@ async fn edit_of_an_open_file_switches_and_alternate_returns_to_the_left_caret()
     cmd(&mut r, &rt, &mut d, va, "buffer-alternate", &[]);
     let (vb2, _) = focused(&rt);
     assert_eq!(view_text(&rt, vb2), "beta");
-    cmd(&mut r, &rt, &mut d, vb2, "buffer", &[]); // bare `buffer` is the alternate too
+    // Bare `buffer` reads a name with the alternate as its default
+    // (docs/commands.org §7): an empty submit is the alternate.
+    cmd(&mut r, &rt, &mut d, vb2, "buffer", &[]);
+    assert_eq!(
+        rt.lua()
+            .app_data_ref::<Editor>()
+            .unwrap()
+            .view(vb2)
+            .unwrap()
+            .state(),
+        "command-line"
+    );
+    let statuses: Vec<String> = ui_effects(&rt)
+        .into_iter()
+        .filter_map(|e| match e {
+            ui::UiEffect::Status(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        statuses
+            .iter()
+            .any(|s| s.starts_with("Buffer (default ") && s.ends_with("a.txt): ")),
+        "{statuses:?}"
+    );
+    r.feed_key(rt.lua(), &mut d, TEST_CLIENT, vb2, "<cr>", None)
+        .unwrap();
     let (va2, _) = focused(&rt);
     assert_eq!(view_text(&rt, va2), "Xalpha\nsecond");
 }

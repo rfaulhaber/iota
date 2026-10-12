@@ -201,15 +201,18 @@ local function run_command_row(ctx, session, line)
   iota.command.run(origin_ctx(ctx, session), name, {})
 end
 
--- `list-commands [filter]`: every registered command with its description,
--- substring-filtered; `<cr>` runs the one under the caret with no arguments.
+-- `list-commands [filter]`: every registered command with its signature
+-- (`name <required> [optional]`, docs/commands.org MX-1) and description,
+-- substring-filtered; `<cr>` runs the one under the caret with no
+-- arguments — a command with parameters then reads them.
 iota.command.define("list-commands", function(ctx)
   local filter = ctx.args and ctx.args[1]
   local lines = {}
   for _, name in ipairs(iota.command.definitions()) do
     if matches(name, filter) then
       local meta = iota.command.describe(name)
-      lines[#lines + 1] = meta and meta.desc and (name .. " — " .. meta.desc) or name
+      local signature = iota.command.signature(name)
+      lines[#lines + 1] = meta and meta.desc and (signature .. " — " .. meta.desc) or signature
     end
   end
   if #lines == 0 then

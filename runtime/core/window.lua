@@ -1015,19 +1015,24 @@ end
 
 -- ── Commands ────────────────────────────────────────────────────────────────
 
-iota.command.define("buffer", function(ctx)
-  local what = ctx.args and ctx.args[1]
-  if not what then
-    local alt = iota.buffer.alternate_of(ctx)
-    if not alt then iota.message("no alternate buffer"); return end
-    iota.buffer.show(ctx, alt)
-    return
-  end
+-- Bare `buffer` reads the name with completion over the open buffers; the
+-- alternate buffer is the default, so an empty answer switches to it — the
+-- `:b<cr>` behaviour, now through the reader (docs/commands.org §7).
+iota.command.define("buffer", function(ctx, what)
   local buf, err = iota.buffer.resolve(what)
   if not buf then iota.message(err); return end
   iota.buffer.show(ctx, buf)
   iota.status(iota.buffer.name(buf))
-end, { desc = "Show a buffer by number or name: buffer <n|name>" })
+end, {
+  desc = "Show a buffer by number or name",
+  params = {
+    { "name", type = "buffer", prompt = "Buffer: ",
+      default = function(ctx)
+        local alt = iota.buffer.alternate_of(ctx)
+        return alt and iota.buffer.name(alt) or nil
+      end },
+  },
+})
 
 iota.command.define("buffer-alternate", function(ctx)
   local alt = iota.buffer.alternate_of(ctx)

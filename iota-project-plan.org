@@ -2193,6 +2193,10 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     mechanism with eight commands converted; MXS-2 the migration of
     every argument-shaped prompt (emacs =C-x C-w=, =C-x b=, =M-%=, LSP
     rename and symbols, the settings browser) and the reconcile.
+    /Scheduled into Phase 12 by DP-31 (accepted 2026-10-12); MXS-1
+    landed 2026-10-12 (=docs/commands.org= §12): =params= on =define=,
+    the front door, the reader with per-type completion and history,
+    the eight conversions. MXS-2 next./
 83. [ ] (opened 2026-10-12): *Documentation and polish → 1.0* (Phase 12) —
     design opened as =docs/documentation_and_polish.org= (decisions
     DP-1..DP-32, slices RS-1..RS-12). One doc for the phase's five

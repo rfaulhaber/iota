@@ -213,47 +213,63 @@ local function coerce(def, raw)
   return nil, err
 end
 
--- Set a buffer-local setting from the command line: `set-option <name> <value>`.
--- Buffer-local is the common `:set` case. Unknown names and type/parse errors
--- report via the message area rather than crashing (command-line input, like
--- `feed_command`), mirroring `set-language`.
-iota.command.define("set-option", function(ctx)
-  local name = ctx.args and ctx.args[1]
-  if not name then iota.message("set-option: need a setting name"); return end
+-- The public face of the same (docs/commands.org §6): a `setting` value
+-- parameter validates through it. Unknown names fail like a bad value.
+function iota.settings.coerce(name, raw)
   local def = iota.settings.__defs[name]
-  if not def then iota.message("unknown setting: " .. name); return end
-  local value, err = coerce(def, ctx.args and ctx.args[2])
-  if err then iota.message("set-option: " .. err); return end
+  if not def then return nil, "unknown setting: " .. tostring(name) end
+  return coerce(def, raw)
+end
+
+-- The two settings-command parameters (docs/commands.org §7): the name
+-- completes and validates against the registry; the value defaults to the
+-- setting's current value at `scope` and validates through `coerce`.
+local function setting_params(prompt, scope)
+  return {
+    { "name", type = "setting", prompt = prompt },
+    { "value", prompt = "Value: ",
+      default = function(ctx, sofar)
+        return tostring(iota.settings.get(sofar.name, scope(ctx)))
+      end,
+      validate = function(raw, _ctx, sofar) return iota.settings.coerce(sofar.name, raw) end },
+  }
+end
+
+-- Set a buffer-local setting: `set-option <name> <value>`. Buffer-local is
+-- the common `:set` case. A failing `set` reports via the message area
+-- rather than crashing (command-line input, like `feed_command`).
+iota.command.define("set-option", function(ctx, name, value)
   local ok, set_err = pcall(iota.settings.set, name, value, { buffer = ctx.buffer })
   if not ok then iota.message("set-option: " .. tostring(set_err)); return end
   iota.status(string.format("%s = %s (buffer)", name, tostring(value)))
-end, { desc = "Set a buffer-local setting: set-option <name> <value>" })
+end, {
+  desc = "Set a buffer-local setting",
+  params = setting_params("Set option: ", function(ctx) return { buffer = ctx.buffer } end),
+})
 
 -- The workspace-scoped sibling (WS-5): `set-workspace-option <name> <value>`
 -- writes the acting workspace's layer, which every buffer in it resolves
 -- through unless it has a buffer-local or mode value of its own.
-iota.command.define("set-workspace-option", function(ctx)
-  local name = ctx.args and ctx.args[1]
-  if not name then iota.message("set-workspace-option: need a setting name"); return end
-  local def = iota.settings.__defs[name]
-  if not def then iota.message("unknown setting: " .. name); return end
-  local value, err = coerce(def, ctx.args and ctx.args[2])
-  if err then iota.message("set-workspace-option: " .. err); return end
+iota.command.define("set-workspace-option", function(ctx, name, value)
   local ok, set_err = pcall(iota.settings.set, name, value,
     { scope = "workspace", workspace = ctx.workspace })
   if not ok then iota.message("set-workspace-option: " .. tostring(set_err)); return end
   iota.status(string.format("%s = %s (workspace %s)", name, tostring(value),
     ctx.workspace and ctx.workspace:name() or "?"))
-end, { desc = "Set a workspace-scoped setting: set-workspace-option <name> <value>" })
+end, {
+  desc = "Set a workspace-scoped setting",
+  params = setting_params("Set workspace option: ",
+    function(ctx) return { workspace = ctx.workspace } end),
+})
 
 -- Report a setting's resolved value at the primary caret's buffer, plus its
 -- definition — the settings layer's `describe-*` sibling.
-iota.command.define("describe-setting", function(ctx)
-  local name = ctx.args and ctx.args[1]
-  if not name then iota.message("describe-setting: need a setting name"); return end
+iota.command.define("describe-setting", function(ctx, name)
   local def = iota.settings.__defs[name]
-  if not def then iota.message("unknown setting: " .. name); return end
   local value = iota.settings.get(name, { buffer = ctx.buffer })
   iota.status(string.format("%s = %s (type %s, default %s)",
     name, tostring(value), tostring(def.type), tostring(def.default)))
-end, { desc = "Show a setting's value and definition: describe-setting <name>" })
+end, {
+  desc = "Show a setting's value and definition",
+  params = { { "name", type = "setting", prompt = "Describe setting: " } },
+})

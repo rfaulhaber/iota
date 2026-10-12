@@ -18,25 +18,16 @@ iota.state.define("insert", {
 
 -- Save via the async atomic effect path (async-loop.org §8): the command demotes
 -- while the write runs and resumes to report. A pathless buffer is not a dead
--- end: prompt for a target, the way bare `:e` prompts for a source. The no-path
--- refusal surfaces before any yield, so the retry re-stages whatever the buffer
--- holds when the prompt answers. A file that changed on disk since the buffer
--- read it — or one that exists where the buffer expected none, a save-as —
--- is refused by the write (§8.5): ask before overwriting, and retry forced on
--- yes; `ctx.args.force` (vim's `:w!`) is that answer given up front. Other
+-- end: the `path` parameter is read first, with completion, the way bare
+-- `edit` reads its source (docs/commands.org §7) — a buffer that has a path
+-- is never asked. A file that changed on disk since the buffer read it — or
+-- one that exists where the buffer expected none, a save-as — is refused by
+-- the write (§8.5): ask before overwriting, and retry forced on yes;
+-- `ctx.args.force` (vim's `:w!`) is that answer given up front. Other
 -- refusals and write failures surface their message as a status.
-iota.command.define("save", function(ctx)
-  local path = ctx.args and ctx.args[1]
+iota.command.define("save", function(ctx, path)
   local opts = ctx.args and ctx.args.force and { force = true } or nil
   local status, err = iota.io.save(ctx.view, path, opts)
-  if err and err.code == "no_path" then
-    path = iota.prompt("Save as: ")
-    if path == nil then
-      iota.message("save: cancelled")
-      return
-    end
-    status, err = iota.io.save(ctx.view, path, opts)
-  end
   if err and err.code == "changed_on_disk" then
     local answer = iota.prompt(err.message .. "; overwrite? (y/n) ")
     if answer == nil or not answer:match("^%s*[yY]") then
@@ -57,7 +48,13 @@ iota.command.define("save", function(ctx)
       path = ctx.buffer:file_path(),
     })
   end
-end, { desc = "Save the buffer, prompting for a path if needed" })
+end, {
+  desc = "Save the buffer, asking for a path if it has none",
+  params = {
+    { "path", type = "path", prompt = "Save as: ",
+      optional = function(ctx) return ctx.buffer:file_path() ~= nil end },
+  },
+})
 
 -- Session lifecycle (P4-19). `quit` leaves this client (the server shuts its
 -- session down); `shutdown` stops the whole server. Both enqueue a session
@@ -73,21 +70,10 @@ iota.command.define("shutdown", function(ctx) iota.shutdown(ctx) end, { desc = "
 -- left when a position was kept; a switch lands where the buffer was last
 -- left. A failure (missing file, bad path) reports via the message area and
 -- leaves the window alone.
-iota.command.define("edit", function(ctx)
-  local path = ctx.args and ctx.args[1]
-  -- Bare `:e` (no path): ask the client (P4-23). The prompt yields, so the
-  -- command demotes and resumes with the answer; a nil answer (declined or
-  -- cancelled) aborts without touching the buffer.
-  if path == nil then
-    path = iota.prompt("File: ")
-    if path == nil then
-      iota.message("edit: cancelled")
-      return
-    end
-  end
-  -- The load runs through the async read effect (async-loop.org §8): with a bare
-  -- `:e`, the command has already parked once at the prompt above and now parks
-  -- again at the read — the carried-forward double-park D7 observations cover.
+iota.command.define("edit", function(ctx, path)
+  -- The load runs through the async read effect (async-loop.org §8). A bare
+  -- `:e` has already read `path` in the command line (docs/commands.org
+  -- §7), with completion, before the body runs.
   local view, status, kind = iota.buffer.open(ctx, path)
   if not view then
     iota.message(status.message)
@@ -115,7 +101,10 @@ iota.command.define("edit", function(ctx)
   if kind == "loaded" and iota.recovery and iota.recovery.offer_file then
     iota.recovery.offer_file(ctx, buffer)
   end
-end, { desc = "Open a file, switching to it if already open: edit <path>" })
+end, {
+  desc = "Open a file, switching to it if already open",
+  params = { { "path", type = "path", prompt = "File: " } },
+})
 
 -- Load a file into the current buffer *in place*, replacing its content as
 -- one undo node (what `:e!` means): the file the buffer already names, or

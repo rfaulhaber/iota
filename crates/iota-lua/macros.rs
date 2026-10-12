@@ -488,3 +488,50 @@ async fn emacs_the_closing_chord_is_not_part_of_the_macro() {
     keys(&mut r, &rt, &mut d, v, &["C-u", "3", "z"]);
     assert_eq!(view_text(&rt, v), "yyzzz");
 }
+
+// ── docs/commands.org MX-3: a read is a continuation, so a macro replays it ──
+
+/// A recorded invocation that read two parameters replays exactly: every
+/// answer is a key, every continuation is synchronous, so the replayed keys
+/// land in the reader and not in the resting state (MX-3).
+#[tokio::test]
+async fn a_two_prompt_invocation_replays_from_a_macro() {
+    let (rt, mut d, mut r, v) = setup();
+    expose(&rt, v);
+    rt.exec(
+        r#"
+        CALLS = {}
+        iota.command.define("pair", function(ctx, a, b)
+          CALLS[#CALLS + 1] = a .. "|" .. b
+        end, { params = { { "a", prompt = "A: " }, { "b", prompt = "B: " } } })
+        "#,
+    )
+    .unwrap();
+    set_state(&rt, v, "normal");
+    let invocation = [
+        ":", "p", "a", "i", "r", "<cr>", "x", "<cr>", "y", "z", "<cr>",
+    ];
+    keys(&mut r, &rt, &mut d, v, &invocation);
+    assert_eq!(
+        rt.eval::<Vec<String>>("return CALLS").unwrap(),
+        ["x|yz"],
+        "typed live"
+    );
+    // Replay the same keys as an injected batch (what `@a` feeds).
+    let tokens: Vec<String> = invocation.iter().map(|t| format!("{t:?}")).collect();
+    rt.exec(&format!(
+        "iota.keymap.inject(TEST_VIEW, {{ {} }})",
+        tokens.join(", ")
+    ))
+    .unwrap();
+    assert_eq!(drain(&mut r, &rt, &mut d), invocation.len());
+    assert_eq!(
+        rt.eval::<Vec<String>>("return CALLS").unwrap(),
+        ["x|yz", "x|yz"],
+        "replayed exactly"
+    );
+    assert_eq!(
+        rt.eval::<String>("return TEST_VIEW:state()").unwrap(),
+        "normal"
+    );
+}

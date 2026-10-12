@@ -589,22 +589,26 @@ end
 -- `replace <pattern> <replacement>`: replace every match in the buffer as
 -- one batch / one undo node (§8.1; the engine refuses sets clipped at the
 -- cap rather than silently replacing a prefix). Command-line tokenization
--- splits on whitespace, so patterns with spaces need the Lua API — a
--- documented v1 limit (§8.2); vim's `:s///` (runtime/vim/ex.lua) is the
--- route for a pattern with spaces.
-iota.command.define("replace", function(ctx)
-  local pattern, replacement = ctx.args[1], ctx.args[2]
-  if not pattern or not replacement then
-    iota.message("usage: replace <pattern> <replacement>")
-    return
-  end
+-- splits on whitespace, so a pattern with spaces goes through the prompts
+-- (bare `replace`: a prompted value is the whole line, docs/commands.org
+-- MX-4) or vim's `:s///` (runtime/vim/ex.lua).
+iota.command.define("replace", function(ctx, pattern, replacement)
   local count, err = iota.search.replace_all(ctx.buffer, { pattern = pattern }, replacement)
   if not count then
     iota.message("replace: " .. err.message)
     return
   end
   iota.status(count .. " replacement" .. (count == 1 and "" or "s"))
-end, { desc = "Replace all matches of a pattern: replace <pat> <rep>" })
+end, {
+  desc = "Replace all matches of a pattern",
+  params = {
+    { "pattern", prompt = "Replace all: ", validate = function(raw)
+      if raw == "" then return nil, "pattern is required" end
+      return raw
+    end },
+    { "replacement", prompt = "With: " },
+  },
+})
 
 -- ── Interactive replace (docs/search.org §8.3) ───────────────────────────
 --
@@ -798,6 +802,15 @@ function iota.search.replace_interactive(ctx, pattern, replacement, opts)
   rp_advance(ctx, rsessions[ctx.view:id()])
 end
 
-iota.command.define("replace-interactive", function(ctx)
-  iota.search.replace_interactive(ctx, ctx.args[1], ctx.args[2])
-end, { desc = "Replace matches one at a time: replace-interactive <pat> <rep>" })
+iota.command.define("replace-interactive", function(ctx, pattern, replacement)
+  iota.search.replace_interactive(ctx, pattern, replacement)
+end, {
+  desc = "Replace matches one at a time",
+  params = {
+    { "pattern", prompt = "Replace: ", validate = function(raw)
+      if raw == "" then return nil, "pattern is required" end
+      return raw
+    end },
+    { "replacement", prompt = "With: " },
+  },
+})

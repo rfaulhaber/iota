@@ -712,7 +712,8 @@ transient-UI framework's business, post-1.0); a dynamic grammar loader
   on them. Recommendation: MXS-1 and MXS-2 run after RS-2 and before
   RS-3. If declined, help renders without signatures and §11 drops the
   signature line; nothing else moves. Item 82 is Ryan's; this is a
-  recommendation, not a decision.
+  recommendation, not a decision. /(Accepted 2026-10-12: MXS-1 landed
+  the same day; MXS-2 follows, then RS-3.)/
 
 - DP-32 :: *Plan item 57 closes with the tag.* Its remaining
   "execution before the tag" is this phase's release slice; it is
@@ -962,9 +963,9 @@ the ambiguity timeout; the pending count and register do not leak into
 rows; capture shows the awaiting row. Smoke: emacs =C-x=, wait, the
 panel; vim =C-w=, the panel; type =s= and it closes.
 
-** TODO MXS-1 / MXS-2 — interactive commands (if DP-31 is accepted)
-=docs/commands.org= §9, unchanged; their as-builts go there. Insert
-here only when Ryan picks item 82 up.
+** TODO MXS-1 / MXS-2 — interactive commands (DP-31 accepted 2026-10-12)
+=docs/commands.org= §9, unchanged; their as-builts go there. MXS-1
+landed 2026-10-12 (its §12); MXS-2 is next, then RS-3.
 
 ** TODO RS-3 — help
 DP-1..DP-4, DP-6, DP-8..DP-11: =help.lua=, the hook registry and the

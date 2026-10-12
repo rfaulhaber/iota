@@ -26,6 +26,24 @@ the next start, files changed by other programs noticed, unsaved
 changes kept across a crash, and a preview before a multi-file edit
 lands.
 
+** Interactive commands (Phase 12, MXS-1)
+- A command can declare its parameters: =iota.command.define(name,
+  function(ctx, a, b) … end, { params = { { "a", type = "path",
+  prompt = "File: " }, … } })=. Invoked with arguments missing, it
+  reads them in the command line — one entry, one prompt per
+  parameter, =<tab>= completing by type (paths, buffers, commands,
+  settings, a choice list), =<up>=/=<down>= walking a per-type
+  history, =<esc>= or =C-g= cancelling the whole call. Answers are
+  keys, so a keyboard macro replays them.
+- =edit=, =save=, =buffer=, =set-option=, =set-workspace-option=,
+  =describe-setting=, =replace= and =replace-interactive= read their
+  arguments this way; bare =:e=, =:b= and =M-x edit= no longer open
+  the client's modal prompt, and =:b<cr>= still switches to the
+  alternate buffer (the prompt's default).
+- =list-commands= shows each command's signature (=edit <path>=,
+  =save [path]=); =iota.command.describe= returns =params=;
+  =iota.command.signature(name)=; =iota.settings.coerce(name, raw)=.
+
 ** which-key and keymap enumeration (Phase 12, RS-2)
 - A pending prefix shows what can follow it: after =which_key.delay=
   milliseconds (default 400; =0= at once, =false= never) the panel

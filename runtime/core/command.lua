@@ -11,23 +11,236 @@ iota.command.__defs = iota.command.__defs or {}
 -- directly — `iota.command.run` below, the trie walk's string-run lookup,
 -- vim's ex aliases, and the Rust `command_def`/`command_function` lookups
 -- (docs/keybinding_packages.org K-3).
-iota.command.__meta = iota.command.__meta or {}   -- name → { desc }
+iota.command.__meta = iota.command.__meta or {}   -- name → { desc, params }
+-- The raw bodies of commands that declare `params` (docs/commands.org MX-2):
+-- for those, `__defs` holds the interactive front door below, and the body
+-- is looked up here at call time, so a command redefined during a read runs
+-- its new body.
+iota.command.__bodies = iota.command.__bodies or {}
 
--- Register `fn` as command `name`. `opts` (optional): `{ desc = "one line" }`,
--- the user-facing description `list-commands` and `describe-key` show.
--- Redefining a command replaces its description too, so a stale one never
--- outlives its body.
+-- ── Parameters (docs/commands.org §3) ─────────────────────────────────
+--
+-- A command may declare what it takes as data: `params` is an array, and
+-- position i of it is argument i of the body after `ctx`. Each entry is
+-- `{ name, type?, choices?, prompt?, optional?, default?, complete?,
+-- validate?, history? }`. The registry owns the missing-argument policy:
+-- what a caller passed on `ctx.args` is coerced against the declaration,
+-- and whatever is missing or invalid is read in the command-line state
+-- (MX-3), one entry with N prompts, before the body runs.
+
+local PARAM_TYPES = {
+  string = true, number = true, path = true, buffer = true,
+  command = true, setting = true, choice = true,
+}
+
+local function check_params(name, params)
+  assert(type(params) == "table", name .. ": params must be a list")
+  for i, p in ipairs(params) do
+    local where = name .. ": params[" .. i .. "]"
+    assert(type(p) == "table" and type(p[1]) == "string", where .. " must name its parameter")
+    local t = p.type or "string"
+    assert(PARAM_TYPES[t], where .. ": unknown type " .. tostring(p.type))
+    assert(t ~= "choice" or type(p.choices) == "table", where .. ": a choice needs choices")
+    assert(p.prompt == nil or type(p.prompt) == "string", where .. ": prompt must be a string")
+    assert(p.optional == nil or type(p.optional) == "boolean" or type(p.optional) == "function",
+      where .. ": optional must be a boolean or a predicate")
+    assert(p.default == nil or type(p.default) == "string" or type(p.default) == "function",
+      where .. ": default must be a string or a function")
+    assert(p.complete == nil or type(p.complete) == "function", where .. ": complete must be a function")
+    assert(p.validate == nil or type(p.validate) == "function", where .. ": validate must be a function")
+    assert(p.history == nil or type(p.history) == "string", where .. ": history must be a string")
+  end
+end
+
+-- Coerce `raw` (a string from a prompt or the invocation line, or a value a
+-- Lua caller passed) for `param` (§3.1), or the parameter's own `validate`.
+-- Returns the value, or nil plus the message to re-prompt with. Types
+-- validate only what a registry can decide (MX-5); an empty answer is a
+-- value only for `string`.
+function iota.command.__coerce(param, raw, ctx, sofar)
+  if param.validate then
+    local ok, value, message = pcall(param.validate, raw, ctx, sofar)
+    if not ok then return nil, tostring(value) end
+    if value == nil then return nil, message or ("invalid " .. param[1]) end
+    return value
+  end
+  local t = param.type or "string"
+  if t == "string" then return raw end
+  if raw == "" or raw == nil then return nil, param[1] .. " is required" end
+  if t == "number" then
+    local n = type(raw) == "number" and raw or tonumber(raw)
+    if n == nil then return nil, "not a number: " .. tostring(raw) end
+    return n
+  elseif t == "command" then
+    if iota.command.__defs[raw] == nil then return nil, "unknown command: " .. tostring(raw) end
+    return raw
+  elseif t == "setting" then
+    if not (iota.settings and iota.settings.__defs[raw]) then
+      return nil, "unknown setting: " .. tostring(raw)
+    end
+    return raw
+  elseif t == "choice" then
+    for _, choice in ipairs(param.choices) do
+      if choice == raw then return raw end
+    end
+    return nil, "expected one of " .. table.concat(param.choices, ", ")
+  end
+  -- path, buffer: any text; the body resolves it.
+  return raw
+end
+
+-- `optional` and `default`, evaluated under pcall (MX-6): a callback that
+-- raises cancels the invocation with its message.
+function iota.command.__optional(param, ctx)
+  if type(param.optional) == "function" then
+    local ok, verdict = pcall(param.optional, ctx)
+    if not ok then return nil, tostring(verdict) end
+    return verdict and true or false
+  end
+  return param.optional == true
+end
+
+function iota.command.__default(param, ctx, sofar)
+  if type(param.default) == "function" then
+    local ok, value = pcall(param.default, ctx, sofar)
+    if not ok then return nil, tostring(value) end
+    if value ~= nil then value = tostring(value) end
+    return value
+  end
+  return param.default
+end
+
+-- Call `name`'s body with the values, in parameter order (trailing nils
+-- arrive through the declared count). The body is looked up now (MX-10).
+local function call_body(name, ctx, values, n)
+  local body = iota.command.__bodies[name]
+  if body == nil then
+    iota.message("unknown command: " .. tostring(name))
+    return
+  end
+  return body(ctx, table.unpack(values, 1, n))
+end
+
+-- The values read or given for the parameters before index `upto`, keyed by
+-- name and by position — what `default`, `complete` and `validate` see.
+local function sofar_before(params, values, upto)
+  local sofar = {}
+  for i = 1, upto - 1 do
+    sofar[i] = values[i]
+    sofar[params[i][1]] = values[i]
+  end
+  return sofar
+end
+
+-- The reader's view of the same: `read` is its invocation record.
+function iota.command.__sofar(read, upto)
+  return sofar_before(read.params, read.values, upto)
+end
+
+-- The interactive front door stored in `__defs` for a command with `params`
+-- (§4): coerce the positional strings on `ctx.args`, call the body at once
+-- when every required parameter is satisfied — in the caller's segment, as
+-- a plain body runs — else hand the pending ones to the reader with a
+-- continuation. Named keys on `ctx.args` (vim's `force`) stay for the body.
+local function front_door(name, params)
+  return function(ctx)
+    local raw = type(ctx.args) == "table" and ctx.args or {}
+    local values, given, pending = {}, {}, {}
+    for i, param in ipairs(params) do
+      if raw[i] ~= nil then
+        local value, err = iota.command.__coerce(param, raw[i], ctx, sofar_before(params, values, i))
+        if err then
+          pending[#pending + 1] = { index = i, param = param, message = err }
+        else
+          values[i], given[i] = value, raw[i]
+        end
+      else
+        local optional, err = iota.command.__optional(param, ctx)
+        if err then
+          iota.message(name .. ": " .. err)
+          return
+        end
+        if not optional then
+          pending[#pending + 1] = { index = i, param = param }
+        end
+      end
+    end
+    if #pending == 0 then
+      return call_body(name, ctx, values, #params)
+    end
+    if not (iota.commandline and iota.commandline.__read) then
+      iota.message(name .. ": missing " .. pending[1].param[1])
+      return
+    end
+    iota.commandline.__read(ctx, {
+      command = name, params = params, pending = pending, values = values, given = given,
+    })
+  end
+end
+
+-- The reader's continuation (MX-10): the body's context is the entry
+-- context refreshed — `buffer` re-read from the view (a demoted command may
+-- have swapped it), `state` the resting state the reader returned to, `key`
+-- and `text` cleared, `count` and `register` as captured, `args` keeping
+-- its named keys with the positions the raw strings as given or read.
+function iota.command.__finish(read)
+  local ctx = read.ctx
+  ctx.buffer = ctx.view:buffer()
+  ctx.state = ctx.view:state()
+  ctx.key, ctx.text = nil, nil
+  local args = {}
+  if type(ctx.args) == "table" then
+    for k, v in pairs(ctx.args) do
+      if type(k) ~= "number" then args[k] = v end
+    end
+  end
+  for i = 1, #read.params do args[i] = read.given[i] end
+  ctx.args = args
+  return call_body(read.command, ctx, read.values, #read.params)
+end
+
+-- The signature `list-commands` and the help pages render: the name, then
+-- each parameter as `<name>` or, when optional, `[name]`.
+function iota.command.signature(name)
+  local meta = iota.command.__meta[name]
+  local parts = { name }
+  for _, param in ipairs(meta and meta.params or {}) do
+    if param.optional then
+      parts[#parts + 1] = "[" .. param[1] .. "]"
+    else
+      parts[#parts + 1] = "<" .. param[1] .. ">"
+    end
+  end
+  return table.concat(parts, " ")
+end
+
+-- Register `fn` as command `name`. `opts` (optional): `{ desc = "one line",
+-- params = { … } }` — the user-facing description `list-commands` and
+-- `describe-key` show, and the parameter declaration above (MX-1). With
+-- `params` the body is called as `fn(ctx, v1, …, vn)` and `__defs` holds
+-- the front door; without, `fn` is stored raw and the hot path of a bound
+-- command gains no call. Redefining a command replaces all three tables,
+-- so a stale front door or description never outlives its body.
 function iota.command.define(name, fn, opts)
   assert(type(name) == "string", "command name must be a string")
   assert(type(fn) == "function", "command body must be a function")
   assert(opts == nil or type(opts) == "table", "command options must be a table")
-  iota.command.__defs[name] = fn
-  iota.command.__meta[name] = opts and opts.desc and { desc = opts.desc } or nil
+  local params = opts and opts.params
+  if params ~= nil then
+    check_params(name, params)
+    iota.command.__bodies[name] = fn
+    iota.command.__defs[name] = front_door(name, params)
+    iota.command.__meta[name] = { desc = opts.desc, params = params }
+  else
+    iota.command.__bodies[name] = nil
+    iota.command.__defs[name] = fn
+    iota.command.__meta[name] = opts and opts.desc and { desc = opts.desc } or nil
+  end
 end
 
 -- Introspection, mirroring `iota.settings.describe`/`definitions`: a command's
--- metadata (`{ desc }`, or nil when it has none or is unknown) and the sorted
--- list of every registered name.
+-- metadata (`{ desc, params }`, or nil when it has neither or is unknown) and
+-- the sorted list of every registered name.
 function iota.command.describe(name)
   return iota.command.__meta[name]
 end

@@ -40,6 +40,31 @@ local function completion_prefix(line)
   return line:match("[^%s/]*$") or ""
 end
 
+-- The parameter a read session is prompting for, or nil on the invocation
+-- line.
+local function current_param(session)
+  local read = session and session.read
+  return read and read.pending[read.at].param or nil
+end
+
+-- A read's prompted value is the whole line (docs/commands.org MX-4), so
+-- its completion prefix is the whole line too — except for a path, where
+-- the trailing segment after the last separator is what completes (MX-7).
+local function prefix_for(session)
+  local param = current_param(session)
+  if param and (param.type or "string") ~= "path" then return session.line end
+  return completion_prefix(session.line)
+end
+
+-- The history ring a session walks: the `command` ring on the invocation
+-- line; per parameter type, or the parameter's own `history`, in a read
+-- (MX-8) — so every file prompt shares one ring, as Emacs's does.
+local function ring_for(session)
+  local param = current_param(session)
+  if param then return iota.history.ring(param.history or param.type or "string") end
+  return iota.history.ring("command")
+end
+
 -- Push a line change into the open completion session, or dismiss it when
 -- the trailing token vanished (a space or `/` typed, the token deleted) —
 -- the commandline half of the CP-3 liveness rules.
@@ -48,7 +73,7 @@ local function sync_completion(view)
     return
   end
   local session = sessions[view:id()]
-  local prefix = session and completion_prefix(session.line) or ""
+  local prefix = session and prefix_for(session) or ""
   if prefix == "" then
     iota.completion.dismiss(view)
   else
@@ -101,9 +126,7 @@ end
 -- Submit the line through the session's parse. Clear the echo and return to
 -- the resting state *before* dispatching, so the command runs in its resting
 -- context and owns the status line thereafter. An empty line just cancels.
-local function submit(ctx)
-  dismiss_completion(ctx.view)
-  local session = sessions[ctx.view:id()]
+local function submit_invocation(ctx, session)
   local line = session and session.line or ""
   local parse = session and session.parse or default_parse
   local name, args = parse(line)
@@ -111,6 +134,102 @@ local function submit(ctx)
   leave(ctx)
   iota.status("")
   if name then iota.command.run(ctx, name, args or {}) end
+end
+
+-- ── The parameter reader (docs/commands.org §5) ──────────────────────
+--
+-- A command whose declared parameters were not all given arrives here from
+-- its front door (`iota.command.__read` below) with the pending ones. The
+-- same state, grown a prompt queue: the first missing parameter's prompt
+-- shows; a non-final submit swaps the prompt without leaving the state; the
+-- final submit leaves and calls the body inside this keystroke's coroutine,
+-- so there is no gap for a key to land in the resting state and a macro
+-- replays its answers exactly (MX-3). <esc>, C-g and <bs> on an empty line
+-- cancel the whole invocation silently (MX-9), through the ordinary paths.
+
+local function cancel_read(ctx, message)
+  dismiss_completion(ctx.view)
+  leave(ctx)
+  iota.status("")
+  iota.message(message)
+end
+
+-- The prompt prefix for a parameter: its `prompt` (default `name: `), with
+-- a default shown as `(default X)` before the colon (MX-6).
+local function prompt_prefix(param, default)
+  local prefix = param.prompt or (param[1] .. ": ")
+  if default == nil then return prefix end
+  local head, tail = prefix:match("^(.-)(:%s*)$")
+  if head then return head .. " (default " .. default .. ")" .. tail end
+  return prefix .. "(default " .. default .. ") "
+end
+
+-- Show the current pending parameter's prompt: compute its default, reset
+-- its ring, echo. A default callback that raises cancels the invocation.
+local function show_prompt(ctx, session)
+  local read = session.read
+  local entry = read.pending[read.at]
+  local sofar = iota.command.__sofar(read, entry.index)
+  local default, err = iota.command.__default(entry.param, read.ctx, sofar)
+  if err then
+    cancel_read(ctx, read.command .. ": " .. err)
+    return
+  end
+  read.default = default
+  session.prefix = prompt_prefix(entry.param, default)
+  session.line = ""
+  session.draft = nil
+  ring_for(session):reset()
+  if entry.message then
+    iota.message(entry.message)
+    entry.message = nil
+  end
+  echo(session)
+end
+
+-- A read's submit: the line, or the default on an empty line, coerced. A
+-- failure re-prompts with the message, the line cleared (MX-5). Success
+-- records the value and either shows the next prompt — no `set_state`, no
+-- hook, no gap — or finishes through the registry's continuation (MX-10).
+local function submit_read(ctx, session)
+  local read = session.read
+  local entry = read.pending[read.at]
+  local raw = session.line
+  if raw == "" and read.default ~= nil then raw = read.default end
+  local sofar = iota.command.__sofar(read, entry.index)
+  local value, err = iota.command.__coerce(entry.param, raw, read.ctx, sofar)
+  if err then
+    iota.message(err)
+    session.line = ""
+    echo(session)
+    return
+  end
+  ring_for(session):push(session.line)
+  read.values[entry.index] = value
+  read.given[entry.index] = raw
+  read.at = read.at + 1
+  if read.at <= #read.pending then
+    show_prompt(ctx, session)
+    return
+  end
+  leave(ctx)
+  iota.status("")
+  iota.command.__finish(read)
+end
+
+-- Submit the line: a read answers its current prompt; the invocation line
+-- parses through the session's parse. Either way the echo is cleared and
+-- the resting state restored *before* the body runs, so the command runs
+-- in its resting context and owns the status line thereafter. An empty
+-- invocation line just cancels.
+local function submit(ctx)
+  dismiss_completion(ctx.view)
+  local session = sessions[ctx.view:id()]
+  if session and session.read then
+    submit_read(ctx, session)
+  else
+    submit_invocation(ctx, session)
+  end
 end
 
 local function cancel(ctx)
@@ -139,7 +258,7 @@ end
 local function history_prev(ctx)
   local session = sessions[ctx.view:id()]
   if not session then return end
-  local entry = iota.history.ring("command"):prev()
+  local entry = ring_for(session):prev()
   if not entry then return end
   dismiss_completion(ctx.view)
   if session.draft == nil then session.draft = session.line end
@@ -150,7 +269,7 @@ end
 local function history_next(ctx)
   local session = sessions[ctx.view:id()]
   if not session then return end
-  local entry = iota.history.ring("command"):next()
+  local entry = ring_for(session):next()
   if entry == nil then
     if session.draft ~= nil then
       dismiss_completion(ctx.view)
@@ -176,12 +295,23 @@ function iota.commandline.complete(view, opts)
   end
   local session = sessions[view:id()]
   if not session then return false end
+  -- In a read, `param` marks the prompt for the sources (MX-7): the three
+  -- invocation-line sources stand down and the argument source serves the
+  -- parameter's candidates.
+  local param = current_param(session)
   local ctx = {
     site = "commandline",
     text = session.line,
-    prefix = completion_prefix(session.line),
+    prefix = prefix_for(session),
     view = view,
     buffer = view:buffer(),
+    param = param and {
+      type = param.type or "string",
+      choices = param.choices,
+      complete = param.complete,
+      sofar = iota.command.__sofar(session.read, session.read.pending[session.read.at].index),
+      ctx = session.read.ctx,
+    } or nil,
     replace = function(info)
       local live = sessions[view:id()]
       if not live then return end
@@ -266,4 +396,30 @@ function iota.commandline.enter(ctx, prefix, opts)
   iota.history.ring("command"):reset()
   ctx.view:set_state("command-line")
   echo(sessions[id])
+end
+
+-- Begin reading a command's missing parameters (docs/commands.org §4–§5),
+-- reached only through a front door: `invocation` is `{ command, params,
+-- pending, values, given }`, the pending entries `{ index, param,
+-- message? }` in parameter order. The resting state is the view's state
+-- now — an invocation from the command line has already left it.
+function iota.commandline.__read(ctx, invocation)
+  local id = ctx.view:id()
+  local session = {
+    line = "",
+    prefix = "",
+    resting = ctx.view:state(),
+    read = {
+      command = invocation.command,
+      params = invocation.params,
+      pending = invocation.pending,
+      values = invocation.values,
+      given = invocation.given,
+      at = 1,
+      ctx = ctx,
+    },
+  }
+  sessions[id] = session
+  ctx.view:set_state("command-line")
+  show_prompt(ctx, session)
 end
