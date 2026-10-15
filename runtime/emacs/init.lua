@@ -726,8 +726,17 @@ local keymaps = {
     ["k"] = { run = "describe-key", desc = "Describe a key sequence" },
     ["f"] = { run = "list-commands", desc = "Browse the commands" },
     ["v"] = { run = "list-settings", desc = "Browse the settings" },
+    ["a"] = { run = "apropos", desc = "Search help" },
+    ["?"] = { run = "help", desc = "Open help" },
+    ["m"] = { run = "describe-mode", desc = "Describe the modes active here" },
+    ["b"] = { run = "list-bindings", desc = "List every key reachable here" },
   },
+  ["<f1>"] = { run = "help", desc = "Open help" },
 }
+
+-- The emacs names for two shared commands, reachable from `M-x` (DP-4).
+iota.command.alias("query-replace", "replace-interactive")
+iota.command.alias("switch-to-buffer", "buffer")
 
 -- `M-<digit>` and `C-<digit>` feed the argument (K-9).
 for d = 0, 9 do

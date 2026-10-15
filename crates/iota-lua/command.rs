@@ -252,7 +252,7 @@ impl Dispatcher {
     /// Install the `iota.command` / `iota.async` Lua surface. Call once, after
     /// the `iota` global exists.
     pub fn install(&self, lua: &Lua) -> mlua::Result<()> {
-        lua.load(SETUP_LUA).exec()
+        crate::keymap::load_runtime_file(lua, "core/command.lua", SETUP_LUA)
     }
 
     /// Dispatch the registered command `name`: run it in a fresh coroutine,

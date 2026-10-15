@@ -23,6 +23,19 @@ iota.mode.categories = iota.mode.categories or {
   ui = 4,
 }
 
+iota.hook.declare("mode-defined", {
+  desc = "A mode was defined, or redefined",
+  payload = { "name", "spec" },
+})
+iota.hook.declare("mode-enter", {
+  desc = "A mode became active on a buffer",
+  payload = { "view", "buffer", "mode" },
+})
+iota.hook.declare("mode-exit", {
+  desc = "A mode stopped being active on a buffer",
+  payload = { "view", "buffer", "mode" },
+})
+
 -- Register a mode. `spec` (all fields optional):
 --   category    = "language"|"service"|"completion"|"ui" (default "language")
 --   activate    = { extensions = {...}, shebang = "<lua pattern>" }

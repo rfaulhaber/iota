@@ -11,7 +11,12 @@ iota.command.__defs = iota.command.__defs or {}
 -- directly — `iota.command.run` below, the trie walk's string-run lookup,
 -- vim's ex aliases, and the Rust `command_def`/`command_function` lookups
 -- (docs/keybinding_packages.org K-3).
-iota.command.__meta = iota.command.__meta or {}   -- name → { desc, params }
+-- name → { desc, params, source, alias }: `source` is the chunk that defined
+-- the command — `iota.__loading`, which each loader sets to the runtime
+-- file, the package name or the config path while it runs the chunk
+-- (docs/documentation_and_polish.org DP-2) — and `alias` names the target
+-- of an alias (DP-4).
+iota.command.__meta = iota.command.__meta or {}
 -- The raw bodies of commands that declare `params` (docs/commands.org MX-2):
 -- for those, `__defs` holds the interactive front door below, and the body
 -- is looked up here at call time, so a command redefined during a read runs
@@ -226,23 +231,43 @@ function iota.command.define(name, fn, opts)
   assert(type(fn) == "function", "command body must be a function")
   assert(opts == nil or type(opts) == "table", "command options must be a table")
   local params = opts and opts.params
+  local source = iota.__loading
   if params ~= nil then
     check_params(name, params)
     iota.command.__bodies[name] = fn
     iota.command.__defs[name] = front_door(name, params)
-    iota.command.__meta[name] = { desc = opts.desc, params = params }
+    iota.command.__meta[name] = { desc = opts.desc, params = params, source = source }
   else
     iota.command.__bodies[name] = nil
     iota.command.__defs[name] = fn
-    iota.command.__meta[name] = opts and opts.desc and { desc = opts.desc } or nil
+    iota.command.__meta[name] = { desc = opts and opts.desc or nil, source = source }
   end
 end
 
+-- Make `name` run `target`'s definition (docs/documentation_and_polish.org
+-- DP-4): the same callable in `__defs` — a front door keeps reading its
+-- target's parameters, a raw body runs as is — with `{ alias = target }`
+-- beside it, so `list-commands` and `describe-command` show the alias as one
+-- entry rather than as a second command. The target must already exist.
+function iota.command.alias(name, target)
+  assert(type(name) == "string", "alias name must be a string")
+  assert(type(target) == "string", "alias target must be a string")
+  local fn = iota.command.__defs[target]
+  assert(fn ~= nil, "alias target is not a command: " .. target)
+  iota.command.__bodies[name] = nil
+  iota.command.__defs[name] = fn
+  iota.command.__meta[name] = { alias = target, source = iota.__loading }
+end
+
 -- Introspection, mirroring `iota.settings.describe`/`definitions`: a command's
--- metadata (`{ desc, params }`, or nil when it has neither or is unknown) and
--- the sorted list of every registered name.
+-- metadata (`{ desc, params, source, alias }`, every field optional) for a
+-- registered name — an empty table for one placed in `__defs` directly —
+-- and nil for an unknown one; and the sorted list of every registered name.
 function iota.command.describe(name)
-  return iota.command.__meta[name]
+  local meta = iota.command.__meta[name]
+  if meta ~= nil then return meta end
+  if iota.command.__defs[name] ~= nil then return {} end
+  return nil
 end
 
 function iota.command.definitions()

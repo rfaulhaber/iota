@@ -93,12 +93,7 @@ end
 
 -- Fill the shared results window with `lines`, caret at the top.
 local function show(ctx, lines, on_select)
-  local session = iota.project.results_session(ctx, { on_select = on_select or nothing_to_select })
-  local buf = session.buffer
-  buf:sync()
-  buf:insert(0, table.concat(lines, "\n") .. "\n")
-  session.view:set_selections({ { anchor = 0, head = 0 } })
-  return session
+  return iota.project.results_fill(ctx, lines, { on_select = on_select or nothing_to_select })
 end
 
 local function report(ctx, t)
@@ -203,15 +198,20 @@ end
 
 -- `list-commands [filter]`: every registered command with its signature
 -- (`name <required> [optional]`, docs/commands.org MX-1) and description,
--- substring-filtered; `<cr>` runs the one under the caret with no
--- arguments — a command with parameters then reads them.
+-- substring-filtered; an alias shows as `name — alias of <target>`. `<cr>`
+-- runs the one under the caret with no arguments — a command with
+-- parameters then reads them.
 iota.command.define("list-commands", function(ctx, filter)
   local lines = {}
   for _, name in ipairs(iota.command.definitions()) do
     if matches(name, filter) then
       local meta = iota.command.describe(name)
-      local signature = iota.command.signature(name)
-      lines[#lines + 1] = meta and meta.desc and (signature .. " — " .. meta.desc) or signature
+      if meta and meta.alias then
+        lines[#lines + 1] = name .. " — alias of " .. meta.alias
+      else
+        local signature = iota.command.signature(name)
+        lines[#lines + 1] = meta and meta.desc and (signature .. " — " .. meta.desc) or signature
+      end
     end
   end
   if #lines == 0 then
@@ -239,8 +239,8 @@ iota.command.define("list-settings", function(ctx, filter)
     if matches(name, filter) then
       local def = iota.settings.describe(name)
       local value = iota.settings.get(name, { buffer = ctx.buffer })
-      local line = string.format("%s = %s (%s, default %s)", name, tostring(value),
-        tostring(def.type), tostring(def.default))
+      local line = string.format("%s = %s (%s, default %s)", name, iota.settings.literal(value),
+        tostring(def.type), iota.settings.literal(def.default))
       if def.doc then line = line .. " — " .. def.doc end
       lines[#lines + 1] = line
     end

@@ -13,6 +13,73 @@ iota.hook = iota.hook or {}
 -- registration order (the topological-sort tiebreaker).
 iota.hook.__events = iota.hook.__events or {}
 iota.hook.__auto = iota.hook.__auto or 0
+-- The registry help reads (docs/documentation_and_polish.org DP-2): event
+-- name → `{ desc, payload }`, declared by the module that owns the event.
+iota.hook.__declared = iota.hook.__declared or {}
+-- Events subscribed to without a declaration, each noted once.
+iota.hook.__undeclared = iota.hook.__undeclared or {}
+-- Whether `add` checks declarations: off while the core loads — a module
+-- may subscribe before the owner's chunk has run — and on from
+-- `__finish_bootstrap`, which also sweeps what the core subscribed to.
+iota.hook.__strict = iota.hook.__strict or false
+
+local function log(level, text)
+  if iota.log then iota.log(level, text) end
+end
+
+-- Declare `event`: `spec` is `{ desc = "one line", payload = { "field", … } }`,
+-- the names of the payload fields handlers receive. `list-hooks` and the
+-- configuration guide's hook table read this; declaring is what makes an
+-- event documented, not what makes it fire.
+function iota.hook.declare(event, spec)
+  assert(type(event) == "string", "hook event must be a string")
+  assert(type(spec) == "table", "hook declaration must be a table")
+  assert(spec.desc == nil or type(spec.desc) == "string", "hook desc must be a string")
+  assert(spec.payload == nil or type(spec.payload) == "table", "hook payload must be a list of field names")
+  iota.hook.__declared[event] = { desc = spec.desc, payload = spec.payload or {} }
+  iota.hook.__undeclared[event] = nil
+end
+
+-- The declared events, sorted by name: `{ name, desc, payload }` rows.
+function iota.hook.events()
+  local names = {}
+  for name in pairs(iota.hook.__declared) do names[#names + 1] = name end
+  table.sort(names)
+  local out = {}
+  for i, name in ipairs(names) do
+    local d = iota.hook.__declared[name]
+    out[i] = { name = name, desc = d.desc, payload = d.payload }
+  end
+  return out
+end
+
+-- Note an event subscribed to without a declaration — once per event, in the
+-- log, and proceed: a user-defined event stays legal, it is merely
+-- undocumented.
+local function note_undeclared(event)
+  if iota.hook.__declared[event] or iota.hook.__undeclared[event] then return end
+  iota.hook.__undeclared[event] = true
+  log("warn", "hook: a handler was added for the undeclared event '" .. event .. "'")
+end
+
+-- The undeclared events noted so far, sorted — introspection for tests.
+function iota.hook.undeclared()
+  local names = {}
+  for name in pairs(iota.hook.__undeclared) do names[#names + 1] = name end
+  table.sort(names)
+  return names
+end
+
+-- Called by the loader once every core chunk has run: from here `add`
+-- checks declarations at once, and anything the core subscribed to without
+-- a declaration is noted now.
+function iota.hook.__finish_bootstrap()
+  iota.hook.__strict = true
+  local names = {}
+  for name in pairs(iota.hook.__events) do names[#names + 1] = name end
+  table.sort(names)
+  for _, name in ipairs(names) do note_undeclared(name) end
+end
 
 -- Normalize an `after`/`before` option (nil, a single id, or a list) to a list.
 local function id_list(value)
@@ -54,6 +121,7 @@ function iota.hook.add(event, handler, opts)
     after = id_list(opts.after),
     before = id_list(opts.before),
   }
+  if iota.hook.__strict then note_undeclared(event) end
   return id
 end
 
@@ -159,7 +227,10 @@ function iota.hook.run(event, payload)
   for _, rec in ipairs(order) do
     local ok, err = pcall(rec.fn, payload)
     if not ok then
-      iota.message("hook handler error in '" .. event .. "': " .. tostring(err))
+      -- Visible by handler id (DP-11), and in the log in full.
+      local text = "hook handler '" .. tostring(rec.id) .. "' failed in '" .. event .. "': " .. tostring(err)
+      iota.message(text)
+      log("error", text)
     end
   end
 end
@@ -178,3 +249,19 @@ function iota.hook.handlers(event)
   end
   return ids
 end
+
+-- The editor-lifecycle events fired from more than one module — `edit`,
+-- `iota.buffer.open`, the jumps, session restore and recovery all fire
+-- `buffer-open` — are declared here, by the bus, rather than by one of them.
+iota.hook.declare("buffer-open", {
+  desc = "A buffer was loaded from a file, or switched to under a path",
+  payload = { "view", "buffer", "path" },
+})
+iota.hook.declare("buffer-save", {
+  desc = "A buffer was written to its file",
+  payload = { "view", "buffer", "path" },
+})
+iota.hook.declare("before-quit", {
+  desc = "A client is about to leave (kind \"quit\") or the server to stop (\"shutdown\")",
+  payload = { "kind", "client" },
+})

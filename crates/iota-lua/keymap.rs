@@ -96,7 +96,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // engine bindings it needs no scheduler of its own — the dispatcher's
     // `word_scan` arm owns the job — so it too installs unconditionally.
     crate::word_jobs::install(lua)?;
-    lua.load(CORE_KEYMAP).exec()?;
+    load_runtime_file(lua, "core/keymap.lua", CORE_KEYMAP)?;
     // The per-view pending map and its read-only Lua accessor (K-4): after
     // CORE_KEYMAP created `iota.keymap`, before anything can feed a key.
     install_router_state(lua)?;
@@ -105,93 +105,143 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // Its Rust half (the grapheme split, docs/text-units.org TU-5) goes first
     // so the scanner file layers onto it.
     crate::text::install(lua)?;
-    lua.load(CORE_TEXT).exec()?;
+    load_runtime_file(lua, "core/text.lua", CORE_TEXT)?;
     // The state-file codec (WS-9): pure Lua over the standard library, no
     // dependency on anything above; the session module and anything else
     // that writes under `iota.paths.state` read through it.
-    lua.load(CORE_SERIALIZE).exec()?;
+    load_runtime_file(lua, "core/serialize.lua", CORE_SERIALIZE)?;
     // The hook bus is a neutral tool with no keymap dependency; it only needs
     // the `iota` global (and `iota.message` for error isolation, from
     // ui::install). Load it before BASE, whose `edit` command fires `buffer-open`.
-    lua.load(CORE_HOOK).exec()?;
+    load_runtime_file(lua, "core/hook.lua", CORE_HOOK)?;
     // The mode framework subscribes to `buffer-open` and fires `mode-enter`/
     // `mode-exit`, so it needs the hook bus loaded above; its bundled language
     // modes (BASE_MODES) load after BASE.
-    lua.load(CORE_MODE).exec()?;
+    load_runtime_file(lua, "core/mode.lua", CORE_MODE)?;
     // The settings hierarchy: resolution reads active modes (CORE_MODE), and
     // CORE_SYNTAX below defines the `indent_width` setting through it.
-    lua.load(CORE_SETTINGS).exec()?;
+    load_runtime_file(lua, "core/settings.lua", CORE_SETTINGS)?;
     // The input-history rings (docs/search.org §10): a dependency-free
     // primitive the command line and the search state both consume, so it
     // loads before either.
-    lua.load(CORE_HISTORY).exec()?;
+    load_runtime_file(lua, "core/history.lua", CORE_HISTORY)?;
     // After CORE_KEYMAP: the command-line state needs `iota.state`/`iota.keymap`
     // (loaded above) and `iota.command.run` (from Dispatcher::install, earlier).
-    lua.load(CORE_COMMANDLINE).exec()?;
-    lua.load(CORE_OPERATOR).exec()?;
-    lua.load(CORE_CURSORS).exec()?;
+    load_runtime_file(lua, "core/commandline.lua", CORE_COMMANDLINE)?;
+    load_runtime_file(lua, "core/operator.lua", CORE_OPERATOR)?;
+    load_runtime_file(lua, "core/cursors.lua", CORE_CURSORS)?;
     // The search toolbox (docs/search.org): the query builder plus the
     // incremental-search session/state and its commands. Needs `iota.state`/
     // `iota.command` (CORE_KEYMAP + dispatcher) and CORE_HISTORY above.
-    lua.load(CORE_SEARCH).exec()?;
+    load_runtime_file(lua, "core/search.lua", CORE_SEARCH)?;
     // The window/split module (G3-1): after CORE_CURSORS, before BASE. It defines
     // the neutral `split`/`vsplit`/`close-window`/`focus-next` commands and emits
     // layouts through `iota.window.__emit` (installed by ui::install, run earlier).
-    lua.load(CORE_WINDOW).exec()?;
+    load_runtime_file(lua, "core/window.lua", CORE_WINDOW)?;
     // Project-wide search (docs/search.org §9): the streaming consumer command,
     // the `*search*` results buffer, and the `search-results` mode. Needs the
     // mode framework (CORE_MODE), the search config (CORE_SEARCH), and the
     // window tree (CORE_WINDOW) above.
-    lua.load(CORE_PROJECT).exec()?;
+    load_runtime_file(lua, "core/project.lua", CORE_PROJECT)?;
     // Workspace policy (docs/workspaces_sessions.org §3): placement,
     // detection and the command family, over the settings registry, the
     // window tree and the results session loaded above.
-    lua.load(CORE_WORKSPACE).exec()?;
+    load_runtime_file(lua, "core/workspace.lua", CORE_WORKSPACE)?;
     // Sessions (docs/workspaces_sessions.org §4): the by-path position store,
     // save and restore, and their hooks, over the window tree and workspace
     // policy above, the history rings (CORE_HISTORY) and the state codec
     // (CORE_SERIALIZE).
-    lua.load(CORE_SESSION).exec()?;
+    load_runtime_file(lua, "core/session.lua", CORE_SESSION)?;
     // The external-change policy (docs/workspaces_sessions.org WS-17): the
     // default `file-changed` handler and the `reload` family, over the
     // window module's `iota.buffer.reload` and the settings registry above.
-    lua.load(CORE_RECOVERY).exec()?;
+    load_runtime_file(lua, "core/recovery.lua", CORE_RECOVERY)?;
     // Explainable keys and the registry browsers (docs/keybinding_packages.org
     // §3): over the results session (CORE_PROJECT), the settings registry and
     // the command registry, all loaded above.
-    lua.load(CORE_INTROSPECT).exec()?;
-    lua.load(CORE_SYNTAX).exec()?;
+    load_runtime_file(lua, "core/introspect.lua", CORE_INTROSPECT)?;
+    // Help (docs/documentation_and_polish.org §3): the index, apropos and
+    // the describe/list family over every registry above and the results
+    // fill (CORE_PROJECT); after CORE_INTROSPECT, whose `describe-key` its
+    // key rows open.
+    load_runtime_file(lua, "core/help.lua", CORE_HELP)?;
+    load_runtime_file(lua, "core/syntax.lua", CORE_SYNTAX)?;
     // The generic panel's Lua face (DP-12): validation and the geometry
     // settings over the engine store installed above. Before CORE_COMPLETION
     // and CORE_LSP, whose producers show through it.
-    lua.load(CORE_PANEL).exec()?;
+    load_runtime_file(lua, "core/panel.lua", CORE_PANEL)?;
     // Completion policy (docs/completion.org): the source registry, session
     // verbs, the completion-category keymap layer, and the buffer-word
     // source. Needs `iota.mode` (the category slot), `iota.command`, and the
     // engine privates installed above. Before CORE_LSP so the Phase 8 LSP
     // source (CS-3) can register against it at load time.
-    lua.load(CORE_COMPLETION).exec()?;
+    load_runtime_file(lua, "core/completion.lua", CORE_COMPLETION)?;
     // LSP policy (docs/lsp.org LS-2): needs the hook bus (buffer-open /
     // buffer-save tails) and `iota.command`. Its engine layer
     // (`iota.lsp.__*`) is installed separately by the server via
     // `lsp::install`; without it these wrappers soft-fail inert.
-    lua.load(CORE_LSP).exec()?;
-    lua.load(BASE).exec()?;
+    load_runtime_file(lua, "core/lsp.lua", CORE_LSP)?;
+    load_runtime_file(lua, "base/init.lua", BASE)?;
     // The bundled `rust`/`lua` language modes: after BASE (they call
     // `iota.mode.define` from CORE_MODE) and after CORE_SYNTAX (their `enter`
     // attaches a grammar). Highlighting/indent then ride the existing machinery.
-    lua.load(BASE_MODES).exec()?;
+    load_runtime_file(lua, "base/modes.lua", BASE_MODES)?;
+    // The core is loaded: from here `iota.hook.add` on an undeclared event
+    // logs (DP-2). The sweep reports any core module that subscribed to an
+    // event no module declared — load order never has to put a declaration
+    // ahead of its first subscriber.
+    lua.load("iota.hook.__finish_bootstrap()")
+        .set_name("=keymap::install")
+        .exec()?;
     Ok(())
+}
+
+/// Run one embedded runtime file with `iota.__loading` set to `source` — the
+/// label `iota.command.define` stamps on every command the chunk defines
+/// (docs/documentation_and_polish.org DP-2) — and the chunk named after it,
+/// so a load error reads `core/keymap.lua:12:` rather than `[string "..."]`.
+pub(crate) fn load_runtime_file(lua: &Lua, source: &str, code: &str) -> mlua::Result<()> {
+    let iota: Table = lua.globals().get("iota")?;
+    iota.set("__loading", source)?;
+    let result = lua.load(code).set_name(format!("={source}")).exec();
+    iota.set("__loading", Value::Nil)?;
+    result
+}
+
+/// Load a keybinding package: each chunk with `iota.__loading` set to the
+/// package name, so a command the package defines reports the package as its
+/// source (DP-2), and the name appended to `iota.__packages` — the load-order
+/// record the help index reads for the active package.
+fn load_package(lua: &Lua, package: &str, chunks: &[(&str, &str)]) -> mlua::Result<()> {
+    let iota: Table = lua.globals().get("iota")?;
+    iota.set("__loading", package)?;
+    let mut result = Ok(());
+    for (file, code) in chunks {
+        result = lua.load(*code).set_name(format!("={file}")).exec();
+        if result.is_err() {
+            break;
+        }
+    }
+    iota.set("__loading", Value::Nil)?;
+    result?;
+    let packages = match iota.get::<Option<Table>>("__packages")? {
+        Some(packages) => packages,
+        None => {
+            let packages = lua.create_table()?;
+            iota.set("__packages", packages.clone())?;
+            packages
+        }
+    };
+    packages.push(package)
 }
 
 /// Load the opt-in vim package: the `normal`/`operator-pending` states, WORD
 /// motions, text objects, `d`/`c` operators, and bindings — all over the neutral
 /// core. A sibling emacs/kakoune package would be loaded the same way instead.
 pub fn install_vim(lua: &Lua) -> mlua::Result<()> {
-    lua.load(VIM).exec()?;
     // The ex module after the states it serves (docs/keybinding_packages.org
     // §4.2): its parse is what the `:` binding hands the command line.
-    lua.load(VIM_EX).exec()
+    load_package(lua, "vim", &[("vim/init.lua", VIM), ("vim/ex.lua", VIM_EX)])
 }
 
 /// Load the opt-in cua package: the release-default modeless CUA/nano/vscode
@@ -199,7 +249,7 @@ pub fn install_vim(lua: &Lua) -> mlua::Result<()> {
 /// state — but selection-replacing — and carries a shift-arrow/clipboard chord
 /// set entirely in that state's keymap. A sibling package, loaded the same way.
 pub fn install_cua(lua: &Lua) -> mlua::Result<()> {
-    lua.load(CUA).exec()
+    load_package(lua, "cua", &[("cua/init.lua", CUA)])
 }
 
 /// Load the opt-in emacs package (docs/keybinding_packages.org §5): a second
@@ -207,7 +257,7 @@ pub fn install_cua(lua: &Lua) -> mlua::Result<()> {
 /// wait forever, the universal argument, the mark and kill ring, all in that
 /// state's keymap. A sibling package, loaded the same way.
 pub fn install_emacs(lua: &Lua) -> mlua::Result<()> {
-    lua.load(EMACS).exec()
+    load_package(lua, "emacs", &[("emacs/init.lua", EMACS)])
 }
 
 /// Register the compiled-in packages as `require`-able modules
@@ -218,11 +268,8 @@ pub fn install_emacs(lua: &Lua) -> mlua::Result<()> {
 pub fn register_packages(lua: &Lua) -> mlua::Result<()> {
     let preload: Table = lua.globals().get::<Table>("package")?.get("preload")?;
     preload.set("vim", lua.create_function(|lua, ()| install_vim(lua))?)?;
-    preload.set("cua", lua.create_function(|lua, ()| lua.load(CUA).exec())?)?;
-    preload.set(
-        "emacs",
-        lua.create_function(|lua, ()| lua.load(EMACS).exec())?,
-    )?;
+    preload.set("cua", lua.create_function(|lua, ()| install_cua(lua))?)?;
+    preload.set("emacs", lua.create_function(|lua, ()| install_emacs(lua))?)?;
     Ok(())
 }
 
@@ -565,6 +612,16 @@ impl InputRouter {
         let outcome = match walk(lua, &ctx, &tokens) {
             Ok(outcome) => outcome,
             Err(err) => {
+                // The raise is visible once, under the keys it happened for
+                // (DP-11); the full error reaches the log with the key.
+                crate::ui::message(
+                    lua,
+                    format!(
+                        "when raised at {}: {}",
+                        tokens.join(" "),
+                        crate::ui::brief_error(&err)
+                    ),
+                )?;
                 forget_pending(lua, view)?;
                 return Err(err);
             }
@@ -1369,6 +1426,7 @@ const CORE_WORKSPACE: &str = include_str!("../../runtime/core/workspace.lua");
 const CORE_SESSION: &str = include_str!("../../runtime/core/session.lua");
 const CORE_RECOVERY: &str = include_str!("../../runtime/core/recovery.lua");
 const CORE_INTROSPECT: &str = include_str!("../../runtime/core/introspect.lua");
+const CORE_HELP: &str = include_str!("../../runtime/core/help.lua");
 const CORE_SYNTAX: &str = include_str!("../../runtime/core/syntax.lua");
 const CORE_PANEL: &str = include_str!("../../runtime/core/panel.lua");
 const CORE_COMPLETION: &str = include_str!("../../runtime/core/completion.lua");
@@ -9167,7 +9225,12 @@ pub(crate) mod tests {
         .unwrap();
         assert!(rt.eval::<bool>("return callable").unwrap());
         assert_eq!(rt.eval::<String>("return first").unwrap(), "First");
-        assert!(rt.eval::<bool>("return second == nil").unwrap());
+        // DP-2: a defined command always describes (its source at least);
+        // the stale description is what is gone.
+        assert!(
+            rt.eval::<bool>("return second ~= nil and second.desc == nil")
+                .unwrap()
+        );
         assert!(rt.eval::<bool>("return listed and sorted").unwrap());
         let err = rt
             .exec(r#"iota.command.define("bad", function() end, "not a table")"#)
@@ -13254,5 +13317,648 @@ pub(crate) mod tests {
         type_line(&mut r, &rt, &mut d, v, "");
         assert!(statuses(&rt).iter().any(|s| s == "language: none"));
         assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+    }
+
+    // ── Slice RS-3: help (docs/documentation_and_polish.org §3) ──────────
+
+    /// The results window's text and the statuses of the same drain: the two
+    /// readbacks share one effects queue, so a page and its status line are
+    /// read by one call.
+    fn page_and_statuses(rt: &LuaRuntime) -> (String, Vec<String>) {
+        let (statuses, layout) = statuses_and_layout(rt);
+        let (_, focused, _) = layout.unwrap();
+        (view_text(rt, focused), statuses)
+    }
+
+    /// Move the results caret down from the top of the page to the line equal
+    /// to `row` and press `<cr>` there.
+    fn select_results_row(
+        r: &mut InputRouter,
+        rt: &LuaRuntime,
+        d: &mut Dispatcher,
+        results: ViewId,
+        row: &str,
+    ) {
+        let text = view_text(rt, results);
+        let line = text.lines().position(|l| l == row);
+        assert!(line.is_some(), "no row {row:?} in: {text}");
+        for _ in 0..line.unwrap() {
+            key(r, rt, d, results, "j");
+        }
+        key(r, rt, d, results, "<cr>");
+    }
+
+    #[tokio::test]
+    async fn commands_carry_the_chunk_that_defined_them_as_their_source() {
+        let (rt, _d, _r, _v) = setup();
+        runtime_define(&rt, r#"iota.command.define("rs3_inline", function() end)"#);
+        let source = |name: &str| {
+            rt.eval::<Option<String>>(&format!(
+                r#"local meta = iota.command.describe("{name}"); return meta and meta.source"#
+            ))
+            .unwrap()
+        };
+        assert_eq!(source("save").as_deref(), Some("base/init.lua"));
+        assert_eq!(
+            source("describe-key").as_deref(),
+            Some("core/introspect.lua")
+        );
+        assert_eq!(source("ex").as_deref(), Some("vim"));
+        assert_eq!(source("w").as_deref(), Some("vim"));
+        assert_eq!(
+            rt.eval::<String>(r#"return iota.command.describe("w").alias"#)
+                .unwrap(),
+            "save"
+        );
+        // Defined outside any loader: registered, but with no source.
+        assert!(
+            rt.eval::<bool>(r#"return iota.command.describe("rs3_inline") ~= nil"#)
+                .unwrap()
+        );
+        assert_eq!(source("rs3_inline"), None);
+        assert!(
+            rt.eval::<bool>(r#"return iota.command.describe("nope") == nil"#)
+                .unwrap()
+        );
+        // The loaders clear the label once the chunks have run.
+        assert!(rt.eval::<bool>("return iota.__loading == nil").unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_runtime_file_stamps_its_commands_and_names_its_chunk() {
+        let (rt, _d, _r, _v) = setup();
+        load_runtime_file(
+            rt.lua(),
+            "x/init.lua",
+            r#"iota.command.define("rs3_cfg", function() end)"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rt.eval::<String>(r#"return iota.command.describe("rs3_cfg").source"#)
+                .unwrap(),
+            "x/init.lua"
+        );
+        let err =
+            load_runtime_file(rt.lua(), "x/bad.lua", "-- a comment\nerror('boom')").unwrap_err();
+        assert!(
+            crate::ui::brief_error(&err).contains("x/bad.lua:2: boom"),
+            "{err}"
+        );
+        // A chunk that raised must not leave later definitions stamped.
+        assert!(rt.eval::<bool>("return iota.__loading == nil").unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_alias_describes_lists_and_runs_as_its_target() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("rs3_probe", function(_ctx, x) RS3_RAN = x or "none" end, {
+                 desc = "Probe it", params = { { "x", optional = true } },
+               })
+               iota.command.alias("rs3_al", "rs3_probe")"#,
+        );
+        set_state(&rt, v, "normal");
+        cmd(&mut r, &rt, &mut d, v, "describe-command", &["rs3_al"]);
+        let (results, _, text) = results_window(&rt);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "rs3_al — alias of rs3_probe", "{text}");
+        assert!(lines.iter().any(|l| l.contains("Probe it")), "{text}");
+        assert!(
+            lines.iter().any(|l| l.trim_start().starts_with("source:")),
+            "{text}"
+        );
+
+        cmd(&mut r, &rt, &mut d, v, "list-commands", &["rs3_al"]);
+        let text = view_text(&rt, results);
+        assert!(
+            text.lines().any(|l| l == "rs3_al — alias of rs3_probe"),
+            "{text}"
+        );
+
+        in_context(
+            &rt,
+            &mut d,
+            &mut r,
+            v,
+            r#"iota.command.run(ctx, "rs3_al", {})"#,
+        );
+        assert_eq!(rt.eval::<String>("return RS3_RAN").unwrap(), "none");
+        // The alias shares the target's parameters.
+        in_context(
+            &rt,
+            &mut d,
+            &mut r,
+            v,
+            r#"iota.command.run(ctx, "rs3_al", { "7" })"#,
+        );
+        assert_eq!(rt.eval::<String>("return RS3_RAN").unwrap(), "7");
+    }
+
+    #[tokio::test]
+    async fn bindings_for_finds_state_mode_and_base_bindings_in_that_order() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("rs3_probe", function() end)
+               iota.state.define("rs3s", {
+                 fallback = function() end,
+                 keymaps = { ["C-x"] = { ["p"] = { run = "rs3_probe" } } },
+               })
+               iota.mode.define("rs3m", {
+                 keybindings = { ["<f9>"] = { run = "rs3_probe" } },
+               })
+               iota.keymap.base["<f8>"] = { run = "rs3_probe" }"#,
+        );
+        in_context(
+            &rt,
+            &mut d,
+            &mut r,
+            v,
+            r#"ROWS = iota.keymap.bindings_for(ctx, "rs3_probe")"#,
+        );
+        let rows: Vec<String> = rt
+            .eval(
+                r#"local out = {}
+                   for _, b in ipairs(ROWS) do
+                     out[#out + 1] = table.concat(b.tokens, " ") .. "|" .. b.origin
+                   end
+                   return out"#,
+            )
+            .unwrap();
+        assert_eq!(
+            rows,
+            ["C-x p|state:rs3s", "<f9>|mode:rs3m", "<f8>|base"],
+            "states, then modes, then base"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_undeclared_event_is_logged_once_and_declaring_it_clears_the_note() {
+        let (rt, _d, _r, _v) = setup();
+        // Every subscription the core and the vim package make is declared.
+        assert_eq!(
+            rt.eval::<Vec<String>>("return iota.hook.undeclared()")
+                .unwrap(),
+            Vec::<String>::new()
+        );
+        runtime_define(
+            &rt,
+            r#"LOGGED = 0
+               iota.log = function() LOGGED = LOGGED + 1 end
+               iota.hook.add("rs3-event", function() end)
+               iota.hook.add("rs3-event", function() end)"#,
+        );
+        assert_eq!(
+            rt.eval::<Vec<String>>("return iota.hook.undeclared()")
+                .unwrap(),
+            ["rs3-event"]
+        );
+        assert_eq!(rt.eval::<i64>("return LOGGED").unwrap(), 1);
+
+        runtime_define(
+            &rt,
+            r#"iota.hook.declare("rs3-event", { desc = "x", payload = { "a" } })"#,
+        );
+        assert!(
+            rt.eval::<Vec<String>>("return iota.hook.undeclared()")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            rt.eval::<String>(
+                r#"for _, e in ipairs(iota.hook.events()) do
+                     if e.name == "rs3-event" then
+                       return e.desc .. "|" .. table.concat(e.payload, ",")
+                     end
+                   end
+                   return "missing""#
+            )
+            .unwrap(),
+            "x|a"
+        );
+    }
+
+    #[tokio::test]
+    async fn help_without_a_word_opens_the_index() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        cmd(&mut r, &rt, &mut d, v, "help", &[]);
+        let (_, windows, text) = results_window(&rt);
+        assert_eq!(windows, 2, "the page opens in a split");
+        let version: String = rt.eval("return tostring(iota.version)").unwrap();
+        assert_eq!(text.lines().next().unwrap(), format!("iota {version}"));
+        for line in ["package: vim", "command line: :", "help: <f1>"] {
+            assert!(text.lines().any(|l| l == line), "no {line:?} in: {text}");
+        }
+        assert!(
+            text.lines().any(|l| l.starts_with("manual: https://")),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn apropos_matches_descriptions_and_groups_the_hits_by_kind() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        // `save` is found by a word only its description holds.
+        cmd(&mut r, &rt, &mut d, v, "help", &["asking"]);
+        let (results, _, text) = results_window(&rt);
+        assert!(text.lines().any(|l| l == "commands"), "{text}");
+        assert!(
+            text.lines()
+                .any(|l| l == "  save — Save the buffer, asking for a path if it has none"),
+            "{text}"
+        );
+
+        cmd(&mut r, &rt, &mut d, v, "help", &["continuations"]);
+        let text = view_text(&rt, results);
+        let lines: Vec<&str> = text.lines().collect();
+        let group = lines.iter().position(|l| *l == "settings");
+        assert!(group.is_some(), "{text}");
+        assert!(
+            lines[group.unwrap()..]
+                .iter()
+                .any(|l| l.starts_with("  which_key.delay")),
+            "{text}"
+        );
+
+        cmd(&mut r, &rt, &mut d, v, "help", &["<f1>"]);
+        let text = view_text(&rt, results);
+        let lines: Vec<&str> = text.lines().collect();
+        let group = lines.iter().position(|l| *l == "keys");
+        assert!(group.is_some(), "{text}");
+        assert!(
+            lines[group.unwrap()..]
+                .iter()
+                .any(|l| l.contains("<f1>  help")),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn apropos_with_no_match_says_so_and_opens_nothing() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        cmd(&mut r, &rt, &mut d, v, "apropos", &["zzzznothing"]);
+        let effects = ui_effects(&rt);
+        assert!(
+            effects.iter().any(|e| matches!(e, ui::UiEffect::Message(m)
+                if m == "help: nothing matches zzzznothing")),
+            "{effects:?}"
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, ui::UiEffect::Layout { .. })),
+            "a miss must not open a results window"
+        );
+    }
+
+    #[tokio::test]
+    async fn describe_command_lists_every_key_with_its_origin() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        cmd(&mut r, &rt, &mut d, v, "describe-command", &["save"]);
+        let (_, _, text) = results_window(&rt);
+        for line in [
+            "  source: base/init.lua",
+            "    C-s  (base)",
+            "    C-x C-s  (state:insert)",
+            "  (a key bound to a closure rather than a command name is not listed)",
+        ] {
+            assert!(text.lines().any(|l| l == line), "no {line:?} in: {text}");
+        }
+
+        cmd(&mut r, &rt, &mut d, v, "describe-command", &["nope"]);
+        assert!(messages(&rt).iter().any(|m| m == "unknown command: nope"));
+    }
+
+    #[tokio::test]
+    async fn enter_on_a_help_row_describes_the_item_under_it() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        cmd(&mut r, &rt, &mut d, v, "help", &["asking"]);
+        let (results, _, _) = results_window(&rt);
+        select_results_row(
+            &mut r,
+            &rt,
+            &mut d,
+            results,
+            "  save — Save the buffer, asking for a path if it has none",
+        );
+        let text = view_text(&rt, results);
+        assert!(
+            text.starts_with("save [path] — Save the buffer"),
+            "a command row describes the command: {text}"
+        );
+
+        // A key row under it describes the key, as `describe-key` would.
+        select_results_row(&mut r, &rt, &mut d, results, "    C-s  (base)");
+        let text = view_text(&rt, results);
+        assert!(
+            text.starts_with("C-s  in state"),
+            "a key row traces the key: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_bindings_groups_the_reachable_keys_by_origin() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        cmd(&mut r, &rt, &mut d, v, "list-bindings", &[]);
+        let (text, statuses) = page_and_statuses(&rt);
+        let lines: Vec<&str> = text.lines().collect();
+        // The rows of one group: the indented lines under its header.
+        let group = |origin: &str| -> Vec<&str> {
+            let header = lines.iter().position(|l| *l == origin);
+            assert!(header.is_some(), "no {origin:?} group in: {text}");
+            lines[header.unwrap() + 1..]
+                .iter()
+                .take_while(|l| l.starts_with("  "))
+                .copied()
+                .collect()
+        };
+        let insert = group("state:insert");
+        assert!(
+            insert.iter().any(|l| l.contains("<f1>  help")),
+            "{insert:?}"
+        );
+        let base = group("base");
+        assert!(base.iter().any(|l| l.contains("C-s  save")), "{base:?}");
+        assert!(
+            statuses
+                .iter()
+                .any(|s| s.ends_with("bindings in state insert")),
+            "{statuses:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_hooks_shows_each_declared_event_with_its_payload_and_handlers() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        cmd(&mut r, &rt, &mut d, v, "list-hooks", &[]);
+        let (_, _, text) = results_window(&rt);
+        for event in [
+            "before-quit",
+            "buffer-open",
+            "buffer-save",
+            "client-detach",
+            "completion-accepted",
+            "diagnostics-updated",
+            "file-changed",
+            "journal-tick",
+            "mode-defined",
+            "mode-enter",
+            "mode-exit",
+            "setting-changed",
+            "view-closed",
+        ] {
+            assert!(
+                text.lines().any(|l| l.starts_with(&format!("{event} "))),
+                "no row for {event} in: {text}"
+            );
+        }
+        let row = text
+            .lines()
+            .find(|l| l.starts_with("buffer-open "))
+            .unwrap();
+        assert!(row.contains("(payload: view, buffer, path)"), "{row}");
+        assert!(
+            row.ends_with("handlers]") || row.ends_with("handler]"),
+            "{row}"
+        );
+        assert!(
+            !text.contains("(undeclared)"),
+            "every core event is declared: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn describe_mode_and_list_modes_report_what_is_active_on_the_buffer() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/main.rs", dir.path().display());
+        edit(&mut r, &rt, &mut d, v, &path, "fn main() {}\n").await;
+        cmd(&mut r, &rt, &mut d, v, "describe-mode", &[]);
+        let (results, _, text) = results_window(&rt);
+        assert!(text.starts_with("rust (language)"), "{text}");
+        assert!(text.contains("activates on: extensions rs"), "{text}");
+
+        cmd(&mut r, &rt, &mut d, v, "list-modes", &[]);
+        let text = view_text(&rt, results);
+        assert!(
+            text.lines().any(|l| l.starts_with("* rust (language)")),
+            "{text}"
+        );
+
+        cmd(&mut r, &rt, &mut d, v, "describe-mode", &["nope"]);
+        assert!(messages(&rt).iter().any(|m| m == "unknown mode: nope"));
+
+        // A scratch buffer has no mode to describe.
+        let (rt, mut d, mut r, v) = setup();
+        cmd(&mut r, &rt, &mut d, v, "describe-mode", &[]);
+        assert!(
+            messages(&rt)
+                .iter()
+                .any(|m| m == "no mode is active on this buffer")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_raising_when_at_dispatch_is_echoed_once_and_leaves_nothing_pending() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"iota.state.define("rs3w", {
+                 fallback = function() end,
+                 keymaps = { ["x"] = {
+                   run = function() end, when = function() error("boom") end,
+                 } },
+               })"#,
+        );
+        set_state(&rt, v, "rs3w");
+        assert!(
+            r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "x", Some("x"))
+                .is_err()
+        );
+        let shown = messages(&rt);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(
+            shown[0].starts_with("when raised at x: ") && shown[0].contains("boom"),
+            "{shown:?}"
+        );
+        in_context(
+            &rt,
+            &mut d,
+            &mut r,
+            v,
+            "IDLE = iota.keymap.pending(ctx.view) == nil",
+        );
+        assert!(rt.eval::<bool>("return IDLE").unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_raising_when_during_enumeration_is_echoed_once_for_the_first_key() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"iota.state.define("rs3e", {
+                 fallback = function() end,
+                 keymaps = { ["C-x"] = {
+                   ["a"] = { run = function() end, when = function() error("first") end },
+                   ["b"] = { run = function() end, when = function() error("second") end },
+                 } },
+               })"#,
+        );
+        set_state(&rt, v, "rs3e");
+        in_context(
+            &rt,
+            &mut d,
+            &mut r,
+            v,
+            r#"ROWS = iota.keymap.continuations(ctx, { "C-x" })"#,
+        );
+        let shown = messages(&rt);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(
+            shown[0].starts_with("when raised at C-x a: ") && shown[0].contains("first"),
+            "{shown:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_hook_handler_is_named_in_its_message() {
+        let (rt, _d, _r, _v) = setup();
+        runtime_define(
+            &rt,
+            r#"iota.hook.add("rs3e", function() error("kaput") end, { id = "h1" })
+               iota.hook.run("rs3e")"#,
+        );
+        let shown = messages(&rt);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(
+            shown[0].starts_with("hook handler 'h1' failed in 'rs3e':")
+                && shown[0].contains("kaput"),
+            "{shown:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn m_x_runs_scroll_up_command_under_emacs() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        let text: String = (0..30).map(|n| format!("line {n}\n")).collect();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, &text)
+            .unwrap();
+        key(&mut r, &rt, &mut d, v, "M-<");
+        assert_eq!(caret_line(&rt, v), 0);
+        key(&mut r, &rt, &mut d, v, "M-x");
+        type_line(&mut r, &rt, &mut d, v, "scroll-up-command");
+        let shown = messages(&rt);
+        assert!(
+            !shown.iter().any(|m| m.contains("unknown command")),
+            "{shown:?}"
+        );
+        assert!(caret_line(&rt, v) > 0, "the page did not scroll");
+    }
+
+    #[tokio::test]
+    async fn cua_opens_help_on_f1_and_the_command_line_on_m_x() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        key(&mut r, &rt, &mut d, v, "<f1>");
+        let (results, _, text) = results_window(&rt);
+        assert!(text.starts_with("iota "), "{text}");
+
+        // Replace the page, so the command line's run is seen to refill it.
+        cmd(&mut r, &rt, &mut d, v, "help", &["asking"]);
+        assert!(!view_text(&rt, results).starts_with("iota "));
+        key(&mut r, &rt, &mut d, v, "M-x");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "command-line");
+        assert!(statuses(&rt).iter().any(|s| s.contains("M-x ")));
+        type_line(&mut r, &rt, &mut d, v, "help");
+        assert!(view_text(&rt, results).starts_with("iota "));
+    }
+
+    #[tokio::test]
+    async fn vim_reaches_help_through_the_ex_line_and_its_h_alias() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, ":");
+        type_line(&mut r, &rt, &mut d, v, "h asking");
+        let (results, _, text) = results_window(&rt);
+        assert!(
+            text.lines()
+                .any(|l| l == "  save — Save the buffer, asking for a path if it has none"),
+            "{text}"
+        );
+
+        key(&mut r, &rt, &mut d, v, ":");
+        type_line(&mut r, &rt, &mut d, v, "help");
+        let text = view_text(&rt, results);
+        assert!(text.starts_with("iota "), "{text}");
+    }
+
+    #[tokio::test]
+    async fn emacs_opens_help_and_its_browsers_under_c_h() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        key(&mut r, &rt, &mut d, v, "C-h");
+        key(&mut r, &rt, &mut d, v, "?");
+        let (results, _, text) = results_window(&rt);
+        assert!(text.starts_with("iota "), "{text}");
+
+        key(&mut r, &rt, &mut d, v, "C-h");
+        key(&mut r, &rt, &mut d, v, "b");
+        let text = view_text(&rt, results);
+        assert!(text.lines().any(|l| l == "state:insert"), "{text}");
+
+        key(&mut r, &rt, &mut d, v, "<f1>");
+        let text = view_text(&rt, results);
+        assert!(text.starts_with("iota "), "{text}");
+
+        key(&mut r, &rt, &mut d, v, "C-h");
+        key(&mut r, &rt, &mut d, v, "m");
+        assert!(
+            messages(&rt)
+                .iter()
+                .any(|m| m == "no mode is active on this buffer")
+        );
+    }
+
+    #[tokio::test]
+    async fn describe_setting_names_its_scope_and_list_settings_prints_table_literals() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        cmd(
+            &mut r,
+            &rt,
+            &mut d,
+            v,
+            "describe-setting",
+            &["which_key.delay"],
+        );
+        let shown = statuses(&rt);
+        assert!(
+            shown
+                .iter()
+                .any(|s| s.contains("scope buffer") && s.contains("— Milliseconds")),
+            "{shown:?}"
+        );
+
+        cmd(
+            &mut r,
+            &rt,
+            &mut d,
+            v,
+            "list-settings",
+            &["workspace.markers"],
+        );
+        let (_, _, text) = results_window(&rt);
+        let row = text.lines().find(|l| l.starts_with("workspace.markers"));
+        assert!(row.is_some(), "{text}");
+        let row = row.unwrap();
+        assert!(
+            row.contains("{ \".git\""),
+            "a literal, not an address: {row}"
+        );
+        assert!(!row.contains("table: 0x"), "{row}");
     }
 }

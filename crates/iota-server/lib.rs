@@ -68,6 +68,17 @@ pub enum ServerError {
     Config(std::io::Error),
 }
 
+impl ServerError {
+    /// The one line worth echoing to a user (DP-11): for a Lua failure the
+    /// chunk location and message without the traceback, else the error.
+    pub fn brief(&self) -> String {
+        match self {
+            ServerError::Lua(err) => ui::brief_error(err),
+            other => other.to_string(),
+        }
+    }
+}
+
 /// Resolve the config directory holding `init.lua` (E-4, C-3), from the three
 /// relevant environment values: `$IOTA_CONFIG` (an explicit override) wins, else
 /// `$XDG_CONFIG_HOME/iota`, else `$HOME/.config/iota`. Pure over its arguments so
@@ -238,7 +249,7 @@ impl Server {
         let init = dir.join("init.lua");
         match fs_err::read_to_string(init.as_std_path()) {
             Ok(code) => {
-                self.runtime.exec(&code)?;
+                self.run_config_chunk(&init, &code)?;
                 Ok(true)
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -261,8 +272,27 @@ impl Server {
         };
         self.extend_package_path(dir)?;
         let code = fs_err::read_to_string(file.as_std_path()).map_err(ServerError::Config)?;
-        self.runtime.exec(&code)?;
-        Ok(())
+        self.run_config_chunk(file, &code)
+    }
+
+    /// Run a config chunk with `iota.__loading` set to its path, so the
+    /// commands it defines report the file as their source (DP-2), and the
+    /// chunk named by the path, so its errors read `<path>:<line>: …` (DP-11).
+    fn run_config_chunk(&self, path: &camino::Utf8Path, code: &str) -> Result<(), ServerError> {
+        let lua = self.runtime.lua();
+        let iota: mlua::Table = lua.globals().get("iota")?;
+        iota.set("__loading", path.as_str())?;
+        let result = lua.load(code).set_name(format!("@{path}")).exec();
+        iota.set("__loading", mlua::Value::Nil)?;
+        Ok(result?)
+    }
+
+    /// Queue a message for the first client's message area, carried by the
+    /// first segment that renders for it. The binary reports a config that
+    /// failed to load this way (DP-11): the editor still opens, on the
+    /// default keymap, and says why.
+    pub fn queue_message(&self, text: &str) -> Result<(), ServerError> {
+        ui::message(self.runtime.lua(), text).map_err(ServerError::from)
     }
 
     /// Prepend `dir/?.lua` and `dir/?/init.lua` to Lua's `package.path`, so a
@@ -3394,6 +3424,77 @@ mod tests {
         let srv = Server::new().unwrap();
         assert!(srv.load_user_config(cfg).unwrap());
         assert_eq!(srv.runtime.eval::<i64>("return REQUIRED").unwrap(), 7);
+    }
+
+    #[test]
+    fn a_command_defined_by_a_config_reports_the_config_path_as_its_source() {
+        let dir = tempfile::tempdir().unwrap();
+        fs_err::write(
+            dir.path().join("init.lua"),
+            r#"iota.command.define("rs3_cfg", function() end)"#,
+        )
+        .unwrap();
+        let cfg = camino::Utf8Path::from_path(dir.path()).unwrap();
+
+        let srv = Server::new().unwrap();
+        assert!(srv.load_user_config(cfg).unwrap());
+        assert_eq!(
+            srv.runtime
+                .eval::<String>(r#"return iota.command.describe("rs3_cfg").source"#)
+                .unwrap(),
+            format!("{cfg}/init.lua")
+        );
+    }
+
+    /// A config that fails to load must not leave the editor silent: the
+    /// default keymap opens and the first render says why (DP-11).
+    #[test]
+    fn a_failing_init_lua_is_echoed_on_the_first_render_and_the_editor_opens_anyway() {
+        let dir = tempfile::tempdir().unwrap();
+        fs_err::write(
+            dir.path().join("init.lua"),
+            "-- a comment\nerror(\"boom\")\n",
+        )
+        .unwrap();
+        let cfg = camino::Utf8Path::from_path(dir.path()).unwrap().to_owned();
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            let err = srv.load_user_config(&cfg).unwrap_err();
+            // Lua may shorten a long chunk name with a leading "...".
+            assert!(err.brief().contains("init.lua:2: boom"), "{}", err.brief());
+            srv.queue_message(&format!(
+                "init.lua: {} (falling back to the default keymap)",
+                err.brief()
+            ))
+            .unwrap();
+            srv.enable_cua_bindings().unwrap();
+            srv.run(server)
+        });
+
+        hello(&client);
+        client.send(text_input("a")).unwrap();
+        let mut echoed = None;
+        for _ in 0..20 {
+            if let FromServer::Notification(ServerNotification::MessageArea { text }) =
+                client.recv().unwrap()
+            {
+                echoed = Some(text);
+                break;
+            }
+        }
+        let text = echoed.expect("no message area notification reached the client");
+        assert!(text.starts_with("init.lua: "), "{text}");
+        assert!(text.contains(":2: boom"), "{text}");
+        assert!(
+            text.ends_with("(falling back to the default keymap)"),
+            "{text}"
+        );
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
     }
 
     // ── Slice F-2: multi-client sessions ──────────────────────────────────

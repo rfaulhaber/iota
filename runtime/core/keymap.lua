@@ -341,7 +341,71 @@ function iota.keymap.continuations(ctx, tokens)
     entry.settled = nil
     out[n] = entry
   end
+  -- A predicate that raised is on its row; it is also said once per call,
+  -- with the keys it was asked about (DP-11), and logged in full.
+  for _, entry in ipairs(out) do
+    if type(entry.when) == "string" and entry.when:sub(1, 6) == "error:" then
+      local keys = {}
+      for i, t in ipairs(tokens) do keys[i] = t end
+      keys[#keys + 1] = entry.token
+      local text = "when raised at " .. table.concat(keys, " ") .. ": " .. entry.when:sub(8)
+      iota.message(text)
+      if iota.log then iota.log("error", text) end
+      break
+    end
+  end
   return out
+end
+
+local function sorted_keys(t)
+  local keys = {}
+  for k in pairs(t) do keys[#keys + 1] = k end
+  table.sort(keys)
+  return keys
+end
+
+-- Every key that runs the command `name`, across every map a view could
+-- consult (docs/documentation_and_polish.org DP-6): each defined state's
+-- keymap, each mode's keybindings — active or not — and base. Rows are
+-- `{ tokens, origin }` with `origin` one of `state:<name>`, `mode:<name>`,
+-- `base`; states and modes by name, tokens in depth-first token order
+-- within a map. Computed on demand — the maps are small, and a cache would
+-- need invalidating on every rebind. A binding that runs a closure is
+-- invisible here by construction; `describe-command` says so. `ctx` is
+-- accepted for symmetry with `continuations`; nothing is evaluated.
+function iota.keymap.bindings_for(ctx, name)
+  assert(type(name) == "string", "iota.keymap.bindings_for: name must be a string")
+  local rows = {}
+  local function collect(map, origin)
+    local function visit(node, path)
+      if type(node) ~= "table" then return end
+      if node.run == name then rows[#rows + 1] = { tokens = path, origin = origin } end
+      local keys = {}
+      for k in pairs(node) do
+        if not is_metadata(k) then keys[#keys + 1] = k end
+      end
+      table.sort(keys)
+      for _, k in ipairs(keys) do
+        local child = {}
+        for i, t in ipairs(path) do child[i] = t end
+        child[#child + 1] = k
+        visit(node[k], child)
+      end
+    end
+    visit(map, {})
+  end
+  for _, state in ipairs(sorted_keys(iota.state.__defs)) do
+    local def = iota.state.__defs[state]
+    if type(def.keymaps) == "table" then collect(def.keymaps, "state:" .. state) end
+  end
+  if iota.mode then
+    for _, mode in ipairs(sorted_keys(iota.mode.__defs)) do
+      local spec = iota.mode.__defs[mode]
+      if type(spec.keybindings) == "table" then collect(spec.keybindings, "mode:" .. mode) end
+    end
+  end
+  collect(iota.keymap.base, "base")
+  return rows
 end
 
 -- The router's live pending input for `view` (K-4): nil when idle, else

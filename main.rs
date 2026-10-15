@@ -201,11 +201,13 @@ fn build_server(config_file: Option<Utf8PathBuf>) -> Option<Server> {
             .map(|()| true)
             .unwrap_or_else(|err| {
                 log::error!("failed to load config from {file}: {err}");
+                report_config_failure(&server, &err);
                 false
             }),
         None => match &config_dir {
             Some(dir) => server.load_user_config(dir).unwrap_or_else(|err| {
                 log::error!("failed to load config from {dir}: {err}");
+                report_config_failure(&server, &err);
                 false
             }),
             None => false,
@@ -222,6 +224,19 @@ fn build_server(config_file: Option<Utf8PathBuf>) -> Option<Server> {
         Err(err) => log::error!("workspace detection failed: {err}"),
     }
     Some(server)
+}
+
+/// Tell the first client its config did not load (DP-11): one line in the
+/// message area, queued now and carried by the first render. The log holds
+/// the full error; the editor opens on the default keymap rather than not at
+/// all, and says so.
+fn report_config_failure(server: &Server, err: &iota_server::ServerError) {
+    if let Err(queue_err) = server.queue_message(&format!(
+        "init.lua: {} (falling back to the default keymap)",
+        err.brief()
+    )) {
+        log::error!("failed to queue the config-failure message: {queue_err}");
+    }
 }
 
 /// Restore the workspace's session and open the requested file, then run the

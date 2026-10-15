@@ -2545,9 +2545,7 @@ iota.state.define("normal", {
     -- state; the prompt prefix and ex-command vocabulary are this package's.
     -- The ex grammar (ranges, `:s`, `:N`) is the package's parse over the
     -- neutral line entry (runtime/vim/ex.lua, loaded after this chunk).
-    [":"] = { run = function(ctx)
-      iota.commandline.enter(ctx, ":", { parse = iota.vim.ex and iota.vim.ex.parse })
-    end, desc = "Enter the ex command line" },
+    [":"] = { run = "ex", desc = "Enter the ex command line" },
     -- Incremental search (Phase 7, docs/search.org §11): `/`/`?` over the
     -- neutral search state, landing a bare caret at the match start
     -- (`select = false` — the selection-first default is core policy, the
@@ -2571,12 +2569,12 @@ iota.state.define("normal", {
 
 -- Ex-command aliases over existing commands (§9.7). `sp`/`vs` alias the neutral
 -- window commands (G3-7); `close-window`/`focus-next` are reachable by name.
-iota.command.__defs.w = iota.command.__defs.save
-iota.command.__defs.write = iota.command.__defs.save
-iota.command.__defs.e = iota.command.__defs.edit
-iota.command.__defs.q = iota.command.__defs.quit
-iota.command.__defs.sp = iota.command.__defs.split
-iota.command.__defs.vs = iota.command.__defs.vsplit
+iota.command.alias("w", "save")
+iota.command.alias("write", "save")
+iota.command.alias("e", "edit")
+iota.command.alias("q", "quit")
+iota.command.alias("sp", "split")
+iota.command.alias("vs", "vsplit")
 
 -- Visual (char-wise selection) mode: motions *extend* the selection; an operator
 -- applies to the selection (object→verb). This is vim's own selection-first

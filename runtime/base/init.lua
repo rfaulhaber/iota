@@ -170,6 +170,9 @@ iota.keymap.base["<pageup>"] = { run = function(ctx)
   for _ = 1, ctx.view:viewport().height do ctx.view:move("up") end
 end, desc = "Move up a page" }
 iota.keymap.base["C-s"]     = { run = "save" }
+-- Help is reachable with no package loaded (docs/documentation_and_polish.org
+-- DP-9): the key every platform's menus use for it.
+iota.keymap.base["<f1>"]    = { run = "help" }
 -- Completion (docs/completion.org §8): trigger-or-cycle on one key. With a
 -- session open the completion-category layer claims these first; here they
 -- open the menu. Base stays manual — no auto-popup (CP-5).

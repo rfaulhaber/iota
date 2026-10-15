@@ -751,3 +751,155 @@ async fn parity_emacs() {
 async fn parity_cua() {
     run_rows(Package::Cua).await;
 }
+
+/// What a help row leaves behind once its keys have run.
+enum HelpExpect {
+    /// The results page starts with this text.
+    PageStart(&'static str),
+    /// The results page holds each of these fragments.
+    PageHas(&'static [&'static str]),
+    /// The view the keys were fed to rests in this state.
+    State(&'static str),
+}
+
+/// Slice RS-3's table (docs/documentation_and_polish.org §3): the help
+/// surface reached from each package's own keys. `keys` open the command
+/// line (or are the whole row when `line` is `None`); `line` is typed into
+/// it and submitted.
+struct HelpRow {
+    name: &'static str,
+    vim: Option<&'static [&'static str]>,
+    emacs: Option<&'static [&'static str]>,
+    cua: Option<&'static [&'static str]>,
+    line: Option<&'static str>,
+    expect: HelpExpect,
+}
+
+const HELP_ROWS: &[HelpRow] = &[
+    HelpRow {
+        name: "help searches the registries",
+        vim: Some(&[":"]),
+        emacs: Some(&["M-x"]),
+        cua: Some(&["M-x"]),
+        line: Some("help save"),
+        expect: HelpExpect::PageHas(&["save — Save the buffer"]),
+    },
+    HelpRow {
+        name: "describe-command names the source and the base key",
+        vim: Some(&[":"]),
+        emacs: Some(&["M-x"]),
+        cua: Some(&["M-x"]),
+        line: Some("describe-command save"),
+        expect: HelpExpect::PageHas(&["source: base/init.lua", "C-s  (base)"]),
+    },
+    HelpRow {
+        name: "describe-command lists the emacs chord",
+        vim: None,
+        emacs: Some(&["M-x"]),
+        cua: None,
+        line: Some("describe-command save"),
+        expect: HelpExpect::PageHas(&["C-x C-s  (state:insert)"]),
+    },
+    HelpRow {
+        name: "f1 opens the help index",
+        vim: Some(&["<f1>"]),
+        emacs: Some(&["<f1>"]),
+        cua: Some(&["<f1>"]),
+        line: None,
+        expect: HelpExpect::PageStart("iota "),
+    },
+    HelpRow {
+        name: "the command line opens",
+        vim: Some(&[":"]),
+        emacs: Some(&["M-x"]),
+        cua: Some(&["M-x"]),
+        line: None,
+        expect: HelpExpect::State("command-line"),
+    },
+];
+
+/// The state `v` rests in, read from the editor directly.
+fn view_state_of(rt: &LuaRuntime, v: ViewId) -> String {
+    let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+    editor.view(v).unwrap().state().to_owned()
+}
+
+/// The text of the window the last layout focused — the results page a help
+/// command just filled — or `None` when no layout was emitted.
+fn results_text(rt: &LuaRuntime) -> Option<String> {
+    ui_effects(rt)
+        .into_iter()
+        .rev()
+        .find_map(|effect| match effect {
+            UiEffect::Layout { focused, .. } => Some(view_text(rt, focused)),
+            _ => None,
+        })
+}
+
+async fn run_help_rows(package: Package) {
+    for row in HELP_ROWS {
+        let keys = match package {
+            Package::Vim => row.vim,
+            Package::Emacs => row.emacs,
+            Package::Cua => row.cua,
+        };
+        let Some(keys) = keys else { continue };
+        let (rt, mut d, mut r, v) = setup_package(package, None);
+        if package == Package::Vim {
+            set_state(&rt, v, "normal");
+        }
+        for token in keys {
+            key(&mut r, &rt, &mut d, v, token);
+        }
+        if let Some(line) = row.line {
+            r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, line).unwrap();
+            key(&mut r, &rt, &mut d, v, "<cr>");
+        }
+        match row.expect {
+            HelpExpect::State(state) => {
+                assert_eq!(
+                    view_state_of(&rt, v),
+                    state,
+                    "{}: {} state",
+                    row.name,
+                    package.name()
+                );
+            }
+            HelpExpect::PageStart(prefix) => {
+                let page = results_text(&rt);
+                assert!(
+                    page.as_deref().is_some_and(|text| text.starts_with(prefix)),
+                    "{}: {} page: {page:?}",
+                    row.name,
+                    package.name()
+                );
+            }
+            HelpExpect::PageHas(fragments) => {
+                let page = results_text(&rt);
+                for fragment in fragments {
+                    assert!(
+                        page.as_deref().is_some_and(|text| text.contains(fragment)),
+                        "{}: {} page lacks {fragment:?}: {page:?}",
+                        row.name,
+                        package.name()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn help_parity_vim() {
+    run_help_rows(Package::Vim).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn help_parity_emacs() {
+    run_help_rows(Package::Emacs).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn help_parity_cua() {
+    run_help_rows(Package::Cua).await;
+}

@@ -11,6 +11,11 @@
 
 iota.lsp = iota.lsp or {}
 
+iota.hook.declare("diagnostics-updated", {
+  desc = "A language server's published diagnostics were installed on a buffer",
+  payload = { "buffer" },
+})
+
 -- Severity → theme group, read by the engine once per publish (docs/lsp.org
 -- §6). Override entries to restyle; removing one leaves that severity
 -- unpainted (still counted and navigable).
@@ -143,11 +148,7 @@ iota.command.define("lsp-diagnostics", function(ctx)
     lines[#lines + 1] = string.format("%s:%d:%d: %s", path, row.line, row.col,
       headline(row.severity, row.message))
   end
-  local session = iota.project.results_session(ctx)
-  local buf = session.buffer
-  buf:sync()
-  buf:insert(0, table.concat(lines, "\n") .. "\n")
-  session.view:set_selections({ { anchor = 0, head = 0 } })
+  iota.project.results_fill(ctx, lines)
   iota.status(#rows .. (#rows == 1 and " diagnostic" or " diagnostics"))
 end, { desc = "List all diagnostics in the shared results window" })
 
@@ -350,11 +351,7 @@ local function fill_locations(ctx, locations, what)
     lines[#lines + 1] = string.format("%s:%d:%d: %s",
       display_path(ctx, loc.path), loc.line, loc.col, loc.text)
   end
-  local session = iota.project.results_session(ctx)
-  local buf = session.buffer
-  buf:sync()
-  buf:insert(0, table.concat(lines, "\n") .. "\n")
-  session.view:set_selections({ { anchor = 0, head = 0 } })
+  iota.project.results_fill(ctx, lines)
   iota.status(#locations .. " " .. what)
 end
 
@@ -406,11 +403,7 @@ iota.command.define("lsp-hover-doc", function(ctx)
     iota.message("no hover to show")
     return
   end
-  local session = iota.project.results_session(ctx)
-  local buf = session.buffer
-  buf:sync()
-  buf:insert(0, last_hover .. "\n")
-  session.view:set_selections({ { anchor = 0, head = 0 } })
+  iota.project.results_fill(ctx, { last_hover })
 end, { desc = "Show the full text of the last hover" })
 
 iota.command.define("lsp-definition", function(ctx)

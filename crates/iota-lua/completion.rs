@@ -2337,6 +2337,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_command_source_carries_each_description_as_its_detail() {
+        let (runtime, _, view) = setup("");
+        runtime
+            .exec("iota.commandline.enter({ view = view }, ':')")
+            .unwrap();
+        commandline_type(&runtime, "save");
+        runtime
+            .exec("assert(iota.commandline.complete(view))")
+            .unwrap();
+        // The detail is the row's last span, after the label.
+        let data = panel(runtime.lua(), view).unwrap();
+        let row = data
+            .rows
+            .iter()
+            .find(|row| row.first().is_some_and(|(label, _)| label == "save"))
+            .unwrap();
+        assert_eq!(
+            row.last().unwrap().0,
+            " Save the buffer, asking for a path if it has none",
+            "{row:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn commandline_cr_submits_without_a_selection_and_accepts_with_one() {
         let (runtime, _, _view) = setup("");
         runtime

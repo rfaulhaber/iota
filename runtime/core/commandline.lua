@@ -398,6 +398,14 @@ function iota.commandline.enter(ctx, prefix, opts)
   echo(sessions[id])
 end
 
+-- The neutral way in, by name (docs/documentation_and_polish.org DP-9): what
+-- a package with no command line of its own binds its `M-x` to, and one of
+-- the commands `help` looks up to say how the command line is reached. The
+-- prompt is emacs's; the parse is the whitespace split above.
+iota.command.define("command-line", function(ctx)
+  iota.commandline.enter(ctx, "M-x ")
+end, { desc = "Run a command by name" })
+
 -- Begin reading a command's missing parameters (docs/commands.org §4–§5),
 -- reached only through a front door: `invocation` is `{ command, params,
 -- pending, values, given }`, the pending entries `{ index, param,

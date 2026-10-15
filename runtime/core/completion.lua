@@ -11,6 +11,11 @@
 iota.completion = iota.completion or {}
 iota.completion.__sources = {}
 
+iota.hook.declare("completion-accepted", {
+  desc = "A completion was accepted; replaced is the text deleted behind each caret",
+  payload = { "view", "replaced", "text" },
+})
+
 -- The CP-5 settings. All buffer-scopable through the ordinary hierarchy;
 -- the geometry pair is snapshotted per session at open, `path_hidden` is
 -- consumed by the CS-4 path source.
@@ -825,8 +830,10 @@ iota.completion.register({
 -- ── The command source ───────────────────────────────────────────────
 
 -- `iota.command` registry names, commandline site only, first token only —
--- the site-two proof (docs/completion.org §6). Synchronous and tiny; the
--- engine's rank chain (label fallback) orders equal matches alphabetically.
+-- the site-two proof (docs/completion.org §6). Each candidate carries the
+-- command's description as its detail column, which makes the panel the
+-- command palette (docs/documentation_and_polish.org DP-8). Synchronous and
+-- tiny; sorted so equal matches keep a stable order.
 iota.completion.register({
   name = "command",
   priority = 5,
@@ -836,8 +843,8 @@ iota.completion.register({
     local before = ctx.text:sub(1, #ctx.text - #ctx.prefix)
     if not before:match("^%s*$") then return nil end
     local out = {}
-    for name in pairs(iota.command.__defs) do
-      out[#out + 1] = name
+    for _, name in ipairs(iota.command.definitions()) do
+      out[#out + 1] = { label = name, detail = iota.command.describe(name).desc }
     end
     return out
   end,

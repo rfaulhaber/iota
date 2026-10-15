@@ -938,7 +938,7 @@ Phase 12 heading DONE; the timeline row.
 - A release tag pushed with a dirty CHANGELOG =[Unreleased]= heading:
   =release.yml= fails fast on a heading check before building.
 
-* 9. Slice plan [2/13]
+* 9. Slice plan [3/13]
 ** DONE RS-1 — the panel seam and the LSP migrations
 CLOSED: [2026-10-12 Mon]
 DP-12..DP-14: =panel.rs=, =runtime/core/panel.lua=, the merged epoch
@@ -971,7 +971,8 @@ CLOSED: [2026-10-12 Mon]
 landed 2026-10-12 (its §12). MXS-2 pulled DP-6's emacs =cmd()=
 registration forward; RS-3 inherits it.
 
-** TODO RS-3 — help
+** DONE RS-3 — help
+CLOSED: [2026-10-15 Thu]
 DP-1..DP-4, DP-6, DP-8..DP-11: =help.lua=, the hook registry and the
 twelve declarations, mode =desc=, command =source= and =alias=,
 =describe-command=/=describe-mode=/=list-modes=/=list-hooks=/
@@ -1302,6 +1303,82 @@ runs), the seven existing timeout tests re-pointed at a test-only
 =next_timeout_deadline= (the merged =next_deadline= is now the hint's
 at the defaults). Workspace green, clippy clean, the wire pins
 untouched.
+
+*RS-3 (2026-10-15).* =runtime/core/help.lua= (loaded after
+introspect.lua): =help= / =apropos= (an alias — the first use of
+=iota.command.alias= in core), =describe-command=, =describe-mode=,
+=list-modes=, =list-hooks=, =list-bindings=, all through
+=iota.project.results_fill=, with =<cr>= routed by a line → ={ kind,
+name | tokens }= map the fill closes over (kinds command, setting,
+keys, mode, hook; a key row opens =describe-key=, a hook row echoes its
+handlers and payload). The index dedupes a sequence bound in two maps
+(=<f1>= in a package's state and in base) and looks the command line up
+under three names — the neutral =command-line= (new, in
+commandline.lua: =iota.commandline.enter(ctx, "M-x ")=, what cua's
+=M-x= binds), emacs's =execute-extended-command= and vim's =ex= — so
+vim's =:= is now bound by name to an =ex= command defined in ex.lua
+rather than to a closure. =describe-command= prints the closure footer
+only when a package is loaded (=iota.__packages=, the loaders' record,
+is also how the index names the active package).
+
+Registries as built: =iota.command.define= stamps =source= from
+=iota.__loading=, which =load_runtime_file= (keymap.rs; also the
+dispatcher's own command.lua load) sets to =core/<file>.lua= /
+=base/init.lua=, =load_package= to the package name for every chunk of
+a package, and the server's =run_config_chunk= to the config path;
+chunks are named too (==core/x.lua=, =@<path>=), so load errors name
+their file. =describe(name)= returns ={ desc?, params?, source?, alias?
+}= for any registered name — ={}= for one placed in =__defs= directly
+— and nil only for an unknown one; the KS-3 redefinition test's =nil=
+pin moved to =desc == nil=. =iota.command.alias= shares the target's
+callable (a front door keeps reading the target's parameters) and
+records ={ alias, source }=; vim's six ex aliases, =:h=, emacs's
+=query-replace= and =switch-to-buffer= go through it. The hook
+registry: =declare= / =events= / =undeclared=; *thirteen* events are
+declared, not twelve (DP-2's list has thirteen) — the lifecycle trio
+=buffer-open= / =buffer-save= / =before-quit= by hook.lua itself, since
+each is fired from several modules, the rest by their owners (mode,
+settings, completion, window, recovery ×2, lsp, session). The
+undeclared check is *not* order-sensitive: =add= checks only after
+=iota.hook.__finish_bootstrap()=, which keymap.rs calls once the last
+core chunk has run and which sweeps everything the core subscribed to
+(commandline.lua and search.lua subscribe to =view-closed= before
+window.lua declares it; session.lua to =journal-tick= before
+recovery.lua) — a test pins that the sweep finds nothing. =iota.log(
+level, text)= (ui.rs) is what "logs" means from Lua; =iota.version=
+(runtime.rs) is the crate version; =iota.settings.literal= renders a
+table value on one line (=iota.serialize= is multi-line) for
+=list-settings= and =describe-setting=, which also gained the doc and
+scope.
+
+DP-11 as built: the router echoes =when raised at <tokens>: <message>=
+from =feed_key='s walk-error branch (then drops the pending entry and
+returns the error, which the server logs in full);
+=iota.keymap.continuations= echoes once per call for the first raising
+row in token order (so =list-bindings= may echo once per prefix level
+that raises, not once per page); =hook.run= echoes =hook handler '<id>'
+failed in '<event>': …= and logs it. The =init.lua= notice is queued by
+the binary — =report_config_failure= in main.rs, through
+=Server::queue_message= / =ServerError::brief= (the first line of the
+Lua error without mlua's kind prefix) — and reaches the first client
+with the first input segment's effects, which in the binary is the
+=session-restore= command sent right after connecting, i.e. the first
+render; Lua may shorten a long =@path= chunk name with a leading
+=...=. Pre-existing texts changed: the hook error message (no test
+pinned it); the cua hint reads =… · C-q quit · F1 help=.
+
+Smoke (debug client, fresh =IOTA_CONFIG=, cua): =:cmd help= shows
+=iota 0.1.0= / =package: cua= / =command line: M-x= / =help: <f1>= /
+=86 commands · 14 settings · 42 bindings here · 7 modes · 13 hooks=;
+=:cmd help save= 11 matches in three groups; =:cmd describe-command
+save= shows =source: base/init.lua= and =C-s  (base)= with the closure
+footer; =:cmd list-hooks= the thirteen rows with payloads and handler
+counts; =:cmd list-modes= marks =search-results= active in the results
+window (where the lockstep client's focus sits after the first fill).
+The debug client has no =<f1>= token; the key itself is pinned by the
+parity rows under all three packages.
+
+Tests: twenty-two in =keymap.rs= (sources per chunk kind and a chunk-named load error; an alias describing, listing and running as its target; =bindings_for= across a state, a mode and base in that order; the undeclared-event note once and cleared by a declaration, the bootstrap sweep finding nothing; the index; apropos by name, by description, by key, grouped, and the no-match message; =describe-command= keys with origins under emacs and the unknown name; =<cr>= on a command row then on a key row; =list-bindings= by origin; =list-hooks= with every declared event and no undeclared row; =describe-mode= / =list-modes= on a rust file and on a scratch; =describe-setting= scope and doc and a table literal in =list-settings=; a raising =when= echoed once at dispatch with nothing left pending and once per enumeration call; a failing hook handler named; =M-x scroll-up-command= under emacs — which found the emacs page motions raising since KS-6, fixed beside this slice; cua =<f1>= and =M-x=; vim =:help= and =:h=; emacs =C-h ?= / =b= / =m= and =<f1>=), =HELP_ROWS= in =parity.rs= (=help save= and =describe-command save= under vim, emacs and cua, the emacs chord row, =<f1>= under all three, the command line under all three), the command source's =detail= in =completion.rs=, and two in the server's =lib.rs= (a failing init.lua echoed on the first render with the editor open on cua; a config-defined command's =source= is the config path). Workspace green, clippy clean, the wire pins untouched.
 
 *RS-11 (running).* 2026-10-15: the GUI's monospace resolution
 (=crates/iota-gui/gfx.rs= =load_font_system=) — fontconfig's

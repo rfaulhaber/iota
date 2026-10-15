@@ -325,9 +325,15 @@ iota.state.define("insert", {
       desc = "Find text incrementally" },
     ["<f3>"] = { run = "search-next" },
     ["S-<f3>"] = { run = "search-prev" },
+    -- Help and the command line (docs/documentation_and_polish.org DP-9):
+    -- F1 is the help key of every platform's menus, and M-x — free here,
+    -- the modifier being Ctrl — is the chord people try when nothing else
+    -- works. The neutral whitespace parse serves the line.
+    ["<f1>"] = { run = "help" },
+    ["M-x"] = { run = "command-line" },
   },
 })
 
 -- One-time discoverability hint (G2-6): the nano-style key legend until a real
 -- help surface exists. Runs once when the package loads (require caches it).
-iota.status("C-s save · C-o open · C-f find · C-q quit")
+iota.status("C-s save · C-o open · C-f find · C-q quit · F1 help")

@@ -127,6 +127,10 @@ impl LuaRuntime {
         // implicit workspace). Handle methods live in `workspace.rs`.
         crate::workspace::install_into(lua, &iota)?;
 
+        // The crate version is the editor's: every crate takes the
+        // workspace's. The help index prints it (DP-3).
+        iota.set("version", env!("CARGO_PKG_VERSION"))?;
+
         lua.globals().set("iota", iota)?;
 
         Ok(())

@@ -117,6 +117,19 @@ function iota.project.results_session(ctx, opts)
   return begin_session(ctx, opts)
 end
 
+-- Fill this client's results window with `lines` (docs/documentation_and_
+-- polish.org DP-10): the session above with `opts` (its `on_select` row
+-- handler), the text replaced, the caret at the top. Every browser and
+-- help page fills through here. Returns the session.
+function iota.project.results_fill(ctx, lines, opts)
+  local session = begin_session(ctx, opts)
+  local buf = session.buffer
+  buf:sync()
+  buf:insert(0, table.concat(lines, "\n") .. "\n")
+  session.view:set_selections({ { anchor = 0, head = 0 } })
+  return session
+end
+
 -- The text of the line under the primary caret — what a row handler acts on.
 local function current_line(ctx)
   local cursors = ctx.view:cursors()

@@ -146,6 +146,12 @@ function iota.vim.ex.parse(line)
   return name, args
 end
 
+-- The way in, as a command (docs/documentation_and_polish.org DP-9): the
+-- `:` key binds it by name, so help can say which key opens the ex line.
+iota.command.define("ex", function(ctx)
+  iota.commandline.enter(ctx, ":", { parse = iota.vim.ex.parse })
+end, { desc = "Enter the ex command line" })
+
 -- ── Substitute ───────────────────────────────────────────────────────────────
 
 -- Split `/pat/rep/flags` on its (unescaped) delimiter — any non-alphanumeric,
@@ -369,3 +375,5 @@ iota.command.define("bdelete", function(ctx) iota.command.run(ctx, "kill-buffer"
 iota.command.define("ls", function(ctx) iota.command.run(ctx, "list-buffers", {}) end, { desc = "List the open buffers" })
 iota.command.define("buffers", function(ctx) iota.command.run(ctx, "list-buffers", {}) end, { desc = "List the open buffers" })
 iota.command.define("nohlsearch", function(ctx) iota.command.run(ctx, "search-clear", {}) end, { desc = "Clear the search highlight" })
+-- `:h` for `:help`; `:help` itself is the core command, argument and all.
+iota.command.alias("h", "help")

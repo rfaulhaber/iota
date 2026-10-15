@@ -16,6 +16,11 @@ iota.settings.__global = iota.settings.__global or {}   -- name → value
 iota.settings.__workspace = iota.settings.__workspace or {}  -- workspace id → { name → value }
 iota.settings.__buffer = iota.settings.__buffer or {}   -- buffer id → { name → value }
 
+iota.hook.declare("setting-changed", {
+  desc = "A setting was set at a scope",
+  payload = { "name", "value", "scope", "buffer", "workspace" },
+})
+
 -- The workspace an `opts` table names: `opts.workspace` (a handle), else the
 -- buffer's, else the default — so a call that never mentions a workspace
 -- keeps the meaning it had when there was only one.
@@ -170,6 +175,16 @@ function iota.settings.describe(name)
   return iota.settings.__defs[name]
 end
 
+-- A value as one line of Lua for a browser row or a status line: scalars
+-- as they print, a table as its literal through `iota.serialize` with the
+-- chunk wrapper and the line breaks folded — a display, never re-read, so
+-- a newline inside a string folding to `\ ` is accepted.
+function iota.settings.literal(value)
+  if type(value) ~= "table" then return tostring(value) end
+  local text = iota.serialize(value):gsub("^return ", ""):gsub("\n%s*", " "):gsub("%s+$", "")
+  return text
+end
+
 function iota.settings.definitions()
   local names = {}
   for n in pairs(iota.settings.__defs) do names[#names + 1] = n end
@@ -267,8 +282,10 @@ end, {
 iota.command.define("describe-setting", function(ctx, name)
   local def = iota.settings.__defs[name]
   local value = iota.settings.get(name, { buffer = ctx.buffer })
-  iota.status(string.format("%s = %s (type %s, default %s)",
-    name, tostring(value), tostring(def.type), tostring(def.default)))
+  local line = string.format("%s = %s (type %s, default %s, scope %s)",
+    name, iota.settings.literal(value), tostring(def.type), iota.settings.literal(def.default), def.scope)
+  if def.doc then line = line .. " — " .. def.doc end
+  iota.status(line)
 end, {
   desc = "Show a setting's value and definition",
   params = { { "name", type = "setting", prompt = "Describe setting: " } },

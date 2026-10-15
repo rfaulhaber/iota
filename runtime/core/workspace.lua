@@ -133,17 +133,13 @@ iota.command.define("workspace-list", function(ctx)
       ws == ctx.workspace and "*" or " ", ws:name(), #ws:buffers())
     lines[#lines] = lines[#lines] .. "  " .. (ws:root() or "")
   end
-  local session = iota.project.results_session(ctx, { on_select = function(sctx, s, line)
+  iota.project.results_fill(ctx, lines, { on_select = function(sctx, s, line)
     local index = tonumber(line:match("^%s*(%d+)"))
     local ws = index and iota.workspace.list()[index]
     if not ws then iota.message("no workspace on this line"); return end
     if s.origin_view then iota.window.focus_view(sctx, s.origin_view:id()) end
     iota.buffer.show(sctx, landing_buffer(ws))
   end })
-  local buf = session.buffer
-  buf:sync()
-  buf:insert(0, table.concat(lines, "\n") .. "\n")
-  session.view:set_selections({ { anchor = 0, head = 0 } })
   iota.status(#lines .. (#lines == 1 and " workspace" or " workspaces"))
 end, { desc = "List the workspaces; <cr> switches to one" })
 

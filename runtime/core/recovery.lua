@@ -17,6 +17,15 @@
 -- the commands that list and delete them. Recovery is offered, never forced:
 -- declining keeps the journal.
 
+iota.hook.declare("file-changed", {
+  desc = "A buffer's file no longer matches what the buffer read or wrote; kind is modified or removed",
+  payload = { "buffer", "path", "kind" },
+})
+iota.hook.declare("journal-tick", {
+  desc = "The crash-recovery journal's timer fired",
+  payload = {},
+})
+
 iota.settings.define{
   name = "file.autoread",
   type = "boolean",
@@ -487,15 +496,11 @@ iota.command.define("recover-list", function(ctx)
   end
   local lines = {}
   for i, row in ipairs(rows) do lines[i] = row_line(i, row) end
-  local session = iota.project.results_session(ctx, { on_select = function(sctx, s, line)
+  iota.project.results_fill(ctx, lines, { on_select = function(sctx, s, line)
     local row = rows[tonumber(line:match("^%s*(%d+)")) or 0]
     if not row then iota.message("no journal on this line"); return end
     recover_row(sctx, s, row)
   end })
-  local buf = session.buffer
-  buf:sync()
-  buf:insert(0, table.concat(lines, "\n") .. "\n")
-  session.view:set_selections({ { anchor = 0, head = 0 } })
   iota.status(#lines .. (#lines == 1 and " journal" or " journals"))
 end, { desc = "List the journals of unsaved changes left by earlier sessions; <cr> recovers one" })
 

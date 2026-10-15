@@ -21,6 +21,11 @@
 
 iota.window = iota.window or {}  -- `__emit` is installed in Rust (ui::install)
 
+iota.hook.declare("view-closed", {
+  desc = "A view was closed; snapshot (its path and cursors) is present when its last position is known",
+  payload = { "view", "snapshot" },
+})
+
 -- client id -> { root = <node>, focus = <leaf> }
 local trees = {}
 
@@ -1082,7 +1087,7 @@ iota.command.define("list-buffers", function(ctx)
   for _, e in ipairs(iota.buffer.list()) do
     lines[#lines + 1] = string.format("%3d %s %s", e.index, e.modified and "+" or " ", e.name)
   end
-  local session = iota.project.results_session(ctx, { on_select = function(sctx, s, line)
+  iota.project.results_fill(ctx, lines, { on_select = function(sctx, s, line)
     local index = tonumber(line:match("^%s*(%d+)"))
     local buf = index and iota.buffer.list()[index] and iota.buffer.list()[index].buffer
     if not buf then iota.message("no buffer on this line"); return end
@@ -1092,10 +1097,6 @@ iota.command.define("list-buffers", function(ctx)
       iota.buffer.show(sctx, buf)
     end
   end })
-  local buf = session.buffer
-  buf:sync()
-  buf:insert(0, table.concat(lines, "\n") .. "\n")
-  session.view:set_selections({ { anchor = 0, head = 0 } })
   iota.status(#lines .. (#lines == 1 and " buffer" or " buffers"))
 end, { desc = "List the open buffers; <cr> shows one" })
 

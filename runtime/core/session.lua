@@ -12,6 +12,11 @@
 
 iota.session = iota.session or {}
 
+iota.hook.declare("client-detach", {
+  desc = "A client disconnected from the server",
+  payload = { "client" },
+})
+
 iota.settings.define{
   name = "session.restore",
   type = "string",

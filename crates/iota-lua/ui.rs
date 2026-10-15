@@ -150,6 +150,25 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, ()| push(lua, UiEffect::CancelPending))?,
     )?;
 
+    // `iota.log(level, text)`: the structured log, from Lua — what a
+    // registry's "logs once and proceeds" means (DP-2), and where the full
+    // text of an error the echo abbreviates goes (DP-11). `level` is error,
+    // warn, info, debug or trace; anything else logs at info.
+    iota.set(
+        "log",
+        lua.create_function(|_, (level, text): (String, String)| {
+            let level = match level.as_str() {
+                "error" => log::Level::Error,
+                "warn" => log::Level::Warn,
+                "debug" => log::Level::Debug,
+                "trace" => log::Level::Trace,
+                _ => log::Level::Info,
+            };
+            log::log!(target: "iota_lua::lua", level, "{text}");
+            Ok(())
+        })?,
+    )?;
+
     // `iota.cursor_style(view, shape[, blink])` (P4-25). `view` is a view handle
     // (the `ctx.view` a command / state hook receives); `blink` defaults false.
     iota.set(
@@ -235,6 +254,27 @@ pub(crate) fn push(lua: &Lua, effect: UiEffect) -> mlua::Result<()> {
         .ok_or_else(|| mlua::Error::external("ui effects queue not initialized"))?;
     effects.push(effect);
     Ok(())
+}
+
+/// Queue a message for the acting client's message area — `iota.message`
+/// for Rust-side callers: the router's echo of a raising `when` predicate and
+/// the binary's notice of a config that failed to load (DP-11).
+pub fn message(lua: &Lua, text: impl Into<String>) -> mlua::Result<()> {
+    push(lua, UiEffect::Message(text.into()))
+}
+
+/// The one line of a Lua error worth echoing: its first line, without the
+/// `runtime error: ` / `syntax error: ` kind prefix mlua prepends, so what is
+/// left is the chunk name, the line and the message. The traceback that may
+/// follow belongs in the log, not the echo (DP-11).
+pub fn brief_error(err: &mlua::Error) -> String {
+    let text = err.to_string();
+    let first = text.lines().next().unwrap_or("").trim();
+    first
+        .strip_prefix("runtime error: ")
+        .or_else(|| first.strip_prefix("syntax error: "))
+        .unwrap_or(first)
+        .to_owned()
 }
 
 #[cfg(test)]
