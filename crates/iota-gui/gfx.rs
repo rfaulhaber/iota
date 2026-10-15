@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use glyphon::cosmic_text::fontdb;
 use winit::window::Window;
 
 use crate::GuiError;
@@ -49,6 +50,133 @@ pub(crate) fn base_attrs(family: Option<&str>) -> glyphon::Attrs<'_> {
         None => glyphon::Family::Monospace,
     };
     glyphon::Attrs::new().family(family)
+}
+
+/// The font system over the installed fonts, with the generic monospace
+/// family pointed at one that is actually present.
+///
+/// Built over our own database rather than through `glyphon::FontSystem::new`:
+/// that constructor replaces the monospace default fontdb took from the
+/// system's fontconfig alias with a hard-coded "Noto Sans Mono", and when that
+/// family is absent cosmic-text's monospace fallback ranks faces by weight
+/// and codepoint coverage alone — never by style — so a family's italic face
+/// can win for upright text purely by load order.
+pub(crate) fn load_font_system() -> glyphon::FontSystem {
+    let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_owned());
+    let mut db = fontdb::Database::new();
+    db.load_system_fonts();
+    resolve_monospace(&mut db);
+    glyphon::FontSystem::new_with_locale_and_db(locale, db)
+}
+
+/// Point the generic monospace family at an installed one: fontconfig's
+/// choice where fontconfig exists, else the family the database already
+/// names (fontdb's platform default) when any of its faces are present,
+/// otherwise the first family by name with an upright, normal-weight
+/// monospaced face.
+fn resolve_monospace(db: &mut fontdb::Database) {
+    if let Some(name) = fontconfig::monospace(|name| has_family(db, name)) {
+        log::info!("font: monospace family {name:?} (fontconfig)");
+        db.set_monospace_family(name);
+        return;
+    }
+    let preferred = db.family_name(&fontdb::Family::Monospace).to_owned();
+    if has_family(db, &preferred) {
+        log::info!("font: monospace family {preferred:?}");
+        return;
+    }
+    let fallback = db
+        .faces()
+        .filter(|face| upright_monospace(face))
+        .filter_map(|face| face.families.first().map(|(name, _)| name.clone()))
+        .min();
+    match fallback {
+        Some(name) => {
+            log::warn!("font: monospace family {preferred:?} is not installed; using {name:?}");
+            db.set_monospace_family(name);
+        }
+        None => log::warn!(
+            "font: monospace family {preferred:?} is not installed and no upright monospaced face was found"
+        ),
+    }
+}
+
+/// Whether any installed face belongs to `name`, under any of its names.
+fn has_family(db: &fontdb::Database, name: &str) -> bool {
+    db.faces()
+        .any(|face| face.families.iter().any(|(n, _)| n == name))
+}
+
+/// fontconfig's `monospace` aliases, read from the same files fontdb reads
+/// but resolved the way fontconfig resolves them: every alias contributes in
+/// configuration order, `<prefer>` families ahead of `<accept>` ahead of
+/// `<default>`, and the first installed one wins. fontdb keeps only the last
+/// alias, which on a stock installation is fontconfig's own unifont
+/// catch-all rather than the user's or distribution's choice. `<match>`
+/// edits of the family are not modelled.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+mod fontconfig {
+    use camino::Utf8PathBuf;
+    use fontconfig_parser::{Alias, FontConfig};
+
+    pub(super) fn monospace(installed: impl Fn(&str) -> bool) -> Option<String> {
+        let mut config = FontConfig::default();
+        match std::env::var("FONTCONFIG_FILE") {
+            Ok(file) => {
+                let _ = config.merge_config(file.as_str());
+            }
+            Err(_) => {
+                let user = std::env::var("XDG_CONFIG_HOME")
+                    .map(Utf8PathBuf::from)
+                    .or_else(|_| {
+                        std::env::var("HOME").map(|home| Utf8PathBuf::from(home).join(".config"))
+                    })
+                    .ok()
+                    .map(|dir| dir.join("fontconfig/fonts.conf"));
+                let user_read = user.is_some_and(|path| config.merge_config(path.as_str()).is_ok());
+                if !user_read {
+                    let _ = config.merge_config("/etc/fonts/local.conf");
+                }
+                let _ = config.merge_config("/etc/fonts/fonts.conf");
+            }
+        }
+        first_installed(&config.aliases, installed)
+    }
+
+    pub(super) fn first_installed(
+        aliases: &[Alias],
+        installed: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        let monospace = || {
+            aliases
+                .iter()
+                .filter(|alias| alias.alias.eq_ignore_ascii_case("monospace"))
+        };
+        monospace()
+            .flat_map(|alias| &alias.prefer)
+            .chain(monospace().flat_map(|alias| &alias.accept))
+            .chain(monospace().flat_map(|alias| &alias.default))
+            .find(|name| installed(name))
+            .cloned()
+    }
+}
+
+/// No fontconfig on this platform: fontdb's own default stands.
+#[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "android"))))]
+mod fontconfig {
+    pub(super) fn monospace(_installed: impl Fn(&str) -> bool) -> Option<String> {
+        None
+    }
+}
+
+/// An upright, normal-weight monospaced face — excluding emoji fonts, which
+/// report themselves monospaced yet cover no text (cosmic-text's own
+/// heuristic).
+fn upright_monospace(face: &fontdb::FaceInfo) -> bool {
+    face.monospaced
+        && face.style == fontdb::Style::Normal
+        && face.weight == fontdb::Weight::NORMAL
+        && !face.post_script_name.contains("Emoji")
 }
 
 /// The GPU + text stack for one window.
@@ -112,7 +240,7 @@ impl Gfx {
             window.scale_factor(),
         );
 
-        let mut font_system = glyphon::FontSystem::new();
+        let mut font_system = load_font_system();
         let swash_cache = glyphon::SwashCache::new();
         let cache = glyphon::Cache::new(&device);
         let viewport = glyphon::Viewport::new(&device, &cache);
@@ -185,8 +313,6 @@ fn probe_metrics(
     family: Option<&str>,
     font_size: f32,
 ) -> Result<CellMetrics, GuiError> {
-    use glyphon::cosmic_text::fontdb;
-
     let query_family = match family {
         Some(name) => fontdb::Family::Name(name),
         None => fontdb::Family::Monospace,
@@ -385,5 +511,157 @@ impl QuadPipeline {
             0,
             bytemuck::cast_slice(&[width, height, 0.0, 0.0]),
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn has_upright_monospace(db: &fontdb::Database) -> bool {
+        db.faces().any(upright_monospace)
+    }
+
+    /// The generic monospace family names installed faces whenever the host
+    /// has any upright monospaced face at all.
+    #[test]
+    fn monospace_default_names_an_installed_family() {
+        let font_system = load_font_system();
+        let db = font_system.db();
+        if !has_upright_monospace(db) {
+            return;
+        }
+        let name = db.family_name(&fontdb::Family::Monospace).to_owned();
+        assert!(
+            db.faces()
+                .any(|face| face.families.iter().any(|(n, _)| *n == name)),
+            "monospace family {name:?} has no installed face"
+        );
+    }
+
+    /// Upright text shapes with upright faces.
+    #[test]
+    fn system_monospace_shapes_upright() {
+        let mut font_system = load_font_system();
+        if !has_upright_monospace(font_system.db()) {
+            return;
+        }
+        let mut buffer = glyphon::Buffer::new(&mut font_system, glyphon::Metrics::new(16.0, 20.0));
+        buffer.set_size(None, Some(20.0));
+        buffer.set_text(
+            "hello world",
+            &base_attrs(None),
+            glyphon::Shaping::Advanced,
+            None,
+        );
+        buffer.shape_until_scroll(&mut font_system, false);
+        let faces: Vec<(String, fontdb::Style)> = buffer
+            .layout_runs()
+            .flat_map(|run| run.glyphs.iter())
+            .map(|glyph| {
+                let face = font_system.db().face(glyph.font_id).unwrap();
+                (face.post_script_name.clone(), face.style)
+            })
+            .collect();
+        assert!(!faces.is_empty(), "nothing shaped");
+        assert!(
+            faces
+                .iter()
+                .all(|(_, style)| *style == fontdb::Style::Normal),
+            "upright text shaped with non-upright faces: {faces:?}"
+        );
+    }
+
+    /// A preferred family that is not installed falls back to a family with
+    /// an upright monospaced face.
+    #[test]
+    fn missing_monospace_default_falls_back_to_an_upright_family() {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        if !has_upright_monospace(&db) {
+            return;
+        }
+        db.set_monospace_family("Iota No Such Family");
+        resolve_monospace(&mut db);
+        let name = db.family_name(&fontdb::Family::Monospace).to_owned();
+        assert!(
+            db.faces().any(
+                |face| upright_monospace(face) && face.families.iter().any(|(n, _)| *n == name)
+            ),
+            "resolved monospace family {name:?} has no upright face"
+        );
+    }
+
+    /// The alias walk mirrors fontconfig's list construction.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    mod fontconfig_order {
+        use fontconfig_parser::Alias;
+
+        use super::super::fontconfig::first_installed;
+
+        fn alias(name: &str, prefer: &[&str], accept: &[&str], default: &[&str]) -> Alias {
+            let owned = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect();
+            Alias {
+                alias: name.to_owned(),
+                prefer: owned(prefer),
+                accept: owned(accept),
+                default: owned(default),
+            }
+        }
+
+        fn installed(name: &str) -> bool {
+            matches!(name, "Hack" | "Free")
+        }
+
+        #[test]
+        fn earlier_alias_wins_and_missing_families_are_skipped() {
+            let aliases = [
+                alias("monospace", &["Missing", "Hack"], &[], &[]),
+                alias("monospace", &["Free"], &[], &[]),
+            ];
+            assert_eq!(
+                first_installed(&aliases, installed).as_deref(),
+                Some("Hack")
+            );
+        }
+
+        #[test]
+        fn prefer_outranks_accept_outranks_default_across_aliases() {
+            let aliases = [
+                alias("monospace", &[], &["Free"], &[]),
+                alias("monospace", &["Hack"], &[], &[]),
+            ];
+            assert_eq!(
+                first_installed(&aliases, installed).as_deref(),
+                Some("Hack")
+            );
+            let aliases = [
+                alias("monospace", &[], &[], &["Free"]),
+                alias("monospace", &[], &["Hack"], &[]),
+            ];
+            assert_eq!(
+                first_installed(&aliases, installed).as_deref(),
+                Some("Hack")
+            );
+        }
+
+        #[test]
+        fn other_generic_families_are_ignored() {
+            let aliases = [
+                alias("sans-serif", &["Hack"], &[], &[]),
+                alias("Monospace", &["Free"], &[], &[]),
+            ];
+            assert_eq!(
+                first_installed(&aliases, installed).as_deref(),
+                Some("Free")
+            );
+        }
+
+        #[test]
+        fn nothing_installed_is_none() {
+            let aliases = [alias("monospace", &["Missing"], &["Gone"], &["Absent"])];
+            assert_eq!(first_installed(&aliases, installed), None);
+        }
     }
 }

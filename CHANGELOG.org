@@ -351,6 +351,19 @@ lands.
 - Both bumps done under the beta interoperability waiver and re-pinned
   in the golden-message corpus; neither is a Lua-surface break.
 
+** Fixed (2026-10-15 GUI monospace font)
+- The GUI resolves the generic monospace family the way fontconfig
+  does — every =monospace= alias in configuration order, =<prefer>=
+  ahead of =<accept>= ahead of =<default>=, the first installed family
+  winning — so =fc-match monospace= and the editor agree. Before,
+  glyphon's font system replaced the system alias with a hard-coded
+  "Noto Sans Mono", and when that family was absent cosmic-text's
+  fallback ranked faces by weight and coverage alone, so a family's
+  italic face could win for upright text purely by load order. On a
+  host with no fontconfig, or none of its choices installed, the
+  first family with an upright, normal-weight monospaced face is
+  chosen and logged under =font:=.
+
 ** Fixed (2026-10-12 Phase 11 closing)
 - vim's =:= line reaches every command by name, hyphens included:
   =:set-option=, =:workspace-open=, =:lsp-rename=, =:recover-list=. The

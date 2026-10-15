@@ -1302,3 +1302,14 @@ runs), the seven existing timeout tests re-pointed at a test-only
 =next_timeout_deadline= (the merged =next_deadline= is now the hint's
 at the defaults). Workspace green, clippy clean, the wire pins
 untouched.
+
+*RS-11 (running).* 2026-10-15: the GUI's monospace resolution
+(=crates/iota-gui/gfx.rs= =load_font_system=) — fontconfig's
+=monospace= aliases walked in configuration order with =prefer= over
+=accept= over =default= and the first installed family winning, else
+fontdb's platform default when installed, else the first family with
+an upright normal-weight monospaced face; the family is logged under
+=font:= and =fc-match monospace= is the oracle. Smoke on a private
+Xvfb: the log names the fc-match family. The font tests return early
+on a host with no upright monospaced face, so a font-less CI runner
+passes them vacuously.

@@ -19,7 +19,12 @@ arboard.workspace = true
 winit.workspace = true
 wgpu.workspace = true
 glyphon.workspace = true
+sys-locale.workspace = true
 pollster.workspace = true
 bytemuck.workspace = true
 log.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))'.dependencies]
+camino.workspace = true
+fontconfig-parser.workspace = true
