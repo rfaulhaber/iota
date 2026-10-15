@@ -258,10 +258,13 @@ local function page(view, down)
   end
 end
 
+-- `m` is the motion closure, or — under `opts.factory` — a function of
+-- `ctx` that builds it per invocation: the page motions need the view's
+-- height, which no motion signature carries.
 local function motion(name, m, opts)
   return cmd(name, function(ctx)
     local n = arg(ctx, 1)
-    local fn = type(m) == "function" and m or m(ctx)
+    local fn = (opts and opts.factory) and m(ctx) or m
     local counted = function(buf, head, _count) return fn(buf, head, n) end
     if active[ctx.view:id()] then
       iota.op.extend(ctx, counted)
@@ -646,8 +649,8 @@ local keymaps = {
   ["M->"]       = motion("end-of-buffer", buffer_end, { desc = "Move to the end of the buffer" }),
   ["M-{"]       = motion("backward-paragraph", paragraph_backward, { desc = "Move back a paragraph" }),
   ["M-}"]       = motion("forward-paragraph", paragraph_forward, { desc = "Move forward a paragraph" }),
-  ["C-v"]       = motion("scroll-up-command", function(ctx) return page(ctx.view, true) end, { desc = "Move down a page" }),
-  ["M-v"]       = motion("scroll-down-command", function(ctx) return page(ctx.view, false) end, { desc = "Move up a page" }),
+  ["C-v"]       = motion("scroll-up-command", function(ctx) return page(ctx.view, true) end, { factory = true, desc = "Move down a page" }),
+  ["M-v"]       = motion("scroll-down-command", function(ctx) return page(ctx.view, false) end, { factory = true, desc = "Move up a page" }),
   ["<left>"]    = motion("left-char", char_left, { desc = "Move left a character" }),
   ["<right>"]   = motion("right-char", char_right, { desc = "Move right a character" }),
   ["<up>"]      = motion("previous-line", vertical(false)),

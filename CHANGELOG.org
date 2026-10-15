@@ -351,6 +351,13 @@ lands.
 - Both bumps done under the beta interoperability waiver and re-pinned
   in the golden-message corpus; neither is a Lua-surface break.
 
+** Fixed (2026-10-15 emacs page motions)
+- emacs =C-v= / =M-v= (=scroll-up-command= / =scroll-down-command=)
+  raised instead of moving a page — since the package landed, the
+  wrapper that builds a page motion from the view's height could not
+  tell the builder from an ordinary motion and handed the builder to
+  the engine as an offset. Found by RS-3's =M-x scroll-up-command= test.
+
 ** Fixed (2026-10-15 GUI monospace font)
 - The GUI resolves the generic monospace family the way fontconfig
   does — every =monospace= alias in configuration order, =<prefer>=
