@@ -24,6 +24,12 @@ pub struct Args {
     #[arg(long, requires = "gui")]
     pub no_animate: bool,
 
+    /// Cells per tab stop in the TUI and the GUI, 1 to 16 (DP-15). The
+    /// editor's own indentation settings live in Lua; this is how a tab
+    /// displays
+    #[arg(long, value_name = "N", default_value_t = 8)]
+    pub tab_width: u16,
+
     #[arg(long, value_enum, default_value = "in-process")]
     pub mode: Mode,
 

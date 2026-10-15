@@ -204,6 +204,8 @@ pub(crate) struct Gfx {
     /// happens in physical pixels.
     pub font_size: f32,
     pub metrics: CellMetrics,
+    /// Cells per tab stop (DP-15), handed to every shaped buffer.
+    pub tab_width: u16,
 }
 
 impl Gfx {
@@ -211,6 +213,7 @@ impl Gfx {
         window: Arc<Window>,
         family: Option<String>,
         font_size_logical: f32,
+        tab_width: u16,
     ) -> Result<Self, GuiError> {
         let instance = wgpu::Instance::default();
         let surface = instance.create_surface(window.clone())?;
@@ -275,6 +278,7 @@ impl Gfx {
             font_size_logical,
             font_size,
             metrics,
+            tab_width,
         })
     }
 

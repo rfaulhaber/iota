@@ -938,7 +938,7 @@ Phase 12 heading DONE; the timeline row.
 - A release tag pushed with a dirty CHANGELOG =[Unreleased]= heading:
   =release.yml= fails fast on a heading check before building.
 
-* 9. Slice plan [3/13]
+* 9. Slice plan [5/13]
 ** DONE RS-1 — the panel seam and the LSP migrations
 CLOSED: [2026-10-12 Mon]
 DP-12..DP-14: =panel.rs=, =runtime/core/panel.lua=, the merged epoch
@@ -987,7 +987,8 @@ undeclared-event log fires once; =M-x scroll-up-command= runs under
 emacs; a failing =init.lua= echoes on the first render; a raising
 =when= echoes once. Smoke: fresh cua, =<f1>=, =help save=, =<cr>=.
 
-** TODO RS-4 — tabs
+** DONE RS-4 — tabs
+CLOSED: [2026-10-15 Thu]
 DP-15: the live check first (a tab-indented file in the TUI, recorded
 in §12), then =width.rs= and =render_text=, the GUI buffer option,
 =--tab-width=, settings =tab_width= and =indent.use_tabs=,
@@ -996,7 +997,8 @@ inverse at stops 4 and 8; a =TestBackend= render of =\ta= at width 8;
 =reindent_line= on a tab-indented line with =use_tabs= on and off;
 =describe-indent= reports the unit. Smoke: a Makefile.
 
-** TODO RS-5 — horizontal scroll
+** DONE RS-5 — horizontal scroll
+CLOSED: [2026-10-15 Thu]
 DP-16 (DP-17 recorded, D5's checkbox pointed here): =left_col= in the
 TUI with half-width jumps, line slicing, caret, panel anchor and mouse
 offsets; the GUI's pixel offset. Tests: =TestBackend= caret visible
@@ -1099,9 +1101,9 @@ The 1.0 bar. All of:
 - [ ] Hover, signature help and the code-action pick render on the
   panel; no =iota.prompt= call in =runtime/= reads anything but a
   confirmation.
-- [ ] A tab-indented file renders at the client tab width in the TUI
+- [X] A tab-indented file renders at the client tab width in the TUI
   and the GUI; typing past the right edge scrolls both clients with the
-  caret visible.
+  caret visible. /(RS-4, RS-5, 2026-10-15.)/
 - [ ] No wire change: =PROTOCOL_VERSION= (2, 1) and the corpus digest
   untouched (=phase_12_left_the_wire_at_2_1=).
 - [ ] =docs/manual/= holds the index and seven files; every generated
@@ -1379,6 +1381,99 @@ The debug client has no =<f1>= token; the key itself is pinned by the
 parity rows under all three packages.
 
 Tests: twenty-two in =keymap.rs= (sources per chunk kind and a chunk-named load error; an alias describing, listing and running as its target; =bindings_for= across a state, a mode and base in that order; the undeclared-event note once and cleared by a declaration, the bootstrap sweep finding nothing; the index; apropos by name, by description, by key, grouped, and the no-match message; =describe-command= keys with origins under emacs and the unknown name; =<cr>= on a command row then on a key row; =list-bindings= by origin; =list-hooks= with every declared event and no undeclared row; =describe-mode= / =list-modes= on a rust file and on a scratch; =describe-setting= scope and doc and a table literal in =list-settings=; a raising =when= echoed once at dispatch with nothing left pending and once per enumeration call; a failing hook handler named; =M-x scroll-up-command= under emacs — which found the emacs page motions raising since KS-6, fixed beside this slice; cua =<f1>= and =M-x=; vim =:help= and =:h=; emacs =C-h ?= / =b= / =m= and =<f1>=), =HELP_ROWS= in =parity.rs= (=help save= and =describe-command save= under vim, emacs and cua, the emacs chord row, =<f1>= under all three, the command line under all three), the command source's =detail= in =completion.rs=, and two in the server's =lib.rs= (a failing init.lua echoed on the first render with the editor open on cua; a config-defined command's =source= is the config path). Workspace green, clippy clean, the wire pins untouched.
+
+*RS-4 (2026-10-15).* The live check first, as DP-15 asks. The TUI
+under tmux 3.7c on a private socket (a real terminal emulator whose
+screen =capture-pane= reads back; the recipe is in the RS-11 note
+below) opened a Makefile and showed =\tcargo build= as =^Icarbuild=:
+the raw tab moved the terminal to column 8 while ratatui's buffer
+believed one cell, and its next repositioned write — the diff skips
+unchanged blank cells, so =build= after the space gets its own
+=MoveTo= — landed on top of the shifted =cargo=; =x\ty\tz= survived
+only because nothing was written after its tabs. The caret after two
+=<right>= sat at cell 6, on the tab's blank, two cells left of the =c=
+it followed. Garbled, not merely shifted.
+
+Built as DP-15 reads. =crates/iota-tui/width.rs=: =cluster_width(
+cluster, col, tab_width)= gives a tab the distance to its next stop,
+and =display_column= / =char_column_at= take the width (every cell of
+an expanded tab targets the tab). =render.rs=: =visible_spans= expands
+each tab to spaces inside its span — the style survives, so a
+highlighted tab paints as highlighted blanks — before =Paragraph= sees
+the line; a new =iota_tui::Display= carries the tab width (and RS-5's
+scroll) and =draw= takes it; =iota_tui::Options { tab_width }= is the
+entry point's half. The binary's =--tab-width N= clamps to 1..16 with a
+=log::warn= and feeds both clients. The GUI sets cosmic-text's
+=set_tab_width= on every shaped buffer (=Gfx.tab_width=, through
+=shape_line= and =shape_plain=), so the caret, a click and the
+accessibility geometry follow the tab glyph's advance with no further
+code — the library default was already 8, which is why the GUI never
+showed the defect. The shared grapheme fixture's =tab-between= row now
+counts its cells at the default stop (=9=, header amended); only the
+TUI reads that column. Server (=runtime/core/syntax.lua=): settings
+=tab_width= (integer, 8, buffer) and =indent.use_tabs= (boolean,
+false); =indent_unit= returns =\t= under =use_tabs=;
+=iota.syntax.describe_unit= renders it for =describe-indent=. /Not
+built:/ DP-15's "=reindent_line= measures existing indentation in
+columns" — the level comes from the tree, never from the whitespace,
+and the function already replaced the whole leading run, so a mixed
+run normalises in either direction without measuring anything. The
+GUI's default inner size is 1200×800; a smaller display clips it.
+
+Tests: =width.rs= (stops at 4 and 8, two tabs in a row, the click on
+every cell of a tab, a wide cluster after a tab, the fixture at 8);
+=render.rs= (=\ta= at 8 behind the gutter, stops counted from the line
+start not the gutter, the option at 4, a tab keeping its span style);
+=mouse.rs= (a click inside an expanded tab at 8 and at 4); =keymap.rs=
+(a tab-indented rust buffer reindented to spaces, a space-indented one
+to tabs, =describe-indent= saying =unit 4 spaces= then =unit tab (8
+columns)=, the two settings' defaults and scope). Smoke under tmux: the
+Makefile at 8 (=  2         cargo build=, caret cells 13 and 13 for
+=\tc|argo= and =x\ty|=) and at 4; =--tab-width 0= clamped to 1 with the
+warning. The GUI on a private Xvfb, screenshot through ImageMagick's
+=import=: the Makefile at 8 with a block caret covering a whole tab.
+
+*RS-5 (2026-10-15).* As DP-16 reads, with one recorded deviation: the
+scroll is per /view/, not per window — =Display.left_cols: HashMap<
+ViewId, u16>= — because a client paints a view once per frame and two
+windows on one view would share a caret and so a scroll; views the
+layout no longer names are dropped after each =draw=. =paint_text_area=
+(the half =draw_view= and =draw_window= share) settles the scroll
+before anything paints: =settle(current, column, width)= keeps it while
+the caret's display cell is inside =[left, left + width)= and otherwise
+re-centres, =column - width / 2= floored at 0 — vim's =sidescroll=0=,
+so typing past the edge jumps half a width and =<home>= lands at 0; a
+zero-width text area (the gutter ate it) changes nothing; a caret
+scrolled out vertically leaves it alone. =visible_spans= drops the
+first =left_col= cells, padding a cluster the cut lands inside;
+=cursor_position= and the panel anchor subtract the scroll, and the
+mouse adds it back (=click_position= takes the width and scroll
+=render= painted with; the gutter still targets column 0). The GUI:
+=App.hscroll: HashMap<ViewId, f32>= in physical pixels, settled per
+window between pass 1 and pass 2 by =paint::settle_px= with the
+caret's advance so a wide glyph fits whole, applied as the line origin
+=win.x - left_px= to span quads, carets, block-caret overlays and every
+glyph =TextArea= (bounds still clip at the window edge), added back in
+=click=, and carried to the accessibility tree as =AccessWin.left_px=.
+Snaps, never animates; =ViewportMoved= and the wire untouched; the
+"damaged line reaches the client whole" issue stands with DP-16's
+trigger-gated revisit named in KNOWN-ISSUES.
+
+Tests: =render.rs= (=settle= at every edge; a caret past the right
+edge scrolling to mid-width, moving within the window without a jump,
+=<home>= returning to 0; a caret off the vertical viewport keeping the
+scroll; a tab cut by the scroll padding its tail; 語 cut in half padding
+its second cell; tabs and scroll at width 4 together; the panel anchor
+shifted; a view's scroll forgotten when it leaves the layout);
+=mouse.rs= (a click on a scrolled line); =paint.rs= (=settle_px=).
+Smoke under tmux, a 60-column pane: 200 columns typed into a scratch
+buffer left the view at column 168 with the caret at cell 36; =<home>=
+back to 0; =<end>= to 172; thirty =<left>= re-centred once, at the
+first step past the edge, then held. The GUI on Xvfb (=xdotool
+windowfocus= first — with no window manager nothing holds X input
+focus and XTEST keys go nowhere; then =xdotool type=): 200 columns
+typed left the caret visible near the right edge, =<home>= showed
+column 0, =<end>= re-centred the caret at half the window's width.
 
 *RS-11 (running).* 2026-10-15: the GUI's monospace resolution
 (=crates/iota-gui/gfx.rs= =load_font_system=) — fontconfig's

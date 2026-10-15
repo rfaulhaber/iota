@@ -26,6 +26,33 @@ the next start, files changed by other programs noticed, unsaved
 changes kept across a crash, and a preview before a multi-file edit
 lands.
 
+** Display (Phase 12, RS-4 and RS-5)
+- Tabs render at a tab stop. A tab-indented file — a Makefile, Go —
+  used to garble in the terminal client: the raw tab moved the terminal
+  to its own stop while the painter believed one cell, and the next
+  write landed on top of the shifted text. Both clients now expand a
+  tab to the next multiple of =--tab-width N= (1 to 16, default 8 — the
+  width terminals, =cat= and =git diff= assume; out of range is clamped
+  with a warning). The caret, a mouse click and the panel anchor use the
+  same stops; a block caret on a tab covers the whole tab.
+- Horizontal scroll. A line wider than the window scrolls to keep the
+  caret visible: when the caret leaves the window the view re-centres
+  on it (vim's =sidescroll=0=), =<home>= brings column 0 back, and a
+  tab or a wide character cut by the left edge shows its remaining
+  cells. The scroll is per window and per client — two clients
+  mirroring one view scroll independently — and nothing changed on the
+  wire. Soft wrap is not in 1.0; the design records the fork
+  (=docs/documentation_and_polish.org= DP-17).
+- Settings =tab_width= (integer, default 8, buffer scope: the width a
+  buffer's tabs are written for, what =describe-indent= reports) and
+  =indent.use_tabs= (boolean, default false: one tab per indent level
+  instead of =indent_width= spaces). =iota.syntax.indent_unit= returns
+  a tab under =use_tabs=; =indent-line=, =newline-and-indent= and vim's
+  =>>= / =<<= / ~=~ follow it, and a space-indented line in a tabs buffer
+  (or the reverse) comes out normalised. =describe-indent= now says
+  =unit tab (8 columns)= or =unit 4 spaces=
+  (=iota.syntax.describe_unit=).
+
 ** Help (Phase 12, RS-3)
 - One front door: =help= opens the index — version, the active package,
   the keys that reach the command line and help in it, the registries'

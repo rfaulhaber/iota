@@ -100,6 +100,10 @@ pub struct Options {
     /// change driven by the client's own clock: scroll snaps, blink is
     /// suppressed — repaints happen only on state changes and deadlines.
     pub animate: bool,
+    /// Cells per tab stop (DP-15), 1..=16; the binary clamps the flag. The
+    /// shaper expands each tab to its next stop, so the caret, clicks and
+    /// the accessibility geometry follow for free.
+    pub tab_width: u16,
 }
 
 impl Default for Options {
@@ -108,6 +112,7 @@ impl Default for Options {
             font_family: None,
             font_size: 16.0,
             animate: true,
+            tab_width: 8,
         }
     }
 }
@@ -211,6 +216,7 @@ pub fn run(client: &mut Client, options: Options) -> Result<(), GuiError> {
         message_shown: None,
         last_title: String::from("iota"),
         scroll_anims: HashMap::new(),
+        hscroll: HashMap::new(),
         last_frame: None,
         focused: true,
         blink_epoch: Instant::now(),
@@ -320,6 +326,11 @@ struct App<'a> {
     /// once per painted frame. Keyed by view, not window: two windows
     /// showing one view share a `top_line`, so they share an offset.
     scroll_anims: HashMap<ViewId, ScrollAnim>,
+    /// Horizontal scroll per view in physical pixels (DP-16): client
+    /// geometry the server never learns, settled on the primary caret each
+    /// frame (`paint::settle_px`) and read back by click mapping and the
+    /// accessibility tree. Snaps rather than animates.
+    hscroll: HashMap<ViewId, f32>,
     /// When the previous animation frame painted — the dt clock. `None`
     /// outside animation so the first frame after idle ticks with dt 0.
     last_frame: Option<Instant>,
@@ -354,6 +365,7 @@ fn ensure_shaped(
             gfx.family.as_deref(),
             gfx.font_size,
             gfx.metrics.line_h,
+            gfx.tab_width,
             spans,
             |id| client.style(id),
         );
@@ -499,7 +511,8 @@ impl App<'_> {
         };
         let row = (rel_y / gfx.metrics.line_h) as u64;
         let line = view.top_line + row;
-        let x_rel = px as f32 - win.x;
+        // A pixel in the window is a pixel of the scrolled line (DP-16).
+        let x_rel = px as f32 - win.x + self.hscroll.get(&win.view).copied().unwrap_or(0.0);
         let col = match view.lines.get(&line) {
             Some(spans) => {
                 ensure_shaped(cache, gfx, client, win.view, line, spans);
@@ -780,6 +793,7 @@ impl App<'_> {
                     key: win.id.unwrap_or(access::FALLBACK_WIN),
                     label: paint::basename_label(view.path.as_deref()).to_owned(),
                     rect: (win.x, win.y, win.w, win.text_h),
+                    left_px: self.hscroll.get(&win.view).copied().unwrap_or(0.0),
                     focused: win.focused,
                     cursor,
                     lines,
@@ -802,6 +816,7 @@ impl App<'_> {
                     gfx.family.as_deref(),
                     gfx.font_size,
                     m.line_h,
+                    gfx.tab_width,
                     text,
                     gfx::DEFAULT_FG,
                 );
@@ -907,6 +922,7 @@ impl App<'_> {
                     gfx.family.as_deref(),
                     gfx.font_size,
                     m.line_h,
+                    gfx.tab_width,
                     label,
                     gfx::DEFAULT_FG,
                 );
@@ -932,6 +948,7 @@ impl App<'_> {
                 gfx.family.as_deref(),
                 gfx.font_size,
                 m.line_h,
+                gfx.tab_width,
                 status_text,
                 gfx::DEFAULT_FG,
             );
@@ -966,6 +983,7 @@ impl App<'_> {
                 gfx.family.as_deref(),
                 gfx.font_size,
                 m.line_h,
+                gfx.tab_width,
                 &spliced.spans,
                 |id| spliced.style(id),
             );
@@ -1010,6 +1028,7 @@ impl App<'_> {
                 gfx.family.as_deref(),
                 gfx.font_size,
                 m.line_h,
+                gfx.tab_width,
                 &spliced.spans,
                 |id| spliced.style(id),
             );
@@ -1018,6 +1037,7 @@ impl App<'_> {
                 gfx.family.as_deref(),
                 gfx.font_size,
                 m.line_h,
+                gfx.tab_width,
                 &front.message,
                 gfx::DEFAULT_FG,
             );
@@ -1059,6 +1079,36 @@ impl App<'_> {
             None
         };
 
+        // Horizontal scroll (DP-16): each window's scroll settles on its
+        // primary caret before anything paints, so the line origins, the
+        // carets, the glyph areas and the click mapping all read one value
+        // this frame. Lines were shaped in pass 1; a caret on a line outside
+        // the viewport leaves the scroll where it was.
+        let hscroll = &mut self.hscroll;
+        let lefts: Vec<f32> = wins
+            .iter()
+            .map(|win| {
+                let current = hscroll.get(&win.view).copied().unwrap_or(0.0);
+                let caret = client.view(win.view).and_then(|view| {
+                    let cursor = view.primary_cursor()?;
+                    let spans = view.lines.get(&cursor.line)?;
+                    let buffer = cache.get(win.view, cursor.line, spans)?;
+                    let text = view.line_text(cursor.line);
+                    let byte = paint::byte_of_char_column(&text, cursor.column);
+                    let advance = paint::advance_at_byte(buffer, byte).unwrap_or(m.cell_w);
+                    Some((paint::x_of_byte(buffer, byte), advance))
+                });
+                let settled = match caret {
+                    Some((x, advance)) => paint::settle_px(current, x, advance, win.w),
+                    None => current,
+                };
+                hscroll.insert(win.view, settled);
+                settled
+            })
+            .collect();
+        let live_views: HashSet<ViewId> = wins.iter().map(|win| win.view).collect();
+        hscroll.retain(|view, _| live_views.contains(view));
+
         // Pass 2: build quads and text areas over the (now immutable) caches.
         let mut under: Vec<gfx::Quad> = Vec::new();
         let mut over: Vec<gfx::Quad> = Vec::new();
@@ -1090,6 +1140,10 @@ impl App<'_> {
                 continue;
             };
             let offset = offsets[wi];
+            // Where the line's column 0 sits: the window edge less the
+            // scroll. Quads clip to the window rect below; glyphs to their
+            // text bounds.
+            let origin_x = win.x - lefts[wi];
             let win_right = win.x + win.w;
             let text_bottom = win.y + win.text_h;
             let mut w_under: Vec<gfx::Quad> = Vec::new();
@@ -1107,7 +1161,7 @@ impl App<'_> {
                         &shaped.spliced.spans,
                         |id| shaped.spliced.style(id),
                         &shaped.buffer,
-                        (win.x, *y),
+                        (origin_x, *y),
                         m.line_h,
                         &mut w_under,
                         &mut w_over,
@@ -1124,7 +1178,7 @@ impl App<'_> {
                     spans,
                     |id| client.style(id),
                     buffer,
-                    (win.x, *y),
+                    (origin_x, *y),
                     m.line_h,
                     &mut w_under,
                     &mut w_over,
@@ -1163,7 +1217,7 @@ impl App<'_> {
                             let byte = paint::byte_of_char_column(&text, cursor.column);
                             (shaped.spliced.map_byte(byte), caret_visible)
                         };
-                        let x = win.x + paint::x_of_byte(&shaped.buffer, byte);
+                        let x = origin_x + paint::x_of_byte(&shaped.buffer, byte);
                         let advance =
                             paint::advance_at_byte(&shaped.buffer, byte).unwrap_or(m.cell_w);
                         if cursor.primary {
@@ -1191,11 +1245,11 @@ impl App<'_> {
                         .and_then(|s| cache.get(win.view, cursor.line, s))
                     {
                         Some(buffer) => (
-                            win.x + paint::x_of_byte(buffer, byte),
+                            origin_x + paint::x_of_byte(buffer, byte),
                             paint::advance_at_byte(buffer, byte).unwrap_or(m.cell_w),
                             paint::cluster_at_byte(buffer, byte),
                         ),
-                        None => (win.x + cursor.column as f32 * m.cell_w, m.cell_w, None),
+                        None => (origin_x + cursor.column as f32 * m.cell_w, m.cell_w, None),
                     };
                     if cursor.primary {
                         primary_caret = Some((x, y, advance));
@@ -1215,6 +1269,7 @@ impl App<'_> {
                                     gfx.family.as_deref(),
                                     gfx.font_size,
                                     m.line_h,
+                                    gfx.tab_width,
                                     &text[start..end],
                                     gfx::BG_SRGB,
                                 );
@@ -1339,6 +1394,7 @@ impl App<'_> {
             let Some(view) = client.view(win.view) else {
                 continue;
             };
+            let origin_x = win.x - lefts[wi];
             let win_right = win.x + win.w;
             let text_bottom = win.y + win.text_h;
             let win_bounds = |y: f32| glyphon::TextBounds {
@@ -1363,7 +1419,7 @@ impl App<'_> {
                 };
                 text_areas.push(glyphon::TextArea {
                     buffer,
-                    left: win.x,
+                    left: origin_x,
                     top: *y,
                     scale: 1.0,
                     bounds: win_bounds(*y),
@@ -1638,6 +1694,7 @@ impl ApplicationHandler<UserEvent> for App<'_> {
             window.clone(),
             self.options.font_family.clone(),
             self.options.font_size,
+            self.options.tab_width,
         ) {
             Ok(gfx) => self.gfx = Some(gfx),
             Err(err) => return self.fail(event_loop, err),

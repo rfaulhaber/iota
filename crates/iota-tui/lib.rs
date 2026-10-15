@@ -33,6 +33,8 @@ use iota_protocol::CursorStyle;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
+pub use render::Display;
+
 /// How long to wait for input before draining async server pushes and repainting.
 const POLL: Duration = Duration::from_millis(100);
 
@@ -43,12 +45,28 @@ const MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
+/// Client-local presentation knobs (docs/documentation_and_polish.org DP-15):
+/// flags in v1, never editor state — the server has no business knowing a
+/// terminal's tab stops.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Cells per tab stop, 1..=16; the binary clamps the flag.
+    pub tab_width: u16,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { tab_width: 8 }
+    }
+}
+
 /// Run the interactive TUI against `client` until the user quits (`Ctrl-Q`) or
 /// the server shuts down. Restores the terminal on every exit path — clean,
 /// errored, or panicking — then tells the server this client is leaving.
-pub fn run(client: &mut Client) -> io::Result<()> {
+pub fn run(client: &mut Client, options: Options) -> io::Result<()> {
     let mut terminal = setup()?;
-    let outcome = event_loop(&mut terminal, client);
+    let mut display = Display::new(options.tab_width);
+    let outcome = event_loop(&mut terminal, client, &mut display);
     let restored = restore(&mut terminal);
     // Best-effort: lets the server reclaim this session immediately (P4-19)
     // instead of waiting on socket EOF to notice the process exited.
@@ -57,7 +75,7 @@ pub fn run(client: &mut Client) -> io::Result<()> {
     outcome.and(restored)
 }
 
-fn event_loop(terminal: &mut Term, client: &mut Client) -> io::Result<()> {
+fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -> io::Result<()> {
     // Set once per run: the handlers are `'static` closures stored inside
     // `client`, not something threaded through the loop by value.
     let overlay_dirty = Rc::new(Cell::new(false));
@@ -80,7 +98,7 @@ fn event_loop(terminal: &mut Term, client: &mut Client) -> io::Result<()> {
     let mut message_timer = MessageTimer::new();
 
     loop {
-        terminal.draw(|frame| render::draw(frame, client))?;
+        terminal.draw(|frame| render::draw(frame, client, display))?;
 
         if event::poll(POLL)? {
             match event::read()? {
@@ -166,6 +184,8 @@ fn event_loop(terminal: &mut Term, client: &mut Client) -> io::Result<()> {
                                     view_state,
                                     mouse.column,
                                     mouse.row,
+                                    display.tab_width(),
+                                    display.left_col(window.view),
                                 )
                                 .map(|(row, col)| (window.view, row, col))
                             });

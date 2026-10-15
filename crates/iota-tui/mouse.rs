@@ -23,8 +23,8 @@ pub enum WheelDirection {
 }
 
 /// Classify a crossterm mouse event as a wheel scroll, or `None` for every
-/// other kind — press/release/drag/move and horizontal scroll are all
-/// deferred (click-to-caret is G-4; there is no horizontal viewport yet).
+/// other kind — release/drag/move and horizontal wheel are all deferred (the
+/// horizontal scroll follows the caret, DP-16; a wheel for it is not bound).
 pub fn wheel_direction(kind: MouseEventKind) -> Option<WheelDirection> {
     match kind {
         MouseEventKind::ScrollUp => Some(WheelDirection::Up),
@@ -80,14 +80,19 @@ fn window_rect(window: &Window) -> Rect {
 ///
 /// Returns `None` when the click lands on the window's status row, or
 /// otherwise outside its text area. A column under the line-number gutter
-/// (`render::gutter_width`, contract 5) targets column 0 — a gutter click
-/// selects line start, vim's own convention.
+/// (`render::gutter_in`, contract 5) targets column 0 — a gutter click
+/// selects line start, vim's own convention. The cell past the gutter is a
+/// display column of the window's scrolled text: `left_col` is added back
+/// and tabs count at `tab_width`, the values `render` painted this frame
+/// with (`render::Display`).
 pub(crate) fn click_position(
     window: &Window,
     split: bool,
     view: &ViewState,
     column: u16,
     row: u16,
+    tab_width: u16,
+    left_col: u16,
 ) -> Option<(u32, u32)> {
     let win_x = u16::try_from(window.x).unwrap_or(u16::MAX);
     let win_y = u16::try_from(window.y).unwrap_or(u16::MAX);
@@ -105,12 +110,14 @@ pub(crate) fn click_position(
         return None;
     }
 
-    let gutter = render::gutter_width(view, text_height);
+    let text_area = Rect::new(win_x, win_y, win_width, text_height);
+    let gutter = render::gutter_in(view, text_area);
     let line_text = view.line_text(view.top_line + u64::from(rel_row));
     let char_col = if rel_col < gutter {
         0
     } else {
-        width::char_column_at(&line_text, rel_col - gutter)
+        let cell = (rel_col - gutter).saturating_add(left_col);
+        width::char_column_at(&line_text, cell, tab_width)
     };
 
     Some((
@@ -233,14 +240,17 @@ mod tests {
         let win = window(1, ViewId(1), 0, 0, 80, 12);
         let view = view_with("hello world", 0);
         // Gutter floors at 4 (only one line cached); column 10 - 4 = 6.
-        assert_eq!(click_position(&win, false, &view, 10, 0), Some((0, 6)));
+        assert_eq!(
+            click_position(&win, false, &view, 10, 0, 8, 0),
+            Some((0, 6))
+        );
     }
 
     #[test]
     fn click_position_gutter_cell_targets_column_zero() {
         let win = window(1, ViewId(1), 0, 0, 80, 12);
         let view = view_with("hello", 0);
-        assert_eq!(click_position(&win, false, &view, 1, 0), Some((0, 0)));
+        assert_eq!(click_position(&win, false, &view, 1, 0, 8, 0), Some((0, 0)));
     }
 
     #[test]
@@ -248,7 +258,7 @@ mod tests {
         let win = window(1, ViewId(1), 0, 0, 80, 12);
         let view = view_with("hello", 0);
         // Split: text_height = 11, so row 11 (0-indexed) is the status row.
-        assert!(click_position(&win, true, &view, 5, 11).is_none());
+        assert!(click_position(&win, true, &view, 5, 11, 8, 0).is_none());
     }
 
     #[test]
@@ -256,7 +266,37 @@ mod tests {
         let win = window(1, ViewId(1), 0, 0, 80, 12);
         let view = view_with("日本語", 0);
         // Gutter width 4; column 4 + 2 = 6 falls inside "本"'s 2-cell span.
-        assert_eq!(click_position(&win, false, &view, 6, 0), Some((0, 1)));
+        assert_eq!(click_position(&win, false, &view, 6, 0, 8, 0), Some((0, 1)));
+    }
+
+    #[test]
+    fn click_position_inside_an_expanded_tab_targets_the_tab() {
+        let win = window(1, ViewId(1), 0, 0, 80, 12);
+        let view = view_with("\tab", 0);
+        // Gutter 4; cells 4..12 are the tab, "a" is cell 12.
+        assert_eq!(click_position(&win, false, &view, 4, 0, 8, 0), Some((0, 0)));
+        assert_eq!(
+            click_position(&win, false, &view, 11, 0, 8, 0),
+            Some((0, 0))
+        );
+        assert_eq!(
+            click_position(&win, false, &view, 12, 0, 8, 0),
+            Some((0, 1))
+        );
+        // At tab width 4 the stop is closer.
+        assert_eq!(click_position(&win, false, &view, 8, 0, 4, 0), Some((0, 1)));
+    }
+
+    #[test]
+    fn click_position_on_a_scrolled_line_adds_the_scroll_back() {
+        let win = window(1, ViewId(1), 0, 0, 12, 12);
+        let view = view_with("abcdefghijklmnop", 0);
+        // Scrolled to column 6, the text area shows "ghijklmn": cell 4 is
+        // "g" (column 6), cell 6 is "i" (column 8).
+        assert_eq!(click_position(&win, false, &view, 4, 0, 8, 6), Some((0, 6)));
+        assert_eq!(click_position(&win, false, &view, 6, 0, 8, 6), Some((0, 8)));
+        // The gutter still targets column 0, not the scrolled column.
+        assert_eq!(click_position(&win, false, &view, 1, 0, 8, 6), Some((0, 0)));
     }
 
     #[test]
@@ -265,6 +305,6 @@ mod tests {
         let view = view_with("hello", 0);
         // Unsplit (G3-6): text_height stays the full window height, so the
         // last row (11) is still text, not a status row.
-        assert!(click_position(&win, false, &view, 5, 11).is_some());
+        assert!(click_position(&win, false, &view, 5, 11, 8, 0).is_some());
     }
 }

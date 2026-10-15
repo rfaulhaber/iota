@@ -7,28 +7,41 @@
 //! the painter's: the text goes through ratatui's `Paragraph`, whose line
 //! truncator keeps one symbol per extended grapheme cluster, sized by the
 //! cluster's string width — combining marks add nothing, CJK and emoji
-//! sequences take two, a `\t` (nothing expands tabs yet, a noted G-4 gap) or
-//! other control keeps the single cell `unicode-width` gives it — and drops
-//! only zero-width clusters. Summing per-scalar widths instead put the caret
-//! up to six cells right of a ZWJ emoji family. The conversion — and its
-//! inverse, for mapping a mouse click's screen column back to a char column —
-//! lives here, client-side, rather than on the wire. `render_text` keeps
-//! style-span edges on cluster boundaries so the painter never splits a
-//! cluster these sums count whole.
+//! sequences take two, a control keeps the single cell `unicode-width` gives
+//! it — and drops only zero-width clusters. Summing per-scalar widths instead
+//! put the caret up to six cells right of a ZWJ emoji family. The one
+//! exception is `\t`: the painter expands it to the next stop of the
+//! client's tab width (docs/documentation_and_polish.org DP-15) before the
+//! text reaches `Paragraph`, so a tab's cells depend on the column it starts
+//! at, and every function here takes the tab width to agree with that
+//! expansion. The conversion — and its inverse, for mapping a mouse click's
+//! screen column back to a char column — lives here, client-side, rather
+//! than on the wire. `render_text` keeps style-span edges on cluster
+//! boundaries so the painter never splits a cluster these sums count whole.
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-/// The cells one cluster paints: its string width, as the painter sizes it.
-fn cluster_width(cluster: &str) -> usize {
-    cluster.width()
+/// The cells one cluster paints when it starts at display column `col`: a
+/// tab reaches the next multiple of `tab_width`, anything else its string
+/// width, as the painter sizes it. A `tab_width` of 0 is treated as 1 (every
+/// column is a stop) so the math never divides by zero; the flag clamps to
+/// 1..16 long before this.
+pub(crate) fn cluster_width(cluster: &str, col: usize, tab_width: u16) -> usize {
+    if cluster == "\t" {
+        let stop = usize::from(tab_width.max(1));
+        stop - col % stop
+    } else {
+        cluster.width()
+    }
 }
 
 /// The display width, in terminal cells, of the first `char_col` chars of
-/// `text`. A column inside a cluster counts the whole cluster — the caret
-/// sits after the glyph it would split. Saturates into `u16` (a terminal row
-/// is never wider than that).
-pub(crate) fn display_column(text: &str, char_col: u64) -> u16 {
+/// `text`, with tabs expanded to stops of `tab_width`. A column inside a
+/// cluster counts the whole cluster — the caret sits after the glyph it
+/// would split. Saturates into `u16` (a terminal row is never wider than
+/// that).
+pub(crate) fn display_column(text: &str, char_col: u64, tab_width: u16) -> u16 {
     let take = usize::try_from(char_col).unwrap_or(usize::MAX);
     let mut seen = 0usize;
     let mut width = 0usize;
@@ -36,7 +49,7 @@ pub(crate) fn display_column(text: &str, char_col: u64) -> u16 {
         if seen >= take {
             break;
         }
-        width = width.saturating_add(cluster_width(cluster));
+        width = width.saturating_add(cluster_width(cluster, width, tab_width));
         seen += cluster.chars().count();
     }
     u16::try_from(width).unwrap_or(u16::MAX)
@@ -45,16 +58,17 @@ pub(crate) fn display_column(text: &str, char_col: u64) -> u16 {
 /// The inverse of [`display_column`]: the char column of the cluster whose
 /// cell span contains `display_x`, for mapping a mouse click's screen column
 /// back to a char column. Any cell of a cluster targets the cluster's first
-/// char, so a click never lands inside one. A cluster with no cells (a lone
-/// combining mark, a control) is never the target — the click lands on the
-/// next cluster that paints. Past the line's total display width, returns the
-/// line's total char count (the end-of-line position).
-pub(crate) fn char_column_at(text: &str, display_x: u16) -> u64 {
+/// char, so a click never lands inside one — every cell of an expanded tab
+/// targets the tab. A cluster with no cells (a lone combining mark, a
+/// control) is never the target — the click lands on the next cluster that
+/// paints. Past the line's total display width, returns the line's total
+/// char count (the end-of-line position).
+pub(crate) fn char_column_at(text: &str, display_x: u16, tab_width: u16) -> u64 {
     let display_x = usize::from(display_x);
     let mut cell = 0usize;
     let mut col = 0u64;
     for cluster in text.graphemes(true) {
-        let width = cluster_width(cluster);
+        let width = cluster_width(cluster, cell, tab_width);
         if display_x < cell + width {
             return col;
         }
@@ -71,17 +85,17 @@ mod tests {
 
     #[test]
     fn ascii_is_identity() {
-        assert_eq!(display_column("hello", 3), 3);
-        assert_eq!(char_column_at("hello", 3), 3);
+        assert_eq!(display_column("hello", 3, 8), 3);
+        assert_eq!(char_column_at("hello", 3, 8), 3);
     }
 
     #[test]
     fn cjk_chars_are_double_wide() {
         let text = "日本語";
         // First two chars = 4 cells.
-        assert_eq!(display_column(text, 2), 4);
+        assert_eq!(display_column(text, 2, 8), 4);
         // Cell 3 is the second half of "本" (cells 2..4) → char index 1.
-        assert_eq!(char_column_at(text, 3), 1);
+        assert_eq!(char_column_at(text, 3, 8), 1);
     }
 
     #[test]
@@ -89,54 +103,85 @@ mod tests {
         // "e" + COMBINING ACUTE ACCENT + "llo"
         let text = "e\u{0301}llo";
         // Chars [e, ◌́] occupy 1 cell.
-        assert_eq!(display_column(text, 2), 1);
+        assert_eq!(display_column(text, 2, 8), 1);
         // Cell 1 is "l" — the char after the cluster.
-        assert_eq!(char_column_at(text, 1), 2);
+        assert_eq!(char_column_at(text, 1, 8), 2);
         // Cell 0 is the cluster's first char, never the mark.
-        assert_eq!(char_column_at(text, 0), 0);
+        assert_eq!(char_column_at(text, 0, 8), 0);
     }
 
     #[test]
     fn a_column_inside_a_cluster_counts_the_whole_cluster() {
         // The caret after "e" but before its mark paints after the glyph.
-        assert_eq!(display_column("e\u{0301}x", 1), 1);
+        assert_eq!(display_column("e\u{0301}x", 1, 8), 1);
         let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
-        assert_eq!(display_column(family, 1), 2);
-        assert_eq!(display_column(family, 5), 2);
+        assert_eq!(display_column(family, 1, 8), 2);
+        assert_eq!(display_column(family, 5, 8), 2);
     }
 
     #[test]
     fn zwj_family_is_one_two_cell_symbol() {
         let text = "a\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}b";
         // "a" (1) + the family (2) = 3 cells before "b".
-        assert_eq!(display_column(text, 6), 3);
-        assert_eq!(display_column(text, 7), 4);
+        assert_eq!(display_column(text, 6, 8), 3);
+        assert_eq!(display_column(text, 7, 8), 4);
         // Either cell of the family targets its first char.
-        assert_eq!(char_column_at(text, 1), 1);
-        assert_eq!(char_column_at(text, 2), 1);
-        assert_eq!(char_column_at(text, 3), 6);
+        assert_eq!(char_column_at(text, 1, 8), 1);
+        assert_eq!(char_column_at(text, 2, 8), 1);
+        assert_eq!(char_column_at(text, 3, 8), 6);
     }
 
     #[test]
-    fn tab_is_treated_as_width_one() {
-        // `Paragraph` keeps the raw tab as a one-cell symbol.
-        assert_eq!(display_column("\ta", 1), 1);
-        assert_eq!(display_column("\ta", 2), 2);
-        assert_eq!(char_column_at("\ta", 1), 1);
+    fn a_tab_reaches_the_next_stop() {
+        // A leading tab spans a whole stop; one after "ab" only the rest of
+        // it. Columns are counted from the line start, not from the stop.
+        assert_eq!(display_column("\ta", 1, 8), 8);
+        assert_eq!(display_column("\ta", 2, 8), 9);
+        assert_eq!(display_column("ab\tc", 3, 8), 8);
+        assert_eq!(display_column("ab\tc", 4, 8), 9);
+        assert_eq!(display_column("\ta", 1, 4), 4);
+        assert_eq!(display_column("ab\tc", 3, 4), 4);
+        assert_eq!(display_column("abcd\tc", 5, 4), 8);
+        // Two tabs in a row land on consecutive stops.
+        assert_eq!(display_column("\t\tx", 2, 4), 8);
+        assert_eq!(display_column("\t\tx", 3, 4), 9);
+    }
+
+    #[test]
+    fn every_cell_of_a_tab_targets_the_tab() {
+        // Cells 0..8 are the leading tab; cell 8 is "a".
+        for x in 0..8 {
+            assert_eq!(char_column_at("\ta", x, 8), 0, "cell {x}");
+        }
+        assert_eq!(char_column_at("\ta", 8, 8), 1);
+        // "ab" then a tab filling cells 2..4 at width 4, then "c" at 4.
+        assert_eq!(char_column_at("ab\tc", 2, 4), 2);
+        assert_eq!(char_column_at("ab\tc", 3, 4), 2);
+        assert_eq!(char_column_at("ab\tc", 4, 4), 3);
+        assert_eq!(char_column_at("ab\tc", 9, 4), 4);
+    }
+
+    #[test]
+    fn a_wide_cluster_after_a_tab_starts_at_the_stop() {
+        // The tab's width depends on where it starts, and the cluster after
+        // it on where the tab ends: "日" occupies cells 8..10.
+        assert_eq!(display_column("\t日x", 2, 8), 10);
+        assert_eq!(char_column_at("\t日x", 9, 8), 1);
+        assert_eq!(char_column_at("\t日x", 10, 8), 2);
     }
 
     #[test]
     fn empty_string() {
-        assert_eq!(display_column("", 0), 0);
-        assert_eq!(display_column("", 5), 0);
-        assert_eq!(char_column_at("", 0), 0);
-        assert_eq!(char_column_at("", 5), 0);
+        assert_eq!(display_column("", 0, 8), 0);
+        assert_eq!(display_column("", 5, 8), 0);
+        assert_eq!(char_column_at("", 0, 8), 0);
+        assert_eq!(char_column_at("", 5, 8), 0);
     }
 
     #[test]
     fn past_end_clamps_to_char_count() {
-        assert_eq!(char_column_at("abc", 100), 3);
-        assert_eq!(display_column("abc", 100), 3);
+        assert_eq!(char_column_at("abc", 100, 8), 3);
+        assert_eq!(display_column("abc", 100, 8), 3);
     }
 
     /// One row of the shared fixture (docs/text-units.org TU-8).
@@ -185,7 +230,12 @@ mod tests {
         assert!(rows.len() > 15, "fixture loaded");
         for row in &rows {
             let total = *row.boundaries.last().unwrap();
-            assert_eq!(display_column(&row.text, total), row.cells, "{}", row.label);
+            assert_eq!(
+                display_column(&row.text, total, 8),
+                row.cells,
+                "{}",
+                row.label
+            );
             // Width accrues cluster by cluster: at a boundary it is the sum of
             // the clusters before it, and every column inside a cluster reads
             // as the boundary after it.
@@ -193,16 +243,16 @@ mod tests {
             let mut cells = 0u16;
             for (i, start) in row.boundaries.iter().enumerate() {
                 assert_eq!(
-                    display_column(&row.text, *start),
+                    display_column(&row.text, *start, 8),
                     cells,
                     "{}: at {start}",
                     row.label
                 );
                 if let Some(cluster) = clusters.get(i) {
-                    let after = cells + cluster.width() as u16;
+                    let after = cells + cluster_width(cluster, usize::from(cells), 8) as u16;
                     for inside in start + 1..row.boundaries[i + 1] {
                         assert_eq!(
-                            display_column(&row.text, inside),
+                            display_column(&row.text, inside, 8),
                             after,
                             "{}: inside {inside}",
                             row.label
@@ -214,20 +264,20 @@ mod tests {
             // Every painted cell maps back to the start of the cluster that
             // paints it; past the end, to the end.
             for x in 0..row.cells {
-                let col = char_column_at(&row.text, x);
+                let col = char_column_at(&row.text, x, 8);
                 assert!(
                     row.boundaries.contains(&col),
                     "{}: cell {x} → column {col}",
                     row.label
                 );
                 assert!(
-                    display_column(&row.text, col) <= x,
+                    display_column(&row.text, col, 8) <= x,
                     "{}: cell {x}",
                     row.label
                 );
             }
             assert_eq!(
-                char_column_at(&row.text, row.cells),
+                char_column_at(&row.text, row.cells, 8),
                 total,
                 "{}: past the end",
                 row.label

@@ -4,8 +4,12 @@
 //! its own status row when the layout is a real split (G3-6). Pure over its
 //! inputs so a `TestBackend` can assert the result.
 
+use std::collections::HashMap;
+
 use iota_client::{Client, ViewState};
-use iota_protocol::{Layout, Panel, PanelAnchor, Rgb, Style as ProtoStyle, StyleId, Window};
+use iota_protocol::{
+    Layout, Panel, PanelAnchor, Rgb, Style as ProtoStyle, StyleId, StyledSpan, ViewId, Window,
+};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -15,6 +19,71 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::width;
 
+/// Client-local display state (docs/documentation_and_polish.org DP-15,
+/// DP-16): the tab width the flag set, and the horizontal scroll of every
+/// view this client paints. Both are client geometry the server never
+/// learns — the wire's columns are char scalars, and a terminal's tab stops
+/// and width are the painter's business (TU-7); mirrors of one view scroll
+/// independently. `draw` settles the scroll as it paints each frame and the
+/// mouse mapping reads the same values for that frame.
+#[derive(Debug, Clone)]
+pub struct Display {
+    tab_width: u16,
+    left_cols: HashMap<ViewId, u16>,
+}
+
+impl Display {
+    pub fn new(tab_width: u16) -> Self {
+        Display {
+            tab_width,
+            left_cols: HashMap::new(),
+        }
+    }
+
+    /// Cells per tab stop.
+    pub fn tab_width(&self) -> u16 {
+        self.tab_width
+    }
+
+    /// The first display column `view`'s text area paints — 0 until a caret
+    /// has scrolled it.
+    pub fn left_col(&self, view: ViewId) -> u16 {
+        self.left_cols.get(&view).copied().unwrap_or(0)
+    }
+
+    /// Settle `view`'s scroll so the primary caret, at display column
+    /// `column`, lies inside a text area `width` cells wide, and return it.
+    /// A caret already inside leaves the scroll alone; one outside re-centres
+    /// the view on it (vim's `sidescroll=0`), so typing past the edge jumps
+    /// half a width and `<home>` lands back at 0. A zero-width area (the
+    /// gutter ate it all) changes nothing.
+    fn ensure_visible(&mut self, view: ViewId, column: u16, width: u16) -> u16 {
+        let current = self.left_col(view);
+        let settled = settle(current, column, width);
+        if settled != current {
+            self.left_cols.insert(view, settled);
+        }
+        settled
+    }
+
+    /// Drop the scroll of every view not in `live` — views this frame did
+    /// not paint — so a closed view's entry does not outlive it.
+    fn retain(&mut self, live: &[ViewId]) {
+        self.left_cols.retain(|view, _| live.contains(view));
+    }
+}
+
+/// The scroll that keeps display column `column` inside `[left, left +
+/// width)`: `current` when it already does, else the caret's column less half
+/// the width, floored at 0.
+fn settle(current: u16, column: u16, width: u16) -> u16 {
+    if width == 0 || (column >= current && column < current.saturating_add(width)) {
+        current
+    } else {
+        column.saturating_sub(width / 2)
+    }
+}
+
 /// Draw the client's current state. The status line shows `message` when set
 /// (errors), else `status` (mode indicator / `:` command line / command result).
 ///
@@ -23,7 +92,7 @@ use crate::width;
 /// first `LayoutUpdate` arrives — or in the degenerate case of a layout with
 /// no windows — this falls back to the single full-frame view, unchanged
 /// from before splits existed.
-pub fn draw(frame: &mut Frame, client: &Client) {
+pub fn draw(frame: &mut Frame, client: &Client, display: &mut Display) {
     let area = frame.area();
     let status = if client.message().is_empty() {
         client.status()
@@ -31,16 +100,25 @@ pub fn draw(frame: &mut Frame, client: &Client) {
         client.message()
     };
     match client.layout().filter(|layout| !layout.windows.is_empty()) {
-        Some(layout) => draw_layout(frame, area, client, layout, status),
+        Some(layout) => {
+            draw_layout(frame, area, client, layout, status, display);
+            let live: Vec<ViewId> = layout.windows.iter().map(|window| window.view).collect();
+            display.retain(&live);
+        }
         None => match client.primary_view() {
-            Some((id, view)) => draw_view(
-                frame,
-                area,
-                view,
-                |id| client.style(id),
-                status,
-                client.panel(id),
-            ),
+            Some((id, view)) => {
+                draw_view(
+                    frame,
+                    area,
+                    id,
+                    view,
+                    |id| client.style(id),
+                    status,
+                    client.panel(id),
+                    display,
+                );
+                display.retain(&[id]);
+            }
             None => {
                 let status_area = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
                 frame.render_widget(Paragraph::new(status), status_area);
@@ -60,7 +138,14 @@ pub fn draw(frame: &mut Frame, client: &Client) {
 /// drawable height and only subtracts the status row for real splits, and
 /// every connection gets a one-window `LayoutUpdate` at Hello — a solo status
 /// row would hide the last text line the server renders.
-fn draw_layout(frame: &mut Frame, area: Rect, client: &Client, layout: &Layout, status: &str) {
+fn draw_layout(
+    frame: &mut Frame,
+    area: Rect,
+    client: &Client,
+    layout: &Layout,
+    status: &str,
+    display: &mut Display,
+) {
     let split = layout.windows.len() >= 2;
     let mut focused_cursor = None;
     for window in &layout.windows {
@@ -77,11 +162,13 @@ fn draw_layout(frame: &mut Frame, area: Rect, client: &Client, layout: &Layout, 
         let cursor = draw_window(
             frame,
             rect,
+            window.view,
             view,
             |id| client.style(id),
             focused,
             split,
             client.panel(window.view),
+            display,
         );
         if focused {
             focused_cursor = cursor;
@@ -127,11 +214,13 @@ fn clamp_to_frame(window: &Window, frame_area: Rect) -> Option<Rect> {
 fn draw_window(
     frame: &mut Frame,
     rect: Rect,
+    view_id: ViewId,
     view: &ViewState,
     style_of: impl Fn(StyleId) -> ProtoStyle,
     focused: bool,
     split: bool,
     panel: Option<&Panel>,
+    display: &mut Display,
 ) -> Option<Position> {
     let text_height = if split {
         rect.height.saturating_sub(1)
@@ -140,10 +229,7 @@ fn draw_window(
     };
     let text_area = Rect::new(rect.x, rect.y, rect.width, text_height);
 
-    render_text(frame, text_area, view, &style_of);
-    if let Some(panel) = panel {
-        draw_panel(frame, text_area, view, panel, &style_of);
-    }
+    let caret = paint_text_area(frame, text_area, view_id, view, &style_of, panel, display);
 
     if split {
         let status_area = Rect::new(rect.x, rect.y + text_height, rect.width, 1);
@@ -157,7 +243,7 @@ fn draw_window(
         );
     }
 
-    cursor_position(view, text_area)
+    caret
 }
 
 /// The label painted on a window's status row (G3-6): the buffer's basename —
@@ -174,26 +260,66 @@ fn window_status_label(path: Option<&str>) -> String {
 
 /// Render `view` into `area`: text in all rows but the last, `status` on the
 /// last, and the primary caret. `style_of` resolves a span's palette id.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_view(
     frame: &mut Frame,
     area: Rect,
+    view_id: ViewId,
     view: &ViewState,
     style_of: impl Fn(StyleId) -> ProtoStyle,
     status: &str,
     panel: Option<&Panel>,
+    display: &mut Display,
 ) {
     let text_height = area.height.saturating_sub(1);
     let text_area = Rect::new(area.x, area.y, area.width, text_height);
     let status_area = Rect::new(area.x, area.y + text_height, area.width, 1);
 
-    render_text(frame, text_area, view, &style_of);
-    if let Some(panel) = panel {
-        draw_panel(frame, text_area, view, panel, &style_of);
-    }
+    let caret = paint_text_area(frame, text_area, view_id, view, &style_of, panel, display);
     frame.render_widget(Paragraph::new(status.to_owned()), status_area);
 
-    if let Some(position) = cursor_position(view, text_area) {
+    if let Some(position) = caret {
         frame.set_cursor_position(position);
+    }
+}
+
+/// Paint one window's text area — the part `draw_view` and `draw_window`
+/// share: settle the view's horizontal scroll on the primary caret (DP-16),
+/// then the text from that scroll, the panel over it, and return the caret's
+/// screen position. The scroll settles before anything paints so the text,
+/// the panel anchor and the caret all read the one value this frame.
+fn paint_text_area(
+    frame: &mut Frame,
+    text_area: Rect,
+    view_id: ViewId,
+    view: &ViewState,
+    style_of: &impl Fn(StyleId) -> ProtoStyle,
+    panel: Option<&Panel>,
+    display: &mut Display,
+) -> Option<Position> {
+    let tab_width = display.tab_width();
+    let text_width = text_area.width.saturating_sub(gutter_in(view, text_area));
+    let left_col = match caret_cell(view, text_area, tab_width) {
+        Some((column, _)) => display.ensure_visible(view_id, column, text_width),
+        None => display.left_col(view_id),
+    };
+
+    render_text(frame, text_area, view, style_of, tab_width, left_col);
+    if let Some(panel) = panel {
+        draw_panel(frame, text_area, view, panel, style_of, tab_width, left_col);
+    }
+    cursor_position(view, text_area, tab_width, left_col)
+}
+
+/// The gutter `text_area` actually paints: the full width when at least one
+/// text cell is left beside it, else none (`render_text`'s rule, shared with
+/// the caret, the panel anchor and the mouse so they can never disagree).
+pub(crate) fn gutter_in(view: &ViewState, text_area: Rect) -> u16 {
+    let full_gutter = gutter_width(view, text_area.height);
+    if text_area.width > full_gutter {
+        full_gutter
+    } else {
+        0
     }
 }
 
@@ -206,21 +332,19 @@ pub fn draw_view(
 /// rendered viewport an absent row can only mean past-EOF — and gets a dim
 /// `~` at the gutter's left edge instead, with no text after it. A window too
 /// narrow for the gutter plus one text cell drops the gutter entirely rather
-/// than squeezing text into nothing. Shared by the single-view fallback
-/// (`draw_view`) and per-window painting (`draw_window`, G3-6) so both stay
-/// pixel-identical over the same inputs.
+/// than squeezing text into nothing. Text paints from display column
+/// `left_col` with tabs at stops of `tab_width` (`visible_spans`). Shared by
+/// the single-view fallback (`draw_view`) and per-window painting
+/// (`draw_window`, G3-6) so both stay pixel-identical over the same inputs.
 fn render_text(
     frame: &mut Frame,
     text_area: Rect,
     view: &ViewState,
     style_of: impl Fn(StyleId) -> ProtoStyle,
+    tab_width: u16,
+    left_col: u16,
 ) {
-    let full_gutter = gutter_width(view, text_area.height);
-    let gutter = if text_area.width > full_gutter {
-        full_gutter
-    } else {
-        0
-    };
+    let gutter = gutter_in(view, text_area);
 
     let mut lines: Vec<Line> = Vec::with_capacity(text_area.height as usize);
     for row in 0..u64::from(text_area.height) {
@@ -232,7 +356,7 @@ fn render_text(
         }
         if let Some(line_spans) = present {
             spans.extend(
-                cluster_aligned(line_spans)
+                visible_spans(line_spans, tab_width, left_col)
                     .into_iter()
                     .map(|(text, style)| Span::styled(text, to_ratatui(style_of(style)))),
             );
@@ -240,6 +364,46 @@ fn render_text(
         lines.push(Line::from(spans));
     }
     frame.render_widget(Paragraph::new(lines), text_area);
+}
+
+/// A line's spans as the painter must see them: cluster-aligned, every tab
+/// expanded to the spaces that reach its next stop of `tab_width`, and the
+/// first `left_col` display cells dropped. `Paragraph` would otherwise write
+/// a raw `\t` as one cell while the terminal jumps to its own stop and the
+/// next repositioned write lands on top of the shifted text — the garble the
+/// DP-15 live check recorded. A cluster straddling the cut — an expanded
+/// tab, a wide char — contributes blank cells for the part past it, the tail
+/// a terminal shows of a tab that began off-screen.
+fn visible_spans(
+    line_spans: &[StyledSpan],
+    tab_width: u16,
+    left_col: u16,
+) -> Vec<(String, StyleId)> {
+    let cut = usize::from(left_col);
+    let mut out = Vec::with_capacity(line_spans.len());
+    let mut col = 0usize;
+    for (text, style) in cluster_aligned(line_spans) {
+        let mut kept = String::with_capacity(text.len());
+        for cluster in text.graphemes(true) {
+            let start = col;
+            let width = width::cluster_width(cluster, start, tab_width);
+            col += width;
+            if col <= cut {
+                continue;
+            }
+            if start < cut {
+                kept.extend(std::iter::repeat_n(' ', col - cut));
+            } else if cluster == "\t" {
+                kept.extend(std::iter::repeat_n(' ', width));
+            } else {
+                kept.push_str(cluster);
+            }
+        }
+        if !kept.is_empty() {
+            out.push((kept, style));
+        }
+    }
+    out
 }
 
 /// A line's spans with every edge on a grapheme-cluster boundary. A style run
@@ -325,12 +489,17 @@ fn gutter_span(index: u64, present: bool, width: u16) -> Span<'static> {
 /// to the window's own rect (a panel that fits nowhere renders truncated —
 /// lossy is legal). Rows arrive pre-paged and pre-styled; trailing pad
 /// inherits each row's last span style so the panel reads as a solid block.
+/// A text anchor shifts by the window's horizontal scroll like the caret
+/// does; rows paint with tabs expanded the way text is, so their widths are
+/// measured on what is painted.
 fn draw_panel(
     frame: &mut Frame,
     text_area: Rect,
     view: &ViewState,
     panel: &Panel,
     style_of: &impl Fn(StyleId) -> ProtoStyle,
+    tab_width: u16,
+    left_col: u16,
 ) {
     if panel.rows.is_empty() || text_area.height == 0 {
         return;
@@ -343,14 +512,9 @@ fn draw_panel(
             if row >= u64::from(text_area.height) {
                 return;
             }
-            let full_gutter = gutter_width(view, text_area.height);
-            let gutter = if text_area.width > full_gutter {
-                full_gutter
-            } else {
-                0
-            };
+            let gutter = gutter_in(view, text_area);
             let line_text = view.line_text(line);
-            let column = width::display_column(&line_text, col);
+            let column = width::display_column(&line_text, col, tab_width).saturating_sub(left_col);
             let max_col = text_area.width.saturating_sub(gutter).saturating_sub(1);
             (text_area.x + gutter + column.min(max_col), row as u16)
         }
@@ -360,13 +524,16 @@ fn draw_panel(
         PanelAnchor::EchoArea => (text_area.x, text_area.height.saturating_sub(1)),
     };
 
-    let width = panel
+    let rows: Vec<Vec<(String, StyleId)>> = panel
         .rows
         .iter()
+        .map(|row| visible_spans(&row.spans, tab_width, 0))
+        .collect();
+    let width = rows
+        .iter()
         .map(|row| {
-            row.spans
-                .iter()
-                .map(|span| width::display_column(&span.text, u64::MAX))
+            row.iter()
+                .map(|(text, _)| width::display_column(text, u64::MAX, tab_width))
                 .sum::<u16>()
         })
         .max()
@@ -390,18 +557,17 @@ fn draw_panel(
         return;
     }
 
-    let lines: Vec<Line> = panel
-        .rows
-        .iter()
+    let lines: Vec<Line> = rows
+        .into_iter()
         .take(usize::from(height))
         .map(|row| {
-            let mut spans: Vec<Span> = Vec::with_capacity(row.spans.len() + 1);
+            let mut spans: Vec<Span> = Vec::with_capacity(row.len() + 1);
             let mut used = 0u16;
             let mut last_style = Style::default();
-            for span in &row.spans {
-                used = used.saturating_add(width::display_column(&span.text, u64::MAX));
-                last_style = to_ratatui(style_of(span.style));
-                spans.push(Span::styled(span.text.clone(), last_style));
+            for (text, style) in row {
+                used = used.saturating_add(width::display_column(&text, u64::MAX, tab_width));
+                last_style = to_ratatui(style_of(style));
+                spans.push(Span::styled(text, last_style));
             }
             if used < width {
                 spans.push(Span::styled(
@@ -418,34 +584,40 @@ fn draw_panel(
     frame.render_widget(Paragraph::new(lines), rect);
 }
 
-/// The screen position of the primary caret within `text_area`, or `None`
-/// when it is scrolled out of the vertical viewport. The column converts the
-/// wire's char-scalar cursor column to an actual display column (G4-2) over
-/// the caret line's cached text, then offsets by the gutter (contract 5) —
-/// `gutter_width` is the same function `render_text` painted with, so the
-/// two can never disagree. Clamped to the text area's right edge so an
-/// over-long line cannot push the caret off-screen.
-fn cursor_position(view: &ViewState, text_area: Rect) -> Option<Position> {
+/// The primary caret as (display column, text row), or `None` when its line
+/// is scrolled out of the vertical viewport. The column converts the wire's
+/// char-scalar cursor column to an actual display column (G4-2) over the
+/// caret line's cached text, tabs at stops of `tab_width`.
+fn caret_cell(view: &ViewState, text_area: Rect, tab_width: u16) -> Option<(u16, u16)> {
     let cursor = view.primary_cursor()?;
     let row = cursor.line.checked_sub(view.top_line)?;
     if row >= u64::from(text_area.height) {
         return None;
     }
-
-    let full_gutter = gutter_width(view, text_area.height);
-    let gutter = if text_area.width > full_gutter {
-        full_gutter
-    } else {
-        0
-    };
-
     let line_text = view.line_text(cursor.line);
-    let column = width::display_column(&line_text, cursor.column);
-    let max_col = text_area.width.saturating_sub(gutter).saturating_sub(1);
+    let column = width::display_column(&line_text, cursor.column, tab_width);
+    Some((column, row as u16))
+}
 
-    let x = u64::from(text_area.x) + u64::from(gutter) + u64::from(column.min(max_col));
-    let y = u64::from(text_area.y) + row;
-    Some(Position::new(x as u16, y as u16))
+/// The screen position of the primary caret within `text_area`, or `None`
+/// when it is scrolled out of the vertical viewport: `caret_cell`'s column
+/// less the horizontal scroll, offset by the gutter (contract 5) —
+/// `gutter_in` is the same rule `render_text` painted with, so the two can
+/// never disagree. Clamped to the text area's right edge so a caret the
+/// scroll has not settled for (a secondary view's, a test's) cannot land
+/// off-screen.
+fn cursor_position(
+    view: &ViewState,
+    text_area: Rect,
+    tab_width: u16,
+    left_col: u16,
+) -> Option<Position> {
+    let (column, row) = caret_cell(view, text_area, tab_width)?;
+    let gutter = gutter_in(view, text_area);
+    let max_col = text_area.width.saturating_sub(gutter).saturating_sub(1);
+    let x = text_area.x + gutter + column.saturating_sub(left_col).min(max_col);
+    let y = text_area.y + row;
+    Some(Position::new(x, y))
 }
 
 fn to_ratatui(style: ProtoStyle) -> Style {
@@ -557,10 +729,12 @@ mod tests {
                 draw_view(
                     frame,
                     frame.area(),
+                    ViewId(1),
                     &view,
                     |_| ProtoStyle::default(),
                     "-- INSERT --",
                     None,
+                    &mut Display::new(8),
                 )
             })
             .unwrap();
@@ -579,7 +753,7 @@ mod tests {
         // 12x3 area → text_area height 2. Caret at (line 0, col 2), top_line 0.
         // Gutter width 4 (only line 0 present); display column of "ab" is 2.
         let text_area = Rect::new(0, 0, 12, 2);
-        let pos = cursor_position(&view("abc", 0, 2), text_area).unwrap();
+        let pos = cursor_position(&view("abc", 0, 2), text_area, 8, 0).unwrap();
         assert_eq!(pos, Position::new(6, 0));
     }
 
@@ -592,7 +766,7 @@ mod tests {
             column: 0,
             primary: true,
         }];
-        assert!(cursor_position(&view, Rect::new(0, 0, 12, 2)).is_none());
+        assert!(cursor_position(&view, Rect::new(0, 0, 12, 2), 8, 0).is_none());
     }
 
     #[test]
@@ -600,8 +774,288 @@ mod tests {
         // A line long enough that its display width outruns the area (12
         // wide, minus a 4-wide gutter leaves 8 text cells) clamps the caret
         // to the last cell rather than rendering off-screen.
-        let pos = cursor_position(&view("abcdefghij", 0, 999), Rect::new(0, 0, 12, 2)).unwrap();
+        let pos =
+            cursor_position(&view("abcdefghij", 0, 999), Rect::new(0, 0, 12, 2), 8, 0).unwrap();
         assert_eq!(pos, Position::new(11, 0));
+    }
+
+    // ── Slices RS-4 / RS-5: tabs and horizontal scroll (DP-15, DP-16) ──
+
+    /// Paint `view` through `draw_view` into a `width`×`height` backend with
+    /// `display`, returning the terminal (its buffer and caret to assert on).
+    fn paint(
+        view: &ViewState,
+        width: u16,
+        height: u16,
+        display: &mut Display,
+    ) -> Terminal<TestBackend> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_view(
+                    frame,
+                    frame.area(),
+                    ViewId(1),
+                    view,
+                    |_| ProtoStyle::default(),
+                    "",
+                    None,
+                    display,
+                )
+            })
+            .unwrap();
+        terminal
+    }
+
+    #[test]
+    fn a_tab_paints_as_spaces_to_the_next_stop() {
+        // The DP-15 live check: a raw `\t` through `Paragraph` moved the
+        // terminal to its own stop and the next write garbled the line.
+        // Expanded, "\ta" is eight blank cells then "a", behind the gutter;
+        // the caret after the tab sits where "a" does.
+        let mut terminal = paint(&view("\ta", 0, 1), 20, 3, &mut Display::new(8));
+        assert_eq!(row_text(terminal.backend(), 0, 20), "  1         a       ");
+        assert_eq!(
+            terminal.get_cursor_position().unwrap(),
+            Position::new(12, 0)
+        );
+    }
+
+    #[test]
+    fn tab_stops_count_from_the_line_start_not_the_gutter() {
+        // "ab\tc": the tab starts at column 2 and reaches column 8 — six
+        // cells — whatever the gutter's width is.
+        let mut terminal = paint(&view("ab\tc", 0, 3), 20, 3, &mut Display::new(8));
+        assert_eq!(row_text(terminal.backend(), 0, 20), "  1 ab      c       ");
+        assert_eq!(
+            terminal.get_cursor_position().unwrap(),
+            Position::new(12, 0)
+        );
+    }
+
+    #[test]
+    fn the_tab_width_option_moves_the_stops() {
+        let mut terminal = paint(&view("\ta\tb", 0, 3), 20, 3, &mut Display::new(4));
+        assert_eq!(row_text(terminal.backend(), 0, 20), "  1     a   b       ");
+        assert_eq!(
+            terminal.get_cursor_position().unwrap(),
+            Position::new(12, 0)
+        );
+    }
+
+    #[test]
+    fn a_tab_keeps_its_span_style() {
+        // The expansion inherits the tab's span style, so a highlighted
+        // tab paints as highlighted blanks — a search match on whitespace
+        // stays visible.
+        let mut lines = BTreeMap::new();
+        lines.insert(
+            0,
+            vec![
+                StyledSpan {
+                    text: "\t".to_owned(),
+                    style: StyleId(1),
+                },
+                StyledSpan {
+                    text: "x".to_owned(),
+                    style: StyleId(0),
+                },
+            ],
+        );
+        let view = ViewState {
+            top_line: 0,
+            lines,
+            ..Default::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(20, 3)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_view(
+                    frame,
+                    frame.area(),
+                    ViewId(1),
+                    &view,
+                    |id| ProtoStyle {
+                        bold: id == StyleId(1),
+                        ..ProtoStyle::default()
+                    },
+                    "",
+                    None,
+                    &mut Display::new(8),
+                )
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        for x in 4..12 {
+            assert!(
+                buffer[(x, 0)].modifier.contains(Modifier::BOLD),
+                "cell {x} carries the tab's style"
+            );
+        }
+        assert!(!buffer[(12, 0)].modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn settle_keeps_the_caret_inside_the_width() {
+        // Inside: unchanged. Past the right edge: the caret lands mid-width.
+        // Left of the scroll: the same rule, floored at 0.
+        assert_eq!(settle(0, 5, 8), 0);
+        assert_eq!(settle(0, 7, 8), 0);
+        assert_eq!(settle(0, 8, 8), 4);
+        assert_eq!(settle(6, 20, 8), 16);
+        assert_eq!(settle(4, 3, 8), 0);
+        assert_eq!(settle(10, 5, 8), 1);
+        assert_eq!(settle(10, 0, 8), 0);
+        // A zero-width text area (the gutter ate it) changes nothing.
+        assert_eq!(settle(3, 1, 0), 3);
+        assert_eq!(settle(3, 10, 0), 3);
+    }
+
+    #[test]
+    fn typing_past_the_right_edge_scrolls_the_caret_into_view() {
+        // 12 wide, a 4-wide gutter: 8 text cells. A caret at display column
+        // 10 is past them, so the view scrolls to put it mid-width — left
+        // column 6 — and the text paints from there.
+        let mut display = Display::new(8);
+        let mut terminal = paint(&view("abcdefghijklmnop", 0, 10), 12, 3, &mut display);
+        assert_eq!(display.left_col(ViewId(1)), 6);
+        assert_eq!(row_text(terminal.backend(), 0, 12), "  1 ghijklmn");
+        assert_eq!(terminal.get_cursor_position().unwrap(), Position::new(8, 0));
+
+        // The caret moves within the scrolled window: nothing jumps.
+        let mut terminal = paint(&view("abcdefghijklmnop", 0, 13), 12, 3, &mut display);
+        assert_eq!(display.left_col(ViewId(1)), 6);
+        assert_eq!(
+            terminal.get_cursor_position().unwrap(),
+            Position::new(11, 0)
+        );
+
+        // `<home>`: column 0 is left of the scroll, so the view jumps back.
+        let mut terminal = paint(&view("abcdefghijklmnop", 0, 0), 12, 3, &mut display);
+        assert_eq!(display.left_col(ViewId(1)), 0);
+        assert_eq!(row_text(terminal.backend(), 0, 12), "  1 abcdefgh");
+        assert_eq!(terminal.get_cursor_position().unwrap(), Position::new(4, 0));
+    }
+
+    #[test]
+    fn a_caret_off_the_vertical_viewport_leaves_the_scroll_alone() {
+        let mut display = Display::new(8);
+        paint(&view("abcdefghijklmnop", 0, 12), 12, 3, &mut display);
+        assert_eq!(display.left_col(ViewId(1)), 8);
+        let mut scrolled_away = view("abcdefghijklmnop", 5, 0);
+        scrolled_away.cursors[0].line = 0;
+        let mut terminal = paint(&scrolled_away, 12, 3, &mut display);
+        assert_eq!(display.left_col(ViewId(1)), 8);
+        // Line 5 paints from the kept scroll; no caret is placed.
+        assert_eq!(row_text(terminal.backend(), 0, 12), "  6 ijklmnop");
+        assert_eq!(terminal.get_cursor_position().unwrap(), Position::new(0, 0));
+    }
+
+    #[test]
+    fn a_tab_cut_by_the_scroll_pads_its_tail() {
+        // "ab\tcdefghijk": the tab fills columns 2..8. A caret on "c"
+        // (display column 8) in 8 text cells scrolls to column 4 — inside
+        // the tab — so the row opens with the tab's remaining four blanks.
+        let mut display = Display::new(8);
+        let mut terminal = paint(&view("ab\tcdefghijk", 0, 3), 12, 3, &mut display);
+        assert_eq!(display.left_col(ViewId(1)), 4);
+        assert_eq!(row_text(terminal.backend(), 0, 12), "  1     cdef");
+        assert_eq!(terminal.get_cursor_position().unwrap(), Position::new(8, 0));
+    }
+
+    #[test]
+    fn a_wide_cluster_cut_by_the_scroll_pads_its_remainder() {
+        // "日本語abcdefgh": 語 spans cells 4..6. A caret on "d" (cell 9)
+        // scrolls to column 5, cutting 語 in half: one blank for its
+        // second cell, then "abcdefg".
+        let mut display = Display::new(8);
+        let mut terminal = paint(&view("日本語abcdefgh", 0, 6), 12, 3, &mut display);
+        assert_eq!(display.left_col(ViewId(1)), 5);
+        assert_eq!(row_text(terminal.backend(), 0, 12), "  1  abcdefg");
+        assert_eq!(terminal.get_cursor_position().unwrap(), Position::new(8, 0));
+    }
+
+    #[test]
+    fn tabs_and_scroll_compose() {
+        // Tab width 4: "\tabcdefghijklmnop" puts "a" at column 4 and the
+        // caret after "k" at column 15; 8 text cells scroll to 11, which is
+        // "h".
+        let mut display = Display::new(4);
+        let mut terminal = paint(&view("\tabcdefghijklmnop", 0, 12), 12, 3, &mut display);
+        assert_eq!(display.left_col(ViewId(1)), 11);
+        assert_eq!(row_text(terminal.backend(), 0, 12), "  1 hijklmno");
+        assert_eq!(terminal.get_cursor_position().unwrap(), Position::new(8, 0));
+    }
+
+    #[test]
+    fn the_panel_anchor_shifts_with_the_scroll() {
+        // The caret at column 12 scrolls the 8-cell text area to column 8;
+        // a panel anchored at column 10 opens at screen column 4 + 2.
+        let view = multi_line_view(&["abcdefghijklmnop", "second"], 0, 0, 12);
+        let panel = Panel {
+            view: ViewId(1),
+            anchor: PanelAnchor::Text { line: 0, col: 10 },
+            rows: vec![PanelRow {
+                spans: vec![StyledSpan {
+                    text: "hi".to_owned(),
+                    style: StyleId(0),
+                }],
+            }],
+            selected: None,
+        };
+        let mut display = Display::new(8);
+        let mut terminal = Terminal::new(TestBackend::new(12, 4)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_view(
+                    frame,
+                    frame.area(),
+                    ViewId(1),
+                    &view,
+                    |_| ProtoStyle::default(),
+                    "",
+                    Some(&panel),
+                    &mut display,
+                )
+            })
+            .unwrap();
+        assert_eq!(display.left_col(ViewId(1)), 8);
+        assert_eq!(&row_text(terminal.backend(), 1, 12)[6..8], "hi");
+    }
+
+    #[test]
+    fn a_views_scroll_is_forgotten_when_it_leaves_the_layout() {
+        let mut display = Display::new(8);
+        let wide = "abcdefghijklmnopqrstuvwxyz";
+        let two = client_with(
+            vec![snapshot(ViewId(1), wide, 20), snapshot(ViewId(2), wide, 20)],
+            Some(Layout {
+                windows: vec![
+                    window(1, ViewId(1), 0, 0, 12, 3),
+                    window(2, ViewId(2), 0, 3, 12, 3),
+                ],
+                focused: ViewId(1),
+            }),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(12, 7)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &two, &mut display))
+            .unwrap();
+        assert_eq!(display.left_col(ViewId(1)), 16);
+        assert_eq!(display.left_col(ViewId(2)), 16);
+
+        let one = client_with(
+            vec![snapshot(ViewId(1), wide, 20)],
+            Some(Layout {
+                windows: vec![window(1, ViewId(1), 0, 0, 12, 6)],
+                focused: ViewId(1),
+            }),
+        );
+        terminal
+            .draw(|frame| draw(frame, &one, &mut display))
+            .unwrap();
+        assert_eq!(display.left_col(ViewId(1)), 16);
+        assert_eq!(display.left_col(ViewId(2)), 0);
     }
 
     // ── Layout-driven multi-window painting (G3-6) ─────────────────────
@@ -718,7 +1172,9 @@ mod tests {
         // 24 layout rows (12 + 12) plus one more for the global message/status
         // line, which the layout area itself excludes (G3-6).
         let mut terminal = Terminal::new(TestBackend::new(80, 25)).unwrap();
-        terminal.draw(|frame| draw(frame, &client)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &client, &mut Display::new(8)))
+            .unwrap();
 
         // Each window's single present line gets a 4-wide gutter ("  1 ").
         // The top window's label is its path's basename (G5-3); the bottom
@@ -764,7 +1220,9 @@ mod tests {
 
         // 5 window rows plus the global message/status row.
         let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
-        terminal.draw(|frame| draw(frame, &client)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &client, &mut Display::new(8)))
+            .unwrap();
 
         // Text occupies every row of the rect, including the last, which a
         // split layout would have spent on the window status row. All 5
@@ -797,7 +1255,9 @@ mod tests {
         let client = client_with(vec![snapshot(ViewId(1), "solo", 2)], None);
 
         let mut terminal = Terminal::new(TestBackend::new(12, 3)).unwrap();
-        terminal.draw(|frame| draw(frame, &client)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &client, &mut Display::new(8)))
+            .unwrap();
 
         // Gutter width 4 (only line 0 present); caret at col 2 offsets by it.
         assert_eq!(row_text(terminal.backend(), 0, 12).trim_end(), "  1 solo");
@@ -828,7 +1288,9 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
         // Must not panic, even though the first rect overflows the frame and
         // the second lies entirely outside it.
-        terminal.draw(|frame| draw(frame, &client)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &client, &mut Display::new(8)))
+            .unwrap();
 
         assert_eq!(
             row_text(terminal.backend(), 0, 20).trim_end(),
@@ -858,10 +1320,12 @@ mod tests {
                 draw_view(
                     frame,
                     frame.area(),
+                    ViewId(1),
                     &view,
                     |_| ProtoStyle::default(),
                     "",
                     None,
+                    &mut Display::new(8),
                 )
             })
             .unwrap();
@@ -892,10 +1356,12 @@ mod tests {
                 draw_view(
                     frame,
                     frame.area(),
+                    ViewId(1),
                     &view,
                     |_| ProtoStyle::default(),
                     "",
                     None,
+                    &mut Display::new(8),
                 )
             })
             .unwrap();
@@ -947,10 +1413,12 @@ mod tests {
                 draw_view(
                     frame,
                     frame.area(),
+                    ViewId(1),
                     &view,
                     |_| ProtoStyle::default(),
                     "",
                     None,
+                    &mut Display::new(8),
                 )
             })
             .unwrap();
@@ -974,10 +1442,12 @@ mod tests {
                 draw_view(
                     frame,
                     frame.area(),
+                    ViewId(1),
                     &view,
                     |_| ProtoStyle::default(),
                     "",
                     None,
+                    &mut Display::new(8),
                 )
             })
             .unwrap();
@@ -1014,10 +1484,12 @@ mod tests {
                 draw_view(
                     frame,
                     frame.area(),
+                    ViewId(1),
                     &view,
                     |_| ProtoStyle::default(),
                     "",
                     Some(&panel),
+                    &mut Display::new(8),
                 )
             })
             .unwrap();
@@ -1059,10 +1531,12 @@ mod tests {
                 draw_view(
                     frame,
                     frame.area(),
+                    ViewId(1),
                     &view,
                     |_| ProtoStyle::default(),
                     "",
                     Some(&panel),
+                    &mut Display::new(8),
                 )
             })
             .unwrap();
@@ -1097,10 +1571,12 @@ mod tests {
                 draw_view(
                     frame,
                     frame.area(),
+                    ViewId(1),
                     &view,
                     |_| ProtoStyle::default(),
                     "",
                     None,
+                    &mut Display::new(8),
                 )
             })
             .unwrap();

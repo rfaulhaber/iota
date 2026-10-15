@@ -2241,8 +2241,13 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     =describe-mode=, =list-modes=/=list-hooks=/=list-bindings=, the hook
     registry, command =source= and =alias=, =bindings_for=, every
     package reaching help and the command line, the three DP-11 error
-    echoes; as-built in the design's §12. Next RS-4/RS-5 (client-side,
-    can run beside RS-6).
+    echoes; as-built in the design's §12. Later 2026-10-15: RS-4
+    (tabs — the live check found the TUI garbling tab-indented lines,
+    not merely shifting them; =--tab-width=, tab stops in both clients,
+    settings =tab_width= and =indent.use_tabs=) and RS-5 (horizontal
+    scroll in both clients, per view, nothing on the wire) landed. Next
+    RS-6 (the generated blocks and the manual skeleton); RS-10 is
+    unblocked.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:

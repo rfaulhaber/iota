@@ -130,7 +130,12 @@ bundle, a generated data file — costs 450–480 µs of server time per
 keystroke against 25–30 µs for the same bytes wrapped, and the client
 re-parses that line on every update; a multi-MiB line crosses the
 keystroke budget. Every other per-keystroke path is capped (=MATCH_CAP=,
-=CANDIDATE_CAP=, =DIAGNOSTIC_CAP=, =PREFIX_SCAN_MAX=). The fix is a
-column-clipped =LineUpdate=, which needs a window vocabulary the frozen
-wire does not carry yet and belongs with horizontal scrolling
-(=docs/tui.org=, still open).
+=CANDIDATE_CAP=, =DIAGNOSTIC_CAP=, =PREFIX_SCAN_MAX=). Horizontal
+scrolling itself is client-side since Phase 12 (RS-5): the caret stays
+visible on any line the client can lay out, and the client's column
+math is linear in the line. The fix for the cost is a column-clipped
+=LineUpdate=, which needs a window vocabulary the frozen wire does not
+carry: a client→server =Viewport= message carrying the horizontal
+window and a windowed line message, two additive arms at a (2, 2)
+bump, gated on a dogfood complaint about a line over 100 KB
+(=docs/documentation_and_polish.org= DP-16).

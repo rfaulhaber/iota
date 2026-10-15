@@ -57,6 +57,10 @@ pub(crate) struct AccessWin {
     pub label: String,
     /// Text rect in physical px: x, y, w, text height (status row excluded).
     pub rect: (f32, f32, f32, f32),
+    /// The window's horizontal scroll in physical px (DP-16): line geometry
+    /// is line-origin-relative, and the origin sits that far left of the
+    /// rect's edge.
+    pub left_px: f32,
     pub focused: bool,
     /// The primary cursor as (line, char column) — set only for the focused
     /// window; the caret becomes the container's degenerate selection when
@@ -234,9 +238,14 @@ pub(crate) fn build_tree(
         let mut children: Vec<NodeId> = Vec::new();
         for line in &win.lines {
             let chunks = chunk_line(&line.text, &line.chars, true);
-            children.extend(push_runs(&mut nodes, chunks, line.y, line_h, wx, |c| {
-                run_id(win.key, line.line, c)
-            }));
+            children.extend(push_runs(
+                &mut nodes,
+                chunks,
+                line.y,
+                line_h,
+                wx - win.left_px,
+                |c| run_id(win.key, line.line, c),
+            ));
         }
         if let Some((cursor_line, col)) = win.cursor
             && let Some(line) = win.lines.iter().find(|line| line.line == cursor_line)
@@ -333,6 +342,7 @@ mod tests {
             key: 7,
             label: "alpha.txt".into(),
             rect: (0.0, 0.0, 800.0, 400.0),
+            left_px: 0.0,
             focused: true,
             cursor,
             lines,

@@ -620,7 +620,8 @@ idle frames, =C-w q= collapsing to the full drawable height, =:q= exit 0.
 Drag selections and ctrl-click cursor addition; middle-click paste;
 status-row clicks (focus or resize); a line-number toggle/relative
 numbers (wants settings on the wire); tab-width handling in display
-columns (tabs render as ratatui gives them, pre-existing); grapheme-exact
+columns (tabs render as ratatui gives them, pre-existing — landed
+2026-10-15, Phase 12 RS-4); grapheme-exact
 columns in core (scalar approximation stands); prompt history/completion;
 vim's initial-state gap and =edit=-creates-new-files (both discovered in
 the G-4 smoke, queued for G-5 dogfooding — see as-built).
@@ -953,5 +954,6 @@ from gap to fix:
   command in both packages).
 - Stale =message= persists → *closed, G4-8* (5 s client-side clear).
 
-Still open after G-4: horizontal scroll, plus the per-slice deferred
-lists above (§G-1, §G-3, §G-4 gaps).
+Still open after G-4: horizontal scroll (landed 2026-10-15, Phase 12
+RS-5, client-side per =docs/documentation_and_polish.org= DP-16), plus
+the per-slice deferred lists above (§G-1, §G-3, §G-4 gaps).

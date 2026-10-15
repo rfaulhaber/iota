@@ -4856,6 +4856,138 @@ pub(crate) mod tests {
         assert!(status.contains("level 1"), "got: {status}");
     }
 
+    // ── Slice RS-4: tabs on the server side (DP-15) ─────────────────────
+
+    /// A rust buffer indented with the wrong tabs, reindented under
+    /// `indent.use_tabs` off and on through `probe` (which attaches the
+    /// language, sets the option, and reindents every line).
+    fn probe_use_tabs(rt: &LuaRuntime, use_tabs: bool) {
+        runtime_define(
+            rt,
+            &format!(
+                r#"iota.command.define("probe", function(ctx)
+                     ctx.buffer:set_language("rust")
+                     iota.settings.set("indent.use_tabs", {use_tabs}, {{ buffer = ctx.buffer }})
+                     for i = 0, ctx.buffer:len_lines() - 1 do
+                       iota.syntax.reindent_line(ctx.buffer, i)
+                     end
+                     UNIT = iota.syntax.indent_unit(ctx.buffer)
+                   end)"#
+            ),
+        );
+    }
+
+    #[tokio::test]
+    async fn reindent_line_replaces_tabs_with_spaces_when_use_tabs_is_off() {
+        let (rt, mut d, mut r, v) = setup();
+        // Tab-indented at the wrong depths, with one mixed run: the whole
+        // leading run is replaced from the tree's level, so what was there
+        // never matters.
+        r.feed_text(
+            rt.lua(),
+            &mut d,
+            TEST_CLIENT,
+            v,
+            "fn main() {\n\t\tif x {\n \ta();\n\t}\n}",
+        )
+        .unwrap();
+        probe_use_tabs(&rt, false);
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe", &[])
+                .unwrap()
+        );
+        assert_eq!(rt.eval::<String>("UNIT").unwrap(), "    ");
+        assert_eq!(
+            view_text(&rt, v),
+            "fn main() {\n    if x {\n        a();\n    }\n}",
+        );
+    }
+
+    #[tokio::test]
+    async fn reindent_line_writes_one_tab_per_level_when_use_tabs_is_on() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(
+            rt.lua(),
+            &mut d,
+            TEST_CLIENT,
+            v,
+            "fn main() {\n    if x {\n\t  a();\n    }\n}",
+        )
+        .unwrap();
+        probe_use_tabs(&rt, true);
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe", &[])
+                .unwrap()
+        );
+        assert_eq!(rt.eval::<String>("UNIT").unwrap(), "\t");
+        assert_eq!(view_text(&rt, v), "fn main() {\n\tif x {\n\t\ta();\n\t}\n}");
+    }
+
+    #[tokio::test]
+    async fn describe_indent_reports_the_unit() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(
+            rt.lua(),
+            &mut d,
+            TEST_CLIENT,
+            v,
+            "fn main() {\nlet x = 1;\n}",
+        )
+        .unwrap();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("tabs", function(ctx)
+                 ctx.buffer:set_language("rust")
+                 iota.settings.set("indent.use_tabs", ctx.args[1] == "on", { buffer = ctx.buffer })
+               end)"#,
+        );
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "k"); // caret onto the body line
+        let status_after = |r: &mut InputRouter, d: &mut Dispatcher, on: &str| {
+            r.feed_command(rt.lua(), d, TEST_CLIENT, v, "tabs", &[on.into()])
+                .unwrap();
+            r.feed_command(rt.lua(), d, TEST_CLIENT, v, "describe-indent", &[])
+                .unwrap();
+            let effects = rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
+            effects
+                .iter()
+                .rev()
+                .find_map(|e| match e {
+                    ui::UiEffect::Status(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        // Spaces: the language default of four. Tabs: one per level, with
+        // the buffer's `tab_width` so the reader knows what the author
+        // assumed.
+        let spaces = status_after(&mut r, &mut d, "off");
+        assert_eq!(spaces, "indent: level 1, unit 4 spaces");
+        let tabs = status_after(&mut r, &mut d, "on");
+        assert_eq!(tabs, "indent: level 1, unit tab (8 columns)");
+    }
+
+    #[tokio::test]
+    async fn tab_width_is_a_buffer_setting_with_a_default_of_eight() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("probe", function(ctx)
+                 DEFAULT = iota.settings.get("tab_width", { buffer = ctx.buffer })
+                 USE_TABS = iota.settings.get("indent.use_tabs", { buffer = ctx.buffer })
+                 iota.settings.set("tab_width", 4, { buffer = ctx.buffer })
+                 SET = iota.settings.get("tab_width", { buffer = ctx.buffer })
+                 SCOPE = iota.settings.describe("tab_width").scope
+               end)"#,
+        );
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "probe", &[])
+            .unwrap();
+        assert_eq!(rt.eval::<i64>("DEFAULT").unwrap(), 8);
+        assert!(!rt.eval::<bool>("USE_TABS").unwrap());
+        assert_eq!(rt.eval::<i64>("SET").unwrap(), 4);
+        assert_eq!(rt.eval::<String>("SCOPE").unwrap(), "buffer");
+    }
+
     // ── Register model (Slice D-6a, keymap-state-mode.org §9.4) ─────────
 
     /// First slot of a register, or "" if empty/absent.

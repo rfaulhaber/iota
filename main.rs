@@ -33,8 +33,19 @@ use iota::{Args, Mode};
 /// Which concrete client renders this session (the server side is identical).
 enum Ui {
     Debug,
-    Tui,
+    Tui(iota_tui::Options),
     Gui(iota_gui::Options),
+}
+
+/// `--tab-width` outside 1..=16 is clamped with a warning rather than
+/// refused (DP-15): a typo in a shell alias should not keep the editor from
+/// opening.
+fn clamp_tab_width(requested: u16) -> u16 {
+    let clamped = requested.clamp(1, 16);
+    if clamped != requested {
+        log::warn!("--tab-width {requested} is outside 1..16; using {clamped}");
+    }
+    clamped
 }
 
 fn main() {
@@ -48,6 +59,7 @@ fn main() {
         font,
         font_size,
         no_animate,
+        tab_width,
         mode,
         file,
         mirror,
@@ -55,6 +67,7 @@ fn main() {
         ..
     } = args;
 
+    let tab_width = clamp_tab_width(tab_width);
     let ui = if debug {
         Ui::Debug
     } else if gui {
@@ -63,9 +76,10 @@ fn main() {
             font_family: font,
             font_size: font_size.unwrap_or(defaults.font_size),
             animate: !no_animate,
+            tab_width,
         })
     } else {
-        Ui::Tui
+        Ui::Tui(iota_tui::Options { tab_width })
     };
 
     match mode {
@@ -269,8 +283,8 @@ fn run_client(mut client: Client, ui: Ui, file: Option<Utf8PathBuf>, mirror: boo
                 log::error!("client i/o error: {err}");
             }
         }
-        Ui::Tui => {
-            if let Err(err) = iota_tui::run(&mut client) {
+        Ui::Tui(options) => {
+            if let Err(err) = iota_tui::run(&mut client, options) {
                 log::error!("client i/o error: {err}");
             }
         }

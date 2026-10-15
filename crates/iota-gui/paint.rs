@@ -88,17 +88,21 @@ pub(crate) fn span_color(style: &ProtoStyle) -> glyphon::Color {
 /// input, so ligatures survive a highlighter's span cuts), colored per span
 /// at shape time. Width is unbounded (`set_size` width `None`): lines never
 /// wrap, the paint bounds clip instead — which also keeps resizes from
-/// invalidating shaped lines.
+/// invalidating shaped lines. Tabs shape to the next stop of `tab_width`
+/// (DP-15): the tab glyph's advance is the distance to its stop, so every
+/// reader of the layout — caret, click, accessibility — sees it.
 pub(crate) fn shape_line(
     font_system: &mut glyphon::FontSystem,
     family: Option<&str>,
     font_size: f32,
     line_h: f32,
+    tab_width: u16,
     spans: &[StyledSpan],
     style_of: impl Fn(StyleId) -> ProtoStyle,
 ) -> glyphon::Buffer {
     let mut buffer = glyphon::Buffer::new(font_system, glyphon::Metrics::new(font_size, line_h));
     buffer.set_size(None, Some(line_h));
+    buffer.set_tab_width(tab_width);
     let rich: Vec<(&str, glyphon::Attrs)> = spans
         .iter()
         .map(|span| {
@@ -124,11 +128,13 @@ pub(crate) fn shape_plain(
     family: Option<&str>,
     font_size: f32,
     line_h: f32,
+    tab_width: u16,
     text: &str,
     color: glyphon::Color,
 ) -> glyphon::Buffer {
     let mut buffer = glyphon::Buffer::new(font_system, glyphon::Metrics::new(font_size, line_h));
     buffer.set_size(None, Some(line_h));
+    buffer.set_tab_width(tab_width);
     buffer.set_text(
         text,
         &base_attrs(family).color(color),
@@ -417,6 +423,20 @@ pub(crate) fn char_geometry(buffer: &glyphon::Buffer, text: &str) -> Vec<(f32, f
         }
     }
     out
+}
+
+// ── Horizontal scroll (DP-16) ───────────────────────────────────────────
+
+/// The scroll that keeps a caret at line-relative `x` with `advance` wide
+/// inside a window `width` px wide: `current` when it already does, else the
+/// caret's x less half the width, floored at 0 — the TUI's `settle`, in
+/// pixels. A window too narrow for one caret changes nothing.
+pub(crate) fn settle_px(current: f32, x: f32, advance: f32, width: f32) -> f32 {
+    if width <= advance || (x >= current && x + advance <= current + width) {
+        current
+    } else {
+        (x - width / 2.0).max(0.0)
+    }
 }
 
 // ── Animation-frame geometry (GC-2) ─────────────────────────────────────
@@ -762,6 +782,21 @@ mod tests {
         // A whole-line offset includes the fully-revealed line above and
         // excludes the fully-hidden one below.
         assert_eq!(visible_range(20.0, 20.0, 2020.0), -1..100);
+    }
+
+    #[test]
+    fn settle_px_keeps_the_caret_inside_the_window() {
+        // Inside: unchanged (the caret's whole advance must fit).
+        assert_eq!(settle_px(0.0, 50.0, 10.0, 200.0), 0.0);
+        assert_eq!(settle_px(0.0, 190.0, 10.0, 200.0), 0.0);
+        // Its right edge past the window: re-centred.
+        assert_eq!(settle_px(0.0, 195.0, 10.0, 200.0), 95.0);
+        assert_eq!(settle_px(100.0, 400.0, 10.0, 200.0), 300.0);
+        // Left of the scroll: the same rule, floored at 0.
+        assert_eq!(settle_px(100.0, 50.0, 10.0, 200.0), 0.0);
+        assert_eq!(settle_px(300.0, 250.0, 10.0, 200.0), 150.0);
+        // A window narrower than one caret changes nothing.
+        assert_eq!(settle_px(30.0, 100.0, 10.0, 8.0), 30.0);
     }
 
     #[test]

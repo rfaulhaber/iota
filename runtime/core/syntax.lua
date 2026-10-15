@@ -277,6 +277,17 @@ iota.syntax.indent_units = {
 -- The `indent_width` setting (E-3). No default: an unset width falls through to
 -- the language default in `indent_units`, so the neutral `:set-language` path is
 -- unchanged while `set-option`/a mode's `settings.indent_width` can override it.
+--
+-- Indentation policy is the server's; how a tab *displays* is the client's
+-- (docs/documentation_and_polish.org DP-15): `tab_width` here is the width
+-- the buffer's author assumes — what `describe-indent` reports and what a
+-- mode or `init.lua` records for a file type — and the clients' `--tab-width`
+-- flag is the width the terminal or window paints. Both default to 8, the
+-- width terminals, `cat`, `git diff` and gofmt assume, so a fresh install
+-- agrees with itself; settings are not on the wire, so they can disagree.
+-- `indent.use_tabs` makes one level one tab (gofmt's and a Makefile's
+-- model), with `indent_width` keeping its meaning of spaces per level for
+-- buffers that indent with spaces.
 if iota.settings then
   iota.settings.define({
     name = "indent_width",
@@ -284,14 +295,43 @@ if iota.settings then
     doc = "spaces per indent level; overrides the language default",
     scope = "buffer",
   })
+  iota.settings.define({
+    name = "tab_width",
+    type = "integer",
+    default = 8,
+    doc = "columns a tab in this buffer is written for; the clients paint tabs at their own --tab-width",
+    scope = "buffer",
+  })
+  iota.settings.define({
+    name = "indent.use_tabs",
+    type = "boolean",
+    default = false,
+    doc = "indent with one tab per level instead of indent_width spaces",
+    scope = "buffer",
+  })
 end
 
--- One indent level's whitespace for `buf`: the resolved `indent_width` (as
--- spaces) when set at any scope, else the language default, else four spaces.
+-- One indent level's whitespace for `buf`: a tab when `indent.use_tabs`,
+-- else the resolved `indent_width` (as spaces) when set at any scope, else
+-- the language default, else four spaces.
 function iota.syntax.indent_unit(buf)
-  local width = iota.settings and iota.settings.get("indent_width", { buffer = buf })
+  if not iota.settings then
+    return iota.syntax.indent_units[buf:language()] or "    "
+  end
+  if iota.settings.get("indent.use_tabs", { buffer = buf }) then return "\t" end
+  local width = iota.settings.get("indent_width", { buffer = buf })
   if width then return (" "):rep(width) end
   return iota.syntax.indent_units[buf:language()] or "    "
+end
+
+-- `indent_unit` for people: "tab (8 columns)" or "4 spaces".
+function iota.syntax.describe_unit(buf)
+  local unit = iota.syntax.indent_unit(buf)
+  if unit == "\t" then
+    local width = iota.settings and iota.settings.get("tab_width", { buffer = buf }) or 8
+    return string.format("tab (%d columns)", width)
+  end
+  return string.format("%d space%s", #unit, #unit == 1 and "" or "s")
 end
 
 -- A line's indent anchor: the byte offset of its first non-blank character
@@ -361,10 +401,13 @@ function iota.syntax.indent_at(buf, line)
 end
 
 -- Rewrite `line`'s leading whitespace to the computed level (IN-5): the
--- whole run is replaced with `indent_unit(buf):rep(level)`, so the result
--- is deterministic regardless of what was there. Returns whether the buffer
--- changed. Carets ride the mark bias (IN-6): a caret at line start is pushed
--- past the inserted indent, one inside the old run lands at first non-blank.
+-- whole run — spaces, tabs, or a mix of both — is replaced with
+-- `indent_unit(buf):rep(level)`, so the result is deterministic regardless
+-- of what was there: a space-indented line in a `use_tabs` buffer comes out
+-- in tabs, and a tab-indented one in a spaces buffer comes out in spaces.
+-- Returns whether the buffer changed. Carets ride the mark bias (IN-6): a
+-- caret at line start is pushed past the inserted indent, one inside the old
+-- run lands at first non-blank.
 function iota.syntax.reindent_line(buf, line)
   local level = iota.syntax.indent_at(buf, line)
   if not level then return false end
@@ -425,9 +468,9 @@ iota.command.define("describe-indent", function(ctx)
     iota.status("describe-indent: no opinion (no language, query, or inside a string)")
     return
   end
-  iota.status(string.format("indent: level %d, unit %q",
-    level, iota.syntax.indent_unit(ctx.buffer)))
-end, { desc = "Show the computed indent level at the cursor" })
+  iota.status(string.format("indent: level %d, unit %s",
+    level, iota.syntax.describe_unit(ctx.buffer)))
+end, { desc = "Show the computed indent level and unit at the cursor" })
 
 -- Report the named-node chain at the primary caret (innermost first) on the
 -- status line — the `treesit-inspect` / `:InspectTree` debugging lineage.
