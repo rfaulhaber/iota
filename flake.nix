@@ -34,7 +34,23 @@
         pkgs,
         system,
         ...
-      }: {
+      }: let
+        # GUI clients (docs/gui.org, GC slices): winit/wgpu binaries dlopen
+        # these at runtime, and a Nix-built binary finds them only through
+        # its own library path — libGL covers the EGL/GL fallback wgpu probes
+        # when Vulkan is unavailable. Linux only; macOS links its frameworks.
+        guiRuntimeLibs = pkgs.lib.optionals pkgs.stdenv.isLinux (with pkgs; [
+          wayland
+          libxkbcommon
+          vulkan-loader
+          libGL
+          libx11
+          libxcursor
+          libxrandr
+          libxi
+          libxcb
+        ]);
+      in {
         _module.args.pkgs = import inputs.nixpkgs {
           inherit system;
           overlays = [
@@ -50,6 +66,20 @@
             version = cargoToml.package.version;
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
+            nativeBuildInputs = [pkgs.makeWrapper];
+            # `nix run github:rfaulhaber/iota -- --gui` opens a window only
+            # if the wrapped binary can find the GUI's runtime libraries.
+            postFixup = pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+              wrapProgram $out/bin/${projectName} \
+                --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath guiRuntimeLibs}
+            '';
+            meta = {
+              description = "A text editor with a Rust core and a Lua runtime";
+              homepage = "https://github.com/rfaulhaber/iota";
+              license = pkgs.lib.licenses.agpl3Plus;
+              mainProgram = projectName;
+              platforms = pkgs.lib.platforms.unix;
+            };
           };
           default = self'.packages.${projectName};
         };
@@ -66,21 +96,7 @@
           # B finding); harmless for the rest of the workspace.
           nativeBuildInputs = [pkgs.pkg-config];
           buildInputs = [pkgs.fontconfig];
-          # GUI clients (docs/gui.org, GC slices): winit/wgpu binaries dlopen
-          # these at runtime, and Nix-built binaries find them only via the
-          # linker path — libGL covers the EGL/GL fallback wgpu probes when
-          # Vulkan is unavailable.
-          env.LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (with pkgs; [
-            wayland
-            libxkbcommon
-            vulkan-loader
-            libGL
-            libx11
-            libxcursor
-            libxrandr
-            libxi
-            libxcb
-          ]);
+          env.LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath guiRuntimeLibs;
         };
       };
 

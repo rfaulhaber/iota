@@ -104,6 +104,27 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked --no-fail-fast
 
+  # The flake is what README's `nix run` promises and nothing else exercises
+  # it: a cold `nix build` of the package (no binary cache beyond nixpkgs's),
+  # then the built binary answers for itself.
+  nix:
+    name: Nix build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Build
+        run: nix build --print-build-logs
+
+      - name: Smoke
+        run: |
+          set -euo pipefail
+          ./result/bin/iota --version
+          ./result/bin/iota --help | grep -q 'Usage: iota'
+
   # macOS minutes bill at 10x and Windows at 2x on a private repo, so
   # cross-platform coverage gates main (pushes and PRs targeting it)
   # rather than burning the budget on every dev push.

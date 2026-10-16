@@ -1872,3 +1872,15 @@ longer call =iota.cursor_style=. Test:
 =a_states_declared_cursor_shape_is_pushed_on_entry= (operator-pending
 underline, normal block); the server's mirror test is unchanged. The
 =View:delete_line= comment is fixed in its own commit.
+
+2026-10-16, the flake and its CI job (DP-30's RS-11 share): the
+package gains =meta= (=agpl3Plus=, =mainProgram=, =platforms.unix=)
+and, on Linux, a =wrapProgram= that prefixes =LD_LIBRARY_PATH= with
+the GUI's runtime libraries — the list the dev shell already carried,
+now one =guiRuntimeLibs= binding both use, empty on darwin. =ci.yml=
+gains a =nix= job (the Determinate installer, =nix build
+--print-build-logs=, then =--version= and =--help= from =result=).
+Baseline: =nix build= of the unchanged flake already succeeded (the
+GUI crates build without fontconfig in =buildInputs=; the dev shell's
+=pkg-config=/=fontconfig= are a dev-time convenience), so the change is
+the wrapper and the metadata only.

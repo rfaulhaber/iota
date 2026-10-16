@@ -520,6 +520,14 @@ lands.
 - Both bumps done under the beta interoperability waiver and re-pinned
   in the golden-message corpus; neither is a Lua-surface break.
 
+** Fixed (2026-10-16 the flake)
+- =nix run github:rfaulhaber/iota -- --gui= opens a window on NixOS:
+  the flake's package wraps the binary with the GUI's runtime
+  libraries (wayland, xkbcommon, the Vulkan loader, GL, X11), which a
+  Nix-built binary could not find before. The package carries its
+  metadata (description, homepage, licence, main program), and CI
+  builds the flake on every push.
+
 ** Fixed (2026-10-16 caret shapes)
 - The caret takes the shape a state declares: an underline while an
   operator is pending or in vim's replace mode, a bar in a search or
