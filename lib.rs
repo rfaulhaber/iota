@@ -54,9 +54,20 @@ pub struct Args {
     #[arg(short, long, value_name = "FILE")]
     pub config: Option<Utf8PathBuf>,
 
-    /// Open this file
-    #[arg(short, long, value_name = "FILE")]
+    /// The file to open
+    #[arg(value_name = "FILE")]
     pub file: Option<Utf8PathBuf>,
+
+    /// The file to open, as the flag it was before the positional argument
+    /// existed — kept, hidden, so scripts written against `-f` still run.
+    #[arg(
+        short = 'f',
+        long = "file",
+        value_name = "FILE",
+        hide = true,
+        conflicts_with = "file"
+    )]
+    pub file_flag: Option<Utf8PathBuf>,
 }
 
 #[derive(Debug, Clone, ValueEnum)]
@@ -67,4 +78,41 @@ pub enum Mode {
     Daemon,
     /// A client alone, attached to a running daemon over its socket
     Connect,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use camino::Utf8Path;
+
+    #[test]
+    fn the_file_is_positional_and_the_old_flag_still_parses() {
+        let args = Args::try_parse_from(["iota", "notes.txt"]).unwrap();
+        assert_eq!(args.file.as_deref(), Some(Utf8Path::new("notes.txt")));
+        assert!(args.file_flag.is_none());
+
+        let args = Args::try_parse_from(["iota", "-f", "notes.txt"]).unwrap();
+        assert_eq!(args.file_flag.as_deref(), Some(Utf8Path::new("notes.txt")));
+        assert!(args.file.is_none());
+
+        let args = Args::try_parse_from(["iota", "--debug", "--file", "a.rs"]).unwrap();
+        assert!(args.debug);
+        assert_eq!(args.file_flag.as_deref(), Some(Utf8Path::new("a.rs")));
+    }
+
+    #[test]
+    fn two_files_are_refused() {
+        assert!(Args::try_parse_from(["iota", "-f", "a", "b"]).is_err());
+        assert!(Args::try_parse_from(["iota", "a", "b"]).is_err());
+    }
+
+    #[test]
+    fn the_help_shows_the_positional_and_not_the_flag() {
+        let help = <Args as clap::CommandFactory>::command()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("[FILE]"), "{help}");
+        assert!(!help.contains("--file"), "{help}");
+    }
 }

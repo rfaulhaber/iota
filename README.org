@@ -97,7 +97,7 @@ passes the full test suite in CI, tested there and not daily-driven.
 * Quick start
 #+begin_example
 iota                 # scratch buffer, the default keymap
-iota -f src/main.rs  # open a file
+iota src/main.rs     # open a file
 iota --debug         # line-oriented debug client / protocol REPL
 #+end_example
 

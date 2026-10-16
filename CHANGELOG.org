@@ -520,6 +520,11 @@ lands.
 - Both bumps done under the beta interoperability waiver and re-pinned
   in the golden-message corpus; neither is a Lua-surface break.
 
+** Fixed (2026-10-16 the file argument)
+- =iota notes.txt= opens the file, as every editor's command line
+  does; =-f=/=--file= still work but are no longer the way, and the
+  help and the manual show the positional argument.
+
 ** Fixed (2026-10-16 vim block insert)
 - vim's visual block mode gains =I= and =A=: a caret at the block's
   left edge, or after its right edge, on every row at once, typed into

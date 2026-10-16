@@ -1840,3 +1840,10 @@ the next view transaction breaks first (=transact_grouped='s
 — the test's =u= left the padding behind. Package code that wants an
 edit inside a session's group goes through =view:apply_operator=, whose
 carets also ride the marks past the inserted pads.
+
+2026-10-16, =iota <file>=: the positional =[FILE]= is the argument;
+=-f=/=--file= stay as a hidden alias (=file_flag=, =conflicts_with=
+the positional) so scripts written against the flag still run. Pinned
+by =Args::try_parse_from= tests in =lib.rs= (the help renders =[FILE]=
+and not =--file=). README, getting started and the configuration
+page's flag table say =iota notes.txt=.

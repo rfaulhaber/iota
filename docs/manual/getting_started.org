@@ -29,7 +29,7 @@ and the experimental GUI client in one. Three ways to get it:
 * First launch
 #+begin_example
 iota                  # a scratch buffer
-iota -f notes.txt     # open a file (created on the first save)
+iota notes.txt        # open a file (created on the first save)
 #+end_example
 
 The window is the buffer with a status line under it; messages from

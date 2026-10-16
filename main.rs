@@ -10,8 +10,9 @@
 //!   the session's shared view instead of opening an independent one.
 //!
 //! The client is the terminal UI unless `--debug` selects the line-oriented
-//! [`iota_debug_client`] REPL or `--gui` the [`iota_gui`] window. `--file`
-//! names the file to open once connected: through `session-restore`, so the
+//! [`iota_debug_client`] REPL or `--gui` the [`iota_gui`] window. The file
+//! named on the command line (`iota notes.txt`; `--file` is the older
+//! spelling) is opened once connected: through `session-restore`, so the
 //! workspace's session comes back first, or through `edit` for a mirror,
 //! which restores nothing. `--tab-width` is the clients' display width of a
 //! tab.
@@ -67,10 +68,12 @@ fn main() {
         tab_width,
         mode,
         file,
+        file_flag,
         mirror,
         config,
         ..
     } = args;
+    let file = file.or(file_flag);
 
     let tab_width = clamp_tab_width(tab_width);
     let ui = if debug {
