@@ -295,9 +295,9 @@ impl UserData for ViewHandle {
             })
         });
 
-        // Delete the caret's whole line, including its terminating newline (or,
-        // on the last line, the preceding one) so the line count drops. A
-        // builtin stand-in for the `dd` operator until operators land (Slice C).
+        // Delete the primary caret's whole line, including its terminating
+        // newline (or, on the last line, the preceding one) so the line count
+        // drops: the line-delete primitive for a package without operators.
         methods.add_method("delete_line", |lua, this, ()| {
             Self::with_editor_mut(lua, |editor| {
                 let Some(range) = line_range(editor, this.id) else {
