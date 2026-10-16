@@ -4109,6 +4109,102 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn block_x_deletes_the_rectangle_like_d() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcd\nefgh")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["k", "0", "C-v", "l", "j", "x"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        assert_eq!(view_text(&rt, v), "cd\ngh");
+        assert_eq!(cursor_count(&rt, v), 1);
+    }
+
+    #[tokio::test]
+    async fn block_capital_i_inserts_at_the_left_edge_and_skips_short_rows() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcd\n\nefgh")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["k", "k", "0", "l", "C-v", "l", "j", "j", "I"] {
+            key(&mut r, &rt, &mut d, v, t); // cols 1-2 × rows 0-2; row 1 is empty
+        }
+        assert_eq!(state_of(&rt, v), "insert");
+        key(&mut r, &rt, &mut d, v, "X");
+        // vim: a row that ends before the block's left edge stays unmodified.
+        assert_eq!(view_text(&rt, v), "aXbcd\n\neXfgh");
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        assert_eq!(cursor_count(&rt, v), 1);
+        assert_eq!(state_of(&rt, v), "normal");
+    }
+
+    #[tokio::test]
+    async fn block_capital_a_appends_after_the_right_edge_padding_short_rows() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcd\nab\nabcd")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["k", "k", "0", "l", "C-v", "l", "j", "j", "A"] {
+            key(&mut r, &rt, &mut d, v, t); // cols 1-2; the middle row stops at col 1
+        }
+        key(&mut r, &rt, &mut d, v, "X");
+        // vim: the short row is padded out to the block's edge first.
+        assert_eq!(view_text(&rt, v), "abcXd\nab X\nabcXd");
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        assert_eq!(cursor_count(&rt, v), 1);
+        // Pads and typed text are one undo node.
+        key(&mut r, &rt, &mut d, v, "u");
+        assert_eq!(view_text(&rt, v), "abcd\nab\nabcd");
+    }
+
+    #[tokio::test]
+    async fn block_dollar_then_a_appends_at_every_rows_own_end() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "ab\nabcd\na")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["k", "k", "0", "C-v", "j", "j", "$", "A", ";"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        // No padding after `$`: each row gets the text at its own end.
+        assert_eq!(view_text(&rt, v), "ab;\nabcd;\na;");
+    }
+
+    #[tokio::test]
+    async fn block_dollar_is_ragged_on_rows_longer_than_the_head_row() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcdef\nabc")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["k", "0", "l", "C-v", "j", "$", "d"] {
+            key(&mut r, &rt, &mut d, v, t); // the head row is the short one
+        }
+        // Every row runs to its own end, not to the head row's column.
+        assert_eq!(view_text(&rt, v), "a\na");
+    }
+
+    #[tokio::test]
+    async fn block_capital_i_dot_repeats_the_block_insert() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "ab\ncd\nef\ngh")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["k", "k", "k", "0", "C-v", "j", "I", "X"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        assert_eq!(view_text(&rt, v), "Xab\nXcd\nef\ngh");
+        for t in ["j", "j", "0", "."] {
+            key(&mut r, &rt, &mut d, v, t); // a same-height block at the caret
+        }
+        assert_eq!(view_text(&rt, v), "Xab\nXcd\nXef\nXgh");
+    }
+
+    #[tokio::test]
     async fn block_selections_never_split_multibyte_chars() {
         let (rt, mut d, mut r, v) = setup();
         r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "αβ\nγδ")

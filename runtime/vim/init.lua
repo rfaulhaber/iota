@@ -1494,19 +1494,24 @@ end
 -- decomposed into one char-wise selection per row and those selections *are*
 -- the cursors, so operators, registers, undo, and `.` all work unchanged.
 
-local block = {}         -- view id -> { anchor = {line,col}, head = {line,col} }
+local block = {}         -- view id -> { anchor = {line,col}, head = {line,col}, to_eol = bool }
 local block_insert = {}  -- view id -> true while a block change's insert session is open
 
 -- Decompose the rectangle and apply vim's inclusivity: the column under the
 -- caret is part of the block, so each row's right edge grows one char — unless
 -- the row already ends at or before it (which is what makes rows shorter than
--- the block ragged, and short-row carets zero-width).
+-- the block ragged, and short-row carets zero-width). After `$` the block is
+-- ragged on purpose: every row runs to its own end, whatever the head's.
 local function block_sels(buf, rect)
   local sels = iota.cursors.block_selections(buf, rect.anchor, rect.head)
   for _, s in ipairs(sels) do
     local line = buf:byte_to_line(s.anchor)
     local line_end = buf:line_to_byte(line) + buf:line_content_len(line)
-    if s.head < line_end then s.head = buf:next_boundary(s.head) or s.head end
+    if rect.to_eol then
+      s.head = line_end
+    elseif s.head < line_end then
+      s.head = buf:next_boundary(s.head) or s.head
+    end
   end
   return sels
 end
@@ -1536,6 +1541,7 @@ local function block_step_col(ctx, dir)
     end
   end
   rect.head.col = pos - start
+  rect.to_eol = nil
   block_rebuild(ctx)
 end
 
@@ -1551,9 +1557,10 @@ local function block_step_line(ctx, delta)
   block_rebuild(ctx)
 end
 
-local function block_set_col(ctx, col)
+local function block_set_col(ctx, col, to_eol)
   local rect = block[ctx.view:id()]
   rect.head.col = col
+  rect.to_eol = to_eol
   block_rebuild(ctx)
 end
 
@@ -1612,6 +1619,7 @@ local function rec_block(ctx, op_name)
   local rect = block[vid]
   local height = math.abs(rect.head.line - rect.anchor.line)
   local width = math.abs(rect.head.col - rect.anchor.col)
+  local to_eol = rect.to_eol
   local reg = ctx.register
   local op = iota.operator.__defs[op_name]
   save_last_block(ctx, rect)
@@ -1634,6 +1642,7 @@ local function rec_block(ctx, op_name)
       local r = {
         anchor = { line = line, col = col },
         head = { line = math.min(line + height, last), col = col + width },
+        to_eol = to_eol,
       }
       for _, s in ipairs(block_sels(buf, r)) do sels[#sels + 1] = s end
     end
@@ -1642,6 +1651,82 @@ local function rec_block(ctx, op_name)
     if op.after ~= "insert" then c.view:set_primary(1); c.view:collapse_cursors() end
   end
   if op.after == "insert" then begin_insert(ctx, replay) else set_last(ctx, replay) end
+end
+
+-- One caret per row for a block `I` (at the left edge) or `A` (after the
+-- right edge), vim's rules for rows the block does not reach: `I` leaves a
+-- row that ends before the edge alone, `A` pads it with spaces out to the
+-- edge — or appends at the row's own end after `$`. Returns the caret
+-- positions in the text as it stands plus the pad edits; the carets ride
+-- the marks past the pads once both land. Falls back to the head corner
+-- when no row qualifies, so the insert always has a caret.
+local function block_insert_targets(buf, rects, append)
+  local carets, edits = {}, {}
+  for _, rect in ipairs(rects) do
+    local top, bot = math.min(rect.anchor.line, rect.head.line), math.max(rect.anchor.line, rect.head.line)
+    local left, right = math.min(rect.anchor.col, rect.head.col), math.max(rect.anchor.col, rect.head.col)
+    local rows = {}
+    for line = top, bot do
+      local start, len = buf:line_to_byte(line), buf:line_content_len(line)
+      if append then
+        if rect.to_eol or len <= right then
+          local pad = rect.to_eol and 0 or (right + 1 - len)
+          if pad > 0 then edits[#edits + 1] = { op = "insert", at = start + len, text = string.rep(" ", pad) } end
+          rows[#rows + 1] = start + len
+        else
+          local pos = row_pos(buf, line, right)
+          rows[#rows + 1] = buf:next_boundary(pos) or pos
+        end
+      elseif len > left then
+        rows[#rows + 1] = row_pos(buf, line, left)
+      end
+    end
+    if #rows == 0 then rows[1] = row_pos(buf, rect.head.line, rect.head.col) end
+    for _, pos in ipairs(rows) do carets[#carets + 1] = pos end
+  end
+  return carets, edits
+end
+
+-- The pads go through the operator primitive, not the raw buffer: a raw
+-- edit carries no view stamp, so the held undo group would close before the
+-- typed text and `u` would leave the padding behind.
+local function place_block_carets(view, buf, rects, append)
+  local carets, edits = block_insert_targets(buf, rects, append)
+  local sels = {}
+  for i, pos in ipairs(carets) do sels[i] = { anchor = pos, head = pos } end
+  view:set_selections(sels)
+  view:apply_operator(edits, carets)
+end
+
+-- `I`/`A` in block mode: a live multi-row insert on every row at once (the
+-- `c` shape, §9.3), ended by the `<esc>` that collapses a block-born
+-- session to one caret. `.` replays a same-size block at each caret and
+-- then the typed text, as block `c` does.
+local function block_insert_enter(ctx, append)
+  local vid = ctx.view:id()
+  local rect = block[vid]
+  local height = math.abs(rect.head.line - rect.anchor.line)
+  local width = math.abs(rect.head.col - rect.anchor.col)
+  local to_eol = rect.to_eol
+  save_last_block(ctx, rect)
+  block[vid] = nil
+  ctx.view:begin_undo_group()
+  place_block_carets(ctx.view, ctx.buffer, { rect }, append)
+  block_insert[vid] = true
+  ctx.view:set_state("insert")
+  begin_insert(ctx, function(c)
+    local buf = c.buffer
+    local rects, last = {}, buf:len_lines() - 1
+    for _, cur in ipairs(c.view:cursors()) do
+      local line, col = buf:byte_to_line_col(cur.head)
+      rects[#rects + 1] = {
+        anchor = { line = line, col = col },
+        head = { line = math.min(line + height, last), col = col + width },
+        to_eol = to_eol,
+      }
+    end
+    place_block_carets(c.view, buf, rects, append)
+  end)
 end
 
 -- `i`: enter insert and open an insert-session record. `prefix` (used by
@@ -2849,11 +2934,17 @@ iota.state.define("visual-block", {
       desc = "Move the block's head corner to the start of the line" },
     ["$"] = { run = function(ctx)
       local rect = block[ctx.view:id()]
-      block_set_col(ctx, ctx.buffer:line_content_len(rect.head.line))
-    end, desc = "Move the block's head corner to the end of the line" },
+      block_set_col(ctx, ctx.buffer:line_content_len(rect.head.line), true)
+    end, desc = "Extend the block to the end of every row" },
     ["d"] = { run = function(ctx) rec_block(ctx, "delete") end, desc = "Delete the block" },
+    ["x"] = { run = function(ctx) rec_block(ctx, "delete") end, desc = "Delete the block" },
     ["c"] = { run = function(ctx) rec_block(ctx, "change") end, desc = "Change the block" },
+    ["s"] = { run = function(ctx) rec_block(ctx, "change") end, desc = "Change the block" },
     ["y"] = { run = function(ctx) rec_block(ctx, "yank") end, desc = "Yank the block" },
+    ["I"] = { run = function(ctx) block_insert_enter(ctx, false) end,
+      desc = "Insert at the block's left edge on every row" },
+    ["A"] = { run = function(ctx) block_insert_enter(ctx, true) end,
+      desc = "Append after the block's right edge on every row" },
   },
 })
 

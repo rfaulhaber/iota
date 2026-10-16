@@ -520,6 +520,16 @@ lands.
 - Both bumps done under the beta interoperability waiver and re-pinned
   in the golden-message corpus; neither is a Lua-surface break.
 
+** Fixed (2026-10-16 vim block insert)
+- vim's visual block mode gains =I= and =A=: a caret at the block's
+  left edge, or after its right edge, on every row at once, typed into
+  live and collapsed to one caret by =<esc>=; =.= repeats the insert
+  on a same-size block. As in vim, =I= leaves a row that ends before
+  the block alone and =A= pads a short row with spaces out to the
+  edge. =$= now extends the block to the end of every row, so =d=,
+  =c=, =y= and =A= after it are ragged as in vim rather than cut at
+  the head row's length. =x= and =s= are the =d= and =c= synonyms.
+
 ** Fixed (2026-10-16 search toggles)
 - Regex, case and whole-word matching can be switched from inside a
   search: =M-r=, =M-c= and =M-w= in the default keys and under vim,

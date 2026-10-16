@@ -320,7 +320,7 @@ Character-wise visual selection.
 | Keys       | Does                                                          | Command           | Where              |
 |------------+---------------------------------------------------------------+-------------------+--------------------|
 | <space>    | Move the block's head corner right                            |                   | state:visual-block |
-| $          | Move the block's head corner to the end of the line           |                   | state:visual-block |
+| $          | Extend the block to the end of every row                      |                   | state:visual-block |
 | 0          | Move the block's head corner to the start of the line         |                   | state:visual-block |
 | :          | Enter the ex command line with the block's lines as the range | =ex=              | state:visual-block |
 | <bs>       | Move the block's head corner left                             |                   | state:visual-block |
@@ -337,6 +337,7 @@ Character-wise visual selection.
 | <right>    | Move right                                                    |                   | base               |
 | <tab>      | Nothing: Tab does not type in visual block mode               |                   | state:visual-block |
 | <up>       | Move up a line                                                |                   | base               |
+| A          | Append after the block's right edge on every row              |                   | state:visual-block |
 | C-g        | Cancel the pending operator and every background command      | =cancel=          | base               |
 | C-n        | Open the completion menu, or select the next item             | =completion-next= | base               |
 | C-p        | Open the completion menu, or select the previous item         | =completion-prev= | base               |
@@ -344,12 +345,15 @@ Character-wise visual selection.
 | C-v        | Exit visual block mode                                        |                   | state:visual-block |
 | C-y        | Redo                                                          |                   | base               |
 | C-z        | Undo                                                          |                   | base               |
+| I          | Insert at the block's left edge on every row                  |                   | state:visual-block |
 | c          | Change the block                                              |                   | state:visual-block |
 | d          | Delete the block                                              |                   | state:visual-block |
 | h          | Move the block's head corner left                             |                   | state:visual-block |
 | j          | Move the block's head corner down                             |                   | state:visual-block |
 | k          | Move the block's head corner up                               |                   | state:visual-block |
 | l          | Move the block's head corner right                            |                   | state:visual-block |
+| s          | Change the block                                              |                   | state:visual-block |
+| x          | Delete the block                                              |                   | state:visual-block |
 | y          | Yank the block                                                |                   | state:visual-block |
 # end generated
 

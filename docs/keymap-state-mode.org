@@ -497,6 +497,22 @@ Out of scope for v1 (documented gaps): =I=/=A= block insert/append, =o=
 corner swap, ragged =$= blocks, paste space-padding, =v=↔=C-v= mode
 switching, and a count on =C-v= itself.
 
+/(As-built 2026-10-16, RS-11: =I=/=A= and ragged =$= blocks landed. =$=
+marks the rectangle =to_eol= — cleared by any column motion — and the
+decomposition runs every row to its own end while it is set, so =d=,
+=c=, =y= and =A= after =$= are ragged as in vim; the =.= replay carries
+the flag. =I= puts one caret at the left edge of every row that reaches
+it (a row ending before the edge stays unmodified, vim's rule — an empty
+line in the block gets nothing) and =A= one after the right edge of every
+row, padding a short row with spaces out to the edge (vim's rule 2) or
+appending at its own end after =$=; both open the block-born insert
+session =c= opens, so =<esc>= collapses to one caret and =.= replays a
+same-size block at each caret. The pads go through =apply_operator=,
+not the raw buffer: a raw edit carries no view stamp, so the held undo
+group closed before the typed text and =u= left the padding behind.
+=x= and =s= are the =d= and =c= synonyms. Still open: =o= corner swap,
+paste space-padding, =v=↔=C-v= switching, a count on =C-v=.)/
+
 ** 9.4 Special registers and count-multiplication (Slice D-6a design)
 D-4 gave the vim package register /selection/ (="a=) but left the register set
 shallow: every write replaced its target, only the named and unnamed registers

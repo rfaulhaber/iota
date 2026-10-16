@@ -1831,3 +1831,12 @@ search, results and command-line maps. Lesson: a state keymap is a
 /nested/ trie — a chord is =map["M-s"] = { w = … }=, not a
 space-joined key; the flat string silently binds nothing and the
 test's caret told the story.
+
+2026-10-16, vim block =I=/=A= (and =x=, =s=, ragged =$=): the
+=docs/keymap-state-mode.org= §9.3 as-built note has the design. Lesson:
+a raw =buf:insert= carries no view stamp, so under a held undo group
+the next view transaction breaks first (=transact_grouped='s
+=undo_pending_view() ~= view= test) and the pads became their own node
+— the test's =u= left the padding behind. Package code that wants an
+edit inside a session's group goes through =view:apply_operator=, whose
+carets also ride the marks past the inserted pads.
