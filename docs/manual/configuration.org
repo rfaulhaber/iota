@@ -283,7 +283,7 @@ Nothing is recovered unasked.
 
 | Flag                          | Does                                                                                              |
 |-------------------------------+---------------------------------------------------------------------------------------------------|
-| =<file>=                      | Open a file: =iota notes.txt= (=-f=/=--file <path>=, the older spelling, still works)             |
+| =<file>=                      | Open a file: =iota notes.txt=                                                                     |
 | =-c=, =--config <file>=       | Run this Lua file as the configuration instead of =init.lua=                                      |
 | =--tab-width <n>=             | Cells per tab stop in this client, 1 to 16 (default 8); display only                              |
 | =--mode daemon=               | Run the server alone, serving its socket until =shutdown=                                         |

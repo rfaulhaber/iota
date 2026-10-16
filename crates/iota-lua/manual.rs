@@ -1394,7 +1394,13 @@ fn command_line() -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut modes = Vec::new();
     let mut in_args = false;
     let mut in_mode = false;
+    let mut in_attr = false;
     let mut last_arg_attr = String::new();
+    // `long = "name"` / `short = 'c'` inside an `#[arg(...)]`, when given.
+    fn attr_value(attr: &str, key: &str, close: char) -> Option<String> {
+        let rest = &attr[attr.find(key)? + key.len()..];
+        Some(rest[..rest.find(close)?].to_string())
+    }
     for line in source.lines() {
         let t = line.trim();
         if t.starts_with("pub struct Args") {
@@ -1404,13 +1410,23 @@ fn command_line() -> (Vec<String>, Vec<String>, Vec<String>) {
         } else if t == "}" {
             in_args = false;
             in_mode = false;
-        } else if in_args && t.starts_with("#[arg(") {
-            last_arg_attr = t.to_string();
+        } else if in_args && (t.starts_with("#[arg(") || in_attr) {
+            // An attribute rustfmt split over several lines reads as one.
+            if t.starts_with("#[arg(") {
+                last_arg_attr.clear();
+            }
+            last_arg_attr.push_str(t);
+            last_arg_attr.push(' ');
+            in_attr = !t.ends_with(")]");
         } else if in_args && t.starts_with("pub ") {
             let name = t["pub ".len()..].split(':').next().unwrap().trim();
-            long.push(format!("--{}", name.replace('_', "-")));
+            let long_name = attr_value(&last_arg_attr, "long = \"", '"')
+                .unwrap_or_else(|| name.replace('_', "-"));
+            long.push(format!("--{long_name}"));
             if last_arg_attr.contains("short") {
-                short.push(format!("-{}", &name[..1]));
+                let short_name = attr_value(&last_arg_attr, "short = '", '\'')
+                    .unwrap_or_else(|| name[..1].to_string());
+                short.push(format!("-{short_name}"));
             }
             last_arg_attr.clear();
         } else if in_mode && t.ends_with(',') && !t.starts_with("///") && !t.starts_with('#') {
@@ -1504,6 +1520,11 @@ fn every_variable_and_flag_the_documents_name_exists() {
     let (long, short, modes) = command_line();
     assert!(long.contains(&"--tab-width".to_string()), "{long:?}");
     assert!(short.contains(&"-c".to_string()), "{short:?}");
+    // The hidden alias: its `long`/`short` are given in a multi-line
+    // attribute, not derived from the field name.
+    assert!(long.contains(&"--file".to_string()), "{long:?}");
+    assert!(!long.contains(&"--file-flag".to_string()), "{long:?}");
+    assert!(short.contains(&"-f".to_string()), "{short:?}");
     assert_eq!(modes, ["in-process", "daemon", "connect"]);
     let mut unknown = Vec::new();
     for document in current_documents() {
