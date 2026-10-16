@@ -520,6 +520,13 @@ lands.
 - Both bumps done under the beta interoperability waiver and re-pinned
   in the golden-message corpus; neither is a Lua-surface break.
 
+** Fixed (2026-10-16 buffer-word completion)
+- The buffer-word completion source offers non-ASCII words whole:
+  =naïve= is a candidate, not =na= and =ve=. Its scan split on ASCII
+  letters while the prefix it completes used Unicode ones, so on
+  non-ASCII text it served fragments no typed prefix could match. The
+  known-issue entry is closed.
+
 ** Fixed (2026-10-16 the file argument)
 - =iota notes.txt= opens the file, as every editor's command line
   does; =-f=/=--file= still work but are no longer the way, and the

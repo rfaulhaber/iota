@@ -1822,7 +1822,12 @@ mod tests {
                 "#,
             )
             .unwrap();
-        assert_eq!(panel_labels(runtime.lua(), view), ["h\u{e9}llo"]);
+        // The buffer-word source offers the buffer's own `héllo` beside the
+        // test source's (one word class for scan and anchor, DP-18); sources
+        // are not deduplicated against each other.
+        let labels = panel_labels(runtime.lua(), view);
+        assert!(!labels.is_empty());
+        assert!(labels.iter().all(|l| l == "h\u{e9}llo"), "{labels:?}");
     }
 
     #[tokio::test]

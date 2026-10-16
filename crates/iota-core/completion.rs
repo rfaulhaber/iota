@@ -52,23 +52,14 @@ pub const WORD_CANDIDATE_LIMIT: usize = 4_000;
 /// a shared atomic.
 const WORDS_PER_CANCEL_CHECK: usize = 1_024;
 
-/// The word predicate a completion prefix anchors on (CP-3): what the
-/// engine's `__prefix_start` scan walks back over, so a session's prefix and
-/// the sweep's liveness check agree on where a word begins.
+/// The one word predicate of completion (CP-3): what the engine's
+/// `__prefix_start` scan walks back over, what the sweep's liveness check
+/// tests, and what [`collect_words`] splits on — so a session's prefix, its
+/// lifetime and the words a buffer offers agree on where a word begins. A
+/// narrower scan class once offered `na` and `ve` for `naïve`, fragments the
+/// anchor could never match (docs/completion.org §12).
 pub fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
-}
-
-/// The narrower class [`collect_words`] splits on: ASCII alphanumerics and
-/// `_`, the Lua `[%w_]` pattern the scan replaced.
-///
-/// It deliberately disagrees with [`is_word_char`] on non-ASCII text — the
-/// anchor takes `naïve` whole while the scan sees `na` and `ve` — because
-/// widening it changes which words every buffer offers, which is a change to
-/// make on its own evidence rather than as a side effect of moving the scan
-/// into Rust (docs/completion.org §12).
-fn is_scan_word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
 }
 
 /// Distinct words of `text` in buffer order — the buffer-word source's scan
@@ -105,7 +96,7 @@ pub fn collect_words_cancellable(
     // returns on the first distinct word past the limit.
     let mut seen: HashSet<&str> = HashSet::new();
     let mut scanned: usize = 0;
-    for word in text.split(|c: char| !is_scan_word_char(c)) {
+    for word in text.split(|c: char| !is_word_char(c)) {
         if word.is_empty() {
             continue;
         }
@@ -861,12 +852,12 @@ mod tests {
     }
 
     #[test]
-    fn the_scan_splits_non_ascii_words_where_the_anchor_would_not() {
-        // The documented disagreement with `is_word_char`: the anchor takes
-        // "naïve" whole, the scan sees the ASCII runs either side of the
-        // scalar. Pinned so widening the class is a deliberate act.
+    fn the_scan_and_the_anchor_share_one_word_class() {
+        // The anchor takes "naïve" whole, so the scan must offer it whole: a
+        // narrower scan class served fragments no typed prefix could match.
         assert!(is_word_char('ï'));
-        assert_eq!(words("naïve resume"), ["resume"]);
+        assert_eq!(words("naïve resume"), ["naïve", "resume"]);
+        assert_eq!(words("日本語 x"), ["日本語"]);
     }
 
     #[test]

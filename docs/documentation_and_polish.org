@@ -1847,3 +1847,11 @@ the positional) so scripts written against the flag still run. Pinned
 by =Args::try_parse_from= tests in =lib.rs= (the help renders =[FILE]=
 and not =--file=). README, getting started and the configuration
 page's flag table say =iota notes.txt=.
+
+2026-10-16, DP-18's buffer-word predicate: =collect_words= splits on
+=is_word_char=, the anchor's class; =is_scan_word_char= is gone and
+the pinning test asserts =naïve= whole. The KNOWN-ISSUES entry is
+removed (RS-12 retitles the file). One iota-lua test moved: the
+anchor test's panel now holds the buffer's own =héllo= beside the test
+source's — sources are deduplicated within themselves, not against
+each other — so it pins the anchor and not the union.

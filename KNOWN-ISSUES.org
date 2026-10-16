@@ -55,16 +55,6 @@ from a completion accept has no client id to address a window tree
 with, so its kept buffers get no window — but the list reaches them
 too.
 
-* TODO The buffer-word completion source splits words on ASCII only
-
-The word scan (=docs/completion.org= §6, CS-7) keeps the ASCII word
-class the original Lua =[%w_]= pattern had, while the session anchor
-uses Unicode word characters. On non-ASCII text the source therefore
-offers fragments (=na=, =ve= for =naïve=) that cannot match what was
-typed, and the typed-prefix exclusion never fires for a non-ASCII
-prefix. Pre-existing behaviour, now pinned by a test and named as the
-follow-up that makes both predicates one.
-
 * TODO Columns on the wire count Unicode scalars, not grapheme clusters
 
 =CursorMarker.column= and =PanelAnchor::Text.col= count Unicode scalar

@@ -410,9 +410,10 @@ epochs, and the bulk =page()= crossing.
   pass runs in the trigger segment, over it the source parks on a
   background scan over an O(1) snapshot (the =replace_jobs= park
   shape, staged in =iota-lua/word_jobs.rs=) — so the source
-  demonstrates both legs of the seam. Its word class is ASCII
-  =[%w_]=, deliberately narrower than the Unicode class the prefix
-  anchor uses (§12). No persistent index at alpha (CP-12).
+  demonstrates both legs of the seam. Its word class is the prefix
+  anchor's Unicode class — one predicate, =is_word_char=, since
+  2026-10-16; it was ASCII =[%w_]= until then (§12). No persistent
+  index at alpha (CP-12).
 - *path* :: triggered by =/= or explicit; completes the path token
   before point via a =list_dir= io effect (a small new arm in the
   AL2 io family — stage, park, resume with entries). Serves both
@@ -651,7 +652,9 @@ Deviations and named gaps:
   the sweep's prefix check (=is_alphanumeric=) — a non-ASCII
   identifier char keeps a session alive that a re-trigger would
   anchor differently. Recorded, not fixed; candidates for the CS-2
-  engine.
+  engine. /Closed 2026-10-16 (RS-11, DP-18): the anchor scan had moved
+  into Rust on =is_word_char= already, and the buffer-word scan now
+  splits on the same predicate — =naïve= is offered whole./
 - *The GUI ignores panels* (cache-level support only via
   =iota-client=); TUI and debug client render them, per the CS-1
   proof line.
