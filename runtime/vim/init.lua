@@ -3082,3 +3082,14 @@ end, desc = "Return to normal mode" }
 -- `smartcase` pairing.
 iota.search.config.keep_highlight = true
 iota.search.config.smart_case = true
+
+-- `/` searches for text, so regex, case and whole-word matching are
+-- switched from inside the prompt: M-r, M-c and M-w, the cua package's
+-- chords — vim has no in-prompt toggles of its own (`\c` and `\v` live in
+-- the pattern), and the engine's flags show in the prompt as `[riw]`.
+do
+  local search = iota.state.keymap("search")
+  search["M-r"] = { run = "search-toggle-regex" }
+  search["M-c"] = { run = "search-toggle-case" }
+  search["M-w"] = { run = "search-toggle-word" }
+end

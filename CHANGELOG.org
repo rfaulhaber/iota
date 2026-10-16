@@ -520,6 +520,18 @@ lands.
 - Both bumps done under the beta interoperability waiver and re-pinned
   in the golden-message corpus; neither is a Lua-surface break.
 
+** Fixed (2026-10-16 search toggles)
+- Regex, case and whole-word matching can be switched from inside a
+  search: =M-r=, =M-c= and =M-w= in the default keys and under vim,
+  =M-r=, =M-c= and =M-s w= under emacs (isearch's own chords). The
+  three commands existed and no package bound them. The case toggle
+  flips what the search is doing — under vim's smart case the first
+  press makes a lowercase pattern case-sensitive — rather than a raw
+  option whose first flip changed nothing.
+- The =<enter>= rows beside =<cr>= in the search, results and
+  command-line maps are gone: no client ever named Enter that way, so
+  they were dead rows in the key tables, not aliases.
+
 ** Fixed (2026-10-16 ex from visual mode)
 - vim's =:= works in visual, visual line and visual block mode: the
   selection ends and the command line opens as =:'<,'>=, so =:s= and

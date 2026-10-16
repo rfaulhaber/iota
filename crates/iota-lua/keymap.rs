@@ -5491,8 +5491,7 @@ pub(crate) mod tests {
     }
 
     // ── Command prompt (Slice D-8, keymap-state-mode.org §9.7) ──────────
-    // The server tokenizes Enter as `<cr>` (§3), so the submit path uses that
-    // (the friendly `<enter>` alias is bound too).
+    // The server tokenizes Enter as `<cr>` (§3), so the submit path uses that.
 
     #[tokio::test]
     async fn colon_enters_the_command_line() {
@@ -10461,6 +10460,80 @@ pub(crate) mod tests {
             caret_offset(&rt, v),
             7,
             "landed on the second match, selected to its end"
+        );
+    }
+
+    // The three search toggles are commands each package binds inside the
+    // search state (docs/search.org §6): cua's find bar and vim's prompt take
+    // the Alt chords VS Code's find widget shows, emacs isearch its own.
+
+    #[tokio::test]
+    async fn cua_find_toggles_regex_on_alt_r() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cat")
+            .unwrap();
+        key(&mut r, &rt, &mut d, v, "C-f");
+        for ch in ["c", ".", "t"] {
+            key(&mut r, &rt, &mut d, v, ch);
+        }
+        assert_eq!(
+            messages(&rt).last().map(String::as_str),
+            Some("Find: c.t  0/0")
+        );
+        key(&mut r, &rt, &mut d, v, "M-r");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "search");
+        assert_eq!(
+            messages(&rt).last().map(String::as_str),
+            Some("Find: c.t  1/1  [r]"),
+            "the regex flag shows in the prompt and the pattern now matches"
+        );
+    }
+
+    #[tokio::test]
+    async fn vim_search_toggles_case_on_alt_c() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "Cat cat")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "0");
+        key(&mut r, &rt, &mut d, v, "/");
+        for ch in ["c", "a", "t"] {
+            key(&mut r, &rt, &mut d, v, ch);
+        }
+        // Smart case: a lowercase pattern matches both.
+        assert_eq!(messages(&rt).last().map(String::as_str), Some("/cat  2/2"));
+        // The first press flips the *resolved* value, so it is visible.
+        key(&mut r, &rt, &mut d, v, "M-c");
+        assert_eq!(messages(&rt).last().map(String::as_str), Some("/cat  1/1"));
+        key(&mut r, &rt, &mut d, v, "M-c");
+        assert_eq!(
+            messages(&rt).last().map(String::as_str),
+            Some("/cat  2/2  [i]")
+        );
+    }
+
+    #[tokio::test]
+    async fn emacs_isearch_toggles_whole_word_on_meta_s_w() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cats cat")
+            .unwrap();
+        key(&mut r, &rt, &mut d, v, "M-<");
+        key(&mut r, &rt, &mut d, v, "C-s");
+        for ch in ["c", "a", "t"] {
+            key(&mut r, &rt, &mut d, v, ch);
+        }
+        assert_eq!(
+            caret_offset(&rt, v),
+            3,
+            "the first match is the prefix of `cats`"
+        );
+        key(&mut r, &rt, &mut d, v, "M-s");
+        key(&mut r, &rt, &mut d, v, "w");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "search");
+        assert_eq!(caret_offset(&rt, v), 8, "whole-word matching skips `cats`");
+        assert_eq!(
+            messages(&rt).last().map(String::as_str),
+            Some("I-search: cat  1/1  [w]")
         );
     }
 

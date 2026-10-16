@@ -334,6 +334,16 @@ iota.state.define("insert", {
   },
 })
 
+-- The find bar's toggles (docs/search.org §6): Alt+R regex, Alt+C match
+-- case, Alt+W whole word — the chords VS Code's find widget shows. They
+-- live in the search state's own map, so they exist only while finding.
+do
+  local search = iota.state.keymap("search")
+  search["M-r"] = { run = "search-toggle-regex" }
+  search["M-c"] = { run = "search-toggle-case" }
+  search["M-w"] = { run = "search-toggle-word" }
+end
+
 -- One-time discoverability hint (G2-6): the nano-style key legend until a real
 -- help surface exists. Runs once when the package loads (require caches it).
 iota.status("C-s save · C-o open · C-f find · C-q quit · F1 help")

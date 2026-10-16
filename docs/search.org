@@ -494,6 +494,13 @@ carries both rings, restored before the file argument opens
   (base/cua claim =C-s= for save; the remap is state-scoped, cua's
   precedent). Landed 2026-09-10, =docs/keybinding_packages.org= §5.
 
+/(As-built 2026-10-16, RS-11: the three toggles are bound in every
+package's search state — cua and vim =M-r=/=M-c=/=M-w=, the chords VS
+Code's find widget shows; emacs =M-r=/=M-c=/=M-s w=, isearch's own —
+through =iota.state.keymap("search")=. A toggle flips the /resolved/
+value: an unset case toggle under smart case resolves first, so the
+first press changes the match set instead of restating it.)/
+
 Neutrality test (§13.1): each paradigm above is expressible without
 touching Rust and without fighting =runtime/base= — base binds nothing
 search-related.

@@ -352,8 +352,8 @@ local function cancel_or_dismiss(ctx)
 end
 
 -- No count/register rules: every key is literal line text. `cursor = "bar"`
--- signals text entry. Enter tokenizes as `<cr>` (§3); `<enter>` is a friendly
--- alias for configs that write it. C-n/C-p are deliberately unbound here:
+-- signals text entry. Enter tokenizes as `<cr>` (§3). C-n/C-p are
+-- deliberately unbound here:
 -- they fall through to the completion layer's cycle bindings, and with no
 -- session open, to base's trigger-or-cycle — which routes back to
 -- `iota.commandline.complete` via the state check in `completion.trigger`.
@@ -371,8 +371,6 @@ iota.state.define("command-line", {
   end,
   keymaps = {
     ["<cr>"]    = { run = function(ctx) submit_or_accept(ctx) end,
-      desc = "Run the command line, or accept the selected completion" },
-    ["<enter>"] = { run = function(ctx) submit_or_accept(ctx) end,
       desc = "Run the command line, or accept the selected completion" },
     ["<tab>"]   = { run = function(ctx) iota.commandline.complete(ctx.view) end,
       desc = "Complete the command line" },

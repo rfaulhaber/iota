@@ -97,7 +97,6 @@ being typed.
 | <del>      | Delete the character after the caret                    |                   | base               |
 | <down>     | Recall the next command line                            |                   | state:command-line |
 | <end>      | Move to the end of the line                             |                   | base               |
-| <enter>    | Run the command line, or accept the selected completion |                   | state:command-line |
 | <esc>      | Dismiss the completion, or cancel the command line      |                   | state:command-line |
 | <f1>       | Open the help index, or search help for a word          | =help=            | base               |
 | <home>     | Move to the start of the line                           |                   | base               |
@@ -119,29 +118,31 @@ being typed.
 The keys while an incremental search is open.
 
 # begin generated: keys:cua:state:search
-| Keys       | Does                                                  | Command           | Where        |
-|------------+-------------------------------------------------------+-------------------+--------------|
-| <bs>       | Delete the last pattern character                     |                   | state:search |
-| <cr>       | Accept the search, leaving the caret at the match     |                   | state:search |
-| <del>      | Delete the character after the caret                  |                   | base         |
-| <down>     | Recall the next search pattern                        |                   | state:search |
-| <end>      | Move to the end of the line                           |                   | base         |
-| <enter>    | Accept the search, leaving the caret at the match     |                   | state:search |
-| <esc>      | Cancel the search, returning to where it began        |                   | state:search |
-| <f1>       | Open the help index, or search help for a word        | =help=            | base         |
-| <home>     | Move to the start of the line                         |                   | base         |
-| <left>     | Move left                                             |                   | base         |
-| <pagedown> | Move down a page                                      |                   | base         |
-| <pageup>   | Move up a page                                        |                   | base         |
-| <right>    | Move right                                            |                   | base         |
-| <tab>      | Insert a tab                                          |                   | base         |
-| <up>       | Recall the previous search pattern                    |                   | state:search |
-| C-g        | Cancel the search, returning to where it began        |                   | state:search |
-| C-n        | Open the completion menu, or select the next item     | =completion-next= | base         |
-| C-p        | Open the completion menu, or select the previous item | =completion-prev= | base         |
-| C-s        | Save the buffer, asking for a path if it has none     | =save=            | base         |
-| C-y        | Redo                                                  |                   | base         |
-| C-z        | Undo                                                  |                   | base         |
+| Keys       | Does                                                  | Command               | Where        |
+|------------+-------------------------------------------------------+-----------------------+--------------|
+| <bs>       | Delete the last pattern character                     |                       | state:search |
+| <cr>       | Accept the search, leaving the caret at the match     |                       | state:search |
+| <del>      | Delete the character after the caret                  |                       | base         |
+| <down>     | Recall the next search pattern                        |                       | state:search |
+| <end>      | Move to the end of the line                           |                       | base         |
+| <esc>      | Cancel the search, returning to where it began        |                       | state:search |
+| <f1>       | Open the help index, or search help for a word        | =help=                | base         |
+| <home>     | Move to the start of the line                         |                       | base         |
+| <left>     | Move left                                             |                       | base         |
+| <pagedown> | Move down a page                                      |                       | base         |
+| <pageup>   | Move up a page                                        |                       | base         |
+| <right>    | Move right                                            |                       | base         |
+| <tab>      | Insert a tab                                          |                       | base         |
+| <up>       | Recall the previous search pattern                    |                       | state:search |
+| C-g        | Cancel the search, returning to where it began        |                       | state:search |
+| C-n        | Open the completion menu, or select the next item     | =completion-next=     | base         |
+| C-p        | Open the completion menu, or select the previous item | =completion-prev=     | base         |
+| C-s        | Save the buffer, asking for a path if it has none     | =save=                | base         |
+| C-y        | Redo                                                  |                       | base         |
+| C-z        | Undo                                                  |                       | base         |
+| M-c        | Toggle case sensitivity in the active search          | =search-toggle-case=  | state:search |
+| M-r        | Toggle regex matching in the active search            | =search-toggle-regex= | state:search |
+| M-w        | Toggle whole-word matching in the active search       | =search-toggle-word=  | state:search |
 # end generated
 
 * Replace
@@ -237,9 +238,8 @@ Active on =.md= and =.markdown= files.
 Active on a project-search results buffer.
 
 # begin generated: keys:mode:search-results
-| Keys    | Does                           | Command |
-|---------+--------------------------------+---------|
-| <cr>    | Open the entry under the caret |         |
-| <enter> | Open the entry under the caret |         |
-| q       | Close the results window       |         |
+| Keys | Does                           | Command |
+|------+--------------------------------+---------|
+| <cr> | Open the entry under the caret |         |
+| q    | Close the results window       |         |
 # end generated

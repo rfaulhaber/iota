@@ -1821,3 +1821,13 @@ state hooks fire after the command body (§4.1), so the visual state's
 command-line state now re-echoes its line from its own =on_enter= —
 the insert indicator's pattern — and the test pins the /last/ status.
 A bare =:N,M= now lands on M (vim); it landed on N.
+
+2026-10-16, the search toggles: =search-toggle-regex=/=-case=/=-word=
+are bound in every package's search state (cua and vim =M-r=/=M-c=/
+=M-w=; emacs =M-r=/=M-c=/=M-s w=) through =iota.state.keymap=; the
+case toggle flips the smart-case-resolved value so its first press is
+visible. The dead =<enter>= rows (RS-6's finding) are dropped from the
+search, results and command-line maps. Lesson: a state keymap is a
+/nested/ trie — a chord is =map["M-s"] = { w = … }=, not a
+space-joined key; the flat string silently binds nothing and the
+test's caret told the story.

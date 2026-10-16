@@ -383,7 +383,6 @@ iota.state.define("search", {
   commit = extend,
   keymaps = {
     ["<cr>"]    = { run = accept, desc = "Accept the search, leaving the caret at the match" },
-    ["<enter>"] = { run = accept, desc = "Accept the search, leaving the caret at the match" },
     ["<esc>"]   = { run = cancel, desc = "Cancel the search, returning to where it began" },
     -- C-g in a text-entry state is the local cancel, like <esc> (§9, CG1-8).
     ["C-g"]     = { run = cancel, desc = "Cancel the search, returning to where it began" },
@@ -506,10 +505,15 @@ end
 iota.command.define("search-next", function(ctx) repeat_search(ctx, false) end, { desc = "Jump to the next search match" })
 iota.command.define("search-prev", function(ctx) repeat_search(ctx, true) end, { desc = "Jump to the previous search match" })
 
+-- A toggle flips what the search is *doing*, not the raw option: an unset
+-- case toggle under smart case resolves to one or the other, and the first
+-- press must visibly change the match set rather than restate it.
 local function toggle(ctx, key)
   local session = sessions[ctx.view:id()]
   if not session then return end
-  session.opts[key] = not session.opts[key]
+  local current = session.opts[key]
+  if current == nil then current = spec_for(session)[key] end
+  session.opts[key] = not current
   refresh(ctx, session)
 end
 

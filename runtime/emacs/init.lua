@@ -790,6 +790,10 @@ do
     end
     search.keymaps["C-s"] = again("forward")
     search.keymaps["C-r"] = again("backward")
+    -- isearch's own toggles: M-r regexp, M-c case folding, M-s w word.
+    search.keymaps["M-r"] = { run = "search-toggle-regex" }
+    search.keymaps["M-c"] = { run = "search-toggle-case" }
+    search.keymaps["M-s"] = { ["w"] = { run = "search-toggle-word" } }
   end
 end
 

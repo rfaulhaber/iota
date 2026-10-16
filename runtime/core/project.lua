@@ -211,7 +211,6 @@ iota.mode.define("search-results", {
   category = "ui",
   keybindings = {
     ["<cr>"]    = { run = select, desc = "Open the entry under the caret" },
-    ["<enter>"] = { run = select, desc = "Open the entry under the caret" },
     ["q"]       = { run = quit, desc = "Close the results window" },
   },
 })
