@@ -141,12 +141,15 @@ local function cmd(name, fn, opts)
   -- A free name is registered with this wrapper as its body and the key
   -- binds it by name. A name already taken — by a core command, or by an
   -- earlier key bound to the same emacs name — keeps that definition, and
-  -- this key stays a closure over its own wrapper.
+  -- this key stays a closure over its own wrapper, described as the name
+  -- is unless the key says otherwise (the K-3 rule by hand, since a
+  -- closure has no name for it to follow).
   if iota.command.__defs[name] == nil then
     iota.command.define(name, run, { desc = opts.desc })
     return { run = name, desc = opts.desc }
   end
-  return { run = run, desc = opts.desc }
+  local meta = iota.command.describe(name)
+  return { run = run, desc = opts.desc or (meta and meta.desc) }
 end
 
 -- ── Motions ──────────────────────────────────────────────────────────────────
@@ -776,11 +779,14 @@ do
   local search = iota.state.__defs.search
   if search and search.keymaps then
     local function again(direction)
-      return { run = function(ctx)
-        local accept = search.keymaps["<cr>"].run
-        accept(ctx)
-        iota.command.run(ctx, direction == "forward" and "search-next" or "search-prev", {})
-      end }
+      return {
+        run = function(ctx)
+          local accept = search.keymaps["<cr>"].run
+          accept(ctx)
+          iota.command.run(ctx, direction == "forward" and "search-next" or "search-prev", {})
+        end,
+        desc = direction == "forward" and "Move to the next match" or "Move to the previous match",
+      }
     end
     search.keymaps["C-s"] = again("forward")
     search.keymaps["C-r"] = again("backward")

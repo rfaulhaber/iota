@@ -59,6 +59,17 @@ runs locally), and the full test matrix on Linux (macOS/Windows gate
   encoded bytes of every message; if your change moves a pin, you are
   making a protocol change, and at this stage the answer is almost
   certainly to find another way.
+- *The manual's tables are generated.* The key, settings and hook
+  tables under =docs/manual/= sit between =# begin generated: <name>=
+  and =# end generated= lines and are rendered from the runtime's
+  registries by tests in =crates/iota-lua/manual.rs=. Change a
+  binding, a setting or a hook declaration and the matching test fails
+  with a diff; =IOTA_UPDATE_MANUAL=1 cargo test -p iota-lua manual=
+  rewrites the blocks in place, and the prose around them is yours to
+  edit by hand. A new state or mode needs its two marker lines added
+  where its table should go (the test prints them). Every shipped
+  binding must carry a =desc= — its own or its command's — or the
+  coverage gate in the same module names it.
 - *Async work follows the two-domain model* (=ARCHITECTURE.org=,
   =DESIGN.org= §4): nothing on the keystroke path may block, background
   results cross by snapshot hand-off, cancellation is token-checked.

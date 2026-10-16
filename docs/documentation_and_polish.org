@@ -938,7 +938,7 @@ Phase 12 heading DONE; the timeline row.
 - A release tag pushed with a dirty CHANGELOG =[Unreleased]= heading:
   =release.yml= fails fast on a heading check before building.
 
-* 9. Slice plan [5/13]
+* 9. Slice plan [6/13]
 ** DONE RS-1 — the panel seam and the LSP migrations
 CLOSED: [2026-10-12 Mon]
 DP-12..DP-14: =panel.rs=, =runtime/core/panel.lua=, the merged epoch
@@ -1007,7 +1007,8 @@ click at a scrolled cell maps to the right column; the panel anchor
 shifts; a wide line with a tab at the boundary. Smoke: type a
 200-column line in the TUI and watch the caret.
 
-** TODO RS-6 — the generated blocks and the manual skeleton
+** DONE RS-6 — the generated blocks and the manual skeleton
+CLOSED: [2026-10-15 Thu]
 DP-19, DP-20: =docs/manual/= with the index and the seven files as
 skeletons, the =manual.rs= generators for keys (three packages),
 settings and hooks, the markers, the =IOTA_UPDATE_MANUAL= path, the
@@ -1109,7 +1110,8 @@ The 1.0 bar. All of:
 - [ ] =docs/manual/= holds the index and seven files; every generated
   block is current; the inventory test is green with zero undocumented
   stable entries and zero ghosts; =require("surround")= works and the
-  guide's recipes are the tested ones.
+  guide's recipes are the tested ones. /(The files and the blocks:
+  RS-6, 2026-10-15. The inventory test and surround remain.)/
 - [ ] Startup, RSS, keystroke and many-cursor numbers recorded in §12
   and within the DP-25 ceilings.
 - [ ] KNOWN-ISSUES retitled for 1.0 with DP-18's dispositions; the
@@ -1474,6 +1476,57 @@ windowfocus= first — with no window manager nothing holds X input
 focus and XTEST keys go nowhere; then =xdotool type=): 200 columns
 typed left the caret visible near the right edge, =<home>= showed
 column 0, =<end>= re-centred the caret at half the window's width.
+
+*RS-6 (2026-10-15).* =crates/iota-lua/manual.rs= (test-only) and
+=docs/manual/= — the index and the seven pages, =getting_started=,
+=extending= and =lua_api= as honest skeletons (a lead paragraph, the
+section headings DP-23/DP-21/DP-22 will fill, a line saying so), the
+keys and configuration pages carrying their generated blocks. The
+generator is a Lua probe loaded into a =setup_package= runtime that
+walks the registries and hands back =\x1f=-joined rows; Rust renders
+aligned org tables. Deviations from DP-20, each for a reason:
+(1) /the key tables are a static merge, not =continuations=/ — the
+state's map over base (an exclusive state alone), first binding per
+key sequence winning exactly as =walk= resolves, but a =when=
+predicate is taken as holding and the row marked /(conditional)/
+rather than evaluated: the generator's scratch buffer is nobody's
+context, and vim's normal-state =<cr>=, =<tab>=, =<bs>=, =<del>= all
+sit behind a predicate over keys base also binds, so a declined
+predicate would have printed base's binding in their place. A test
+pins the merge to =continuations= at the root of each package's
+resting state wherever nothing is conditional. (2) /One block per
+table/, named =keys:<package>:state:<state>=, =keys:mode:<mode>=,
+=settings=, =hooks=, so the prose owns the headings and the reading
+order; a state the generator knows and the file lacks (or the
+reverse) fails in both modes with the marker lines to paste — the
+author places a new table, the generator never appends. (3) /Mode
+tables once/, in =keys_default.org=, three columns (/Where/ is
+constant): a mode's map is the same object under every package and
+sits between the state and base when the mode is active. (4) A
+capture binding prints ={char}= after its key; the space key prints
+=<space>=; a closure's /Command/ cell is empty rather than
+=<function>=; an untyped setting shows its default's Lua type. The
+=desc= gate found nineteen blank bindings, not the estimated fifty —
+RS-2/RS-3 had backfilled base and the core states already: vim's
+insert-state wrappers over base now carry base's =desc=, vim's
+replace-state =<cr>= / =<bs>= and emacs's in-search =C-s= / =C-r=
+got theirs, and emacs's =cmd= helper gives a second key bound to a
+taken name that command's description (the K-3 rule by hand — a
+closure has no name to follow), which covered its five. The gate also
+flags a binding naming a command nothing owns. One read-modify-write
+per file, so the four file tests run in parallel safely. Thirteen
+tests, among them DP-19's subtitle check: every page's =#+SUBTITLE:=
+names =CARGO_PKG_VERSION=, so RS-12's bump is enforced, not
+remembered. README's documentation table and CONTRIBUTING (the
+generated blocks, the update recipe) gained their lines now rather
+than at RS-9, since a contributor who edits a binding meets the
+failing test today. Smoke: one hand-edited cell in =keys_default.org=
+failed the plain run with a two-line diff naming its block; the
+update run rewrote it and =diff= against a copy taken before the edit
+was empty. Sizes: vim normal 125 rows; settings 16; hooks 13. Noticed,
+not touched (an RS-11 item): the search state and the search-results
+mode bind =<enter>= beside =<cr>=, but no client names Enter
+=<enter>= — the rows are dead bindings, not aliases.
 
 *RS-11 (running).* 2026-10-15: the GUI's monospace resolution
 (=crates/iota-gui/gfx.rs= =load_font_system=) — fontconfig's

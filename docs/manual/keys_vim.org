@@ -1,0 +1,636 @@
+#+TITLE: Keys: the vim package
+#+SUBTITLE: For iota 0.1.0
+
+=require("vim")= in =init.lua= loads the vim package: the modal model
+with normal, insert, visual, replace and operator-pending states,
+counts, registers, operators over motions and text objects, the ex
+command line, marks, macros and the jump list. This page lists every
+binding, state by state; the differences from vim are summarized at
+the end.
+
+* Reading the tables
+The notation and the /Where/, /(conditional)/ and ={char}= conventions
+are explained in [[file:keys_default.org][Keys: the default package]]. The bundled modes'
+keys, listed there, apply under vim too, between the state and base.
+
+* Normal
+# begin generated: keys:vim:state:normal
+| Keys       | Does                                                     | Command               | Where        |
+|------------+----------------------------------------------------------+-----------------------+--------------|
+| <space>    | Move the caret right, wrapping lines (conditional)       |                       | state:normal |
+| #          | Search backward for the word under the caret             |                       | state:normal |
+| $          | Move to the end of the line                              |                       | state:normal |
+| %          | Move to the matching bracket                             |                       | state:normal |
+| ' {char}   | Jump to a mark's line: '{a-z}                            |                       | state:normal |
+| *          | Search for the word under the caret                      |                       | state:normal |
+| +          | Move down to the first non-blank                         |                       | state:normal |
+| ,          | Repeat the last find in the opposite direction           |                       | state:normal |
+| -          | Move up to the first non-blank                           |                       | state:normal |
+| .          | Repeat the last change                                   |                       | state:normal |
+| /          | Start incremental search forward                         |                       | state:normal |
+| 0          | Move to the start of the line                            |                       | state:normal |
+| :          | Enter the ex command line                                | =ex=                  | state:normal |
+| ;          | Repeat the last find                                     |                       | state:normal |
+| <          | Unindent with a motion or text object                    |                       | state:normal |
+| <bs>       | Move the caret left, wrapping lines (conditional)        |                       | state:normal |
+| <cr>       | Move down to the first non-blank (conditional)           |                       | state:normal |
+| <del>      | Delete the character under the caret (conditional)       |                       | state:normal |
+| <down>     | Move down a line                                         |                       | base         |
+| <end>      | Move to the end of the line                              |                       | base         |
+| <esc>      | Return to normal mode                                    |                       | base         |
+| <f1>       | Open the help index, or search help for a word           | =help=                | base         |
+| <home>     | Move to the start of the line                            |                       | base         |
+| <left>     | Move left                                                |                       | base         |
+| <pagedown> | Move down a page                                         |                       | base         |
+| <pageup>   | Move up a page                                           |                       | base         |
+| <right>    | Move right                                               |                       | base         |
+| <tab>      | Go forward in the jump list (conditional)                | =jump-forward=        | state:normal |
+| <up>       | Move up a line                                           |                       | base         |
+| =          | Reindent with a motion or text object                    |                       | state:normal |
+| >          | Indent with a motion or text object                      |                       | state:normal |
+| ?          | Start incremental search backward                        |                       | state:normal |
+| @ {char}   | Replay a macro: @{reg}, @@ repeats the last one          |                       | state:normal |
+| A          | Append at the end of the line                            |                       | state:normal |
+| B          | Move to the previous WORD start                          |                       | state:normal |
+| C          | Change to the end of the line                            |                       | state:normal |
+| C-6        | Show the alternate buffer                                | =buffer-alternate=    | state:normal |
+| C-^        | Show the alternate buffer                                | =buffer-alternate=    | state:normal |
+| C-b        | Scroll up a page                                         |                       | state:normal |
+| C-d        | Scroll down half a page (a count sets the size)          |                       | state:normal |
+| C-f        | Scroll down a page                                       |                       | state:normal |
+| C-g        | Cancel the pending operator and every background command | =cancel=              | base         |
+| C-h        | Move the caret left, wrapping lines (conditional)        |                       | state:normal |
+| C-i        | Go forward in the jump list                              | =jump-forward=        | state:normal |
+| C-n        | Open the completion menu, or select the next item        | =completion-next=     | base         |
+| C-o        | Go back in the jump list                                 | =jump-back=           | state:normal |
+| C-p        | Open the completion menu, or select the previous item    | =completion-prev=     | base         |
+| C-r        | Redo                                                     |                       | state:normal |
+| C-s        | Save the buffer, asking for a path if it has none        | =save=                | base         |
+| C-u        | Scroll up half a page (a count sets the size)            |                       | state:normal |
+| C-v        | Enter visual block mode                                  |                       | state:normal |
+| C-w +      | Increase the window's height                             |                       | state:normal |
+| C-w -      | Decrease the window's height                             |                       | state:normal |
+| C-w <      | Decrease the window's width                              |                       | state:normal |
+| C-w >      | Increase the window's width                              |                       | state:normal |
+| C-w h      | Focus the window to the left                             |                       | state:normal |
+| C-w j      | Focus the window below                                   |                       | state:normal |
+| C-w k      | Focus the window above                                   |                       | state:normal |
+| C-w l      | Focus the window to the right                            |                       | state:normal |
+| C-w o      | Close every other window                                 |                       | state:normal |
+| C-w q      | Close the window                                         |                       | state:normal |
+| C-w s      | Split the window horizontally                            |                       | state:normal |
+| C-w v      | Split the window vertically                              |                       | state:normal |
+| C-w w      | Focus the next window                                    |                       | state:normal |
+| C-y        | Redo                                                     |                       | base         |
+| C-z        | Undo                                                     |                       | base         |
+| D          | Delete to the end of the line                            |                       | state:normal |
+| E          | Move to the end of the WORD                              |                       | state:normal |
+| F {char}   | Find the previous occurrence of a character              |                       | state:normal |
+| G          | Go to the last line (or line N)                          |                       | state:normal |
+| H          | Move to the top of the window                            |                       | state:normal |
+| I          | Insert at the first non-blank of the line                |                       | state:normal |
+| J          | Join N+1 lines                                           |                       | state:normal |
+| K          | Show hover information                                   | =lsp-hover=           | state:normal |
+| L          | Move to the bottom of the window                         |                       | state:normal |
+| M          | Move to the middle of the window                         |                       | state:normal |
+| N          | Repeat the last search in the opposite direction         | =search-prev=         | state:normal |
+| O          | Open a new line above                                    |                       | state:normal |
+| P          | Paste before the caret                                   |                       | state:normal |
+| R          | Replace characters from the caret                        |                       | state:normal |
+| T {char}   | Move till after the previous occurrence of a character   |                       | state:normal |
+| V          | Enter visual line mode                                   |                       | state:normal |
+| W          | Move to the next WORD start                              |                       | state:normal |
+| X          | Delete before the caret                                  |                       | state:normal |
+| [ d        | Go to the previous diagnostic                            | =lsp-prev-diagnostic= | state:normal |
+| [ f        | Move to the previous function start                      |                       | state:normal |
+| ] d        | Go to the next diagnostic                                | =lsp-next-diagnostic= | state:normal |
+| ] f        | Move to the next function start                          |                       | state:normal |
+| ^          | Move to the first non-blank of the line                  |                       | state:normal |
+| ` {char}   | Jump to a mark's position: `{a-z}                        |                       | state:normal |
+| b          | Move to the previous word start                          |                       | state:normal |
+| c          | Change with a motion or text object                      |                       | state:normal |
+| d          | Delete with a motion or text object                      |                       | state:normal |
+| e          | Move to the end of the word                              |                       | state:normal |
+| f {char}   | Find the next occurrence of a character                  |                       | state:normal |
+| g U        | Uppercase with a motion or text object                   |                       | state:normal |
+| g d        | Go to definition                                         | =lsp-definition=      | state:normal |
+| g g        | Go to the first line (or line N)                         |                       | state:normal |
+| g i        | Insert where insert was last left                        |                       | state:normal |
+| g r        | List references                                          | =lsp-references=      | state:normal |
+| g u        | Lowercase with a motion or text object                   |                       | state:normal |
+| g v        | Reselect the last visual selection                       |                       | state:normal |
+| g ~        | Toggle case with a motion or text object                 |                       | state:normal |
+| h          | Move the caret left                                      |                       | state:normal |
+| i          | Insert before the caret                                  |                       | state:normal |
+| j          | Move the caret down                                      |                       | state:normal |
+| k          | Move the caret up                                        |                       | state:normal |
+| l          | Move the caret right                                     |                       | state:normal |
+| m {char}   | Set a mark: m{a-z}                                       |                       | state:normal |
+| n          | Repeat the last search                                   | =search-next=         | state:normal |
+| o          | Open a new line below                                    |                       | state:normal |
+| p          | Paste after the caret                                    |                       | state:normal |
+| q {char}   | Record a macro into a register: q{reg} … q (conditional) |                       | state:normal |
+| r          | Replace N characters: r{char}                            |                       | state:normal |
+| t {char}   | Move till before the next occurrence of a character      |                       | state:normal |
+| u          | Undo                                                     |                       | state:normal |
+| v          | Enter visual mode                                        |                       | state:normal |
+| w          | Move to the next word start                              |                       | state:normal |
+| x          | Delete the character under the caret                     |                       | state:normal |
+| y          | Yank with a motion or text object                        |                       | state:normal |
+| {          | Move to the previous paragraph                           |                       | state:normal |
+| }          | Move to the next paragraph                               |                       | state:normal |
+| ~          | Toggle the case of the character under the caret         |                       | state:normal |
+# end generated
+
+* Visual
+Character-wise visual selection.
+
+# begin generated: keys:vim:state:visual
+| Keys       | Does                                                          | Command           | Where        |
+|------------+---------------------------------------------------------------+-------------------+--------------|
+| <space>    | Extend the selection right                                    |                   | state:visual |
+| $          | Extend the selection to the end of the line                   |                   | state:visual |
+| %          | Extend the selection to the matching bracket                  |                   | state:visual |
+| ,          | Repeat the last find in the opposite direction                |                   | state:visual |
+| 0          | Extend the selection to the start of the line                 |                   | state:visual |
+| ;          | Repeat the last find                                          |                   | state:visual |
+| <          | Unindent the selection                                        |                   | state:visual |
+| <bs>       | Extend the selection left                                     |                   | state:visual |
+| <cr>       | Extend the selection down to the first non-blank              |                   | state:visual |
+| <del>      | Delete the selection                                          |                   | state:visual |
+| <down>     | Move down a line                                              |                   | base         |
+| <end>      | Move to the end of the line                                   |                   | base         |
+| <esc>      | Exit visual mode                                              |                   | state:visual |
+| <f1>       | Open the help index, or search help for a word                | =help=            | base         |
+| <home>     | Move to the start of the line                                 |                   | base         |
+| <left>     | Move left                                                     |                   | base         |
+| <pagedown> | Move down a page                                              |                   | base         |
+| <pageup>   | Move up a page                                                |                   | base         |
+| <right>    | Move right                                                    |                   | base         |
+| <tab>      | Nothing: Tab does not type in visual mode                     |                   | state:visual |
+| <up>       | Move up a line                                                |                   | base         |
+| =          | Reindent the selection                                        |                   | state:visual |
+| >          | Indent the selection                                          |                   | state:visual |
+| B          | Extend the selection to the previous WORD start               |                   | state:visual |
+| C-b        | Extend the selection up a page                                |                   | state:visual |
+| C-d        | Extend the selection down half a page (a count sets the size) |                   | state:visual |
+| C-f        | Extend the selection down a page                              |                   | state:visual |
+| C-g        | Cancel the pending operator and every background command      | =cancel=          | base         |
+| C-n        | Open the completion menu, or select the next item             | =completion-next= | base         |
+| C-p        | Open the completion menu, or select the previous item         | =completion-prev= | base         |
+| C-s        | Save the buffer, asking for a path if it has none             | =save=            | base         |
+| C-u        | Extend the selection up half a page (a count sets the size)   |                   | state:visual |
+| C-y        | Redo                                                          |                   | base         |
+| C-z        | Undo                                                          |                   | base         |
+| E          | Extend the selection to the end of the WORD                   |                   | state:visual |
+| F {char}   | Find the previous occurrence of a character                   |                   | state:visual |
+| G          | Extend the selection to the last line (or line N)             |                   | state:visual |
+| H          | Extend the selection to the top of the window                 |                   | state:visual |
+| J          | Join the selected lines                                       |                   | state:visual |
+| L          | Extend the selection to the bottom of the window              |                   | state:visual |
+| M          | Extend the selection to the middle of the window              |                   | state:visual |
+| T {char}   | Move till after the previous occurrence of a character        |                   | state:visual |
+| U          | Uppercase the selection                                       |                   | state:visual |
+| V          | Switch to visual line mode                                    |                   | state:visual |
+| W          | Extend the selection to the next WORD start                   |                   | state:visual |
+| [ f        | Extend the selection to the previous function start           |                   | state:visual |
+| ] f        | Extend the selection to the next function start               |                   | state:visual |
+| ^          | Extend the selection to the first non-blank                   |                   | state:visual |
+| a "        | Around "…" string                                             |                   | state:visual |
+| a '        | Around '…' string                                             |                   | state:visual |
+| a (        | Around (…) pair                                               |                   | state:visual |
+| a )        | Around (…) pair                                               |                   | state:visual |
+| a <        | Around <…> pair                                               |                   | state:visual |
+| a >        | Around <…> pair                                               |                   | state:visual |
+| a B        | Around {…} pair                                               |                   | state:visual |
+| a W        | A WORD                                                        |                   | state:visual |
+| a [        | Around […] pair                                               |                   | state:visual |
+| a ]        | Around […] pair                                               |                   | state:visual |
+| a `        | Around `…` string                                             |                   | state:visual |
+| a b        | Around (…) pair                                               |                   | state:visual |
+| a f        | A function                                                    |                   | state:visual |
+| a p        | A paragraph                                                   |                   | state:visual |
+| a w        | A word                                                        |                   | state:visual |
+| a {        | Around {…} pair                                               |                   | state:visual |
+| a }        | Around {…} pair                                               |                   | state:visual |
+| b          | Extend the selection to the previous word start               |                   | state:visual |
+| c          | Change the selection                                          |                   | state:visual |
+| d          | Delete the selection                                          |                   | state:visual |
+| e          | Extend the selection to the end of the word                   |                   | state:visual |
+| f {char}   | Find the next occurrence of a character                       |                   | state:visual |
+| g g        | Extend the selection to the first line (or line N)            |                   | state:visual |
+| h          | Extend the selection left                                     |                   | state:visual |
+| i "        | Inner "…" string                                              |                   | state:visual |
+| i '        | Inner '…' string                                              |                   | state:visual |
+| i (        | Inner (…) pair                                                |                   | state:visual |
+| i )        | Inner (…) pair                                                |                   | state:visual |
+| i <        | Inner <…> pair                                                |                   | state:visual |
+| i >        | Inner <…> pair                                                |                   | state:visual |
+| i B        | Inner {…} pair                                                |                   | state:visual |
+| i W        | Inner WORD                                                    |                   | state:visual |
+| i [        | Inner […] pair                                                |                   | state:visual |
+| i ]        | Inner […] pair                                                |                   | state:visual |
+| i `        | Inner `…` string                                              |                   | state:visual |
+| i b        | Inner (…) pair                                                |                   | state:visual |
+| i f        | Inner function                                                |                   | state:visual |
+| i p        | Inner paragraph                                               |                   | state:visual |
+| i w        | Inner word                                                    |                   | state:visual |
+| i {        | Inner {…} pair                                                |                   | state:visual |
+| i }        | Inner {…} pair                                                |                   | state:visual |
+| j          | Extend the selection down                                     |                   | state:visual |
+| k          | Extend the selection up                                       |                   | state:visual |
+| l          | Extend the selection right                                    |                   | state:visual |
+| t {char}   | Move till before the next occurrence of a character           |                   | state:visual |
+| u          | Lowercase the selection                                       |                   | state:visual |
+| v          | Exit visual mode                                              |                   | state:visual |
+| w          | Extend the selection to the next word start                   |                   | state:visual |
+| y          | Yank the selection                                            |                   | state:visual |
+| {          | Extend the selection to the previous paragraph                |                   | state:visual |
+| }          | Extend the selection to the next paragraph                    |                   | state:visual |
+| ~          | Toggle the case of the selection                              |                   | state:visual |
+# end generated
+
+* Visual line
+# begin generated: keys:vim:state:visual-line
+| Keys       | Does                                                     | Command           | Where             |
+|------------+----------------------------------------------------------+-------------------+-------------------|
+| <space>    | Move the head right                                      |                   | state:visual-line |
+| $          | Move the head to the end of the line                     |                   | state:visual-line |
+| %          | Move the head to the matching bracket                    |                   | state:visual-line |
+| 0          | Move the head to the start of the line                   |                   | state:visual-line |
+| <          | Unindent the selected lines                              |                   | state:visual-line |
+| <bs>       | Move the head left                                       |                   | state:visual-line |
+| <cr>       | Move the head down                                       |                   | state:visual-line |
+| <del>      | Delete the selected lines                                |                   | state:visual-line |
+| <down>     | Move down a line                                         |                   | base              |
+| <end>      | Move to the end of the line                              |                   | base              |
+| <esc>      | Exit visual line mode                                    |                   | state:visual-line |
+| <f1>       | Open the help index, or search help for a word           | =help=            | base              |
+| <home>     | Move to the start of the line                            |                   | base              |
+| <left>     | Move left                                                |                   | base              |
+| <pagedown> | Move down a page                                         |                   | base              |
+| <pageup>   | Move up a page                                           |                   | base              |
+| <right>    | Move right                                               |                   | base              |
+| <tab>      | Nothing: Tab does not type in visual line mode           |                   | state:visual-line |
+| <up>       | Move up a line                                           |                   | base              |
+| =          | Reindent the selected lines                              |                   | state:visual-line |
+| >          | Indent the selected lines                                |                   | state:visual-line |
+| B          | Move the head to the previous WORD start                 |                   | state:visual-line |
+| C-b        | Move the head up a page                                  |                   | state:visual-line |
+| C-d        | Move the head down half a page (a count sets the size)   |                   | state:visual-line |
+| C-f        | Move the head down a page                                |                   | state:visual-line |
+| C-g        | Cancel the pending operator and every background command | =cancel=          | base              |
+| C-n        | Open the completion menu, or select the next item        | =completion-next= | base              |
+| C-p        | Open the completion menu, or select the previous item    | =completion-prev= | base              |
+| C-s        | Save the buffer, asking for a path if it has none        | =save=            | base              |
+| C-u        | Move the head up half a page (a count sets the size)     |                   | state:visual-line |
+| C-y        | Redo                                                     |                   | base              |
+| C-z        | Undo                                                     |                   | base              |
+| E          | Move the head to the end of the WORD                     |                   | state:visual-line |
+| G          | Move the head to the last line (or line N)               |                   | state:visual-line |
+| H          | Move the head to the top of the window                   |                   | state:visual-line |
+| J          | Join the selected lines                                  |                   | state:visual-line |
+| L          | Move the head to the bottom of the window                |                   | state:visual-line |
+| M          | Move the head to the middle of the window                |                   | state:visual-line |
+| U          | Uppercase the selected lines                             |                   | state:visual-line |
+| V          | Exit visual line mode                                    |                   | state:visual-line |
+| W          | Move the head to the next WORD start                     |                   | state:visual-line |
+| ^          | Move the head to the first non-blank of the line         |                   | state:visual-line |
+| b          | Move the head to the previous word start                 |                   | state:visual-line |
+| c          | Change the selected lines                                |                   | state:visual-line |
+| d          | Delete the selected lines                                |                   | state:visual-line |
+| e          | Move the head to the end of the word                     |                   | state:visual-line |
+| g g        | Move the head to the first line (or line N)              |                   | state:visual-line |
+| h          | Move the head left                                       |                   | state:visual-line |
+| j          | Move the head down                                       |                   | state:visual-line |
+| k          | Move the head up                                         |                   | state:visual-line |
+| l          | Move the head right                                      |                   | state:visual-line |
+| u          | Lowercase the selected lines                             |                   | state:visual-line |
+| w          | Move the head to the next word start                     |                   | state:visual-line |
+| y          | Yank the selected lines                                  |                   | state:visual-line |
+| {          | Move the head to the previous paragraph                  |                   | state:visual-line |
+| }          | Move the head to the next paragraph                      |                   | state:visual-line |
+| ~          | Toggle the case of the selected lines                    |                   | state:visual-line |
+# end generated
+
+* Visual block
+# begin generated: keys:vim:state:visual-block
+| Keys       | Does                                                     | Command           | Where              |
+|------------+----------------------------------------------------------+-------------------+--------------------|
+| <space>    | Move the block's head corner right                       |                   | state:visual-block |
+| $          | Move the block's head corner to the end of the line      |                   | state:visual-block |
+| 0          | Move the block's head corner to the start of the line    |                   | state:visual-block |
+| <bs>       | Move the block's head corner left                        |                   | state:visual-block |
+| <cr>       | Move the block's head corner down                        |                   | state:visual-block |
+| <del>      | Delete the block                                         |                   | state:visual-block |
+| <down>     | Move down a line                                         |                   | base               |
+| <end>      | Move to the end of the line                              |                   | base               |
+| <esc>      | Exit visual block mode                                   |                   | state:visual-block |
+| <f1>       | Open the help index, or search help for a word           | =help=            | base               |
+| <home>     | Move to the start of the line                            |                   | base               |
+| <left>     | Move left                                                |                   | base               |
+| <pagedown> | Move down a page                                         |                   | base               |
+| <pageup>   | Move up a page                                           |                   | base               |
+| <right>    | Move right                                               |                   | base               |
+| <tab>      | Nothing: Tab does not type in visual block mode          |                   | state:visual-block |
+| <up>       | Move up a line                                           |                   | base               |
+| C-g        | Cancel the pending operator and every background command | =cancel=          | base               |
+| C-n        | Open the completion menu, or select the next item        | =completion-next= | base               |
+| C-p        | Open the completion menu, or select the previous item    | =completion-prev= | base               |
+| C-s        | Save the buffer, asking for a path if it has none        | =save=            | base               |
+| C-v        | Exit visual block mode                                   |                   | state:visual-block |
+| C-y        | Redo                                                     |                   | base               |
+| C-z        | Undo                                                     |                   | base               |
+| c          | Change the block                                         |                   | state:visual-block |
+| d          | Delete the block                                         |                   | state:visual-block |
+| h          | Move the block's head corner left                        |                   | state:visual-block |
+| j          | Move the block's head corner down                        |                   | state:visual-block |
+| k          | Move the block's head corner up                          |                   | state:visual-block |
+| l          | Move the block's head corner right                       |                   | state:visual-block |
+| y          | Yank the block                                           |                   | state:visual-block |
+# end generated
+
+* Operator-pending
+The keys after an operator (=d=, =c=, =y=, …), waiting for its motion
+or text object.
+
+# begin generated: keys:vim:state:operator-pending
+| Keys       | Does                                                     | Command           | Where                  |
+|------------+----------------------------------------------------------+-------------------+------------------------|
+| <space>    | Move the caret right, wrapping lines                     |                   | state:operator-pending |
+| $          | Move to the end of the line                              |                   | state:operator-pending |
+| %          | Move to the matching bracket                             |                   | state:operator-pending |
+| +          | Move down to the first non-blank                         |                   | state:operator-pending |
+| ,          | Repeat the last find in the opposite direction           |                   | state:operator-pending |
+| -          | Move up to the first non-blank                           |                   | state:operator-pending |
+| 0          | Move to the start of the line                            |                   | state:operator-pending |
+| ;          | Repeat the last find                                     |                   | state:operator-pending |
+| <          | Apply the pending operator to whole line(s)              |                   | state:operator-pending |
+| <bs>       | Move the caret left, wrapping lines                      |                   | state:operator-pending |
+| <cr>       | Move down to the first non-blank                         |                   | state:operator-pending |
+| <del>      | Cancel the pending operator                              |                   | state:operator-pending |
+| <down>     | Move down a line                                         |                   | base                   |
+| <end>      | Move to the end of the line                              |                   | base                   |
+| <esc>      | Cancel the pending operator                              |                   | state:operator-pending |
+| <f1>       | Open the help index, or search help for a word           | =help=            | base                   |
+| <home>     | Move to the start of the line                            |                   | base                   |
+| <left>     | Move left                                                |                   | base                   |
+| <pagedown> | Move down a page                                         |                   | base                   |
+| <pageup>   | Move up a page                                           |                   | base                   |
+| <right>    | Move right                                               |                   | base                   |
+| <tab>      | Cancel the pending operator                              |                   | state:operator-pending |
+| <up>       | Move up a line                                           |                   | base                   |
+| =          | Apply the pending operator to whole line(s)              |                   | state:operator-pending |
+| >          | Apply the pending operator to whole line(s)              |                   | state:operator-pending |
+| B          | Move to the previous WORD start                          |                   | state:operator-pending |
+| C-b        | Scroll up a page                                         |                   | state:operator-pending |
+| C-d        | Scroll down half a page (a count sets the size)          |                   | state:operator-pending |
+| C-f        | Scroll down a page                                       |                   | state:operator-pending |
+| C-g        | Cancel the pending operator and every background command | =cancel=          | base                   |
+| C-n        | Open the completion menu, or select the next item        | =completion-next= | base                   |
+| C-p        | Open the completion menu, or select the previous item    | =completion-prev= | base                   |
+| C-s        | Save the buffer, asking for a path if it has none        | =save=            | base                   |
+| C-u        | Scroll up half a page (a count sets the size)            |                   | state:operator-pending |
+| C-y        | Redo                                                     |                   | base                   |
+| C-z        | Undo                                                     |                   | base                   |
+| E          | Move to the end of the WORD                              |                   | state:operator-pending |
+| F {char}   | Find the previous occurrence of a character              |                   | state:operator-pending |
+| G          | Go to the last line (or line N)                          |                   | state:operator-pending |
+| H          | Move to the top of the window                            |                   | state:operator-pending |
+| L          | Move to the bottom of the window                         |                   | state:operator-pending |
+| M          | Move to the middle of the window                         |                   | state:operator-pending |
+| T {char}   | Move till after the previous occurrence of a character   |                   | state:operator-pending |
+| U          | Apply the pending operator to whole line(s)              |                   | state:operator-pending |
+| W          | Move to the next WORD start                              |                   | state:operator-pending |
+| [ f        | Move to the previous function start                      |                   | state:operator-pending |
+| ] f        | Move to the next function start                          |                   | state:operator-pending |
+| ^          | Move to the first non-blank of the line                  |                   | state:operator-pending |
+| a "        | Around "…" string                                        |                   | state:operator-pending |
+| a '        | Around '…' string                                        |                   | state:operator-pending |
+| a (        | Around (…) pair                                          |                   | state:operator-pending |
+| a )        | Around (…) pair                                          |                   | state:operator-pending |
+| a <        | Around <…> pair                                          |                   | state:operator-pending |
+| a >        | Around <…> pair                                          |                   | state:operator-pending |
+| a B        | Around {…} pair                                          |                   | state:operator-pending |
+| a W        | A WORD                                                   |                   | state:operator-pending |
+| a [        | Around […] pair                                          |                   | state:operator-pending |
+| a ]        | Around […] pair                                          |                   | state:operator-pending |
+| a `        | Around `…` string                                        |                   | state:operator-pending |
+| a b        | Around (…) pair                                          |                   | state:operator-pending |
+| a f        | A function                                               |                   | state:operator-pending |
+| a p        | A paragraph                                              |                   | state:operator-pending |
+| a w        | A word                                                   |                   | state:operator-pending |
+| a {        | Around {…} pair                                          |                   | state:operator-pending |
+| a }        | Around {…} pair                                          |                   | state:operator-pending |
+| b          | Move to the previous word start                          |                   | state:operator-pending |
+| c          | Apply the pending operator to whole line(s)              |                   | state:operator-pending |
+| d          | Apply the pending operator to whole line(s)              |                   | state:operator-pending |
+| e          | Move to the end of the word                              |                   | state:operator-pending |
+| f {char}   | Find the next occurrence of a character                  |                   | state:operator-pending |
+| g g        | Go to the first line (or line N)                         |                   | state:operator-pending |
+| h          | Move the caret left                                      |                   | state:operator-pending |
+| i "        | Inner "…" string                                         |                   | state:operator-pending |
+| i '        | Inner '…' string                                         |                   | state:operator-pending |
+| i (        | Inner (…) pair                                           |                   | state:operator-pending |
+| i )        | Inner (…) pair                                           |                   | state:operator-pending |
+| i <        | Inner <…> pair                                           |                   | state:operator-pending |
+| i >        | Inner <…> pair                                           |                   | state:operator-pending |
+| i B        | Inner {…} pair                                           |                   | state:operator-pending |
+| i W        | Inner WORD                                               |                   | state:operator-pending |
+| i [        | Inner […] pair                                           |                   | state:operator-pending |
+| i ]        | Inner […] pair                                           |                   | state:operator-pending |
+| i `        | Inner `…` string                                         |                   | state:operator-pending |
+| i b        | Inner (…) pair                                           |                   | state:operator-pending |
+| i f        | Inner function                                           |                   | state:operator-pending |
+| i p        | Inner paragraph                                          |                   | state:operator-pending |
+| i w        | Inner word                                               |                   | state:operator-pending |
+| i {        | Inner {…} pair                                           |                   | state:operator-pending |
+| i }        | Inner {…} pair                                           |                   | state:operator-pending |
+| j          | Move down a line                                         |                   | state:operator-pending |
+| k          | Move up a line                                           |                   | state:operator-pending |
+| l          | Move the caret right                                     |                   | state:operator-pending |
+| t {char}   | Move till before the next occurrence of a character      |                   | state:operator-pending |
+| u          | Apply the pending operator to whole line(s)              |                   | state:operator-pending |
+| w          | Move to the next word start                              |                   | state:operator-pending |
+| y          | Apply the pending operator to whole line(s)              |                   | state:operator-pending |
+| {          | Move to the previous paragraph                           |                   | state:operator-pending |
+| }          | Move to the next paragraph                               |                   | state:operator-pending |
+| ~          | Apply the pending operator to whole line(s)              |                   | state:operator-pending |
+# end generated
+
+* Insert
+# begin generated: keys:vim:state:insert
+| Keys       | Does                                                                     | Command           | Where        |
+|------------+--------------------------------------------------------------------------+-------------------+--------------|
+| <bs>       | Delete the character before the caret                                    |                   | state:insert |
+| <cr>       | Insert a newline, indenting it when a language is attached (conditional) |                   | state:insert |
+| <del>      | Delete the character after the caret                                     |                   | state:insert |
+| <down>     | Move down a line                                                         |                   | state:insert |
+| <end>      | Move to the end of the line                                              |                   | state:insert |
+| <esc>      | Return to normal mode                                                    |                   | base         |
+| <f1>       | Open the help index, or search help for a word                           | =help=            | base         |
+| <home>     | Move to the start of the line                                            |                   | state:insert |
+| <left>     | Move left                                                                |                   | state:insert |
+| <pagedown> | Move down a page                                                         |                   | base         |
+| <pageup>   | Move up a page                                                           |                   | base         |
+| <right>    | Move right                                                               |                   | state:insert |
+| <tab>      | Insert a tab                                                             |                   | state:insert |
+| <up>       | Move up a line                                                           |                   | state:insert |
+| C-g        | Cancel the pending operator and every background command                 | =cancel=          | base         |
+| C-n        | Open the completion menu, or select the next item                        | =completion-next= | base         |
+| C-p        | Open the completion menu, or select the previous item                    | =completion-prev= | base         |
+| C-s        | Save the buffer, asking for a path if it has none                        | =save=            | base         |
+| C-y        | Redo                                                                     |                   | base         |
+| C-z        | Undo                                                                     |                   | base         |
+# end generated
+
+* Replace
+# begin generated: keys:vim:state:replace
+| Keys       | Does                                                     | Command           | Where         |
+|------------+----------------------------------------------------------+-------------------+---------------|
+| <bs>       | Delete the character before the caret                    |                   | state:replace |
+| <cr>       | Insert a newline                                         |                   | state:replace |
+| <del>      | Delete the character after the caret                     |                   | base          |
+| <down>     | Move down a line                                         |                   | base          |
+| <end>      | Move to the end of the line                              |                   | base          |
+| <esc>      | Return to normal mode                                    |                   | base          |
+| <f1>       | Open the help index, or search help for a word           | =help=            | base          |
+| <home>     | Move to the start of the line                            |                   | base          |
+| <left>     | Move left                                                |                   | base          |
+| <pagedown> | Move down a page                                         |                   | base          |
+| <pageup>   | Move up a page                                           |                   | base          |
+| <right>    | Move right                                               |                   | base          |
+| <tab>      | Insert a tab                                             |                   | base          |
+| <up>       | Move up a line                                           |                   | base          |
+| C-g        | Cancel the pending operator and every background command | =cancel=          | base          |
+| C-n        | Open the completion menu, or select the next item        | =completion-next= | base          |
+| C-p        | Open the completion menu, or select the previous item    | =completion-prev= | base          |
+| C-s        | Save the buffer, asking for a path if it has none        | =save=            | base          |
+| C-y        | Redo                                                     |                   | base          |
+| C-z        | Undo                                                     |                   | base          |
+# end generated
+
+* Replace one character
+The state =r= enters: the next key replaces the character under the
+caret.
+
+# begin generated: keys:vim:state:vim-replace-char
+No key bindings: every key reaches the state's own handler.
+# end generated
+
+* The command line
+The ex line, entered with =:=.
+
+# begin generated: keys:vim:state:command-line
+| Keys       | Does                                                    | Command           | Where              |
+|------------+---------------------------------------------------------+-------------------+--------------------|
+| <bs>       | Delete the character before the cursor                  |                   | state:command-line |
+| <cr>       | Run the command line, or accept the selected completion |                   | state:command-line |
+| <del>      | Delete the character after the caret                    |                   | base               |
+| <down>     | Recall the next command line                            |                   | state:command-line |
+| <end>      | Move to the end of the line                             |                   | base               |
+| <enter>    | Run the command line, or accept the selected completion |                   | state:command-line |
+| <esc>      | Dismiss the completion, or cancel the command line      |                   | state:command-line |
+| <f1>       | Open the help index, or search help for a word          | =help=            | base               |
+| <home>     | Move to the start of the line                           |                   | base               |
+| <left>     | Move left                                               |                   | base               |
+| <pagedown> | Move down a page                                        |                   | base               |
+| <pageup>   | Move up a page                                          |                   | base               |
+| <right>    | Move right                                              |                   | base               |
+| <tab>      | Complete the command line                               |                   | state:command-line |
+| <up>       | Recall the previous command line                        |                   | state:command-line |
+| C-g        | Dismiss the completion, or cancel the command line      |                   | state:command-line |
+| C-n        | Open the completion menu, or select the next item       | =completion-next= | base               |
+| C-p        | Open the completion menu, or select the previous item   | =completion-prev= | base               |
+| C-s        | Save the buffer, asking for a path if it has none       | =save=            | base               |
+| C-y        | Redo                                                    |                   | base               |
+| C-z        | Undo                                                    |                   | base               |
+# end generated
+
+* Search
+# begin generated: keys:vim:state:search
+| Keys       | Does                                                  | Command           | Where        |
+|------------+-------------------------------------------------------+-------------------+--------------|
+| <bs>       | Delete the last pattern character                     |                   | state:search |
+| <cr>       | Accept the search, leaving the caret at the match     |                   | state:search |
+| <del>      | Delete the character after the caret                  |                   | base         |
+| <down>     | Recall the next search pattern                        |                   | state:search |
+| <end>      | Move to the end of the line                           |                   | base         |
+| <enter>    | Accept the search, leaving the caret at the match     |                   | state:search |
+| <esc>      | Cancel the search, returning to where it began        |                   | state:search |
+| <f1>       | Open the help index, or search help for a word        | =help=            | base         |
+| <home>     | Move to the start of the line                         |                   | base         |
+| <left>     | Move left                                             |                   | base         |
+| <pagedown> | Move down a page                                      |                   | base         |
+| <pageup>   | Move up a page                                        |                   | base         |
+| <right>    | Move right                                            |                   | base         |
+| <tab>      | Insert a tab                                          |                   | base         |
+| <up>       | Recall the previous search pattern                    |                   | state:search |
+| C-g        | Cancel the search, returning to where it began        |                   | state:search |
+| C-n        | Open the completion menu, or select the next item     | =completion-next= | base         |
+| C-p        | Open the completion menu, or select the previous item | =completion-prev= | base         |
+| C-s        | Save the buffer, asking for a path if it has none     | =save=            | base         |
+| C-y        | Redo                                                  |                   | base         |
+| C-z        | Undo                                                  |                   | base         |
+# end generated
+
+* Replace (asking)
+# begin generated: keys:vim:state:replace-pending
+| Keys       | Does                                                     | Command           | Where                 |
+|------------+----------------------------------------------------------+-------------------+-----------------------|
+| !          | Replace this and every remaining match                   |                   | state:replace-pending |
+| <bs>       | Delete the character before the caret                    |                   | base                  |
+| <cr>       | Stop replacing                                           |                   | state:replace-pending |
+| <del>      | Delete the character after the caret                     |                   | base                  |
+| <down>     | Move down a line                                         |                   | base                  |
+| <end>      | Move to the end of the line                              |                   | base                  |
+| <esc>      | Stop replacing                                           |                   | state:replace-pending |
+| <f1>       | Open the help index, or search help for a word           | =help=            | base                  |
+| <home>     | Move to the start of the line                            |                   | base                  |
+| <left>     | Move left                                                |                   | base                  |
+| <pagedown> | Move down a page                                         |                   | base                  |
+| <pageup>   | Move up a page                                           |                   | base                  |
+| <right>    | Move right                                               |                   | base                  |
+| <tab>      | Insert a tab                                             |                   | base                  |
+| <up>       | Move up a line                                           |                   | base                  |
+| C-g        | Cancel the pending operator and every background command | =cancel=          | base                  |
+| C-n        | Open the completion menu, or select the next item        | =completion-next= | base                  |
+| C-p        | Open the completion menu, or select the previous item    | =completion-prev= | base                  |
+| C-s        | Save the buffer, asking for a path if it has none        | =save=            | base                  |
+| C-y        | Redo                                                     |                   | base                  |
+| C-z        | Undo                                                     |                   | base                  |
+| n          | Skip this match                                          |                   | state:replace-pending |
+| q          | Stop replacing                                           |                   | state:replace-pending |
+| y          | Replace this match                                       |                   | state:replace-pending |
+# end generated
+
+* Picking from a list
+# begin generated: keys:vim:state:pick
+| Keys   | Does                                                                | Command                  | Where      |
+|--------+---------------------------------------------------------------------+--------------------------+------------|
+| 1      | Apply code action 1                                                 |                          | state:pick |
+| 2      | Apply code action 2                                                 |                          | state:pick |
+| 3      | Apply code action 3                                                 |                          | state:pick |
+| 4      | Apply code action 4                                                 |                          | state:pick |
+| 5      | Apply code action 5                                                 |                          | state:pick |
+| 6      | Apply code action 6                                                 |                          | state:pick |
+| 7      | Apply code action 7                                                 |                          | state:pick |
+| 8      | Apply code action 8                                                 |                          | state:pick |
+| 9      | Apply code action 9                                                 |                          | state:pick |
+| <cr>   | Apply the selected code action, or the one numbered by the argument | =lsp-code-action-apply=  | state:pick |
+| <down> | Select the next code action                                         | =lsp-code-action-next=   | state:pick |
+| <esc>  | Dismiss the code-action pick                                        | =lsp-code-action-cancel= | state:pick |
+| <up>   | Select the previous code action                                     | =lsp-code-action-prev=   | state:pick |
+| C-g    | Dismiss the code-action pick                                        | =lsp-code-action-cancel= | state:pick |
+| C-n    | Select the next code action                                         | =lsp-code-action-next=   | state:pick |
+| C-p    | Select the previous code action                                     | =lsp-code-action-prev=   | state:pick |
+# end generated
+
+* describe-key
+# begin generated: keys:vim:state:describe-key
+No key bindings: every key reaches the state's own handler.
+# end generated
+
+* What differs from vim
+/Written with the keys guide./ The =:s= flags, the ex aliases, the
+=unit= option.

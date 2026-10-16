@@ -2245,9 +2245,12 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     (tabs — the live check found the TUI garbling tab-indented lines,
     not merely shifting them; =--tab-width=, tab stops in both clients,
     settings =tab_width= and =indent.use_tabs=) and RS-5 (horizontal
-    scroll in both clients, per view, nothing on the wire) landed. Next
-    RS-6 (the generated blocks and the manual skeleton); RS-10 is
-    unblocked.
+    scroll in both clients, per view, nothing on the wire) landed.
+    Later still: RS-6 (=docs/manual/= — the index and seven pages, the
+    generated key, settings and hook tables pinned by tests with the
+    =IOTA_UPDATE_MANUAL= rewrite path, the =desc= gate green after
+    nineteen backfills) landed. Next RS-7 (the Lua API reference);
+    RS-10 is unblocked.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:

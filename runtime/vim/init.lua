@@ -1616,7 +1616,7 @@ do
   insert_def.keymaps = insert_def.keymaps or {}
   local function wrap(key, after)
     local base = iota.keymap.base[key]
-    insert_def.keymaps[key] = { run = function(ctx) base.run(ctx); after(ctx) end }
+    insert_def.keymaps[key] = { run = function(ctx) base.run(ctx); after(ctx) end, desc = base.desc }
   end
   wrap("<cr>", function(ctx) rec_type(ctx, "\n") end)
   wrap("<tab>", function(ctx) rec_type(ctx, "\t") end)
@@ -1636,7 +1636,7 @@ do
       local before = primary_head(ctx.view)
       base_bs.run(ctx)
       rec_backspace(ctx, before - primary_head(ctx.view))
-    end }
+    end, desc = base_bs.desc }
   end
   wrap("<del>", rec_dirty)
   -- Caret motion mid-insert starts a new undo point (vim ins-special-special):
@@ -1953,7 +1953,8 @@ iota.state.define("replace", {
     if ctx.text and #ctx.text > 0 then type_over(ctx, ctx.text) end
   end,
   keymaps = {
-    ["<cr>"] = { run = function(ctx) ctx.view:insert("\n", { coalesce = true }); rec_type(ctx, "\n") end },
+    ["<cr>"] = { run = function(ctx) ctx.view:insert("\n", { coalesce = true }); rec_type(ctx, "\n") end,
+                 desc = "Insert a newline" },
     ["<bs>"] = { run = function(ctx)
       local buf = ctx.buffer
       local targets = {}
@@ -1963,7 +1964,7 @@ iota.state.define("replace", {
       end
       ctx.view:apply_operator({}, targets)
       rec_backspace(ctx, before - primary_head(ctx.view))
-    end },
+    end, desc = "Delete the character before the caret" },
   },
 })
 

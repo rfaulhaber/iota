@@ -1,0 +1,19 @@
+#+TITLE: Extending iota
+#+SUBTITLE: For iota 0.1.0
+
+Everything the editor does is defined in Lua against the same API your
+=init.lua= uses, so extending iota is writing the same kind of code the
+editor is built from. This guide walks the API in the order an
+extension author meets it, using the surround extension as the worked
+example.
+
+/This page is a skeleton: the surround extension and the tutorial
+written around it land together./
+
+* Commands
+* Keybindings
+* Modes
+* Hooks
+* States
+* Operators and text objects
+* The worked example: surround

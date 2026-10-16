@@ -106,6 +106,7 @@ From beta the Lua API changes only deliberately: every breaking change
 is listed in the changelog's /Breaking/ subsection.
 
 * Documentation
+| [[file:docs/manual/][=docs/manual/=]]                     | The user manual: getting started, configuration, keys, extending, the Lua API |
 | [[file:ARCHITECTURE.org][=ARCHITECTURE.org=]]             | The shape: client/server, two-domain async, Rust/Lua boundary        |
 | [[file:DESIGN.org][=DESIGN.org=]]                         | Authoritative technical design                                       |
 | [[file:docs/][=docs/=]]                                 | Subsystem deep-dives (keymaps, tree-sitter, search, LSP, completion) |

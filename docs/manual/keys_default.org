@@ -1,0 +1,245 @@
+#+TITLE: Keys: the default package
+#+SUBTITLE: For iota 0.1.0
+
+The default package (=cua=) is modeless, in the style of nano, VS Code
+and most desktop editors: typing inserts, arrows move, shifted arrows
+select, and the familiar control chords cut, copy, paste, save and
+undo. It is what a fresh install runs; =require("vim")= or
+=require("emacs")= in =init.lua= loads a package over it (see
+[[file:keys_vim.org][Keys: the vim package]] and [[file:keys_emacs.org][Keys: the emacs package]]).
+
+* Reading the tables
+Every table on this page is generated from the editor's keymaps and
+pinned by the test suite, so it describes exactly the version named
+above. Inside the editor, =describe-key= explains any key and
+=list-bindings= shows the same rows for the live view.
+
+- =C-x= is Control+x, =M-x= is Alt (Meta)+x, =S-x= is Shift+x; chords
+  combine, as in =C-S-z=. Named keys are =<cr>= (Enter), =<esc>=,
+  =<tab>=, =<bs>= (Backspace), =<del>=, =<space>=, the arrows,
+  =<home>=, =<end>=, =<pageup>=, =<pagedown>= and =<f1>= … =<f12>=.
+  Keys in a row are pressed in sequence: =C-x C-s= is Control+x then
+  Control+s.
+- ={char}= after a key means the next key you press is taken as its
+  argument rather than looked up.
+- /Where/ says which keymap the binding comes from: the state's own
+  (=state:insert=) or the shared base map every non-exclusive state
+  falls through to. When a mode is active on the buffer — the bundled
+  modes are listed at the end of this page — its keys sit between the
+  state and base.
+- /(conditional)/ marks a binding guarded by a predicate; when the
+  predicate does not hold the key falls through to the next binding
+  for the same keys, which the table does not show.
+- An empty /Command/ cell means the binding runs a function of its
+  own rather than a named command; it still has a description, and
+  =describe-key= explains it.
+
+* Insert
+The state the default package lives in: every key not listed inserts
+itself.
+
+# begin generated: keys:cua:state:insert
+| Keys        | Does                                                       | Command           | Where        |
+|-------------+------------------------------------------------------------+-------------------+--------------|
+| <bs>        | Delete the selection, or the character before the caret    |                   | state:insert |
+| <cr>        | Insert a newline, indenting it when a language is attached |                   | base         |
+| <del>       | Delete the selection, or the character after the caret     |                   | state:insert |
+| <down>      | Move down a line                                           |                   | state:insert |
+| <end>       | Move to the end of the line                                |                   | base         |
+| <esc>       | Drop the selection                                         |                   | state:insert |
+| <f1>        | Open the help index, or search help for a word             | =help=            | state:insert |
+| <f3>        | Jump to the next search match                              | =search-next=     | state:insert |
+| <home>      | Move to the start of the line                              |                   | base         |
+| <left>      | Move left                                                  |                   | state:insert |
+| <pagedown>  | Move down a page                                           |                   | base         |
+| <pageup>    | Move up a page                                             |                   | base         |
+| <right>     | Move right                                                 |                   | state:insert |
+| <tab>       | Insert a tab                                               |                   | base         |
+| <up>        | Move up a line                                             |                   | state:insert |
+| C-<end>     | Move to the end of the buffer                              |                   | state:insert |
+| C-<home>    | Move to the start of the buffer                            |                   | state:insert |
+| C-<left>    | Move to the previous word                                  |                   | state:insert |
+| C-<right>   | Move to the next word                                      |                   | state:insert |
+| C-S-<left>  | Extend the selection to the previous word                  |                   | state:insert |
+| C-S-<right> | Extend the selection to the next word                      |                   | state:insert |
+| C-a         | Select the whole buffer                                    |                   | state:insert |
+| C-c         | Copy the selection                                         |                   | state:insert |
+| C-f         | Find text incrementally                                    |                   | state:insert |
+| C-g         | Cancel the pending operator and every background command   | =cancel=          | base         |
+| C-n         | Open the completion menu, or select the next item          | =completion-next= | base         |
+| C-o         | Open a file, switching to it if already open               | =edit=            | state:insert |
+| C-p         | Open the completion menu, or select the previous item      | =completion-prev= | base         |
+| C-q         | Close this client, ending its session                      | =quit=            | state:insert |
+| C-s         | Save the buffer, asking for a path if it has none          | =save=            | base         |
+| C-v         | Paste                                                      |                   | state:insert |
+| C-x         | Cut the selection                                          |                   | state:insert |
+| C-y         | Redo                                                       |                   | base         |
+| C-z         | Undo                                                       |                   | base         |
+| M-x         | Run a command by name                                      | =command-line=    | state:insert |
+| S-<down>    | Extend the selection down a line                           |                   | state:insert |
+| S-<end>     | Extend the selection to the end of the line                |                   | state:insert |
+| S-<f3>      | Jump to the previous search match                          | =search-prev=     | state:insert |
+| S-<home>    | Extend the selection to the start of the line              |                   | state:insert |
+| S-<left>    | Extend the selection left                                  |                   | state:insert |
+| S-<right>   | Extend the selection right                                 |                   | state:insert |
+| S-<up>      | Extend the selection up a line                             |                   | state:insert |
+# end generated
+
+* The command line
+Entered with =M-x= (and =:= under vim); the keys while a command is
+being typed.
+
+# begin generated: keys:cua:state:command-line
+| Keys       | Does                                                    | Command           | Where              |
+|------------+---------------------------------------------------------+-------------------+--------------------|
+| <bs>       | Delete the character before the cursor                  |                   | state:command-line |
+| <cr>       | Run the command line, or accept the selected completion |                   | state:command-line |
+| <del>      | Delete the character after the caret                    |                   | base               |
+| <down>     | Recall the next command line                            |                   | state:command-line |
+| <end>      | Move to the end of the line                             |                   | base               |
+| <enter>    | Run the command line, or accept the selected completion |                   | state:command-line |
+| <esc>      | Dismiss the completion, or cancel the command line      |                   | state:command-line |
+| <f1>       | Open the help index, or search help for a word          | =help=            | base               |
+| <home>     | Move to the start of the line                           |                   | base               |
+| <left>     | Move left                                               |                   | base               |
+| <pagedown> | Move down a page                                        |                   | base               |
+| <pageup>   | Move up a page                                          |                   | base               |
+| <right>    | Move right                                              |                   | base               |
+| <tab>      | Complete the command line                               |                   | state:command-line |
+| <up>       | Recall the previous command line                        |                   | state:command-line |
+| C-g        | Dismiss the completion, or cancel the command line      |                   | state:command-line |
+| C-n        | Open the completion menu, or select the next item       | =completion-next= | base               |
+| C-p        | Open the completion menu, or select the previous item   | =completion-prev= | base               |
+| C-s        | Save the buffer, asking for a path if it has none       | =save=            | base               |
+| C-y        | Redo                                                    |                   | base               |
+| C-z        | Undo                                                    |                   | base               |
+# end generated
+
+* Search
+The keys while an incremental search is open.
+
+# begin generated: keys:cua:state:search
+| Keys       | Does                                                  | Command           | Where        |
+|------------+-------------------------------------------------------+-------------------+--------------|
+| <bs>       | Delete the last pattern character                     |                   | state:search |
+| <cr>       | Accept the search, leaving the caret at the match     |                   | state:search |
+| <del>      | Delete the character after the caret                  |                   | base         |
+| <down>     | Recall the next search pattern                        |                   | state:search |
+| <end>      | Move to the end of the line                           |                   | base         |
+| <enter>    | Accept the search, leaving the caret at the match     |                   | state:search |
+| <esc>      | Cancel the search, returning to where it began        |                   | state:search |
+| <f1>       | Open the help index, or search help for a word        | =help=            | base         |
+| <home>     | Move to the start of the line                         |                   | base         |
+| <left>     | Move left                                             |                   | base         |
+| <pagedown> | Move down a page                                      |                   | base         |
+| <pageup>   | Move up a page                                        |                   | base         |
+| <right>    | Move right                                            |                   | base         |
+| <tab>      | Insert a tab                                          |                   | base         |
+| <up>       | Recall the previous search pattern                    |                   | state:search |
+| C-g        | Cancel the search, returning to where it began        |                   | state:search |
+| C-n        | Open the completion menu, or select the next item     | =completion-next= | base         |
+| C-p        | Open the completion menu, or select the previous item | =completion-prev= | base         |
+| C-s        | Save the buffer, asking for a path if it has none     | =save=            | base         |
+| C-y        | Redo                                                  |                   | base         |
+| C-z        | Undo                                                  |                   | base         |
+# end generated
+
+* Replace
+The keys while a replace is asking about each match.
+
+# begin generated: keys:cua:state:replace-pending
+| Keys       | Does                                                     | Command           | Where                 |
+|------------+----------------------------------------------------------+-------------------+-----------------------|
+| !          | Replace this and every remaining match                   |                   | state:replace-pending |
+| <bs>       | Delete the character before the caret                    |                   | base                  |
+| <cr>       | Stop replacing                                           |                   | state:replace-pending |
+| <del>      | Delete the character after the caret                     |                   | base                  |
+| <down>     | Move down a line                                         |                   | base                  |
+| <end>      | Move to the end of the line                              |                   | base                  |
+| <esc>      | Stop replacing                                           |                   | state:replace-pending |
+| <f1>       | Open the help index, or search help for a word           | =help=            | base                  |
+| <home>     | Move to the start of the line                            |                   | base                  |
+| <left>     | Move left                                                |                   | base                  |
+| <pagedown> | Move down a page                                         |                   | base                  |
+| <pageup>   | Move up a page                                           |                   | base                  |
+| <right>    | Move right                                               |                   | base                  |
+| <tab>      | Insert a tab                                             |                   | base                  |
+| <up>       | Move up a line                                           |                   | base                  |
+| C-g        | Cancel the pending operator and every background command | =cancel=          | base                  |
+| C-n        | Open the completion menu, or select the next item        | =completion-next= | base                  |
+| C-p        | Open the completion menu, or select the previous item    | =completion-prev= | base                  |
+| C-s        | Save the buffer, asking for a path if it has none        | =save=            | base                  |
+| C-y        | Redo                                                     |                   | base                  |
+| C-z        | Undo                                                     |                   | base                  |
+| n          | Skip this match                                          |                   | state:replace-pending |
+| q          | Stop replacing                                           |                   | state:replace-pending |
+| y          | Replace this match                                       |                   | state:replace-pending |
+# end generated
+
+* Picking from a list
+The keys while a pick — a code action, say — is open on the panel.
+
+# begin generated: keys:cua:state:pick
+| Keys   | Does                                                                | Command                  | Where      |
+|--------+---------------------------------------------------------------------+--------------------------+------------|
+| 1      | Apply code action 1                                                 |                          | state:pick |
+| 2      | Apply code action 2                                                 |                          | state:pick |
+| 3      | Apply code action 3                                                 |                          | state:pick |
+| 4      | Apply code action 4                                                 |                          | state:pick |
+| 5      | Apply code action 5                                                 |                          | state:pick |
+| 6      | Apply code action 6                                                 |                          | state:pick |
+| 7      | Apply code action 7                                                 |                          | state:pick |
+| 8      | Apply code action 8                                                 |                          | state:pick |
+| 9      | Apply code action 9                                                 |                          | state:pick |
+| <cr>   | Apply the selected code action, or the one numbered by the argument | =lsp-code-action-apply=  | state:pick |
+| <down> | Select the next code action                                         | =lsp-code-action-next=   | state:pick |
+| <esc>  | Dismiss the code-action pick                                        | =lsp-code-action-cancel= | state:pick |
+| <up>   | Select the previous code action                                     | =lsp-code-action-prev=   | state:pick |
+| C-g    | Dismiss the code-action pick                                        | =lsp-code-action-cancel= | state:pick |
+| C-n    | Select the next code action                                         | =lsp-code-action-next=   | state:pick |
+| C-p    | Select the previous code action                                     | =lsp-code-action-prev=   | state:pick |
+# end generated
+
+* describe-key
+The keys while =describe-key= waits for the key to describe.
+
+# begin generated: keys:cua:state:describe-key
+No key bindings: every key reaches the state's own handler.
+# end generated
+
+* Mode keys
+A mode's keys apply to the buffers the mode is active on, under every
+package, between the state's keymap and base.
+
+** completion
+Active on every buffer; its keys act only while the completion popup
+is open.
+
+# begin generated: keys:mode:completion
+| Keys | Does                                                                | Command              |
+|------+---------------------------------------------------------------------+----------------------|
+| <cr> | Accept the selected completion candidate (conditional)              | =completion-accept=  |
+| C-g  | Close the completion menu (conditional)                             | =completion-dismiss= |
+| C-n  | Open the completion menu, or select the next item (conditional)     | =completion-next=    |
+| C-p  | Open the completion menu, or select the previous item (conditional) | =completion-prev=    |
+# end generated
+
+** markdown
+Active on =.md= and =.markdown= files.
+
+# begin generated: keys:mode:markdown
+| Keys  | Does                               | Command |
+|-------+------------------------------------+---------|
+| <tab> | Insert an indent's worth of spaces |         |
+# end generated
+
+** search-results
+Active on a project-search results buffer.
+
+# begin generated: keys:mode:search-results
+| Keys    | Does                           | Command |
+|---------+--------------------------------+---------|
+| <cr>    | Open the entry under the caret |         |
+| <enter> | Open the entry under the caret |         |
+| q       | Close the results window       |         |
+# end generated

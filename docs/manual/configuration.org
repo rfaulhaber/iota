@@ -1,0 +1,86 @@
+#+TITLE: Configuration
+#+SUBTITLE: For iota 0.1.0
+
+iota is configured in Lua: an =init.lua= that runs at startup with the
+whole editor API available. There is no separate configuration format.
+The settings and hook tables on this page are generated from the
+editor's registries and are always current for the version named
+above.
+
+/This page is a skeleton: the generated tables are complete, the prose
+around them is being written for 1.0./
+
+* =init.lua=
+Where the file lives, and the =-c= flag and =IOTA_CONFIG= directory
+that move it.
+
+* Settings
+A setting is read through =iota.settings.get(name, { buffer = buf })=
+and set at a scope — global, workspace or buffer — through
+=iota.settings.set= or, interactively, the =set-option= command.
+=describe-setting <name>= shows one; =list-settings= browses them.
+
+The /Scope/ column is the finest scope a setting is meant for; every
+setting may also be set globally. A /Default/ in braces is a Lua table
+literal.
+
+# begin generated: settings
+| Setting                     | Type               | Default                             | Scope     | Doc                                                                                                               |
+|-----------------------------+--------------------+-------------------------------------+-----------+-------------------------------------------------------------------------------------------------------------------|
+| =completion.auto=           | boolean            | =false=                             | buffer    | Open the completion panel automatically while typing.                                                             |
+| =completion.auto_min_chars= | integer            | =2=                                 | buffer    | Word-prefix length that arms the automatic trigger.                                                               |
+| =completion.max_height=     | integer            | =10=                                | buffer    | Completion panel page height, in rows.                                                                            |
+| =completion.max_width=      | integer            | =60=                                | buffer    | Completion panel width cap, in cells.                                                                             |
+| =completion.path_hidden=    | boolean            | =false=                             | buffer    | Offer dotfiles in path completion.                                                                                |
+| =file.autoread=             | boolean            | =true=                              | buffer    | Reload a buffer without unsaved changes when its file changes on disk                                             |
+| =indent.use_tabs=           | boolean            | =false=                             | buffer    | indent with one tab per level instead of indent_width spaces                                                      |
+| =indent_width=              | integer            | =nil=                               | buffer    | spaces per indent level; overrides the language default                                                           |
+| =lsp.confirm_edits=         | string             | =multi=                             | buffer    | Ask before a rename or code action applies: multi (when it reaches another file or one not open), always or never |
+| =panel.max_height=          | integer            | =10=                                | buffer    | Rows a hover, signature-help or pick panel shows at most                                                          |
+| =panel.max_width=           | integer            | =60=                                | buffer    | Characters per panel row before clipping                                                                          |
+| =recovery.journal=          | boolean            | =true=                              | buffer    | Journal this buffer's unsaved changes so a crash does not lose them                                               |
+| =session.restore=           | string             | =auto=                              | workspace | Restore a workspace's saved session at startup: auto, prompt (ask first) or never                                 |
+| =tab_width=                 | integer            | =8=                                 | buffer    | columns a tab in this buffer is written for; the clients paint tabs at their own --tab-width                      |
+| =which_key.delay=           | integer or boolean | =400=                               | buffer    | Milliseconds a pending prefix waits before its continuations show (0 = at once, false = never)                    |
+| =workspace.markers=         | table              | ={ ".git", ".hg", ".jj", ".svn", }= | global    | Directory entries that mark a project root, walked up from a path                                                 |
+# end generated
+
+* Keybindings
+A binding is a node in a keymap: =iota.keymap.base["C-s"] = { run =
+"save", desc = "…" }=, with =when= for a predicate and nested tables
+for prefixes. The package pages list every shipped binding.
+
+* Hooks
+A hook event carries a payload table whose fields are listed below;
+=iota.hook.add(event, handler)= subscribes. =list-hooks= shows the
+same table inside the editor with the handlers currently attached.
+
+# begin generated: hooks
+| Event                 | Payload                                 | Doc                                                                                           |
+|-----------------------+-----------------------------------------+-----------------------------------------------------------------------------------------------|
+| =before-quit=         | =kind, client=                          | A client is about to leave (kind "quit") or the server to stop ("shutdown")                   |
+| =buffer-open=         | =view, buffer, path=                    | A buffer was loaded from a file, or switched to under a path                                  |
+| =buffer-save=         | =view, buffer, path=                    | A buffer was written to its file                                                              |
+| =client-detach=       | =client=                                | A client disconnected from the server                                                         |
+| =completion-accepted= | =view, replaced, text=                  | A completion was accepted; replaced is the text deleted behind each caret                     |
+| =diagnostics-updated= | =buffer=                                | A language server's published diagnostics were installed on a buffer                          |
+| =file-changed=        | =buffer, path, kind=                    | A buffer's file no longer matches what the buffer read or wrote; kind is modified or removed  |
+| =journal-tick=        |                                         | The crash-recovery journal's timer fired                                                      |
+| =mode-defined=        | =name, spec=                            | A mode was defined, or redefined                                                              |
+| =mode-enter=          | =view, buffer, mode=                    | A mode became active on a buffer                                                              |
+| =mode-exit=           | =view, buffer, mode=                    | A mode stopped being active on a buffer                                                       |
+| =setting-changed=     | =name, value, scope, buffer, workspace= | A setting was set at a scope                                                                  |
+| =view-closed=         | =view, snapshot=                        | A view was closed; snapshot (its path and cursors) is present when its last position is known |
+# end generated
+
+* Language servers
+=iota.lsp.register= — written with the configuration guide.
+
+* Workspaces and sessions
+Workspace detection through =workspace.markers=, sessions and
+crash recovery — written with the configuration guide.
+
+* Environment variables and flags
+=IOTA_CONFIG=, =IOTA_STATE=, =IOTA_SOCKET=; =--mode daemon|connect=,
+=--mirror=, =--gui=, =--tab-width= — written with the configuration
+guide.

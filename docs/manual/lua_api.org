@@ -1,0 +1,15 @@
+#+TITLE: The Lua API reference
+#+SUBTITLE: For iota 0.1.0
+
+The reference for every public function and method the editor's Lua
+runtime exposes, organized by module. An inventory test holds this file
+to the runtime: every public name must have an entry here, and every
+entry must name something that exists.
+
+/This page is a skeleton: the entries are being written module by
+module./
+
+* Stability
+Entries are stable unless marked otherwise. Names beginning with two
+underscores are internal: shipped packages may use them, because they
+move with the editor; user code that does is unsupported.

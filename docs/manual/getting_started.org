@@ -1,0 +1,39 @@
+#+TITLE: Getting started
+#+SUBTITLE: For iota 0.1.0
+
+iota is a text editor with a Rust core and a Lua runtime: the editing
+commands, keybindings and modes you use are Lua, and your configuration
+is the same kind of Lua. This page gets you from nothing to editing a
+file, and tells you how to ask the editor itself for the rest.
+
+/This page is a skeleton: the sections below name what it will cover
+at 1.0. Until then the README's install and quick-start sections are
+the complete version of the same material./
+
+* Install
+See the [[file:../../README.org][README]].
+
+* First launch
+=iota <file>= opens the file in the terminal client. =<f1>= opens the
+help index; =quit= (reached through the command line) leaves.
+
+* The default keys
+The default package is modeless: you type, arrows move, =C-s= saves.
+The complete table is [[file:keys_default.org][Keys: the default package]].
+
+* Choosing a package
+=require("vim")= or =require("emacs")= in your =init.lua= loads a
+keybinding package on top of the default; see
+[[file:configuration.org][Configuration]].
+
+* Asking the editor for help
+=<f1>= opens the index; =help <word>= searches commands, settings, keys,
+modes and hooks; =describe-key= explains what a key does right now.
+
+* Where state lives
+The configuration directory and the state directory, and the
+environment variables that move them, are listed in
+[[file:configuration.org][Configuration]].
+
+* Platforms
+Linux, macOS and Windows build and run the test suite.

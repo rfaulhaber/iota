@@ -21,6 +21,9 @@ pub mod lsp;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod macros;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod manual;
 pub mod node;
 pub mod panel;
 #[cfg(test)]
