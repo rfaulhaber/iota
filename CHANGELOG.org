@@ -520,6 +520,14 @@ lands.
 - Both bumps done under the beta interoperability waiver and re-pinned
   in the golden-message corpus; neither is a Lua-surface break.
 
+** Fixed (2026-10-16 undo past a load)
+- Undo in a freshly opened file no longer empties it. The load into
+  the editor's starting buffer was recorded as an edit, so the first
+  =u= (or =C-z=) took the whole file away; a load into a fresh buffer
+  is now the base state, with nothing to undo past it. A reload, a
+  recovery and an open over text you typed stay one undo step, so
+  undo still returns the previous text there.
+
 ** Fixed (2026-10-16 the flake)
 - =nix run github:rfaulhaber/iota -- --gui= opens a window on NixOS:
   the flake's package wraps the binary with the GUI's runtime

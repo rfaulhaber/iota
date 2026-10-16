@@ -1884,3 +1884,19 @@ Baseline: =nix build= of the unchanged flake already succeeded (the
 GUI crates build without fontconfig in =buildInputs=; the dev shell's
 =pkg-config=/=fontconfig= are a dev-time convenience), so the change is
 the wrapper and the metadata only.
+
+2026-10-16, undo past a load (found by the block smoke's =u u=, which
+emptied the file): both =apply_load=s replace the content as one undo
+node — right for a reload, a recovery and an open over typed text
+(=docs/workspaces_sessions.org= promises undo returns the previous
+text) and wrong for the fresh scratch buffer every start opens into,
+where the first =u= took the file away. Rule as built: a load into a
+buffer that is empty and has no undo history (=has_undo_history=,
+committed or pending) ends with =clear_undo_history=, so the loaded
+text is the base state; any other load keeps the node. Pinned on the
+buffer path by =a_load_into_a_fresh_buffer_is_the_base_state_not_an_undo_step=
+and =a_load_over_edited_text_stays_one_undo_step=; the view path (the
+=edit= command, hence the positional file) carries the same rule.
+Smoke lesson: tmux's =send-keys= takes a bare =;= as its own command
+separator — a literal one is =\;= — so a smoke that "typed" one typed
+nothing.

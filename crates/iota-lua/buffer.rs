@@ -482,6 +482,9 @@ impl UserData for BufferHandle {
             let mut editor = lua
                 .app_data_mut::<Editor>()
                 .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+            let fresh = editor
+                .buffer(this.id)
+                .is_some_and(|b| b.len_bytes() == 0 && !b.has_undo_history());
             let replaced = editor.transact_buffer(this.id, |buf| {
                 let len = buf.len_bytes();
                 let mut ops = Vec::new();
@@ -502,6 +505,11 @@ impl UserData for BufferHandle {
             let Some(buf) = editor.buffer_mut(this.id) else {
                 return io_refusal(lua, "no_buffer", "buffer closed".to_owned());
             };
+            // The view-side `apply_load`'s rule: a load into a fresh buffer is
+            // the base state, a load over history one undo node.
+            if fresh {
+                buf.clear_undo_history();
+            }
             buf.set_file_path(Some(path.clone()));
             buf.set_disk_identity(identity);
             buf.set_encoding(file_encoding);
@@ -1097,6 +1105,49 @@ mod tests {
         drive_io(&rt, &mut d).await;
         assert_eq!(result(&rt), format!("\"{gone}\" [new file]"));
         assert_eq!(view_text(&rt, v), "");
+    }
+
+    /// A file loaded into the fresh scratch buffer is where editing starts:
+    /// undo has nothing to take back, and does not empty the file.
+    #[tokio::test]
+    async fn a_load_into_a_fresh_buffer_is_the_base_state_not_an_undo_step() {
+        let (rt, mut d, mut r, v) = setup();
+        rt.exec(PROBE).unwrap();
+        rt.exec("iota.command.define('probe-undo', function(ctx) ctx.view:undo() end)")
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/a.txt", dir.path().display());
+        fs_err::write(&path, "on disk\n").unwrap();
+
+        cmd(&mut r, &rt, &mut d, v, "probe", &[&path]);
+        drive_io(&rt, &mut d).await;
+        assert_eq!(view_text(&rt, v), "on disk\n");
+        cmd(&mut r, &rt, &mut d, v, "probe-undo", &[]);
+        assert_eq!(
+            view_text(&rt, v),
+            "on disk\n",
+            "undo has nothing past the load"
+        );
+    }
+
+    /// A load over a buffer with history stays one undo node (a reload's
+    /// and a recovery's contract), so undo returns the previous text.
+    #[tokio::test]
+    async fn a_load_over_edited_text_stays_one_undo_step() {
+        let (rt, mut d, mut r, v) = setup();
+        rt.exec(PROBE).unwrap();
+        rt.exec("iota.command.define('probe-undo', function(ctx) ctx.view:undo() end)")
+            .unwrap();
+        rt.exec("iota.buffers()[1]:insert(0, 'typed')").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/a.txt", dir.path().display());
+        fs_err::write(&path, "on disk\n").unwrap();
+
+        cmd(&mut r, &rt, &mut d, v, "probe", &[&path]);
+        drive_io(&rt, &mut d).await;
+        assert_eq!(view_text(&rt, v), "on disk\n");
+        cmd(&mut r, &rt, &mut d, v, "probe-undo", &[]);
+        assert_eq!(view_text(&rt, v), "typed");
     }
 
     #[tokio::test]

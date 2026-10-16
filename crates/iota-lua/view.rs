@@ -714,6 +714,9 @@ impl UserData for ViewHandle {
                 let Some(buffer_id) = editor.view(this.id).map(|v| v.buffer_id()) else {
                     return Ok(Err(("no_view", "no view to edit".to_owned())));
                 };
+                let fresh = editor
+                    .buffer(buffer_id)
+                    .is_some_and(|b| b.len_bytes() == 0 && !b.has_undo_history());
                 // Replace the whole buffer content as one undo node.
                 let replaced = editor.transact(this.id, |view, buffer| {
                     let len = buffer.len_bytes();
@@ -738,6 +741,17 @@ impl UserData for ViewHandle {
                 // a freshly loaded buffer is unmodified. A missing file loaded
                 // empty still adopts its path so the first save creates it (G5-2).
                 if let Some(buffer) = editor.buffer_mut(buffer_id) {
+                    // A load into a fresh buffer — empty and never edited:
+                    // the scratch buffer the editor starts with, or one an
+                    // open just created — is the base state, not an undo
+                    // step, so `u` has nothing to undo rather than emptying
+                    // the file (vim's rule). A load over history — a
+                    // reload, a recovery, an open over typed text — stays
+                    // the one undo node docs/workspaces_sessions.org
+                    // promises, so undo returns the previous text.
+                    if fresh {
+                        buffer.clear_undo_history();
+                    }
                     buffer.set_file_path(Some(path.clone()));
                     buffer.set_disk_identity(identity);
                     buffer.set_encoding(file_encoding);

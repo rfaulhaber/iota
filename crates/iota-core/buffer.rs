@@ -756,6 +756,19 @@ impl Buffer {
         self.undo.can_undo()
     }
 
+    /// Whether any edit was ever recorded: a committed node or a pending one.
+    pub fn has_undo_history(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    /// Forget the undo history, so the text as it stands is the base state
+    /// nothing undoes past — a file loaded into a fresh buffer is where
+    /// editing starts, not an edit to the empty buffer before it.
+    pub fn clear_undo_history(&mut self) {
+        self.undo = UndoTree::new();
+        self.undo_pending_at = None;
+    }
+
     /// Whether a redo is possible (the current node has children).
     pub fn can_redo(&self) -> bool {
         self.undo.can_redo()
