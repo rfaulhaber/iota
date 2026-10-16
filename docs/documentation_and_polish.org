@@ -1797,3 +1797,27 @@ an upright normal-weight monospaced face; the family is logged under
 Xvfb: the log names the fc-match family. The font tests return early
 on a host with no upright monospaced face, so a font-less CI runner
 passes them vacuously.
+
+2026-10-16: vim's =:= from the visual states (a dogfood report: ex
+commands could not be launched from visual mode). The three states
+bind =:= to the same =ex= command normal binds, and =ex= asks the view
+its state: from a visual one it leaves through the new
+=iota.vim.leave_visual= — the state's own =<esc>= path, so =gv= and
+the marks record the selection — and opens the line through a new
+neutral seam, =opts.line= on =iota.commandline.enter=, prefilled with
+='<,'>=. The marks ='<= and ='>= read the record =gv= already keeps
+(=iota.vim.mark_position= serves them beside the named marks, so the
+ex grammar and the mark jumps needed no change); the record grew a
+block shape, so =gv= reselects a rectangle and a block exit records
+one. Two things the tests forced: a charwise selection is half-open,
+so ='>= is the line holding its /last byte/ (consistent with what =d=
+on the same selection removes), and the mark at that end needs
+=after= gravity — the engine's marks default to =before=, and a
+=:'<,'>s= whose last match was the last selected character slid the
+mark before the replacement and dropped the line from the range. And
+one the TUI smoke caught after the test's =any= had let it through:
+state hooks fire after the command body (§4.1), so the visual state's
+=on_exit=, which clears the status, wiped the =:'<,'>= echo; the
+command-line state now re-echoes its line from its own =on_enter= —
+the insert indicator's pattern — and the test pins the /last/ status.
+A bare =:N,M= now lands on M (vim); it landed on N.

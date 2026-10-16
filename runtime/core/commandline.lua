@@ -361,6 +361,14 @@ iota.state.define("command-line", {
   cursor = "bar",
   fallback = accept,
   commit = accept,
+  -- State hooks fire after the command that switched state (§4.1), so a
+  -- resting state whose `on_exit` clears the status (vim's visual states)
+  -- would wipe the echo `enter` made: show the line again from here, after
+  -- that exit has run.
+  on_enter = function(ctx)
+    local session = sessions[ctx.view:id()]
+    if session then echo(session) end
+  end,
   keymaps = {
     ["<cr>"]    = { run = function(ctx) submit_or_accept(ctx) end,
       desc = "Run the command line, or accept the selected completion" },
@@ -384,11 +392,13 @@ iota.state.define("command-line", {
 -- Begin command-line entry with a prompt `prefix` (default ":"), recording the
 -- current resting state so submit/cancel can return there, and echoing the
 -- prefix. `opts.parse(line) -> name, args` replaces the neutral
--- whitespace split for this entry (a package's own command grammar).
+-- whitespace split for this entry (a package's own command grammar);
+-- `opts.line` is text the line opens with, typed as far as the user is
+-- concerned (vim's `:'<,'>` from a visual state).
 function iota.commandline.enter(ctx, prefix, opts)
   local id = ctx.view:id()
   sessions[id] = {
-    line = "",
+    line = opts and opts.line or "",
     prefix = prefix or ":",
     resting = ctx.view:state(),
     parse = opts and opts.parse or nil,

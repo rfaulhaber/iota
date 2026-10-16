@@ -148,8 +148,12 @@ end
 
 -- The way in, as a command (docs/documentation_and_polish.org DP-9): the
 -- `:` key binds it by name, so help can say which key opens the ex line.
+-- From a visual state the selection ends and becomes the range, as vim's
+-- `:` does: the line opens as `:'<,'>`, which the marks above resolve.
 iota.command.define("ex", function(ctx)
-  iota.commandline.enter(ctx, ":", { parse = iota.vim.ex.parse })
+  local opts = { parse = iota.vim.ex.parse }
+  if iota.vim.leave_visual(ctx) then opts.line = "'<,'>" end
+  iota.commandline.enter(ctx, ":", opts)
 end, { desc = "Enter the ex command line" })
 
 -- ── Substitute ───────────────────────────────────────────────────────────────
@@ -314,9 +318,11 @@ iota.command.define("s", substitute, { desc = "Substitute: [range]s/pattern/repl
 iota.command.define("goto-line", function(ctx)
   local range = ctx.args and ctx.args.range
   local n = ctx.args and tonumber(ctx.args[1])
-  local line, _, err
+  local line, err
   if range then
-    line, _, err = iota.vim.ex.resolve_range(ctx, range)
+    -- A bare `:3,5` lands on the range's last line (vim).
+    local _, to, rerr = iota.vim.ex.resolve_range(ctx, range)
+    line, err = to, rerr
   elseif n then
     line = math.max(0, math.min(n - 1, ctx.buffer:len_lines() - 1))
   else

@@ -9962,6 +9962,11 @@ pub(crate) mod tests {
     /// Type an ex line through the `:` prompt and submit it.
     fn ex(r: &mut InputRouter, rt: &LuaRuntime, d: &mut Dispatcher, v: ViewId, line: &str) {
         key(r, rt, d, v, ":");
+        ex_rest(r, rt, d, v, line);
+    }
+
+    /// Type the rest of an ex line into the prompt already open and submit it.
+    fn ex_rest(r: &mut InputRouter, rt: &LuaRuntime, d: &mut Dispatcher, v: ViewId, line: &str) {
         for ch in line.chars() {
             let token = ch.to_string();
             r.feed_key(rt.lua(), d, TEST_CLIENT, v, &token, Some(&token))
@@ -10062,6 +10067,115 @@ pub(crate) mod tests {
         // line after the trailing newline.
         ex(&mut r, &rt, &mut d, v, "$");
         assert_eq!(caret_line(&rt, v), 2);
+        // A bare `N,M` lands on M.
+        ex(&mut r, &rt, &mut d, v, "1,2");
+        assert_eq!(caret_line(&rt, v), 1);
+    }
+
+    /// `:` from visual mode ends the selection and opens the line as
+    /// `:'<,'>`, so what is typed next applies to the selected lines; the
+    /// command runs in normal mode with one caret.
+    #[tokio::test]
+    async fn ex_from_visual_opens_the_line_on_the_selected_lines() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "aa\naa\naa\naa\n")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["g", "g", "j", "v", "j"] {
+            key(&mut r, &rt, &mut d, v, t); // lines 1-2, charwise
+        }
+        let _ = ui_effects(&rt);
+        key(&mut r, &rt, &mut d, v, ":");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "command-line");
+        // The visual state's exit hook clears the status *after* the
+        // command body, so the echo must be what is showing at the end.
+        assert_eq!(
+            messages(&rt).last().map(String::as_str),
+            Some(":'<,'>"),
+            "the line opens as :'<,'> and stays shown"
+        );
+        ex_rest(&mut r, &rt, &mut d, v, "s/a/b/g");
+        assert_eq!(view_text(&rt, v), "aa\nbb\nbb\naa\n");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+        assert_eq!(cursor_count(&rt, v), 1);
+    }
+
+    /// The same from visual-line and visual-block: the range is the lines
+    /// the selection or the rectangle spans.
+    #[tokio::test]
+    async fn ex_from_visual_line_and_block_takes_their_lines() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "aa\naa\naa\naa\n")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["g", "g", "V", "j"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        ex(&mut r, &rt, &mut d, v, "s/a/b/");
+        assert_eq!(view_text(&rt, v), "ba\nba\naa\naa\n");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+        for t in ["g", "g", "j", "j", "C-v", "j"] {
+            key(&mut r, &rt, &mut d, v, t); // rows 2-3
+        }
+        ex(&mut r, &rt, &mut d, v, "s/a/b/");
+        assert_eq!(view_text(&rt, v), "ba\nba\nba\nba\n");
+        assert_eq!(cursor_count(&rt, v), 1);
+    }
+
+    /// `'<` and `'>` address the last visual selection after it has ended,
+    /// as ex addresses and as jump targets. A charwise selection is
+    /// half-open in the engine, so `'>` is the line holding its last byte:
+    /// `v` on an empty line selects that line's newline and stays there.
+    #[tokio::test]
+    async fn visual_marks_address_the_last_selection() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "aa\naa\naa\n")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["g", "g", "v", "j", "<esc>"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        ex(&mut r, &rt, &mut d, v, "'<,'>s/a/b/");
+        assert_eq!(view_text(&rt, v), "ba\nba\naa\n");
+        ex(&mut r, &rt, &mut d, v, "'>");
+        assert_eq!(caret_line(&rt, v), 1);
+        key(&mut r, &rt, &mut d, v, "G");
+        assert_eq!(caret_line(&rt, v), 2);
+        key(&mut r, &rt, &mut d, v, "'");
+        key(&mut r, &rt, &mut d, v, "<");
+        assert_eq!(caret_line(&rt, v), 0);
+
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "aa\n\nbb\n")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["g", "g", "j", "v"] {
+            key(&mut r, &rt, &mut d, v, t);
+        }
+        ex(&mut r, &rt, &mut d, v, "s/^/x/");
+        assert_eq!(view_text(&rt, v), "aa\nx\nbb\n");
+    }
+
+    /// `gv` reselects a visual-block rectangle too, and `<esc>` out of one
+    /// records it like the other shapes do.
+    #[tokio::test]
+    async fn vim_gv_reselects_the_last_block() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcd\nefgh\nijkl")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        for t in ["g", "g", "0", "C-v", "l", "j", "<esc>"] {
+            key(&mut r, &rt, &mut d, v, t); // cols 0-1 × rows 0-1
+        }
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+        assert_eq!(cursor_count(&rt, v), 1);
+        key(&mut r, &rt, &mut d, v, "G");
+        key(&mut r, &rt, &mut d, v, "g");
+        key(&mut r, &rt, &mut d, v, "v");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "visual-block");
+        assert_eq!(cursor_count(&rt, v), 2);
+        key(&mut r, &rt, &mut d, v, "d");
+        assert_eq!(view_text(&rt, v), "cd\ngh\nijkl");
     }
 
     /// `:q!` leaves at once; `:noh` clears the search highlight.

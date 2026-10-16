@@ -373,8 +373,9 @@ stated simplification) until a parity row asks for it.
 ** 4.2 =:s=
 =:[range]s/pattern/replacement/[flags]= parsed in the vim package and
 executed by the core =replace= machinery (=docs/search.org= S-series):
-range =%=, =N=, =N,M=, =.=, =$=, ='a= (marks), default the current
-line; delimiter any non-alphanumeric character after =s=; flags =g=,
+range =%=, =N=, =N,M=, =.=, =$=, ='a= (marks), ='<,'>= (the last
+visual selection, which =:= from a visual state types in), default
+the current line; delimiter any non-alphanumeric character after =s=; flags =g=,
 =i=, =I=, =n= (count only), =c= (route to =replace-interactive=);
 =&= as the empty pattern reuses the last search. Replacement =\1=–=\9=
 and =&= map onto the engine's group syntax. Multi-cursor: the range is

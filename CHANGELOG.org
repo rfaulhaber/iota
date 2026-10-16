@@ -520,6 +520,15 @@ lands.
 - Both bumps done under the beta interoperability waiver and re-pinned
   in the golden-message corpus; neither is a Lua-surface break.
 
+** Fixed (2026-10-16 ex from visual mode)
+- vim's =:= works in visual, visual line and visual block mode: the
+  selection ends and the command line opens as =:'<,'>=, so =:s= and
+  a bare range apply to the selected lines. ='<= and ='>= address the
+  last selection afterwards — as ex addresses and as mark jumps — and
+  =gv= now reselects a block as well as the other shapes. Before, =:=
+  did nothing in the visual states. A bare =:N,M= lands on line M, as
+  in vim, not N.
+
 ** Fixed (2026-10-15 emacs page motions)
 - emacs =C-v= / =M-v= (=scroll-up-command= / =scroll-down-command=)
   raised instead of moving a page — since the package landed, the

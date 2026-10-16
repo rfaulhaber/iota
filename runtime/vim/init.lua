@@ -1393,10 +1393,12 @@ local function rec_paste(ctx, after)
 end
 
 -- `gv` (docs/keybinding_packages.org §4): the last visual/visual-line region,
--- kept as two per-view marks (so it remaps across edits) plus whether it was
--- linewise. Saved whenever a visual or visual-line session ends — `<esc>`,
--- toggling out, or completing a verb — never on a `v`/`V` switch between the
--- two shapes, which continues the same session rather than ending it.
+-- kept as two per-view marks (so it remaps across edits) plus its shape:
+-- linewise, or a block, whose marks sit at the rectangle's corners. Saved
+-- whenever a visual session of any shape ends — `<esc>`, toggling out, or
+-- completing a verb — never on a `v`/`V` switch between the two shapes,
+-- which continues the same session rather than ending it. The same record
+-- is what the ex marks `'<`/`'>` read (`iota.vim.mark_position`).
 --
 -- `a`/`h` are caller-supplied, not read off the selection here: visual-line's
 -- rendered selection endpoints are whole-line span boundaries (`line_span`'s
@@ -1404,7 +1406,7 @@ end
 -- case), not a position on the head line itself, so a vline caller passes a
 -- byte inside each tracked line instead — the charwise caller passes the
 -- selection's own anchor/head, which need no such translation.
-local last_visual = {}  -- view id -> { anchor = mark, head = mark, linewise = bool }
+local last_visual = {}  -- view id -> { buffer = id, anchor = mark, head = mark, linewise = bool, block = bool }
 
 iota.hook.add("view-closed", function(ev)
   if not (ev and ev.view) then return end
@@ -1413,11 +1415,32 @@ iota.hook.add("view-closed", function(ev)
   last_visual[ev.view:id()] = nil
 end, { id = "vim.last-visual.view-closed" })
 
-local function save_last_visual(ctx, linewise, a, h)
+local function save_last_visual(ctx, linewise, a, h, block)
   local vid = ctx.view:id()
   local old = last_visual[vid]
   if old then old.anchor:free(); old.head:free() end
-  last_visual[vid] = { anchor = ctx.buffer:create_mark(a), head = ctx.buffer:create_mark(h), linewise = linewise }
+  -- A charwise selection is half-open, so the mark at its end keeps right
+  -- gravity: replacing the last selected character (`:'<,'>s` whose last
+  -- match is that character) must leave the mark after the replacement,
+  -- not before it, or the last line would drop out of the range.
+  local charwise = not linewise and not block
+  local a_bias = (charwise and a > h) and "after" or "before"
+  local h_bias = (charwise and h > a) and "after" or "before"
+  last_visual[vid] = {
+    buffer = ctx.buffer:id(),
+    anchor = ctx.buffer:create_mark(a, a_bias),
+    head = ctx.buffer:create_mark(h, h_bias),
+    linewise = linewise,
+    block = block or nil,
+  }
+end
+
+-- The record when it is about `ctx`'s buffer: a view that has since shown
+-- another buffer keeps marks that mean nothing here.
+local function last_visual_here(ctx)
+  local v = last_visual[ctx.view:id()]
+  if v and v.buffer == ctx.buffer:id() then return v end
+  return nil
 end
 
 -- The primary cursor's own anchor/head, for visual's charwise callers.
@@ -1425,6 +1448,14 @@ local function primary_anchor_head(ctx)
   for _, cur in ipairs(ctx.view:cursors()) do
     if cur.primary then return cur.anchor, cur.head end
   end
+end
+
+-- `<esc>`/`v` in visual: end the charwise selection, recording it.
+local function visual_exit(ctx)
+  local anchor, head = primary_anchor_head(ctx)
+  if anchor then save_last_visual(ctx, false, anchor, head) end
+  ctx.view:collapse_selections()
+  ctx.view:set_state("normal")
 end
 
 -- Visual verbs: apply the operator to the selection and record it for `.` with
@@ -1526,8 +1557,18 @@ local function block_set_col(ctx, col)
   block_rebuild(ctx)
 end
 
+-- Record the rectangle for `gv` and `'<`/`'>`: its corners as byte
+-- positions, which remap as marks and decompose back into rows and columns.
+local function save_last_block(ctx, rect)
+  local buf = ctx.buffer
+  save_last_visual(ctx, false, row_pos(buf, rect.anchor.line, rect.anchor.col),
+    row_pos(buf, rect.head.line, rect.head.col), true)
+end
+
 local function block_exit(ctx)
-  block[ctx.view:id()] = nil
+  local vid = ctx.view:id()
+  if block[vid] then save_last_block(ctx, block[vid]) end
+  block[vid] = nil
   ctx.view:collapse_cursors()
   ctx.view:collapse_selections()
   ctx.view:set_state("normal")
@@ -1573,6 +1614,7 @@ local function rec_block(ctx, op_name)
   local width = math.abs(rect.head.col - rect.anchor.col)
   local reg = ctx.register
   local op = iota.operator.__defs[op_name]
+  save_last_block(ctx, rect)
   block[vid] = nil
   begin_change_group(ctx, op_name)
   iota.op.run(ctx, op, block_region_fn)
@@ -2074,13 +2116,19 @@ iota.hook.add("view-closed", function(ev)
   if ev and ev.view then vline[ev.view:id()] = nil end
 end, { id = "vim.vline.view-closed" })
 
--- `gv`: reselect the last visual (or visual-line) region.
+-- `gv`: reselect the last visual, visual-line or visual-block region.
 local function reselect_last_visual(ctx)
   local vid = ctx.view:id()
-  local v = last_visual[vid]
+  local v = last_visual_here(ctx)
   if not v then return end
   local a, h = v.anchor:position(), v.head:position()
-  if v.linewise then
+  if v.block then
+    local al, ac = ctx.buffer:byte_to_line_col(a)
+    local hl, hc = ctx.buffer:byte_to_line_col(h)
+    block[vid] = { anchor = { line = al, col = ac }, head = { line = hl, col = hc } }
+    block_rebuild(ctx)
+    ctx.view:set_state("visual-block")
+  elseif v.linewise then
     vline[vid] = { anchor_line = ctx.buffer:byte_to_line(a), head = h }
     vline_rebuild(ctx)
     ctx.view:set_state("visual-line")
@@ -2270,10 +2318,26 @@ local function primary_head(ctx)
   return 0
 end
 
--- The byte offset of named mark `name` in `ctx`'s buffer, or nil — the ex
--- range grammar's `'a` (runtime/vim/ex.lua) reads marks through this.
+-- `'<`/`'>`: where the last visual selection in this buffer began and
+-- ended, for the lines `'<,'>` addresses. A charwise selection is half-open,
+-- so its end is the last byte inside it — a selection that took a line's
+-- newline ends on that line, not the next.
+local function visual_bound(ctx, name)
+  local v = last_visual_here(ctx)
+  if not v then return nil end
+  local a, h = v.anchor:position(), v.head:position()
+  local lo, hi = math.min(a, h), math.max(a, h)
+  if name == "<" then return lo end
+  if v.linewise or v.block or hi == lo then return hi end
+  return ctx.buffer:prev_boundary(hi) or hi
+end
+
+-- The byte offset of mark `name` in `ctx`'s buffer, or nil: a named mark,
+-- or `<`/`>` for the ends of the last visual selection. The ex range
+-- grammar's `'a` and `'<,'>` (runtime/vim/ex.lua) read marks through this.
 iota.vim = iota.vim or {}
 function iota.vim.mark_position(ctx, name)
+  if name == "<" or name == ">" then return visual_bound(ctx, name) end
   local mark = marks_for(ctx.buffer)[name]
   return mark and mark:position() or nil
 end
@@ -2301,11 +2365,14 @@ end
 -- line. The special names `` ` ``/`'` mean the jump-back context mark. A missing
 -- mark is a silent no-op (vim beeps; we hold still).
 local function goto_mark(ctx, name, linewise)
-  local mark
-  if name == "`" or name == "'" then mark = context_mark[ctx.view:id()]
-  else mark = marks_for(ctx.buffer)[name] end
-  if not mark then return end
-  local target = mark:position()
+  local target
+  if name == "`" or name == "'" then
+    local mark = context_mark[ctx.view:id()]
+    target = mark and mark:position()
+  else
+    target = iota.vim.mark_position(ctx, name)
+  end
+  if not target then return end
   if linewise then target = iota.text.first_non_blank(ctx.buffer, ctx.buffer:byte_to_line(target)) end
   jump_to(ctx, target)
 end
@@ -2588,6 +2655,20 @@ iota.command.alias("vs", "vsplit")
 -- Visual (char-wise selection) mode: motions *extend* the selection; an operator
 -- applies to the selection (object→verb). This is vim's own selection-first
 -- corner, and it exercises the engine's selection API end to end.
+-- Leave whichever visual state the view is in, as its `<esc>` would —
+-- recording the selection for `gv` and `'<`/`'>`, collapsing to one caret
+-- in normal — and say whether there was one to leave. The ex line's `:`
+-- (runtime/vim/ex.lua) uses it: from a visual state, vim opens the line as
+-- `:'<,'>`, the selection ended and turned into the range.
+function iota.vim.leave_visual(ctx)
+  local state = ctx.view:state()
+  if state == "visual" then visual_exit(ctx)
+  elseif state == "visual-line" then vline_exit(ctx)
+  elseif state == "visual-block" then block_exit(ctx)
+  else return false end
+  return true
+end
+
 iota.state.define("visual", {
   cursor = "block",
   count = "prefix",
@@ -2596,18 +2677,9 @@ iota.state.define("visual", {
   on_enter = function() iota.status("-- VISUAL --") end,
   on_exit = function() iota.status("") end,
   keymaps = {
-    ["<esc>"] = { run = function(ctx)
-      local anchor, head = primary_anchor_head(ctx)
-      if anchor then save_last_visual(ctx, false, anchor, head) end
-      ctx.view:collapse_selections()
-      ctx.view:set_state("normal")
-    end, desc = "Exit visual mode" },
-    ["v"]     = { run = function(ctx)
-      local anchor, head = primary_anchor_head(ctx)
-      if anchor then save_last_visual(ctx, false, anchor, head) end
-      ctx.view:collapse_selections()
-      ctx.view:set_state("normal")
-    end, desc = "Exit visual mode" },
+    ["<esc>"] = { run = function(ctx) visual_exit(ctx) end, desc = "Exit visual mode" },
+    ["v"]     = { run = function(ctx) visual_exit(ctx) end, desc = "Exit visual mode" },
+    [":"] = { run = "ex", desc = "Enter the ex command line with the selected lines as the range" },
     ["V"] = { run = function(ctx) vline_from_visual(ctx) end, desc = "Switch to visual line mode" },
     ["h"] = { run = function(ctx) iota.op.extend(ctx, "h") end, desc = "Extend the selection left" },
     ["l"] = { run = function(ctx) iota.op.extend(ctx, "l") end, desc = "Extend the selection right" },
@@ -2694,6 +2766,7 @@ iota.state.define("visual-line", {
   keymaps = {
     ["<esc>"] = { run = function(ctx) vline_exit(ctx) end, desc = "Exit visual line mode" },
     ["V"]     = { run = function(ctx) vline_exit(ctx) end, desc = "Exit visual line mode" },
+    [":"] = { run = "ex", desc = "Enter the ex command line with the selected lines as the range" },
     ["h"] = { run = function(ctx) vline_move(ctx, "h") end, desc = "Move the head left" },
     ["l"] = { run = function(ctx) vline_move(ctx, "l") end, desc = "Move the head right" },
     ["<bs>"] = { run = function(ctx) vline_move(ctx, "h") end, desc = "Move the head left" },
@@ -2762,6 +2835,7 @@ iota.state.define("visual-block", {
   keymaps = {
     ["<esc>"] = { run = function(ctx) block_exit(ctx) end, desc = "Exit visual block mode" },
     ["C-v"]   = { run = function(ctx) block_exit(ctx) end, desc = "Exit visual block mode" },
+    [":"] = { run = "ex", desc = "Enter the ex command line with the block's lines as the range" },
     ["h"] = { run = function(ctx) block_step_col(ctx, -1) end, desc = "Move the block's head corner left" },
     ["l"] = { run = function(ctx) block_step_col(ctx, 1) end, desc = "Move the block's head corner right" },
     ["<bs>"] = { run = function(ctx) block_step_col(ctx, -1) end, desc = "Move the block's head corner left" },

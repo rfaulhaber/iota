@@ -720,7 +720,8 @@ carries them across runs.
   entry with the prompt ~prefix~ (default ":"), remembering the
   resting state to return to. ~opts.parse(line)~, returning
   ~name, args~, replaces the neutral whitespace split with a package's
-  own grammar.
+  own grammar; ~opts.line~ is text the line opens with, as if typed
+  (vim's =:'<,'>= from a visual state).
 - ~iota.commandline.line(view)~ :: The line being typed, or nil when
   ~view~ is not in command-line entry.
 - ~iota.commandline.complete(view, opts)~ :: Open or cycle completion
@@ -1045,8 +1046,14 @@ Loaded by ~require("vim")~; these exist only then.
 - ~iota.vim.last_line(buf)~ :: The last line that holds text (the empty
   line after a trailing newline does not count), where =G= and the ex
   =$= stop.
-- ~iota.vim.mark_position(ctx, name)~ :: The offset of the named mark
-  ~name~ in ~ctx~'s buffer, or nil.
+- ~iota.vim.leave_visual(ctx)~ :: Leave whichever visual state the
+  view is in, as its =<esc>= would — recording the selection for =gv=
+  and ='<=/='>=, collapsing to one caret in normal — and return
+  whether there was one to leave. What =:= does before it opens the
+  ex line.
+- ~iota.vim.mark_position(ctx, name)~ :: The offset of mark ~name~ in
+  ~ctx~'s buffer, or nil: a named mark, or =<= / =>= for the start and
+  end of the last visual selection.
 - ~iota.vim.repeatable(ctx, replay)~ :: Record ~replay(ctx)~ as the
   change =.= repeats next, run against the cursors of the moment: the
   seam an extension's change records itself through. A no-op while a
