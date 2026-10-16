@@ -58,7 +58,11 @@ runs locally), and the full test matrix on Linux (macOS/Windows gate
 - *The wire protocol is frozen.* A golden-message corpus pins the
   encoded bytes of every message; if your change moves a pin, you are
   making a protocol change, and at this stage the answer is almost
-  certainly to find another way.
+  certainly to find another way. There is no separate wire reference
+  for third-party client authors: the corpus
+  (=crates/iota-protocol/tests/golden.rs=) and =iota-protocol='s
+  rustdoc are the reference, and =docs/protocol.org= is the design
+  they came from.
 - *The manual's tables are generated.* The key, settings and hook
   tables under =docs/manual/= sit between =# begin generated: <name>=
   and =# end generated= lines and are rendered from the runtime's
@@ -87,6 +91,20 @@ runs locally), and the full test matrix on Linux (macOS/Windows gate
   and every =iota.*= call and every method it makes must be an entry,
   so the extending guide's worked example never leans on anything a
   reader could not.
+- *The manual's prose is checked too.* Besides the generated blocks,
+  tests in =crates/iota-lua/manual.rs= hold the pages under
+  =docs/manual/= and the root documents (this file, =README.org=,
+  =ARCHITECTURE.org=, =KNOWN-ISSUES.org=, =CHANGELOG.org=) to the
+  tree: every =file:= link and every repository path set in
+  =code= must resolve, every environment variable and command-line
+  flag the pages name must exist in the binary, and every hyphenated
+  name set in =code= must be a command, state, mode, setting or hook
+  the runtime registers — so a renamed command cannot leave the
+  guides pointing at nothing. The =extending= page's Lua blocks are
+  compiled and its binding recipes are run by =surround.rs=. The
+  manual is the only user-facing documentation besides the root
+  documents, and none of it points at the repository's agent-only
+  orientation file (a test checks that as well).
 - *Async work follows the two-domain model* (=ARCHITECTURE.org=,
   =DESIGN.org= §4): nothing on the keystroke path may block, background
   results cross by snapshot hand-off, cancellation is token-checked.

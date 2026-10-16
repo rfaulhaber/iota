@@ -42,9 +42,10 @@ slow.
 └─────────────────────────────────────────────────────────────────┘
 #+end_example
 
-(The diagram is the architecture's full intended shape, not an
-as-built map — file watching and the diff service are not yet built.
-See Status below.)
+(The diagram is the shape as built, with one exception: the diff
+service is not a service — the diff the workspace-edit preview shows
+is computed by the Lua that shows it. Everything else in the two boxes
+exists; see the crate map and Status below.)
 
 The client/server split is structural, not a feature flag. Clients send
 raw input events; all semantic meaning — what a keystroke does, what a
@@ -59,11 +60,30 @@ bump and one additive minor bump since the freeze, each deliberate and
 golden-pinned under the beta interoperability waiver. That is a
 separate axis from editor release maturity, which is beta.
 
-Client crates never link the core. =iota-client=, =iota-tui=, and
-=iota-debug-client= depend only on =iota-protocol= and =iota-client=,
-and CI checks the resolved dependency graph to keep it that way. That
-rule is what makes "run the server in another process" a transport
-swap instead of a rewrite.
+Client crates never link the core. =iota-client=, =iota-tui=,
+=iota-gui= and =iota-debug-client= depend only on =iota-protocol= and
+=iota-client=, and CI checks the resolved dependency graph to keep it
+that way. That rule is what makes "run the server in another process"
+a transport swap instead of a rewrite.
+
+* The crates
+One Cargo workspace; the root package is the =iota= binary, which
+wires a server and a client together in one process by default, or
+runs either half alone (=--mode daemon= / =--mode connect=).
+
+| Crate                | Owns                                                                                   |
+|----------------------+----------------------------------------------------------------------------------------|
+| =iota-core=          | Buffers (rope), undo tree, marks, cursors and views, regions, search, encoding, the unit model, the editor entity graph |
+| =iota-lua=           | The Lua runtime: mlua, the coroutine scheduler, every =iota.*= shim and handle type, the keymap router, completion, panels, sessions and the journal; the manual's generator and inventory tests |
+| =iota-treesitter=    | Grammar registry, incremental parsing, the injection forest, highlight and indent queries |
+| =iota-lsp=           | The language-server client: framing, lifecycle, requests, diagnostics                  |
+| =iota-protocol=      | The wire: message types, the MessagePack codec, the in-process and socket transports, the version and golden corpus |
+| =iota-server=        | The server loop: dispatch, rendering to the protocol's view state, connections, the file watcher, config and state directories |
+| =iota-client=        | The client-side transport wrapper and per-view state cache every client renders from  |
+| =iota-tui=           | The terminal client (ratatui + crossterm)                                              |
+| =iota-gui=           | The experimental GUI client (winit + wgpu)                                             |
+| =iota-debug-client=  | The line-oriented protocol REPL: the harness, the latency bench, the bug reporter's tool |
+| =runtime/=           | The Lua the editor is made of: =core/= (always loaded), =base/= (the neutral keys and modes), and the =cua=, =vim=, =emacs= and =surround= packages, embedded in the binary |
 
 * The entity graph
 *Workspaces* scope settings and group buffers. *Buffers* hold text
@@ -126,11 +146,12 @@ is Lua; query execution is Rust. Design: =docs/treesitter.org=.
 | =docs/search.org=                    | Incremental search, replace, project search                                    |
 | =docs/lsp.org=                       | LSP lifecycle, document sync, diagnostics, request effects, workspace edits    |
 | =docs/completion.org=                | Completion sessions, the anchored-panel protocol, candidate engine, sources    |
+| =docs/protocol.org=                  | The protocol's versioning and freeze, the socket transport, multi-client sessions, mirroring, connection lifecycle |
 | =docs/tui.org=                       | The terminal client and window management                                      |
 | =docs/keybinding_packages.org=       | Explainable keys, the vim and emacs packages, parity, the jump list, macros    |
+| =docs/commands.org=                  | Command parameters, the interactive front door and the argument reader (M-x)   |
 | =docs/text-units.org=                | The editing unit: grapheme clusters for motion and deletes, the client column math |
 | =docs/workspaces_sessions.org=       | Workspaces, sessions, external-change detection, crash recovery, the workspace-edit preview |
-| =docs/commands.org=                  | Command parameters, the interactive front door and the argument reader (M-x)   |
 | =docs/documentation_and_polish.org=  | Help, which-key and the panel seam, tabs and horizontal scroll, the manual, the 1.0 release |
 | =docs/divergences.org=               | Where code and design currently disagree                                       |
 | =iota-project-plan.org=             | Phase history and current status, decision ledgers                             |
@@ -148,5 +169,10 @@ and grapheme-cluster editing units — at beta quality since 2026-09-28 —
 and, since 2026-10-12, plural workspaces with per-workspace settings,
 sessions restored at the next start, reload of files changed by other
 programs, a crash-recovery journal and a preview before a multi-file
-edit lands. Documentation and polish (Phase 12) is what remains before
-1.0. =KNOWN-ISSUES.org= lists the gaps shipped knowingly.
+edit lands. Phase 12 (documentation and polish, the road to 1.0) has
+so far added the registry-derived help system and which-key over a
+generic panel seam, tabs and horizontal scroll in both clients, the
+user manual under =docs/manual/= with its generated tables and the
+pinned Lua API reference, and the surround package as the extending
+guide's worked example; measurement and the release machinery remain.
+=KNOWN-ISSUES.org= lists the gaps shipped knowingly.

@@ -938,7 +938,7 @@ Phase 12 heading DONE; the timeline row.
 - A release tag pushed with a dirty CHANGELOG =[Unreleased]= heading:
   =release.yml= fails fast on a heading check before building.
 
-* 9. Slice plan [8/13]
+* 9. Slice plan [9/13]
 ** DONE RS-1 — the panel seam and the LSP migrations
 CLOSED: [2026-10-12 Mon]
 DP-12..DP-14: =panel.rs=, =runtime/core/panel.lua=, the merged epoch
@@ -1036,7 +1036,8 @@ dot-repeat of =ds"= through the recipe; every =iota.*= call in the
 package is an inventory entry (a test scans the file). Smoke: under
 vim with the recipe loaded, =ysiw"=, =cs"'=, =ds'=.
 
-** TODO RS-9 — the guides and the root triplet
+** DONE RS-9 — the guides and the root triplet
+CLOSED: [2026-10-15 Thu]
 DP-23 (getting started, configuration, keys prose), DP-24 (README,
 ARCHITECTURE, CONTRIBUTING, =docs/protocol.org=, the flags' help text,
 =main.rs='s doc, the bug template). Tests: a link check over
@@ -1125,6 +1126,11 @@ The 1.0 bar. All of:
 - [ ] CHANGELOG =[1.0.0]= with the promise preamble (DP-27) and a
   Breaking audit; README, ARCHITECTURE and CONTRIBUTING at 1.0 wording
   with the platform statement (DP-28) and the GUI stance (DP-29).
+  /(The triplet refreshed with the platform statement and the GUI
+  sentence: RS-9, 2026-10-15; the stage word remains in the one
+  status block of each until the release slice, which is also when
+  the manual's install sections stop saying the first tag is still to
+  come.)/
 - [ ] =release.yml= produced binaries for the five targets in a dry
   run; the =nix build= job is green.
 - [ ] Workspace version 1.0.0; =v1.0.0= tagged; items 57 and 83
@@ -1628,6 +1634,74 @@ entry now names =timeout= and =count= too. Not in the recipe: =yss=
 (whole line) and vim-surround's padding-by-closer distinction, both
 vim-package decisions for later with a Changed entry if dogfooding
 wants them.
+
+*RS-9 (2026-10-15).* The two guides written in full and the root
+documents refreshed, with four scans in =crates/iota-lua/manual.rs=
+holding all of it to the tree. Getting started covers DP-23's list
+(the release archives named as what the first tag will carry, since
+no tag exists yet; =cargo install --git= with the package name, since
+the workspace has two binaries; the platform statement; the GUI in
+one sentence as DP-29 reads) and configuration the rest, with two
+facts the lookups changed: an =init.lua= /replaces/ the
+zero-configuration default — =build_server= loads cua only when no
+config loaded, so a config that requires no package runs on base
+alone, with =<f1>= but no command line and no quit key — and the
+packages define no settings of their own, so "the per-package knobs"
+are the engine settings they read and the states they expose to bind
+into. The keys pages' difference sections are written from the
+packages' own stated simplifications and the parity decisions (vim:
+=:s= over Rust =regex=, =/= literal with smart case, ASCII word
+classes, grapheme units, =cw=, replace-mode =<bs>=, =3D=, the jump
+list's dedupe; emacs: K-12's ring, the =cmd()= names, the region,
+=<esc>=, =M-%=, tree undo, the stated gaps). =iota --help= rewritten
+without slice ids, with =about=, =after_help= naming the configuration
+path and the manual, and doc comments on the =Mode= variants (the
+release binary on disk predated =--tab-width=, which is why the flag
+seemed missing at first); =main.rs='s module doc describes =--mode=
+and =--file= as they are; the bug template asks for =iota --version=.
+README: the help bullet, the feature table with tabs and horizontal
+scroll, surround, help and which-key, soft wrap as post-1.0, the GUI
+sentence, install with archives and Cargo, the stage word now only in
+the status block (DP-26 removes it there). ARCHITECTURE: the diagram
+note corrected (the watcher shipped at PS-4; the diff service is the
+preview's own Lua), a crate map with =runtime/= as its last row,
+=iota-gui= among the clients, =docs/protocol.org= and =docs/commands.org=
+rows, the Phase 12 status. CONTRIBUTING: the wire reference is the
+corpus and the rustdoc; the prose checks. =docs/protocol.org='s
+status quote and versioning section record the 2.0 (2026-08-11) and
+2.1 (2026-08-25) bumps and the 37 pins. The scans: =file:= links and
+repository paths set in code (under =docs/=, =crates/=, =runtime/=,
+=tests/=, =.github/=, or a root file) resolve against the document's
+directory then the root; =IOTA_*= names in the prose are string
+literals of the Rust sources, and the flags in a code span starting
+with a dash or =iota=, or on an example line starting with =iota=,
+are =Args= fields of the root =lib.rs= (with =--mode= values the
+=Mode= variants); every hyphenated lowercase name set in code is a
+command, state, mode, setting or hook event of some shipped package
+with surround loaded, a crate, a name the page's own Lua blocks
+define, or one of five program names; and no public document names
+the agent file. The changelog is held to links only, being history.
+Two real catches on the first run: CONTRIBUTING's literal
+=[[file:…]]= and =delete-selection-mode= set in code on the emacs
+page; a planted mutation (a wrong =--mode= value, a misspelt flag,
+variable and command, a dead link and a dead path) named all six.
+Noticed, not changed (RS-11 items): =search-toggle-regex=,
+=search-toggle-case= and =search-toggle-word= exist as commands and
+no package binds them, so a search state has no key for regex or
+whole-word matching; =iota <file>= as a positional argument is what
+=main.rs='s old doc promised and every editor accepts, and the flag
+is =-f=; the GUI's monospace smoke and the =nix run= promise are
+unchanged. Smoke: as a stranger, in a private tmux on the release
+binary — =iota --help= reads as the page says; a fresh =IOTA_CONFIG=
+with no file: =<f1>= opens the index (=package: cua=, =command line:
+M-x=, =help: <f1>=, 86 commands · 16 settings · 42 bindings · 7 modes
+· 13 hooks), =M-x help save= answers "11 matches for save" with
+=save= among the commands, =C-q= exits; an =init.lua= with a syntax
+error: the message area reads =init.lua: <path>:2: …= and the
+default package runs (=C-q= exits); an =init.lua= that binds a key
+and requires nothing: the index reads =package: none (the base
+keymap)= and =C-q= does nothing, which is what the configuration
+page warns.
 
 *RS-11 (running).* 2026-10-15: the GUI's monospace resolution
 (=crates/iota-gui/gfx.rs= =load_font_system=) — fontconfig's

@@ -267,5 +267,38 @@ No key bindings: every key reaches the state's own handler.
 # end generated
 
 * What differs from emacs
-/Written with the keys guide./ The kill ring over registers; the
-non-goals.
+The package is emacs's editing model over iota's engine — one modeless
+state, prefix keys that wait, the mark, the kill ring, the universal
+argument — not an Emacs, and the differences are mostly things Emacs
+has that the editor does not.
+
+- *The kill ring is the register store.* Every kill goes into a ring
+  of sixty entries whose head is also the unnamed register and the
+  system clipboard, so a kill here pastes under vim and in other
+  programs; =C-y= yanks the head and =M-y= rotates through the ring
+  as in emacs. Emacs's named registers (=C-x r s=, =C-x r i=) and
+  rectangles (=C-x r k= and the rest) are not there.
+- *=M-x= runs iota's commands.* The emacs names the package binds
+  exist as commands (=forward-word=, =kill-ring-save=,
+  =execute-extended-command=), and =query-replace= and
+  =switch-to-buffer= are aliases of the editor's own, but the command
+  set is the editor's: =M-x set-option=, =M-x lsp-rename=, =M-x help=.
+  There is no Lisp and no =.emacs=; the package is configured in
+  =init.lua= ([[file:configuration.org][Configuration]]).
+- *The region is a selection, and typing does not replace it.* =C-@=
+  (what a terminal sends for =C-<space>=) sets the mark, the region is
+  painted, =C-g= deactivates it; =C-w= and =M-w= act on it as in
+  emacs, but typing inserts at point rather than over the region —
+  there is no /delete-selection-mode/.
+- *=<esc>= is the Meta prefix* and waits forever, as in a terminal
+  Emacs, so =<esc> x= is =M-x=; =<esc>= alone does nothing.
+- *Replace asks per match.* =M-%= is =replace-interactive=: =y=
+  replaces, =n= skips, =!= replaces the rest, =q= stops; the
+  recursive-edit and the other =query-replace= answers are not there.
+- *Undo is a tree.* =C-/=, =C-_= and =C-x u= undo, =C-M-_= redoes;
+  there is no undo-in-region, and no undoing an undo by moving point
+  first — emacs's linear undo is not the model.
+- *Not there.* =C-l= (recenter), =M-t= (transpose-words), =C-x C-o=,
+  =C-x C-b= (the buffer list; =C-x b= switches with completion), tab
+  bars, multiple frames, and more than one keyboard macro at a time
+  (=<f3>= and =<f4>=, or =C-x (=, =C-x )= and =C-x e=).

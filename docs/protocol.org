@@ -2,19 +2,37 @@
 #+STARTUP: overview
 
 #+begin_quote
-Status: drafted 2026-07-07. Expands =DESIGN.org= §6. Governs the Phase 4 work —
-promoting the in-process transport to real IPC, multi-client sessions, and
-connection lifecycle. Grounded in the code that exists (=iota-protocol=,
-=iota-server=, =iota-client=). The protocol did *not* freeze in Phase 4;
-it froze at the end of Phase 5 — see "Versioning & freeze" below.
+Status: drafted 2026-07-07; the versioning section kept current, the
+rest a design record. Expands =DESIGN.org= §6. Governed the Phase 4
+work — promoting the in-process transport to real IPC, multi-client
+sessions, and connection lifecycle — all of which landed (F-1..F-6).
+The protocol did *not* freeze in Phase 4; it froze at the end of
+Phase 5 — see "Versioning & freeze" below. The wire reference for a
+client author is the golden corpus (=crates/iota-protocol/tests/golden.rs=)
+and =iota-protocol='s rustdoc, not this document.
 #+end_quote
 
 * Versioning & freeze (1.0-beta, declared 2026-07-09)
 The protocol froze at the close of Phase 5 (Slice G-5, per Rule 5 and
-DESIGN §6.4). =PROTOCOL_VERSION= is *(2, 0)* — bumped from (1, 0) on
-2026-08-11 by GC-P (=docs/gui.org= GU-1): the =Style= widening (underline
-kind enum, =underline_color=, =strikethrough=), breaking under positional
-encoding, done under the beta waiver below.
+DESIGN §6.4). =PROTOCOL_VERSION= is *(2, 1)*, after two deliberate
+moves since the freeze, both under the beta waiver below and both
+re-pinned in the corpus:
+
+- *1.0 → 2.0* on 2026-08-11 (GC-P, =docs/gui.org= GU-1): the =Style=
+  widening — the underline kind enum, =underline_color=,
+  =strikethrough=. Structs encode positionally, so a field addition is
+  breaking.
+- *2.0 → 2.1* on 2026-08-25 (CS-1, =docs/completion.org= CP-1): the
+  anchored-panel vocabulary (=PanelUpdate= / =PanelClose=, =Panel=,
+  =PanelAnchor=, =PanelRow=) that completion's popup, and since Phase
+  12 every panel (hover, signature help, the code-action pick,
+  which-key), paints through. Enum arms are name-keyed, so the
+  addition is additive; the server suppresses panel messages on a
+  connection that negotiated (2, 0).
+
+Phase 11 moved nothing — =phase_11_left_the_wire_at_2_1= in
+=version.rs= pins the version and the corpus digest at its closing
+commit — and Phase 12 adds the same pin at its own.
 
 - *Additive changes bump minor.* Same-major connections negotiate down to
   the lower minor (P4-20): the server's =HelloResult= answers
@@ -22,7 +40,7 @@ encoding, done under the beta waiver below.
 - *Breaking changes bump major* and require regenerating the golden pins
   /and/ updating =GOLDEN_CORPUS_DIGEST= in =version.rs= — the corpus is
   armed: a digest test in =tests/golden.rs= self-scans the pinned hex
-  literals (FNV-1a 64, currently 34 pins), so an accidental wire-format
+  literals (FNV-1a 64, currently 37 pins), so an accidental wire-format
   change fails two tests and cannot be "fixed" without deliberately
   touching the file that states this policy.
 - *Beta waiver:* until the first public release, a breaking change needs

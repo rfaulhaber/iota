@@ -1,22 +1,25 @@
 //! The iota entry binary.
 //!
-//! Three modes:
-//! - **default** (`iota [file]`): the walking skeleton (decision #17) — server
-//!   and client in one process over the in-process transport, the one place
-//!   allowed to see both worlds.
-//! - **`--daemon`**: bind a socket and serve one connection (F-1; the accept loop
-//!   + multi-client is F-2). The server half only.
-//! - **`--connect [file]`**: connect to a daemon's socket and run the client
-//!   half. Proof that the client/server split is a transport swap, not a rewrite.
+//! `--mode` picks which halves of the editor this process runs:
+//! - `in-process` (the default): server and client in one process over the
+//!   in-process transport — the walking skeleton (decision #17), and the one
+//!   place allowed to see both worlds.
+//! - `daemon`: bind the socket and serve every client that connects, with no
+//!   client of its own; it idles on zero clients until `shutdown`.
+//! - `connect`: a client against a daemon's socket. `--mirror` attaches it to
+//!   the session's shared view instead of opening an independent one.
 //!
-//! `--debug` selects the crude line-oriented [`iota_debug_client`] REPL instead
-//! of the interactive [`iota_tui`]; a non-flag argument (`iota <file>`) is opened
-//! via the `edit` command once connected (default / `--connect`).
+//! The client is the terminal UI unless `--debug` selects the line-oriented
+//! [`iota_debug_client`] REPL or `--gui` the [`iota_gui`] window. `--file`
+//! names the file to open once connected: through `session-restore`, so the
+//! workspace's session comes back first, or through `edit` for a mirror,
+//! which restores nothing. `--tab-width` is the clients' display width of a
+//! tab.
 //!
 //! `-c/--config <file>` loads that Lua file as the config, overriding the
 //! `IOTA_CONFIG`/XDG directory resolution — the quick way to test an init
-//! file without arranging a config directory (default / `--daemon`; the
-//! server owns config, so `--connect` has nothing to load).
+//! file without arranging a config directory (in-process and daemon; the
+//! server owns config, so `connect` has nothing to load).
 
 use std::io;
 use std::thread;

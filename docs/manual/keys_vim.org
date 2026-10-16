@@ -632,5 +632,51 @@ No key bindings: every key reaches the state's own handler.
 # end generated
 
 * What differs from vim
-/Written with the keys guide./ The =:s= flags, the ex aliases, the
-=unit= option.
+The package is vim's model over iota's engine, not a reimplementation
+of vim, and the engine shows through in a few places worth knowing
+before they surprise you.
+
+- *Every command is an ex command.* =:= reaches any iota command by
+  name, with completion, so =:set-option tab_width 4= is vim's =:set=,
+  =:lsp-rename= its LSP and =:help save= its help. The ex names that
+  exist are vim's: =:w= =:write= =:w!=, =:e= =:e!=, =:q= =:q!=, =:wq=
+  =:x=, =:sp= =:vs=, =:b= =:bn= =:bp= =:bd= =:ls=, =:noh=, =:h=, a bare
+  =:N= for line N, and =:s=. Anything else vim spells is a command
+  name here or does not exist: there is no =:map= (the keymap is Lua,
+  on the [[file:configuration.org][Configuration]] page), no =:g=, no
+  =:normal=, no =:!= and no folding.
+- *=:s= takes a Rust regular expression.* =:[range]s/pat/rep/[flags]=
+  with the ranges =%=, =N=, =N,M=, =.=, =$= and ='a=, any
+  non-alphanumeric delimiter, and the flags =g=, =c=, =i=, =I= and
+  =n=; an empty pattern (=:s//x/=) reuses the last search. The pattern
+  is the engine's regex syntax, not vim's: groups are =(…)=, not
+  =\(…\)=, a word boundary is =\b=, and there is no =\v= or =\V=. In
+  the replacement =&=, =\0=, =\1=…=\9=, =\&=, =\\= and =\r= mean what
+  they mean in vim, and a literal =$= is written =$$=. The =c= flag
+  asks from the range's start to the end of the buffer.
+- *=/= and =?= search for text, not a pattern.* Incremental, with
+  smart case (an uppercase letter makes the search case-sensitive),
+  the matches kept highlighted until =:noh=; =n=, =N=, =*= and =#= as
+  in vim. Regex, case and whole-word matching are the
+  =search-toggle-regex=, =search-toggle-case= and =search-toggle-word=
+  commands, which the package binds to no key.
+- *Word characters are ASCII.* =w=, =b=, =e=, =iw=, =*= and =#= count
+  letters, digits and =_= as word characters and every other
+  character as punctuation, a non-ASCII letter included. =W=, =B= and
+  =E= split on whitespace and are unaffected.
+- *The editing unit is the grapheme cluster.* =l=, =h=, =x= and
+  insert-mode =<bs>= step over a base character with its combining
+  marks, an emoji sequence or a flag as one unit — Neovim's rule, not
+  Vim's =delcombine=. A binding that wants code points passes
+  =unit = "char"= ([[file:configuration.org][Configuration]]).
+- *Stated simplifications.* =cw= deletes the trailing space, with no
+  =ce= special case; =<bs>= in replace mode (=R=) moves left without
+  restoring the overwritten character; =3D= is =D=, since =$= ignores
+  its count; the jump list (=C-o=, =C-i=) deduplicates by position,
+  not by line.
+- *What is there.* Registers, marks, macros (=q=, =@=), the jump
+  list, the four visual modes, =.= with counts, =>= =<= === =~= =gu=
+  =gU= =J=, the text objects =iw aw iW aW ip ap=, the pairs and quotes,
+  =if af= (a function, from the syntax tree), =]f [f= and =]d [d=,
+  windows under =C-w= (=s v w q h j k l= and the sizes), and =K=, =gd=,
+  =gr= for the language server.

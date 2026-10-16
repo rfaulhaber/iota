@@ -31,7 +31,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use tokio::runtime::Handle;
 
 use crate::lsp::TransportFactory;
@@ -1194,4 +1194,513 @@ async fn the_scan_and_the_walk_find_the_known_names() {
     let lua_methods = strings(&rt, "return INVENTORY.methods()");
     assert!(lua_methods.contains(&"Query:regex".to_string()));
     assert!(lua_methods.contains(&"Ring:push".to_string()));
+}
+
+// ── The guides and the root documents (DP-23, DP-24) ───────────────────
+
+/// The repository root: the manual links out to it and the root documents
+/// live there.
+fn repo_root() -> Utf8PathBuf {
+    Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// The root documents a reader is sent to besides the manual.
+const ROOT_DOCUMENTS: &[&str] = &[
+    "README.org",
+    "ARCHITECTURE.org",
+    "CONTRIBUTING.org",
+    "KNOWN-ISSUES.org",
+    "CHANGELOG.org",
+    "CODE_OF_CONDUCT.org",
+];
+
+/// Every public document, as a path from the repository root.
+fn public_documents() -> Vec<Utf8PathBuf> {
+    let mut docs: Vec<Utf8PathBuf> = FILES
+        .iter()
+        .map(|f| Utf8PathBuf::from("docs/manual").join(f))
+        .collect();
+    docs.extend(ROOT_DOCUMENTS.iter().map(Utf8PathBuf::from));
+    docs
+}
+
+/// The public documents that describe the tree as it is now. The changelog
+/// is history and may name what no longer exists; the code of conduct
+/// names nothing in the tree.
+fn current_documents() -> Vec<Utf8PathBuf> {
+    public_documents()
+        .into_iter()
+        .filter(|p| !matches!(p.file_name(), Some("CHANGELOG.org" | "CODE_OF_CONDUCT.org")))
+        .collect()
+}
+
+fn read_document(rel: &Utf8Path) -> String {
+    fs_err::read_to_string(repo_root().join(rel)).unwrap()
+}
+
+/// The lines of `text` outside `#+begin_src` / `#+begin_example` blocks:
+/// org's inline markup does not apply inside them.
+fn prose_lines(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut in_block = false;
+    for line in text.lines() {
+        let lower = line.trim_start().to_ascii_lowercase();
+        if lower.starts_with("#+begin_") {
+            in_block = true;
+        } else if lower.starts_with("#+end_") {
+            in_block = false;
+        } else if !in_block {
+            out.push(line);
+        }
+    }
+    out
+}
+
+/// The lines inside `#+begin_src` / `#+begin_example` blocks of `text`.
+fn block_lines(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut in_block = false;
+    for line in text.lines() {
+        let lower = line.trim_start().to_ascii_lowercase();
+        if lower.starts_with("#+begin_") {
+            in_block = true;
+        } else if lower.starts_with("#+end_") {
+            in_block = false;
+        } else if in_block {
+            out.push(line);
+        }
+    }
+    out
+}
+
+/// Every `=code=` and `~code~` span in the prose of `text`, without its
+/// markers: a marker not preceded by a letter or digit, a body that neither
+/// starts nor ends with a space and holds no marker of its own, and a
+/// closing marker not followed by a letter or digit — org's rule, near
+/// enough that no span of the manual is missed and no `a = b` is taken for
+/// one.
+fn code_spans(text: &str) -> Vec<String> {
+    let mut spans = Vec::new();
+    for line in prose_lines(text) {
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let marker = chars[i];
+            let opens =
+                (marker == '=' || marker == '~') && (i == 0 || !chars[i - 1].is_alphanumeric());
+            if opens && let Some(len) = chars[i + 1..].iter().position(|&c| c == marker) {
+                let body: String = chars[i + 1..i + 1 + len].iter().collect();
+                let after = chars.get(i + 2 + len);
+                if !body.is_empty()
+                    && !body.starts_with(' ')
+                    && !body.ends_with(' ')
+                    && after.is_none_or(|c| !c.is_alphanumeric())
+                {
+                    spans.push(body);
+                    i += len + 2;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    spans
+}
+
+/// Every `[[file:…]` link target of `text`, with any `::search` suffix cut.
+fn file_links(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("[[file:") {
+        rest = &rest[at + "[[file:".len()..];
+        let Some(end) = rest.find(']') else { break };
+        let target = &rest[..end];
+        out.push(target.split("::").next().unwrap_or(target).to_string());
+    }
+    out
+}
+
+/// Whether `path`, resolved against the document's directory and then the
+/// repository root, names a file or directory of the tree.
+fn resolves(document: &Utf8Path, path: &str) -> bool {
+    let root = repo_root();
+    let dir = root.join(document.parent().unwrap_or(Utf8Path::new("")));
+    dir.join(path).exists() || root.join(path).exists()
+}
+
+/// Whether a code span is a repository path the text is pointing at, as
+/// opposed to a key, a setting or a filename used as an example: it sits
+/// under one of the tree's top-level directories, or is a root file.
+fn looks_like_repository_path(span: &str) -> bool {
+    const DIRS: &[&str] = &["docs/", "crates/", "runtime/", "tests/", ".github/"];
+    const ROOT_FILES: &[&str] = &["org", "toml", "nix", "lock"];
+    if span.contains(' ') || span.contains("...") || span.contains('…') {
+        return false;
+    }
+    if DIRS.iter().any(|d| span.starts_with(d)) {
+        return true;
+    }
+    if span.contains('/') {
+        return false;
+    }
+    span == "LICENSE"
+        || ROOT_FILES.iter().any(|ext| {
+            span.rsplit_once('.')
+                .is_some_and(|(stem, e)| e == *ext && !stem.is_empty() && !stem.contains('.'))
+        })
+}
+
+/// DP-24: every link and every repository path the public documents set in
+/// code resolves, so a moved or renamed file cannot leave a reader at a
+/// dead end. A path may carry a `:line` or `:line-line` suffix.
+#[test]
+fn every_link_and_path_in_the_public_documents_resolves() {
+    let mut dead = Vec::new();
+    for document in public_documents() {
+        let text = read_document(&document);
+        for target in file_links(&text) {
+            if !resolves(&document, &target) {
+                dead.push(format!("{document}: [[file:{target}]]"));
+            }
+        }
+        if matches!(document.file_name(), Some("CHANGELOG.org")) {
+            continue;
+        }
+        for span in code_spans(&text) {
+            let path = span
+                .rsplit_once(':')
+                .filter(|(_, tail)| tail.chars().all(|c| c.is_ascii_digit() || c == '-'))
+                .map_or(span.as_str(), |(head, _)| head);
+            if looks_like_repository_path(path) && !resolves(&document, path) {
+                dead.push(format!("{document}: ={span}="));
+            }
+        }
+    }
+    assert!(
+        dead.is_empty(),
+        "{} links or paths in the public documents resolve to nothing:\n{}",
+        dead.len(),
+        dead.join("\n")
+    );
+}
+
+/// The command line as the root crate declares it: the long flags, the
+/// short flags and the values of `--mode`, read from the `Args` and `Mode`
+/// definitions so the guide cannot name a flag the binary lost.
+fn command_line() -> (Vec<String>, Vec<String>, Vec<String>) {
+    let source = fs_err::read_to_string(repo_root().join("lib.rs")).unwrap();
+    let mut long = vec!["--help".to_string(), "--version".to_string()];
+    let mut short = vec!["-h".to_string(), "-V".to_string()];
+    let mut modes = Vec::new();
+    let mut in_args = false;
+    let mut in_mode = false;
+    let mut last_arg_attr = String::new();
+    for line in source.lines() {
+        let t = line.trim();
+        if t.starts_with("pub struct Args") {
+            in_args = true;
+        } else if t.starts_with("pub enum Mode") {
+            in_mode = true;
+        } else if t == "}" {
+            in_args = false;
+            in_mode = false;
+        } else if in_args && t.starts_with("#[arg(") {
+            last_arg_attr = t.to_string();
+        } else if in_args && t.starts_with("pub ") {
+            let name = t["pub ".len()..].split(':').next().unwrap().trim();
+            long.push(format!("--{}", name.replace('_', "-")));
+            if last_arg_attr.contains("short") {
+                short.push(format!("-{}", &name[..1]));
+            }
+            last_arg_attr.clear();
+        } else if in_mode && t.ends_with(',') && !t.starts_with("///") && !t.starts_with('#') {
+            let variant = t.trim_end_matches(',');
+            let mut kebab = String::new();
+            for (i, c) in variant.chars().enumerate() {
+                if c.is_uppercase() && i > 0 {
+                    kebab.push('-');
+                }
+                kebab.push(c.to_ascii_lowercase());
+            }
+            modes.push(kebab);
+        }
+    }
+    (long, short, modes)
+}
+
+/// Every `IOTA_*` name a string literal of the Rust sources reads.
+fn environment_variables_in_the_sources() -> Vec<String> {
+    fn walk(dir: &Utf8Path, out: &mut Vec<Utf8PathBuf>) {
+        for entry in fs_err::read_dir(dir).unwrap() {
+            let path = Utf8PathBuf::try_from(entry.unwrap().path()).unwrap();
+            if path.is_dir() {
+                if path.file_name() != Some("target") {
+                    walk(&path, out);
+                }
+            } else if path.extension() == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+    let root = repo_root();
+    let mut files = vec![root.join("main.rs"), root.join("lib.rs")];
+    walk(&root.join("crates"), &mut files);
+    let mut names = Vec::new();
+    for file in files {
+        let text = fs_err::read_to_string(&file).unwrap();
+        for literal in text.split('"').skip(1).step_by(2) {
+            if literal.starts_with("IOTA_")
+                && literal[5..]
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c == '_')
+            {
+                names.push(literal.to_string());
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The `IOTA_*` names and the command-line tokens a document mentions:
+/// variables anywhere in its prose; flags in a code span that starts with a
+/// dash or with `iota `, and on an example line that starts with `iota`.
+fn names_in_document(text: &str) -> (Vec<String>, Vec<Vec<String>>) {
+    let mut vars = Vec::new();
+    for line in prose_lines(text) {
+        for word in line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if word.starts_with("IOTA_") {
+                vars.push(word.to_string());
+            }
+        }
+    }
+    let mut invocations: Vec<Vec<String>> = Vec::new();
+    for span in code_spans(text) {
+        if span.starts_with('-') || span.starts_with("iota ") {
+            invocations.push(span.split_whitespace().map(str::to_string).collect());
+        }
+    }
+    for line in block_lines(text) {
+        let t = line.trim().trim_start_matches("$ ");
+        if t.starts_with("iota ") || t == "iota" {
+            let words = t.split_whitespace().take_while(|w| !w.starts_with('#'));
+            invocations.push(words.map(str::to_string).collect());
+        }
+    }
+    (vars, invocations)
+}
+
+/// DP-23: every environment variable and every command-line flag the public
+/// documents name exists in the binary, and every `--mode` value is one the
+/// binary accepts.
+#[test]
+fn every_variable_and_flag_the_documents_name_exists() {
+    let known_vars = environment_variables_in_the_sources();
+    assert!(
+        known_vars.contains(&"IOTA_CONFIG".to_string()),
+        "{known_vars:?}"
+    );
+    let (long, short, modes) = command_line();
+    assert!(long.contains(&"--tab-width".to_string()), "{long:?}");
+    assert!(short.contains(&"-c".to_string()), "{short:?}");
+    assert_eq!(modes, ["in-process", "daemon", "connect"]);
+    let mut unknown = Vec::new();
+    for document in current_documents() {
+        let text = read_document(&document);
+        let (vars, invocations) = names_in_document(&text);
+        for var in vars {
+            if !known_vars.contains(&var) {
+                unknown.push(format!("{document}: {var}"));
+            }
+        }
+        for words in invocations {
+            let mut expect_mode = false;
+            for word in &words {
+                let flag = word.split('=').next().unwrap_or(word);
+                if expect_mode {
+                    if !modes.contains(&flag.to_string()) {
+                        unknown.push(format!("{document}: --mode {flag}"));
+                    }
+                    expect_mode = false;
+                } else if flag.starts_with("--") {
+                    if !long.contains(&flag.to_string()) {
+                        unknown.push(format!("{document}: {flag}"));
+                    }
+                    expect_mode = flag == "--mode";
+                } else if flag.len() == 2
+                    && flag.starts_with('-')
+                    && !short.contains(&flag.to_string())
+                {
+                    unknown.push(format!("{document}: {flag}"));
+                }
+            }
+        }
+    }
+    assert!(
+        unknown.is_empty(),
+        "{} names in the public documents are not in the binary:\n{}",
+        unknown.len(),
+        unknown.join("\n")
+    );
+}
+
+/// Hyphenated names a document may set in code that are not registry
+/// entries: programs and projects the guides mention by name. A name added
+/// here is one a reader could type into a shell, not into the editor.
+const NAMED_OUTSIDE_THE_EDITOR: &[&str] = &[
+    "rust-analyzer",
+    "lua-language-server",
+    "tree-sitter",
+    "fs-err",
+    "parking-lot",
+];
+
+/// Every hyphenated name the runtime registers under `package`, with the
+/// surround package loaded: commands (aliases included), states, modes,
+/// settings and hook events.
+fn registry_names(package: Package) -> Vec<String> {
+    let rt = inventory_runtime(package);
+    strings(
+        &rt,
+        r#"local out = {}
+           for _, n in ipairs(iota.command.definitions()) do out[#out + 1] = n end
+           for n in pairs(iota.state.__defs) do out[#out + 1] = n end
+           for n in pairs(iota.mode.__defs) do out[#out + 1] = n end
+           for _, n in ipairs(iota.settings.definitions()) do out[#out + 1] = n end
+           for _, e in ipairs(iota.hook.events()) do out[#out + 1] = e.name end
+           return out"#,
+    )
+}
+
+/// The names a page's own Lua blocks define, declare or alias: the guide's
+/// examples are its to name.
+fn names_defined_in_page(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in block_lines(text) {
+        for call in ["define(\"", "declare(\"", "alias(\""] {
+            let mut rest = line;
+            while let Some(at) = rest.find(call) {
+                rest = &rest[at + call.len()..];
+                if let Some(end) = rest.find('"') {
+                    out.push(rest[..end].to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether a code span is spelled like a command, state, mode or hook
+/// name: lowercase words joined by hyphens, an optional `!` at the end.
+fn looks_like_a_registered_name(span: &str) -> bool {
+    let body = span.strip_suffix('!').unwrap_or(span);
+    body.contains('-')
+        && body.starts_with(|c: char| c.is_ascii_lowercase())
+        && body
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !body.ends_with('-')
+        && !body.contains("--")
+}
+
+/// DP-23: every hyphenated name the public documents set in code is a
+/// command, state, mode, setting or hook event the runtime registers under
+/// some shipped package, a crate, a name the page's own examples define, or
+/// a program named outside the editor — so a renamed command cannot leave a
+/// guide pointing at nothing.
+#[tokio::test]
+async fn every_hyphenated_name_the_documents_set_in_code_is_registered() {
+    let mut known: Vec<String> = NAMED_OUTSIDE_THE_EDITOR
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    for entry in fs_err::read_dir(repo_root().join("crates")).unwrap() {
+        known.push(entry.unwrap().file_name().to_string_lossy().into_owned());
+    }
+    for package in [Package::Cua, Package::Vim, Package::Emacs] {
+        known.extend(registry_names(package));
+    }
+    known.sort();
+    known.dedup();
+    assert!(known.contains(&"describe-key".to_string()));
+    assert!(known.contains(&"surround-pair".to_string()));
+    let mut unknown = Vec::new();
+    for document in current_documents() {
+        let text = read_document(&document);
+        let local = names_defined_in_page(&text);
+        for span in code_spans(&text) {
+            if looks_like_a_registered_name(&span)
+                && !known.contains(&span)
+                && !local.contains(&span)
+            {
+                unknown.push(format!("{document}: ={span}="));
+            }
+        }
+    }
+    unknown.sort();
+    unknown.dedup();
+    assert!(
+        unknown.is_empty(),
+        "{} hyphenated names set in code are registered nowhere (rename them, \
+         or add a program name to NAMED_OUTSIDE_THE_EDITOR):\n{}",
+        unknown.len(),
+        unknown.join("\n")
+    );
+}
+
+/// DP-24: the public-pointer rule. The agent-facing orientation file is not
+/// where a person is sent, so no public document names it.
+#[test]
+fn no_public_document_points_at_the_agent_file() {
+    let offenders: Vec<String> = public_documents()
+        .into_iter()
+        .filter(|d| read_document(d).contains("CLAUDE.md"))
+        .map(|d| d.to_string())
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "{offenders:?} point at the agent file"
+    );
+}
+
+/// The scanners on known text: spans, links, invocations and the shape of
+/// a registered name.
+#[test]
+fn the_document_scanners_read_org_as_written() {
+    let text = "Set =tab_width= or ~iota.settings.set~; run =iota -c init.lua= or =--mode daemon=.\n\
+                a = b and (=auto=) and =search-toggle-regex=\n\
+                #+begin_example\n  iota --gui -f x   # comment --not-a-flag\n#+end_example\n\
+                See [[file:keys_vim.org][vim]] and [[file:../../README.org::*Install][install]].\n";
+    let spans = code_spans(text);
+    assert_eq!(
+        spans,
+        [
+            "tab_width",
+            "iota.settings.set",
+            "iota -c init.lua",
+            "--mode daemon",
+            "auto",
+            "search-toggle-regex"
+        ]
+    );
+    assert_eq!(file_links(text), ["keys_vim.org", "../../README.org"]);
+    let (_, invocations) = names_in_document(text);
+    assert_eq!(
+        invocations,
+        [
+            vec!["iota", "-c", "init.lua"],
+            vec!["--mode", "daemon"],
+            vec!["iota", "--gui", "-f", "x"]
+        ]
+    );
+    assert!(looks_like_a_registered_name("describe-key"));
+    assert!(looks_like_a_registered_name("workspace-close!"));
+    assert!(!looks_like_a_registered_name("C-x"));
+    assert!(!looks_like_a_registered_name("--mode"));
+    assert!(!looks_like_a_registered_name("init.lua"));
+    assert!(looks_like_repository_path("docs/manual/"));
+    assert!(looks_like_repository_path("KNOWN-ISSUES.org"));
+    assert!(!looks_like_repository_path("init.lua"));
+    assert!(!looks_like_repository_path("~/.config/iota"));
 }

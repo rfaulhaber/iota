@@ -26,6 +26,38 @@ the next start, files changed by other programs noticed, unsaved
 changes kept across a crash, and a preview before a multi-file edit
 lands.
 
+** The guides and the root documents (Phase 12, RS-9)
+- The manual's two guides are written: getting started (install from
+  a release archive, Cargo or Nix; the first launch; the default keys;
+  choosing a package; asking the editor for help; where configuration,
+  state and the socket live; the platform statement) and configuration
+  (=init.lua= and =-c=, settings and their scopes, keybindings and the
+  states to bind into, the packages and the settings they read, modes,
+  hooks, language-server registration, workspaces, sessions, external
+  change and crash recovery, the environment variables and the flags).
+  The vim and emacs keys pages end with what differs from the
+  original — vim: every command is an ex command, =:s= takes a Rust
+  regex, =/= searches text, ASCII word characters, the grapheme
+  cluster as the editing unit, the stated simplifications; emacs: the
+  kill ring over the register store, =M-x= over iota's commands, the
+  region, =<esc>= as Meta, replace, tree undo, what is not there.
+- =iota --help= explains every flag in the editor's own words, with
+  the three =--mode= values described and the configuration path and
+  the manual's address under the options; the bug-report template
+  asks for =iota --version=.
+- README, ARCHITECTURE (a crate map, the as-built diagram note, a
+  =docs/protocol.org= row, the Phase 12 status) and CONTRIBUTING (the
+  wire reference is the golden corpus and the rustdoc; the manual's
+  prose checks) are current, and =docs/protocol.org='s versioning
+  section records both bumps and the 37 pins.
+- The test suite holds the manual and the root documents to the
+  tree: every =file:= link and repository path set in code resolves,
+  every environment variable and flag named exists in the binary
+  (and every =--mode= value), every hyphenated name set in code is a
+  command, state, mode, setting or hook the runtime registers (or a
+  name the page's own examples define), and no public document names
+  the agent-only orientation file.
+
 ** Surround and the extending guide (Phase 12, RS-8)
 - =require("surround")= loads the surround package: =surround-add
   <pair>=, =surround-change <from> <to>= and =surround-delete <pair>=
@@ -64,9 +96,8 @@ lands.
 - =docs/manual/= is the user manual: an index and seven pages — getting
   started, configuration, keys for the default, vim and emacs packages,
   extending, the Lua API reference — rendered where the repository is
-  read, no site generator. The getting-started page is a skeleton
-  until the slice that writes it lands; the keys and configuration
-  pages are already complete where it matters: every
+  read, no site generator. The keys and configuration
+  pages are complete where it matters most: every
   keybinding of every shipped package, state by state, the bundled
   modes' keys, every setting and every hook event are tables generated
   from the editor's own registries and pinned by the test suite, so

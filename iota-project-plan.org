@@ -2258,8 +2258,14 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     =iota.op.run=, the pair registry and text objects, the extending
     guide with its three recipes loaded from the page by the tests;
     four additive seams — =iota.state.keymap=, =iota.op.pending=,
-    =collect='s region builder, =iota.vim.repeatable=) landed. Next
-    RS-9 (the guides and the root triplet); RS-10 is unblocked.
+    =collect='s region builder, =iota.vim.repeatable=) landed. Then
+    RS-9 (the guides: getting started and configuration written in
+    full, the vim and emacs difference sections; README, ARCHITECTURE
+    with a crate map, CONTRIBUTING, =docs/protocol.org='s versioning
+    section, =iota --help=, =main.rs='s doc and the bug template
+    brought current; four scans in =manual.rs= — links and paths,
+    variables and flags, hyphenated names, the public-pointer rule)
+    landed. Next RS-10 (measurement); RS-11 continues; RS-12 last.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:
