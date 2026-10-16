@@ -25,7 +25,8 @@ is written for people working on the editor itself.
   hooks, states, operators and text objects, written around the
   surround extension as the worked example.
 - [[file:lua_api.org][The Lua API reference]] — every public function
-  and method, module by module, with its stability.
+  and method, module by module, with its stability; a test holds it to
+  the runtime.
 
 The tables marked /generated/ are produced from the editor's own
 registries by the test suite, so they cannot drift from the code: the

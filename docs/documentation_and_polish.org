@@ -938,7 +938,7 @@ Phase 12 heading DONE; the timeline row.
 - A release tag pushed with a dirty CHANGELOG =[Unreleased]= heading:
   =release.yml= fails fast on a heading check before building.
 
-* 9. Slice plan [6/13]
+* 9. Slice plan [7/13]
 ** DONE RS-1 — the panel seam and the LSP migrations
 CLOSED: [2026-10-12 Mon]
 DP-12..DP-14: =panel.rs=, =runtime/core/panel.lua=, the merged epoch
@@ -1017,7 +1017,8 @@ binding renders to a known row; a stale block fails with a diff; the
 update path rewrites exactly the block). Smoke: =IOTA_UPDATE_MANUAL=1
 cargo test -p iota-lua manual= then =git diff= shows only the blocks.
 
-** TODO RS-7 — the Lua API reference
+** DONE RS-7 — the Lua API reference
+CLOSED: [2026-10-15 Thu]
 DP-21: =lua_api.org= written module by module from the headers and
 the registration sites; the inventory test; the stability preface and
 the effect-plumbing heading; =DESIGN.org= §9's module list corrected;
@@ -1111,7 +1112,8 @@ The 1.0 bar. All of:
   block is current; the inventory test is green with zero undocumented
   stable entries and zero ghosts; =require("surround")= works and the
   guide's recipes are the tested ones. /(The files and the blocks:
-  RS-6, 2026-10-15. The inventory test and surround remain.)/
+  RS-6, 2026-10-15. The inventory test: RS-7, 2026-10-15, green at 326
+  entries with zero missing and zero ghosts. Surround remains.)/
 - [ ] Startup, RSS, keystroke and many-cursor numbers recorded in §12
   and within the DP-25 ceilings.
 - [ ] KNOWN-ISSUES retitled for 1.0 with DP-18's dispositions; the
@@ -1527,6 +1529,47 @@ was empty. Sizes: vim normal 125 rows; settings 16; hooks 13. Noticed,
 not touched (an RS-11 item): the search state and the search-results
 mode bind =<enter>= beside =<cr>=, but no client names Enter
 =<enter>= — the rows are dead bindings, not aliases.
+
+*RS-7 (2026-10-15).* =docs/manual/lua_api.org= written in full — 326
+entries by module, not the estimated ~300: 50 =Buffer= methods, 32
+=View=, 10 =Workspace=, 9 =Node=, 3 =ProjectSearch=, 2 =Mark=, 5
+=Query=, 4 =Ring=, and 211 functions on =iota= and its 35 modules, the
+six the vim package adds (=iota.vim.*=, =iota.op.paste=) under their
+own heading. The inventory test (=api_inventory_matches_reference=) is
+the DP-21 walk and scan with three refinements found on the way:
+(1) /the runtime is the server's/ — =setup_package= plus the
+scheduler-backed installs (search, project search, journal, syntax
+jobs, the watcher) and an LSP layer over a transport nothing calls,
+under each of the three packages, since a layer the test runtime
+lacked would hide its functions; (2) /the scan reads the crate
+directory at test time/, not an =include_str!= list, so a new =impl
+UserData= in any file is scanned without being registered — it fails
+until =USERDATA_TYPES= gives the type its Lua-facing name
+(=BufferHandle= is written =Buffer=, as the reader sees =buf:insert=);
+and the scan tolerates rustfmt's line break after the parenthesis,
+which hid nineteen methods (=View:insert=, =Buffer:create_mark=,
+=syntax_node=, …) from the first draft; (3) the two Lua-defined types,
+=Query= and =Ring=, are walked through their constructors' metatables,
+since no =iota.*= path reaches them. An entry is recognised by shape
+(=- ~name(args)~ ::=); the test reports missing, ghost and duplicate
+names; and the mutation check is kept as a unit test over a synthetic
+document beside the by-hand run (dropping =iota.text.word_at= failed
+the real test naming it). Data fields (=iota.version=,
+=iota.keymap.base=, =iota.paths.config=, …) are written in equals
+signs so the recogniser skips them. Stability: the preface declares
+entries stable by default and the =__= rule, and the thirteen staged
+halves of the async shims (=stage_*=, =commit_*=, =apply_load=,
+=search_scan=, =ProjectSearch:token=) sit under "Effect plumbing
+(internal)" outside the promise. =DESIGN.org= §9's module list now
+names the thirty-five modules that exist and records the nine it
+named that never did; CONTRIBUTING gained the =__= rule and the
+inventory test beside the generated-blocks bullet. Written from the
+=--= headers and the registration sites, as DP-21 intended: the
+headers were the first draft, and every entry says what the function
+returns, whether it yields and which error codes matter — which the
+Lua headers mostly did and the Rust registrations mostly did not.
+Noticed, not changed: =View:delete_line='s source comment still calls
+it a stand-in "until operators land".
 
 *RS-11 (running).* 2026-10-15: the GUI's monospace resolution
 (=crates/iota-gui/gfx.rs= =load_font_system=) — fontconfig's

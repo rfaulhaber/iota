@@ -21,12 +21,22 @@
 //! and a predicate that declined there would hide the binding behind the one
 //! it falls through to. Mode keymaps sit between the two when a mode is
 //! active, so they are listed once, per mode, in the default package's page.
+//!
+//! The API inventory (DP-21) lives here too: a walk over `iota` in a runtime
+//! with every layer the server installs, plus a scan of the crate's
+//! `impl UserData` blocks, reconciled against the entries of
+//! `docs/manual/lua_api.org` so the hand-written reference can neither miss
+//! a public name nor keep one that was renamed.
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use camino::Utf8PathBuf;
+use tokio::runtime::Handle;
 
+use crate::lsp::TransportFactory;
 use crate::runtime::LuaRuntime;
+use crate::scheduler::Scheduler;
 use crate::test_support::{Package, TEST_CLIENT, set_state, setup_package};
 
 /// Field separator inside the rows the probe hands back: a byte no key
@@ -628,6 +638,222 @@ const FILES: &[&str] = &[
     "lua_api.org",
 ];
 
+// ── The API inventory ──────────────────────────────────────────────────
+
+/// The Lua side of the inventory (DP-21): every function reachable from
+/// `iota` through plain tables keyed by identifiers, as its dotted path,
+/// plus the methods of the Lua-defined types reached through their
+/// constructors. A `__` name and everything under it is internal and
+/// skipped; a keymap's keys are not identifiers, so no binding's closure
+/// is mistaken for API.
+const INVENTORY_PROBE: &str = r#"
+INVENTORY = {}
+
+function INVENTORY.functions()
+  local out, seen = {}, {}
+  local function walk(t, path)
+    if seen[t] then return end
+    seen[t] = true
+    for k, v in pairs(t) do
+      if type(k) == "string" and k:match("^[%a_][%w_]*$") and not k:match("^__") then
+        local full = path .. "." .. k
+        if type(v) == "function" then
+          out[#out + 1] = full
+        elseif type(v) == "table" and getmetatable(v) == nil then
+          walk(v, full)
+        end
+      end
+    end
+  end
+  walk(iota, "iota")
+  table.sort(out)
+  return out
+end
+
+function INVENTORY.methods()
+  local out = {}
+  local types = {
+    Query = getmetatable(iota.query()).__index,
+    Ring = getmetatable(iota.history.ring("inventory-probe")).__index,
+  }
+  for name, methods in pairs(types) do
+    for k, v in pairs(methods) do
+      if type(v) == "function" and not k:match("^__") then
+        out[#out + 1] = name .. ":" .. k
+      end
+    end
+  end
+  table.sort(out)
+  return out
+end
+"#;
+
+/// A runtime with every layer the server installs, so a function a
+/// scheduler-backed layer adds is inventoried too. The LSP layer gets a
+/// transport factory nothing calls.
+fn inventory_runtime(package: Package) -> LuaRuntime {
+    let factory: TransportFactory = Box::new(|_, _, _| {
+        Err(std::io::Error::other(
+            "the inventory runtime has no transport",
+        ))
+    });
+    let (rt, _dispatcher, _router, _view) = setup_package(package, Some(factory));
+    let scheduler = Arc::new(Scheduler::new(Handle::current()));
+    crate::search_jobs::install(rt.lua(), Arc::clone(&scheduler)).unwrap();
+    crate::project_search::install(rt.lua(), Arc::clone(&scheduler));
+    crate::journal::install(rt.lua(), Arc::clone(&scheduler)).unwrap();
+    crate::syntax_jobs::install(rt.lua(), scheduler);
+    crate::watch::install(rt.lua());
+    rt.exec(INVENTORY_PROBE).unwrap();
+    rt
+}
+
+/// The name each userdata type goes by in the reference, keyed by its Rust
+/// type: what a reader sees is `buf:insert(...)`, so the entry is
+/// `Buffer:insert`. A new `impl UserData` fails the scan until it is named
+/// here.
+const USERDATA_TYPES: &[(&str, &str)] = &[
+    ("BufferHandle", "Buffer"),
+    ("MarkHandle", "Mark"),
+    ("ViewHandle", "View"),
+    ("WorkspaceHandle", "Workspace"),
+    ("SyntaxNode", "Node"),
+    ("ProjectSearchHandle", "ProjectSearch"),
+];
+
+/// The registration calls that name a method; meta methods take an enum,
+/// not a name, and are not API.
+const REGISTRATIONS: &[&str] = &[
+    "add_method",
+    "add_method_mut",
+    "add_async_method",
+    "add_async_method_mut",
+    "add_function",
+    "add_async_function",
+    "add_field_method_get",
+];
+
+/// The brace-delimited block starting at the `{` that opens `text`.
+fn brace_block(text: &str) -> &str {
+    let mut depth = 0usize;
+    for (i, c) in text.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &text[..=i];
+                }
+            }
+            _ => {}
+        }
+    }
+    text
+}
+
+/// Every name registered inside one `impl UserData` body.
+fn registered_names(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    while let Some(at) = rest.find(".add_") {
+        let call = &rest[at + 1..];
+        let ident: String = call
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        let after = &call[ident.len()..];
+        // rustfmt may break the call after the parenthesis.
+        if REGISTRATIONS.contains(&ident.as_str())
+            && let Some(args) = after.strip_prefix('(')
+            && let Some(quoted) = args.trim_start().strip_prefix('"')
+            && let Some(end) = quoted.find('"')
+        {
+            out.push(quoted[..end].to_string());
+        }
+        rest = after;
+    }
+    out
+}
+
+/// `Type:method` for every method an `impl UserData` in this crate
+/// registers, read from the sources at test time (the PS-7 source-scan
+/// precedent) so a new impl in any file is scanned without being listed.
+fn userdata_methods() -> Vec<String> {
+    let dir = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut files: Vec<String> = fs_err::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".rs"))
+        .collect();
+    files.sort();
+    let mut out = Vec::new();
+    for file in files {
+        let source = fs_err::read_to_string(dir.join(&file)).unwrap();
+        let mut rest = source.as_str();
+        while let Some(at) = rest.find("\nimpl UserData for ") {
+            let after = &rest[at + "\nimpl UserData for ".len()..];
+            let rust_name: String = after
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            let open = after.find('{').unwrap();
+            let body = brace_block(&after[open..]);
+            let (_, lua_name) = USERDATA_TYPES
+                .iter()
+                .find(|(rust, _)| *rust == rust_name)
+                .unwrap_or_else(|| {
+                    panic!("{file}: `impl UserData for {rust_name}` has no name in USERDATA_TYPES")
+                });
+            for name in registered_names(body) {
+                out.push(format!("{lua_name}:{name}"));
+            }
+            rest = &after[open + body.len()..];
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The names the reference lists: the subject of every `- ~name(...)~ ::`
+/// item, so an entry is recognised by its shape and nothing else in the
+/// file may use that shape.
+fn listed_entries(document: &str) -> Vec<String> {
+    document
+        .lines()
+        .filter_map(|line| {
+            let item = line.trim_start().strip_prefix("- ~")?;
+            let end = item.find(|c: char| c == '(' || c == '~' || c.is_whitespace())?;
+            Some(item[..end].to_string())
+        })
+        .collect()
+}
+
+/// What the reference gets wrong about `inventory`: the names it lacks,
+/// the names it lists that do not exist, and the names it lists twice.
+fn reconcile(inventory: &[String], listed: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let missing: Vec<String> = inventory
+        .iter()
+        .filter(|n| !listed.contains(n))
+        .cloned()
+        .collect();
+    let mut ghosts: Vec<String> = listed
+        .iter()
+        .filter(|n| !inventory.contains(n))
+        .cloned()
+        .collect();
+    ghosts.sort();
+    ghosts.dedup();
+    let mut twice: Vec<String> = listed
+        .iter()
+        .filter(|n| listed.iter().filter(|m| m == n).count() > 1)
+        .cloned()
+        .collect();
+    twice.sort();
+    twice.dedup();
+    (missing, ghosts, twice)
+}
+
 // ── The generators ─────────────────────────────────────────────────────
 
 /// DP-20: a binding renders to the row the reader expects — base's `C-s`
@@ -895,4 +1121,75 @@ fn every_page_names_the_version_it_describes() {
             "docs/manual/{file}: expected a `#+SUBTITLE:` line naming {version}, found {subtitle:?}"
         );
     }
+}
+
+// ── The inventory ──────────────────────────────────────────────────────
+
+/// DP-21: the reference cannot lie about what exists — every public name
+/// the runtime exposes under any shipped package, and every method a
+/// userdata type registers, has an entry, and every entry names something
+/// that exists.
+#[tokio::test]
+async fn api_inventory_matches_reference() {
+    let mut inventory = userdata_methods();
+    for package in [Package::Cua, Package::Vim, Package::Emacs] {
+        let rt = inventory_runtime(package);
+        inventory.extend(strings(&rt, "return INVENTORY.functions()"));
+        inventory.extend(strings(&rt, "return INVENTORY.methods()"));
+    }
+    inventory.sort();
+    inventory.dedup();
+    let document = fs_err::read_to_string(manual_dir().join("lua_api.org")).unwrap();
+    let (missing, ghosts, twice) = reconcile(&inventory, &listed_entries(&document));
+    assert!(
+        missing.is_empty() && ghosts.is_empty() && twice.is_empty(),
+        "docs/manual/lua_api.org disagrees with the runtime ({} entries).\n\
+         Missing ({}):\n{}\n\nGhosts ({}):\n{}\n\nListed twice ({}):\n{}",
+        inventory.len(),
+        missing.len(),
+        missing.join("\n"),
+        ghosts.len(),
+        ghosts.join("\n"),
+        twice.len(),
+        twice.join("\n")
+    );
+}
+
+/// The mutation check, kept: an unlisted function and a listed ghost are
+/// both reported, by name.
+#[test]
+fn an_unlisted_function_and_a_ghost_both_fail_the_inventory() {
+    let inventory = vec![
+        "Buffer:insert".to_string(),
+        "iota.text.graphemes".to_string(),
+        "iota.text.drop_last".to_string(),
+    ];
+    let document = "- ~iota.text.graphemes(s)~ :: Split.\n\
+                    - ~iota.text.gone~ :: A ghost.\n\
+                    - ~Buffer:insert(pos, text)~ :: Insert.\n\
+                    - ~Buffer:insert(pos, text)~ :: Again.\n\
+                    - =not an entry= :: prose.\n";
+    let (missing, ghosts, twice) = reconcile(&inventory, &listed_entries(document));
+    assert_eq!(missing, vec!["iota.text.drop_last"]);
+    assert_eq!(ghosts, vec!["iota.text.gone"]);
+    assert_eq!(twice, vec!["Buffer:insert"]);
+}
+
+/// The source scan reads the real impls: a buffer method everyone uses is
+/// found, a meta method is not, and the Lua-side types are walked.
+#[tokio::test]
+async fn the_scan_and_the_walk_find_the_known_names() {
+    let methods = userdata_methods();
+    assert!(methods.contains(&"Buffer:insert".to_string()));
+    assert!(methods.contains(&"View:cursors".to_string()));
+    assert!(methods.contains(&"Workspace:root".to_string()));
+    assert!(!methods.iter().any(|m| m.contains("Eq")));
+    let rt = inventory_runtime(Package::Cua);
+    let functions = strings(&rt, "return INVENTORY.functions()");
+    assert!(functions.contains(&"iota.command.define".to_string()));
+    assert!(functions.contains(&"iota.text.graphemes".to_string()));
+    assert!(!functions.iter().any(|f| f.contains("__")));
+    let lua_methods = strings(&rt, "return INVENTORY.methods()");
+    assert!(lua_methods.contains(&"Query:regex".to_string()));
+    assert!(lua_methods.contains(&"Ring:push".to_string()));
 }

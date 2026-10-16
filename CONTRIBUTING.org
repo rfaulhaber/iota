@@ -70,6 +70,18 @@ runs locally), and the full test matrix on Linux (macOS/Windows gate
   where its table should go (the test prints them). Every shipped
   binding must carry a =desc= — its own or its command's — or the
   coverage gate in the same module names it.
+- *The Lua API reference is pinned too.* =docs/manual/lua_api.org=
+  lists every public function under =iota.*= and every method of the
+  handle types, and =api_inventory_matches_reference= in the same
+  module walks the runtime and scans the =impl UserData= blocks to hold
+  the two together: add a function without an entry, or leave an entry
+  for one you renamed, and the test fails naming the difference. An
+  entry is a =- ~name(args)~ ::= item, so nothing else in that file may
+  start a list item with a tilde. Names beginning with two underscores
+  are internal: they are never listed and the test skips them; shipped
+  packages may call them, because they move with the editor; user code
+  that does is unsupported. If a package needs something user code
+  should have too, give it a public name and an entry.
 - *Async work follows the two-domain model* (=ARCHITECTURE.org=,
   =DESIGN.org= §4): nothing on the keystroke path may block, background
   results cross by snapshot hand-off, cancellation is token-checked.

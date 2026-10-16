@@ -452,20 +452,31 @@ priority, then registration order, then =when=/fallthrough. Hooks are typed
 dependencies, and error-isolated.
 
 * 9. Lua Runtime and Standard Library Conventions
-(Seed for =docs/lua-stdlib-design.md=; that document elaborates, this section
-governs until it exists.)
+(The reference is =docs/manual/lua_api.org=, held to the runtime by an
+inventory test; this section governs the conventions it follows.)
 
 - *Runtime:* Lua 5.4 via =mlua= (features =lua54=, =async=,
   =send=-compatible setup). One Lua state, owned by the main thread;
   background Rust tasks never touch the Lua state — they communicate via the
   scheduler.
-- *Module layout:* =iota.buffer=, =iota.cursor=, =iota.region=,
-  =iota.mark=, =iota.view=, =iota.window=, =iota.state=, =iota.keymap=,
-  =iota.operator=, =iota.motion=, =iota.textobject=, =iota.mode=,
-  =iota.hook=, =iota.command=, =iota.settings=, =iota.register=,
-  =iota.async=, =iota.fs=, =iota.process=, =iota.regex=, =iota.ui=
-  (message area, prompts), =iota.log=. Tree-sitter (=iota.ts=) and LSP
-  (=iota.lsp=) arrive in their phases but reserve names now.
+- *Module layout:* =iota.buffer=, =iota.window=, =iota.jumps=,
+  =iota.cursors=, =iota.state=, =iota.keymap=, =iota.mode=,
+  =iota.operator=, =iota.motion=, =iota.textobject=, =iota.op=,
+  =iota.hook=, =iota.command=, =iota.commandline=, =iota.completion=,
+  =iota.settings=, =iota.register=, =iota.async=, =iota.clipboard=,
+  =iota.fs=, =iota.io=, =iota.text=, =iota.search= (with =iota.query=),
+  =iota.history=, =iota.project=, =iota.panel=, =iota.syntax=,
+  =iota.lsp=, =iota.workspace=, =iota.session=, =iota.recovery=,
+  =iota.paths=, =iota.help=, =iota.introspect=; the editor-level
+  functions (=iota.create_buffer=, =iota.status=, =iota.message=,
+  =iota.log=, =iota.prompt=, =iota.quit=, …) sit on =iota= itself.
+  Handles: =Buffer=, =View=, =Workspace=, =Mark=, =Node=,
+  =ProjectSearch=. /(Corrected 2026-10-15, RS-7: the list once named
+  =cursor=, =region=, =mark=, =view=, =process=, =regex=, =ui=, =log=
+  and =ts=, none of which exists as a module — cursors live on views,
+  marks on buffers, the UI calls on =iota= itself, the regex flags in
+  the search spec, tree-sitter under =iota.syntax= and the buffer's
+  syntax methods; there is no process module.)/
 - *Naming:* snake_case functions/fields; types as userdata with methods;
   constructors are =Module.new(...)= or domain verbs (=region.between(a,b)=).
 - *Error convention:* programmer errors (wrong types, stale offsets,

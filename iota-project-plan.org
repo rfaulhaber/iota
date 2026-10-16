@@ -2249,8 +2249,12 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     Later still: RS-6 (=docs/manual/= — the index and seven pages, the
     generated key, settings and hook tables pinned by tests with the
     =IOTA_UPDATE_MANUAL= rewrite path, the =desc= gate green after
-    nineteen backfills) landed. Next RS-7 (the Lua API reference);
-    RS-10 is unblocked.
+    nineteen backfills) landed. Then RS-7 (the Lua API reference:
+    =docs/manual/lua_api.org= in full, 326 entries by module, the
+    inventory test over a server-equivalent runtime and a test-time
+    scan of the =UserData= impls, =DESIGN.org= §9's module list
+    corrected, the =__= rule in CONTRIBUTING) landed. Next RS-8
+    (surround and the extending guide); RS-10 is unblocked.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:

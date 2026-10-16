@@ -26,18 +26,30 @@ the next start, files changed by other programs noticed, unsaved
 changes kept across a crash, and a preview before a multi-file edit
 lands.
 
-** The manual (Phase 12, RS-6)
+** The manual (Phase 12, RS-6, RS-7)
 - =docs/manual/= is the user manual: an index and seven pages — getting
   started, configuration, keys for the default, vim and emacs packages,
   extending, the Lua API reference — rendered where the repository is
-  read, no site generator. The getting-started, extending and API pages
-  are skeletons until the slices that write them land; the keys and
+  read, no site generator. The getting-started and extending pages are
+  skeletons until the slices that write them land; the keys and
   configuration pages are already complete where it matters: every
   keybinding of every shipped package, state by state, the bundled
   modes' keys, every setting and every hook event are tables generated
   from the editor's own registries and pinned by the test suite, so
   they cannot drift from the code. =help= inside the editor links the
   manual.
+- The Lua API reference (=docs/manual/lua_api.org=) is written: every
+  public function under =iota.*= and every method of the buffer, view,
+  workspace, mark, syntax-node, project-search, query and history-ring
+  handles — 326 entries, by module — each with its arguments, what it
+  returns, whether it yields and the error codes that matter. An
+  inventory test holds the page to the runtime: a function added
+  without an entry, or an entry left behind by a rename, fails the
+  test suite by name. Entries are stable by default; the staged halves
+  of the asynchronous shims are listed under an internal heading
+  outside the promise, and names beginning with two underscores are
+  internal by rule (=CONTRIBUTING.org= says what that means for a
+  package and for user code).
 - Every shipped binding now carries a description, so no which-key
   entry, =list-bindings= row or manual row is blank: vim's insert-state
   and replace-state keys, emacs's arrow, =<home>=, =<end>= and =<del>=
