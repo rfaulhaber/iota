@@ -1855,3 +1855,12 @@ removed (RS-12 retitles the file). One iota-lua test moved: the
 anchor test's panel now holds the buffer's own =héllo= beside the test
 source's — sources are deduplicated within themselves, not against
 each other — so it pins the anchor and not the union.
+
+2026-10-16, the debug client's stale frame (RS-10's note): =:key= with
+several keys ticked once per key and printed without the drain the
+shared tick path does, so a segment that pushed two renders (a state
+hook's transition rides a later one) left the second queued and the
+print one render behind; =:bench= likewise. Both drain before going
+on. The =bench:= line printing on the prompt's line is every output's
+behaviour under a piped stdin (the prompt has no newline and nothing
+echoes the input) — left as is.

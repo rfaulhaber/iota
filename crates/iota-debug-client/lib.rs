@@ -127,6 +127,13 @@ pub fn run<R: BufRead + 'static, W: Write + 'static>(
                 if failed {
                     break;
                 }
+                // A key's segment can push more than one render (a state
+                // hook's transition rides a later one) and `tick` returned on
+                // the first: apply the rest, as the shared tick path does, so
+                // the print is the present view and not one render behind.
+                if client.drain().is_err() {
+                    break;
+                }
                 if !client.is_running() {
                     writeln!(output.borrow_mut(), "server shut down")?;
                     break;
@@ -181,7 +188,7 @@ pub fn run<R: BufRead + 'static, W: Write + 'static>(
                     }
                     durations.push(start.elapsed());
                 }
-                if failed {
+                if failed || client.drain().is_err() {
                     break;
                 }
                 if !client.is_running() {

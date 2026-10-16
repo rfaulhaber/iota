@@ -520,6 +520,12 @@ lands.
 - Both bumps done under the beta interoperability waiver and re-pinned
   in the golden-message corpus; neither is a Lua-surface break.
 
+** Fixed (2026-10-16 debug client)
+- After a multi-key =:key= and after =:bench= the debug client applies
+  every render the server has already pushed before printing, so the
+  view it shows is the present one and a caret check no longer needs a
+  =:refresh=.
+
 ** Fixed (2026-10-16 buffer-word completion)
 - The buffer-word completion source offers non-ASCII words whole:
   =naïve= is a candidate, not =na= and =ve=. Its scan split on ASCII
