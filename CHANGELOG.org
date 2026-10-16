@@ -26,6 +26,16 @@ the next start, files changed by other programs noticed, unsaved
 changes kept across a crash, and a preview before a multi-file edit
 lands.
 
+** Measurement (Phase 12, RS-10)
+- =IOTA_STATS=1= logs, with no =RUST_LOG= needed, how long each startup
+  phase took — the async runtime, the Lua runtime, the engine, the
+  core Lua, the configuration, workspace detection — when the first
+  render went out and the resident set then, the client's connect
+  and session-restore times, and the resident set at exit. The
+  numbers it produced and the budgets 1.0 holds itself to are in the
+  design's as-built notes: a first render in about 10 ms and 12 MiB,
+  a keystroke in about 22 µs at one cursor and 160 µs at fifty.
+
 ** The guides and the root documents (Phase 12, RS-9)
 - The manual's two guides are written: getting started (install from
   a release archive, Cargo or Nix; the first launch; the default keys;

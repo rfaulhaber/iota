@@ -28,7 +28,11 @@ cargo test --workspace           # the full suite
 The debug client doubles as the protocol harness: =:cmd <name>= runs
 any editor command, =:key <chars>= sends keys, =:bench N <key>= measures
 round-trip latency. It is the fastest way to reproduce and demonstrate
-server-side behavior.
+server-side behavior. =IOTA_STATS=1= logs the startup phases, the time
+to first render and the resident set, and =cargo test -p iota-server
+--release measure_startup -- --ignored --nocapture= times a headless
+server; the numbers, and the budgets a release is held to, live in the
+as-built notes of =docs/documentation_and_polish.org=.
 
 * The gauntlet
 Every change lands green on all three, in this order:

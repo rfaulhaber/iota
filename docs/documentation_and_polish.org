@@ -938,7 +938,7 @@ Phase 12 heading DONE; the timeline row.
 - A release tag pushed with a dirty CHANGELOG =[Unreleased]= heading:
   =release.yml= fails fast on a heading check before building.
 
-* 9. Slice plan [9/13]
+* 9. Slice plan [10/13]
 ** DONE RS-1 — the panel seam and the LSP migrations
 CLOSED: [2026-10-12 Mon]
 DP-12..DP-14: =panel.rs=, =runtime/core/panel.lua=, the merged epoch
@@ -1045,7 +1045,8 @@ ARCHITECTURE, CONTRIBUTING, =docs/protocol.org=, the flags' help text,
 =manual.rs=; every env var and flag the guide names exists (a scan of
 =lib.rs=/=main.rs=). Smoke: read it as a stranger.
 
-** TODO RS-10 — measurement
+** DONE RS-10 — measurement
+CLOSED: [2026-10-15 Thu]
 DP-25: =IOTA_STATS=, =measure_startup=, the many-cursor =:bench=, the
 keystroke re-measurement with the panel seam, tabs and horizontal
 scroll in place; numbers and the pinned budgets in §12; fixes for
@@ -1119,8 +1120,11 @@ The 1.0 bar. All of:
   2026-10-15, =require("surround")= through =package.preload=, the
   three recipes loaded from =extending.org= by the tests that drive
   them; the inventory now covers the package, at 335 entries.)/
-- [ ] Startup, RSS, keystroke and many-cursor numbers recorded in §12
-  and within the DP-25 ceilings.
+- [X] Startup, RSS, keystroke and many-cursor numbers recorded in §12
+  and within the DP-25 ceilings. /(RS-10, 2026-10-15: first render
+  10 ms, 12.5 MiB; 18–25 MiB idle with the 332 KB =lib.rs= open and
+  highlighted; keystroke p50 22 µs at one cursor, 160 µs at fifty —
+  every ceiling tightened in §12 from those numbers.)/
 - [ ] KNOWN-ISSUES retitled for 1.0 with DP-18's dispositions; the
   buffer-word source is Unicode.
 - [ ] CHANGELOG =[1.0.0]= with the promise preamble (DP-27) and a
@@ -1702,6 +1706,86 @@ default package runs (=C-q= exits); an =init.lua= that binds a key
 and requires nothing: the index reads =package: none (the base
 keymap)= and =C-q= does nothing, which is what the configuration
 page warns.
+
+*RS-10 (2026-10-15).* =crates/iota-server/stats.rs= as §7.1 reads,
+with two small departures: the recorder is a struct behind a
+=OnceLock= (=Stats::new(enabled)= is what the inertness test
+constructs, the global reads the variable once), and Linux reads
+=VmRSS= from =/proc/self/status= rather than =statm= (kilobytes
+already, no page size to look up); macOS is =task_info= with
+=MACH_TASK_BASIC_INFO= and Windows =GetProcessMemoryInfo= through
+=windows-sys= 0.61 — both arms written against the crates' sources,
+since =mlua='s vendored Lua cannot be cross-compiled here, so CI's
+macOS and Windows jobs are their first compile. =IOTA_STATS=1= alone
+shows the lines: the binary raises the =iota_server::stats= target to
+=info= in its =env_logger= builder, so no =RUST_LOG= is needed. The
+phases are =Server::new='s four (=tokio=, =lua runtime=, =engine=,
+=core lua=) plus the binary's =config= (or =default package=) and
+=workspace=; the first render is marked at the top of
+=render_connection=, idempotently; the client side logs =connect=
+(the Hello through the first render received) and =restore= (the
+=session-restore= round trip) as they happen, which is all a
+=--mode connect= client has (§8), and =exit= logs at the end of
+=main=. The =measure_startup= harness is an ignored test in
+=crates/iota-server/lib.rs=: ten rounds of a headless =Server::new=,
+a =require= of each shipped package on a fresh runtime, and workspace
+detection.
+
+The numbers, release binary, warm cache, this machine (a desktop
+Linux host; the release slice re-measures on the same recipes):
+
+- /Startup, =IOTA_STATS=:/ tokio 1.0 ms · lua runtime 0.2 ms ·
+  engine 0.5 ms · core lua 7.3 ms · default package 0.3 ms ·
+  workspace 0.1 ms; connect 9.5 ms; *first render at 9.6–10.0 ms,
+  RSS 12.1–12.5 MiB*; restore 0.2 ms. With =require("vim")=: config
+  3.0 ms, first render at 12.3–13.2 ms, RSS 12.6–12.8 MiB. The TUI in
+  a 120×40 tmux with the 332 KB =crates/iota-server/lib.rs= as
+  =--file=: first render at 10.0 ms; *RSS at exit after three idle
+  seconds, the file open and highlighted, 17.8–24.6 MiB* over three
+  runs. Core Lua — the twenty-odd =runtime/core= files — is
+  three-quarters of the startup.
+- /=measure_startup= (headless, ten rounds):/ =Server::new= median
+  8.20 ms (7.58–9.19); =require= cua 0.22 ms, vim 2.64 ms, emacs
+  0.71 ms, surround 0.33 ms; workspace root 0.07 ms; RSS 12.1 MiB.
+- /Keystroke, =:bench 500 x= in insert state under vim, one character
+  typed first so the journal timer is armed, the watcher on the
+  file's directory, a copy of the 332 KB =lib.rs= with its grammar
+  attached:/ *one cursor p50 22–23 µs*, p90 28–29 µs, p99 63–152 µs,
+  max 1.1 ms. *Fifty cursors* (=0=, =C-v=, =49j=, =c= — the block
+  change opens a fifty-caret insert session, verified by a typed =Z=
+  at every visible line start): *p50 154–167 µs*, p90 168–193 µs, p99
+  270–308 µs, max 2.7–17.5 ms (a background parse or the journal
+  write landing inside a tick). Fifty cursors cost seven times one;
+  the G5-4 open item closes with every dispatch contingency still
+  unbuilt.
+- /The PS-7 record (197 µs p50 on the same recipe) is not reproduced:/
+  =c425a58= rebuilt in a scratch worktree and run on its own 319 KB
+  =lib.rs= gives p50 21 µs today, so that figure was the machine's
+  state that day (its p99 of 382 µs sits where today's p99 does), not
+  a path that has since sped up.
+
+The budgets 1.0 holds itself to, tightened from DP-25's sanity
+ceilings by these numbers, each at least four times the measurement:
+*first render ≤ 50 ms* (release, TUI, warm cache; DP-25 said 150);
+*idle RSS ≤ 50 MiB* with a 300 KB rust file open and highlighted
+(DP-25 said 100); *keystroke p50 ≤ 200 µs at one cursor and ≤ 1 ms at
+fifty* (the G5-4 budget, now with the many-cursor row); *=Server::new=
+≤ 25 ms* headless. Nothing is over a ceiling, so no fix commits.
+Noticed, not changed (RS-11 items): vim's visual-block state binds
+=c= and =d= but not =x=, =I= or =A= — the bench's first attempt typed
+=x= into block mode and measured nothing — and vim's =I= in block mode
+is the natural way to raise many carets; the debug client prints the
+view one render behind after a multi-key =:key=, so a caret check
+needs a =:refresh=. Tests: =rss_bytes_is_some_on_linux=,
+=the_stats_path_is_inert_when_unset= (a disabled recorder keeps no
+phase and reports no first render; an enabled one keeps them in
+order and the first render once), =the_global_recorder_follows_the_environment=.
+Smoke: the three =IOTA_STATS= runs above; =--mode daemon= with the
+variable set and a =--mode connect --debug= client (a socket under
+=XDG_RUNTIME_DIR=; a scratch path overran =sun_path=): the daemon
+logs the phases, the first render at the moment the client arrived
+and the exit, the client only its =connect=, =restore= and =exit=
+lines with its own resident set.
 
 *RS-11 (running).* 2026-10-15: the GUI's monospace resolution
 (=crates/iota-gui/gfx.rs= =load_font_system=) — fontconfig's

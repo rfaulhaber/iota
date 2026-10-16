@@ -19,6 +19,7 @@
 //! core type (Protocol Discipline Rule 1).
 
 mod render;
+pub mod stats;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -148,9 +149,11 @@ impl Server {
     /// dispatcher, the UI-effect channel, and the keymap/state layer with the
     /// baseline `insert`/`normal` states and default bindings.
     pub fn new() -> Result<Self, ServerError> {
+        let mark = std::time::Instant::now();
         let background = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
+        let mark = stats::phase("tokio", mark);
 
         let mut editor = Editor::new();
         // The implicit workspace roots at the server's working directory —
@@ -166,6 +169,7 @@ impl Server {
             }
         }
         let runtime = LuaRuntime::new(editor)?;
+        let mark = stats::phase("lua runtime", mark);
         ui::install(runtime.lua())?;
         register::install(runtime.lua())?;
 
@@ -190,10 +194,12 @@ impl Server {
         // The file watcher (workspaces_sessions.org WS-16): its thread starts
         // with the first buffer that has a path.
         watch::install(runtime.lua());
+        let mark = stats::phase("engine", mark);
         keymap::install(runtime.lua())?;
         // Make the shipped packages `require`-able so a user's `init.lua` can
         // `require("vim")` (E-4, C-2); this does not load them.
         keymap::register_packages(runtime.lua())?;
+        stats::phase("core lua", mark);
 
         Ok(Self {
             runtime,
@@ -2467,6 +2473,7 @@ fn render_connection(
     acting_core: Option<CoreViewId>,
 ) -> Result<(), Disconnected> {
     render_focused(runtime, conn, transport)?;
+    stats::first_render();
     let focused = conn.focused;
     for (wire, core) in visible_views(conn) {
         // The focused view rendered above; do not double-render it (G3-5).
@@ -2603,6 +2610,65 @@ fn printable_text(key: &KeyEvent) -> Option<String> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::time::Duration;
+
+    /// The startup measurement (docs/documentation_and_polish.org DP-25):
+    /// how long a headless server takes to build, to load each shipped
+    /// package and to detect its workspace, over several rounds, with the
+    /// resident set at the end. The numbers and the budgets they pinned are
+    /// in the design's §12. Run:
+    /// `cargo test -p iota-server --release measure_startup -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    #[allow(clippy::print_stdout)]
+    fn measure_startup() {
+        use std::time::Instant;
+        const ROUNDS: usize = 10;
+        fn summary(label: &str, samples: &mut [Duration]) {
+            samples.sort();
+            let ms = |d: Duration| format!("{:.2} ms", d.as_secs_f64() * 1000.0);
+            println!(
+                "{label:<18} min {:>9}  median {:>9}  max {:>9}",
+                ms(samples[0]),
+                ms(samples[samples.len() / 2]),
+                ms(samples[samples.len() - 1])
+            );
+        }
+        let mut new = Vec::new();
+        let mut root = Vec::new();
+        let mut packages: Vec<(&str, Vec<Duration>)> = ["cua", "vim", "emacs", "surround"]
+            .into_iter()
+            .map(|name| (name, Vec::new()))
+            .collect();
+        for _ in 0..ROUNDS {
+            let began = Instant::now();
+            let server = Server::new().unwrap();
+            new.push(began.elapsed());
+            let began = Instant::now();
+            server.detect_workspace_root().unwrap();
+            root.push(began.elapsed());
+            for (name, samples) in &mut packages {
+                // A fresh runtime per package: a `require` is cached after
+                // the first, and the packages are not meant to stack.
+                let server = Server::new().unwrap();
+                let began = Instant::now();
+                server.load_config(&format!("require({name:?})")).unwrap();
+                samples.push(began.elapsed());
+            }
+        }
+        println!("startup, {ROUNDS} rounds, headless:");
+        summary("Server::new", &mut new);
+        for (name, samples) in &mut packages {
+            summary(&format!("require({name})"), samples);
+        }
+        summary("workspace root", &mut root);
+        println!(
+            "rss now: {}",
+            stats::rss_bytes().map_or("unknown".to_string(), |b| format!(
+                "{:.1} MiB",
+                b as f64 / 1048576.0
+            ))
+        );
+    }
 
     use super::*;
     use iota_protocol::{Style, in_process};

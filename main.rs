@@ -52,7 +52,9 @@ fn clamp_tab_width(requested: u16) -> u16 {
 }
 
 fn main() {
-    env_logger::init();
+    // The statistics clock starts before anything else (DP-25).
+    iota_server::stats::start();
+    init_logger();
 
     let args = Args::parse();
 
@@ -90,6 +92,18 @@ fn main() {
         Mode::Daemon => run_daemon(config),
         Mode::Connect => run_connect(ui, mirror, file),
     }
+    iota_server::stats::exit();
+}
+
+/// `RUST_LOG` as usual, except that `IOTA_STATS=1` alone must show the
+/// statistics: that target is raised to `info` so the lines come out
+/// without a `RUST_LOG` the user did not ask for.
+fn init_logger() {
+    let mut builder = env_logger::Builder::from_default_env();
+    if iota_server::stats::enabled() {
+        builder.filter_module(iota_server::stats::TARGET, log::LevelFilter::Info);
+    }
+    builder.init();
 }
 
 /// The default: server and client in one process over the in-process transport.
@@ -107,8 +121,12 @@ fn run_in_process(ui: Ui, file: Option<Utf8PathBuf>, config: Option<Utf8PathBuf>
         }
     });
 
+    let began = std::time::Instant::now();
     match Client::connect(client_transport, "iota") {
-        Ok(client) => run_client(client, ui, file, false),
+        Ok(client) => {
+            iota_server::stats::note("connect", began);
+            run_client(client, ui, file, false);
+        }
         Err(err) => log::error!("failed to connect: {err}"),
     }
 
@@ -154,6 +172,7 @@ fn run_connect(ui: Ui, mirror: bool, file: Option<Utf8PathBuf>) {
             return;
         }
     };
+    let began = std::time::Instant::now();
     let mut client = match Client::connect(transport, "iota") {
         Ok(client) => client,
         Err(err) => {
@@ -161,6 +180,7 @@ fn run_connect(ui: Ui, mirror: bool, file: Option<Utf8PathBuf>) {
             return;
         }
     };
+    iota_server::stats::note("connect", began);
     if mirror && let Err(err) = client.mirror() {
         log::error!("failed to mirror the shared view: {err}");
         return;
@@ -212,6 +232,7 @@ fn build_server(config_file: Option<Utf8PathBuf>) -> Option<Server> {
              sessions and journals are off"
         );
     }
+    let mark = std::time::Instant::now();
     let loaded = match &config_file {
         Some(file) => server
             .load_user_config_file(file)
@@ -233,6 +254,7 @@ fn build_server(config_file: Option<Utf8PathBuf>) -> Option<Server> {
     if !loaded && let Err(err) = server.enable_cua_bindings() {
         log::error!("failed to load cua bindings: {err}");
     }
+    let mark = iota_server::stats::phase(if loaded { "config" } else { "default package" }, mark);
     // The project root above the working directory (WS-4), with the marker
     // list the config may have changed.
     match server.detect_workspace_root() {
@@ -240,6 +262,7 @@ fn build_server(config_file: Option<Utf8PathBuf>) -> Option<Server> {
         Ok(None) => {}
         Err(err) => log::error!("workspace detection failed: {err}"),
     }
+    iota_server::stats::phase("workspace", mark);
     Some(server)
 }
 
@@ -273,9 +296,11 @@ fn run_client(mut client: Client, ui: Ui, file: Option<Utf8PathBuf>, mirror: boo
             let _ = client.tick();
         }
     } else {
+        let began = std::time::Instant::now();
         let args = file.map(|file| vec![file.to_string()]).unwrap_or_default();
         let _ = client.execute_command("session-restore", args);
         let _ = client.tick();
+        iota_server::stats::note("restore", began);
     }
 
     match ui {

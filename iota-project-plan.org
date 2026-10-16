@@ -2265,7 +2265,12 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     section, =iota --help=, =main.rs='s doc and the bug template
     brought current; four scans in =manual.rs= — links and paths,
     variables and flags, hyphenated names, the public-pointer rule)
-    landed. Next RS-10 (measurement); RS-11 continues; RS-12 last.
+    landed. Then RS-10 (measurement: =IOTA_STATS= with the phases,
+    first render and RSS; =measure_startup=; the keystroke
+    re-measurement at one and fifty cursors — p50 22 µs and 160 µs,
+    which closes G5-4's many-cursor item with the contingencies still
+    unbuilt; the budgets pinned in the design's §12) landed. RS-11
+    continues; RS-12 last.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:

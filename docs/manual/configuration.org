@@ -279,6 +279,7 @@ Nothing is recovered unasked.
 | =IOTA_STATE=    | the state directory (sessions, journals)     | =$XDG_STATE_HOME/iota=, else =~/.local/state/iota= |
 | =IOTA_SOCKET=   | the daemon's socket                          | =$XDG_RUNTIME_DIR/iota/default.sock=, else =/tmp/iota-<uid>/default.sock= |
 | =RUST_LOG=      | what is logged to standard error             | errors only                                        |
+| =IOTA_STATS=    | set to =1=: log the startup phases, the first render and memory use | off                              |
 
 | Flag                          | Does                                                                                              |
 |-------------------------------+---------------------------------------------------------------------------------------------------|
