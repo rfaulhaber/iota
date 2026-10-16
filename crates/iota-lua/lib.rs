@@ -41,6 +41,9 @@ pub mod scheduler;
 pub mod search_jobs;
 pub(crate) mod stale;
 pub mod state;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod surround;
 pub(crate) mod syntax;
 pub mod syntax_jobs;
 pub mod task;

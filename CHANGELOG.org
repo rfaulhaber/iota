@@ -26,13 +26,47 @@ the next start, files changed by other programs noticed, unsaved
 changes kept across a crash, and a preview before a multi-file edit
 lands.
 
+** Surround and the extending guide (Phase 12, RS-8)
+- =require("surround")= loads the surround package: =surround-add
+  <pair>=, =surround-change <from> <to>= and =surround-delete <pair>=
+  add, change and delete the pair around text — brackets, the three
+  quote characters, and tags, with =b= and =B= as vim's aliases and
+  =t= for the enclosing tag or, when adding, a tag asked for at the
+  prompt. Add acts on each selection or the word under each caret;
+  change and delete find the pair enclosing each caret, brackets by
+  nesting anywhere in the buffer, quotes by vim's line rule, tags by
+  name. Every cursor is edited in one batch and one undo node; a caret
+  with no enclosing pair is reported and skipped. Text objects =i<key>=
+  and =a<key>= exist for every pair, =it= and =at= included, where the
+  keybinding package has not defined the same names itself.
+  =iota.surround.register(open, close, opts)= adds your own pairs of
+  any text, =iota.surround.pairs()= lists them, and the three
+  functions behind the commands take a pair in hand. The package binds
+  nothing: the extending guide gives each keybinding package its
+  recipe — vim-surround's =ys=, =cs=, =ds= with =.= under vim,
+  =C-c s a/c/d= under emacs, =M-s a/c/d= under the default package —
+  and each recipe is loaded from the page and driven by the test
+  suite.
+- The extending guide (=docs/manual/extending.org=) is written:
+  commands, keybindings, modes, hooks, states, operators and text
+  objects, in the order an extension author meets them, with surround
+  as the worked example, and a test compiles every snippet on the
+  page.
+- Three seams for extensions, all additive: =iota.state.keymap(name)=
+  is a state's live keymap, so a binding can be added to a package's
+  state without redefining it; =iota.op.pending(ctx)= names the
+  operator pending on a view; an operator's =collect= now also
+  receives the region builder, so an operator that defers its edit
+  can gather the regions again; and =iota.vim.repeatable(ctx, replay)=
+  records a change for =.= under the vim package.
+
 ** The manual (Phase 12, RS-6, RS-7)
 - =docs/manual/= is the user manual: an index and seven pages — getting
   started, configuration, keys for the default, vim and emacs packages,
   extending, the Lua API reference — rendered where the repository is
-  read, no site generator. The getting-started and extending pages are
-  skeletons until the slices that write them land; the keys and
-  configuration pages are already complete where it matters: every
+  read, no site generator. The getting-started page is a skeleton
+  until the slice that writes it lands; the keys and configuration
+  pages are already complete where it matters: every
   keybinding of every shipped package, state by state, the bundled
   modes' keys, every setting and every hook event are tables generated
   from the editor's own registries and pinned by the test suite, so

@@ -81,7 +81,12 @@ runs locally), and the full test matrix on Linux (macOS/Windows gate
   are internal: they are never listed and the test skips them; shipped
   packages may call them, because they move with the editor; user code
   that does is unsupported. If a package needs something user code
-  should have too, give it a public name and an entry.
+  should have too, give it a public name and an entry. The surround
+  package (=runtime/surround/init.lua=) is held to the reference the
+  other way round: =the_package_calls_only_documented_api= scans it,
+  and every =iota.*= call and every method it makes must be an entry,
+  so the extending guide's worked example never leans on anything a
+  reader could not.
 - *Async work follows the two-domain model* (=ARCHITECTURE.org=,
   =DESIGN.org= §4): nothing on the keystroke path may block, background
   results cross by snapshot hand-off, cancellation is token-checked.

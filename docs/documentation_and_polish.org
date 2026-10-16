@@ -938,7 +938,7 @@ Phase 12 heading DONE; the timeline row.
 - A release tag pushed with a dirty CHANGELOG =[Unreleased]= heading:
   =release.yml= fails fast on a heading check before building.
 
-* 9. Slice plan [7/13]
+* 9. Slice plan [8/13]
 ** DONE RS-1 — the panel seam and the LSP migrations
 CLOSED: [2026-10-12 Mon]
 DP-12..DP-14: =panel.rs=, =runtime/core/panel.lua=, the merged epoch
@@ -1026,7 +1026,8 @@ the =__= rule in CONTRIBUTING. Tests: the inventory test green with
 zero missing and zero ghost entries; a deliberately unlisted function
 fails it (the mutation check, then reverted). Smoke: none (a document).
 
-** TODO RS-8 — surround and the extending guide
+** DONE RS-8 — surround and the extending guide
+CLOSED: [2026-10-15 Thu]
 DP-22, the extending half of DP-23: =runtime/surround/init.lua=, its
 preload registration, the =extending.org= tutorial written around it,
 the per-package binding recipes as tests. Tests: add/change/delete on
@@ -1113,7 +1114,10 @@ The 1.0 bar. All of:
   stable entries and zero ghosts; =require("surround")= works and the
   guide's recipes are the tested ones. /(The files and the blocks:
   RS-6, 2026-10-15. The inventory test: RS-7, 2026-10-15, green at 326
-  entries with zero missing and zero ghosts. Surround remains.)/
+  entries with zero missing and zero ghosts. Surround: RS-8,
+  2026-10-15, =require("surround")= through =package.preload=, the
+  three recipes loaded from =extending.org= by the tests that drive
+  them; the inventory now covers the package, at 335 entries.)/
 - [ ] Startup, RSS, keystroke and many-cursor numbers recorded in §12
   and within the DP-25 ceilings.
 - [ ] KNOWN-ISSUES retitled for 1.0 with DP-18's dispositions; the
@@ -1570,6 +1574,60 @@ returns, whether it yields and which error codes matter — which the
 Lua headers mostly did and the Rust registrations mostly did not.
 Noticed, not changed: =View:delete_line='s source comment still calls
 it a stand-in "until operators land".
+
+*RS-8 (2026-10-15).* =runtime/surround/init.lua= (DP-22) and
+=docs/manual/extending.org= (the extending half of DP-23), with the
+recipes as tests. The package: three commands with declared
+parameters over three functions (=iota.surround.add/change/delete=),
+a pair registry (=register=, =pairs=; the built-ins registered
+through the same public call, =b=/=B= as vim's aliases, =t= the tag
+pseudo-pair), text objects =i<key>=/=a<key>= defined only where the
+keybinding package has not defined the name (vim's =i"= keeps vim's
+line rule whichever loads first), and a one-key reader
+(=iota.surround.read=, the =surround-pair= state: exclusive, no
+timeout, returns to the state it was entered from). Finders: a pair
+whose halves read the same follows vim's quote rule (the caret's
+line, occurrences paired off, backslash escapes, the span containing
+the caret else the first after it); distinct halves nest and are
+paired with a stack over the whole buffer; tags are paired per name
+with self-closing ones skipped, and a written-out tag names which.
+Every edit goes through =iota.op.run= — one batch, one undo node,
+duplicate edits from two cursors in one pair dropped by the batch's
+overlap rule — with a delete listed before an insert at the same
+offset, which the batch's stable sort keeps. Carets rest on the first
+character inside the pair in every case (the cursor mark's bias puts
+it after text inserted at it), so =.= on the same word finds the word
+again. Failures are reported by the functions, not the commands, so a
+recipe calling them directly says the same thing. Four seams the
+design did not have: the "operator seam the vim package already
+exposes" for =.= did not exist — =set_last= was package-private — so
+=iota.vim.repeatable(ctx, replay)= names it; =iota.state.keymap(name)=
+because no public call could bind into a package's state (the
+recipes' first need); =iota.op.pending(ctx)= because =s= after =y=,
+=c= and =d= means three things; and =collect(ctx, regions,
+region_fn)= because an operator that must ask for the pair after the
+motion needs the region builder back to edit later and to replay.
+=ys= rides vim's own operator-pending completion unchanged: the
+recipe enters a =surround-add= operator whose =apply= returns nothing
+and whose =collect= reads the pair, so =ysiw=, =ys$= and the
+count-aware =ysi(= all compose, and the tag prompt is asked once (the
+replay is given the resolved pair). Surround is kept out of
+=iota.__packages=, whose last entry is the package the help index
+describes. Tests: =crates/iota-lua/surround.rs=, fifteen — add/change/
+delete on one and three cursors with one undo, the quote rule and
+escapes, nesting, a user pair of multi-character halves, tags by
+name, the missing-pair report, text-object deference, the three
+recipes loaded from the page by =#+name:= and driven by keys (vim's
+with =.= after =ysiw"=, =cs"'= and =ds'=, =<esc>= abandoning the
+read), the tag prompt through the vim recipe, every Lua block in the
+guide compiling, and =the_package_calls_only_documented_api= (every
+=iota.*= call and every =:method(= call minus Lua's string methods
+must be a reference entry). Reference entries added for the four
+seams and the six package functions (335 in all); the =iota.state.define=
+entry now names =timeout= and =count= too. Not in the recipe: =yss=
+(whole line) and vim-surround's padding-by-closer distinction, both
+vim-package decisions for later with a Changed entry if dogfooding
+wants them.
 
 *RS-11 (running).* 2026-10-15: the GUI's monospace resolution
 (=crates/iota-gui/gfx.rs= =load_font_system=) — fontconfig's

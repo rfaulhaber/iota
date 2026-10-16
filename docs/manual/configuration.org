@@ -48,7 +48,11 @@ literal.
 * Keybindings
 A binding is a node in a keymap: =iota.keymap.base["C-s"] = { run =
 "save", desc = "…" }=, with =when= for a predicate and nested tables
-for prefixes. The package pages list every shipped binding.
+for prefixes. =iota.keymap.base= holds in every state;
+=iota.state.keymap("normal")= is a package state's own map, for a key
+that belongs to that state alone. The package pages list every
+shipped binding, and [[file:extending.org][Extending iota]] walks the
+node shape with examples.
 
 * Hooks
 A hook event carries a payload table whose fields are listed below;

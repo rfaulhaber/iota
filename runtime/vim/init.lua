@@ -1088,6 +1088,14 @@ local function set_last(ctx, replay)
   if not replaying[vid] then last[vid] = { replay = replay }; insert_rec[vid] = nil end
 end
 
+-- The seam an extension records its own change through: `.` next replays
+-- `replay(ctx)`, rebuilt against the cursors of the moment, as the package's
+-- operators record themselves. A no-op during a replay, so a change that
+-- records itself unconditionally does not clobber the record it is replaying.
+function iota.vim.repeatable(ctx, replay)
+  set_last(ctx, replay)
+end
+
 -- Open an insert-session record: `prefix` is the change that led into insert
 -- (nil for a plain `i`); the text is accumulated by the insert hooks below.
 -- `mode = "replace"` marks an `R` session, so its replay types over instead

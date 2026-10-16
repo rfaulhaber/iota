@@ -2253,8 +2253,13 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     =docs/manual/lua_api.org= in full, 326 entries by module, the
     inventory test over a server-equivalent runtime and a test-time
     scan of the =UserData= impls, =DESIGN.org= §9's module list
-    corrected, the =__= rule in CONTRIBUTING) landed. Next RS-8
-    (surround and the extending guide); RS-10 is unblocked.
+    corrected, the =__= rule in CONTRIBUTING) landed. Then RS-8
+    (surround: =require("surround")=, the three commands over
+    =iota.op.run=, the pair registry and text objects, the extending
+    guide with its three recipes loaded from the page by the tests;
+    four additive seams — =iota.state.keymap=, =iota.op.pending=,
+    =collect='s region builder, =iota.vim.repeatable=) landed. Next
+    RS-9 (the guides and the root triplet); RS-10 is unblocked.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:

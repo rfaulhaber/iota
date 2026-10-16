@@ -566,7 +566,7 @@ fn diff(have: &str, want: &str) -> String {
     out
 }
 
-fn manual_dir() -> Utf8PathBuf {
+pub(crate) fn manual_dir() -> Utf8PathBuf {
     Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/manual")
 }
 
@@ -690,7 +690,8 @@ end
 
 /// A runtime with every layer the server installs, so a function a
 /// scheduler-backed layer adds is inventoried too. The LSP layer gets a
-/// transport factory nothing calls.
+/// transport factory nothing calls. The surround package is loaded as well:
+/// it is `require`d rather than installed, but its functions are API.
 fn inventory_runtime(package: Package) -> LuaRuntime {
     let factory: TransportFactory = Box::new(|_, _, _| {
         Err(std::io::Error::other(
@@ -704,6 +705,7 @@ fn inventory_runtime(package: Package) -> LuaRuntime {
     crate::journal::install(rt.lua(), Arc::clone(&scheduler)).unwrap();
     crate::syntax_jobs::install(rt.lua(), scheduler);
     crate::watch::install(rt.lua());
+    crate::keymap::install_surround(rt.lua()).unwrap();
     rt.exec(INVENTORY_PROBE).unwrap();
     rt
 }
@@ -818,7 +820,7 @@ fn userdata_methods() -> Vec<String> {
 /// The names the reference lists: the subject of every `- ~name(...)~ ::`
 /// item, so an entry is recognised by its shape and nothing else in the
 /// file may use that shape.
-fn listed_entries(document: &str) -> Vec<String> {
+pub(crate) fn listed_entries(document: &str) -> Vec<String> {
     document
         .lines()
         .filter_map(|line| {

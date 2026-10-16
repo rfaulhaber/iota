@@ -469,7 +469,8 @@ inventory test; this section governs the conventions it follows.)
   =iota.lsp=, =iota.workspace=, =iota.session=, =iota.recovery=,
   =iota.paths=, =iota.help=, =iota.introspect=; the editor-level
   functions (=iota.create_buffer=, =iota.status=, =iota.message=,
-  =iota.log=, =iota.prompt=, =iota.quit=, …) sit on =iota= itself.
+  =iota.log=, =iota.prompt=, =iota.quit=, …) sit on =iota= itself; a
+  required package adds its own module (=iota.vim=, =iota.surround=).
   Handles: =Buffer=, =View=, =Workspace=, =Mark=, =Node=,
   =ProjectSearch=. /(Corrected 2026-10-15, RS-7: the list once named
   =cursor=, =region=, =mark=, =view=, =process=, =regex=, =ui=, =log=

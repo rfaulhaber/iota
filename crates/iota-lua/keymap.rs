@@ -260,16 +260,34 @@ pub fn install_emacs(lua: &Lua) -> mlua::Result<()> {
     load_package(lua, "emacs", &[("emacs/init.lua", EMACS)])
 }
 
+/// Load the surround package (docs/documentation_and_polish.org DP-22): the
+/// commands, text objects and pair registry over whichever keybinding package
+/// is in. It binds nothing, so it is not a keybinding package: it is kept out
+/// of `iota.__packages`, whose last entry is the package the help index
+/// describes, and loaded with `iota.__loading` set so its commands report it
+/// as their source.
+pub fn install_surround(lua: &Lua) -> mlua::Result<()> {
+    let iota: Table = lua.globals().get("iota")?;
+    iota.set("__loading", "surround")?;
+    let result = lua.load(SURROUND).set_name("=surround/init.lua").exec();
+    iota.set("__loading", Value::Nil)?;
+    result
+}
+
 /// Register the compiled-in packages as `require`-able modules
 /// (`package.preload`), so a user's `init.lua` chooses paradigms with
-/// `require("vim")` (E-4, C-2). The loader runs the same source `install_vim`
-/// does; `require` runs it once and caches the result. Sibling packages (emacs,
-/// …) register here as they land.
+/// `require("vim")` (E-4, C-2) and extensions with `require("surround")`. The
+/// loader runs the same source `install_vim` does; `require` runs it once and
+/// caches the result.
 pub fn register_packages(lua: &Lua) -> mlua::Result<()> {
     let preload: Table = lua.globals().get::<Table>("package")?.get("preload")?;
     preload.set("vim", lua.create_function(|lua, ()| install_vim(lua))?)?;
     preload.set("cua", lua.create_function(|lua, ()| install_cua(lua))?)?;
     preload.set("emacs", lua.create_function(|lua, ()| install_emacs(lua))?)?;
+    preload.set(
+        "surround",
+        lua.create_function(|lua, ()| install_surround(lua))?,
+    )?;
     Ok(())
 }
 
@@ -1437,6 +1455,7 @@ const VIM: &str = include_str!("../../runtime/vim/init.lua");
 const VIM_EX: &str = include_str!("../../runtime/vim/ex.lua");
 const CUA: &str = include_str!("../../runtime/cua/init.lua");
 const EMACS: &str = include_str!("../../runtime/emacs/init.lua");
+const SURROUND: &str = include_str!("../../runtime/surround/init.lua");
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

@@ -12,6 +12,18 @@ function iota.state.define(name, def)
   iota.state.__defs[name] = def
 end
 
+-- The live keymap trie of a defined state, to bind into the way
+-- `iota.keymap.base` is bound into: an extension or a user's `init.lua` adds
+-- a key to a package's state with `iota.state.keymap("normal")["g"] = { … }`
+-- rather than redefining the state. The router walks the trie on every key,
+-- so a binding added here is live at once. nil for an unknown state.
+function iota.state.keymap(name)
+  local def = iota.state.__defs[name]
+  if def == nil then return nil end
+  if def.keymaps == nil then def.keymaps = {} end
+  return def.keymaps
+end
+
 -- The state every freshly opened view starts in (G5-1). The core baseline is
 -- "insert" (right for base/cua); a modal package calls this once, after
 -- defining its own states, to claim the default instead — e.g. vim wants

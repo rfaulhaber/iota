@@ -372,8 +372,9 @@ Multi-cursor creation idioms over the view primitives.
 * Commands: =iota.command=, =iota.async=, =iota.clipboard=
 - ~iota.command.define(name, fn, opts)~ :: Register ~fn~ as the command
   ~name~. ~opts~: ~desc~ (the one-line description help and
-  =describe-key= show) and ~params~, a list of ~{ name, type, prompt,
-  optional, default }~ parameter declarations; with ~params~ the body
+  =describe-key= show) and ~params~, a list of parameter declarations
+  ~{ "name", type, prompt, optional, default, complete, validate,
+  history }~ (the name first, the rest keyed); with ~params~ the body
   is called as ~fn(ctx, v1, …, vn)~ with the values parsed and
   prompted for, without it as ~fn(ctx)~ with the raw strings in
   ~ctx.args~. Redefining replaces the body and its metadata.
@@ -419,8 +420,15 @@ other key of a node is the next token of a longer sequence.
   base's binding), ~fallback(ctx)~ (called with the key no map bound:
   self-insert in an insert state, nothing in a modal one),
   ~on_enter(ctx)~ and ~on_exit(ctx)~ (hooks fired after the command
-  that switched state), and ~commit(ctx)~ (receives committed text such
-  as a paste in ~ctx.text~ instead of the buffer).
+  that switched state), ~commit(ctx)~ (receives committed text such as
+  a paste in ~ctx.text~ instead of the buffer), ~timeout~ (false for
+  prefixes that wait forever, a number of milliseconds to override the
+  ambiguity timeout) and ~count = "prefix"~ (leading digits are a
+  count for the binding that follows, as in vim's normal state).
+- ~iota.state.keymap(name)~ :: The live keymap trie of the state
+  ~name~, to bind into the way ~iota.keymap.base~ is bound into: a
+  binding added here is live at the next key. nil for an unknown
+  state.
 - ~iota.state.set_default(name)~ :: The state every freshly opened view
   starts in. The core default is "insert"; a modal package claims its
   own after defining it.
@@ -509,10 +517,12 @@ operator-pending pieces.
 - ~iota.operator.define(name, def)~ :: Register the operator ~name~.
   ~def~: ~apply(region, ctx)~ returning the edits for one cursor's
   region; ~after~, the state to rest in once applied (omit it to leave
-  the state alone); ~collect(ctx, regions)~, run once on the pre-edit
-  regions, where a yank reads text before a delete lands;
-  ~rest(ctx, regions)~, returning the post-edit caret per cursor when
-  the region start is the wrong place to rest; and ~desc~.
+  the state alone); ~collect(ctx, regions, region_fn)~, run once on
+  the pre-edit regions, where a yank reads text before a delete lands,
+  with the region builder ~run~ was given so an operator that defers
+  its edit can gather the regions again later; ~rest(ctx, regions)~,
+  returning the post-edit caret per cursor when the region start is
+  the wrong place to rest; and ~desc~.
 - ~iota.operator.describe(name)~ :: ~{ desc }~ or nil.
 - ~iota.op.run(ctx, op, region_fn)~ :: The core: gather every cursor's
   region with ~region_fn(buf, cursor)~ against the pre-edit text, run
@@ -521,6 +531,9 @@ operator-pending pieces.
 - ~iota.op.enter(ctx, op_name)~ :: Make ~op_name~ pending on the view
   with the current count and register, and switch to the
   "operator-pending" state.
+- ~iota.op.pending(ctx)~ :: The operator pending on the view, as
+  ~{ name, count, register }~, or nil: for a key that means something
+  different after each operator.
 - ~iota.op.cancel(ctx)~ :: Drop the pending operator and return to the
   "normal" state.
 - ~iota.op.complete(ctx, region_fn)~ :: Complete the pending operator
@@ -1034,6 +1047,10 @@ Loaded by ~require("vim")~; these exist only then.
   =$= stop.
 - ~iota.vim.mark_position(ctx, name)~ :: The offset of the named mark
   ~name~ in ~ctx~'s buffer, or nil.
+- ~iota.vim.repeatable(ctx, replay)~ :: Record ~replay(ctx)~ as the
+  change =.= repeats next, run against the cursors of the moment: the
+  seam an extension's change records itself through. A no-op while a
+  replay is running.
 - ~iota.op.paste(ctx, after)~ :: Paste the selected register (default
   ~"~) at each cursor, slot to cursor when the counts match, else the
   slots joined; linewise contents open lines below (~after~) or
@@ -1048,6 +1065,45 @@ Loaded by ~require("vim")~; these exist only then.
   record (or nil) and the remainder.
 - ~iota.vim.ex.resolve_range(ctx, range)~ :: Resolve a range record to
   0-based inclusive ~from, to~ lines.
+
+* The surround package: =iota.surround=
+Loaded by ~require("surround")~; these exist only then. The commands
+=surround-add=, =surround-change= and =surround-delete= wrap the three
+editing functions; [[file:extending.org][Extending iota]] is the
+tutorial written around the package. A pair is named by a registered
+key (either half of a bracket pair, =b= and =B= as in vim, a quote
+character), by a tag written out (=<div class="x">=, closed by
+=</div>=), by =t= (the enclosing tag when finding, a tag asked for at
+the prompt when adding), or by a resolved ~{ open, close }~ table,
+which is what the editing functions return.
+- ~iota.surround.register(open, close, opts)~ :: Register the pair
+  ~open~ … ~close~ (any text) under ~opts.keys~ (default: each half,
+  once) with ~opts.desc~ for help, and define its text objects
+  =i<key>= and =a<key>= unless a package already defines those names.
+- ~iota.surround.pairs()~ :: Every registered pair, sorted by key, as
+  ~{ key, open, close, desc }~ rows; the tag entry has ~tag = true~
+  and no halves.
+- ~iota.surround.add(ctx, pair, region_fn)~ :: Surround each cursor's
+  region — ~region_fn(buf, cursor)~, default the selection or the word
+  under a collapsed caret — with ~pair~, as one batch and undo node,
+  carets resting on the first character inside. Returns the resolved
+  pair; ~nil, err~ (~no_pair~) for a name that resolves to nothing,
+  reported in the message area as the commands report it, and nil
+  alone when the tag prompt was cancelled. May park on the tag prompt
+  [yields].
+- ~iota.surround.change(ctx, from, to)~ :: Replace the halves of the
+  pair ~from~ enclosing each caret with those of ~to~. Brackets nest
+  and are found anywhere in the buffer; same-text pairs follow vim's
+  quote rule on the caret's line; a caret on either half counts as
+  inside. A caret with no enclosing pair is reported and skipped.
+  Returns the resolved ~to~, or ~nil, err~ (~no_pair~) when a name
+  does not resolve or no caret is inside one.
+- ~iota.surround.delete(ctx, pair)~ :: Remove the halves of the pair
+  enclosing each caret. Returns true, or ~nil, err~ as ~change~.
+- ~iota.surround.read(ctx, fn, opts)~ :: Read the next key, whatever
+  it is, as a pair name and call ~fn(ctx, key)~ with the view back in
+  the state it is in now, or ~opts.resting~; =<esc>= cancels and calls
+  nothing. The one-key reader the vim recipe spells =ds"= with.
 
 * Effect plumbing (internal)
 The staged halves of the asynchronous shims above: a synchronous

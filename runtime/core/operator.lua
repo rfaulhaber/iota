@@ -83,9 +83,13 @@ end
 -- ({ apply, collect?, after? }); `region_fn(buf, cur)` yields the region for one
 -- cursor. Gathers every cursor's region against the *pre-edit* snapshot, runs
 -- `op.apply` per cursor, applies the whole batch in one undo node, and (if set)
--- runs `op.collect(ctx, regions)` once on the pre-edit regions (so yank/cut can
--- grab text before a delete applies). Used by operator-pending completion and by
--- selection (visual) verbs alike — verb→object and object→verb share it.
+-- runs `op.collect(ctx, regions, region_fn)` once on the pre-edit regions (so
+-- yank/cut can grab text before a delete applies). `region_fn` rides along for
+-- an operator that defers its edit past this call — surround's add gathers its
+-- region here, asks for the pair, and only then edits, re-gathering through
+-- the same builder so a later replay finds the region at the cursor of the
+-- moment. Used by operator-pending completion and by selection (visual) verbs
+-- alike — verb→object and object→verb share it.
 --
 -- `after` is the resting state to switch to (a package concern); it is honored
 -- only when set, so the neutral core imposes no paradigm's resting state — a
@@ -104,10 +108,21 @@ function iota.op.run(ctx, op, region_fn)
     carets[i] = region.from
     for _, e in ipairs(op.apply(region, ctx)) do edits[#edits + 1] = e end
   end
-  if op.collect then op.collect(ctx, regions) end
+  if op.collect then op.collect(ctx, regions, region_fn) end
   ctx.view:apply_operator(edits, carets)
   if op.rest then ctx.view:apply_operator({}, op.rest(ctx, regions)) end
   if op.after then ctx.view:set_state(op.after) end
+end
+
+-- The operator pending on `ctx`'s view, read-only: `{ name, count, register }`,
+-- or nil when none is. For a key that completes the pending operator in a way
+-- the operator-pending map does not know (an extension's object), or that
+-- means something different after each operator (surround's `s` after `y`,
+-- `c` and `d`).
+function iota.op.pending(ctx)
+  local p = iota.op.__pending[ctx.view:id()]
+  if not p then return nil end
+  return { name = p.name, count = p.count, register = p.register }
 end
 
 -- Complete the pending operator (set by `enter`) with `region_fn(buf, cur,

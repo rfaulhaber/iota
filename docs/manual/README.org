@@ -23,7 +23,8 @@ is written for people working on the editor itself.
   emacs package and what differs from emacs. Generated.
 - [[file:extending.org][Extending iota]] — commands, keybindings, modes,
   hooks, states, operators and text objects, written around the
-  surround extension as the worked example.
+  surround extension as the worked example; its binding recipes are
+  run by the test suite.
 - [[file:lua_api.org][The Lua API reference]] — every public function
   and method, module by module, with its stability; a test holds it to
   the runtime.
