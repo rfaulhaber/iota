@@ -1864,3 +1864,11 @@ print one render behind; =:bench= likewise. Both drain before going
 on. The =bench:= line printing on the prompt's line is every output's
 behaviour under a piped stdin (the prompt has no newline and nothing
 echoes the input) — left as is.
+
+2026-10-16, the state =cursor= field: =fire_state_hooks= pushes the
+destination's declared shape as a =CursorStyle= effect before
+=on_enter= (=state_cursor= beside =state_hook=); vim's insert hooks no
+longer call =iota.cursor_style=. Test:
+=a_states_declared_cursor_shape_is_pushed_on_entry= (operator-pending
+underline, normal block); the server's mirror test is unchanged. The
+=View:delete_line= comment is fixed in its own commit.

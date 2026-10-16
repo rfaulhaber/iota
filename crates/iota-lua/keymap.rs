@@ -915,6 +915,22 @@ impl InputRouter {
                         build_context(lua, client, transition.view, None, None, None, None, &[])?;
                     dispatcher.dispatch_function(lua, hook, Value::Table(ctx))?;
                 }
+                // The destination's declared caret shape (`cursor = "bar" |
+                // "block" | "underline"`, docs/keymap-state-mode.org §4) rides
+                // as a CursorStyle effect, so a package declares the shape on
+                // the state instead of pushing it from every hook. Queued
+                // before `on_enter`, so a hook that asks for another shape has
+                // the last word; a state with no `cursor` leaves it as it was.
+                if let Some(shape) = state_cursor(lua, &transition.to)? {
+                    crate::ui::push(
+                        lua,
+                        crate::ui::UiEffect::CursorStyle {
+                            view: transition.view,
+                            shape,
+                            blink: false,
+                        },
+                    )?;
+                }
                 if let Some(hook) = state_hook(lua, &transition.to, "on_enter")? {
                     let ctx =
                         build_context(lua, client, transition.view, None, None, None, None, &[])?;
@@ -1345,6 +1361,19 @@ fn state_hook(lua: &Lua, name: &str, hook: &str) -> mlua::Result<Option<Function
     };
     match def.get::<Value>(hook)? {
         Value::Function(hook) => Ok(Some(hook)),
+        _ => Ok(None),
+    }
+}
+
+/// A state's declared caret shape, when its definition names one.
+fn state_cursor(lua: &Lua, name: &str) -> mlua::Result<Option<String>> {
+    let iota: Table = lua.globals().get("iota")?;
+    let states: Table = iota.get::<Table>("state")?.get("__defs")?;
+    let Value::Table(def) = states.get::<Value>(name)? else {
+        return Ok(None);
+    };
+    match def.get::<Value>("cursor")? {
+        Value::String(shape) => Ok(Some(shape.to_str()?.to_owned())),
         _ => Ok(None),
     }
 }
@@ -6793,6 +6822,33 @@ pub(crate) mod tests {
             has_bar,
             "expected a CursorStyle bar effect, got {effects:?}"
         );
+    }
+
+    /// The shape is the state's declaration, not a hook's call: operator-
+    /// pending declares `underline` and has no hooks at all.
+    #[tokio::test]
+    async fn a_states_declared_cursor_shape_is_pushed_on_entry() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        let _ = ui_effects(&rt);
+        key(&mut r, &rt, &mut d, v, "d");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "operator-pending");
+        let shapes = |effects: Vec<crate::ui::UiEffect>| -> Vec<String> {
+            effects
+                .into_iter()
+                .filter_map(|e| match e {
+                    crate::ui::UiEffect::CursorStyle { view, shape, .. } if view == v => {
+                        Some(shape)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(shapes(ui_effects(&rt)), ["underline"]);
+        r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
+            .unwrap();
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+        assert_eq!(shapes(ui_effects(&rt)), ["block"]);
     }
 
     #[tokio::test]

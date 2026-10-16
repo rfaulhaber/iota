@@ -1788,11 +1788,11 @@ do
 
   -- Mode indicator via state entry/exit hooks (§4.1): vim's `-- INSERT --`,
   -- shown on entry and cleared on exit. The first user-facing use of on_enter/
-  -- on_exit; visual and visual-block carry their own below. The caret also
-  -- narrows to a bar in insert and restores to a block on exit (P4-25) — which
-  -- mode wears which shape is vim policy, not Rust's.
-  insert_def.on_enter = function(ctx) iota.status("-- INSERT --"); iota.cursor_style(ctx.view, "bar") end
-  insert_def.on_exit = function(ctx) iota.status(""); iota.cursor_style(ctx.view, "block") end
+  -- on_exit; visual and visual-block carry their own below. The caret's shape
+  -- is each state's `cursor` declaration (bar here, block in normal), which
+  -- the engine pushes on entry.
+  insert_def.on_enter = function(ctx) iota.status("-- INSERT --") end
+  insert_def.on_exit = function(ctx) iota.status("") end
 end
 
 -- ── Single-key edits (docs/keybinding_packages.org §4) ──────────────────────

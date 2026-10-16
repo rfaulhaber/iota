@@ -520,6 +520,12 @@ lands.
 - Both bumps done under the beta interoperability waiver and re-pinned
   in the golden-message corpus; neither is a Lua-surface break.
 
+** Fixed (2026-10-16 caret shapes)
+- The caret takes the shape a state declares: an underline while an
+  operator is pending or in vim's replace mode, a bar in a search or
+  on the command line, a block back in normal mode. Every state
+  declared its shape already; only vim's insert mode pushed one.
+
 ** Fixed (2026-10-16 debug client)
 - After a multi-key =:key= and after =:bench= the debug client applies
   every render the server has already pushed before printing, so the

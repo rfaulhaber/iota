@@ -86,7 +86,8 @@ are listed for completeness, outside the promise.
   through a command's declared parameters.
 - ~iota.cursor_style(view, shape, blink)~ :: Ask the clients showing
   ~view~ to draw its caret as ~shape~ ("block", "bar" or "underline");
-  ~blink~ defaults to false.
+  ~blink~ defaults to false. A state's ~cursor~ field does this on
+  entry; call it for a shape that is not a state's.
 - ~iota.serialize(value)~ :: The text of a Lua chunk that returns
   ~value~, for a state file. Raises on a function, userdata, thread,
   NaN, a table with a metatable, an unsupported key, a cycle, or
@@ -423,8 +424,11 @@ other key of a node is the next token of a longer sequence.
   that switched state), ~commit(ctx)~ (receives committed text such as
   a paste in ~ctx.text~ instead of the buffer), ~timeout~ (false for
   prefixes that wait forever, a number of milliseconds to override the
-  ambiguity timeout) and ~count = "prefix"~ (leading digits are a
-  count for the binding that follows, as in vim's normal state).
+  ambiguity timeout), ~count = "prefix"~ (leading digits are a
+  count for the binding that follows, as in vim's normal state) and
+  ~cursor~ ("bar", "block" or "underline": the caret shape clients
+  draw while a view is in the state, pushed on entry; a state without
+  one leaves the shape as it was).
 - ~iota.state.keymap(name)~ :: The live keymap trie of the state
   ~name~, to bind into the way ~iota.keymap.base~ is bound into: a
   binding added here is live at the next key. nil for an unknown

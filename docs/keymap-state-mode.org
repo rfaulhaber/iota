@@ -105,6 +105,14 @@ The *baseline* ships two states so the editor is usable: =insert= (fallback =
 self-insert; cursor = bar) and =normal= (fallback = bell/no-op; cursor = block).
 Modeless use just stays in =insert=.
 
+/(As-built 2026-10-16, RS-11: =cursor= is read by the engine — the router
+pushes the destination state's shape as a =CursorStyle= effect on every
+transition, before =on_enter=, so a hook asking for another shape has the
+last word and a state without the field leaves the shape as it was. Until
+then the field was documentation and vim pushed the insert bar from its
+own hooks; now operator-pending's underline, the search and command-line
+bars and replace's underline show as declared.)/
+
 ** 4.1 State entry/exit hooks (Slice D-9 design)
 A state definition may carry =on_enter= / =on_exit= functions (flat fields
 beside =fallback=/=commit=, matching the state-def style; the =DESIGN.org= §8.3
