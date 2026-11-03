@@ -1,0 +1,156 @@
+name: Release
+
+# A pushed `v*` tag builds the release binaries and drafts a GitHub release
+# carrying them (docs/documentation_and_polish.org DP-30). The release stays
+# a draft: publishing it is a person's decision, not the workflow's. A tag
+# with a pre-release suffix (`v1.0.0-rc1`) drafts a pre-release, which is how
+# the workflow is dry-run before the real tag.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          # Intel macOS is cross-built on the arm64 runner: Apple's toolchain
+          # targets both, and the vendored C (Lua, tree-sitter) follows
+          # `--target` through the cc crate.
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # rust-toolchain.toml pins the channel, so the toolchain rustup runs
+      # here is the file's, not the action's: add the target to that one.
+      - name: Add the target
+        shell: bash
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          name="iota-${version}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          if [ "${{ runner.os }}" = Windows ]; then
+            cp "target/${{ matrix.target }}/release/iota.exe" "dist/$name/"
+          else
+            cp "target/${{ matrix.target }}/release/iota" "dist/$name/"
+          fi
+          cp LICENSE README.org CHANGELOG.org "dist/$name/"
+          cd dist
+          if [ "${{ runner.os }}" = Windows ]; then
+            7z a -tzip "$name.zip" "$name" > /dev/null
+          else
+            tar -czf "$name.tar.gz" "$name"
+          fi
+          rm -r "$name"
+
+      # A binary built for the runner's own architecture answers for itself;
+      # the cross-built Intel macOS one is checked by its archive only.
+      - name: Smoke
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/iota"
+          "$bin" --version | grep -qx "iota ${GITHUB_REF_NAME#v}" || {
+            echo "::error::--version does not match the tag"; "$bin" --version; exit 1; }
+          "$bin" --help | grep -q 'Usage: iota'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  draft:
+    name: Draft the release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      # The body is the CHANGELOG's section for this version, converted from
+      # org. A pre-release tag of a version not yet in the file (a dry run)
+      # takes the `[Unreleased]` section instead.
+      - name: Release notes
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends pandoc > /dev/null
+          version="${GITHUB_REF_NAME#v}"
+          base="${version%%-*}"
+          section() {
+            awk -v head="* [$1]" '
+              index($0, head) == 1 { found = 1; next }
+              found && /^\* / { exit }
+              found { print }
+            ' CHANGELOG.org
+          }
+          body="$(section "$base")"
+          if [ -z "$body" ] && [ "$version" != "$base" ]; then
+            body="$(section Unreleased)"
+          fi
+          if [ -z "$body" ]; then
+            echo "::error::CHANGELOG.org has no section for $base"
+            exit 1
+          fi
+          printf '%s\n' "$body" | pandoc -f org -t gfm --wrap=none -o notes.md
+          head -40 notes.md
+
+      - name: Draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          flags=(--draft --title "iota $version" --notes-file notes.md --verify-tag)
+          if [ "$version" != "${version%%-*}" ]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}" dist/*
