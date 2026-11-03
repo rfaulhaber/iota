@@ -17,6 +17,7 @@ use mlua::{IntoLuaMulti, Lua, MetaMethod, UserData, UserDataRef, Value};
 use slotmap::Key;
 
 use crate::buffer::BufferHandle;
+use crate::io_effects::resolve_path;
 use crate::project_search::{self, ProjectSearchHandle};
 
 pub struct WorkspaceHandle {
@@ -65,10 +66,13 @@ impl UserData for WorkspaceHandle {
                 .map(|root| root.to_string()))
         });
 
+        // A root is stored resolved, the spelling `for_path` compares buffer
+        // paths in: `ROOT .. "/a"` on Windows, a relative root or a trailing
+        // separator would otherwise never contain a path.
         methods.add_method("set_root", |lua, this, root: Option<String>| {
             let mut editor = lua.app_data_mut::<Editor>().ok_or_else(editor_missing)?;
             let workspace = editor.workspace_mut(this.id).ok_or_else(workspace_gone)?;
-            workspace.set_root(root.map(Utf8PathBuf::from));
+            workspace.set_root(root.as_deref().map(resolve_path));
             Ok(())
         });
 
@@ -211,13 +215,14 @@ pub(crate) fn install_into(lua: &Lua, iota: &mlua::Table) -> mlua::Result<()> {
             Ok(editor.workspace_of(buffer.id()).map(WorkspaceHandle::new))
         })?,
     )?;
-    // The raw constructor: a rooted workspace, nothing else. `open` in Lua
-    // resolves the root and finds an existing one first.
+    // The raw constructor: a rooted workspace, nothing else, its root
+    // resolved as `set_root` resolves one. `open` in Lua also detects the
+    // project root and finds an existing workspace first.
     workspace.set(
         "create",
         lua.create_function(|lua, root: String| {
             let mut editor = lua.app_data_mut::<Editor>().ok_or_else(editor_missing)?;
-            let id = editor.create_workspace(Workspace::with_root(Utf8PathBuf::from(root)));
+            let id = editor.create_workspace(Workspace::with_root(resolve_path(&root)));
             Ok(WorkspaceHandle::new(id))
         })?,
     )?;

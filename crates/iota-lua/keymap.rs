@@ -12175,6 +12175,11 @@ pub(crate) mod tests {
             assert(placed(ROOT .. "/elsewhere.txt", WB) == WB, "a loose file joins the fallback")
             assert(placed(ROOT .. "/elsewhere.txt") == iota.workspace.current(), "or the default")
             assert(placed(nil, WA) == WA, "a pathless buffer joins the fallback")
+            -- A root is stored resolved, so a spelling with `./` and a
+            -- trailing separator still contains its files.
+            local WC = iota.workspace.create(ROOT .. "/c/./")
+            assert(WC:root() == iota.io.resolve(ROOT .. "/c"), WC:root())
+            assert(placed(ROOT .. "/c/x.txt") == WC, "a resolved root contains its files")
             -- for_path alone, and a relative path resolved against the cwd.
             assert(iota.workspace.for_path(ROOT .. "/a/b/deep/q") == WB)
             assert(iota.workspace.for_path("/nowhere") == nil)
@@ -12191,17 +12196,21 @@ pub(crate) mod tests {
         fs_err::create_dir(format!("{root}/proj/.git")).unwrap();
         fs_err::create_dir(format!("{root}/plain")).unwrap();
         rt.lua().globals().set("ROOT", root.as_str()).unwrap();
+        // Roots come back resolved: on Windows that is `\`-separated, so the
+        // expectations are resolved too rather than spelled with `/`.
+        rt.exec(r#"function J(rel) return iota.io.resolve(ROOT .. rel) end"#)
+            .unwrap();
         rt.exec(
             r#"
-            assert(iota.workspace.detect(ROOT .. "/proj/src") == ROOT .. "/proj")
-            assert(iota.workspace.detect(ROOT .. "/proj") == ROOT .. "/proj")
+            assert(iota.workspace.detect(ROOT .. "/proj/src") == J("/proj"))
+            assert(iota.workspace.detect(ROOT .. "/proj") == J("/proj"))
             assert(iota.workspace.detect(ROOT .. "/plain") == nil)
             local ws, created = iota.workspace.open(ROOT .. "/proj/src")
-            assert(created and ws:root() == ROOT .. "/proj" and ws:name() == "proj")
+            assert(created and ws:root() == J("/proj") and ws:name() == "proj")
             local again, created2 = iota.workspace.open(ROOT .. "/proj")
             assert(not created2 and again == ws, "found, not duplicated")
             local plain, created3 = iota.workspace.open(ROOT .. "/plain")
-            assert(created3 and plain:root() == ROOT .. "/plain", "no marker: the directory itself")
+            assert(created3 and plain:root() == J("/plain"), "no marker: the directory itself")
             assert(#iota.workspace.list() == 3)
             -- The marker list is a setting.
             iota.settings.set("workspace.markers", { "MARK" })
@@ -12210,7 +12219,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         fs_err::write(format!("{root}/proj/src/MARK"), "").unwrap();
-        rt.exec(r#"assert(iota.workspace.detect(ROOT .. "/proj/src") == ROOT .. "/proj/src")"#)
+        rt.exec(r#"assert(iota.workspace.detect(ROOT .. "/proj/src") == J("/proj/src"))"#)
             .unwrap();
     }
 
@@ -12223,11 +12232,12 @@ pub(crate) mod tests {
         rt.lua().globals().set("ROOT", root.as_str()).unwrap();
         rt.exec(
             r#"
+            local proj = iota.io.resolve(ROOT .. "/proj")
             iota.workspace.current():set_root(ROOT .. "/proj/src")
-            assert(iota.workspace.__startup() == ROOT .. "/proj")
-            assert(iota.workspace.current():root() == ROOT .. "/proj")
+            assert(iota.workspace.__startup() == proj)
+            assert(iota.workspace.current():root() == proj)
             -- Idempotent, and a rootless default stays rootless.
-            assert(iota.workspace.__startup() == ROOT .. "/proj")
+            assert(iota.workspace.__startup() == proj)
             iota.workspace.current():set_root(nil)
             assert(iota.workspace.__startup() == nil)
             "#,
@@ -12439,7 +12449,8 @@ pub(crate) mod tests {
             "workspace-open",
             &[&format!("{root}/proj")],
         );
-        let opened = format!("opened proj: {root}/proj (1 buffer)");
+        let proj = camino::Utf8Path::new(&root).join("proj");
+        let opened = format!("opened proj: {proj} (1 buffer)");
         let (seen, layout) = statuses_and_layout(&rt);
         assert!(seen.contains(&opened), "{seen:?}");
         // The window now shows a scratch placed in the new workspace.
@@ -12460,7 +12471,7 @@ pub(crate) mod tests {
         assert_eq!(rows.len(), 2, "{text}");
         assert!(rows[0].starts_with("  1   default (1 buffers)"), "{text}");
         assert!(rows[1].starts_with("  2 * proj (1 buffers)"), "{text}");
-        assert!(rows[1].ends_with(&format!("{root}/proj")), "{text}");
+        assert!(rows[1].ends_with(proj.as_str()), "{text}");
         // Opening the first workspace again switches without creating.
         cmd(
             &mut r,
