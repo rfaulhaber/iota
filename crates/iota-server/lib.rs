@@ -3508,7 +3508,7 @@ mod tests {
             srv.runtime
                 .eval::<String>(r#"return iota.command.describe("rs3_cfg").source"#)
                 .unwrap(),
-            format!("{cfg}/init.lua")
+            cfg.join("init.lua").as_str()
         );
     }
 
@@ -7751,10 +7751,12 @@ mod tests {
             let path = path.clone();
             move || {
                 let srv = Server::new().unwrap();
+                // A long-bracket literal: a Windows path's `\` is no escape
+                // there.
                 srv.load_config(&format!(
                     r#"
                         iota.hook.add("client-detach", function(ev)
-                          iota.fs.write("{path}", "detached " .. ev.client)
+                          iota.fs.write([==[{path}]==], "detached " .. ev.client)
                         end)
                     "#
                 ))
@@ -8249,7 +8251,7 @@ mod tests {
     fn the_journal_tick_writes_through_the_wake_path() {
         let temp = tempfile::tempdir().unwrap();
         let dir = camino::Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
-        let path = format!("{dir}/a.txt");
+        let path = dir.join("a.txt").into_string();
         fs_err::write(&path, "one\n").unwrap();
         let (client, server) = in_process();
         let (tx, log) = crossbeam_channel::unbounded::<String>();
@@ -8283,7 +8285,7 @@ mod tests {
     fn an_exit_before_the_idle_deadline_journals_the_latest_text() {
         let temp = tempfile::tempdir().unwrap();
         let dir = camino::Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
-        let path = format!("{dir}/a.txt");
+        let path = dir.join("a.txt").into_string();
         fs_err::write(&path, "one\n").unwrap();
         let (client, server) = in_process();
         let (tx, log) = crossbeam_channel::unbounded::<String>();
@@ -8317,7 +8319,7 @@ mod tests {
     fn a_saved_buffers_journal_is_gone_after_the_exit() {
         let temp = tempfile::tempdir().unwrap();
         let dir = camino::Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
-        let path = format!("{dir}/a.txt");
+        let path = dir.join("a.txt").into_string();
         fs_err::write(&path, "one\n").unwrap();
         let (client, server) = in_process();
         let (tx, log) = crossbeam_channel::unbounded::<String>();
@@ -8360,8 +8362,8 @@ mod tests {
     fn a_journal_replaced_at_the_exit_is_retired_before_the_server_returns() {
         let temp = tempfile::tempdir().unwrap();
         let dir = camino::Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
-        let path = format!("{dir}/a.txt");
-        let moved = format!("{dir}/b.txt");
+        let path = dir.join("a.txt").into_string();
+        let moved = dir.join("b.txt").into_string();
         fs_err::write(&path, "one\n").unwrap();
         let (client, server) = in_process();
         let (tx, log) = crossbeam_channel::unbounded::<String>();

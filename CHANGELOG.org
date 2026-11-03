@@ -520,6 +520,13 @@ lands.
 - Both bumps done under the beta interoperability waiver and re-pinned
   in the golden-message corpus; neither is a Lua-surface break.
 
+** Fixed (2026-11-03 CI — macOS and Windows, round 5)
+- On Windows, a workspace root written with =/= (=ROOT .. "/a/b"= in Lua, as a config builds one) now contains its files: =iota.workspace.create= and =ws:set_root= store the root resolved — absolute, normalized, native separators — the spelling buffer paths are compared in. On every platform a relative root, a =./= segment or a trailing separator no longer leaves a workspace that holds nothing.
+- A buffer pointed at an existing file it never read (=buffer:set_file_path=) no longer reports that file as changed when nothing changed it: the watcher takes a baseline when the watch begins. macOS reported such a file as modified on every rebind, because FSEvents delivers events from just before a watch starts; a rescan did the same everywhere.
+- A crash-recovery journal header with a short nanosecond field (=1.5=) or, on Windows, a trailing field is refused as malformed rather than misread.
+- The repository checks out with LF line endings on every platform (=.gitattributes=), so a Windows build embeds the runtime's Lua as written and the manual's tests read the files they generate.
+- Test-only: Windows paths cross into Lua test chunks as values or long-bracket literals, path expectations are built with =join=, and the buffer-prompt completion tests widen the panel past macOS's 60-column temp directory. The directory-replacement watcher test does not run on Windows (KNOWN-ISSUES).
+
 ** Fixed (2026-10-16 undo past a load)
 - Undo in a freshly opened file no longer empties it. The load into
   the editor's starting buffer was recorded as an edit, so the first

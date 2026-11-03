@@ -1,1 +1,6 @@
-tests/fixtures/*.tsv text eol=lf
+# Every text file is LF in the work tree on every platform. Tests compare the
+# manual's org files byte for byte and parse their source blocks by line, and
+# the runtime's Lua is compiled into the binary with `include_str!`: a CRLF
+# checkout (Git for Windows' default) would break the first and ship the
+# second.
+* text=auto eol=lf

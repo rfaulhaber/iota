@@ -8650,9 +8650,12 @@ pub(crate) mod tests {
         for file in &files {
             fs_err::write(file, "x\n").unwrap();
         }
-        let list: Vec<_> = files.iter().map(|f| format!("\"{f}\"")).collect();
-        rt.exec(&format!("FILES = {{ {} }}", list.join(", ")))
+        // Values, not source: a Windows path's `\` would be a Lua escape.
+        let list = rt
+            .lua()
+            .create_sequence_from(files.iter().map(|f| f.as_str()))
             .unwrap();
+        rt.lua().globals().set("FILES", list).unwrap();
         let saved = write_session(
             rt,
             r#"(function()
@@ -13349,6 +13352,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn completion_in_a_buffer_prompt_lists_buffers_not_commands() {
         let (rt, mut d, mut r, v) = setup();
+        // Buffer names are absolute paths here, and a macOS tempdir alone
+        // fills the default 60-column panel: the rows would clip before the
+        // file name the assertions look for.
+        rt.exec(r#"iota.settings.set("completion.max_width", 200)"#)
+            .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = format!("{}/zeta.txt", dir.path().display());
         fs_err::write(&path, "z").unwrap();
@@ -13554,6 +13562,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn emacs_c_x_b_reads_a_buffer_name_with_completion() {
         let (rt, mut d, mut r, v) = setup_emacs();
+        // Buffer names are absolute paths here, and a macOS tempdir alone
+        // fills the default 60-column panel: the rows would clip before the
+        // file name the assertions look for.
+        rt.exec(r#"iota.settings.set("completion.max_width", 200)"#)
+            .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = format!("{}/zeta.txt", dir.path().display());
         fs_err::write(&path, "z").unwrap();
