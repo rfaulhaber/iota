@@ -103,21 +103,30 @@ impl FileIdentity {
             })
         }
         #[cfg(not(unix))]
-        Some(Self { modified, len })
+        {
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(Self { modified, len })
+        }
     }
 }
 
-/// `secs.nanos` after the epoch, or `-secs.nanos` before it.
+/// `secs.nanos` after the epoch, or `-secs.nanos` before it. The nanoseconds
+/// are always nine digits ([`FileIdentity::to_header`]), so a shorter
+/// fraction is malformed rather than read as a count: `1.5` is not half a
+/// second.
 fn parse_header_time(text: &str) -> Option<SystemTime> {
     let (before, magnitude) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, text),
     };
     let (secs, nanos) = magnitude.split_once('.')?;
-    let nanos: u32 = nanos.parse().ok()?;
-    if nanos >= 1_000_000_000 {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(secs) || nanos.len() != 9 || !digits(nanos) {
         return None;
     }
+    let nanos: u32 = nanos.parse().ok()?;
     let offset = std::time::Duration::new(secs.parse().ok()?, nanos);
     if before {
         SystemTime::UNIX_EPOCH.checked_sub(offset)
@@ -1216,12 +1225,21 @@ mod tests {
             "-",
             "none",
             "1.5,3",
+            "1.5,3,1,2",
+            "+1.000000000,3,1,2",
+            "1.+00000000,3,1,2",
             "x,3,1,2",
             "1.1000000000,3,1,2",
-            "1.0,3,1,2,9",
+            "1.000000000,3,1,2,9",
         ] {
             assert_eq!(FileIdentity::from_header(field), None, "{field:?}");
         }
+        #[cfg(not(unix))]
+        assert_eq!(
+            FileIdentity::from_header("1.000000000,3,1"),
+            None,
+            "a field past the length is malformed off Unix too"
+        );
         #[cfg(unix)]
         assert_eq!(
             FileIdentity::from_header("1.000000000,3"),
