@@ -1,5 +1,5 @@
 #+TITLE: Keys: the vim package
-#+SUBTITLE: For iota 0.1.0
+#+SUBTITLE: For iota 1.0.0
 
 =require("vim")= in =init.lua= loads the vim package: the modal model
 with normal, insert, visual, replace and operator-pending states,

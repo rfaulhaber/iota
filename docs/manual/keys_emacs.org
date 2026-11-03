@@ -1,5 +1,5 @@
 #+TITLE: Keys: the emacs package
-#+SUBTITLE: For iota 0.1.0
+#+SUBTITLE: For iota 1.0.0
 
 =require("emacs")= in =init.lua= loads the emacs package: one modeless
 state whose prefix keys wait, the universal argument, the mark and

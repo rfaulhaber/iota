@@ -1,7 +1,6 @@
 #+TITLE: Contributing to iota
 
-iota is in beta and the design is still moving. What that means for
-contributions right now:
+iota is at 1.0: the wire protocol is frozen and the documented Lua API changes additively (the promise heads =CHANGELOG.org=), while most subsystems still have design work queued behind them. What that means for contributions:
 
 - *Bug reports and issues are very welcome* — especially from daily
   driving. A report that includes the =--debug= client's output or a

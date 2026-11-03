@@ -1053,14 +1053,14 @@ scroll in place; numbers and the pinned budgets in §12; fixes for
 anything over a ceiling as their own commits. Tests: =rss_bytes=
 returns =Some= on Linux; the stats path is inert when unset.
 
-** TODO RS-11 — dogfood fixes
+** DONE RS-11 — dogfood fixes
 DP-18's buffer-word predicate; the flake's =meta= and =wrapProgram=;
 the =nix build= CI job; the DP-24 text fixes not taken in RS-9;
 whatever daily driving files between now and the release, each its
 own commit with a CHANGELOG line. Open-ended by design; closes when
 RS-12 starts.
 
-** TODO RS-12 — release
+** IN-PROGRESS RS-12 — release
 DP-26..DP-30, DP-32: the version bump, the CHANGELOG fold and
 preamble, the stage words, the manual subtitles, =release.yml= and its
 dry run, the Windows smoke record, KNOWN-ISSUES retitled with DP-18's
@@ -1098,18 +1098,21 @@ path is final). RS-11 runs throughout. RS-12 last.
 The 1.0 bar. All of:
 - [ ] RS-1..RS-12 landed, each with its live smoke (§12); MXS-1/MXS-2
   per DP-31's ruling.
-- [ ] From a fresh default install: =<f1>= opens help; =help save=
+- [X] From a fresh default install: =<f1>= opens help; =help save=
   finds the command; =describe-command save= lists its keys in the
   active package; =M-x= reaches the command line (the parity rows).
-- [ ] which-key appears after emacs =C-x= and vim =C-w= at the default
+- [X] which-key appears after emacs =C-x= and vim =C-w= at the default
   delay, never when disabled; completion wins over it.
 - [ ] Hover, signature help and the code-action pick render on the
   panel; no =iota.prompt= call in =runtime/= reads anything but a
-  confirmation.
+  confirmation. /(The panel half: RS-1. The prompt half fails as
+  written since RS-8: surround's tag read, =runtime/surround/init.lua=
+  =iota.prompt("Tag: ")=, is a mid-operator read the parameter reader
+  cannot take — RS-12's notes; Ryan's ruling.)/
 - [X] A tab-indented file renders at the client tab width in the TUI
   and the GUI; typing past the right edge scrolls both clients with the
   caret visible. /(RS-4, RS-5, 2026-10-15.)/
-- [ ] No wire change: =PROTOCOL_VERSION= (2, 1) and the corpus digest
+- [X] No wire change: =PROTOCOL_VERSION= (2, 1) and the corpus digest
   untouched (=phase_12_left_the_wire_at_2_1=).
 - [ ] =docs/manual/= holds the index and seven files; every generated
   block is current; the inventory test is green with zero undocumented
@@ -1125,9 +1128,9 @@ The 1.0 bar. All of:
   10 ms, 12.5 MiB; 18–25 MiB idle with the 332 KB =lib.rs= open and
   highlighted; keystroke p50 22 µs at one cursor, 160 µs at fifty —
   every ceiling tightened in §12 from those numbers.)/
-- [ ] KNOWN-ISSUES retitled for 1.0 with DP-18's dispositions; the
+- [X] KNOWN-ISSUES retitled for 1.0 with DP-18's dispositions; the
   buffer-word source is Unicode.
-- [ ] CHANGELOG =[1.0.0]= with the promise preamble (DP-27) and a
+- [X] CHANGELOG =[1.0.0]= with the promise preamble (DP-27) and a
   Breaking audit; README, ARCHITECTURE and CONTRIBUTING at 1.0 wording
   with the platform statement (DP-28) and the GUI stance (DP-29).
   /(The triplet refreshed with the platform statement and the GUI
@@ -1900,3 +1903,15 @@ and =a_load_over_edited_text_stays_one_undo_step=; the view path (the
 Smoke lesson: tmux's =send-keys= takes a bare =;= as its own command
 separator — a literal one is =\;= — so a smoke that "typed" one typed
 nothing.
+
+*RS-12 (2026-11-03, in progress — stops before the tag).* Ryan's rulings: DP-15, DP-17 and DP-29 as written; DP-26 with one change — the CHANGELOG keeps the never-tagged =[0.1.0]= as its own section, retitled "first public alpha (2026-07-29, never tagged)", instead of folding it into =[1.0.0]=. Scope: CI green and the release dry run, no =v1.0.0= tag.
+
+CI first. The cross-platform jobs had been red since 2026-10-12 (MXS-2's push; the 20 commits after it were unpushed): 3 macOS and 25 Windows failures on the RS-11 head. Three were production bugs. (1) =iota.workspace.create= and =ws:set_root= stored their root as given while =for_path= resolves the path it compares, so on Windows a root built as =ROOT .. "/a/b"= held nothing; both now resolve (a Lua-surface break listed in the CHANGELOG). (2) A buffer rebound to an existing file it never read announced that file as changed on the first report about it — FSEvents delivers events from just before a watch starts, and a rescan looks at everything — so =note_paths= now sends =Command::Baseline= and the owner thread's at-once stat marks the disk state then as announced. (3) =FileIdentity::from_header= read =1.5= as five nanoseconds and, off Unix, ignored trailing fields. The rest were tests: CRLF checkouts on Windows runners (=.gitattributes= now =* text=auto eol=lf=, which also keeps the =include_str!= runtime LF in a Windows build), Windows paths interpolated into Lua source or joined with =/= in expectations, two identities equal off Unix, and macOS's 60-column temp directory filling the default completion panel. One Windows limitation is shipped: a deleted and remade directory is no longer watched (=ReadDirectoryChangesW= says nothing about the watched directory itself) — KNOWN-ISSUES, its test gated off Windows. Lesson: =TMPDIR= set to a long path reproduced the macOS failure on Linux, red then green, before any billed run.
+
+Then the release text: workspace version 1.0.0 with every crate on =version.workspace = true= (the flake reads =cargoToml.workspace.package.version= now, since =package.version= became a table); the eight manual subtitles; the CHANGELOG preamble stating DP-27's five promises (the stable environment variables are the four the configuration page lists, the GUI outside the promise), =[Unreleased]= → =[1.0.0] — unreleased= with one sentence of history (the date replaces "unreleased" in the tagging commit); the stage word out of README (whose status block now repeats the promise), CONTRIBUTING, ARCHITECTURE (the status section as one paragraph at 1.0) and the getting-started install list; KNOWN-ISSUES retitled with DP-18's dispositions; =lua_api.org='s stability section aligned with DP-27(2) (it allowed a listed rename in any release); =docs/protocol.org= and =version.rs= say the beta waiver ended at 1.0; =phase_12_left_the_wire_at_2_1= pins the version and the digest; =docs/gui.org= and CLAUDE.md say "experimental at 1.0". DP-27(4) needed no code: the journal header already carries a format version and refuses a newer one.
+
+=.github/workflows/release.yml= as DP-30 reads: five targets (Intel macOS cross-built on the arm64 runner, aarch64 Linux on =ubuntu-24.04-arm=), =cargo build --release --locked=, an archive per target with the binary, LICENSE, README and CHANGELOG (the runtime is compiled in), a =--version= smoke against the tag on the native builds, =SHA256SUMS=, and a draft release whose body is the CHANGELOG section converted by pandoc — a pre-release tag of a version not in the file takes =[Unreleased]=. The notes step was run locally first (the =[1.0.0]= section converts to 56 KB of markdown).
+
+DP-28's Windows smoke: no Windows machine was available to this session, so the platform statement stands as written — Windows builds and passes CI, "tested in CI, not daily-driven".
+
+Left for the tag, Ryan's: date the =[1.0.0]= heading, tag =v1.0.0=, publish the drafted release, flip the repository public (DP-30, AC-8); then items 57 and 83, the Phase 12 heading and the timeline row close, and §11's last box ticks. Open ruling: the prompt criterion above.

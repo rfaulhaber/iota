@@ -63,7 +63,7 @@
         packages = {
           ${projectName} = pkgs.rustPlatform.buildRustPackage {
             pname = projectName;
-            version = cargoToml.package.version;
+            version = cargoToml.workspace.package.version;
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
             nativeBuildInputs = [pkgs.makeWrapper];

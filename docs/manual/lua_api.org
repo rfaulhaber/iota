@@ -1,5 +1,5 @@
 #+TITLE: The Lua API reference
-#+SUBTITLE: For iota 0.1.0
+#+SUBTITLE: For iota 1.0.0
 
 The reference for every public function and method the editor's Lua
 runtime exposes, organized by module. An inventory test holds this file
@@ -42,8 +42,7 @@ a function that was renamed nor forget one that was added.
   parsed values as further arguments after ~ctx~.
 
 * Stability
-Entries are stable unless marked otherwise: a release that renames or
-removes one says so in the CHANGELOG's Breaking section. Names
+Entries are stable unless marked otherwise: within 1.x they change only additively, and a rename or removal waits for a major release and is listed in the CHANGELOG's Breaking section. Names
 beginning with two underscores are internal and are never listed here:
 shipped packages may use them, because they move with the editor; user
 code that does is unsupported. The functions under "Effect plumbing"

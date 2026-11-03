@@ -45,10 +45,11 @@ impl ProtocolVersion {
 /// surface that moves for free. From here, additive changes bump `minor`;
 /// breaking changes bump `major`, regenerate the golden pins
 /// (`iota-protocol/tests/golden.rs`), and update [`GOLDEN_CORPUS_DIGEST`].
-/// The *beta* qualifier is a compatibility-window waiver, not a stability
-/// waiver: until the first public release both clients are in-tree and
-/// update atomically with the server, so a major bump needs no
-/// interoperability period — but it still needs the deliberate act above.
+/// The *beta* qualifier was a compatibility-window waiver, not a stability
+/// waiver: before the first release both clients were in-tree and updated
+/// atomically with the server, so a major bump needed no interoperability
+/// period — only the deliberate act above. 1.0 ended the waiver: from it, a
+/// major bump also ships a migration (CHANGELOG.org, the 1.x promise).
 ///
 /// Bumped to (2, 0) 2026-08-11 (GC-P): the GU-1 [`Style`] widening —
 /// `underline` kind enum, `underline_color`, `strikethrough`. Structs encode
@@ -104,5 +105,16 @@ mod tests {
     #[test]
     fn phase_11_left_the_wire_at_2_1() {
         assert_eq!(PROTOCOL_VERSION, ProtocolVersion::new(2, 1));
+    }
+
+    /// Phase 12 — help, the panel seam, tabs and horizontal scroll, the
+    /// manual and the release — shipped with no wire change either
+    /// (docs/documentation_and_polish.org §11), so 1.0 is (2, 1) with the
+    /// corpus CS-1 pinned. A bump is the deliberate act described above,
+    /// and updates this test with it.
+    #[test]
+    fn phase_12_left_the_wire_at_2_1() {
+        assert_eq!(PROTOCOL_VERSION, ProtocolVersion::new(2, 1));
+        assert_eq!(GOLDEN_CORPUS_DIGEST, 0x0baffdf3f491c02d);
     }
 }

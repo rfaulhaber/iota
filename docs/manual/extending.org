@@ -1,5 +1,5 @@
 #+TITLE: Extending iota
-#+SUBTITLE: For iota 0.1.0
+#+SUBTITLE: For iota 1.0.0
 
 Everything the editor does is defined in Lua against the same API your
 =init.lua= uses, so extending iota is writing the same kind of code the

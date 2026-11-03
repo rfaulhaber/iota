@@ -2,17 +2,18 @@
 
 Notable changes to iota, newest first.
 
-*The stability promise this file backs:* the client/server wire
-protocol is frozen (1.0-beta, enforced by a golden-message corpus in
-CI). The Lua configuration and extension API were explicitly unstable
-until BETA, reached 2026-09-28; from here a break is a deliberate
-exception. Any release that breaks a working =init.lua= or extension
-lists the break in a *Breaking* subsection here — if it isn't listed,
-it shouldn't have broken, and that's a bug.
+*What 1.x promises.* This file backs these five; a change that breaks one is a major release, listed under *Breaking*.
 
-* [Unreleased]
-Release stage: /beta/ since 2026-09-28 — Phase 10 met the bar in
-=docs/keybinding_packages.org= §12.
+1. The client/server wire protocol is frozen. An additive change bumps its minor version and older clients keep working; a breaking change bumps the major and ships with a migration. A golden-message corpus in CI turns any accidental change into a test failure.
+2. The Lua API documented as stable in =docs/manual/lua_api.org= changes additively within 1.x. Entries marked otherwise there, its effect plumbing, and names beginning with =__= are outside the promise.
+3. The command-line flags, the environment variables (=IOTA_CONFIG=, =IOTA_STATE=, =IOTA_SOCKET=, =IOTA_STATS=) and the layouts of the config and state directories are stable. The GUI client is experimental and outside the promise, its flags included.
+4. Session and crash-recovery journal files are read forward: a 1.x iota reads any file an earlier 1.x wrote.
+5. The shipped packages — =vim=, =emacs=, =cua= and =surround= — are part of the surface: a change to a default binding is a *Changed* entry here, and a removal is *Breaking*.
+
+Any release that breaks a working =init.lua= or extension lists the break in a *Breaking* subsection — if it isn't listed, it shouldn't have broken, and that's a bug.
+
+* [1.0.0] — unreleased
+The first tagged release. The alpha (0.1.0, below) was declared 2026-07-29 and the beta 2026-09-28; neither was tagged, so this section covers everything since the alpha.
 
 Phase 8 (completion) and Phase 9 (LSP) land: a language server client
 and a completion framework, both built on the existing two-domain
@@ -809,6 +810,7 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
   once from Lua's =package.config=, so the Unix source is unchanged.
 
 ** Breaking (Lua surface)
+- =ws:root()= returns the root resolved — absolute, normalized, with the platform's separators — rather than as given to =iota.workspace.create= or =ws:set_root=, so a config comparing it with the string it passed (a relative root, a trailing separator, =/= on Windows) sees the resolved form. Compare against =iota.io.resolve(path)=.
 - =buffer:next_boundary(offset)= / =prev_boundary(offset)=, =view:move=,
   =view:delete_backward= and =view:delete_forward= step one /grapheme
   cluster/ where they stepped one Unicode scalar (=docs/text-units.org=
@@ -934,7 +936,7 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
   =iota.window.focus_direction(ctx, dir)= with the =close-others= and
   =focus-direction= commands.
 
-* [0.1.0] — unreleased (first public alpha)
+* [0.1.0] — first public alpha (2026-07-29, never tagged)
 The initial release: a usable client/server terminal editor for brave
 early adopters. Syntax highlighting, structural navigation, and search
 — no LSP or completion yet. Honest gaps ship documented in

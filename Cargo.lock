@@ -1576,7 +1576,7 @@ dependencies = [
 
 [[package]]
 name = "iota"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "camino",
  "clap",
@@ -1595,7 +1595,7 @@ dependencies = [
 
 [[package]]
 name = "iota-client"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "crossbeam-channel",
  "iota-protocol",
@@ -1604,7 +1604,7 @@ dependencies = [
 
 [[package]]
 name = "iota-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "camino",
  "fs-err",
@@ -1622,7 +1622,7 @@ dependencies = [
 
 [[package]]
 name = "iota-debug-client"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "iota-client",
  "iota-protocol",
@@ -1630,7 +1630,7 @@ dependencies = [
 
 [[package]]
 name = "iota-gui"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -1651,7 +1651,7 @@ dependencies = [
 
 [[package]]
 name = "iota-lsp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "camino",
  "crossbeam-channel",
@@ -1665,7 +1665,7 @@ dependencies = [
 
 [[package]]
 name = "iota-lua"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "camino",
  "crossbeam-channel",
@@ -1689,7 +1689,7 @@ dependencies = [
 
 [[package]]
 name = "iota-protocol"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "crossbeam-channel",
  "fs-err",
@@ -1704,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "iota-server"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "camino",
  "crossbeam-channel",
@@ -1725,7 +1725,7 @@ dependencies = [
 
 [[package]]
 name = "iota-treesitter"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "iota-core",
  "thiserror 2.0.21",
@@ -1739,7 +1739,7 @@ dependencies = [
 
 [[package]]
 name = "iota-tui"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "crossterm",
  "iota-client",

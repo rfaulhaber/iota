@@ -14,6 +14,8 @@ here is a sketch to be corrected by the GC slices when they run.
 
 ~70% quality per the standing timebox discipline; slice as-builts
 correct it.
+
+*At 1.0 (=docs/documentation_and_polish.org= DP-29):* the GUI ships in the release binary as *experimental* — present, exercised by its smoke recipes, outside the 1.x promise. Its flags may change, it draws no panels (completion, hover, signature help, which-key and the picks are terminal-only), and it is not in README's feature table. Completing it, starting with the panel, remains post-1.0 work.
 #+end_quote
 
 * 1. Scope and stance

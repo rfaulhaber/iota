@@ -1,5 +1,5 @@
 #+TITLE: Getting started
-#+SUBTITLE: For iota 0.1.0
+#+SUBTITLE: For iota 1.0.0
 
 iota is a text editor with a Rust core and a Lua runtime: the editing
 commands, keybindings and modes you use are Lua, and your configuration
@@ -13,8 +13,7 @@ and the experimental GUI client in one. Three ways to get it:
 - *A release archive.* Each tagged release attaches an archive per
   platform — Linux x86_64 and aarch64, macOS x86_64 and Apple silicon,
   Windows x86_64 — with a =SHA256SUMS= file beside them. Unpack it and
-  put =iota= on your =PATH=. The first tagged release is 1.0; before
-  it, build from source.
+  put =iota= on your =PATH=.
 - *Cargo.* Stable Rust is the only requirement; the tree-sitter
   grammars are compiled in.
   #+begin_example

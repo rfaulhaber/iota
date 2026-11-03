@@ -104,7 +104,9 @@ unavailable, which constrains any future crates.io publication (AC-5).
 
 ## Non-Goals (Aspirational / Post-1.0)
 
-- GUI client (validates client/server but not needed for early adopters)
+- GUI client (validates client/server but not needed for early adopters).
+  It ships in the 1.0 binary as *experimental* (DP-29): present, smoke-tested,
+  outside the 1.x promise; finishing it is post-1.0.
 - Collaborative editing / CRDTs
 - AI/LLM integration
 - Package management system

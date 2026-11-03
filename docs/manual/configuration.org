@@ -1,5 +1,5 @@
 #+TITLE: Configuration
-#+SUBTITLE: For iota 0.1.0
+#+SUBTITLE: For iota 1.0.0
 
 iota is configured in Lua: an =init.lua= that runs at startup with the
 whole editor API available. There is no separate configuration format.

@@ -1,5 +1,5 @@
 #+TITLE: The iota manual
-#+SUBTITLE: For iota 0.1.0
+#+SUBTITLE: For iota 1.0.0
 
 The user-facing documentation for iota: what to read to install it,
 configure it, learn its keys, and extend it. Everything else in the

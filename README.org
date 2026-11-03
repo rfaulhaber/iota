@@ -11,13 +11,9 @@ client/server from the ground up; the terminal UI is the first client
 of a frozen protocol.
 
 #+begin_quote
-*Status: beta.* Daily-drivable: editing, syntax highlighting,
-structural navigation, search and replace, splits, LSP and completion,
-the vim, emacs and default keymaps, explainable keys and help,
-macros, a buffer switcher and jump list, workspaces and sessions,
-crash recovery, a user manual. The gaps we ship knowingly are in
-[[file:KNOWN-ISSUES.org][=KNOWN-ISSUES.org=]]; everything that breaks a
-config is recorded in [[file:CHANGELOG.org][=CHANGELOG.org=]].
+*1.0.* Editing, syntax highlighting, structural navigation, search and replace, splits, LSP and completion, the vim, emacs and default keymaps, explainable keys and help, macros, a buffer switcher and jump list, workspaces and sessions, crash recovery, a user manual. The gaps we ship knowingly are in [[file:KNOWN-ISSUES.org][=KNOWN-ISSUES.org=]].
+
+What 1.x promises: the wire protocol stays frozen; the Lua API documented as stable in the manual changes only additively; the command-line flags, the environment variables and the config and state directory layouts stay put; a 1.x iota reads any 1.x session or journal file; and the shipped packages' default bindings change only with a [[file:CHANGELOG.org][=CHANGELOG.org=]] entry. The full statement heads the changelog.
 #+end_quote
 
 * What's different
@@ -85,7 +81,7 @@ passes the full test suite in CI, tested there and not daily-driven.
 
 - *Release archives* for Linux (x86_64, aarch64), macOS (x86_64, Apple
   silicon) and Windows (x86_64) are attached to each tagged release,
-  with a =SHA256SUMS=. The first tagged release is 1.0.
+  with a =SHA256SUMS=.
 - *Cargo*, with stable Rust — the grammars are compiled in:
   #+begin_example
   cargo install --git https://github.com/rfaulhaber/iota iota

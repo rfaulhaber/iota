@@ -2271,6 +2271,7 @@ error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
     which closes G5-4's many-cursor item with the contingencies still
     unbuilt; the budgets pinned in the design's §12) landed. RS-11
     continues; RS-12 last.
+    Progress 2026-11-03: RS-11 closed; RS-12 opened and stops before the tag (Ryan's scope). Rulings: DP-15, DP-17, DP-29 as written; DP-26 keeps =[0.1.0]= as its own CHANGELOG section. CI round 5 turned macOS and Windows green (three production fixes — resolved workspace roots, the watcher's baseline for a rebound buffer, a strict journal identity parse — plus LF checkouts and portable test paths); the version is 1.0.0, the release text is at 1.0 and =release.yml= exists. Left: the =v1.0.0= tag and what follows it (the design's §12), and a ruling on surround's =Tag:= prompt against §11's prompt criterion.
 
 * DONE Phase 0: Pre-Code Design Closure
 :PROPERTIES:

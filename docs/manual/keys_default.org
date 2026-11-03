@@ -1,5 +1,5 @@
 #+TITLE: Keys: the default package
-#+SUBTITLE: For iota 0.1.0
+#+SUBTITLE: For iota 1.0.0
 
 The default package (=cua=) is modeless, in the style of nano, VS Code
 and most desktop editors: typing inserts, arrows move, shifted arrows

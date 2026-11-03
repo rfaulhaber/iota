@@ -30,9 +30,7 @@ re-pinned in the corpus:
   addition is additive; the server suppresses panel messages on a
   connection that negotiated (2, 0).
 
-Phase 11 moved nothing — =phase_11_left_the_wire_at_2_1= in
-=version.rs= pins the version and the corpus digest at its closing
-commit — and Phase 12 adds the same pin at its own.
+Phases 11 and 12 moved nothing — =phase_11_left_the_wire_at_2_1= and =phase_12_left_the_wire_at_2_1= in =version.rs= pin the version and the corpus digest at their closing commits — so 1.0 ships the wire at (2, 1).
 
 - *Additive changes bump minor.* Same-major connections negotiate down to
   the lower minor (P4-20): the server's =HelloResult= answers
@@ -43,11 +41,7 @@ commit — and Phase 12 adds the same pin at its own.
   literals (FNV-1a 64, currently 37 pins), so an accidental wire-format
   change fails two tests and cannot be "fixed" without deliberately
   touching the file that states this policy.
-- *Beta waiver:* until the first public release, a breaking change needs
-  the major bump and the pin/digest regeneration but no compatibility
-  window — both clients are in-tree and update atomically. 1.0-final (at
-  publication) removes the waiver; from then on a major bump needs a real
-  migration story.
+- *Beta waiver (ended at 1.0):* before the first release, a breaking change needed the major bump and the pin/digest regeneration but no compatibility window — both clients were in-tree and updated atomically. 1.0 removed the waiver: a major bump now needs a real migration story (the CHANGELOG's 1.x promise).
 - A =Hello= with a mismatched major is rejected with
   =ProtocolError::IncompatibleVersion { server, client }= — pinned in the
   corpus and tested end-to-end.
