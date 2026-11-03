@@ -129,3 +129,7 @@ carry: a client→server =Viewport= message carrying the horizontal
 window and a windowed line message, two additive arms at a (2, 2)
 bump, gated on a dogfood complaint about a line over 100 KB
 (=docs/documentation_and_polish.org= DP-16).
+
+* TODO On Windows, a directory deleted and made again is no longer watched
+
+The file watcher watches each open file's directory and learns that the directory itself went away — removed, or renamed aside — from an event naming it (=crates/iota-lua/watch.rs=, =lose=; =docs/workspaces_sessions.org= WS-16, §5). inotify and FSEvents send one; Windows' =ReadDirectoryChangesW= reports only changes inside the watched directory. A directory replaced under an open file there (a branch switch that removes and restores it, a build step that regenerates it) keeps the dead watch, and later changes to the file are not announced until it is reopened. A save still checks the file's identity first (plan item 79, F1-3), so nothing is overwritten silently. The fix is a watch on each route's parent on Windows; the test that pins the behaviour runs on Linux and macOS (=a_directory_replaced_within_the_debounce_is_watched_afresh=).

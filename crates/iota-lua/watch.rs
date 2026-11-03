@@ -79,6 +79,10 @@ enum Command {
     Unwatch(Utf8PathBuf),
     /// Look at this file again after the debounce.
     Recheck(Utf8PathBuf),
+    /// Look at this file now and report it as a baseline: a buffer that
+    /// believes nothing about its file started watching it, and whatever is
+    /// there at that moment is not news.
+    Baseline(Utf8PathBuf),
 }
 
 /// Owner thread to main thread: what the stat found at `path`, `None` for no
@@ -86,6 +90,8 @@ enum Command {
 struct Observed {
     path: Utf8PathBuf,
     identity: Option<FileIdentity>,
+    /// Answers a [`Command::Baseline`] rather than an event or a re-check.
+    baseline: bool,
 }
 
 /// What the main thread knows about one open, pathed buffer.
@@ -211,8 +217,10 @@ fn split(path: &Utf8Path) -> Option<(&Utf8Path, &str)> {
 /// The watch is taken a segment after the load recorded the file's identity,
 /// so a change landing in between raises no event. A buffer that recorded an
 /// identity therefore gets one look at its file once the watch is in place.
-/// One that recorded none (rebound to a path, never read from it) does not:
-/// any file there would read as a change the moment it was watched.
+/// One that recorded none (rebound to a path, never read from it) gets a
+/// baseline instead: any file there would read as a change the moment it
+/// was looked at, and a look can come without a change — FSEvents delivers
+/// events from just before a watch began, and a rescan looks at everything.
 pub fn note_paths(lua: &Lua) {
     let Some(mut state) = lua.app_data_mut::<WatchState>() else {
         return;
@@ -259,6 +267,8 @@ pub fn note_paths(lua: &Lua) {
         state.acquire(&resolved);
         if buffer.disk_identity().is_some() {
             state.send(Command::Recheck(resolved.clone()));
+        } else if split(&resolved).is_some() {
+            state.send(Command::Baseline(resolved.clone()));
         }
         state.tracked.insert(
             id,
@@ -297,18 +307,42 @@ fn judge_reports(lua: &Lua) -> Vec<Drift> {
         return Vec::new();
     };
     // Later reports for a path supersede earlier ones.
-    let observed: HashMap<Utf8PathBuf, Option<FileIdentity>> = state
-        .results
-        .try_iter()
-        .map(|report| (report.path, report.identity))
-        .collect();
-    if observed.is_empty() {
+    let mut observed: HashMap<Utf8PathBuf, Option<FileIdentity>> = HashMap::new();
+    let mut baselines = Vec::new();
+    for report in state.results.try_iter() {
+        if report.baseline {
+            baselines.push(report);
+        } else {
+            observed.insert(report.path, report.identity);
+        }
+    }
+    if observed.is_empty() && baselines.is_empty() {
         return Vec::new();
     }
     let Some(mut editor) = lua.app_data_mut::<Editor>() else {
         return Vec::new();
     };
     let state = &mut *state;
+
+    // A baseline answers a watch taken before any report about the file
+    // could follow it, so it is applied first: the disk state it saw counts
+    // as announced. A buffer that has read or written the file since has a
+    // belief of its own and ignores it.
+    for report in baselines {
+        let Some(identity) = report.identity else {
+            continue;
+        };
+        for (&id, tracked) in state.tracked.iter_mut() {
+            if tracked.resolved == report.path
+                && tracked.notified.is_none()
+                && editor
+                    .buffer(id)
+                    .is_some_and(|buffer| buffer.disk_identity().is_none())
+            {
+                tracked.notified = Some((None, Some(identity)));
+            }
+        }
+    }
 
     let mut announced = Vec::new();
     let mut rearm = HashSet::new();
@@ -643,7 +677,13 @@ fn owner_thread(
         };
         select! {
             recv(commands) -> command => match command {
-                Ok(command) => owner.command(command),
+                Ok(command) => {
+                    if let Some(report) = owner.command(command) {
+                        let _ = results.send(report);
+                        let ring = waker.lock().clone();
+                        ring();
+                    }
+                }
                 // The Lua state is gone; dropping `owner` drops the watcher.
                 Err(_) => return,
             },
@@ -668,7 +708,8 @@ fn owner_thread(
 }
 
 impl Owner {
-    fn command(&mut self, command: Command) {
+    /// Apply `command`; a baseline is answered at once.
+    fn command(&mut self, command: Command) -> Option<Observed> {
         match command {
             Command::Watch(file) => {
                 let entry = self.table.files.entry(file.clone()).or_default();
@@ -683,7 +724,18 @@ impl Owner {
                     self.queue(file);
                 }
             }
+            Command::Baseline(file) => {
+                if self.table.files.contains_key(&file) {
+                    let identity = look(&file)?;
+                    return Some(Observed {
+                        path: file,
+                        identity,
+                        baseline: true,
+                    });
+                }
+            }
         }
+        None
     }
 
     /// Release a reference on `file`. The last one forgets the file and
@@ -875,15 +927,12 @@ impl Owner {
             .into_iter()
             .filter_map(|path| {
                 self.rekey(&path);
-                let identity = match fs_err::metadata(&path) {
-                    Ok(metadata) => Some(FileIdentity::from_metadata(&metadata)),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(err) => {
-                        log::debug!("cannot stat {path}: {err}");
-                        return None;
-                    }
-                };
-                Some(Observed { path, identity })
+                let identity = look(&path)?;
+                Some(Observed {
+                    path,
+                    identity,
+                    baseline: false,
+                })
             })
             .collect()
     }
@@ -909,6 +958,20 @@ impl Owner {
             if !self.table.retry.contains(&file) {
                 self.queue(file);
             }
+        }
+    }
+}
+
+/// Stat `path`, following symlinks as the load path does so the identity
+/// compares equal to the one a buffer records: `Some(None)` for no file,
+/// `None` when the stat failed otherwise and there is nothing to report.
+fn look(path: &Utf8Path) -> Option<Option<FileIdentity>> {
+    match fs_err::metadata(path) {
+        Ok(metadata) => Some(Some(FileIdentity::from_metadata(&metadata))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(err) => {
+            log::debug!("cannot stat {path}: {err}");
+            None
         }
     }
 }
@@ -940,7 +1003,9 @@ mod tests {
             owner_thread;
     }
 
-    /// Two distinct identities: two files have different inodes.
+    /// Two distinct identities on every platform: the files differ in
+    /// length, since off Unix there is no inode and two writes inside one
+    /// timestamp tick share an mtime.
     fn identities() -> (FileIdentity, FileIdentity) {
         let dir = tempfile::tempdir().unwrap();
         let identity = |name: &str| {
@@ -948,7 +1013,7 @@ mod tests {
             fs_err::write(&path, name).unwrap();
             FileIdentity::from_metadata(&fs_err::metadata(&path).unwrap())
         };
-        (identity("a"), identity("b"))
+        (identity("a"), identity("bb"))
     }
 
     fn evidence() -> Evidence {
@@ -1440,6 +1505,27 @@ mod tests {
         assert!(f.seen().is_empty(), "{:?}", f.seen());
     }
 
+    /// The rebound buffer's baseline holds when the file is looked at with
+    /// no change behind the look — a rescan, or FSEvents reporting a write
+    /// from just before the watch began — and a real change still reads as
+    /// one.
+    #[tokio::test]
+    async fn a_look_at_a_rebound_buffers_unchanged_file_is_not_news() {
+        let f = fixture();
+        let path = f.write("a.txt", "on disk\n");
+        f.rt.lua().globals().set("PATH", path.as_str()).unwrap();
+        f.rt.exec("BUF = iota.create_buffer('scratch'); BUF:set_file_path(PATH)")
+            .unwrap();
+        note_paths(f.rt.lua());
+        f.watched(&path).await;
+        f.grace().await;
+        assert!(f.seen().is_empty(), "{:?}", f.seen());
+
+        fs_err::write(&path, "changed since the rebind\n").unwrap();
+        f.until("the hook", |f| !f.seen().is_empty()).await;
+        assert_eq!(f.seen(), vec![format!("modified {path}")]);
+    }
+
     /// Twice: a watch on the file itself would follow the inode the first
     /// replacement retired, and miss the second.
     #[tokio::test]
@@ -1616,6 +1702,11 @@ mod tests {
     /// by the time its files are looked at, so its route goes at the event:
     /// otherwise the look would keep the old watch, dead (removed) or
     /// following the old directory (moved aside).
+    ///
+    /// Not on Windows: `ReadDirectoryChangesW` reports changes inside the
+    /// watched directory and nothing about the directory itself, so no event
+    /// names the route and the dead watch stays (KNOWN-ISSUES.org).
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn a_directory_replaced_within_the_debounce_is_watched_afresh() {
         let mut f = fixture();
