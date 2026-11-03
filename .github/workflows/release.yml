@@ -77,14 +77,17 @@ jobs:
           rm -r "$name"
 
       # A binary built for the runner's own architecture answers for itself;
-      # the cross-built Intel macOS one is checked by its archive only.
+      # the cross-built Intel macOS one is checked by its archive only. The
+      # crate version is the tag's without a pre-release suffix: a dry-run
+      # `v1.0.0-rc1` builds 1.0.0.
       - name: Smoke
         if: matrix.target != 'x86_64-apple-darwin'
         shell: bash
         run: |
           set -euo pipefail
           bin="target/${{ matrix.target }}/release/iota"
-          "$bin" --version | grep -qx "iota ${GITHUB_REF_NAME#v}" || {
+          version="${GITHUB_REF_NAME#v}"
+          "$bin" --version | grep -qx "iota ${version%%-*}" || {
             echo "::error::--version does not match the tag"; "$bin" --version; exit 1; }
           "$bin" --help | grep -q 'Usage: iota'
 
