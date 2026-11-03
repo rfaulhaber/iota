@@ -1138,8 +1138,9 @@ The 1.0 bar. All of:
   status block of each until the release slice, which is also when
   the manual's install sections stop saying the first tag is still to
   come.)/
-- [ ] =release.yml= produced binaries for the five targets in a dry
-  run; the =nix build= job is green.
+- [X] =release.yml= produced binaries for the five targets in a dry
+  run; the =nix build= job is green. /(RS-12, 2026-11-03: =v1.0.0-rc2=,
+  deleted after.)/
 - [ ] Workspace version 1.0.0; =v1.0.0= tagged; items 57 and 83
   ticked; CI green on Linux, macOS and Windows on the closing push.
 
@@ -1911,6 +1912,8 @@ CI first. The cross-platform jobs had been red since 2026-10-12 (MXS-2's push; t
 Then the release text: workspace version 1.0.0 with every crate on =version.workspace = true= (the flake reads =cargoToml.workspace.package.version= now, since =package.version= became a table); the eight manual subtitles; the CHANGELOG preamble stating DP-27's five promises (the stable environment variables are the four the configuration page lists, the GUI outside the promise), =[Unreleased]= → =[1.0.0] — unreleased= with one sentence of history (the date replaces "unreleased" in the tagging commit); the stage word out of README (whose status block now repeats the promise), CONTRIBUTING, ARCHITECTURE (the status section as one paragraph at 1.0) and the getting-started install list; KNOWN-ISSUES retitled with DP-18's dispositions; =lua_api.org='s stability section aligned with DP-27(2) (it allowed a listed rename in any release); =docs/protocol.org= and =version.rs= say the beta waiver ended at 1.0; =phase_12_left_the_wire_at_2_1= pins the version and the digest; =docs/gui.org= and CLAUDE.md say "experimental at 1.0". DP-27(4) needed no code: the journal header already carries a format version and refuses a newer one.
 
 =.github/workflows/release.yml= as DP-30 reads: five targets (Intel macOS cross-built on the arm64 runner, aarch64 Linux on =ubuntu-24.04-arm=), =cargo build --release --locked=, an archive per target with the binary, LICENSE, README and CHANGELOG (the runtime is compiled in), a =--version= smoke against the tag on the native builds, =SHA256SUMS=, and a draft release whose body is the CHANGELOG section converted by pandoc — a pre-release tag of a version not in the file takes =[Unreleased]=. The notes step was run locally first (the =[1.0.0]= section converts to 56 KB of markdown).
+
+The dry run, from a =v1.0.0-rc1= tag on the closing commit: all five targets built and four failed their smoke — =--version= prints the crate's =1.0.0= and the check compared it with =1.0.0-rc1=. The smoke now compares the tag's version without its pre-release suffix (a real tag still has to match exactly), and =v1.0.0-rc2= ran clean: five archives (Linux 12 MB, macOS 8 MB, Windows 8 MB zip), =SHA256SUMS=, and a draft pre-release whose body is the =[1.0.0]= section. The slice's smoke ran against both distribution paths — the flake's =nix build= result and the downloaded Linux x86_64 archive (checksum verified; it links only libc, libm, libgcc_s and the loader, so it ran under nixpkgs' glibc loader on NixOS) — each opening a file, showing the =<f1>= index (=iota 1.0.0= on its first line) and quitting cleanly under tmux. The rc tags and the draft were deleted; =git tag= is empty again.
 
 DP-28's Windows smoke: no Windows machine was available to this session, so the platform statement stands as written — Windows builds and passes CI, "tested in CI, not daily-driven".
 
