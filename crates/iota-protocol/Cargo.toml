@@ -15,7 +15,6 @@ serde.workspace = true
 rmp-serde.workspace = true
 crossbeam-channel.workspace = true
 interprocess.workspace = true
-parking_lot.workspace = true
 fs-err.workspace = true
 thiserror.workspace = true
 

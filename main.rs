@@ -23,6 +23,7 @@
 //! server owns config, so `connect` has nothing to load).
 
 use std::io;
+use std::process::ExitCode;
 use std::thread;
 
 use camino::Utf8PathBuf;
@@ -52,7 +53,7 @@ fn clamp_tab_width(requested: u16) -> u16 {
     clamped
 }
 
-fn main() {
+fn main() -> ExitCode {
     // The statistics clock starts before anything else (DP-25).
     iota_server::stats::start();
     init_logger();
@@ -90,12 +91,19 @@ fn main() {
         Ui::Tui(iota_tui::Options { tab_width })
     };
 
-    match mode {
+    // Every failure has been logged where it happened; the exit status is what
+    // a script or a service manager sees.
+    let ok = match mode {
         Mode::InProcess => run_in_process(ui, file, config),
         Mode::Daemon => run_daemon(config),
         Mode::Connect => run_connect(ui, mirror, file),
-    }
+    };
     iota_server::stats::exit();
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 /// `RUST_LOG` as usual, except that `IOTA_STATS=1` alone must show the
@@ -112,67 +120,79 @@ fn init_logger() {
 /// The default: server and client in one process over the in-process transport.
 /// The client (and for the GUI, its windowing event loop) stays on the main
 /// thread — a platform requirement winit enforces — so the server takes the
-/// spawned thread.
-fn run_in_process(ui: Ui, file: Option<Utf8PathBuf>, config: Option<Utf8PathBuf>) {
+/// spawned thread. Returns whether the session ran and ended cleanly, as the
+/// other two modes do.
+fn run_in_process(ui: Ui, file: Option<Utf8PathBuf>, config: Option<Utf8PathBuf>) -> bool {
     let (client_transport, server_transport) = in_process();
 
     let server = thread::spawn(move || {
-        if let Some(server) = build_server(config)
-            && let Err(err) = server.run(server_transport)
-        {
-            log::error!("server stopped: {err}");
+        let Some(server) = build_server(config) else {
+            return false;
+        };
+        match server.run(server_transport) {
+            Ok(()) => true,
+            Err(err) => {
+                log::error!("server stopped: {err}");
+                false
+            }
         }
     });
 
     let began = std::time::Instant::now();
-    match Client::connect(client_transport, "iota") {
+    let client_ok = match Client::connect(client_transport, "iota") {
         Ok(client) => {
             iota_server::stats::note("connect", began);
-            run_client(client, ui, file, false);
+            run_client(client, ui, file, false)
         }
-        Err(err) => log::error!("failed to connect: {err}"),
-    }
+        Err(err) => {
+            log::error!("failed to connect: {err}");
+            false
+        }
+    };
 
-    let _ = server.join();
+    // A server thread that panicked joins as an error.
+    server.join().unwrap_or(false) && client_ok
 }
 
 /// `--daemon`: bind the socket and serve a single connection (F-1). The listener
 /// removes its socket file on drop, so a clean exit leaves no stale path.
-fn run_daemon(config: Option<Utf8PathBuf>) {
+fn run_daemon(config: Option<Utf8PathBuf>) -> bool {
     let socket = socket_path();
     // `listen` secures the containing directory (per-user, 0o700, owner-verified).
     let listener = match iota_protocol::listen(&socket) {
         Ok(listener) => listener,
         Err(err) => {
             log::error!("could not bind {socket}: {err}");
-            return;
+            return false;
         }
     };
     let Some(server) = build_server(config) else {
-        return;
+        return false;
     };
     log::info!("iota daemon listening on {socket}");
     // Serve every client until an explicit shutdown (P4-15): a persistent
     // daemon idles on `recv` rather than exiting when the session set empties.
-    if let Err(err) = server.serve_socket(listener) {
+    let served = server.serve_socket(listener);
+    if let Err(err) = &served {
         log::error!("server stopped: {err}");
     }
     // The accept thread owns the `SocketListener` and is blocked in `accept()`
     // when shutdown arrives, so its Drop (which normally removes the socket
     // file) never runs; remove it here instead (P4-15).
     let _ = fs_err::remove_file(&socket);
+    served.is_ok()
 }
 
 /// `--connect`: run the client half against a daemon over the socket. With
 /// `--mirror`, attach to the session's shared primary view (F-3) instead of
 /// opening an independent one.
-fn run_connect(ui: Ui, mirror: bool, file: Option<Utf8PathBuf>) {
+fn run_connect(ui: Ui, mirror: bool, file: Option<Utf8PathBuf>) -> bool {
     let socket = socket_path();
     let transport = match iota_protocol::connect(&socket) {
         Ok(transport) => transport,
         Err(err) => {
             log::error!("could not connect to iota daemon at {socket}: {err}");
-            return;
+            return false;
         }
     };
     let began = std::time::Instant::now();
@@ -180,15 +200,15 @@ fn run_connect(ui: Ui, mirror: bool, file: Option<Utf8PathBuf>) {
         Ok(client) => client,
         Err(err) => {
             log::error!("handshake failed: {err}");
-            return;
+            return false;
         }
     };
     iota_server::stats::note("connect", began);
     if mirror && let Err(err) = client.mirror() {
         log::error!("failed to mirror the shared view: {err}");
-        return;
+        return false;
     }
-    run_client(client, ui, file, mirror);
+    run_client(client, ui, file, mirror)
 }
 
 /// Build the server and apply the config policy (E-4): load the config file
@@ -284,8 +304,8 @@ fn report_config_failure(server: &Server, err: &iota_server::ServerError) {
 
 /// Restore the workspace's session and open the requested file, then run the
 /// chosen client to completion. A `mirror` client attaches to another client's
-/// view, so it restores nothing.
-fn run_client(mut client: Client, ui: Ui, file: Option<Utf8PathBuf>, mirror: bool) {
+/// view, so it restores nothing. Returns whether the client ended cleanly.
+fn run_client(mut client: Client, ui: Ui, file: Option<Utf8PathBuf>, mirror: bool) -> bool {
     // Do this before the first paint (one render per input, so tick to fold the
     // load into the cache). A load error surfaces in the message area; the
     // editor still opens on an empty buffer. One command restores and opens the
@@ -306,25 +326,23 @@ fn run_client(mut client: Client, ui: Ui, file: Option<Utf8PathBuf>, mirror: boo
         iota_server::stats::note("restore", began);
     }
 
-    match ui {
-        Ui::Debug => {
-            let stdin = io::stdin();
-            let stdout = io::stdout();
-            if let Err(err) = iota_debug_client::run(&mut client, stdin.lock(), stdout.lock()) {
-                log::error!("client i/o error: {err}");
+    let ended =
+        match ui {
+            Ui::Debug => {
+                let stdin = io::stdin();
+                let stdout = io::stdout();
+                iota_debug_client::run(&mut client, stdin.lock(), stdout.lock())
+                    .map_err(|err| format!("client i/o error: {err}"))
             }
-        }
-        Ui::Tui(options) => {
-            if let Err(err) = iota_tui::run(&mut client, options) {
-                log::error!("client i/o error: {err}");
-            }
-        }
-        Ui::Gui(options) => {
-            if let Err(err) = iota_gui::run(&mut client, options) {
-                log::error!("gui client error: {err}");
-            }
-        }
+            Ui::Tui(options) => iota_tui::run(&mut client, options)
+                .map_err(|err| format!("client i/o error: {err}")),
+            Ui::Gui(options) => iota_gui::run(&mut client, options)
+                .map_err(|err| format!("gui client error: {err}")),
+        };
+    if let Err(err) = &ended {
+        log::error!("{err}");
     }
+    ended.is_ok()
 }
 
 /// The socket path shared by `--daemon` and `--connect` (P4-4). Tagged by the

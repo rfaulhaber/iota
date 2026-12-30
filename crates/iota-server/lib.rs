@@ -381,13 +381,7 @@ impl Server {
         // The accept thread turns each new connection into an `Accepted` event.
         if let Some(listener) = listener {
             let tx = events_tx.clone();
-            std::thread::spawn(move || {
-                while let Ok(transport) = listener.accept() {
-                    if tx.send(ServerEvent::Accepted(transport)).is_err() {
-                        break;
-                    }
-                }
-            });
+            std::thread::spawn(move || accept_loop(&listener, &tx));
         }
 
         // One scratch buffer shared by every client's initial view (P4-9).
@@ -416,6 +410,41 @@ impl Server {
             detaching: HashSet::new(),
         }
         .run(&events_rx, initial)
+    }
+}
+
+/// How long the accept loop waits after a failed accept before trying again.
+const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Turn each new connection into an [`ServerEvent::Accepted`] until the serve
+/// loop is gone. A failed accept (the descriptor limit, a peer that hung up in
+/// the backlog) is logged and retried: returning would drop the listener and
+/// unlink its socket, leaving a running daemon no client can reach. Only the
+/// first failure of a run is a warning, since one that lasts repeats at every
+/// backoff.
+fn accept_loop(
+    listener: &iota_protocol::SocketListener,
+    events: &crossbeam_channel::Sender<ServerEvent>,
+) {
+    let mut failing = false;
+    loop {
+        match listener.accept() {
+            Ok(transport) => {
+                failing = false;
+                if events.send(ServerEvent::Accepted(transport)).is_err() {
+                    return;
+                }
+            }
+            Err(err) => {
+                if failing {
+                    log::debug!("still cannot accept a client: {err}");
+                } else {
+                    log::warn!("could not accept a client, retrying: {err}");
+                }
+                failing = true;
+                std::thread::park_timeout(ACCEPT_BACKOFF);
+            }
+        }
     }
 }
 

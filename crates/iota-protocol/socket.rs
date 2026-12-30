@@ -86,45 +86,6 @@ pub const OVERSIZED_SLOTS: usize = 2;
 /// stopped reading must not be able to delay teardown.
 const FLUSH_GRACE: Duration = Duration::from_millis(500);
 
-/// The connection's descriptor, kept as a private duplicate. `shutdown(2)` is
-/// the only way to interrupt a blocked `read(2)`/`write(2)` on the socket, and
-/// the split halves are owned by the reader and writer threads — either may
-/// drop its half early (peer EOF, a write error), so the original descriptor is
-/// not guaranteed to outlive this end and shutting it down could reach an fd
-/// the OS has since recycled.
-#[cfg(unix)]
-struct SocketFd {
-    owned: Option<std::os::unix::io::OwnedFd>,
-    /// Used only if duplicating the descriptor failed (fd exhaustion), which
-    /// leaves teardown with the weaker pre-F-6 guarantee.
-    fallback: std::os::unix::io::RawFd,
-}
-
-#[cfg(unix)]
-impl SocketFd {
-    /// Capture `stream`'s descriptor before `split()` consumes it — the split
-    /// halves expose none.
-    fn capture(stream: &Stream) -> Self {
-        use std::os::unix::io::{AsFd, AsRawFd};
-
-        let borrowed = match stream {
-            Stream::UdSocket(inner) => inner.as_fd(),
-        };
-        Self {
-            owned: borrowed.try_clone_to_owned().ok(),
-            fallback: borrowed.as_raw_fd(),
-        }
-    }
-
-    fn raw(&self) -> std::os::unix::io::RawFd {
-        use std::os::unix::io::AsRawFd;
-
-        self.owned
-            .as_ref()
-            .map_or(self.fallback, |fd| fd.as_raw_fd())
-    }
-}
-
 /// A frame on its way to the writer thread, tagged with which of the two
 /// admission budgets let it in so the writer releases the same one (P4-30).
 struct Queued {
@@ -136,7 +97,7 @@ struct Queued {
 
 /// What a [`SocketEnd`] and its writer thread share: how much of each admission
 /// budget is not yet on the socket, whether the connection has been declared
-/// dead, and the descriptor either side uses to break the other out of a
+/// dead, and the stream either side shuts down to break the other out of a
 /// blocking call.
 struct WriterState {
     queued_bytes: AtomicUsize,
@@ -149,8 +110,12 @@ struct WriterState {
     /// no logger, so the distinction reaches the server as a flag it reads at
     /// teardown.
     evicted: AtomicBool,
+    /// `shutdown(2)` is the only way to interrupt a blocked `read(2)` or
+    /// `write(2)` on the socket. Holding the stream here keeps its descriptor
+    /// open for as long as anyone can ask for that, even after both threads
+    /// have exited, so the call cannot reach an fd the OS has since recycled.
     #[cfg(unix)]
-    fd: SocketFd,
+    stream: Arc<Stream>,
 }
 
 impl WriterState {
@@ -160,13 +125,16 @@ impl WriterState {
         self.dead.store(true, Ordering::Release);
         #[cfg(unix)]
         {
-            // SAFETY: `fd` is an owned duplicate of the socket descriptor (or,
-            // if duplicating it failed, the original, which the reader thread
-            // still holds a half of), open for as long as this state is
-            // reachable — so `shutdown` cannot reach an unrelated fd. The
-            // return value is ignored: it only fails if the socket is already
-            // unconnected, which just means there is nothing left to unblock.
-            unsafe { libc::shutdown(self.fd.raw(), libc::SHUT_RDWR) };
+            use std::os::unix::io::{AsFd, AsRawFd};
+
+            let fd = match &*self.stream {
+                Stream::UdSocket(inner) => inner.as_fd(),
+            };
+            // SAFETY: `fd` borrows from the stream this state owns a share of,
+            // so it is open for the duration of the call. The return value is
+            // ignored: it only fails if the socket is already unconnected,
+            // which just means there is nothing left to unblock.
+            unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR) };
         }
     }
 
@@ -201,21 +169,16 @@ pub struct SocketEnd<In> {
     reader: Option<JoinHandle<()>>,
 }
 
-/// The write half of a split [`Stream`]. Named once here so [`SocketEnd`] does
-/// not have to spell the `interprocess` associated type everywhere.
-type SendHalf = <Stream as interprocess::local_socket::traits::Stream>::SendHalf;
-
 impl<In: DeserializeOwned + Send + 'static> SocketEnd<In> {
-    /// Split `stream` and spawn its two threads: the reader over the recv half,
-    /// the writer over the send half.
+    /// Share `stream` between two threads: one that only reads it and one that
+    /// only writes it.
     fn new(stream: Stream) -> Self {
-        // Captured before `split()` consumes `stream`, the only chance to do so
-        // without an extra `AsFd` seam on the split halves themselves.
-        #[cfg(unix)]
-        let fd = SocketFd::capture(&stream);
-        let (recv, send) = stream.split();
+        let stream = Arc::new(stream);
         let (tx, rx) = unbounded();
-        let reader = thread::spawn(move || read_loop(recv, &tx));
+        let reader = {
+            let stream = Arc::clone(&stream);
+            thread::spawn(move || read_loop(&*stream, &tx))
+        };
 
         let state = Arc::new(WriterState {
             queued_bytes: AtomicUsize::new(0),
@@ -223,13 +186,13 @@ impl<In: DeserializeOwned + Send + 'static> SocketEnd<In> {
             dead: AtomicBool::new(false),
             evicted: AtomicBool::new(false),
             #[cfg(unix)]
-            fd,
+            stream: Arc::clone(&stream),
         });
         let (frames, outbound) = bounded::<Queued>(QUEUE_FRAMES);
         let (report_drained, drained) = bounded::<()>(1);
         let writer = {
             let state = Arc::clone(&state);
-            thread::spawn(move || write_loop(send, &outbound, &state, &report_drained))
+            thread::spawn(move || write_loop(&*stream, &outbound, &state, &report_drained))
         };
 
         Self {
@@ -431,14 +394,14 @@ fn read_loop<In: DeserializeOwned, R: Read>(mut recv: R, tx: &Sender<In>) {
 }
 
 /// Write queued frames to `send` until the queue closes or the socket breaks.
-/// Owns the send half outright — being the only thread that touches it is what
+/// Being the only thread that writes to the socket is what
 /// lets [`SocketEnd::write_frame`] be a channel push instead of a blocking
 /// write (P4-29). A frame's budget is released only once it has actually
 /// reached the socket, so the budgets measure memory this end is still holding
 /// for the peer. A write error kills the connection: the reader then sees EOF
 /// and the consumer learns through its ordinary `Disconnected` path.
-fn write_loop(
-    mut send: SendHalf,
+fn write_loop<W: Write>(
+    mut send: W,
     outbound: &Receiver<Queued>,
     state: &WriterState,
     drained: &Sender<()>,
@@ -539,9 +502,13 @@ fn platform_socket_name(path: &str) -> std::borrow::Cow<'_, str> {
 /// Bind a listener at `path`. Secures the containing directory (per-user,
 /// `0o700`, owner-verified — P4-7), removes any stale socket file left by a
 /// crashed daemon, binds, and restricts the socket file to `0o600`.
+///
+/// Fails with `AddrInUse` when a daemon already answers at `path`: unlinking
+/// its socket would leave it running, holding unsaved buffers, with no way for
+/// a client to reach it.
 pub fn listen(path: &str) -> io::Result<SocketListener> {
     secure_socket_dir(path, current_uid())?;
-    let _ = fs_err::remove_file(path);
+    clear_stale_socket(path)?;
     let bind_name = platform_socket_name(path);
     let name = bind_name.as_ref().to_fs_name::<GenericFilePath>()?;
     let inner = ListenerOptions::new().name(name).create_sync()?;
@@ -552,8 +519,54 @@ pub fn listen(path: &str) -> io::Result<SocketListener> {
     })
 }
 
+/// Remove the socket file at `path` if nothing answers on it. A file that is
+/// not a socket is someone's data named by mistake in `$IOTA_SOCKET`, so it is
+/// refused rather than removed.
+#[cfg(unix)]
+fn clear_stale_socket(path: &str) -> io::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let metadata = match fs_err::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if !metadata.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{path} exists and is not a socket"),
+        ));
+    }
+    match Stream::connect(path.to_fs_name::<GenericFilePath>()?) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!("an iota daemon is already listening on {path}"),
+        )),
+        Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => fs_err::remove_file(path),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// A named pipe leaves no file behind and binding over a live one fails.
+#[cfg(not(unix))]
+fn clear_stale_socket(_path: &str) -> io::Result<()> {
+    Ok(())
+}
+
 /// Connect to a daemon's socket at `path` and wrap it as a client transport.
+/// The containing directory must pass the check [`listen`] makes: the `/tmp`
+/// fallback path is predictable, and another user who made that directory
+/// first could otherwise serve this client and read what it types.
 pub fn connect(path: &str) -> io::Result<ClientTransport> {
+    #[cfg(unix)]
+    if let Some(dir) = socket_dir(path) {
+        match verify_socket_dir(dir, current_uid()) {
+            // No directory is no daemon: the connect below says it better.
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+    }
     let bind_name = platform_socket_name(path);
     let name = bind_name.as_ref().to_fs_name::<GenericFilePath>()?;
     let stream = Stream::connect(name)?;
@@ -606,15 +619,11 @@ pub fn current_uid() -> u32 {
 /// world-accessible directory cannot then intercept the socket.
 #[cfg(unix)]
 pub fn secure_socket_dir(socket_path: &str, uid: u32) -> io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::os::unix::fs::DirBuilderExt;
 
-    let Some(slash) = socket_path.rfind('/') else {
+    let Some(dir) = socket_dir(socket_path) else {
         return Ok(());
     };
-    let dir = &socket_path[..slash];
-    if dir.is_empty() {
-        return Ok(());
-    }
 
     // Grandparents (`$XDG_RUNTIME_DIR`, `/tmp`) already exist; an explicit
     // `$IOTA_SOCKET` path with deep parents is the user's own trusted choice.
@@ -629,27 +638,45 @@ pub fn secure_socket_dir(socket_path: &str, uid: u32) -> io::Result<()> {
     // pre-existing directory — so we only trust a directory we just made 0o700.
     match std::fs::DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            let md = fs_err::symlink_metadata(dir)?;
-            let hijack = |what: &str| {
-                Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("refusing to use socket dir {dir}: {what} (possible path hijack)"),
-                ))
-            };
-            if !md.is_dir() {
-                return hijack("not a directory");
-            }
-            if md.uid() != uid {
-                return hijack("not owned by this user");
-            }
-            if md.mode() & 0o077 != 0 {
-                return hijack("group/other-accessible");
-            }
-            Ok(())
-        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => verify_socket_dir(dir, uid),
         Err(err) => Err(err),
     }
+}
+
+/// The directory part of `socket_path`, or `None` for a bare name or a path in
+/// the root directory.
+#[cfg(unix)]
+fn socket_dir(socket_path: &str) -> Option<&str> {
+    socket_path
+        .rfind('/')
+        .map(|slash| &socket_path[..slash])
+        .filter(|dir| !dir.is_empty())
+}
+
+/// Refuse a socket directory another user could have planted or can reach
+/// into: it must be a real directory (not a symlink), owned by `uid`, with no
+/// group or other access.
+#[cfg(unix)]
+fn verify_socket_dir(dir: &str, uid: u32) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let md = fs_err::symlink_metadata(dir)?;
+    let hijack = |what: &str| {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to use socket dir {dir}: {what} (possible path hijack)"),
+        ))
+    };
+    if !md.is_dir() {
+        return hijack("not a directory");
+    }
+    if md.uid() != uid {
+        return hijack("not owned by this user");
+    }
+    if md.mode() & 0o077 != 0 {
+        return hijack("group/other-accessible");
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -727,6 +754,57 @@ mod tests {
         let _listener = listen(&path).unwrap();
         let md = fs_err::symlink_metadata(&path).unwrap();
         assert_eq!(md.mode() & 0o777, 0o600, "socket must be owner-only");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_listener_leaves_the_first_reachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/run/s.sock", dir.path().display());
+        let first = listen(&path).unwrap();
+        let err = listen(&path).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        let client = connect(&path);
+        assert!(client.is_ok(), "the first daemon still answers");
+        // The refused probe is the first connection, the client the second.
+        drop(first.accept().unwrap());
+        drop(first.accept().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dead_daemons_socket_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/run/s.sock", dir.path().display());
+        secure_socket_dir(&path, current_uid()).unwrap();
+        // std's listener does not unlink on drop: the file a crash leaves.
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(listen(&path).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listen_never_removes_a_file_that_is_not_a_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/run/notes.txt", dir.path().display());
+        secure_socket_dir(&path, current_uid()).unwrap();
+        fs_err::write(&path, "notes").unwrap();
+        assert!(listen(&path).is_err());
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "notes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_refuses_a_directory_others_can_reach() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/run/s.sock", dir.path().display());
+        let _listener = listen(&path).unwrap();
+        let run = format!("{}/run", dir.path().display());
+        fs_err::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = connect(&path).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]

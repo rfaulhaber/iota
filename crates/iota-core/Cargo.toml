@@ -15,7 +15,6 @@ camino.workspace = true
 fs-err.workspace = true
 log.workspace = true
 nucleo-matcher.workspace = true
-parking_lot.workspace = true
 regex.workspace = true
 ropey.workspace = true
 slotmap.workspace = true
