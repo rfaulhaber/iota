@@ -2013,6 +2013,7 @@ struct AfterInput {
     shutdown: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_request(
     runtime: &LuaRuntime,
     conn: &mut Connection,
