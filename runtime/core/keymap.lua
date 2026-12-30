@@ -33,6 +33,21 @@ function iota.state.set_default(name)
   assert(type(name) == "string", "state name must be a string")
   assert(iota.state.__defs[name], "unknown state: " .. tostring(name))
   iota.__set_default_state(name)
+  iota.state.__default = name
+end
+iota.state.__default = iota.state.__default or "insert"
+
+-- The state a view goes back to when what it is doing now is over. A state
+-- that borrows the keyboard for a while (a prompt, a key capture) defines
+-- `resting(view)`, which says what it was entered from; the view's state
+-- itself is the answer for every other. Reading it here, never
+-- `view:state()`, is what lets one such state open over another: the second
+-- would otherwise return into the first, whose session is gone by then.
+function iota.state.resting(view)
+  local name = view:state()
+  local def = iota.state.__defs[name]
+  if def == nil or def.resting == nil then return name end
+  return def.resting(view) or iota.state.__default
 end
 
 iota.keymap = iota.keymap or {}

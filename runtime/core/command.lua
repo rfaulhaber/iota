@@ -204,6 +204,32 @@ function iota.command.__finish(read)
   return call_body(read.command, ctx, read.values, #read.params)
 end
 
+-- Split the text after `name` on a typed command line into its argument
+-- strings: at whitespace, except that a command whose last declared
+-- parameter is a path gives it the rest of the text as typed, since file
+-- names contain spaces. `opts.unescape` reads `\ ` in that path as a space,
+-- for a grammar whose users escape it.
+function iota.command.split_args(name, text, opts)
+  local meta = iota.command.__meta[name]
+  if meta and meta.alias then meta = iota.command.__meta[meta.alias] end
+  local params = meta and meta.params or {}
+  local last = params[#params]
+  local whole = last and last.type == "path" and #params or nil
+  local args, at = {}, 1
+  while true do
+    local from, to = text:find("%S+", at)
+    if from == nil then return args end
+    if #args + 1 == whole then
+      local path = text:sub(from):match("^(.-)%s*$")
+      if opts and opts.unescape then path = path:gsub("\\ ", " ") end
+      args[whole] = path
+      return args
+    end
+    args[#args + 1] = text:sub(from, to)
+    at = to + 1
+  end
+end
+
 -- The signature `list-commands` and the help pages render: the name, then
 -- each parameter as `<name>` or, when optional, `[name]`.
 function iota.command.signature(name)

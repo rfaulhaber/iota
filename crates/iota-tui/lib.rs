@@ -39,6 +39,12 @@ pub use render::Display;
 /// How long to wait for input before draining async server pushes and repainting.
 const POLL: Duration = Duration::from_millis(100);
 
+/// How long the loop waits right after an input instead. The server renders
+/// each window showing an edited buffer in turn, so the last of them lands
+/// just after the one the input blocked for; a full [`POLL`] would leave that
+/// window a keystroke behind for as long.
+const SETTLE: Duration = Duration::from_millis(2);
+
 /// How long a non-empty `client.message()` stays on screen before the event
 /// loop clears it itself (G4-8) — a message is transient chrome, not a
 /// standing status.
@@ -104,6 +110,8 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
     let mut message_timer = MessageTimer::new();
     // The client revision on screen; `None` when the screen itself is stale.
     let mut painted: Option<u64> = None;
+    // An input was just answered, and more of its renders may be on the way.
+    let mut settling = false;
 
     loop {
         if signal::terminate_requested() {
@@ -111,7 +119,13 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
         }
         paint(terminal, client, display, &mut painted)?;
 
-        if event::poll(POLL)? {
+        let wait = if std::mem::take(&mut settling) {
+            SETTLE
+        } else {
+            POLL
+        };
+        if event::poll(wait)? {
+            settling = true;
             match event::read()? {
                 Event::Key(event) => {
                     // Quit is a server command like everything else (G2-5): C-q

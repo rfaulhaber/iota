@@ -302,7 +302,7 @@ local function leave(ctx)
   sessions[id] = nil
   if session and session.pending then ctx.view:search_scan_cancel() end
   local resting = iota.state.__defs.normal and "normal" or (session and session.resting)
-  ctx.view:set_state(resting or "normal")
+  ctx.view:set_state(resting or iota.state.__default)
   return session
 end
 
@@ -393,8 +393,15 @@ end
 
 -- No count/register rules: every key is pattern text. Counts belong to the
 -- enclosing state's repeat bindings (`3n`), the `f`/`;` precedent (§9.6).
+-- `exclusive` for the command line's reason: keys the prompt does not bind
+-- must not edit the document under it.
 iota.state.define("search", {
   cursor = "bar",
+  exclusive = true,
+  resting = function(view)
+    local session = sessions[view:id()]
+    return session and session.resting
+  end,
   fallback = extend,
   commit = extend,
   keymaps = {
@@ -434,7 +441,7 @@ function iota.search.start(ctx, opts)
     select = opts.select ~= false,
     skip_current = opts.skip_current == true,
     prefix = opts.prefix or (direction == "backward" and "?" or "/"),
-    resting = ctx.view:state(),
+    resting = iota.state.resting(ctx.view),
     origin = cursors,
     origin_primary = primary_index,
     anchor = math.min(primary.anchor, primary.head),
@@ -753,7 +760,7 @@ rp_leave = function(ctx, message)
   local session = rsessions[id]
   rsessions[id] = nil
   local resting = iota.state.__defs.normal and "normal" or (session and session.resting)
-  ctx.view:set_state(resting or "normal")
+  ctx.view:set_state(resting or iota.state.__default)
   ctx.view:clear_overlay("search")
   iota.status(message or "")
 end
@@ -802,7 +809,7 @@ local function rp_key(handler, desc)
   return { run = function(ctx)
     local session = rsessions[ctx.view:id()]
     if not session then
-      ctx.view:set_state(iota.state.__defs.normal and "normal" or "insert")
+      ctx.view:set_state(iota.state.__default)
       return
     end
     handler(ctx, session)
@@ -813,8 +820,16 @@ local function rp_stop(ctx, s)
   rp_leave(ctx, s.replaced .. " replacement" .. (s.replaced == 1 and "" or "s"))
 end
 
+-- `exclusive`, and a paste swallowed: an edit from outside would move the
+-- text the walk is about to replace.
 iota.state.define("replace-pending", {
   cursor = "block",
+  exclusive = true,
+  resting = function(view)
+    local session = rsessions[view:id()]
+    return session and session.resting
+  end,
+  commit = function(_ctx) end,
   -- Unknown keys re-echo the prompt rather than editing the buffer.
   fallback = function(ctx)
     if rsessions[ctx.view:id()] then
@@ -828,6 +843,7 @@ iota.state.define("replace-pending", {
     ["q"]     = rp_key(rp_stop, "Stop replacing"),
     ["<esc>"] = rp_key(rp_stop, "Stop replacing"),
     ["<cr>"]  = rp_key(rp_stop, "Stop replacing"),
+    ["C-g"]   = rp_key(rp_stop, "Stop replacing"),
   },
 })
 
@@ -857,7 +873,7 @@ function iota.search.replace_interactive(ctx, pattern, replacement, opts)
       by_line = opts.by_line or false,
     },
     replacement = replacement,
-    resting = ctx.view:state(),
+    resting = iota.state.resting(ctx.view),
     at = range and range.from or math.min(primary.anchor, primary.head),
     tail = range and ctx.buffer:len_bytes() - range.to or 0,
     replaced = 0,

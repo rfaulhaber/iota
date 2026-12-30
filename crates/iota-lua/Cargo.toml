@@ -27,7 +27,6 @@ slotmap.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-tree-sitter.workspace = true
 
 [dev-dependencies]
 fs-err = { workspace = true, features = ["tokio"] }

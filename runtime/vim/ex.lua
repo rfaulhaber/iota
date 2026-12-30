@@ -112,7 +112,7 @@ end
 -- ── The parse ────────────────────────────────────────────────────────────────
 -- Returns `name, args` for `iota.command.run`. A range with no command is
 -- `goto-line`; `s`/`substitute` take the range record and the unsplit body;
--- every other command gets the neutral whitespace split (a range before one
+-- every other command gets the neutral split (a range before one
 -- of those is an error, since none accepts it in v1).
 
 function iota.vim.ex.parse(line)
@@ -146,9 +146,8 @@ function iota.vim.ex.parse(line)
   if range then
     return "ex-range-error", { name = name }
   end
-  local args = {}
-  for token in body:gmatch("%S+") do args[#args + 1] = token end
-  return name, args
+  -- A file name may be typed as vim wants it, its spaces escaped.
+  return name, iota.command.split_args(name, body, { unescape = true })
 end
 
 -- The way in, as a command (docs/documentation_and_polish.org DP-9): the
@@ -348,9 +347,9 @@ end, { desc = "Report a range before a command that takes none" })
 -- `:wq` and `:x` save then leave; `:x` only writes when the buffer changed.
 -- The save parks on its write and resumes before the quit, so the file is
 -- on disk before the session ends.
-local function save_then_quit(ctx, only_if_modified)
+local function save_then_quit(ctx, path, only_if_modified)
   if not only_if_modified or ctx.buffer:is_modified() then
-    local status, err = iota.io.save(ctx.view, ctx.args and ctx.args[1])
+    local status, err = iota.io.save(ctx.view, path)
     if err then
       if err.code == "no_path" then
         iota.message("E32: No file name")
@@ -364,18 +363,20 @@ local function save_then_quit(ctx, only_if_modified)
   end
   iota.quit(ctx)
 end
-iota.command.define("wq", function(ctx) save_then_quit(ctx, false) end, { desc = "Save and leave" })
-iota.command.define("x", function(ctx) save_then_quit(ctx, true) end, { desc = "Save if changed, then leave" })
-iota.command.define("q!", function(ctx) iota.quit(ctx) end, { desc = "Leave without saving" })
+local file_param = { { "path", type = "path", optional = true } }
+iota.command.define("wq", function(ctx, path) save_then_quit(ctx, path, false) end,
+  { desc = "Save and leave", params = file_param })
+iota.command.define("x", function(ctx, path) save_then_quit(ctx, path, true) end,
+  { desc = "Save if changed, then leave", params = file_param })
+iota.command.define("q!", function(ctx) iota.quit(ctx, { force = true }) end, { desc = "Leave without saving" })
 -- `:w!` answers the changed-on-disk question up front (async-loop.org §8.5).
-iota.command.define("w!", function(ctx)
-  local args = { force = true }
-  if ctx.args then args[1] = ctx.args[1] end
-  iota.command.run(ctx, "save", args)
-end, { desc = "Save the buffer, overwriting a file that changed on disk" })
+iota.command.define("w!", function(ctx, path)
+  iota.command.run(ctx, "save", { path, force = true })
+end, { desc = "Save the buffer, overwriting a file that changed on disk", params = file_param })
 iota.command.define("noh", function(ctx) iota.command.run(ctx, "search-clear", {}) end, { desc = "Clear the search highlight" })
 -- Buffers (item 79): the neutral switcher under vim's spellings.
-iota.command.define("e!", function(ctx) iota.command.run(ctx, "reload!", ctx.args) end, { desc = "Reload the file, discarding changes" })
+iota.command.define("e!", function(ctx, path) iota.command.run(ctx, "reload!", { path }) end,
+  { desc = "Reload the file, discarding changes", params = file_param })
 iota.command.define("b", function(ctx) iota.command.run(ctx, "buffer", ctx.args) end, { desc = "Show a buffer by number or name" })
 iota.command.define("bn", function(ctx) iota.command.run(ctx, "buffer-next", {}) end, { desc = "Show the next buffer" })
 iota.command.define("bp", function(ctx) iota.command.run(ctx, "buffer-prev", {}) end, { desc = "Show the previous buffer" })

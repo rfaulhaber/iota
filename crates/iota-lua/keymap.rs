@@ -15131,4 +15131,130 @@ pub(crate) mod tests {
         );
         assert!(!row.contains("table: 0x"), "{row}");
     }
+
+    // ── Prompts own the keyboard ─────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_prompt_reopened_from_itself_still_returns_to_the_resting_state() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "save", &[])
+            .unwrap();
+        // A command that was parked meanwhile asks for its own argument, and
+        // a search opens over that.
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "save", &[])
+            .unwrap();
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "command-line");
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "search-forward", &[])
+            .unwrap();
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "search");
+        key(&mut r, &rt, &mut d, v, "<esc>");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "insert");
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "typed")
+            .unwrap();
+        assert_eq!(view_text(&rt, v), "typed");
+    }
+
+    #[tokio::test]
+    async fn keys_a_prompt_does_not_bind_leave_the_document_alone() {
+        for package in ["cua", "emacs", "vim"] {
+            let (rt, mut d, mut r, v) = match package {
+                "cua" => setup_cua(),
+                "emacs" => setup_emacs(),
+                _ => setup(),
+            };
+            r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "one\ntwo\n")
+                .unwrap();
+            move_to_start(&rt, v);
+            let caret = primary_selection(&rt, v);
+            for command in ["command-line", "search-forward"] {
+                r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, command, &[])
+                    .unwrap();
+                let state = view_state(rt.lua(), v).unwrap();
+                for unbound in [
+                    "<del>",
+                    "C-z",
+                    "C-y",
+                    "C-s",
+                    "<left>",
+                    "<right>",
+                    "<home>",
+                    "<end>",
+                    "<pagedown>",
+                    "<pageup>",
+                ] {
+                    // isearch's own repeat key.
+                    if package == "emacs" && command == "search-forward" && unbound == "C-s" {
+                        continue;
+                    }
+                    key(&mut r, &rt, &mut d, v, unbound);
+                    assert_eq!(
+                        view_text(&rt, v),
+                        "one\ntwo\n",
+                        "{package} {command} {unbound}"
+                    );
+                    assert_eq!(
+                        primary_selection(&rt, v),
+                        caret,
+                        "{package} {command} {unbound}"
+                    );
+                    assert_eq!(view_state(rt.lua(), v).unwrap(), state);
+                }
+                key(&mut r, &rt, &mut d, v, "<esc>");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_interactive_replace_ignores_editing_keys_and_pastes() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "aba")
+            .unwrap();
+        move_to_start(&rt, v);
+        r.feed_command(
+            rt.lua(),
+            &mut d,
+            TEST_CLIENT,
+            v,
+            "replace-interactive",
+            &["a".to_owned(), "x".to_owned()],
+        )
+        .unwrap();
+        key(&mut r, &rt, &mut d, v, "<del>");
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "pasted")
+            .unwrap();
+        assert_eq!(view_text(&rt, v), "aba");
+        key(&mut r, &rt, &mut d, v, "y");
+        key(&mut r, &rt, &mut d, v, "C-g");
+        assert_eq!(view_text(&rt, v), "xba");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "insert");
+    }
+
+    #[tokio::test]
+    async fn a_path_argument_keeps_its_spaces() {
+        let (rt, _, _, _) = setup();
+        runtime_define(
+            &rt,
+            r#"
+            local function same(got_name, got, name, want)
+              assert(got_name == name, tostring(got_name))
+              assert(#got == #want, name .. ": " .. #got .. " arguments")
+              for i, arg in ipairs(want) do assert(got[i] == arg, name .. ": [" .. tostring(got[i]) .. "]") end
+            end
+            local function ex(line, name, want)
+              local got_name, got = iota.vim.ex.parse(line)
+              same(got_name, got, name, want)
+            end
+            ex("w my file.txt  ", "w", { "my file.txt" })
+            ex([[e my\ other\ file.txt]], "e", { "my other file.txt" })
+            ex("w! a b", "w!", { "a b" })
+            ex("e! a b", "e!", { "a b" })
+            ex("wq a b", "wq", { "a b" })
+            ex("w", "w", {})
+            ex("set-option tab.width  4", "set-option", { "tab.width", "4" })
+            local args = iota.command.split_args("edit", [[ a\ b  c ]])
+            same("edit", args, "edit", { [[a\ b  c]] })
+            same("nothing", iota.command.split_args("nothing", " a  b "), "nothing", { "a", "b" })
+        "#,
+        );
+    }
 }

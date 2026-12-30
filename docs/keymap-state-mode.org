@@ -99,7 +99,7 @@ A state transition is an ordinary command effect (=view:set_state("normal")=).
 consults only that state's own keymap, so every unbound key reaches its
 =fallback=; the =describe-key= capture state uses it so mode and base maps
 cannot claim keys out from under a raw-key reader. =docs/keybinding_packages.org=
-§3.)/
+§3. The prompts — =command-line=, =search=, =replace-pending= — are exclusive too: a mode or base key edits and moves in the document, never in the prompt's line.)/
 
 The *baseline* ships two states so the editor is usable: =insert= (fallback =
 self-insert; cursor = bar) and =normal= (fallback = bell/no-op; cursor = block).

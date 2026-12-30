@@ -106,7 +106,7 @@ axis and does not move (review pin I4, =KNOWN-ISSUES.org=).
   by the cluster's string width, and drops only zero-width clusters;
   =width.rs= accrues exactly that — =UnicodeWidthStr::width= per
   cluster, so a =\t= keeps the single cell =unicode-width= gives it (tab
-  expansion stays Phase 12's). A column inside a cluster counts the
+  expansion stays Phase 12's). A control character is spelled out before it is painted (=^[=, =<9b>=) and measures what is drawn; the GUI, which has no terminal to protect, still leaves it to the shaper. A column inside a cluster counts the
   whole cluster (the caret sits after the glyph it would split); a click
   on any cell of a cluster lands on its first column. =Paragraph=
   segments each style span on its own, so =render_text= moves a span

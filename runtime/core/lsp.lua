@@ -757,13 +757,12 @@ iota.command.define("lsp-code-action", function(ctx)
   if err then iota.message("lsp: " .. err.message); return end
   if not outcome then iota.message("no code actions"); return end
   local id = ctx.view:id()
-  -- Asking again from inside the pick replaces it; the resting state is
-  -- still the one the first pick entered from.
+  -- Asking again from inside the pick replaces it.
   local previous = picks[id]
   if previous then iota.lsp.__action_discard(previous.token) end
   local pick = {
     token = outcome.pick, titles = outcome.titles, selected = 0, head = head,
-    resting = previous and previous.resting or ctx.view:state(),
+    resting = iota.state.resting(ctx.view),
   }
   picks[id] = pick
   show_pick(ctx.view, pick)
@@ -853,6 +852,10 @@ end
 -- map, and `commit` swallows a paste so nothing edits under the list.
 iota.state.define("pick", {
   exclusive = true,
+  resting = function(view)
+    local session = picks[view:id()]
+    return session and session.resting
+  end,
   fallback = function(_ctx) end,
   commit = function(_ctx) end,
   keymaps = {

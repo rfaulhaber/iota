@@ -108,19 +108,16 @@ local function leave(ctx)
   local session = sessions[id]
   sessions[id] = nil
   local resting = iota.state.__defs.normal and "normal" or (session and session.resting)
-  ctx.view:set_state(resting or "normal")
+  ctx.view:set_state(resting or iota.state.__default)
 end
 
 -- The neutral parse: the first whitespace-delimited token is the command
--- name, the rest are its args. A package may install its own through
+-- name, the rest are its args (`iota.command.split_args`). A package may install its own through
 -- `enter`'s `opts.parse` (vim's ex grammar: ranges, `:s/…/…/`, `:3`).
 local function default_parse(line)
-  local args = {}
-  for token in line:gmatch("%S+") do
-    args[#args + 1] = token
-  end
-  local name = table.remove(args, 1)
-  return name, args
+  local name, rest = line:match("^%s*(%S+)(.*)$")
+  if name == nil then return nil end
+  return name, iota.command.split_args(name, rest)
 end
 
 -- Submit the line through the session's parse. Clear the echo and return to
@@ -352,13 +349,18 @@ local function cancel_or_dismiss(ctx)
 end
 
 -- No count/register rules: every key is literal line text. `cursor = "bar"`
--- signals text entry. Enter tokenizes as `<cr>` (§3). C-n/C-p are
--- deliberately unbound here:
--- they fall through to the completion layer's cycle bindings, and with no
--- session open, to base's trigger-or-cycle — which routes back to
--- `iota.commandline.complete` via the state check in `completion.trigger`.
+-- signals text entry. Enter tokenizes as `<cr>` (§3). `exclusive`, because
+-- the modes' and base's keys edit and move in the document: a <del> meant
+-- for the prompt must not reach it. C-n/C-p cycle the completion, or open
+-- it, which routes back to `iota.commandline.complete` via the state check
+-- in `completion.trigger`.
 iota.state.define("command-line", {
   cursor = "bar",
+  exclusive = true,
+  resting = function(view)
+    local session = sessions[view:id()]
+    return session and session.resting
+  end,
   fallback = accept,
   commit = accept,
   -- State hooks fire after the command that switched state (§4.1), so a
@@ -382,6 +384,8 @@ iota.state.define("command-line", {
       desc = "Dismiss the completion, or cancel the command line" },
     ["<bs>"]    = { run = function(ctx) backspace(ctx) end,
       desc = "Delete the character before the cursor" },
+    ["C-n"]     = { run = "completion-next" },
+    ["C-p"]     = { run = "completion-prev" },
     ["<up>"]    = { run = function(ctx) history_prev(ctx) end, desc = "Recall the previous command line" },
     ["<down>"]  = { run = function(ctx) history_next(ctx) end, desc = "Recall the next command line" },
   },
@@ -398,7 +402,7 @@ function iota.commandline.enter(ctx, prefix, opts)
   sessions[id] = {
     line = opts and opts.line or "",
     prefix = prefix or ":",
-    resting = ctx.view:state(),
+    resting = iota.state.resting(ctx.view),
     parse = opts and opts.parse or nil,
   }
   iota.history.ring("command"):reset()
@@ -417,14 +421,15 @@ end, { desc = "Run a command by name" })
 -- Begin reading a command's missing parameters (docs/commands.org §4–§5),
 -- reached only through a front door: `invocation` is `{ command, params,
 -- pending, values, given }`, the pending entries `{ index, param,
--- message? }` in parameter order. The resting state is the view's state
--- now — an invocation from the command line has already left it.
+-- message? }` in parameter order. An invocation from the command line has
+-- already left it; one that finds a prompt open (a command that was parked
+-- while the user opened it) takes that prompt's place.
 function iota.commandline.__read(ctx, invocation)
   local id = ctx.view:id()
   local session = {
     line = "",
     prefix = "",
-    resting = ctx.view:state(),
+    resting = iota.state.resting(ctx.view),
     read = {
       command = invocation.command,
       params = invocation.params,

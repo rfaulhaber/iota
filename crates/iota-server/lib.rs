@@ -6867,7 +6867,10 @@ mod tests {
         let (client_b, server_b) = in_process();
         let handle = std::thread::spawn(move || {
             let srv = Server::new().unwrap();
-            srv.load_config(NAP_COMMANDS).unwrap();
+            // B sees the nap and cancels it in two round trips, which a loaded
+            // machine can take well over the shared 30 ms to schedule.
+            srv.load_config(&NAP_COMMANDS.replace("sleep(30)", "sleep(400)"))
+                .unwrap();
             srv.serve(None, vec![server_a, server_b])
         });
 
@@ -6907,7 +6910,7 @@ mod tests {
         );
 
         // A's command is gone, not delayed (the time-floored poll again).
-        let deadline = std::time::Instant::now() + Duration::from_millis(120);
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
         while std::time::Instant::now() < deadline {
             client_a
                 .send(FromClient::Notification(

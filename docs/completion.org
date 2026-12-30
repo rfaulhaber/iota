@@ -901,8 +901,8 @@ Deviations, discoveries, and named gaps:
 - Public surface grew =iota.commandline.line(view)= (the in-progress
   line) and =iota.commandline.complete(view)= — the latter also the
   routing target =completion.trigger= takes in the =command-line=
-  state, so base's =C-n= trigger-or-cycle works at both sites
-  unchanged. The debug client gained =:tab=.
+  state, so the =C-n= trigger-or-cycle works at both sites
+  (bound in the state itself, which is =exclusive=). The debug client gained =:tab=.
 
 Verified: +2 io-staging tests (list round trip incl. sorted
 dir-flagged entries; the C-g sweep dropping a pending listing), +7

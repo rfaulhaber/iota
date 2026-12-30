@@ -283,7 +283,7 @@ Neovim's UI-protocol history:
   tail line disappeared).
 - Damage is tracked in the core, on the buffer's single mutation path, so
   undo/redo replays damage lines exactly like forward edits. Non-structural
-  edits damage the line they touch; a structural edit (the newline count
+  edits damage the line they touch; a structural edit (the line count
   changes) damages from its line to the end of the buffer, since every
   following line shifts. Damage accumulates until a render consumes it.
 - Styles are palette indices into a server-pushed style table

@@ -118,11 +118,15 @@ iota.state.define("describe-key", {
   cursor = "underline",
   exclusive = true,
   timeout = false,
+  resting = function(view)
+    local session = capture[view:id()]
+    return session and session.resting
+  end,
   fallback = function(ctx)
     local id = ctx.view:id()
     local session = capture[id]
     if not session then
-      ctx.view:set_state(iota.state.__defs.normal and "normal" or "insert")
+      ctx.view:set_state(iota.state.__default)
       return
     end
     local tokens = session.tokens
@@ -146,7 +150,7 @@ iota.state.define("describe-key", {
 
 local function begin_capture(ctx)
   local id = ctx.view:id()
-  capture[id] = { resting = ctx.view:state(), tokens = {} }
+  capture[id] = { resting = iota.state.resting(ctx.view), tokens = {} }
   ctx.view:set_state("describe-key")
   iota.status("describe-key: press a key sequence")
 end

@@ -384,6 +384,10 @@ end
 iota.state.define("surround-pair", {
   exclusive = true,
   timeout = false,
+  resting = function(view)
+    local read = reading[view:id()]
+    return read and read.resting
+  end,
   keymaps = {
     ["<esc>"] = { run = function(ctx) finish_read(ctx) end, desc = "Cancel: no pair" },
     ["C-g"] = { run = function(ctx) finish_read(ctx) end, desc = "Cancel: no pair" },
@@ -399,7 +403,7 @@ iota.state.define("surround-pair", {
 -- nothing. What the vim recipe's `ds` and `cs` read their pairs with.
 function iota.surround.read(ctx, fn, opts)
   assert(type(fn) == "function", "surround.read: fn must be a function")
-  reading[ctx.view:id()] = { fn = fn, resting = opts and opts.resting or ctx.view:state() }
+  reading[ctx.view:id()] = { fn = fn, resting = opts and opts.resting or iota.state.resting(ctx.view) }
   ctx.view:set_state("surround-pair")
 end
 

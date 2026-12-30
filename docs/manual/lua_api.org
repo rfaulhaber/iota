@@ -388,6 +388,7 @@ Multi-cursor creation idioms over the view primitives.
 - ~iota.command.signature(name)~ :: The one-line signature the browsers
   render: the name, then each parameter as ~<name>~ or, when optional,
   ~[name]~.
+- ~iota.command.split_args(name, text, opts)~ :: The argument strings in ~text~, what was typed after ~name~ on a command line: split at whitespace, except that a command whose last parameter is a ~path~ gives it the rest of the text, spaces included. ~opts.unescape~ also reads ~\ ~ in that path as a space. For a package's own ~parse~.
 - ~iota.command.spawn(fn)~ :: Queue ~fn~ to run as its own command
   once the current one returns: a fresh coroutine with full yield
   rights, for synchronous code that must hand off work that parks. A
@@ -415,6 +416,8 @@ other key of a node is the next token of a longer sequence.
   trie, so unbound keys reach the fallback instead of a mode's or
   base's binding), ~fallback(ctx)~ (called with the key no map bound:
   self-insert in an insert state, nothing in a modal one),
+  ~resting(view)~ (for a state that borrows the keyboard: the state it
+  was entered from, which ~iota.state.resting~ reports),
   ~on_enter(ctx)~ and ~on_exit(ctx)~ (hooks fired after the command
   that switched state), ~settle(ctx)~ (run after every command that
   leaves the view in this state, once those hooks have fired: the one
@@ -431,6 +434,7 @@ other key of a node is the next token of a longer sequence.
   ~name~, to bind into the way ~iota.keymap.base~ is bound into: a
   binding added here is live at the next key. nil for an unknown
   state.
+- ~iota.state.resting(view)~ :: The state ~view~ returns to when what it is doing now is over: the one a prompt or a key capture was opened from, else its current state. What a state that borrows the keyboard should save on entry.
 - ~iota.state.set_default(name)~ :: The state every freshly opened view
   starts in. The core default is "insert"; a modal package claims its
   own after defining it.
@@ -1069,8 +1073,8 @@ Loaded by ~require("vim")~; these exist only then.
   as vim's does.
 - ~iota.vim.ex.parse(line)~ :: Parse an ex command line into
   ~name, args~ for ~iota.command.run~: a bare range is =goto-line=,
-  =s= takes the range and the unsplit body, every other command the
-  whitespace split. Returns nil for an empty line.
+  =s= takes the range and the unsplit body, every other command
+  ~iota.command.split_args~. Returns nil for an empty line.
 - ~iota.vim.ex.take_range(text)~ :: The range at the head of an ex
   line (=%=, one address, or two joined by =,= or =;=): the range
   record (or nil) and the remainder.

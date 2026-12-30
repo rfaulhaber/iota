@@ -529,87 +529,45 @@ No key bindings: every key reaches the state's own handler.
 The ex line, entered with =:=.
 
 # begin generated: keys:vim:state:command-line
-| Keys       | Does                                                    | Command           | Where              |
-|------------+---------------------------------------------------------+-------------------+--------------------|
-| <bs>       | Delete the character before the cursor                  |                   | state:command-line |
-| <cr>       | Run the command line, or accept the selected completion |                   | state:command-line |
-| <del>      | Delete the character after the caret                    |                   | base               |
-| <down>     | Recall the next command line                            |                   | state:command-line |
-| <end>      | Move to the end of the line                             |                   | base               |
-| <esc>      | Dismiss the completion, or cancel the command line      |                   | state:command-line |
-| <f1>       | Open the help index, or search help for a word          | =help=            | base               |
-| <home>     | Move to the start of the line                           |                   | base               |
-| <left>     | Move left                                               |                   | base               |
-| <pagedown> | Move down a page                                        |                   | base               |
-| <pageup>   | Move up a page                                          |                   | base               |
-| <right>    | Move right                                              |                   | base               |
-| <tab>      | Complete the command line                               |                   | state:command-line |
-| <up>       | Recall the previous command line                        |                   | state:command-line |
-| C-g        | Dismiss the completion, or cancel the command line      |                   | state:command-line |
-| C-n        | Open the completion menu, or select the next item       | =completion-next= | base               |
-| C-p        | Open the completion menu, or select the previous item   | =completion-prev= | base               |
-| C-s        | Save the buffer, asking for a path if it has none       | =save=            | base               |
-| C-y        | Redo                                                    |                   | base               |
-| C-z        | Undo                                                    |                   | base               |
+| Keys   | Does                                                    | Command           | Where              |
+|--------+---------------------------------------------------------+-------------------+--------------------|
+| <bs>   | Delete the character before the cursor                  |                   | state:command-line |
+| <cr>   | Run the command line, or accept the selected completion |                   | state:command-line |
+| <down> | Recall the next command line                            |                   | state:command-line |
+| <esc>  | Dismiss the completion, or cancel the command line      |                   | state:command-line |
+| <tab>  | Complete the command line                               |                   | state:command-line |
+| <up>   | Recall the previous command line                        |                   | state:command-line |
+| C-g    | Dismiss the completion, or cancel the command line      |                   | state:command-line |
+| C-n    | Open the completion menu, or select the next item       | =completion-next= | state:command-line |
+| C-p    | Open the completion menu, or select the previous item   | =completion-prev= | state:command-line |
 # end generated
 
 * Search
 # begin generated: keys:vim:state:search
-| Keys       | Does                                                  | Command               | Where        |
-|------------+-------------------------------------------------------+-----------------------+--------------|
-| <bs>       | Delete the last pattern character                     |                       | state:search |
-| <cr>       | Accept the search, leaving the caret at the match     |                       | state:search |
-| <del>      | Delete the character after the caret                  |                       | base         |
-| <down>     | Recall the next search pattern                        |                       | state:search |
-| <end>      | Move to the end of the line                           |                       | base         |
-| <esc>      | Cancel the search, returning to where it began        |                       | state:search |
-| <f1>       | Open the help index, or search help for a word        | =help=                | base         |
-| <home>     | Move to the start of the line                         |                       | base         |
-| <left>     | Move left                                             |                       | base         |
-| <pagedown> | Move down a page                                      |                       | base         |
-| <pageup>   | Move up a page                                        |                       | base         |
-| <right>    | Move right                                            |                       | base         |
-| <tab>      | Insert a tab                                          |                       | base         |
-| <up>       | Recall the previous search pattern                    |                       | state:search |
-| C-g        | Cancel the search, returning to where it began        |                       | state:search |
-| C-n        | Open the completion menu, or select the next item     | =completion-next=     | base         |
-| C-p        | Open the completion menu, or select the previous item | =completion-prev=     | base         |
-| C-s        | Save the buffer, asking for a path if it has none     | =save=                | base         |
-| C-y        | Redo                                                  |                       | base         |
-| C-z        | Undo                                                  |                       | base         |
-| M-c        | Toggle case sensitivity in the active search          | =search-toggle-case=  | state:search |
-| M-r        | Toggle regex matching in the active search            | =search-toggle-regex= | state:search |
-| M-w        | Toggle whole-word matching in the active search       | =search-toggle-word=  | state:search |
+| Keys   | Does                                              | Command               | Where        |
+|--------+---------------------------------------------------+-----------------------+--------------|
+| <bs>   | Delete the last pattern character                 |                       | state:search |
+| <cr>   | Accept the search, leaving the caret at the match |                       | state:search |
+| <down> | Recall the next search pattern                    |                       | state:search |
+| <esc>  | Cancel the search, returning to where it began    |                       | state:search |
+| <up>   | Recall the previous search pattern                |                       | state:search |
+| C-g    | Cancel the search, returning to where it began    |                       | state:search |
+| M-c    | Toggle case sensitivity in the active search      | =search-toggle-case=  | state:search |
+| M-r    | Toggle regex matching in the active search        | =search-toggle-regex= | state:search |
+| M-w    | Toggle whole-word matching in the active search   | =search-toggle-word=  | state:search |
 # end generated
 
 * Replace (asking)
 # begin generated: keys:vim:state:replace-pending
-| Keys       | Does                                                     | Command           | Where                 |
-|------------+----------------------------------------------------------+-------------------+-----------------------|
-| !          | Replace this and every remaining match                   |                   | state:replace-pending |
-| <bs>       | Delete the character before the caret                    |                   | base                  |
-| <cr>       | Stop replacing                                           |                   | state:replace-pending |
-| <del>      | Delete the character after the caret                     |                   | base                  |
-| <down>     | Move down a line                                         |                   | base                  |
-| <end>      | Move to the end of the line                              |                   | base                  |
-| <esc>      | Stop replacing                                           |                   | state:replace-pending |
-| <f1>       | Open the help index, or search help for a word           | =help=            | base                  |
-| <home>     | Move to the start of the line                            |                   | base                  |
-| <left>     | Move left                                                |                   | base                  |
-| <pagedown> | Move down a page                                         |                   | base                  |
-| <pageup>   | Move up a page                                           |                   | base                  |
-| <right>    | Move right                                               |                   | base                  |
-| <tab>      | Insert a tab                                             |                   | base                  |
-| <up>       | Move up a line                                           |                   | base                  |
-| C-g        | Cancel the pending operator and every background command | =cancel=          | base                  |
-| C-n        | Open the completion menu, or select the next item        | =completion-next= | base                  |
-| C-p        | Open the completion menu, or select the previous item    | =completion-prev= | base                  |
-| C-s        | Save the buffer, asking for a path if it has none        | =save=            | base                  |
-| C-y        | Redo                                                     |                   | base                  |
-| C-z        | Undo                                                     |                   | base                  |
-| n          | Skip this match                                          |                   | state:replace-pending |
-| q          | Stop replacing                                           |                   | state:replace-pending |
-| y          | Replace this match                                       |                   | state:replace-pending |
+| Keys  | Does                                   | Command | Where                 |
+|-------+----------------------------------------+---------+-----------------------|
+| !     | Replace this and every remaining match |         | state:replace-pending |
+| <cr>  | Stop replacing                         |         | state:replace-pending |
+| <esc> | Stop replacing                         |         | state:replace-pending |
+| C-g   | Stop replacing                         |         | state:replace-pending |
+| n     | Skip this match                        |         | state:replace-pending |
+| q     | Stop replacing                         |         | state:replace-pending |
+| y     | Replace this match                     |         | state:replace-pending |
 # end generated
 
 * Picking from a list

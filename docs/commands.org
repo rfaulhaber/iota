@@ -143,7 +143,7 @@ Rust changes. No wire change.
 - MX-4 :: *The invocation line's parse is unchanged; a prompted value
   is the whole line.* =M-x replace-interactive foo bar= still splits on
   whitespace (or through vim's ex grammar) into two raw arguments, and
-  nothing is prompted. =M-x replace-interactive= alone prompts twice,
+  nothing is prompted. The exception is a last parameter of type =path=, which takes the rest of the line, since file names contain spaces (=iota.command.split_args=). =M-x replace-interactive= alone prompts twice,
   and =Replace: foo bar= is the one value =foo bar=.
 
   /Rationale:/ Tokenizing the invocation line is package policy
