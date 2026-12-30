@@ -7326,6 +7326,106 @@ pub(crate) mod tests {
         assert!(linewise, "no-selection copy is linewise");
     }
 
+    /// Set the view's selections from a Lua array literal.
+    fn select(rt: &LuaRuntime, v: ViewId, selections: &str) {
+        rt.lua()
+            .globals()
+            .set("TEST_VIEW", crate::view::ViewHandle::new(v))
+            .unwrap();
+        rt.exec(&format!("TEST_VIEW:set_selections({selections})"))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cua_tab_replaces_every_selection_in_one_undo() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abc\ndef")
+            .unwrap();
+        // One selection runs backwards.
+        select(
+            &rt,
+            v,
+            "{ { anchor = 1, head = 2 }, { anchor = 6, head = 5 } }",
+        );
+        key(&mut r, &rt, &mut d, v, "<tab>");
+        assert_eq!(view_text(&rt, v), "a\tc\nd\tf");
+        assert!(undo(&rt, v));
+        assert_eq!(view_text(&rt, v), "abc\ndef");
+    }
+
+    #[tokio::test]
+    async fn cua_enter_replaces_every_selection_and_indents_in_one_undo() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        runtime_define(
+            &rt,
+            r#"iota.command.define("attach", function(ctx) ctx.buffer:set_language("rust") end)"#,
+        );
+        cmd(&mut r, &rt, &mut d, v, "attach", &[]);
+        let text = "fn f() {\n    a();XXb();\n    c();XXd();\n}\n";
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, text).unwrap();
+        let first = text.find("XX").unwrap();
+        let second = text.rfind("XX").unwrap();
+        select(
+            &rt,
+            v,
+            &format!(
+                "{{ {{ anchor = {first}, head = {} }}, {{ anchor = {second}, head = {} }} }}",
+                first + 2,
+                second + 2
+            ),
+        );
+        key(&mut r, &rt, &mut d, v, "<cr>");
+        assert_eq!(
+            view_text(&rt, v),
+            "fn f() {\n    a();\n    b();\n    c();\n    d();\n}\n"
+        );
+        assert!(undo(&rt, v));
+        assert_eq!(view_text(&rt, v), text);
+    }
+
+    /// The key over a selection does what it does without one, so a mode's
+    /// soft tab replaces the selection too.
+    #[tokio::test]
+    async fn cua_tab_over_a_selection_takes_the_modes_tab() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/notes.md", dir.path().display());
+        edit(&mut r, &rt, &mut d, v, &path, "abc\n").await;
+        runtime_define(
+            &rt,
+            r#"iota.command.define("explain_tab", function(ctx)
+                 local t = iota.keymap.explain(ctx, { "<tab>" })
+                 WINNER = t.candidates[t.winner].origin
+               end)"#,
+        );
+        cmd(&mut r, &rt, &mut d, v, "explain_tab", &[]);
+        assert_eq!(
+            rt.eval::<String>("WINNER").unwrap(),
+            "mode:markdown (language)"
+        );
+        select(&rt, v, "{ { anchor = 1, head = 2 } }");
+        cmd(&mut r, &rt, &mut d, v, "explain_tab", &[]);
+        assert_eq!(rt.eval::<String>("WINNER").unwrap(), "state:insert");
+        key(&mut r, &rt, &mut d, v, "<tab>");
+        assert_eq!(view_text(&rt, v), "a  c\n");
+    }
+
+    /// With nothing selected the keys are whatever lies beneath the state's
+    /// map: the open completion menu's accept, else base.
+    #[tokio::test]
+    async fn cua_enter_and_tab_without_a_selection_reach_modes_and_base() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foobar foo")
+            .unwrap();
+        key(&mut r, &rt, &mut d, v, "C-n");
+        key(&mut r, &rt, &mut d, v, "C-n");
+        key(&mut r, &rt, &mut d, v, "<cr>");
+        assert_eq!(view_text(&rt, v), "foobar foobar");
+        key(&mut r, &rt, &mut d, v, "<cr>");
+        key(&mut r, &rt, &mut d, v, "<tab>");
+        assert_eq!(view_text(&rt, v), "foobar foobar\n\t");
+    }
+
     // ── Slice G-3: splits & windows ─────────────────────────────────────
 
     /// Drain the effect queue, keeping only the `Layout` effects as
@@ -11146,6 +11246,158 @@ pub(crate) mod tests {
         assert_eq!(view_text(&rt, v), "\ntwo\nthree\n", "the ring wraps");
     }
 
+    /// The unnamed register's first slot: the text of the last kill.
+    fn killed(rt: &LuaRuntime) -> String {
+        rt.eval::<String>(r#"local s = iota.register.get('"'); return s[1]"#)
+            .unwrap()
+    }
+
+    /// Answer a yank's clipboard read as a client that kept what was last
+    /// written to it does.
+    fn echo_clipboard(rt: &LuaRuntime, d: &mut Dispatcher) {
+        let mut held = None;
+        for effect in client_requests(rt) {
+            match effect {
+                crate::client_request::ClientRequestEffect::ClipboardWrite { text, .. } => {
+                    held = Some(text);
+                }
+                crate::client_request::ClientRequestEffect::ClipboardRead { command, .. } => {
+                    d.resolve(command, held.clone());
+                }
+                _ => {}
+            }
+        }
+        d.pump(rt.lua()).unwrap();
+    }
+
+    /// One caret per offset, given in ascending order.
+    fn place_carets(rt: &LuaRuntime, v: ViewId, at: &[usize]) {
+        let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+        let (view, buffer) = editor.view_and_buffer_mut(v).unwrap();
+        view.primary().move_to(buffer, at[0]).unwrap();
+        for &offset in &at[1..] {
+            view.add_cursor(buffer, offset).unwrap();
+        }
+    }
+
+    fn caret_heads(rt: &LuaRuntime, v: ViewId) -> Vec<usize> {
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let view = editor.view(v).unwrap();
+        let buffer = editor.buffer(view.buffer_id()).unwrap();
+        view.resolved_cursors(buffer)
+            .iter()
+            .map(|c| c.head)
+            .collect()
+    }
+
+    /// A kill taken with an argument ends in a newline and is still charwise:
+    /// the yank puts back exactly that text, whether it comes from the ring or
+    /// from a client's clipboard.
+    #[tokio::test]
+    async fn emacs_kill_line_with_an_argument_yanks_back_exactly() {
+        let text = "one\ntwo\nthree\nfour\nfive\n";
+        for (prefix, lines) in [
+            (&["M-1"][..], 1),
+            (&["M-2"][..], 2),
+            (&["C-u"][..], 4),
+            (&["C-u", "3"][..], 3),
+        ] {
+            for echoed in [false, true] {
+                let (rt, mut d, mut r, v) = setup_emacs();
+                r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, text).unwrap();
+                key(&mut r, &rt, &mut d, v, "M-<");
+                for k in prefix {
+                    key(&mut r, &rt, &mut d, v, k);
+                }
+                key(&mut r, &rt, &mut d, v, "C-k");
+                let rest: String = text.split_inclusive('\n').skip(lines).collect();
+                assert_eq!(view_text(&rt, v), rest, "{prefix:?} C-k");
+                key(&mut r, &rt, &mut d, v, "C-y");
+                if echoed {
+                    echo_clipboard(&rt, &mut d);
+                } else {
+                    decline_clipboard(&rt, &mut d);
+                }
+                assert_eq!(view_text(&rt, v), text, "{prefix:?}, echoed: {echoed}");
+            }
+        }
+    }
+
+    /// A clipboard that only echoes a newline-terminated kill adds nothing to
+    /// the ring, so `M-y` reaches the kill before it.
+    #[tokio::test]
+    async fn emacs_an_echoed_line_kill_is_not_a_new_ring_entry() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "one\ntwo\nthree\n")
+            .unwrap();
+        key(&mut r, &rt, &mut d, v, "M-<");
+        key(&mut r, &rt, &mut d, v, "M-1");
+        key(&mut r, &rt, &mut d, v, "C-k");
+        key(&mut r, &rt, &mut d, v, "C-n");
+        key(&mut r, &rt, &mut d, v, "M-1");
+        key(&mut r, &rt, &mut d, v, "C-k");
+        assert_eq!(view_text(&rt, v), "two\n");
+        key(&mut r, &rt, &mut d, v, "C-y");
+        echo_clipboard(&rt, &mut d);
+        assert_eq!(view_text(&rt, v), "two\nthree\n");
+        key(&mut r, &rt, &mut d, v, "M-y");
+        assert_eq!(view_text(&rt, v), "two\none\n");
+    }
+
+    /// The argument counts from point, as emacs's does: `M-2 C-k` leaves what
+    /// precedes point, `M-0 C-k` kills back to the line start and prepends,
+    /// and the prefix keys between two kills do not part them.
+    #[tokio::test]
+    async fn emacs_kill_line_argument_is_point_relative() {
+        let text = "one\ntwo\nthree\n";
+        for (at, keys, left, kill) in [
+            (5, &["M-2", "C-k"][..], "one\nt", "wo\nthree\n"),
+            (6, &["M-0", "C-k"][..], "one\no\nthree\n", "tw"),
+            (5, &["C-k", "M-0", "C-k"][..], "one\n\nthree\n", "two"),
+            (
+                0,
+                &["M-1", "C-k", "M-1", "C-k"][..],
+                "three\n",
+                "one\ntwo\n",
+            ),
+        ] {
+            let (rt, mut d, mut r, v) = setup_emacs();
+            r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, text).unwrap();
+            place_carets(&rt, v, &[at]);
+            for k in keys {
+                key(&mut r, &rt, &mut d, v, k);
+            }
+            assert_eq!(view_text(&rt, v), left, "{keys:?}");
+            assert_eq!(killed(&rt), kill, "{keys:?}");
+            key(&mut r, &rt, &mut d, v, "C-y");
+            decline_clipboard(&rt, &mut d);
+            assert_eq!(view_text(&rt, v), text, "{keys:?}");
+        }
+    }
+
+    /// Carets whose kills overlap take their union once, as one slot the
+    /// merged caret yanks back.
+    #[tokio::test]
+    async fn emacs_overlapping_kills_take_the_text_once() {
+        for (keys, text, left) in [
+            (&["M-1", "C-k"][..], "abcdef\nxy\n", "axy\n"),
+            (&["C-k"][..], "abcdef\nxy\n", "a\nxy\n"),
+            (&["M-d"][..], "abcdef xy", "a xy"),
+        ] {
+            let (rt, mut d, mut r, v) = setup_emacs();
+            r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, text).unwrap();
+            place_carets(&rt, v, &[1, 3]);
+            for k in keys {
+                key(&mut r, &rt, &mut d, v, k);
+            }
+            assert_eq!(view_text(&rt, v), left, "{keys:?}");
+            assert_eq!(caret_heads(&rt, v), vec![1], "{keys:?}");
+            key(&mut r, &rt, &mut d, v, "C-y");
+            decline_clipboard(&rt, &mut d);
+            assert_eq!(view_text(&rt, v), text, "{keys:?}");
+        }
+    }
+
     /// `<esc> f` is `M-f`; `M-^` joins with one space; `C-t` and `M-u` edit
     /// at point.
     #[tokio::test]
@@ -11168,6 +11420,71 @@ pub(crate) mod tests {
         key(&mut r, &rt, &mut d, v, "M-u");
         assert_eq!(view_text(&rt, v), "OFO bar");
         assert_eq!(caret_offset(&rt, v), 3);
+    }
+
+    /// The case commands take accented letters as part of the word and map
+    /// case by Unicode, point ending past the word whatever its new length.
+    #[tokio::test]
+    async fn emacs_case_commands_map_unicode_words() {
+        for (chord, text, word) in [
+            ("M-c", "été chaud", "Été"),
+            ("M-c", "ÉCOLE chaud", "École"),
+            ("M-u", "été chaud", "ÉTÉ"),
+            ("M-l", "ÉTÉ CHAUD", "été"),
+            ("M-u", "straße x", "STRASSE"),
+            ("M-l", "\u{130}S x", "i\u{307}s"),
+            ("M-c", "ΟΔΟΣ x", "Οδος"),
+            ("M-c", "ßA x", "Ssa"),
+            ("M-c", "“hELLO” x", "“Hello”"),
+            ("M-c", "1ST x", "1st"),
+        ] {
+            let (rt, mut d, mut r, v) = setup_emacs();
+            r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, text).unwrap();
+            key(&mut r, &rt, &mut d, v, "M-<");
+            key(&mut r, &rt, &mut d, v, chord);
+            let rest = &text[text.find(' ').unwrap()..];
+            assert_eq!(view_text(&rt, v), format!("{word}{rest}"), "{chord} {text}");
+            assert_eq!(caret_offset(&rt, v), word.len(), "{chord} {text}");
+        }
+    }
+
+    /// Several words and several carets are one undo step, and a caret lands
+    /// after its own word even where the next caret's text begins there.
+    #[tokio::test]
+    async fn emacs_case_commands_keep_every_caret_in_one_undo() {
+        for (keys, text, at, want, heads) in [
+            (&["M-u"][..], "été ça", &[0, 6][..], "ÉTÉ ÇA", &[5, 9][..]),
+            (
+                &["M-2", "M-c"][..],
+                "éTÉ ÇA va",
+                &[0][..],
+                "Été Ça va",
+                &[9][..],
+            ),
+            // Two carets in one word rewrite it once.
+            (&["M-u"][..], "straße x", &[0, 2][..], "STRASSE x", &[7][..]),
+            (&["M-c"][..], "straße x", &[0, 2][..], "Straße x", &[7][..]),
+            // The second span starts where the first ends, and grows.
+            (
+                &["M-l"][..],
+                "\u{130} CD",
+                &[0, 2][..],
+                "i\u{307} cd",
+                &[3, 6][..],
+            ),
+            (&["M-u"][..], "aß cd", &[0, 3][..], "ASS CD", &[3, 6][..]),
+        ] {
+            let (rt, mut d, mut r, v) = setup_emacs();
+            r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, text).unwrap();
+            place_carets(&rt, v, at);
+            for k in keys {
+                key(&mut r, &rt, &mut d, v, k);
+            }
+            assert_eq!(view_text(&rt, v), want, "{keys:?} {text}");
+            assert_eq!(caret_heads(&rt, v), heads, "{keys:?} {text}");
+            assert!(undo(&rt, v));
+            assert_eq!(view_text(&rt, v), text, "{keys:?} {text}");
+        }
     }
 
     /// `M-%` prompts for the pattern and the replacement, then enters the

@@ -166,6 +166,35 @@ local function paste_replacing(ctx, slots, linewise)
   ctx.view:end_undo_group()
 end
 
+-- What `token` is bound to beneath this state's map: a context without a state
+-- leaves the walk only the buffer's modes, when given a buffer, and base.
+local function beneath(token, view, buffer)
+  return iota.keymap.walk({ view = view, buffer = buffer }, { token }).run
+end
+
+-- `<cr>` / `<tab>`: a selection is replaced, as typing replaces it, and the key
+-- then does what it does beneath this state. With nothing selected the guard
+-- hands a mode's binding the key itself, so that help names what will run.
+local function replacing(token, desc)
+  return {
+    when = function(ctx)
+      return has_selection(ctx)
+        or beneath(token, ctx.view, ctx.buffer) == beneath(token, ctx.view)
+    end,
+    run = function(ctx)
+      local selected = has_selection(ctx)
+      if selected then
+        ctx.view:begin_undo_group()
+        delete_selections(ctx)
+      end
+      local plain = beneath(token, ctx.view, ctx.buffer)
+      if plain then plain(ctx) end
+      if selected then ctx.view:end_undo_group() end
+    end,
+    desc = desc,
+  }
+end
+
 -- ── Clipboard (G2-4) ─────────────────────────────────────────────────────────
 
 -- Grab each cursor's selection text; with no selection, the whole current line
@@ -253,7 +282,7 @@ end
 -- Like vim, cua redefines base's `insert` state — but stays there (modeless).
 -- Its fallback / commit replace a selection before inserting, and its keymap
 -- carries every cua chord, so nothing pollutes iota.keymap.base (G2-1). C-s
--- (save), C-z/C-y (undo/redo), <cr>/<tab> and the rest fall through to base.
+-- (save), C-z/C-y (undo/redo) and the rest fall through to base.
 
 iota.state.define("insert", {
   cursor = "bar",
@@ -306,6 +335,8 @@ iota.state.define("insert", {
     ["<del>"] = { run = function(ctx)
       if has_selection(ctx) then delete_selections(ctx) else ctx.view:delete_forward() end
     end, desc = "Delete the selection, or the character after the caret" },
+    ["<cr>"]  = replacing("<cr>", "Insert a newline, replacing any selection"),
+    ["<tab>"] = replacing("<tab>", "Insert a tab, replacing any selection"),
     -- Select-all (G2-3): one selection spanning the whole buffer.
     ["C-a"] = { run = function(ctx)
       ctx.view:set_selections({ { anchor = 0, head = ctx.buffer:len_bytes() } })
