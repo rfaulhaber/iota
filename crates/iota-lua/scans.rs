@@ -11,7 +11,7 @@ use crate::buffer::BufferHandle;
 use crate::command::Dispatcher;
 use crate::keymap::InputRouter;
 use crate::runtime::LuaRuntime;
-use crate::test_support::{key, set_state, setup, view_text};
+use crate::test_support::{key, set_state, setup, setup_emacs, view_text};
 use crate::view::ViewHandle;
 
 /// A vim normal-mode view on `text`, its caret at byte `at`.
@@ -107,6 +107,49 @@ async fn a_count_past_the_history_undoes_what_there_is() {
     feed(&rt, &mut d, &mut r, v, &["C-r"]);
     assert_eq!(view_text(&rt, v), "def");
     assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+/// The emacs argument gathers its own digits, so it has its own limit, and the
+/// package's loops their own ends.
+#[tokio::test]
+async fn an_emacs_argument_past_the_text_stops_at_its_edge() {
+    let text = "one two three\n\nfour (five) six\n".repeat(4);
+    let keys = [
+        "C-f", "C-b", "C-n", "C-p", "M-f", "M-b", "M-{", "M-}", "C-v", "M-v", "C-d", "<bs>", "C-k",
+        "M-d", "M-<bs>", "M-u",
+    ];
+    for token in keys {
+        let run = |digits: &[&str]| {
+            let (rt, mut d, mut r, v) = setup_emacs();
+            {
+                let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+                let (view, buffer) = editor.view_and_buffer_mut(v).unwrap();
+                buffer.insert(0, &text).unwrap();
+                view.primary().move_to(buffer, 50).unwrap();
+            }
+            feed(&rt, &mut d, &mut r, v, &["C-u"]);
+            feed(&rt, &mut d, &mut r, v, digits);
+            let start = Instant::now();
+            feed(&rt, &mut d, &mut r, v, &[token]);
+            assert!(start.elapsed() < Duration::from_secs(5), "{token}");
+            (view_text(&rt, v), head(&rt, v))
+        };
+        assert_eq!(run(&HUGE), run(&["9", "9", "9"]), "{token}");
+    }
+}
+
+#[tokio::test]
+async fn an_emacs_argument_does_not_insert_text_without_end() {
+    for (token, small) in [("x", "xx"), ("C-o", "\n\n")] {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        feed(&rt, &mut d, &mut r, v, &["C-u"]);
+        feed(&rt, &mut d, &mut r, v, &HUGE);
+        feed(&rt, &mut d, &mut r, v, &[token]);
+        assert_eq!(view_text(&rt, v), "", "{token}");
+        // The argument was consumed with the refusal.
+        feed(&rt, &mut d, &mut r, v, &["C-u", "2", token]);
+        assert_eq!(view_text(&rt, v), small, "{token}");
+    }
 }
 
 /// A register holding no keys queues nothing, which the injection queue's cap

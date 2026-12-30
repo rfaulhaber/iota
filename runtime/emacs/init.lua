@@ -36,10 +36,15 @@ end, { id = "emacs.view-closed" })
 -- a key that *feeds* the argument is marked `keeps_arg` so the wrapper
 -- below leaves it standing.
 
+-- The keymap engine's own limit on a count.
+local ARG_MAX = 99999999
+-- The most text one command inserts by repetition, in bytes.
+local REPEAT_MAX = 10 * 1024 * 1024
+
 local function feed_universal(ctx)
   local a = args[ctx.view:id()]
   if a and a.raw then
-    a.value = a.value * 4
+    a.value = math.min(a.value * 4, ARG_MAX)
   else
     args[ctx.view:id()] = { value = 4, raw = true }
   end
@@ -50,7 +55,7 @@ local function feed_digit(ctx, digit)
   local id = ctx.view:id()
   local a = args[id]
   if a and not a.raw then
-    a.value = a.value * 10 + digit
+    a.value = math.min(a.value * 10 + digit, ARG_MAX)
   else
     args[id] = { value = digit, raw = false }
   end
@@ -67,6 +72,25 @@ local function arg(ctx, default)
     return a.value
   end
   return ctx.count or default
+end
+
+-- Do `step` as many times as the argument says, or until it returns false: a
+-- command at the edge of the text has nothing left to repeat.
+local function repeated(ctx, step)
+  for _ = 1, arg(ctx, 1) do
+    if not step() then break end
+  end
+end
+
+-- `text` as many times as the argument says; nil, with a message, when that is
+-- more than an insertion should be.
+local function repeated_text(ctx, text)
+  local n = arg(ctx, 1)
+  if n * #text > REPEAT_MAX then
+    iota.message(string.format("%d repetitions is too much text to insert", n))
+    return nil
+  end
+  return string.rep(text, n)
 end
 
 -- ── Keyboard macros (K-14, docs/keybinding_packages.org §7) ──────────────────
@@ -94,7 +118,7 @@ local function kmacro_end(ctx)
 end
 
 local function kmacro_call(ctx)
-  if not kbd_macro then
+  if not kbd_macro or #kbd_macro == 0 then
     iota.message("No keyboard macro defined")
     return
   end
@@ -160,12 +184,19 @@ end
 
 local function char_left(buf, head, count)
   local pos = head
-  for _ = 1, count do pos = buf:prev_boundary(pos) or pos end
+  for _ = 1, count do
+    if pos == 0 then break end
+    pos = buf:prev_boundary(pos) or 0
+  end
   return pos, false
 end
 local function char_right(buf, head, count)
   local pos = head
-  for _ = 1, count do pos = buf:next_boundary(pos) or pos end
+  for _ = 1, count do
+    local after = buf:next_boundary(pos)
+    if not after then break end
+    pos = after
+  end
   return pos, false
 end
 local function line_start(buf, head, _count)
@@ -190,14 +221,7 @@ local function vertical(down)
     local target = down and math.min(line + count, buf:len_lines() - 1)
                         or  math.max(line - count, 0)
     local start = buf:line_to_byte(target)
-    local limit = start + math.min(col, buf:line_content_len(target))
-    local pos = start
-    while pos < limit do
-      local nb = buf:next_boundary(pos)
-      if not nb or nb > limit then break end
-      pos = nb
-    end
-    return pos, false
+    return buf:snap_to_boundary(start + math.min(col, buf:line_content_len(target))), false
   end
 end
 
@@ -211,6 +235,7 @@ end
 local function word_forward(buf, head, count)
   local pos, len = head, buf:len_bytes()
   for _ = 1, count do
+    if pos >= len then break end
     while pos < len and not is_word_at(buf, pos) do pos = buf:next_boundary(pos) or len end
     while pos < len and is_word_at(buf, pos) do pos = buf:next_boundary(pos) or len end
   end
@@ -219,6 +244,7 @@ end
 local function word_backward(buf, head, count)
   local pos = head
   for _ = 1, count do
+    if pos == 0 then break end
     pos = buf:prev_boundary(pos) or 0
     while pos > 0 and not is_word_at(buf, pos) do pos = buf:prev_boundary(pos) or 0 end
     while pos > 0 do
@@ -234,6 +260,7 @@ end
 local function paragraph_forward(buf, head, count)
   local line, last_line = buf:byte_to_line(head), buf:len_lines() - 1
   for _ = 1, count do
+    if line == last_line then break end
     -- leave the current paragraph (or blank run), then stop at the next blank
     while line < last_line and buf:line_content_len(line) == 0 do line = line + 1 end
     while line < last_line and buf:line_content_len(line) > 0 do line = line + 1 end
@@ -246,7 +273,8 @@ end
 local function paragraph_backward(buf, head, count)
   local line = buf:byte_to_line(head)
   for _ = 1, count do
-    if line > 0 then line = line - 1 end
+    if line == 0 then break end
+    line = line - 1
     while line > 0 and buf:line_content_len(line) == 0 do line = line - 1 end
     while line > 0 and buf:line_content_len(line - 1) > 0 do line = line - 1 end
     if line > 0 and buf:line_content_len(line) > 0 then line = line - 1 end
@@ -531,26 +559,37 @@ local function self_insert(ctx)
     feed_digit(ctx, tonumber(ctx.text))
     return
   end
-  local n = arg(ctx, 1)
-  ctx.view:insert(string.rep(ctx.text, n), { coalesce = true })
+  local text = repeated_text(ctx, ctx.text)
+  if not text then return end
+  ctx.view:insert(text, { coalesce = true })
   deactivate(ctx)
   this[ctx.view:id()], last[ctx.view:id()] = "self-insert", "self-insert"
 end
 
+-- One deletion per count, for as long as each finds something to delete.
+local function delete_counted(ctx, method)
+  repeated(ctx, function()
+    local before = ctx.buffer:len_bytes()
+    ctx.view[method](ctx.view)
+    return ctx.buffer:len_bytes() ~= before
+  end)
+end
+
 local function delete_char(ctx)
-  for _ = 1, arg(ctx, 1) do ctx.view:delete_forward() end
+  delete_counted(ctx, "delete_forward")
 end
 
 local function delete_backward_char(ctx)
-  for _ = 1, arg(ctx, 1) do ctx.view:delete_backward() end
+  delete_counted(ctx, "delete_backward")
 end
 
 -- `C-o`: a newline after point, point staying put.
 local function open_line(ctx)
-  local n = arg(ctx, 1)
+  local text = repeated_text(ctx, "\n")
+  if not text then return end
   local edits, carets = {}, {}
   for i, cur in ipairs(ctx.view:cursors()) do
-    edits[#edits + 1] = { op = "insert", at = cur.head, text = string.rep("\n", n) }
+    edits[#edits + 1] = { op = "insert", at = cur.head, text = text }
     carets[i] = cur.head
   end
   ctx.view:apply_operator(edits, carets)
@@ -672,10 +711,10 @@ local function keyboard_quit(ctx)
 end
 
 local function undo(ctx)
-  for _ = 1, arg(ctx, 1) do ctx.view:undo() end
+  repeated(ctx, function() return ctx.view:undo() end)
 end
 local function redo(ctx)
-  for _ = 1, arg(ctx, 1) do ctx.view:redo() end
+  repeated(ctx, function() return ctx.view:redo() end)
 end
 
 -- ── The state ────────────────────────────────────────────────────────────────

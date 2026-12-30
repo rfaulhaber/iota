@@ -20,12 +20,19 @@
 
 local function char_left(buf, head, count)
   local pos = head
-  for _ = 1, count do pos = buf:prev_boundary(pos) or pos end
+  for _ = 1, count do
+    if pos == 0 then break end
+    pos = buf:prev_boundary(pos) or 0
+  end
   return pos, false
 end
 local function char_right(buf, head, count)
   local pos = head
-  for _ = 1, count do pos = buf:next_boundary(pos) or pos end
+  for _ = 1, count do
+    local after = buf:next_boundary(pos)
+    if not after then break end
+    pos = after
+  end
   return pos, false
 end
 local function line_start(buf, head, _count)
@@ -51,14 +58,7 @@ local function vertical(down)
                         or  math.max(line - count, 0)
     local start = buf:line_to_byte(target)
     local content = buf:line_content_len(target)
-    local limit = start + math.min(col, content)
-    local pos = start
-    while pos < limit do
-      local nb = buf:next_boundary(pos)
-      if not nb or nb > limit then break end
-      pos = nb
-    end
-    return pos, false
+    return buf:snap_to_boundary(start + math.min(col, content)), false
   end
 end
 
@@ -67,12 +67,20 @@ end
 -- the start of the current / previous word.
 local function word_forward(buf, head, count)
   local pos = head
-  for _ = 1, count do pos = iota.text.next_word_start(buf, pos, "WORD") end
+  for _ = 1, count do
+    local after = iota.text.next_word_start(buf, pos, "WORD")
+    if after == pos then break end
+    pos = after
+  end
   return pos, false
 end
 local function word_backward(buf, head, count)
   local pos = head
-  for _ = 1, count do pos = iota.text.prev_word_start(buf, pos, "WORD") end
+  for _ = 1, count do
+    local before = iota.text.prev_word_start(buf, pos, "WORD")
+    if before == pos then break end
+    pos = before
+  end
   return pos, false
 end
 
