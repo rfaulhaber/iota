@@ -535,6 +535,8 @@ term that scales with buffer size is the incremental reparse (409 µs at
 highlighting is interactive by decision, with the deferred-=changed_ranges=
 contingency named in §6.5.
 
+/Amended 2026-12-30 (=docs/treesitter.org= §6.6):/ the reparse has a time budget. A render whose parse exceeds it (an unclosed quote in a large file) draws from the previous tree at the new offsets, and the parse finishes in the background.
+
 /As-built (Slice TS-1, 2026-07-06, pulled forward):/ the edit stream is a
 bounded per-buffer =SyntaxEdit= log recorded next to damage tracking and
 drained by the syntax layer (=docs/treesitter.org= §3); sync is lazy and

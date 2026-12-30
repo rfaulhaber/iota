@@ -94,6 +94,14 @@ trees are version-stamped, the edit log drains incrementally, and no
 consumer assumes the tree is current except through =sync=. Moving =sync=
 off-thread changes its call site, not its callers.
 
+*Amended 2026-12-30:* that last step is taken. An incremental reparse is usually sub-millisecond, but an unclosed quote or bracket sends tree-sitter into error recovery over the rest of the buffer, for tens of milliseconds in a 150 KB file and seconds in a 300 KB lua table. A consumer now chooses between three ways to bring the tree up to the buffer, all of which splice the edit log in first so that offsets always match the text:
+
+- =sync= parses to completion. Every structural consumer uses it (node queries, retained nodes, =syntax_captures=, and through them motions, text objects, selection growth and indentation), because acting on an approximate tree would edit the wrong text. In a buffer that is slow to parse those commands wait for the parse, as they always have.
+- =sync_within= gives up after a time budget and leaves the tree /inexact/: the previous structure at the new offsets.
+- =defer= does not parse at all.
+
+Only highlighting uses the last two (§6.6). =fork= copies the state and a text snapshot into a =Reparse= that finishes the parse on another thread, and =adopt= replays the edits typed meanwhile onto its result. A fork starts from the edited old tree instead of from nothing: the two give the same tree (checked over the bundled files and the random-edit tests), and the seeded parse is usually faster, often by several times.
+
 Highlighting (TS-3) adds the one consumer where stale-but-fast beats
 current-but-blocking; that is where the last-good-tree render rule lands.
 
@@ -102,14 +110,13 @@ expensive case moved to the background exactly along this seam. An attach on
 a buffer over =SYNC_PARSE_MAX= (64 KiB — the rust grammar measures ~4–5
 MB/s, so this is ~15 ms inline, the tolerable ceiling for an explicit
 command) snapshots the store (=TextStore::clone_box=), parses on the
-scheduler (=parse_snapshot=), and installs on the main thread via
-generation-stamped =Syntax::from_background= + =catch_up= over the edit log
+scheduler (=Syntax::from_snapshot=, injection layers included), and installs on the main thread via
+a generation-stamped =catch_up= over the edit log
 accumulated since the snapshot; a =catch_up= overflow respawns from a fresh
 snapshot. While pending, the buffer reads as detached — queries return their
 detached shapes, highlighting renders unstyled (the =line_spans= version
 guard, unchanged, is the "last good tree" rule in its degenerate no-tree
-form). Under-threshold attaches, incremental keystroke =sync=, and the
-overflow full reparse stay inline as this section describes; the four Lua
+form). Under-threshold attaches stay inline as this section describes; the Lua
 query methods still sync-on-access — a command that demands syntax pays for
 the tree it asks for.
 
@@ -218,6 +225,8 @@ render slice (with a one-entry default palette); TS-3 populates them.
   innermost/most-specific capture ends up on top — nvim-style, good enough for
   v1; revisit if a grammar's query order fights it.
 
+  /As built:/ all of a line's captures are painted in one sweep over their boundaries (=paint_all=), O(n log n) in the captures. The overlays, diagnostics and selections painted on top go through the same sweep. A randomized test holds it to the rule as stated, one paint at a time.
+
 - HL-7 :: Debug client renders spans as truecolor SGR sequences, emitted only
   for non-default styles.
 
@@ -297,6 +306,41 @@ a frame late) — not moving the span queries. Re-measure via the harness
 when injections (TS-7) multiply the per-line query work, and at larger
 viewport heights (~7 µs/line puts a 200-line repaint at ~1.4 ms — an
 event cost, not a keystroke cost, but worth watching).
+
+** 6.6 Bounded worst cases (2026-12-30)
+§6.5 measured ordinary text. Two kinds of input were unbounded: a line with very many captures, and an edit whose reparse is slow. Each now has a limit on the main thread.
+
+*Long lines.* Syntax highlighting stops =STYLED_LINE_MAX= (32 KiB) into a line and the rest renders in the default style. The whole line is resent whenever anything on it changes, so its styled runs cost query, encode, decode and draw time on every keystroke. Search matches, diagnostics and selections are not cut off.
+
+*Slow reparses.* A render gives its incremental reparse 4 ms (=REPARSE_BUDGET=), or 16 ms when the edit log overflowed and it has to start from nothing. Past that it draws from the inexact tree, which colors everything but the edited text correctly, and =syntax_jobs= finishes the parse in the background. The rules:
+
+- One job per buffer. Typing on while it runs starts nothing; when it lands, its tree is adopted with the later edits spliced in, and the render that follows parses those edits inline or in one more job.
+- A job whose text has been edited may run for 250 ms (=STALE_PARSE_GRACE=) and is then abandoned for one on the current text. That matters after an unclosed quote is closed: the slow parse is pointless and would hold up the fast one.
+- Once a buffer exceeds its budget, renders stop trying and defer at once, until a background parse finishes within the budget.
+- After an overflow no tree describes the text, so it renders unstyled until the job lands.
+- A finished parse can restyle lines nobody edited, at a version every window has already drawn. =highlight::epoch= moves when that happens (and on attach and detach), and a window whose last render has another epoch gets a snapshot.
+- Without =SyntaxJobs= (headless embeddings) nothing would finish a deferred parse, so renders sync to completion.
+
+The time limit needs one trick. Tree-sitter polls its progress callback every hundred operations, and a single operation can lex an unclosed string to the end of the buffer, so the callback alone overran a 4 ms deadline to 11 ms. After the deadline the read callback reports the end of the text, which brings the next poll at once: 4.0–4.9 ms measured.
+
+Measured in release with =measure_highlight_worst= (an =#[ignore]=d harness in =iota-server=), in milliseconds. /Key/ is the edit, its render and the wire encoding, all on the main thread; /later/ is the slowest render that installed a background tree; /settled/ is the time from the key until the tree matched the text. The =vim/init.lua= rows are the slowest of four positions. Before, everything happened in the key, except that a large attach parsed in the background.
+
+| Input                                        | Before: longest freeze |  Key | Later | Settled |
+|----------------------------------------------+------------------------+------+-------+---------|
+| one-line JSON, 100 KiB: open                 |                    288 |  0.1 |   7.8 |      30 |
+| one-line JSON, 100 KiB: a digit              |                    289 |  7.5 |     - |     7.5 |
+| one-line JSON, 400 KiB: open                 |                  4,391 |  0.1 |   6.6 |      91 |
+| one-line JSON, 400 KiB: a digit              |                  4,321 | 12.7 |     - |      13 |
+| one-line JSON, 1 MiB: open                   |                 29,310 |  2.2 |   7.2 |     227 |
+| one-line JSON, 1 MiB: a digit                |                 28,575 |  6.6 |   6.8 |      26 |
+| =vim/init.lua= (147 KB): a letter            |                    3.1 |  2.9 |     - |     2.9 |
+| =vim/init.lua=: an unclosed ~"~              |                     27 |  4.6 |   0.4 |      36 |
+| =vim/init.lua=: an unclosed ~(~              |                    5.4 |  4.1 |   0.1 |     9.4 |
+| 300 KiB lua table: an unclosed ~"~           |                  6,521 |  4.1 |   1.6 |   6,719 |
+| 300 KiB lua table: the next letter           |                  6,675 | 0.05 |   0.2 |   7,040 |
+| 300 KiB lua table: both deleted              |                     74 | 0.05 |   9.1 |      77 |
+| 300 KiB lua table: an unclosed ~(~           |                    7.7 |  4.2 |   0.1 |      11 |
+| 10,000 search matches on one line: a render  |                     72 |  1.6 |     - |     1.6 |
 
 * 7. Retained node handles and structural objects (TS-4)
 TS-4 gives Lua a /retained/ handle onto one tree node — the navigation
@@ -678,7 +722,8 @@ recorded so a grammar upgrade has a baseline:
   ships the markdown grammar whose block/inline split is built for it.)/
 - *Parse cancellation/budget*: irrelevant while sync is synchronous;
   becomes the progress-callback + cancellation-token pattern (CLAUDE.md
-  handoff rules) when parsing moves to the background domain.
+  handoff rules) when parsing moves to the background domain. /(Landed 2026-12-30, §4 and §6.6.)/
+- *Structural commands in a slow buffer* wait for the whole parse (§4), including the automatic indent on =<cr>=. A budget there needs an answer for what the command does without a tree.
 - *Grammar versioning*: compiled-in grammars pin their versions in
   =Cargo.lock=; a mismatch between grammar and bundled queries is a build
   error, not a runtime condition. Revisit with dynamic loading.
@@ -772,6 +817,8 @@ this), and toml front-matter (=plus_metadata=) riding TS-6's grammar.
   payoff (fence-aware text objects) that deserves its own slice once
   highlighting proves the forest.
 
+  /Amended 2026-12-30:/ layers parse wherever the root does. A background attach or reparse brings its layers with it, and a render's budget covers both.
+
 ** 11.2 Tests
 Fence e2e (a ```rust fence's =fn= renders the keyword style at exact
 offsets); inline emphasis through the =markdown_inline= layer; toml
@@ -839,3 +886,12 @@ matters more than the /what/ here:
   root, inline layer, and fence layer all painting in one screen.
 - 772 workspace tests (15 new across the slice); the harness now runs both
   sources permanently.
+
+*Region maintenance amended (2026-12-30).* Comparing each edit of a batch with each region was wrong for a batch of several edits, whose offsets are each relative to the text the previous one left, and for several batches between two syncs. A stale region then kept its old tree or lost its layer. What holds:
+
+- A batch is first composed into a =Splice=: disjoint, ascending stretches with their position both before and after the whole batch. Regions, unsettled windows and changed ranges are all carried across that, so everything =Syntax= holds is always in the frame of its =version=. Regions and stretches are both sorted, so the edits × regions scan is gone too.
+- A region remembers its /extent/, the text its injection match depends on. For a fence that includes the info string, so renaming the language drops the old layer although the fence's content did not change.
+- Reconciling looks only at /windows/: edited text plus the root's changed ranges, widened until no region is cut by an edge. Inside a window discovery decides everything; a region it does not find is gone, and one it finds again unchanged keeps its tree.
+- The new forest replaces the old one only after every region has parsed, so an interrupted pass changes nothing.
+
+The random tests apply batches of one to several edits in the reverse order multiple cursors produce, with one or more batches between syncs, and compare every layer with a fresh parse after each sync. A region with a syntax error is compared by extent only: tree-sitter's error recovery inside an included range depends on the range's absolute offset, so a shifted erroneous region may be repaired differently from a fresh one.

@@ -67,8 +67,10 @@ pub(crate) fn put(lua: &Lua, id: BufferId, syntax: Syntax) {
     });
 }
 
-/// Drop `id`'s syntax state, ready or pending (language detach).
+/// Drop `id`'s syntax state, ready or pending (language detach), and stop its
+/// background parse.
 pub(crate) fn remove(lua: &Lua, id: BufferId) {
+    crate::syntax_jobs::forget(lua, id);
     if let Some(mut store) = lua.app_data_mut::<SyntaxStore>() {
         store.map.remove(&id);
         store.pending.remove(&id);
@@ -89,10 +91,8 @@ pub(crate) fn language_of(lua: &Lua, id: BufferId) -> Option<String> {
 /// Begin a background attach: mint a fresh generation, drop any ready tree
 /// (queries go detached while the parse runs), and record the pending marker.
 /// A second attach while pending mints a *newer* generation, so the earlier
-/// parse's result is discarded on arrival by the generation check. There is no
-/// job to abort — and aborting would not help: the tree-sitter parse has no
-/// await points to observe cancellation at, so discarding the stale result is
-/// the only cancellation available (`docs/async-loop.org` AL1-7).
+/// parse's result is discarded on arrival by the generation check even if its
+/// job finished before it could be canceled (`docs/async-loop.org` AL1-7).
 pub(crate) fn begin_pending(lua: &Lua, id: BufferId, name: &str) -> u64 {
     with_store(lua, |store| {
         let generation = store.next_generation;
