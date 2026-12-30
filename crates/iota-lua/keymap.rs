@@ -6134,6 +6134,37 @@ pub(crate) mod tests {
         assert!(editor.buffer(bid).unwrap().is_modified());
     }
 
+    /// A read-only file is asked about the same way: declining leaves it,
+    /// yes replaces it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn save_prompts_to_overwrite_a_read_only_file() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (rt, mut d, mut r, v) = setup_cua();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/ro.txt", dir.path().display());
+        edit(&mut r, &rt, &mut d, v, &path, "original").await;
+        fs_err::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if fs_err::metadata(&path).unwrap().uid() == 0 {
+            return;
+        }
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "X").unwrap();
+
+        for (answer, on_disk) in [("n", "original"), ("y", "Xoriginal")] {
+            cmd(&mut r, &rt, &mut d, v, "save", &[]);
+            let (id, message) = drive_to_prompt(&rt, &mut d).await.unwrap();
+            assert_eq!(message, format!("{path} is read-only; overwrite? (y/n) "));
+            d.resolve(id, Some(answer.to_owned()));
+            drive_io(&rt, &mut d).await;
+            assert_eq!(fs_err::read_to_string(&path).unwrap(), on_disk);
+        }
+        assert_eq!(
+            fs_err::metadata(&path).unwrap().mode() & 0o777,
+            0o444,
+            "the mode is the file's own"
+        );
+    }
+
     /// vim's `:w!` is the answer spelled as a command: no prompt, the file
     /// is overwritten.
     #[tokio::test]
@@ -12380,6 +12411,50 @@ pub(crate) mod tests {
             last_message(&rt).as_deref(),
             Some("workspace-close: the default workspace cannot be closed")
         );
+    }
+
+    /// The session save parks, and an edit made meanwhile is unsaved work
+    /// like any other: it stops the close unless that was forced.
+    #[tokio::test]
+    async fn workspace_close_counts_again_after_saving_the_session() {
+        for forced in [false, true] {
+            let (rt, mut d, mut r, v) = setup();
+            let (_dir, _root) = session_fixture(&rt);
+            runtime_define(
+                &rt,
+                r#"
+                WS_B = iota.workspace.create("/ws-b")
+                B = iota.create_buffer("", { workspace = WS_B })
+                iota.command.define("show_b", function(ctx) iota.buffer.show(ctx, B) end)
+                "#,
+            );
+            cmd(&mut r, &rt, &mut d, v, "show_b", &[]);
+            let (_c, focused, _w) = last_layout(&rt);
+            let name = if forced {
+                "workspace-close!"
+            } else {
+                "workspace-close"
+            };
+            cmd(&mut r, &rt, &mut d, focused, name, &[]);
+            assert_eq!(d.parked_count(), 1, "parked on the session write");
+            rt.exec(r#"B:insert(0, "typed meanwhile")"#).unwrap();
+            drive_io(&rt, &mut d).await;
+
+            let open = rt.eval::<bool>("return iota.buffer.is_open(B)").unwrap();
+            assert_eq!(open, !forced);
+            assert_eq!(
+                rt.eval::<usize>("return #iota.workspace.list()").unwrap(),
+                if forced { 1 } else { 2 }
+            );
+            if !forced {
+                assert_eq!(
+                    last_message(&rt).as_deref(),
+                    Some(
+                        "workspace-close: 1 modified buffer in ws-b; save them or use workspace-close!"
+                    )
+                );
+            }
+        }
     }
 
     #[tokio::test]

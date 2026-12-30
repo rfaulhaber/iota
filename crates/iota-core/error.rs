@@ -71,6 +71,11 @@ pub enum Error {
         appeared: bool,
     },
 
+    /// An existing file the process may not write. A rename would replace it
+    /// all the same, so a save has to be forced to do that.
+    #[error("{path} is read-only")]
+    ReadOnly { path: camino::Utf8PathBuf },
+
     #[error("journal {path}: {reason}")]
     MalformedJournal {
         path: camino::Utf8PathBuf,

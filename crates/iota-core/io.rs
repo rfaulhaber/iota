@@ -160,8 +160,7 @@ impl Expected {
 }
 
 /// The F1-3 comparison: `current` is what the write found at `target`
-/// (`None` for nothing), decided under the same metadata read that decides
-/// the mode, so no await separates the check from the rename.
+/// (`None` for nothing).
 fn check_expected(
     target: &Utf8Path,
     expected: Expected,
@@ -185,12 +184,23 @@ fn check_expected(
 /// decodes to UTF-8 internally, and constructs a fresh [`Buffer`] with
 /// `file_path` set, `modified = false`, and `lossy_load` set if invalid
 /// bytes were replaced.
+///
+/// Only a regular file (or a link to one) is read: a FIFO blocks until some
+/// writer appears and a device may never end, so anything else is refused on
+/// its metadata, without being opened.
 pub async fn load_buffer(path: &Utf8Path) -> Result<Buffer> {
     // The identity is taken *before* the bytes (F1-2): a foreign write landing
     // between the two calls then pairs new bytes with an old identity — a
     // spurious conflict on the next save, never a silent overwrite. Symlinks
     // are followed, since the referent is what a save's rename replaces.
-    let identity = FileIdentity::from_metadata(&fs_err::tokio::metadata(path).await?);
+    let metadata = fs_err::tokio::metadata(path).await?;
+    if metadata.is_dir() {
+        return Err(refuse(format!("{path} is a directory")));
+    }
+    if !metadata.is_file() {
+        return Err(refuse(format!("{path} is not a regular file")));
+    }
+    let identity = FileIdentity::from_metadata(&metadata);
     let bytes = fs_err::tokio::read(path).await?;
     let encoding = encoding::detect(&bytes);
     let (text, lossy) = encoding::decode(&bytes, encoding);
@@ -206,8 +216,8 @@ pub async fn load_buffer(path: &Utf8Path) -> Result<Buffer> {
 /// `buffer.is_lossy_load()` is true and refuses if the buffer has no
 /// `file_path`. Unless `force`, refuses a file that changed on disk since
 /// the buffer recorded it (`Error::ChangedOnDisk`, docs/async-loop.org
-/// §8.5). On success, clears the buffer's modified flag and records the
-/// written file's identity.
+/// §8.5) and one the process may not write (`Error::ReadOnly`). On success,
+/// clears the buffer's modified flag and records the written file's identity.
 pub async fn save_buffer(buffer: &mut Buffer, force: bool) -> Result<()> {
     if buffer.is_lossy_load() {
         return Err(Error::LossyLoadNotAcknowledged);
@@ -245,6 +255,21 @@ pub async fn save_buffer(buffer: &mut Buffer, force: bool) -> Result<()> {
 ///   content. The setuid, setgid and sticky bits are deliberately dropped: a
 ///   text editor rewriting a file's contents must not carry privilege
 ///   annotations onto bytes the user just changed.
+/// - **An existing regular file keeps its owner and group** as far as the
+///   process may set them. The group decides who the middle digit of the mode
+///   admits: `0o640` under another group hands the file to different readers.
+///   So when the group cannot be kept its permission bits are cleared rather
+///   than granted to whichever group the new file got. The temp file is
+///   `0o600` until its ownership and mode are settled, so the content is never
+///   readable by more people than the finished file is.
+/// - **ACLs and extended attributes are not carried over**: they belong to
+///   the inode the rename replaces.
+/// - **A file the process may not write is refused** (`Error::ReadOnly`)
+///   unless the write is forced (`Expected::Any`). The rename itself needs
+///   only the directory, so without the check a read-only file would be
+///   replaced unasked. The kernel is asked, by opening the file for writing,
+///   since the mode bits say nothing of ACLs, immutable flags or root. A
+///   forced write keeps the read-only mode.
 /// - **A symlink is followed, never replaced.** The link resolves through
 ///   `canonicalize`, the temp file is created beside the *referent* (same
 ///   filesystem, so the rename cannot fail with `EXDEV`), and the referent's
@@ -263,12 +288,19 @@ pub async fn save_buffer(buffer: &mut Buffer, force: bool) -> Result<()> {
 ///   itself — not just the bytes — survives a crash. A filesystem that rejects
 ///   fsync on a directory is logged, not failed: the save has already landed.
 ///
-/// Non-Unix targets keep the plain temp-and-persist behavior; permissions and
-/// symlink semantics there are a separate model.
+/// Non-Unix targets keep the plain temp-and-persist behavior; ownership,
+/// permissions and symlink semantics there are a separate model, and a
+/// read-only file there fails the rename itself.
 ///
-/// On every platform the write first checks the target against `expected`
-/// (F1-3) — a mismatch is `Error::ChangedOnDisk` with nothing written — and
-/// returns the identity of the file it renamed into place, read off the temp
+/// On every platform the write checks the target against `expected` (F1-3)
+/// before it writes anything and again right before the rename, since the
+/// fsync between them can take long enough for another program to write the
+/// file. A mismatch is `Error::ChangedOnDisk` with the target untouched. A
+/// conflict outranks a read-only file: answering the read-only question
+/// forces the write, and that must not also overwrite a change nobody was
+/// told about.
+///
+/// Returns the identity of the file it renamed into place, read off the temp
 /// file before the rename so it can describe nobody else's write (F1-2).
 pub async fn write_atomic(
     target: &Utf8Path,
@@ -277,7 +309,7 @@ pub async fn write_atomic(
 ) -> Result<FileIdentity> {
     let target_owned = target.to_owned();
     let join_result = tokio::task::spawn_blocking(move || {
-        write_atomic_blocking(&target_owned, &bytes, expected, None)
+        write_atomic_blocking(&target_owned, &bytes, expected, None, || {})
     })
     .await;
 
@@ -298,6 +330,7 @@ pub async fn write_atomic_private(target: &Utf8Path, bytes: Vec<u8>) -> Result<F
             &bytes,
             Expected::Any,
             Some(PRIVATE_FILE_MODE),
+            || {},
         )
     })
     .await;
@@ -319,7 +352,6 @@ const NEW_FILE_MODE: u32 = 0o666;
 /// A refusal with no dedicated error variant. [`Error::Io`] is transparent, so
 /// `message` is what the io-effect job hands Lua under the generic `io_write`
 /// code.
-#[cfg(unix)]
 fn refuse(message: String) -> Error {
     Error::Io(std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
@@ -331,25 +363,41 @@ fn refuse(message: String) -> Error {
 #[cfg(unix)]
 struct WriteTarget {
     destination: Utf8PathBuf,
-    /// The mode the finished file must carry; `None` for a file that does
-    /// not exist yet.
-    mode: Option<u32>,
     /// The file currently at the destination (the referent, behind a
     /// symlink); `None` when there is none.
-    current: Option<FileIdentity>,
+    existing: Option<Existing>,
+}
+
+/// What a save compares with, and reproduces of, the file it replaces.
+#[cfg(unix)]
+struct Existing {
+    identity: FileIdentity,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+}
+
+#[cfg(unix)]
+impl Existing {
+    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            identity: FileIdentity::from_metadata(metadata),
+            mode: metadata.mode() & 0o777,
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+        }
+    }
 }
 
 #[cfg(unix)]
 fn resolve_write_target(target: &Utf8Path) -> Result<WriteTarget> {
-    use std::os::unix::fs::PermissionsExt;
-
     let metadata = match fs_err::symlink_metadata(target) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(WriteTarget {
                 destination: target.to_owned(),
-                mode: None,
-                current: None,
+                existing: None,
             });
         }
         Err(err) => return Err(Error::Io(err)),
@@ -375,8 +423,7 @@ fn resolve_write_target(target: &Utf8Path) -> Result<WriteTarget> {
         }
         return Ok(WriteTarget {
             destination: resolved,
-            mode: Some(referent.permissions().mode() & 0o777),
-            current: Some(FileIdentity::from_metadata(&referent)),
+            existing: Some(Existing::from_metadata(&referent)),
         });
     }
 
@@ -387,8 +434,7 @@ fn resolve_write_target(target: &Utf8Path) -> Result<WriteTarget> {
     }
     Ok(WriteTarget {
         destination: target.to_owned(),
-        mode: Some(metadata.permissions().mode() & 0o777),
-        current: Some(FileIdentity::from_metadata(&metadata)),
+        existing: Some(Existing::from_metadata(&metadata)),
     })
 }
 
@@ -404,30 +450,96 @@ fn sync_parent_dir(dir: &Utf8Path) {
     }
 }
 
+/// Refuse `destination`, a regular file, when the process may not write it.
+/// Any other failure to open it (a running executable is `ETXTBSY`) says
+/// nothing about permission, and the rename does not need the file open.
+#[cfg(unix)]
+fn check_writable(target: &Utf8Path, destination: &Utf8Path) -> Result<()> {
+    match fs_err::OpenOptions::new().write(true).open(destination) {
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Err(Error::ReadOnly {
+            path: target.to_owned(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Give `file` the owner and group of the file it replaces, and return the
+/// mode it may carry: `mode`, or `mode` without its group bits when the group
+/// could not be kept, since they would admit a different group. Must run
+/// before the mode is set, because a chown may clear bits.
+#[cfg(unix)]
+fn keep_ownership(
+    file: &std::fs::File,
+    (uid, gid): (u32, u32),
+    mode: u32,
+    target: &Utf8Path,
+) -> Result<u32> {
+    use std::os::unix::fs::{MetadataExt, fchown};
+
+    let made = file.metadata()?;
+    if (made.uid(), made.gid()) == (uid, gid)
+        || fchown(file, Some(uid), Some(gid)).is_ok()
+        || made.gid() == gid
+    {
+        return Ok(mode);
+    }
+    match fchown(file, None, Some(gid)) {
+        Ok(()) => Ok(mode),
+        Err(err) => {
+            log::warn!(
+                "cannot keep group {gid} on {target} ({err}); saved without group permissions"
+            );
+            Ok(mode & !0o070)
+        }
+    }
+}
+
+/// The body of [`write_atomic`]. `synced` runs between the fsync and the last
+/// look at the target: a test's way into that window.
 #[cfg(unix)]
 fn write_atomic_blocking(
     target: &Utf8Path,
     bytes: &[u8],
     expected: Expected,
     mode_override: Option<u32>,
+    synced: impl FnOnce(),
 ) -> Result<FileIdentity> {
     use std::os::unix::fs::PermissionsExt;
 
     let WriteTarget {
         destination,
-        mode,
-        current,
+        existing,
     } = resolve_write_target(target)?;
-    check_expected(target, expected, current)?;
-    // A private write pins the mode instead of reproducing the target's.
-    let mode = mode_override.or(mode);
+    check_expected(
+        target,
+        expected,
+        existing.as_ref().map(|file| file.identity),
+    )?;
+    if existing.is_some() && expected != Expected::Any {
+        check_writable(target, &destination)?;
+    }
     let parent = parent_dir_for_temp(&destination);
+    let new_file = existing.is_none() && mode_override.is_none();
     let mut temp = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(
-            mode.unwrap_or(NEW_FILE_MODE),
-        ))
+        .permissions(std::fs::Permissions::from_mode(if new_file {
+            NEW_FILE_MODE
+        } else {
+            PRIVATE_FILE_MODE
+        }))
         .tempfile_in(&parent)?;
     std::io::Write::write_all(&mut temp, bytes)?;
+    // A private write pins the mode, and the process's own ownership with it,
+    // instead of reproducing the target's.
+    let mode = match (mode_override, &existing) {
+        (Some(mode), _) => Some(mode),
+        (None, Some(file)) => Some(keep_ownership(
+            temp.as_file(),
+            (file.uid, file.gid),
+            file.mode,
+            target,
+        )?),
+        (None, None) => None,
+    };
     if let Some(mode) = mode {
         // `Builder::permissions` is filtered by the umask — right for a file
         // being created, wrong for one whose mode is being reproduced, which
@@ -436,6 +548,19 @@ fn write_atomic_blocking(
     }
     temp.as_file().sync_all()?;
     let landed = FileIdentity::from_metadata(&temp.as_file().metadata()?);
+    synced();
+    if expected != Expected::Any {
+        let now = resolve_write_target(target)?;
+        check_expected(target, expected, now.existing.map(|file| file.identity))?;
+        // A symlink pointed elsewhere meanwhile: the temp file sits beside a
+        // file `target` no longer names.
+        if now.destination != destination {
+            return Err(Error::ChangedOnDisk {
+                path: target.to_owned(),
+                appeared: false,
+            });
+        }
+    }
     temp.persist(&destination).map_err(|e| Error::Io(e.error))?;
     sync_parent_dir(&parent);
     Ok(landed)
@@ -447,18 +572,24 @@ fn write_atomic_blocking(
     bytes: &[u8],
     expected: Expected,
     _mode_override: Option<u32>,
+    synced: impl FnOnce(),
 ) -> Result<FileIdentity> {
-    let current = match fs_err::metadata(target) {
-        Ok(metadata) => Some(FileIdentity::from_metadata(&metadata)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(Error::Io(err)),
+    let check = || -> Result<()> {
+        let current = match fs_err::metadata(target) {
+            Ok(metadata) => Some(FileIdentity::from_metadata(&metadata)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(Error::Io(err)),
+        };
+        check_expected(target, expected, current)
     };
-    check_expected(target, expected, current)?;
+    check()?;
     let parent = parent_dir_for_temp(target);
     let mut temp = tempfile::NamedTempFile::new_in(&parent)?;
     std::io::Write::write_all(&mut temp, bytes)?;
     temp.as_file().sync_all()?;
     let landed = FileIdentity::from_metadata(&temp.as_file().metadata()?);
+    synced();
+    check()?;
     temp.persist(target).map_err(|e| Error::Io(e.error))?;
     Ok(landed)
 }
@@ -490,6 +621,40 @@ pub fn create_private_dirs(dir: &Utf8Path) -> std::io::Result<()> {
 #[cfg(not(unix))]
 pub fn create_private_dirs(dir: &Utf8Path) -> std::io::Result<()> {
     fs_err::create_dir_all(dir.as_std_path())
+}
+
+/// Whether a file can be created in the state directory `dir`, making the
+/// directory if it is missing. Tried rather than looked up: permissions, a
+/// read-only filesystem and a file in the way all answer the same. Synchronous,
+/// for the one caller that needs the answer before going on (a quit, WS-21).
+pub fn can_write_private(dir: &Utf8Path) -> bool {
+    create_private_dirs(dir).is_ok() && tempfile::NamedTempFile::new_in(dir).is_ok()
+}
+
+/// Rename the file at `path` to the first free name among `<path>.bak`,
+/// `<path>.bak2`, `<path>.bak3` and so on, so it survives the one about to be
+/// written in its place. A missing file is nothing to set aside.
+pub async fn set_aside(path: &Utf8Path) -> Result<()> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let exists = |path: &Utf8Path| match fs_err::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        };
+        if !exists(&path)? {
+            return Ok(());
+        }
+        let mut aside = Utf8PathBuf::from(format!("{path}.bak"));
+        let mut n = 1u32;
+        while exists(&aside)? {
+            n += 1;
+            aside = Utf8PathBuf::from(format!("{path}.bak{n}"));
+        }
+        Ok(fs_err::rename(&path, &aside)?)
+    })
+    .await
+    .map_err(|join_err| Error::Io(std::io::Error::other(join_err)))?
 }
 
 // ── Crash-recovery journals (workspaces_sessions.org WS-19) ──────────
@@ -1171,6 +1336,278 @@ mod tests {
 
         assert!(matches!(err, Error::ChangedOnDisk { .. }), "{err}");
         assert_eq!(fs_err::read(&referent).unwrap(), b"changed behind the link");
+    }
+
+    /// A write landing during the save's fsync is a conflict like any earlier
+    /// one: it survives, and no temp file is left behind.
+    #[test]
+    fn a_write_landing_during_the_fsync_is_a_conflict() {
+        let dir = tempdir();
+        let path = path_in(&dir, "a.txt");
+        fs_err::write(&path, b"original").unwrap();
+        let expected = Expected::File(identity_of(&path));
+
+        let err = write_atomic_blocking(&path, b"mine", expected, None, || {
+            fs_err::write(&path, b"theirs, meanwhile").unwrap();
+        })
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                Error::ChangedOnDisk {
+                    appeared: false,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert_eq!(fs_err::read(&path).unwrap(), b"theirs, meanwhile");
+        assert_eq!(fs_err::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_file_appearing_during_the_fsync_is_a_conflict() {
+        let dir = tempdir();
+        let path = path_in(&dir, "new.txt");
+
+        let err = write_atomic_blocking(&path, b"mine", Expected::NoFile, None, || {
+            fs_err::write(&path, b"theirs").unwrap();
+        })
+        .unwrap_err();
+
+        assert!(
+            matches!(err, Error::ChangedOnDisk { appeared: true, .. }),
+            "{err}"
+        );
+        assert_eq!(fs_err::read(&path).unwrap(), b"theirs");
+    }
+
+    /// The second look forgives what the first does: a file deleted
+    /// meanwhile, and anything at all for a forced write.
+    #[test]
+    fn a_deletion_or_a_forced_write_passes_the_second_look() {
+        let dir = tempdir();
+        let path = path_in(&dir, "a.txt");
+        fs_err::write(&path, b"original").unwrap();
+        let expected = Expected::File(identity_of(&path));
+
+        write_atomic_blocking(&path, b"recreated", expected, None, || {
+            fs_err::remove_file(&path).unwrap();
+        })
+        .unwrap();
+        assert_eq!(fs_err::read(&path).unwrap(), b"recreated");
+
+        write_atomic_blocking(&path, b"forced", Expected::Any, None, || {
+            fs_err::write(&path, b"theirs, meanwhile").unwrap();
+        })
+        .unwrap();
+        assert_eq!(fs_err::read(&path).unwrap(), b"forced");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_pointed_elsewhere_during_the_fsync_is_a_conflict() {
+        let dir = tempdir();
+        let referent = path_in(&dir, "real.txt");
+        let link = path_in(&dir, "link.txt");
+        fs_err::write(&referent, b"original").unwrap();
+        std::os::unix::fs::symlink(&referent, &link).unwrap();
+        let expected = Expected::File(identity_of(&referent));
+
+        let err = write_atomic_blocking(&link, b"mine", expected, None, || {
+            fs_err::remove_file(&link).unwrap();
+        })
+        .unwrap_err();
+
+        assert!(matches!(err, Error::ChangedOnDisk { .. }), "{err}");
+        assert_eq!(fs_err::read(&referent).unwrap(), b"original");
+        assert!(!link.exists());
+    }
+
+    /// Whether this process bypasses permission checks, which would make a
+    /// refusal test meaningless.
+    #[cfg(unix)]
+    fn is_root(dir: &tempfile::TempDir) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        fs_err::metadata(dir.path()).unwrap().uid() == 0
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_read_only_file_is_refused_unless_forced_and_keeps_its_mode() {
+        let dir = tempdir();
+        if is_root(&dir) {
+            return;
+        }
+        let path = path_in(&dir, "ro.txt");
+        fs_err::write(&path, b"original").unwrap();
+        chmod(&path, 0o444);
+        let mut buf = load_buffer(&path).await.unwrap();
+        buf.insert(0, "my ").unwrap();
+
+        let err = save_buffer(&mut buf, false).await.unwrap_err();
+        assert!(matches!(err, Error::ReadOnly { .. }), "{err}");
+        assert_eq!(err.to_string(), format!("{path} is read-only"));
+        assert_eq!(fs_err::read(&path).unwrap(), b"original");
+        assert!(buf.is_modified());
+
+        save_buffer(&mut buf, true).await.unwrap();
+        assert_eq!(fs_err::read(&path).unwrap(), b"my original");
+        assert_eq!(mode_of(&path), 0o444);
+        assert!(!buf.is_modified());
+    }
+
+    /// The two questions a refusal can lead to are answered with one force,
+    /// so the one that loses somebody's text is the one asked.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_conflict_outranks_a_read_only_file() {
+        let dir = tempdir();
+        let path = path_in(&dir, "ro.txt");
+        fs_err::write(&path, b"original").unwrap();
+        let mut buf = load_buffer(&path).await.unwrap();
+        fs_err::write(&path, b"theirs, meanwhile").unwrap();
+        chmod(&path, 0o444);
+
+        let err = save_buffer(&mut buf, false).await.unwrap_err();
+
+        assert!(matches!(err, Error::ChangedOnDisk { .. }), "{err}");
+    }
+
+    /// A supplementary group of this process other than the one its files
+    /// get, if it has one.
+    #[cfg(unix)]
+    fn another_group(own: u32) -> Option<u32> {
+        let out = std::process::Command::new("id").arg("-G").output().ok()?;
+        String::from_utf8(out.stdout)
+            .ok()?
+            .split_whitespace()
+            .filter_map(|gid| gid.parse().ok())
+            .find(|gid| *gid != own)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn save_keeps_the_group_of_the_file_it_replaces() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempdir();
+        let path = path_in(&dir, "shared.txt");
+        fs_err::write(&path, b"original").unwrap();
+        let own = fs_err::metadata(&path).unwrap().gid();
+        let Some(group) = another_group(own) else {
+            return;
+        };
+        // A group outside this user namespace is listed but cannot be set.
+        if std::os::unix::fs::chown(&path, None, Some(group)).is_err() {
+            return;
+        }
+        chmod(&path, 0o640);
+
+        let mut buf = load_buffer(&path).await.unwrap();
+        buf.insert(0, "my ").unwrap();
+        save_buffer(&mut buf, false).await.unwrap();
+
+        let saved = fs_err::metadata(&path).unwrap();
+        assert_eq!(saved.gid(), group);
+        assert_eq!(mode_of(&path), 0o640);
+        assert_eq!(fs_err::read(&path).unwrap(), b"my original");
+    }
+
+    /// A group the process may not set takes its permission bits with it.
+    #[cfg(unix)]
+    #[test]
+    fn a_group_that_cannot_be_kept_loses_its_permissions() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempdir();
+        let path = path_in(&dir, "f.txt");
+        let file = std::fs::File::from(fs_err::File::create(&path).unwrap());
+        let (uid, gid) = {
+            let made = file.metadata().unwrap();
+            (made.uid(), made.gid())
+        };
+        let keep = |uid, gid| keep_ownership(&file, (uid, gid), 0o664, &path).unwrap();
+
+        assert_eq!(keep(uid, gid), 0o664, "nothing to change");
+        if is_root(&dir) || gid == 0 {
+            return;
+        }
+        assert_eq!(keep(0, gid), 0o664, "only the owner is lost");
+        assert_eq!(keep(uid, 0), 0o604);
+        assert_eq!(keep(0, 0), 0o604);
+        assert_eq!(file.metadata().unwrap().gid(), gid);
+    }
+
+    #[tokio::test]
+    async fn loading_a_directory_says_so() {
+        let dir = tempdir();
+        let sub = path_in(&dir, "sub");
+        fs_err::create_dir(&sub).unwrap();
+
+        let err = load_buffer(&sub).await.unwrap_err();
+
+        assert_eq!(err.to_string(), format!("{sub} is a directory"));
+    }
+
+    /// A FIFO blocks its reader until a writer opens it, so it is refused
+    /// unopened, directly and behind a symlink.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn loading_a_fifo_is_refused_without_opening_it() {
+        let dir = tempdir();
+        let fifo = path_in(&dir, "pipe");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        let link = path_in(&dir, "link");
+        std::os::unix::fs::symlink(&fifo, &link).unwrap();
+
+        for path in [&fifo, &link] {
+            let outcome =
+                tokio::time::timeout(std::time::Duration::from_secs(2), load_buffer(path)).await;
+            if outcome.is_err() {
+                // Release the blocked reader so the failure can be reported.
+                let _ = fs_err::OpenOptions::new().write(true).open(&fifo);
+            }
+            let err = outcome.unwrap().unwrap_err();
+            assert_eq!(err.to_string(), format!("{path} is not a regular file"));
+        }
+    }
+
+    #[tokio::test]
+    async fn setting_a_file_aside_never_replaces_an_earlier_one() {
+        let dir = tempdir();
+        let path = path_in(&dir, "s.lua");
+        set_aside(&path).await.unwrap();
+        assert_eq!(fs_err::read_dir(dir.path()).unwrap().count(), 0);
+
+        for text in ["first", "second", "third"] {
+            fs_err::write(&path, text).unwrap();
+            set_aside(&path).await.unwrap();
+            assert!(!path.exists());
+        }
+
+        let read = |name| fs_err::read_to_string(path_in(&dir, name)).unwrap();
+        assert_eq!(read("s.lua.bak"), "first");
+        assert_eq!(read("s.lua.bak2"), "second");
+        assert_eq!(read("s.lua.bak3"), "third");
+    }
+
+    #[test]
+    fn a_state_directory_is_writable_when_a_file_can_be_made_in_it() {
+        let dir = tempdir();
+        let state = path_in(&dir, "a/b");
+        assert!(can_write_private(&state));
+        assert_eq!(fs_err::read_dir(&state).unwrap().count(), 0);
+
+        let file = path_in(&dir, "in-the-way");
+        fs_err::write(&file, b"").unwrap();
+        assert!(!can_write_private(&file));
+        #[cfg(unix)]
+        if !is_root(&dir) {
+            chmod(&state, 0o500);
+            assert!(!can_write_private(&state));
+            chmod(&state, 0o700);
+        }
     }
 
     // ── Journals (workspaces_sessions.org WS-19) ─────────────────────

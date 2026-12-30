@@ -1845,6 +1845,46 @@ mod tests {
         assert_eq!(f.disk_state(), "in_sync");
     }
 
+    /// A save-as moves the watch to the new file as it commits: neither its own
+    /// write nor the file it left announces anything, and the new file is
+    /// watched from then on.
+    #[tokio::test]
+    async fn a_save_as_never_fires_and_moves_the_watch() {
+        let mut f = fixture();
+        let a = f.open("a.txt", "one\n").await;
+        let b = f.path("b.txt");
+        cmd(&mut f.r, &f.rt, &mut f.d, f.v, "save", &[&b]);
+        note_paths(f.rt.lua());
+        drive_io(&f.rt, &mut f.d).await;
+        note_paths(f.rt.lua());
+        f.watched(&b).await;
+        f.grace().await;
+        assert!(f.seen().is_empty(), "{:?}", f.seen());
+        assert_eq!(f.disk_state(), "in_sync");
+
+        fs_err::write(&a, "the old file moves on\n").unwrap();
+        fs_err::write(&b, "someone else's\n").unwrap();
+        f.until("the hook", |f| !f.seen().is_empty()).await;
+        f.grace().await;
+        assert_eq!(f.seen(), vec![format!("modified {b}")]);
+    }
+
+    /// Until it commits, a save-as leaves the buffer watching its own file.
+    #[tokio::test]
+    async fn a_failed_save_as_keeps_the_watch_on_the_old_file() {
+        let mut f = fixture();
+        let a = f.open("a.txt", "one\n").await;
+        let nowhere = f.path("missing/b.txt");
+        cmd(&mut f.r, &f.rt, &mut f.d, f.v, "save", &[&nowhere]);
+        drive_io(&f.rt, &mut f.d).await;
+        note_paths(f.rt.lua());
+
+        fs_err::write(&a, "two words\n").unwrap();
+        f.until("the hook", |f| !f.seen().is_empty()).await;
+
+        assert_eq!(f.seen(), vec![format!("modified {a}")]);
+    }
+
     /// An announcement counts only against the belief it was made against:
     /// a save judged before its commit never brings the buffer back in sync
     /// through the watcher, yet the commit moves the belief, so the same

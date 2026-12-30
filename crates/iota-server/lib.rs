@@ -1024,6 +1024,13 @@ impl ServeLoop {
                 conn: Connection::new(),
             },
         );
+        self.note_attached();
+    }
+
+    /// Tell Lua how many clients are attached, for `iota.quit` to know
+    /// whether the one leaving takes the server with it.
+    fn note_attached(&self) {
+        iota_lua::ui::set_attached(self.runtime.lua(), self.persistent, self.sessions.len());
     }
 
     /// Route one message to session `id`, run the after-input step for that
@@ -1665,6 +1672,7 @@ impl ServeLoop {
         let Some(session) = self.sessions.remove(&id) else {
             return;
         };
+        self.note_attached();
         if session.transport.evicted() {
             // F-6: this connection was dropped for not draining its socket, not
             // by the user leaving — worth saying out loud, since from the
@@ -3868,7 +3876,7 @@ mod tests {
         client_a
             .send(FromClient::Notification(
                 ClientNotification::ExecuteCommand {
-                    command: "shutdown".to_owned(),
+                    command: "shutdown!".to_owned(),
                     args: vec![],
                 },
             ))
@@ -4096,7 +4104,7 @@ mod tests {
 
         c2.send(FromClient::Notification(
             ClientNotification::ExecuteCommand {
-                command: "shutdown".to_owned(),
+                command: "shutdown!".to_owned(),
                 args: vec![],
             },
         ))
@@ -4180,7 +4188,7 @@ mod tests {
 
         a.send(FromClient::Notification(
             ClientNotification::ExecuteCommand {
-                command: "shutdown".to_owned(),
+                command: "shutdown!".to_owned(),
                 args: vec![],
             },
         ))
@@ -4252,7 +4260,7 @@ mod tests {
 
         a.send(FromClient::Notification(
             ClientNotification::ExecuteCommand {
-                command: "shutdown".to_owned(),
+                command: "shutdown!".to_owned(),
                 args: vec![],
             },
         ))
@@ -7853,6 +7861,68 @@ mod tests {
             position_of(&log, before.unwrap()) < position_of(&log, detach.unwrap()),
             "{log:?}"
         );
+    }
+
+    /// The last client of a server that ends with it is asked before unsaved
+    /// text nothing journals goes: this server has no state directory.
+    #[test]
+    fn the_last_client_is_asked_before_unsaved_text_is_lost() {
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+        hello(&client);
+        client.send(text_input("unsaved")).unwrap();
+        recv_render_containing(&client, "unsaved");
+
+        for answer in ["n", "y"] {
+            client.send(execute("quit")).unwrap();
+            let (id, request) = recv_request(&client);
+            assert!(
+                matches!(&request, ServerRequest::Prompt { message, .. }
+                    if message.starts_with("1 unsaved buffer will be lost")),
+                "{request:?}"
+            );
+            client
+                .send(FromClient::Response {
+                    id,
+                    response: ClientResponse::Prompt {
+                        answer: Some(answer.to_owned()),
+                    },
+                })
+                .unwrap();
+        }
+        assert!(recv_until_shutdown(&client));
+        handle.join().unwrap().unwrap();
+    }
+
+    /// A daemon keeps its buffers when a client quits, so it asks nothing
+    /// then; `shutdown` ends it and does ask.
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_asks_at_shutdown_and_not_at_quit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/run/s.sock", dir.path().display());
+        let listener = iota_protocol::listen(&path).unwrap();
+        let handle = std::thread::spawn(move || Server::new().unwrap().serve_socket(listener));
+        let first = iota_protocol::connect(&path).unwrap();
+        hello(&first);
+        first.send(text_input("unsaved")).unwrap();
+        recv_render_containing(&first, "unsaved");
+        first.send(execute("quit")).unwrap();
+        assert!(recv_until_shutdown(&first), "left without a question");
+        drop(first);
+
+        let second = iota_protocol::connect(&path).unwrap();
+        hello(&second);
+        second.send(execute("shutdown")).unwrap();
+        let (_, request) = recv_request(&second);
+        assert!(
+            matches!(&request, ServerRequest::Prompt { message, .. }
+                if message.contains("shut down anyway?")),
+            "{request:?}"
+        );
+        second.send(execute("shutdown!")).unwrap();
+        assert!(recv_until_shutdown(&second));
+        handle.join().unwrap().unwrap();
     }
 
     // ── The file watcher and buffer-addressed reports (WS-16..WS-18) ─────

@@ -107,6 +107,22 @@ impl UiEffects {
     }
 }
 
+/// What a client's leaving means to the server, for `iota.quit` to tell
+/// whether it is about to end the process ([`set_attached`]).
+struct Attached {
+    persistent: bool,
+    clients: usize,
+}
+
+/// Record how many clients are attached, and whether the server outlives
+/// them. The server calls this whenever a client comes or goes.
+pub fn set_attached(lua: &Lua, persistent: bool, clients: usize) {
+    lua.set_app_data(Attached {
+        persistent,
+        clients,
+    });
+}
+
 /// Install the [`UiEffects`] queue into `lua` and register `iota.status` /
 /// `iota.message`. The `iota` global must already exist.
 pub fn install(lua: &Lua) -> mlua::Result<()> {
@@ -141,6 +157,16 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     iota.set(
         "__shutdown",
         lua.create_function(|lua, ()| push(lua, UiEffect::Shutdown))?,
+    )?;
+    // Whether the acting client's leaving ends the server and every buffer
+    // with it. An embedding that never said counts as its own last client.
+    iota.set(
+        "__quit_stops_server",
+        lua.create_function(|lua, ()| {
+            Ok(lua
+                .app_data_ref::<Attached>()
+                .is_none_or(|attached| !attached.persistent && attached.clients <= 1))
+        })?,
     )?;
 
     // `iota.cancel_pending()` (§9, CG1-8): the mechanism half of global C-g.

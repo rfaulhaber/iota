@@ -421,6 +421,8 @@ The job bodies already exist: =iota_core::io::write_atomic= (temp + fsync
   telling them beats a hidden queue. Paths are compared as given (no
   canonicalization) — good enough for the editor's own save loop.
 
+  /As amended (2026-12-30):/ an explicit path is adopted by =commit_save=, not =stage_save=. Until the write lands the buffer keeps its old path, identity and watch, so a save-as that is refused, fails or is declined at a prompt leaves the next plain =save= going where it went before. The commit adopts the path only while the buffer still has the one it had at staging; a buffer renamed or bound elsewhere meanwhile keeps its newer path and the write counts as a copy. A buffer edited mid-write adopts the path and stays modified.
+
   /As amended (2026-09-10, RR-4):/ the "memcpy-class transcode, fine inline"
   call above was wrong at scale — =buffer.text()= + =encoding::encode= on a
   multi-MiB buffer cost milliseconds on the interactive segment, the very
@@ -510,6 +512,8 @@ The job bodies already exist: =iota_core::io::write_atomic= (temp + fsync
   is what makes the guarantee hold for the LSP's detached-buffer saves as well
   as =:w=. The directory fsync is the one part no unit test can observe; it
   lives in the contract instead.
+
+  /As amended (2026-12-30):/ the entry keeps its owner and group too, set on the temp file before its mode. A process that may not give the file away keeps the group alone; where the group cannot be kept either, the group permission bits are cleared and a warning is logged, since those bits would otherwise grant access to a different group. The temp file stays =0o600= until both are settled. ACLs and extended attributes are not carried over. Private state files (=write_atomic_private=) skip this: they are always the user's own, =0o600=. An unforced write to an existing file the process cannot open for writing is refused with =Error::ReadOnly=, because a rename needs permission on the directory only and would replace a file the user had protected; a forced one replaces it and keeps its mode. This check is Unix-only: on Windows the rename onto a read-only file fails by itself.
 
 ** 8.2 Surfaces
 =runtime/core/command.lua= gains the shims (beside =iota.async.*= /
@@ -645,6 +649,8 @@ place with its carets kept, a modified one is flagged for this check, and
   the µs after the rename be recorded as ours; the temp file's own
   metadata cannot describe anyone else's write.
 
+  /As amended (2026-12-30):/ that same =metadata= call refuses anything but a regular file, before the open: a FIFO would block the loading thread until a writer appeared, and a device has no end. A directory gets its own message.
+
 - F1-3 :: *The check runs inside =write_atomic='s blocking closure, on the
   same =symlink_metadata= AL2-8 already takes, against an =Expected=
   the caller passes: =Any= (force), =NoFile=, or =File(identity)=.* A
@@ -660,6 +666,8 @@ place with its carets kept, a modified one is flagged for this check, and
   the warning is on focus, which is Phase 11's watcher — landed as PS-4:
   a removal is reported when it happens, and saving recreates the file).
 
+  /As amended (2026-12-30):/ the check runs a second time after the fsync, immediately before the rename, against a fresh read of the target; the encode, write and fsync of a large file take long enough for another program to save in between. A symlink re-pointed in that time is a conflict as well. What remains is the gap between that read and the rename itself.
+
 - F1-4 :: *The failure crosses the resume boundary with a code.* AL2-2's
   =Outcome(Err)= grows an optional code: the coroutine resumes =nil,
   message, code= and the =iota.io.save= shim relays =code= in place of the
@@ -669,6 +677,8 @@ place with its carets kept, a modified one is flagged for this check, and
   /Rationale:/ The =save= command needs to tell a conflict from an
   unwritable directory without parsing prose. A third resume value is
   additive — the shims that ignore it see exactly what they saw before.
+
+  /As amended (2026-12-30):/ the write job also sets =read_only= (AL2-8). A file that is both changed and read-only reports =changed_on_disk=, since one =force= answers both and the conflict is the question that matters.
 
 - F1-5 :: *=force= is an option on =stage_save=, threaded through
   =iota.io.save(view, path, { force = true })=; the =save= command prompts
@@ -686,6 +696,8 @@ place with its carets kept, a modified one is flagged for this check, and
   /Rationale:/ One prompt, in one place, for both packages; =:w!= is vim's
   own spelling of the answer. A batch of N files asking N questions would
   be worse than the summary the batch already prints.
+
+  /As amended (2026-12-30):/ the =save= command asks the same question for =read_only=, and a workspace edit reports it as a kept failure the same way.
 
 *** 8.5.2 Surfaces
 #+begin_src lua
@@ -739,6 +751,7 @@ Landed as designed. Notes:
   save-as branch; a re-spelling of the buffer's own file (=./a.txt= for
   =a.txt=, compared through =resolve_path=) does not rebind and so keeps
   the identity — vim's =E13= draws the same line.
+  /As amended (2026-12-30):/ the path is adopted at the commit (AL2-3), so =stage_save= chooses the expectation itself: =NoFile= for another path, the buffer's identity for its own or a re-spelling of it.
 - *=commit_save= records the landed identity before the version gate*,
   guarded on the buffer still naming the staged path; a mid-write edit
   leaves =modified= set but the next save of the newer content is no
@@ -854,6 +867,8 @@ divergence tracker's standing constraint applies: C-g stays Lua-driven
   construction — replaces per-subsystem cleverness. In-flight writes are
   untouchable by design: their bytes moved into a job that completes
   regardless (AL2-5's data-loss guarantee).
+
+  /As amended (2026-12-30):/ the sweep records the landed identity of a save to the buffer's own path before dropping it, but never adopts the path of a swept save-as: the command that would have taken it was canceled, and the file written is a copy.
 
 - CG1-6 :: *Prompts: a server-side cancel drops the request entry; a client-
   side C-g during a modal prompt is a /decline/, not a cancel.* No prompt-

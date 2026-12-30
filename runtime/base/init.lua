@@ -22,13 +22,14 @@ iota.state.define("insert", {
 -- `edit` reads its source (docs/commands.org §7) — a buffer that has a path
 -- is never asked. A file that changed on disk since the buffer read it — or
 -- one that exists where the buffer expected none, a save-as — is refused by
--- the write (§8.5): ask before overwriting, and retry forced on yes;
--- `ctx.args.force` (vim's `:w!`) is that answer given up front. Other
--- refusals and write failures surface their message as a status.
+-- the write (§8.5), and so is a file this process may not write: ask before
+-- overwriting, and retry forced on yes; `ctx.args.force` (vim's `:w!`) is that
+-- answer given up front. Other refusals and write failures surface their
+-- message as a status.
 iota.command.define("save", function(ctx, path)
   local opts = ctx.args and ctx.args.force and { force = true } or nil
   local status, err = iota.io.save(ctx.view, path, opts)
-  if err and err.code == "changed_on_disk" then
+  if err and (err.code == "changed_on_disk" or err.code == "read_only") then
     local answer = iota.prompt(err.message .. "; overwrite? (y/n) ")
     if answer == nil or not answer:match("^%s*[yY]") then
       iota.message("save: cancelled")
@@ -58,9 +59,14 @@ end, {
 
 -- Session lifecycle (P4-19). `quit` leaves this client (the server shuts its
 -- session down); `shutdown` stops the whole server. Both enqueue a session
--- effect the server turns into flow control after the command runs.
+-- effect the server turns into flow control after the command runs. Both ask
+-- first when unsaved text would be lost; the `!` forms do not.
 iota.command.define("quit", function(ctx) iota.quit(ctx) end, { desc = "Close this client, ending its session" })
+iota.command.define("quit!", function(ctx) iota.quit(ctx, { force = true }) end,
+  { desc = "Close this client, discarding unsaved text recovery cannot keep" })
 iota.command.define("shutdown", function(ctx) iota.shutdown(ctx) end, { desc = "Stop the whole server" })
+iota.command.define("shutdown!", function(ctx) iota.shutdown(ctx, { force = true }) end,
+  { desc = "Stop the whole server, discarding unsaved text recovery cannot keep" })
 
 -- Open a file in the focused window (item 79's navigation contract): a file
 -- already open is switched to, an untouched unnamed scratch buffer is loaded

@@ -60,11 +60,8 @@ are listed for completeness, outside the promise.
   ~iota.window.split~ opens the view a new window shows this way.
 - ~iota.buffers()~ :: Every open buffer as an array of handles, in the
   order they were opened.
-- ~iota.quit(ctx)~ :: Leave the editor: runs the =before-quit= hook
-  with ~{ kind = "quit", client }~, waits for every handler (and any
-  write a handler parked on), then quits. ~ctx~ may be nil.
-- ~iota.shutdown(ctx)~ :: As ~quit~, with ~kind = "shutdown"~: the
-  server stops rather than the acting client leaving.
+- ~iota.quit(ctx, opts)~ :: Leave the editor: runs the =before-quit= hook with ~{ kind = "quit", client }~, waits for every handler (and any write a handler parked on), then quits. ~ctx~ may be nil. When this stops the server and a buffer's unsaved changes would not be kept for recovery, it first asks [yields], and stays on any answer but =y=; ~opts.force~, or a context that cannot park, skips the question.
+- ~iota.shutdown(ctx, opts)~ :: As ~quit~, with ~kind = "shutdown"~: the server stops rather than the acting client leaving, so it always asks when unsaved changes would be lost.
 - ~iota.cancel_pending()~ :: The mechanism half of a global cancel:
   drop every demoted command and the background work it owns. Which
   key triggers it is package policy; the =cancel= command adds the
@@ -1011,17 +1008,11 @@ buffers; there is always a default one.
 * Files: =iota.fs=, =iota.io=
 - ~iota.fs.read(path)~ :: Read ~path~ as UTF-8 text [yields]. A
   missing file fails with ~not_found~.
-- ~iota.fs.write(path, text)~ :: Write ~text~ to ~path~ atomically,
-  creating parent directories [yields]. A write to a path with one in
-  flight is refused (~write_in_flight~), not queued.
+- ~iota.fs.write(path, text, opts)~ :: Write ~text~ to ~path~ atomically, creating parent directories [yields]. A write to a path with one in flight is refused (~write_in_flight~), not queued. ~opts.backup~ first renames a file already there to the same name with =.bak= added (=.bak2=, =.bak3= when that is taken).
 - ~iota.fs.remove(path)~ :: Remove the file at ~path~ [yields]; a file
   already gone counts as removed. Refused (~write_in_flight~) while a
   write to it is landing.
-- ~iota.io.save(view, path, opts)~ :: Save ~view~'s buffer [yields],
-  adopting ~path~ first when given. Returns the status, or ~nil, err~:
-  a refusal before the yield (lossy, no path, in flight), a failed
-  write (~io_write~), or a file changed on disk since the buffer read
-  it (~changed_on_disk~), which ~opts.force~ overrides.
+- ~iota.io.save(view, path, opts)~ :: Save ~view~'s buffer [yields], to ~path~ when given; the buffer takes ~path~ as its own once the write has landed, and keeps its old one when it fails. Returns the status, or ~nil, err~: a refusal before the yield (lossy, no path, in flight), a failed write (~io_write~), a file changed on disk since the buffer read it (~changed_on_disk~), or one without write permission (~read_only~). ~opts.force~ overrides the last two.
 - ~iota.io.edit(view, path)~ :: Load ~path~ into ~view~'s buffer
   wholesale [yields]; ~path~ already resolved. Returns the open
   status, or ~nil, err~.
@@ -1129,7 +1120,7 @@ the stability promise.
   refuses a read that found no file.
 - ~Buffer:stage_save(opts)~ :: Snapshot the buffer for a write to its
   own path; the token, or ~nil, err~. ~opts.force~ skips the
-  changed-on-disk check.
+  changed-on-disk and read-only checks.
 - ~Buffer:commit_save(token)~ :: Commit a completed write, clearing
   ~modified~ only if the version has not moved since the snapshot.
 - ~Buffer:stage_replace(spec, replacement)~ :: Snapshot the buffer for a
@@ -1139,9 +1130,8 @@ the stability promise.
 - ~View:stage_read(path)~ :: As the buffer's, for the view's buffer.
 - ~View:apply_load(token)~ :: As the buffer's, also clearing
   ~modified~, returning the open status.
-- ~View:stage_save(path, opts)~ :: As the buffer's, adopting ~path~
-  first when given.
-- ~View:commit_save(token)~ :: As the buffer's.
+- ~View:stage_save(path, opts)~ :: As the buffer's, writing to ~path~ when given.
+- ~View:commit_save(token)~ :: As the buffer's; a save to another path makes that path the buffer's here, unless the buffer was given a different one meanwhile.
 - ~View:search_scan(spec, client)~ :: Spawn or supersede the
   whole-buffer background scan for the view's search session, echoing
   the count to ~client~. True on spawn, ~nil, err~ on a bad pattern.

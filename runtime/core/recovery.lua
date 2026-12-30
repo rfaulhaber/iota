@@ -401,21 +401,45 @@ function iota.recovery.offer_workspace(ctx, ws, listed)
   end
 end
 
--- Quitting with unsaved changes is allowed (WS-21): the journal keeps them and
--- the next start offers them back. Saying so is what tells the user the work
--- was not lost. Only what the journal will actually hold is counted: the
--- engine's `__journalable` answers for what it can write (a state directory,
--- unsaved text, under the cap, a path a header can carry) and the policy for
--- what it may.
-iota.hook.add("before-quit", function()
+-- Whether the policy lets `buf` be journaled. A policy that fails counts as
+-- yes, as it does for the engine's tick.
+local function allowed(buf)
+  local policy = iota.recovery.__journal_policy
+  if policy == nil then return true end
+  local ok, verdict = pcall(policy, buf)
+  return not ok or verdict
+end
+
+-- How many buffers with unsaved text the server's exit would keep in the
+-- journal, and how many it would lose (WS-21). The engine's `__journalable`
+-- answers for what it can write (a state directory, unsaved text, under the
+-- cap, a path a header can carry, no failure the last time), the policy for what
+-- it may, and `__writable` for whether the directory takes a file at this
+-- moment. An emptied scratch and a results buffer hold nobody's work and are in
+-- neither count.
+function iota.recovery.__at_exit()
   local journalable = iota.recovery.__journalable
-  if not journalable then return end
-  local kept = 0
+  local kept, lost, writable = 0, 0, nil
   for _, buf in ipairs(iota.buffers()) do
-    if journalable(buf) and iota.recovery.__journal_policy(buf) then
-      kept = kept + 1
+    if buf:is_modified() and (buf:file_path() or buf:len_bytes() > 0)
+        and not iota.buffer.is_transient(buf) then
+      local keeps = journalable and journalable(buf) and allowed(buf)
+      if keeps and writable == nil then writable = iota.recovery.__writable() end
+      if keeps and writable then
+        kept = kept + 1
+      else
+        lost = lost + 1
+      end
     end
   end
+  return kept, lost
+end
+
+-- Quitting with unsaved changes is allowed when the journal keeps them (WS-21):
+-- the next start offers them back. Saying so is what tells the user the work
+-- was not lost; `iota.quit` has already asked about what would be.
+iota.hook.add("before-quit", function()
+  local kept = iota.recovery.__at_exit()
   if kept > 0 then
     iota.message(string.format("%d unsaved %s kept for recovery", kept, kept == 1 and "buffer" or "buffers"))
   end
