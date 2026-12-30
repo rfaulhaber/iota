@@ -544,6 +544,9 @@ impl ServeLoop {
         ) {
             log::warn!("stopping with file writes still in flight after 5s");
         }
+        // Language servers last: the files are safe by now, and this wait is
+        // for the servers' own tidying up (docs/lsp.org L-10).
+        lsp::shutdown_all(self.runtime.lua());
         result
     }
 
@@ -8089,6 +8092,42 @@ mod tests {
             written.starts_with("detached "),
             "unexpected contents: {written:?}"
         );
+    }
+
+    /// Leaving tells the language servers, rather than only killing them.
+    /// The stand-in records what it is sent and never answers, so it is still
+    /// starting, and is told only to exit.
+    #[cfg(unix)]
+    #[test]
+    fn language_servers_are_told_when_the_server_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let source = dir.join("main.rs");
+        fs_err::write(&source, "fn main() {}\n").unwrap();
+        let (client, server) = in_process();
+        let config = format!(
+            r#"iota.lsp.register({{
+                name = "recorder", cmd = "sh", args = {{ "-c", "cat > {dir}/received" }},
+                languages = {{ "rust" }},
+            }})"#
+        );
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(&config).unwrap();
+            srv.run(server)
+        });
+        hello(&client);
+        client
+            .send(execute_with("edit", &[source.as_str()]))
+            .unwrap();
+        recv_render_containing(&client, "fn main");
+        client.send(execute("quit")).unwrap();
+        assert!(recv_until_shutdown(&client));
+        handle.join().unwrap().unwrap();
+
+        let received = fs_err::read_to_string(dir.join("received")).unwrap();
+        assert!(received.contains(r#""method":"initialize""#), "{received}");
+        assert!(received.contains(r#""method":"exit""#), "{received}");
     }
 
     /// `iota.quit` runs `before-quit` first, in the quitting command's

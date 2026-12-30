@@ -16,15 +16,14 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use crate::codec::{self, FrameDecoder};
 use crate::message::Message;
 
-/// The IO halves and kill switch a [`Transport`] resolves into.
+/// The IO halves and the process a [`Transport`] resolves into.
 pub struct TransportParts {
     pub reader: Box<dyn AsyncRead + Send + Unpin>,
     pub writer: Box<dyn AsyncWrite + Send + Unpin>,
-    /// Hard-stop escalation for a server that outlives the bounded
-    /// shutdown wait (L-10): SIGKILL for a child process, a no-op for
-    /// the in-memory peer (its tasks are aborted instead). Must
-    /// tolerate an already-exited server.
-    pub kill: Box<dyn FnOnce() + Send>,
+    /// The process behind the wire: what a shutdown waits for, and kills
+    /// when it outstays the wait (L-10). `None` for the in-memory peer,
+    /// whose hangup is the end of the stream.
+    pub process: Option<Child>,
 }
 
 /// Where a server's bytes come from and go to. Implementations carry no
@@ -74,15 +73,10 @@ impl ChildTransport {
 
 impl Transport for ChildTransport {
     fn into_parts(self: Box<Self>) -> TransportParts {
-        let mut child = self.child;
         TransportParts {
             reader: Box::new(self.stdout),
             writer: Box::new(self.stdin),
-            // SIGKILL; harmless on a server that already exited. The
-            // dropped `Child` is reaped by tokio's orphan queue.
-            kill: Box::new(move || {
-                let _ = child.start_kill();
-            }),
+            process: Some(self.child),
         }
     }
 }
@@ -99,7 +93,7 @@ impl Transport for MemoryTransport {
         TransportParts {
             reader: Box::new(reader),
             writer: Box::new(writer),
-            kill: Box::new(|| {}),
+            process: None,
         }
     }
 }
