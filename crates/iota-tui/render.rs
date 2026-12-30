@@ -15,7 +15,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use crate::width;
 
@@ -120,8 +120,9 @@ pub fn draw(frame: &mut Frame, client: &Client, display: &mut Display) {
                 display.retain(&[id]);
             }
             None => {
-                let status_area = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
-                frame.render_widget(Paragraph::new(status), status_area);
+                let status_area = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1)
+                    .intersection(area);
+                frame.render_widget(chrome(status, display.tab_width()), status_area);
             }
         },
     }
@@ -175,8 +176,9 @@ fn draw_layout(
         }
     }
 
-    let status_area = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
-    frame.render_widget(Paragraph::new(status.to_owned()), status_area);
+    let status_area =
+        Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1).intersection(area);
+    frame.render_widget(chrome(status, display.tab_width()), status_area);
 
     // Hardware cursor: the focused window's caret only (G3-6) — other
     // windows' carets are never visible, even when in range.
@@ -237,8 +239,9 @@ fn draw_window(
         if focused {
             status_style = status_style.add_modifier(Modifier::REVERSED);
         }
+        let label = window_status_label(view.path.as_deref());
         frame.render_widget(
-            Paragraph::new(window_status_label(view.path.as_deref())).style(status_style),
+            chrome(&label, display.tab_width()).style(status_style),
             status_area,
         );
     }
@@ -258,6 +261,16 @@ fn window_status_label(path: Option<&str>) -> String {
     basename.unwrap_or("[scratch]").to_owned()
 }
 
+/// A status line, message or window label as a widget: tabs expanded and
+/// control characters spelled out, line breaks left as `Paragraph` takes them.
+fn chrome(text: &str, tab_width: u16) -> Paragraph<'static> {
+    let lines: Vec<Line> = text
+        .lines()
+        .map(|line| Line::from(width::painted_line(line, tab_width)))
+        .collect();
+    Paragraph::new(lines)
+}
+
 /// Render `view` into `area`: text in all rows but the last, `status` on the
 /// last, and the primary caret. `style_of` resolves a span's palette id.
 #[allow(clippy::too_many_arguments)]
@@ -273,10 +286,10 @@ pub fn draw_view(
 ) {
     let text_height = area.height.saturating_sub(1);
     let text_area = Rect::new(area.x, area.y, area.width, text_height);
-    let status_area = Rect::new(area.x, area.y + text_height, area.width, 1);
+    let status_area = Rect::new(area.x, area.y + text_height, area.width, 1).intersection(area);
 
     let caret = paint_text_area(frame, text_area, view_id, view, &style_of, panel, display);
-    frame.render_widget(Paragraph::new(status.to_owned()), status_area);
+    frame.render_widget(chrome(status, display.tab_width()), status_area);
 
     if let Some(position) = caret {
         frame.set_cursor_position(position);
@@ -333,9 +346,10 @@ pub(crate) fn gutter_in(view: &ViewState, text_area: Rect) -> u16 {
 /// `~` at the gutter's left edge instead, with no text after it. A window too
 /// narrow for the gutter plus one text cell drops the gutter entirely rather
 /// than squeezing text into nothing. Text paints from display column
-/// `left_col` with tabs at stops of `tab_width` (`visible_spans`). Shared by
-/// the single-view fallback (`draw_view`) and per-window painting
-/// (`draw_window`, G3-6) so both stay pixel-identical over the same inputs.
+/// `left_col` to the window's right edge with tabs at stops of `tab_width`
+/// (`visible_spans`). Shared by the single-view fallback (`draw_view`) and
+/// per-window painting (`draw_window`, G3-6) so both stay pixel-identical over
+/// the same inputs.
 fn render_text(
     frame: &mut Frame,
     text_area: Rect,
@@ -345,6 +359,7 @@ fn render_text(
     left_col: u16,
 ) {
     let gutter = gutter_in(view, text_area);
+    let text_width = text_area.width.saturating_sub(gutter);
 
     let mut lines: Vec<Line> = Vec::with_capacity(text_area.height as usize);
     for row in 0..u64::from(text_area.height) {
@@ -356,7 +371,7 @@ fn render_text(
         }
         if let Some(line_spans) = present {
             spans.extend(
-                visible_spans(line_spans, tab_width, left_col)
+                visible_spans(line_spans, tab_width, left_col, text_width)
                     .into_iter()
                     .map(|(text, style)| Span::styled(text, to_ratatui(style_of(style)))),
             );
@@ -366,26 +381,39 @@ fn render_text(
     frame.render_widget(Paragraph::new(lines), text_area);
 }
 
-/// A line's spans as the painter must see them: cluster-aligned, every tab
-/// expanded to the spaces that reach its next stop of `tab_width`, and the
-/// first `left_col` display cells dropped. `Paragraph` would otherwise write
-/// a raw `\t` as one cell while the terminal jumps to its own stop and the
-/// next repositioned write lands on top of the shifted text — the garble the
-/// DP-15 live check recorded. A cluster straddling the cut — an expanded
+/// A line's spans as the painter must see them: cluster-aligned, every cluster
+/// as `width::painted` writes it — tabs expanded to the spaces that reach
+/// their next stop of `tab_width`, control characters spelled out — and only
+/// the `cells` display cells from `left_col` on. `Paragraph` would otherwise
+/// write a raw `\t` as one cell while the terminal jumps to its own stop and
+/// the next repositioned write lands on top of the shifted text — the garble
+/// the DP-15 live check recorded — and would pass an escape sequence in a file
+/// straight to the terminal. A cluster straddling the left cut — an expanded
 /// tab, a wide char — contributes blank cells for the part past it, the tail
-/// a terminal shows of a tab that began off-screen.
+/// a terminal shows of a tab that began off-screen. Nothing starting past the
+/// right edge is built, so a long line costs a frame little more than what
+/// shows of it.
 fn visible_spans(
     line_spans: &[StyledSpan],
     tab_width: u16,
     left_col: u16,
+    cells: u16,
 ) -> Vec<(String, StyleId)> {
+    let full: String = line_spans.iter().map(|span| span.text.as_str()).collect();
     let cut = usize::from(left_col);
-    let mut out = Vec::with_capacity(line_spans.len());
+    let edge = cut + usize::from(cells);
+    let mut out = Vec::new();
     let mut col = 0usize;
-    for (text, style) in cluster_aligned(line_spans) {
-        let mut kept = String::with_capacity(text.len());
+    for (text, style) in cluster_aligned(&full, line_spans) {
+        if col >= edge {
+            break;
+        }
+        let mut kept = String::new();
         for cluster in text.graphemes(true) {
             let start = col;
+            if start >= edge {
+                break;
+            }
             let width = width::cluster_width(cluster, start, tab_width);
             col += width;
             if col <= cut {
@@ -393,10 +421,8 @@ fn visible_spans(
             }
             if start < cut {
                 kept.extend(std::iter::repeat_n(' ', col - cut));
-            } else if cluster == "\t" {
-                kept.extend(std::iter::repeat_n(' ', width));
             } else {
-                kept.push_str(cluster);
+                kept.push_str(&width::painted(cluster, width));
             }
         }
         if !kept.is_empty() {
@@ -406,33 +432,43 @@ fn visible_spans(
     out
 }
 
-/// A line's spans with every edge on a grapheme-cluster boundary. A style run
-/// that ends inside a cluster — a search match on the base of a composed
-/// character, a highlight ending between an emoji and its skin tone — is
-/// extended to the cluster's end and the run after it shortened (or dropped):
-/// a cell holds one symbol in one style, and `Paragraph` segments each span on
-/// its own, so a split cluster would paint as two symbols where `width.rs`
-/// counts one (docs/text-units.org TU-7). Spans already on boundaries pass
-/// through unchanged.
-fn cluster_aligned(line_spans: &[iota_protocol::StyledSpan]) -> Vec<(String, StyleId)> {
-    let full: String = line_spans.iter().map(|span| span.text.as_str()).collect();
-    let mut starts: Vec<usize> = full.grapheme_indices(true).map(|(byte, _)| byte).collect();
-    starts.push(full.len());
-    let mut out = Vec::with_capacity(line_spans.len());
+/// A line's spans with every edge on a grapheme-cluster boundary, over `full`,
+/// their concatenated text. A style run that ends inside a cluster — a search
+/// match on the base of a composed character, a highlight ending between an
+/// emoji and its skin tone — is extended to the cluster's end and the run
+/// after it shortened (or dropped): a cell holds one symbol in one style, and
+/// `Paragraph` segments each span on its own, so a split cluster would paint
+/// as two symbols where `width.rs` counts one (docs/text-units.org TU-7).
+/// Spans already on boundaries pass through unchanged.
+fn cluster_aligned<'a>(
+    full: &'a str,
+    line_spans: &'a [StyledSpan],
+) -> impl Iterator<Item = (&'a str, StyleId)> {
     let mut taken = 0usize;
     let mut span_end = 0usize;
-    for span in line_spans {
+    line_spans.iter().filter_map(move |span| {
         span_end += span.text.len();
-        let end = match starts.binary_search(&span_end) {
-            Ok(_) => span_end,
-            Err(next) => starts[next],
-        };
-        if end > taken {
-            out.push((full[taken..end].to_owned(), span.style));
+        let end = boundary_from(full, span_end);
+        (end > taken).then(|| {
+            let run = &full[taken..end];
             taken = end;
-        }
+            (run, span.style)
+        })
+    })
+}
+
+/// The first grapheme-cluster boundary of `text` at or after the char boundary
+/// `at`, found from its neighborhood: segmenting the whole of a long line
+/// would cost more than painting what shows of it.
+fn boundary_from(text: &str, at: usize) -> usize {
+    let cursor = || GraphemeCursor::new(at, text.len(), true);
+    if matches!(cursor().is_boundary(text, 0), Ok(true)) {
+        return at;
     }
-    out
+    match cursor().next_boundary(text, 0) {
+        Ok(Some(next)) => next,
+        _ => text.len(),
+    }
 }
 
 /// The gutter's width in cells (G4-3): a right-aligned 1-based line number
@@ -487,11 +523,11 @@ fn gutter_span(index: u64, present: bool, width: u16) -> Span<'static> {
 /// only — map the logical anchor to a screen cell the way `cursor_position`
 /// does, open below when the rows fit, flip above when they don't, and clamp
 /// to the window's own rect (a panel that fits nowhere renders truncated —
-/// lossy is legal). Rows arrive pre-paged and pre-styled; trailing pad
-/// inherits each row's last span style so the panel reads as a solid block.
-/// A text anchor shifts by the window's horizontal scroll like the caret
-/// does; rows paint with tabs expanded the way text is, so their widths are
-/// measured on what is painted.
+/// lossy is legal; a one-row text area has no row but the anchor's, and no
+/// panel). Rows arrive pre-paged and pre-styled; trailing pad inherits each
+/// row's last span style so the panel reads as a solid block. A text anchor
+/// shifts by the window's horizontal scroll like the caret does; rows paint the
+/// way text does, so their widths are measured on what is painted.
 fn draw_panel(
     frame: &mut Frame,
     text_area: Rect,
@@ -501,7 +537,7 @@ fn draw_panel(
     tab_width: u16,
     left_col: u16,
 ) {
-    if panel.rows.is_empty() || text_area.height == 0 {
+    if panel.rows.is_empty() || text_area.is_empty() {
         return;
     }
     let (anchor_x, anchor_row) = match panel.anchor {
@@ -527,7 +563,7 @@ fn draw_panel(
     let rows: Vec<Vec<(String, StyleId)>> = panel
         .rows
         .iter()
-        .map(|row| visible_spans(&row.spans, tab_width, 0))
+        .map(|row| visible_spans(&row.spans, tab_width, 0, text_area.width))
         .collect();
     let width = rows
         .iter()
@@ -542,20 +578,19 @@ fn draw_panel(
     let x = anchor_x.min(text_area.right().saturating_sub(width));
 
     let below = text_area.height - anchor_row - 1;
+    if below == 0 && anchor_row == 0 {
+        return;
+    }
     let height = (panel.rows.len() as u16).min(text_area.height);
     let (y, height) = if height <= below {
         (text_area.y + anchor_row + 1, height)
     } else if height <= anchor_row {
         (text_area.y + anchor_row - height, height)
     } else if below >= anchor_row {
-        (text_area.y + anchor_row + 1, below.max(1).min(height))
+        (text_area.y + anchor_row + 1, below)
     } else {
-        let clipped = height.min(anchor_row);
-        (text_area.y + anchor_row - clipped, clipped.max(1))
+        (text_area.y, anchor_row)
     };
-    if height == 0 {
-        return;
-    }
 
     let lines: Vec<Line> = rows
         .into_iter()
@@ -579,7 +614,8 @@ fn draw_panel(
         })
         .collect();
 
-    let rect = Rect::new(x, y, width, height);
+    // `Clear` indexes the buffer directly and panics outside it.
+    let rect = Rect::new(x, y, width, height).intersection(frame.area());
     frame.render_widget(Clear, rect);
     frame.render_widget(Paragraph::new(lines), rect);
 }
@@ -1056,6 +1092,257 @@ mod tests {
             .unwrap();
         assert_eq!(display.left_col(ViewId(1)), 16);
         assert_eq!(display.left_col(ViewId(2)), 0);
+    }
+
+    // ── Control characters ─────────────────────────────────────────────
+
+    /// No cell holds a control character, so none reaches the terminal.
+    fn assert_no_control_cells(backend: &TestBackend) {
+        for cell in backend.buffer().content() {
+            assert!(
+                !cell.symbol().chars().any(char::is_control),
+                "raw control in a cell: {:?}",
+                cell.symbol()
+            );
+        }
+    }
+
+    #[test]
+    fn control_characters_are_spelled_out_on_every_painted_surface() {
+        let hostile = "\x1b]52;c;x\x07\u{9b}";
+        let shown = "^[]52;c;x^G<9b>";
+        let client = client_with(
+            vec![
+                snapshot(ViewId(1), hostile, 0),
+                snapshot(ViewId(2), hostile, 0),
+                ServerNotification::ViewInfo(ViewInfo {
+                    view: ViewId(1),
+                    path: Some(format!("/tmp/{hostile}")),
+                }),
+                ServerNotification::MessageArea {
+                    text: format!("{hostile}\r\t."),
+                },
+                ServerNotification::PanelUpdate(Panel {
+                    view: ViewId(2),
+                    anchor: PanelAnchor::Text { line: 0, col: 0 },
+                    rows: vec![PanelRow {
+                        spans: vec![StyledSpan {
+                            text: format!("{hostile}\r\n\n"),
+                            style: StyleId(0),
+                        }],
+                    }],
+                    selected: None,
+                }),
+            ],
+            Some(Layout {
+                windows: vec![
+                    window(1, ViewId(1), 0, 0, 40, 3),
+                    window(2, ViewId(2), 0, 3, 40, 3),
+                ],
+                focused: ViewId(1),
+            }),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(40, 7)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &client, &mut Display::new(8)))
+            .unwrap();
+
+        let backend = terminal.backend();
+        assert_no_control_cells(backend);
+        let row = |y| row_text(backend, y, 40).trim_end().to_owned();
+        assert_eq!(row(0), format!("  1 {shown}"), "buffer text");
+        assert_eq!(row(2), shown, "window label");
+        assert_eq!(row(4), format!("~   {shown}"), "panel row");
+        // The tab after `^M` reaches column 24.
+        assert_eq!(row(6), format!("{shown}^M       ."), "message");
+    }
+
+    #[test]
+    fn a_status_line_spells_out_controls_in_the_single_view_too() {
+        let mut terminal = Terminal::new(TestBackend::new(20, 3)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_view(
+                    frame,
+                    frame.area(),
+                    ViewId(1),
+                    &view("x", 0, 0),
+                    |_| ProtoStyle::default(),
+                    "a\x1b[2Jb",
+                    None,
+                    &mut Display::new(8),
+                )
+            })
+            .unwrap();
+        assert_no_control_cells(terminal.backend());
+        assert_eq!(row_text(terminal.backend(), 2, 20).trim_end(), "a^[[2Jb");
+    }
+
+    #[test]
+    fn the_caret_and_scroll_follow_a_spelled_control() {
+        // "ab\x1bcdefgh": ESC paints as `^[` over columns 2..4, so "c" is at
+        // column 4.
+        let mut terminal = paint(&view("ab\x1bc", 0, 3), 20, 3, &mut Display::new(8));
+        assert_eq!(row_text(terminal.backend(), 0, 20).trim_end(), "  1 ab^[c");
+        assert_eq!(terminal.get_cursor_position().unwrap(), Position::new(8, 0));
+
+        // Scrolled to column 3, inside the spelling: one blank for its second
+        // cell, then the text.
+        let mut display = Display::new(8);
+        display.left_cols.insert(ViewId(1), 3);
+        let terminal = paint(&view("ab\x1bcdefgh", 0, 3), 12, 3, &mut display);
+        assert_eq!(display.left_col(ViewId(1)), 3);
+        assert_eq!(row_text(terminal.backend(), 0, 12), "  1  cdefgh ");
+    }
+
+    #[test]
+    fn visible_spans_stop_at_the_right_edge() {
+        let line: Vec<StyledSpan> = (0..100)
+            .map(|i| StyledSpan {
+                text: "abcdefghij".to_owned(),
+                style: StyleId(i),
+            })
+            .collect();
+        assert_eq!(
+            visible_spans(&line, 8, 4, 8),
+            vec![
+                ("efghij".to_owned(), StyleId(0)),
+                ("ab".to_owned(), StyleId(1)),
+            ]
+        );
+        assert!(visible_spans(&line, 8, 0, 0).is_empty());
+        // A wide cluster straddling the edge is kept for `Paragraph` to cut.
+        let wide = [StyledSpan {
+            text: "a日本".to_owned(),
+            style: StyleId(0),
+        }];
+        assert_eq!(
+            visible_spans(&wide, 8, 0, 2),
+            vec![("a日".to_owned(), StyleId(0))]
+        );
+    }
+
+    #[test]
+    fn boundary_from_agrees_with_segmenting_the_whole_text() {
+        let text = "a e\u{301}\u{323} \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} \
+                    \u{1F1FA}\u{1F1F8}\u{1F1EF}\u{1F1F5}\u{1F1FA} \u{915}\u{94D}\u{937} \
+                    \u{1100}\u{1161}\u{11A8} \r\n \u{600}1 \u{1b}\u{301}";
+        let mut ends: Vec<usize> = text.grapheme_indices(true).map(|(byte, _)| byte).collect();
+        ends.push(text.len());
+        for at in (0..=text.len()).filter(|&at| text.is_char_boundary(at)) {
+            let expected = ends.iter().copied().find(|&end| end >= at);
+            assert_eq!(Some(boundary_from(text, at)), expected, "at byte {at}");
+        }
+    }
+
+    // ── Small terminals ────────────────────────────────────────────────
+
+    #[test]
+    fn a_one_row_text_area_has_no_room_for_a_panel() {
+        // The anchor's row is the only one: a panel below it would land on the
+        // status row, and past the frame in a window without one.
+        let panel = Panel {
+            view: ViewId(1),
+            anchor: PanelAnchor::Text { line: 0, col: 0 },
+            rows: vec![PanelRow {
+                spans: vec![StyledSpan {
+                    text: "completion".to_owned(),
+                    style: StyleId(0),
+                }],
+            }],
+            selected: None,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(20, 2)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_view(
+                    frame,
+                    frame.area(),
+                    ViewId(1),
+                    &view("abc", 0, 0),
+                    |_| ProtoStyle::default(),
+                    "ok",
+                    Some(&panel),
+                    &mut Display::new(8),
+                )
+            })
+            .unwrap();
+        assert_eq!(row_text(terminal.backend(), 0, 20).trim_end(), "  1 abc");
+        assert_eq!(row_text(terminal.backend(), 1, 20).trim_end(), "ok");
+    }
+
+    #[test]
+    fn no_terminal_size_panics_with_a_panel_a_split_and_a_message() {
+        let row = |text: &str| PanelRow {
+            spans: vec![StyledSpan {
+                text: text.to_owned(),
+                style: StyleId(0),
+            }],
+        };
+        let anchors = [
+            PanelAnchor::Text { line: 0, col: 2 },
+            PanelAnchor::Text { line: 2, col: 0 },
+            PanelAnchor::EchoArea,
+        ];
+        // A server gone before its first render leaves only a status line.
+        let no_view = client_with(
+            vec![
+                ServerNotification::MessageArea {
+                    text: "saved".to_owned(),
+                },
+                ServerNotification::Shutdown,
+            ],
+            None,
+        );
+        for anchor in anchors {
+            for width in 0..=6u16 {
+                for height in 0..=6u16 {
+                    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                    terminal
+                        .draw(|frame| draw(frame, &no_view, &mut Display::new(8)))
+                        .unwrap();
+                    let rows = u32::from(height.saturating_sub(1));
+                    let top = rows.div_ceil(2);
+                    let layouts = [
+                        None,
+                        Some(Layout {
+                            windows: vec![
+                                window(1, ViewId(1), 0, 0, width.into(), top),
+                                window(2, ViewId(2), 0, top, width.into(), rows - top),
+                            ],
+                            focused: ViewId(1),
+                        }),
+                        // The server's last answer, for a larger terminal.
+                        Some(Layout {
+                            windows: vec![window(1, ViewId(1), 0, 0, 80, 23)],
+                            focused: ViewId(1),
+                        }),
+                    ];
+                    for layout in layouts {
+                        let client = client_with(
+                            vec![
+                                snapshot_lines(ViewId(1), &["one", "two", "three"], 1),
+                                snapshot(ViewId(2), "other", 0),
+                                ServerNotification::MessageArea {
+                                    text: "saved".to_owned(),
+                                },
+                                ServerNotification::PanelUpdate(Panel {
+                                    view: ViewId(1),
+                                    anchor,
+                                    rows: vec![row("hello"), row("help"), row("held")],
+                                    selected: Some(0),
+                                }),
+                            ],
+                            layout,
+                        );
+                        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                        terminal
+                            .draw(|frame| draw(frame, &client, &mut Display::new(8)))
+                            .unwrap();
+                    }
+                }
+            }
+        }
     }
 
     // ── Layout-driven multi-window painting (G3-6) ─────────────────────

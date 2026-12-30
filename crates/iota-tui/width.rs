@@ -7,33 +7,61 @@
 //! the painter's: the text goes through ratatui's `Paragraph`, whose line
 //! truncator keeps one symbol per extended grapheme cluster, sized by the
 //! cluster's string width — combining marks add nothing, CJK and emoji
-//! sequences take two, a control keeps the single cell `unicode-width` gives
-//! it — and drops only zero-width clusters. Summing per-scalar widths instead
-//! put the caret up to six cells right of a ZWJ emoji family. The one
-//! exception is `\t`: the painter expands it to the next stop of the
-//! client's tab width (docs/documentation_and_polish.org DP-15) before the
-//! text reaches `Paragraph`, so a tab's cells depend on the column it starts
-//! at, and every function here takes the tab width to agree with that
-//! expansion. The conversion — and its inverse, for mapping a mouse click's
-//! screen column back to a char column — lives here, client-side, rather
-//! than on the wire. `render_text` keeps style-span edges on cluster
+//! sequences take two — and drops only zero-width clusters. Summing
+//! per-scalar widths instead put the caret up to six cells right of a ZWJ
+//! emoji family. `Paragraph` would hand a control character to the terminal
+//! as it is, so what reaches it is not always the text ([`painted`]): a
+//! control is spelled out (`^[`, `<9b>`) and takes the cells of its spelling,
+//! and `\t` is expanded to the next stop of the client's tab width
+//! (docs/documentation_and_polish.org DP-15), so a tab's cells depend on the
+//! column it starts at, and every function here takes the tab width to agree
+//! with that expansion. The conversion — and its inverse, for mapping a mouse
+//! click's screen column back to a char column — lives here, client-side,
+//! rather than on the wire. `render_text` keeps style-span edges on cluster
 //! boundaries so the painter never splits a cluster these sums count whole.
+
+use std::borrow::Cow;
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 /// The cells one cluster paints when it starts at display column `col`: a
-/// tab reaches the next multiple of `tab_width`, anything else its string
-/// width, as the painter sizes it. A `tab_width` of 0 is treated as 1 (every
-/// column is a stop) so the math never divides by zero; the flag clamps to
-/// 1..16 long before this.
+/// tab reaches the next multiple of `tab_width`, anything else the string
+/// width of what [`painted`] writes for it. A `tab_width` of 0 is treated as
+/// 1 (every column is a stop) so the math never divides by zero; the flag
+/// clamps to 1..16 long before this.
 pub(crate) fn cluster_width(cluster: &str, col: usize, tab_width: u16) -> usize {
     if cluster == "\t" {
         let stop = usize::from(tab_width.max(1));
         stop - col % stop
     } else {
-        cluster.width()
+        iota_client::printable(cluster).width()
     }
+}
+
+/// What the painter writes for a cluster [`cluster_width`] sized at `width`
+/// cells: a tab as that many blanks, a line ending as one (`Paragraph` drops a
+/// bare `\n` and writes a CR LF pair through to the terminal), a control
+/// character spelled out.
+pub(crate) fn painted(cluster: &str, width: usize) -> Cow<'_, str> {
+    match cluster {
+        "\t" => Cow::Owned(" ".repeat(width)),
+        "\n" | "\r\n" => Cow::Borrowed(" "),
+        _ => iota_client::printable(cluster),
+    }
+}
+
+/// A whole line as it may be written to the terminal: every cluster
+/// [`painted`], tab stops counted from the line's start.
+pub(crate) fn painted_line(line: &str, tab_width: u16) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut col = 0usize;
+    for cluster in line.graphemes(true) {
+        let width = cluster_width(cluster, col, tab_width);
+        out.push_str(&painted(cluster, width));
+        col += width;
+    }
+    out
 }
 
 /// The display width, in terminal cells, of the first `char_col` chars of
@@ -59,9 +87,9 @@ pub(crate) fn display_column(text: &str, char_col: u64, tab_width: u16) -> u16 {
 /// cell span contains `display_x`, for mapping a mouse click's screen column
 /// back to a char column. Any cell of a cluster targets the cluster's first
 /// char, so a click never lands inside one — every cell of an expanded tab
-/// targets the tab. A cluster with no cells (a lone combining mark, a
-/// control) is never the target — the click lands on the next cluster that
-/// paints. Past the line's total display width, returns the line's total
+/// or a spelled-out control targets it. A cluster with no cells (a lone
+/// combining mark) is never the target — the click lands on the next cluster
+/// that paints. Past the line's total display width, returns the line's total
 /// char count (the end-of-line position).
 pub(crate) fn char_column_at(text: &str, display_x: u16, tab_width: u16) -> u64 {
     let display_x = usize::from(display_x);
@@ -168,6 +196,36 @@ mod tests {
         assert_eq!(display_column("\t日x", 2, 8), 10);
         assert_eq!(char_column_at("\t日x", 9, 8), 1);
         assert_eq!(char_column_at("\t日x", 10, 8), 2);
+    }
+
+    #[test]
+    fn a_control_takes_the_cells_of_its_spelling() {
+        // "a", ESC as `^[`, DEL as `^?`, CSI as `<9b>`, "b".
+        let text = "a\x1b\x7f\u{9b}b";
+        assert_eq!(display_column(text, 1, 8), 1);
+        assert_eq!(display_column(text, 2, 8), 3);
+        assert_eq!(display_column(text, 3, 8), 5);
+        assert_eq!(display_column(text, 4, 8), 9);
+        assert_eq!(display_column(text, 5, 8), 10);
+        for (cells, column) in [(1..3, 1), (3..5, 2), (5..9, 3), (9..10, 4)] {
+            for x in cells {
+                assert_eq!(char_column_at(text, x, 8), column, "cell {x}");
+            }
+        }
+        // The next tab stop counts from the spelling's end.
+        assert_eq!(display_column("\x1b\tx", 2, 8), 8);
+    }
+
+    #[test]
+    fn a_painted_line_is_as_wide_as_the_column_math_says() {
+        let text = "a\tb\x1b[2J\x07\u{85}c\r\nd\ne\r日";
+        let painted = painted_line(text, 8);
+        assert!(!painted.chars().any(char::is_control), "{painted:?}");
+        assert_eq!(painted, "a       b^[[2J^G<85>c d e^M日");
+        assert_eq!(
+            display_column(&painted, u64::MAX, 8),
+            display_column(text, u64::MAX, 8)
+        );
     }
 
     #[test]

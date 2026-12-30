@@ -15,9 +15,11 @@ pub fn to_protocol(event: CtKey) -> Option<KeyEvent> {
     let code = match event.code {
         CtCode::Char(c) => KeyCode::Char(c),
         CtCode::Enter => KeyCode::Enter,
-        CtCode::Tab => KeyCode::Tab,
+        // Terminals report shift-tab as its own key.
+        CtCode::Tab | CtCode::BackTab => KeyCode::Tab,
         CtCode::Backspace => KeyCode::Backspace,
         CtCode::Delete => KeyCode::Delete,
+        CtCode::Insert => KeyCode::Insert,
         CtCode::Esc => KeyCode::Escape,
         CtCode::Up => KeyCode::Up,
         CtCode::Down => KeyCode::Down,
@@ -34,7 +36,9 @@ pub fn to_protocol(event: CtKey) -> Option<KeyEvent> {
     // there — mirroring the server's `key_token`, which never emits `S-` for a
     // `Char`. Named keys keep shift (e.g. shift-tab).
     let m = event.modifiers;
-    let shift = !matches!(code, KeyCode::Char(_)) && m.contains(KeyModifiers::SHIFT);
+    // `BackTab` says shift itself, with or without the modifier.
+    let shift = event.code == CtCode::BackTab
+        || (!matches!(code, KeyCode::Char(_)) && m.contains(KeyModifiers::SHIFT));
     Some(KeyEvent::new(
         code,
         Modifiers {
@@ -92,6 +96,21 @@ mod tests {
     }
 
     #[test]
+    fn back_tab_is_shift_tab() {
+        for modifiers in [KeyModifiers::SHIFT, KeyModifiers::NONE] {
+            let k = to_protocol(ct(CtCode::BackTab, modifiers)).unwrap();
+            assert_eq!(k.code, KeyCode::Tab);
+            assert!(k.modifiers.shift);
+        }
+    }
+
+    #[test]
+    fn insert_maps_across() {
+        let k = to_protocol(ct(CtCode::Insert, KeyModifiers::NONE)).unwrap();
+        assert_eq!(k.code, KeyCode::Insert);
+    }
+
+    #[test]
     fn release_events_are_ignored() {
         let mut ev = ct(CtCode::Char('a'), KeyModifiers::NONE);
         ev.kind = KeyEventKind::Release;
@@ -100,6 +119,6 @@ mod tests {
 
     #[test]
     fn an_unmapped_key_is_none() {
-        assert!(to_protocol(ct(CtCode::Insert, KeyModifiers::NONE)).is_none());
+        assert!(to_protocol(ct(CtCode::CapsLock, KeyModifiers::NONE)).is_none());
     }
 }

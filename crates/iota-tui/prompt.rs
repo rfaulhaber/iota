@@ -10,6 +10,8 @@ use crossterm::execute;
 use crossterm::style::Print;
 use crossterm::terminal::{self, Clear, ClearType};
 
+use crate::{signal, width};
+
 /// The result of feeding one key event to a [`PromptLine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PromptOutcome {
@@ -81,8 +83,9 @@ impl PromptLine {
 }
 
 /// Run the modal prompt: draw `message` + the growing input line on the
-/// terminal's last row and block on `event::read()` until the user accepts
-/// (`Enter`, `Ok(Some(_))`) or cancels (`Esc`/`Ctrl-g`, `Ok(None)`).
+/// terminal's last row and block until the user accepts (`Enter`,
+/// `Ok(Some(_))`) or cancels (`Esc`/`Ctrl-g`, `Ok(None)`). A termination
+/// signal cancels too, handing control back to the event loop to leave.
 ///
 /// Writes straight to `io::stdout()` with direct crossterm commands — the
 /// same bypass-ratatui's-frame-buffer pattern as the OSC 52 clipboard write
@@ -92,10 +95,20 @@ impl PromptLine {
 /// point: this *is* modal, and server pushes simply queue in the transport
 /// meanwhile. An `Err` here is a genuine I/O failure; the caller (`lib.rs`)
 /// maps that to a cancelled prompt.
-pub(crate) fn modal_prompt(message: &str, default: Option<&str>) -> io::Result<Option<String>> {
+pub(crate) fn modal_prompt(
+    message: &str,
+    default: Option<&str>,
+    tab_width: u16,
+) -> io::Result<Option<String>> {
     let mut line = PromptLine::new(default);
     loop {
-        draw(message, line.text())?;
+        draw(message, line.text(), tab_width)?;
+        // `event::read` alone would not return until a key arrived.
+        while !event::poll(crate::POLL)? {
+            if signal::terminate_requested() {
+                return Ok(None);
+            }
+        }
         match event::read()? {
             Event::Key(key) => match line.apply(key) {
                 PromptOutcome::Pending => {}
@@ -110,11 +123,10 @@ pub(crate) fn modal_prompt(message: &str, default: Option<&str>) -> io::Result<O
     }
 }
 
-fn draw(message: &str, input: &str) -> io::Result<()> {
+fn draw(message: &str, input: &str, tab_width: u16) -> io::Result<()> {
     let (width, height) = terminal::size()?;
     let row = height.saturating_sub(1);
-    let full = format!("{message}{input}");
-    let visible = tail(&full, width);
+    let visible = prompt_row(message, input, width, tab_width);
     let mut stdout = io::stdout();
     execute!(
         stdout,
@@ -123,6 +135,16 @@ fn draw(message: &str, input: &str) -> io::Result<()> {
         Print(visible)
     )?;
     stdout.flush()
+}
+
+/// What the prompt's row shows. The row is written to the terminal directly, so
+/// nothing in it — a file name in `message`, pasted or prefilled input — may be
+/// left for the terminal to act on.
+fn prompt_row(message: &str, input: &str, width: u16, tab_width: u16) -> String {
+    tail(
+        &width::painted_line(&format!("{message}{input}"), tab_width),
+        width,
+    )
 }
 
 /// Keep the tail of `text` that fits in `width` cells: once `message` +
@@ -236,6 +258,15 @@ mod tests {
         let mut line = PromptLine::new(None);
         line.paste("one\r\ntwo\nthree\r");
         assert_eq!(line.text(), "onetwothree");
+    }
+
+    #[test]
+    fn the_prompt_row_spells_out_control_characters() {
+        let row = prompt_row("discard a\x1b[2J\nb? ", "\x07\t\u{9b}", 80, 8);
+        assert!(!row.chars().any(char::is_control), "{row:?}");
+        assert_eq!(row, "discard a^[[2J b? ^G    <9b>");
+        // The cut counts what is shown.
+        assert_eq!(prompt_row("", "ab\x1b", 3, 8), "b^[");
     }
 
     #[test]

@@ -17,7 +17,7 @@ use std::io::{self, BufRead, Write};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use iota_client::Client;
+use iota_client::{Client, printable};
 use iota_protocol::{
     CursorShape, KeyCode, KeyEvent, Modifiers, PanelAnchor, Style, StyledSpan, UnderlineKind,
 };
@@ -94,12 +94,13 @@ pub fn run<R: BufRead + 'static, W: Write + 'static>(
             }
             Action::Clip => {
                 match clipboard.borrow().as_deref() {
-                    Some(text) => writeln!(output.borrow_mut(), "{text}")?,
+                    Some(text) => writeln!(output.borrow_mut(), "{}", printable(text))?,
                     None => writeln!(output.borrow_mut(), "(empty)")?,
                 }
                 continue;
             }
             Action::Unknown(command) => {
+                let command = printable(&command);
                 writeln!(output.borrow_mut(), "unknown command: :{command} (try :h)")?;
                 continue;
             }
@@ -157,7 +158,10 @@ pub fn run<R: BufRead + 'static, W: Write + 'static>(
                 // `Keys`: print here and skip the shared tick+render below.
                 match client.mirror() {
                     Ok(_) => render(client, &mut *output.borrow_mut())?,
-                    Err(err) => writeln!(output.borrow_mut(), "mirror failed: {err}")?,
+                    Err(err) => {
+                        let err = err.to_string();
+                        writeln!(output.borrow_mut(), "mirror failed: {}", printable(&err))?
+                    }
                 }
                 continue;
             }
@@ -249,7 +253,7 @@ fn install_prompt_handler<R: BufRead + 'static, W: Write + 'static>(
             Some(default) => format!("{message} [{default}]"),
             None => message.to_owned(),
         };
-        let _ = writeln!(output.borrow_mut(), "\n{prompt}");
+        let _ = writeln!(output.borrow_mut(), "\n{}", printable(&prompt));
         let _ = write!(output.borrow_mut(), "> ");
         let _ = output.borrow_mut().flush();
 
@@ -564,7 +568,7 @@ fn render<W: Write>(client: &Client, output: &mut W) -> io::Result<()> {
                     ' '
                 };
                 let text: String = spans.spans.iter().map(|span| span.text.as_str()).collect();
-                writeln!(output, "  {marker} {text}")?;
+                writeln!(output, "  {marker} {}", printable(&text))?;
             }
         }
     } else {
@@ -572,10 +576,10 @@ fn render<W: Write>(client: &Client, output: &mut W) -> io::Result<()> {
     }
 
     if !client.status().is_empty() {
-        writeln!(output, "status: {}", client.status())?;
+        writeln!(output, "status: {}", printable(client.status()))?;
     }
     if !client.message().is_empty() {
-        writeln!(output, "message: {}", client.message())?;
+        writeln!(output, "message: {}", printable(client.message()))?;
     }
     Ok(())
 }
@@ -589,17 +593,19 @@ fn shape_name(shape: CursorShape) -> &'static str {
 }
 
 /// A line's spans as text, wrapping styled runs in truecolor SGR sequences
-/// (docs/treesitter.org §6, HL-7). Default-styled spans stay bare, so
-/// unstyled buffers produce escape-free output.
+/// (docs/treesitter.org §6, HL-7). The text itself is made [`printable`] and
+/// default-styled spans stay bare, so unstyled buffers produce escape-free
+/// output.
 fn ansi_line(client: &Client, spans: &[StyledSpan]) -> String {
     let mut out = String::new();
     for span in spans {
+        let text = printable(&span.text);
         let style = client.style(span.style);
         match sgr(&style) {
             Some(codes) => {
-                out.push_str(&format!("\x1b[{codes}m{}\x1b[0m", span.text));
+                out.push_str(&format!("\x1b[{codes}m{text}\x1b[0m"));
             }
-            None => out.push_str(&span.text),
+            None => out.push_str(&text),
         }
     }
     out
@@ -972,6 +978,107 @@ mod tests {
         assert!(printed.contains("path?"));
 
         fake_server.join().unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn nothing_printed_from_the_server_carries_a_control_character() {
+        use iota_client::Client;
+        use iota_protocol::{
+            FromServer, HelloResult, LineUpdate, PROTOCOL_VERSION, Panel, PanelRow, RequestId,
+            ServerNotification, ServerRequest, ServerResponse, StyleId, ViewId, ViewSnapshot,
+            in_process,
+        };
+
+        let hostile = |surface: &str| format!("{surface}\x1b]0;x\x07\u{9b}");
+        let spans = |surface: &str| {
+            vec![StyledSpan {
+                text: hostile(surface),
+                style: StyleId(0),
+            }]
+        };
+        // Queued up front; `server_t` stays open so the drains succeed.
+        let (client_t, server_t) = in_process();
+        server_t
+            .send(FromServer::Response {
+                id: RequestId(0),
+                result: Ok(ServerResponse::Hello(HelloResult {
+                    server_name: "test".to_owned(),
+                    version: PROTOCOL_VERSION,
+                })),
+            })
+            .unwrap();
+        for notification in [
+            ServerNotification::ViewSnapshot(ViewSnapshot {
+                view: ViewId(1),
+                version: 1,
+                top_line: 0,
+                lines: vec![LineUpdate {
+                    line: 0,
+                    spans: spans("text"),
+                }],
+                cursors: vec![],
+            }),
+            ServerNotification::StatusUpdate {
+                text: hostile("status"),
+            },
+            ServerNotification::MessageArea {
+                text: hostile("message"),
+            },
+            ServerNotification::PanelUpdate(Panel {
+                view: ViewId(1),
+                anchor: PanelAnchor::EchoArea,
+                rows: vec![PanelRow {
+                    spans: spans("panel"),
+                }],
+                selected: None,
+            }),
+        ] {
+            server_t
+                .send(FromServer::Notification(notification))
+                .unwrap();
+        }
+        for (id, request) in [
+            ServerRequest::ClipboardWrite {
+                register: None,
+                text: hostile("clip"),
+            },
+            ServerRequest::Prompt {
+                message: hostile("ask"),
+                default: Some(hostile("default")),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            server_t
+                .send(FromServer::Request {
+                    id: RequestId(id as u64),
+                    request,
+                })
+                .unwrap();
+        }
+
+        let mut client = Client::connect(client_t, "test").unwrap();
+        // Refresh (which applies the queue and asks the prompt), the prompt's
+        // answer, the clipboard, quit.
+        let input = io::Cursor::new(b"\nanswer\n:clip\n:q\n".to_vec());
+        let out_buf = Rc::new(RefCell::new(Vec::new()));
+        run(&mut client, input, SharedBuf(Rc::clone(&out_buf))).unwrap();
+
+        let printed = String::from_utf8(out_buf.borrow().clone()).unwrap();
+        assert!(
+            !printed.chars().any(|c| c.is_control() && c != '\n'),
+            "{printed:?}"
+        );
+        for surface in [
+            "text", "status", "message", "panel", "clip", "ask", "default",
+        ] {
+            assert!(
+                printed.contains(&format!("{surface}^[]0;x^G<9b>")),
+                "{surface}: {printed:?}"
+            );
+        }
     }
 
     #[test]

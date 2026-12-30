@@ -12,6 +12,7 @@ mod mouse;
 mod osc52;
 mod prompt;
 mod render;
+mod signal;
 mod width;
 
 use std::cell::Cell;
@@ -19,7 +20,7 @@ use std::io::{self, Stdout, Write};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use crossterm::cursor::SetCursorStyle;
+use crossterm::cursor::{SetCursorStyle, Show};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     Event, MouseButton, MouseEventKind,
@@ -28,10 +29,10 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use iota_client::Client;
+use iota_client::{Client, ClientError};
 use iota_protocol::CursorStyle;
 use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{Backend, CrosstermBackend};
 
 pub use render::Display;
 
@@ -60,10 +61,15 @@ impl Default for Options {
     }
 }
 
-/// Run the interactive TUI against `client` until the user quits (`Ctrl-Q`) or
-/// the server shuts down. Restores the terminal on every exit path — clean,
-/// errored, or panicking — then tells the server this client is leaving.
+/// Run the interactive TUI against `client` until the user quits (`Ctrl-Q`),
+/// the server shuts down, or a termination signal arrives. Restores the
+/// terminal on every exit path — clean, errored, signalled, or panicking — then
+/// tells the server this client is leaving. Losing the server any other way is
+/// an error.
 pub fn run(client: &mut Client, options: Options) -> io::Result<()> {
+    // Caught before the terminal leaves cooked mode, so there is no moment at
+    // which a signal's default action would strand it.
+    let _caught = signal::catch_termination()?;
     let mut terminal = setup()?;
     let mut display = Display::new(options.tab_width);
     let outcome = event_loop(&mut terminal, client, &mut display);
@@ -80,7 +86,7 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
     // `client`, not something threaded through the loop by value.
     let overlay_dirty = Rc::new(Cell::new(false));
     install_osc52_clipboard(client, Rc::clone(&overlay_dirty));
-    install_prompt(client, Rc::clone(&overlay_dirty));
+    install_prompt(client, Rc::clone(&overlay_dirty), display.tab_width());
     // Clipboard *read* stays unregistered (P4-23): OSC 52 read is widely
     // disabled by terminals, so `Client`'s decline default stands for it.
     // The modal prompt (G4-7) is registered above — it no longer falls
@@ -91,14 +97,19 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
     // very first paint unless the real size is reported before it.
     let (width, height) = crossterm::terminal::size()?;
     if !report_resize(client, width, height) {
-        return Ok(());
+        return ended(client);
     }
 
     let mut applied_cursor_style: Option<CursorStyle> = None;
     let mut message_timer = MessageTimer::new();
+    // The client revision on screen; `None` when the screen itself is stale.
+    let mut painted: Option<u64> = None;
 
     loop {
-        terminal.draw(|frame| render::draw(frame, client, display))?;
+        if signal::terminate_requested() {
+            return Ok(());
+        }
+        paint(terminal, client, display, &mut painted)?;
 
         if event::poll(POLL)? {
             match event::read()? {
@@ -107,9 +118,9 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
                     // reaches the package keymap, the server replies `Shutdown`,
                     // and `is_running()` ends the loop below. No local intercept.
                     if let Some(protocol_key) = key::to_protocol(event) {
-                        // The server answers each input with exactly one render;
-                        // block for it so the next paint reflects the keystroke.
-                        if client.send_key(protocol_key).is_err() || client.tick().is_err() {
+                        // The server answers each input with a render; block for
+                        // it so the next paint reflects the keystroke.
+                        if client.send_key(protocol_key).is_err() || catch_up(client).is_err() {
                             break;
                         }
                     }
@@ -118,6 +129,9 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
                 // (and the F-5 layout window) tracks the terminal instead of
                 // staying pinned at whatever was last reported.
                 Event::Resize(width, height) => {
+                    // The next draw adopts the new size, and is owed even when
+                    // the terminal is too short to report one.
+                    painted = None;
                     if !report_resize(client, width, height) {
                         break;
                     }
@@ -129,7 +143,7 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
                 // into a prompt line instead of the document when relevant.
                 Event::Paste(text) => {
                     let normalized = normalize_paste(&text);
-                    if client.send_text(normalized).is_err() || client.tick().is_err() {
+                    if client.send_text(normalized).is_err() || catch_up(client).is_err() {
                         break;
                     }
                 }
@@ -157,7 +171,7 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
                         if let Some((view, top_line)) = target {
                             let top_line = mouse::wheel_target(top_line, direction);
                             if client.viewport_moved(view, top_line).is_err()
-                                || client.tick().is_err()
+                                || catch_up(client).is_err()
                             {
                                 break;
                             }
@@ -169,7 +183,7 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
                         // window, or the clicked window's view has no cached
                         // state yet. Resolved to owned (view, row, col) before
                         // sending, so no cached-state borrow outlives the
-                        // lookup into the `client.click`/`tick` calls below.
+                        // lookup into the `client.click`/`catch_up` calls below.
                         let click = client
                             .layout()
                             .and_then(|layout| {
@@ -190,7 +204,7 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
                                 .map(|(row, col)| (window.view, row, col))
                             });
                         if let Some((view, row, col)) = click
-                            && (client.click(view, row, col).is_err() || client.tick().is_err())
+                            && (client.click(view, row, col).is_err() || catch_up(client).is_err())
                         {
                             break;
                         }
@@ -210,6 +224,7 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
         // the draw at the top of the next iteration paints over both.
         if overlay_dirty.take() {
             terminal.clear()?;
+            painted = None;
         }
 
         apply_cursor_style(terminal, client, &mut applied_cursor_style)?;
@@ -224,6 +239,44 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
             break;
         }
     }
+    ended(client)
+}
+
+/// Paint the cached state unless the screen already shows it: a frame costs as
+/// much as its lines are long, too much to repeat on every idle poll.
+/// `painted` is the client revision on screen, `None` forcing a paint.
+fn paint<B: Backend>(
+    terminal: &mut Terminal<B>,
+    client: &Client,
+    display: &mut Display,
+    painted: &mut Option<u64>,
+) -> io::Result<()> {
+    if *painted != Some(client.revision()) {
+        terminal.draw(|frame| render::draw(frame, client, display))?;
+        *painted = Some(client.revision());
+    }
+    Ok(())
+}
+
+/// Block for the render answering the last input, then apply whatever is queued
+/// behind it. The server renders every window showing an edited buffer; one
+/// left in the queue would be taken for the answer to the next input, and the
+/// screen would fall further behind with each keystroke.
+fn catch_up(client: &mut Client) -> Result<(), ClientError> {
+    client.tick()?;
+    client.drain()
+}
+
+/// How leaving the event loop reads. It also breaks off on a failed send or
+/// receive, and only the server's `Shutdown` clears `is_running`, so a client
+/// still running has lost its server.
+fn ended(client: &Client) -> io::Result<()> {
+    if client.is_running() {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "lost the connection to the server",
+        ));
+    }
     Ok(())
 }
 
@@ -232,7 +285,7 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
 /// server never lays buffer text into. Guarded at `height >= 2` so a
 /// terminal too short for a text row plus a status row sends nothing rather
 /// than an underflowed size; in that case there is no notification and thus
-/// no render coming, so the paired `tick()` is skipped too (it would
+/// no render coming, so the paired `catch_up()` is skipped too (it would
 /// otherwise block forever). Returns `false` on a transport failure, the
 /// caller's signal to stop the loop.
 fn report_resize(client: &mut Client, width: u16, height: u16) -> bool {
@@ -243,7 +296,7 @@ fn report_resize(client: &mut Client, width: u16, height: u16) -> bool {
     client
         .resize(u32::from(width), u32::from(text_height))
         .is_ok()
-        && client.tick().is_ok()
+        && catch_up(client).is_ok()
 }
 
 /// Register the OSC 52 clipboard-write handler (P4-23). The write goes
@@ -301,9 +354,11 @@ fn setup() -> io::Result<Term> {
         let _ = disable_raw_mode();
         let _ = execute!(
             io::stdout(),
+            SetCursorStyle::DefaultUserShape,
             DisableBracketedPaste,
             DisableMouseCapture,
-            LeaveAlternateScreen
+            LeaveAlternateScreen,
+            Show
         );
         default_hook(info);
     }));
@@ -334,9 +389,9 @@ fn restore(terminal: &mut Term) -> io::Result<()> {
 /// above) — so its completion also marks `dirty` for the same forced
 /// repaint. An I/O failure reading the next event is treated as a cancelled
 /// prompt: a broken terminal read leaves nothing sound to keep waiting for.
-fn install_prompt(client: &mut Client, dirty: Rc<Cell<bool>>) {
+fn install_prompt(client: &mut Client, dirty: Rc<Cell<bool>>, tab_width: u16) {
     client.on_prompt(move |message, default| {
-        let answer = prompt::modal_prompt(message, default).unwrap_or(None);
+        let answer = prompt::modal_prompt(message, default, tab_width).unwrap_or(None);
         dirty.set(true);
         answer
     });
@@ -400,6 +455,132 @@ impl MessageTimer {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+    use iota_protocol::{
+        FromServer, HelloResult, LineUpdate, PROTOCOL_VERSION, RequestId, ServerNotification,
+        ServerResponse, ServerTransport, StyleId, StyledSpan, ViewId, ViewSnapshot, in_process,
+    };
+    use ratatui::backend::TestBackend;
+
+    fn render_of(view: ViewId, text: &str) -> FromServer {
+        FromServer::Notification(ServerNotification::ViewSnapshot(ViewSnapshot {
+            view,
+            version: 1,
+            top_line: 0,
+            lines: vec![LineUpdate {
+                line: 0,
+                spans: vec![StyledSpan {
+                    text: text.to_owned(),
+                    style: StyleId(0),
+                }],
+            }],
+            cursors: vec![],
+        }))
+    }
+
+    /// A client past its handshake and first render, and the server end it
+    /// talks to. The server's replies are queued up front, so no thread is
+    /// needed.
+    fn connected() -> (Client, ServerTransport) {
+        let (client_t, server_t) = in_process();
+        server_t
+            .send(FromServer::Response {
+                id: RequestId(0),
+                result: Ok(ServerResponse::Hello(HelloResult {
+                    server_name: "test".to_owned(),
+                    version: PROTOCOL_VERSION,
+                })),
+            })
+            .unwrap();
+        server_t.send(render_of(ViewId(1), "")).unwrap();
+        (Client::connect(client_t, "test").unwrap(), server_t)
+    }
+
+    #[test]
+    fn catching_up_applies_every_window_s_render_of_one_input() {
+        let (mut client, server) = connected();
+        server.send(render_of(ViewId(1), "left")).unwrap();
+        server.send(render_of(ViewId(2), "right")).unwrap();
+        catch_up(&mut client).unwrap();
+        assert_eq!(client.view(ViewId(2)).unwrap().line_text(0), "right");
+    }
+
+    #[test]
+    fn leaving_while_the_server_still_runs_is_an_error() {
+        let (mut client, server) = connected();
+        drop(server);
+        assert!(client.drain().is_err());
+        assert!(ended(&client).is_err());
+    }
+
+    #[test]
+    fn a_shutdown_ends_the_session_cleanly() {
+        let (mut client, server) = connected();
+        server
+            .send(FromServer::Notification(ServerNotification::Shutdown))
+            .unwrap();
+        drop(server);
+        // The hang-up behind the goodbye is not an error.
+        assert!(client.drain().is_err());
+        assert!(ended(&client).is_ok());
+    }
+
+    #[test]
+    fn an_unchanged_client_is_not_painted_again() {
+        let (mut client, server) = connected();
+        let mut terminal = Terminal::new(TestBackend::new(20, 3)).unwrap();
+        let mut display = Display::new(8);
+        let mut painted = None;
+        let mut frames_after = |client: &Client, painted: &mut Option<u64>| {
+            paint(&mut terminal, client, &mut display, painted).unwrap();
+            terminal.get_frame().count()
+        };
+        assert_eq!(frames_after(&client, &mut painted), 1);
+        client.drain().unwrap();
+        assert_eq!(frames_after(&client, &mut painted), 1, "idle");
+
+        server
+            .send(FromServer::Notification(ServerNotification::MessageArea {
+                text: "saved".to_owned(),
+            }))
+            .unwrap();
+        client.drain().unwrap();
+        assert_eq!(frames_after(&client, &mut painted), 2, "a drained update");
+        client.clear_message();
+        assert_eq!(
+            frames_after(&client, &mut painted),
+            3,
+            "a message timing out"
+        );
+        painted = None;
+        assert_eq!(frames_after(&client, &mut painted), 4, "a forced repaint");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn termination_signals_raise_the_flag_and_are_given_back_after() {
+        fn handler(signal: libc::c_int) -> libc::sighandler_t {
+            // SAFETY: a null new action only reads the current one into a
+            // zeroed, writable `sigaction`.
+            unsafe {
+                let mut current: libc::sigaction = std::mem::zeroed();
+                assert_eq!(libc::sigaction(signal, std::ptr::null(), &mut current), 0);
+                current.sa_sigaction
+            }
+        }
+        let hang_up = handler(libc::SIGHUP);
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            let before = handler(signal);
+            let caught = signal::catch_termination().unwrap();
+            assert!(!signal::terminate_requested());
+            assert_eq!(handler(libc::SIGHUP), hang_up, "a hang-up ends the process");
+            // SAFETY: `raise` has no preconditions; the handler just installed
+            // takes the signal.
+            assert_eq!(unsafe { libc::raise(signal) }, 0);
+            assert!(signal::terminate_requested(), "signal {signal}");
+            drop(caught);
+            assert_eq!(handler(signal), before, "signal {signal}");
+        }
+    }
 
     #[test]
     fn normalize_paste_converts_crlf() {

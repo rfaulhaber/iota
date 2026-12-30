@@ -288,6 +288,20 @@ mod tests {
     }
 
     #[test]
+    fn click_position_on_any_cell_of_a_spelled_control_targets_it() {
+        let win = window(1, ViewId(1), 0, 0, 80, 12);
+        let view = view_with("\x1ba\u{9b}b", 0);
+        // Gutter 4; `^[` is cells 4..6, "a" 6, `<9b>` 7..11, "b" 11.
+        for (cell, column) in [(4, 0), (5, 0), (6, 1), (7, 2), (10, 2), (11, 3)] {
+            assert_eq!(
+                click_position(&win, false, &view, cell, 0, 8, 0),
+                Some((0, column)),
+                "cell {cell}"
+            );
+        }
+    }
+
+    #[test]
     fn click_position_on_a_scrolled_line_adds_the_scroll_back() {
         let win = window(1, ViewId(1), 0, 0, 12, 12);
         let view = view_with("abcdefghijklmnop", 0);
