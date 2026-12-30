@@ -413,42 +413,8 @@ pub fn merge_spans(
     }
     ranges.sort_by_key(|(range, _)| range.start);
 
-    // Line extents + the forward-only walk, the overlay merge's shape.
     let mut map = spans.unwrap_or_default();
-    let mut base = 0;
-    for &line in indices {
-        let Ok(start) = buffer.line_to_byte(line) else {
-            continue;
-        };
-        let content = buffer
-            .line(line)
-            .map(|text| text.trim_end_matches(['\n', '\r']).len())
-            .unwrap_or(0);
-        let end = start + content;
-        while base < ranges.len() && ranges[base].0.end <= start {
-            base += 1;
-        }
-        for (range, style) in &ranges[base..] {
-            if range.start >= end {
-                break;
-            }
-            if range.end <= start {
-                continue;
-            }
-            let spans = map.entry(line).or_default();
-            highlight::paint(
-                spans,
-                LineSpan {
-                    start: range.start.max(start) - start,
-                    end: range.end.min(end) - start,
-                    style: *style,
-                },
-            );
-        }
-    }
-    for spans in map.values_mut() {
-        spans.sort_by_key(|span| span.start);
-    }
+    highlight::paint_ranges(&mut map, &highlight::line_extents(buffer, indices), &ranges);
     Some(map)
 }
 

@@ -772,16 +772,8 @@ impl UserData for BufferHandle {
         methods.add_method(
             "syntax_captures",
             |lua, this, (source, opts): (String, Option<mlua::Table>)| {
-                let Some(mut syn) = syntax::take(lua, this.id) else {
-                    return Ok(mlua::Value::Nil);
-                };
-                let query = match syntax::cached_query(lua, syn.language_name(), &source) {
-                    Ok(query) => query,
-                    Err(e) => {
-                        syntax::put(lua, this.id, syn);
-                        return Err(e);
-                    }
-                };
+                // Before the syntax state leaves the store: a malformed option
+                // raises, and raising with the state in hand would drop it.
                 let range = match &opts {
                     Some(t) => {
                         let from: Option<usize> = t.get("from")?;
@@ -793,6 +785,16 @@ impl UserData for BufferHandle {
                         }
                     }
                     None => None,
+                };
+                let Some(mut syn) = syntax::take(lua, this.id) else {
+                    return Ok(mlua::Value::Nil);
+                };
+                let query = match syntax::cached_query(lua, syn.language_name(), &source) {
+                    Ok(query) => query,
+                    Err(e) => {
+                        syntax::put(lua, this.id, syn);
+                        return Err(e);
+                    }
                 };
                 // As in syntax_node_at: the state goes back into the store on
                 // either path so an error never drops the tree.

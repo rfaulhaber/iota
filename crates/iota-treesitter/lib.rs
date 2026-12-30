@@ -7,18 +7,25 @@
 //! compiled in (§2): adding a language is a [`language`] registry arm plus a
 //! Cargo dependency.
 
+mod splice;
+
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use iota_core::buffer::Buffer;
 use iota_core::syntax::{EditPoint, SyntaxDrain, SyntaxEdit};
 use iota_core::textstore::TextStore;
 use thiserror::Error;
 use tree_sitter::{
-    InputEdit, Language, Parser, Point, Query, QueryCursor, Range, StreamingIterator as _,
-    TextProvider, Tree,
+    InputEdit, Language, ParseOptions, ParseState, Parser, Point, Query, QueryCursor,
+    QueryCursorOptions, QueryCursorState, Range, StreamingIterator as _, TextProvider, Tree,
 };
+
+use crate::splice::Splice;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -26,10 +33,13 @@ pub enum Error {
     UnknownLanguage(String),
     #[error("grammar rejected by tree-sitter: {0}")]
     Grammar(#[from] tree_sitter::LanguageError),
-    /// `Parser::parse` returned nothing. Without a cancellation flag or
-    /// timeout configured this indicates a bug, not an environmental state.
+    /// `Parser::parse` returned nothing although nobody interrupted it. This
+    /// indicates a bug, not an environmental state.
     #[error("parse produced no tree")]
     ParseFailed,
+    /// The caller's [`Stop`] ended the parse early.
+    #[error("parse interrupted")]
+    Interrupted,
     #[error("query rejected by tree-sitter: {0}")]
     Query(#[from] tree_sitter::QueryError),
     #[error("query compiled for `{query}` cannot run against a `{syntax}` tree")]
@@ -225,7 +235,7 @@ pub type NodePath = Vec<usize>;
 /// step).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatchUp {
-    /// The tree now reflects the buffer's current version.
+    /// The tree's offsets reflect the buffer's current version.
     Done,
     /// The edit log accumulated since the snapshot overflowed; the tree and
     /// version are left untouched (stale). The caller must respawn a
@@ -233,25 +243,82 @@ pub enum CatchUp {
     Overflowed,
 }
 
+/// What a budgeted sync achieved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Synced {
+    /// The tree is the parse of the buffer's current text.
+    Current,
+    /// The parse did not finish. Offsets match the current text, but the
+    /// structure is the previous parse's; see [`Syntax::is_exact`].
+    Deferred,
+}
+
+/// Asked throughout a parse whether to give up. Once it answers `true` it must
+/// keep doing so.
+pub type Stop<'a> = &'a dyn Fn() -> bool;
+
+/// How the root tree relates to the text at [`Syntax::version`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Root {
+    /// It is that text's parse.
+    Parsed,
+    /// An older parse with every later edit spliced in: offsets hold,
+    /// structure near the edits does not.
+    Edited,
+    /// The edits since the parse were not recorded, so not even its offsets
+    /// mean anything.
+    Lost,
+}
+
+/// Edits kept for [`Syntax::adopt`] before giving up on the running parse.
+/// Its result would then need so much splicing that starting over is better.
+const REPLAY_CAP: usize = 512;
+
+/// The edits absorbed since [`Syntax::fork`].
+enum Replay {
+    Edits(Vec<SyntaxEdit>),
+    Overflowed,
+}
+
+/// Separate stretches a reconcile looks at before neighbors are merged. Each
+/// costs a query run of its own, and merging only widens the search.
+const WINDOW_CAP: usize = 64;
+
 /// Per-buffer syntax state: parser, current tree, and the buffer version the
-/// tree reflects. Consumers reach a current tree only through
-/// [`sync`](Syntax::sync), so a tree never answers questions about text that
-/// no longer exists (docs/treesitter.org §4).
+/// tree's offsets reflect.
+///
+/// [`sync`](Self::sync) parses to completion, so a consumer that acts on
+/// structure never sees a tree that disagrees with the text
+/// (docs/treesitter.org §4). The highlighter instead calls
+/// [`sync_within`](Self::sync_within) or [`defer`](Self::defer), which may
+/// leave the tree inexact, and finishes the parse on another thread through
+/// [`fork`](Self::fork) and [`adopt`](Self::adopt).
 pub struct Syntax {
     name: String,
     parser: Parser,
     tree: Tree,
+    root: Root,
     version: u64,
     epoch: u64,
-    changed: Vec<(usize, usize)>,
+    changed: Vec<Range>,
     changed_all: bool,
     /// The root language's compiled injections query, or `None` when it
     /// injects nothing (TS7-2). Compiled once at attach, reused every sync.
-    injections: Option<Query>,
+    injections: Option<Arc<Query>>,
     /// The injection forest (TS7-1): one [`Layer`] per injected *language*,
-    /// each holding all its regions on one tree. Buffer-global offsets, so a
-    /// consumer still sees a single handle over the buffer.
+    /// each holding all its regions. Buffer-global offsets, so a consumer
+    /// still sees a single handle over the buffer.
     layers: Vec<Layer>,
+    /// Every injected language seen so far, `None` for one with no grammar.
+    injected: HashMap<String, Option<Injected>>,
+    /// Text whose injections have not been reconciled with the tree yet, in
+    /// the current frame.
+    windows: Vec<Range>,
+    /// Whether text was edited while the tree stayed inexact. Those lines were
+    /// drawn from an approximate tree, so the parse that settles them has to
+    /// report them as changed even where the structure did not move.
+    lagging: bool,
+    replay: Option<Replay>,
 }
 
 impl std::fmt::Debug for Syntax {
@@ -259,9 +326,35 @@ impl std::fmt::Debug for Syntax {
         f.debug_struct("Syntax")
             .field("name", &self.name)
             .field("version", &self.version)
+            .field("root", &self.root)
             .field("layers", &self.layers.len())
             .finish_non_exhaustive()
     }
+}
+
+/// A copy of a [`Syntax`] with the text it still has to parse, ready to finish
+/// on another thread. Made by [`Syntax::fork`].
+#[derive(Debug)]
+pub struct Reparse {
+    syntax: Syntax,
+    store: Box<dyn TextStore>,
+}
+
+impl Reparse {
+    /// Finish the parse. Fails with [`Error::Interrupted`] once `stop` answers
+    /// `true`.
+    pub fn run(mut self, stop: Stop<'_>) -> Result<Syntax, Error> {
+        self.syntax.settle(&self.store.as_ref(), stop)?;
+        Ok(self.syntax)
+    }
+}
+
+/// A language the forest can parse, with its own injections query so the
+/// one-level-down fan-out (TS7-3) needs no re-compile.
+#[derive(Clone)]
+struct Injected {
+    grammar: Language,
+    injections: Option<Arc<Query>>,
 }
 
 /// One injected region: a buffer-global byte range and the small tree parsed
@@ -272,26 +365,30 @@ impl std::fmt::Debug for Syntax {
 /// the whole document on any keystroke, a pure shift as costly as a content
 /// edit). A per-region tree reparses only the edited region (docs §11.1
 /// as-built).
+#[derive(Clone)]
 struct Region {
     range: Range,
+    /// The text the injection match depends on: the content plus, for a fence,
+    /// the info string naming its language. An edit there can end the
+    /// injection without touching the content.
+    extent: Range,
     tree: Tree,
+    /// Whether the text inside `range` changed since `tree` was parsed.
+    dirty: bool,
 }
 
 /// One injected-language layer of the forest (TS7-1): every [`Region`] of a
-/// single injected language, buffer-global offsets. The root tree is
-/// unaffected. A layer whose language itself injects (only `markdown_inline`
-/// in v1) carries its own compiled injections query so the one-level-down
-/// fan-out (TS7-3) needs no re-compile.
+/// single injected language, buffer-global offsets, ascending and disjoint.
+/// The root tree is unaffected.
+#[derive(Clone)]
 pub struct Layer {
     name: String,
-    parser: Parser,
     regions: Vec<Region>,
     /// Flat range mirror of `regions` (start-byte sorted), so [`ranges`](Self::ranges)
     /// can lend a slice and callers can byte-intersect without touching trees.
     ranges: Vec<Range>,
-    injections: Option<Query>,
-    /// Edit-driven region reparses since attach (create does not count). The
-    /// pin that a prose edit leaves the fence layer's regions untouched.
+    /// Edit-driven region parses since attach (creating the layer does not
+    /// count). The pin that a prose edit leaves the fence layer untouched.
     #[cfg(test)]
     region_reparses: usize,
 }
@@ -306,6 +403,16 @@ impl std::fmt::Debug for Layer {
 }
 
 impl Layer {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            regions: Vec::new(),
+            ranges: Vec::new(),
+            #[cfg(test)]
+            region_reparses: 0,
+        }
+    }
+
     /// The injected language this layer parses.
     pub fn language(&self) -> &str {
         &self.name
@@ -353,31 +460,64 @@ impl Layer {
         Ok(out)
     }
 
-    /// Fresh layer over `ranges`: a parser bound to `grammar`, one small tree
-    /// per region (each restricted to its own range, parsed from scratch).
-    fn create(
-        name: &str,
-        grammar: &Language,
-        mut ranges: Vec<Range>,
-        buffer: &Buffer,
-    ) -> Result<Layer, Error> {
-        ranges.sort_by_key(|range| range.start_byte);
-        let mut parser = Parser::new();
-        parser.set_language(grammar)?;
-        let mut regions = Vec::with_capacity(ranges.len());
-        for &range in &ranges {
-            let tree = parse_region(&mut parser, range, buffer)?;
-            regions.push(Region { range, tree });
+    /// Move every region across an edit batch, marking the ones whose text it
+    /// changed.
+    fn splice(&mut self, splice: &Splice) {
+        let Some(first_byte) = splice.first_byte() else {
+            return;
+        };
+        let from = self
+            .regions
+            .partition_point(|region| region.extent.end_byte < first_byte);
+        let to = self
+            .regions
+            .partition_point(|region| !splice.is_before(region.extent.start_byte));
+        let (met, below) = self.regions[from..].split_at_mut(to.saturating_sub(from));
+        for region in met {
+            let carried = splice.carry_range(region.range);
+            for edit in &carried.edits {
+                region.tree.edit(edit);
+            }
+            region.range = carried.range;
+            region.extent = splice.carry_window(region.extent);
+            region.dirty |= carried.touched;
         }
-        Ok(Layer {
-            name: name.to_owned(),
-            parser,
-            regions,
-            ranges,
-            injections: compile_injections(name, grammar),
-            #[cfg(test)]
-            region_reparses: 0,
-        })
+        // Every region below the edits only moves, which is most of them.
+        if let Some(moved) = splice.whole() {
+            for region in below {
+                region.tree.edit(&moved);
+                region.range = splice.shift(region.range);
+                region.extent = splice.shift(region.extent);
+            }
+        }
+        // A region whose text is all gone has nothing left for a later window
+        // to meet, so it would never be judged.
+        self.regions
+            .retain(|region| region.range.start_byte < region.range.end_byte);
+        self.sync_ranges();
+    }
+
+    /// The indices of the regions whose extent meets `window`.
+    fn met_by(&self, window: (usize, usize)) -> std::ops::Range<usize> {
+        let (lo, hi) = window;
+        let first = self
+            .regions
+            .partition_point(|region| region.extent.end_byte <= lo);
+        let count = self.regions[first..].partition_point(|region| region.extent.start_byte < hi);
+        first..first + count
+    }
+
+    /// The index of the region covering exactly `range`, if its tree is still
+    /// that text's parse.
+    fn reusable(&self, range: Range) -> Option<usize> {
+        let first = self
+            .regions
+            .partition_point(|region| region.range.start_byte < range.start_byte);
+        self.regions[first..]
+            .iter()
+            .take_while(|region| region.range.start_byte == range.start_byte)
+            .position(|region| region.range.end_byte == range.end_byte && !region.dirty)
+            .map(|offset| first + offset)
     }
 
     /// Rebuild the flat `ranges` mirror after `regions` changed.
@@ -437,154 +577,152 @@ impl Layer {
 /// `range`'s buffer-global offsets. Regions are small, so a fresh parse (29 µs
 /// measured for a paragraph) beats seeding, and a fresh parse cannot inherit a
 /// stale seed across a membership change (TS7-4 as-built).
-fn parse_region(parser: &mut Parser, range: Range, buffer: &Buffer) -> Result<Tree, Error> {
+fn parse_region(
+    parser: &mut Parser,
+    range: Range,
+    source: &dyn ChunkSource,
+    stop: Stop<'_>,
+) -> Result<Tree, Error> {
     parser
         .set_included_ranges(&[range])
         .map_err(|_| Error::IncludedRanges)?;
-    parse(parser, buffer, None)
+    parse(parser, source, None, stop)
 }
 
 /// Compile a language's bundled injections query, if it registers one. A
 /// bundled query is build-verified to compile (§10), so a compile failure
 /// silently disables injections for that language rather than aborting attach.
-fn compile_injections(name: &str, grammar: &Language) -> Option<Query> {
-    injections_query(name).and_then(|source| Query::new(grammar, source).ok())
+fn compile_injections(name: &str, grammar: &Language) -> Option<Arc<Query>> {
+    injections_query(name)
+        .and_then(|source| Query::new(grammar, source).ok())
+        .map(Arc::new)
 }
 
-/// The row spans of a range set — a range's start/end `Point` rows, the
-/// invalidation feed's unit (docs/treesitter.org §6, HL-2).
-fn range_rows(ranges: &[Range]) -> Vec<(usize, usize)> {
-    ranges
-        .iter()
-        .map(|r| (r.start_point.row, r.end_point.row))
-        .collect()
-}
-
-/// The byte window scoped injection discovery runs over for one incremental
-/// sync: the union bounds of the root's structural `changed` ranges and the
-/// edits' own new spans (both post-edit). Every injection whose membership
-/// could have moved is inside it; untouched regions are only shifted (docs
-/// §11.1 as-built).
-fn injection_window(changed: &[Range], edits: &[SyntaxEdit]) -> (usize, usize) {
-    let mut lo = usize::MAX;
-    let mut hi = 0;
-    for range in changed {
-        lo = lo.min(range.start_byte);
-        hi = hi.max(range.end_byte);
+/// Sort byte windows and merge the ones that meet, then merge the closest
+/// neighbors until at most [`WINDOW_CAP`] are left.
+fn normalize(windows: &mut Vec<(usize, usize)>) {
+    windows.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(windows.len());
+    for &(lo, hi) in windows.iter() {
+        match merged.last_mut() {
+            Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+            _ => merged.push((lo, hi)),
+        }
     }
-    for edit in edits {
-        lo = lo.min(edit.start_byte);
-        hi = hi.max(edit.new_end_byte);
-    }
-    if lo > hi { (0, 0) } else { (lo, hi) }
-}
-
-/// Arithmetic-shift a range through the edit batch — the position update for a
-/// region the edit only moved. Pure delta arithmetic, no store queries: the
-/// per-keystroke path shifts thousands of regions, so even O(log n) rope
-/// lookups per region would dominate. A boundary landing inside a deleted span
-/// clamps to the edit's new end; such a region is edit-touching and gets
-/// reparsed, not reused.
-fn shift_range(range: Range, edits: &[SyntaxEdit]) -> Range {
-    let (start_byte, start_point) = shift_position(range.start_byte, range.start_point, edits);
-    let (end_byte, end_point) = shift_position(range.end_byte, range.end_point, edits);
-    Range {
-        start_byte,
-        end_byte,
-        start_point,
-        end_point,
-    }
-}
-
-/// Carry one (byte, point) position through the edit batch — the same delta
-/// logic `Tree::edit` applies to node positions. Edits arrive in application
-/// order, each in the frame left by its predecessors (the same replay the root
-/// tree sees). A position past the edit shifts by the edit's byte/row delta; a
-/// position on the old end's row also rebases its column onto the new end.
-fn shift_position(mut byte: usize, mut at: Point, edits: &[SyntaxEdit]) -> (usize, Point) {
-    for edit in edits {
-        if byte >= edit.old_end_byte {
-            byte = byte - edit.old_end_byte + edit.new_end_byte;
-            if at.row == edit.old_end_point.row {
-                at.column = at.column - edit.old_end_point.col + edit.new_end_point.col;
-                at.row = edit.new_end_point.row;
-            } else {
-                at.row = at.row - edit.old_end_point.row + edit.new_end_point.row;
+    if merged.len() > WINDOW_CAP {
+        let mut gaps: Vec<usize> = merged
+            .windows(2)
+            .map(|pair| pair[1].0 - pair[0].1)
+            .collect();
+        gaps.sort_unstable();
+        let widest_closed = gaps[merged.len() - WINDOW_CAP - 1];
+        let mut capped: Vec<(usize, usize)> = Vec::with_capacity(WINDOW_CAP);
+        for (lo, hi) in merged {
+            match capped.last_mut() {
+                Some(last) if lo - last.1 <= widest_closed => last.1 = hi,
+                _ => capped.push((lo, hi)),
             }
-        } else if byte > edit.start_byte {
-            byte = edit.new_end_byte;
-            at = point(edit.new_end_point);
         }
+        merged = capped;
     }
-    (byte, at)
+    *windows = merged;
 }
 
-/// Injected languages and their content ranges, discovery order preserved and
-/// per-language ranges accumulated — the target the layer set reconciles to.
-#[derive(Default)]
-struct TargetLanguages {
-    order: Vec<String>,
-    ranges: HashMap<String, Vec<Range>>,
+/// One injection the query found.
+struct Found {
+    language: String,
+    range: Range,
+    /// See [`Region::extent`].
+    extent: Range,
 }
 
-impl TargetLanguages {
-    fn add(&mut self, language: String, range: Range) {
-        if let Some(ranges) = self.ranges.get_mut(&language) {
-            ranges.push(range);
-        } else {
-            self.order.push(language.clone());
-            self.ranges.insert(language, vec![range]);
-        }
+/// The smallest range covering both.
+fn hull(a: Range, b: Range) -> Range {
+    let first = if b.start_byte < a.start_byte { b } else { a };
+    let last = if b.end_byte > a.end_byte { b } else { a };
+    Range {
+        start_byte: first.start_byte,
+        start_point: first.start_point,
+        end_byte: last.end_byte,
+        end_point: last.end_point,
     }
 }
 
-/// Run an injections query over `tree`, feeding each match's `(language,
-/// content range)` into `targets` (TS7-2). When `range` is `Some`, discovery
-/// is scoped to injections intersecting that byte window (the incremental sync
-/// path); `None` runs the whole tree (attach / overflow / catch-up). The
-/// language is the static `#set! injection.language` value when present, else
-/// the `@injection.language` node's lowercased text (fence info strings); the
+/// Run an injections query over the parts of `tree` that meet `windows`,
+/// appending every match (TS7-2). The language is the static
+/// `#set! injection.language` value when present, else the
+/// `@injection.language` node's lowercased text (fence info strings); the
 /// content is the `@injection.content` node's range. Empty content is skipped.
-fn discover_into(
-    targets: &mut TargetLanguages,
+fn discover(
+    found: &mut Vec<Found>,
     query: &Query,
     tree: &Tree,
-    buffer: &Buffer,
-    range: Option<(usize, usize)>,
-) {
+    source: &dyn ChunkSource,
+    windows: &[(usize, usize)],
+    stop: Stop<'_>,
+) -> Result<(), Error> {
     let content_index = query.capture_index_for_name("injection.content");
     let language_index = query.capture_index_for_name("injection.language");
-    let mut cursor = QueryCursor::new();
-    if let Some((lo, hi)) = range {
+    let begin = found.len();
+    for &(lo, hi) in windows {
+        let mut progress = |_: &QueryCursorState| stop();
+        let mut cursor = QueryCursor::new();
         cursor.set_byte_range(lo..hi);
-    }
-    let mut matches = cursor.matches(query, tree.root_node(), ChunkText(buffer));
-    while let Some(matched) = matches.next() {
-        let mut language = query
-            .property_settings(matched.pattern_index)
-            .iter()
-            .find(|property| &*property.key == "injection.language")
-            .and_then(|property| property.value.as_ref().map(|value| value.to_string()));
-        let mut content: Option<Range> = None;
-        for capture in matched.captures {
-            if content_index == Some(capture.index) {
-                content = Some(capture.node.range());
-            } else if language_index == Some(capture.index)
-                && language.is_none()
-                && let Ok(text) = buffer.slice(capture.node.start_byte(), capture.node.end_byte())
-            {
-                let name = text.trim().to_lowercase();
-                if !name.is_empty() {
-                    language = Some(name);
+        let mut matches = cursor.matches_with_options(
+            query,
+            tree.root_node(),
+            ChunkText(source),
+            QueryCursorOptions::new().progress_callback(&mut progress),
+        );
+        while let Some(matched) = matches.next() {
+            let mut language = query
+                .property_settings(matched.pattern_index)
+                .iter()
+                .find(|property| &*property.key == "injection.language")
+                .and_then(|property| property.value.as_ref().map(|value| value.to_string()));
+            let mut content: Option<Range> = None;
+            let mut extent: Option<Range> = None;
+            for capture in matched.captures {
+                let range = capture.node.range();
+                extent = Some(extent.map_or(range, |extent| hull(extent, range)));
+                if content_index == Some(capture.index) {
+                    content = Some(range);
+                } else if language_index == Some(capture.index) && language.is_none() {
+                    let text = text_of(source, range.start_byte, range.end_byte);
+                    let name = text.trim().to_lowercase();
+                    if !name.is_empty() {
+                        language = Some(name);
+                    }
                 }
             }
+            if let (Some(language), Some(range), Some(extent)) = (language, content, extent)
+                && range.end_byte > range.start_byte
+            {
+                found.push(Found {
+                    language,
+                    range,
+                    extent,
+                });
+            }
         }
-        if let (Some(language), Some(range)) = (language, content)
-            && range.end_byte > range.start_byte
-        {
-            targets.add(language, range);
+        // A stopped cursor just runs dry, which would read as "nothing here".
+        if stop() {
+            return Err(Error::Interrupted);
         }
     }
+    // A match that spans two windows is found once in each.
+    if windows.len() > 1 {
+        let key = |found: &Found| (found.range.start_byte, found.range.end_byte);
+        let mut tail = found.split_off(begin);
+        tail.sort_by(|a, b| {
+            key(a)
+                .cmp(&key(b))
+                .then_with(|| a.language.cmp(&b.language))
+        });
+        tail.dedup_by(|a, b| key(a) == key(b) && a.language == b.language);
+        found.append(&mut tail);
+    }
+    Ok(())
 }
 
 impl Syntax {
@@ -592,145 +730,302 @@ impl Syntax {
     /// and discards the buffer's accumulated edit log — it describes history
     /// from before this tree existed.
     pub fn new(name: &str, buffer: &mut Buffer) -> Result<Self, Error> {
-        let lang = language(name).ok_or_else(|| Error::UnknownLanguage(name.to_owned()))?;
-        let mut parser = Parser::new();
-        parser.set_language(&lang)?;
+        let mut syntax = Self::unparsed(name, buffer.version())?;
         let _ = buffer.take_syntax_edits();
-        let tree = parse(&mut parser, buffer, None)?;
-        let mut syntax = Self {
-            name: name.to_owned(),
-            parser,
-            tree,
-            version: buffer.version(),
-            epoch: NEXT_EPOCH.fetch_add(1, Ordering::Relaxed),
-            changed: Vec::new(),
-            changed_all: false,
-            injections: compile_injections(name, &lang),
-            layers: Vec::new(),
-        };
-        syntax.reconcile_layers(buffer, &[], None);
+        syntax.settle(&*buffer, &|| false)?;
+        // Whoever attaches repaints everything, so there is nothing to report.
+        syntax.changed_all = false;
+        syntax.changed.clear();
         Ok(syntax)
     }
 
-    /// Assemble a [`Syntax`] from a completed background parse
-    /// (`docs/async-loop.org` AL1-6/7): a fresh epoch, and `changed_all =
-    /// true` since the consumer full-repaints on attach regardless — there
-    /// is no prior render to compute incremental damage against, so
-    /// per-range bookkeeping here would be pointless.
-    pub fn from_background(name: &str, parser: Parser, tree: Tree, version: u64) -> Syntax {
-        let injections = language(name).and_then(|lang| compile_injections(name, &lang));
-        Syntax {
+    /// The background counterpart of [`new`](Self::new) (`docs/async-loop.org`
+    /// AL1-6): attach `name` to a store snapshot taken at `version`, injection
+    /// layers included. Touches no [`Buffer`] and no Lua, so it can run on any
+    /// thread. Fails with [`Error::Interrupted`] once `stop` answers `true`.
+    ///
+    /// The result reports every line as changed, since the install repaints
+    /// the whole buffer.
+    pub fn from_snapshot(
+        name: &str,
+        store: &dyn TextStore,
+        version: u64,
+        stop: Stop<'_>,
+    ) -> Result<Self, Error> {
+        let mut syntax = Self::unparsed(name, version)?;
+        syntax.settle(&store, stop)?;
+        Ok(syntax)
+    }
+
+    /// State for a language whose text has not been looked at.
+    fn unparsed(name: &str, version: u64) -> Result<Self, Error> {
+        let grammar = language(name).ok_or_else(|| Error::UnknownLanguage(name.to_owned()))?;
+        let mut parser = Parser::new();
+        parser.set_language(&grammar)?;
+        let tree = parser.parse("", None).ok_or(Error::ParseFailed)?;
+        Ok(Self {
             name: name.to_owned(),
             parser,
             tree,
+            root: Root::Lost,
             version,
             epoch: NEXT_EPOCH.fetch_add(1, Ordering::Relaxed),
             changed: Vec::new(),
-            changed_all: true,
-            injections,
-            // Discovered by `catch_up`, which owns the buffer needed to parse
-            // them; the background root parse produced no layers of its own.
+            changed_all: false,
+            injections: compile_injections(name, &grammar),
             layers: Vec::new(),
-        }
+            injected: HashMap::new(),
+            windows: Vec::new(),
+            lagging: false,
+            replay: None,
+        })
     }
 
     /// Bring the tree up to the buffer's current version: drain the edit log,
     /// splice the edits into the old tree, and reparse incrementally (or from
-    /// scratch when the log overflowed). No-op when already current.
+    /// scratch when the log overflowed). No-op when already current. Runs to
+    /// completion, however long the parse takes.
     ///
     /// Each incremental reparse records the changed line ranges between the
     /// old and new trees for [`take_changed_lines`](Self::take_changed_lines).
     pub fn sync(&mut self, buffer: &mut Buffer) -> Result<(), Error> {
+        self.absorb(buffer);
+        self.settle(&*buffer, &|| false)
+    }
+
+    /// [`sync`](Self::sync), giving up once `budget` has passed. The tree then
+    /// keeps its previous structure with every edit spliced in, and a later
+    /// sync or an [`adopt`](Self::adopt)ed background parse finishes the work.
+    pub fn sync_within(&mut self, buffer: &mut Buffer, budget: Duration) -> Result<Synced, Error> {
+        self.absorb(buffer);
+        let started = Instant::now();
+        match self.settle(&*buffer, &|| started.elapsed() >= budget) {
+            Ok(()) => Ok(Synced::Current),
+            Err(Error::Interrupted) => {
+                self.lagging = true;
+                Ok(Synced::Deferred)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Splice in the buffer's edits without parsing: the offsets become
+    /// current and the structure stays as it was.
+    pub fn defer(&mut self, buffer: &mut Buffer) -> Synced {
+        self.absorb(buffer);
+        if self.is_exact() {
+            return Synced::Current;
+        }
+        self.lagging = true;
+        Synced::Deferred
+    }
+
+    /// Whether the tree is the parse of the text at [`version`](Self::version).
+    /// When it is not, offsets still hold (unless [`is_lost`](Self::is_lost))
+    /// but the structure is older: good enough to color text, not to edit it.
+    pub fn is_exact(&self) -> bool {
+        self.root == Root::Parsed && self.windows.is_empty()
+    }
+
+    /// Whether the edit log overflowed and no parse has finished since. The
+    /// tree then says nothing about the text at all.
+    pub fn is_lost(&self) -> bool {
+        self.root == Root::Lost
+    }
+
+    /// Take the edit log into the tree's offsets.
+    fn absorb(&mut self, buffer: &mut Buffer) {
         if self.version == buffer.version() {
-            return Ok(());
+            return;
         }
         match buffer.take_syntax_edits() {
-            SyntaxDrain::Edits(edits) => {
-                for edit in &edits {
-                    self.tree.edit(&input_edit(edit));
-                }
-                let new = parse(&mut self.parser, buffer, Some(&self.tree))?;
-                // The root's structural diff both feeds line invalidation and
-                // bounds the injection-discovery window for this sync.
-                let changed: Vec<Range> = self.tree.changed_ranges(&new).collect();
-                if !self.changed_all {
-                    for range in &changed {
-                        self.changed
-                            .push((range.start_point.row, range.end_point.row));
-                    }
-                    if self.changed.len() > CHANGED_RANGE_CAP {
-                        self.changed.clear();
-                        self.changed_all = true;
-                    }
-                }
-                self.tree = new;
-                // Reconcile the forest scoped to the changed window (TS7-4): the
-                // root reparse just happened, so injections may have moved,
-                // appeared, or vanished within it; regions outside only shift.
-                let window = injection_window(&changed, &edits);
-                self.reconcile_layers(buffer, &edits, Some(window));
-            }
+            SyntaxDrain::Edits(edits) => self.splice(&edits),
             SyntaxDrain::Overflowed => {
-                self.tree = parse(&mut self.parser, buffer, None)?;
+                self.root = Root::Lost;
                 self.changed.clear();
-                self.changed_all = true;
-                // Layer trees reflected the pre-overflow text with no edits
-                // replayed; rebuild the forest from scratch alongside the root.
+                self.windows.clear();
                 self.layers.clear();
-                self.reconcile_layers(buffer, &[], None);
+                if self.replay.is_some() {
+                    self.replay = Some(Replay::Overflowed);
+                }
             }
         }
         self.version = buffer.version();
+    }
+
+    /// Carry everything that holds an offset across `edits`.
+    fn splice(&mut self, edits: &[SyntaxEdit]) {
+        if edits.is_empty() {
+            return;
+        }
+        if let Some(Replay::Edits(replay)) = &mut self.replay {
+            if replay.len() + edits.len() > REPLAY_CAP {
+                self.replay = Some(Replay::Overflowed);
+            } else {
+                replay.extend_from_slice(edits);
+            }
+        }
+        if self.root == Root::Lost {
+            return;
+        }
+        self.root = Root::Edited;
+        for edit in edits {
+            self.tree.edit(&input_edit(edit));
+        }
+        let splice = Splice::compose(edits);
+        for range in self.changed.iter_mut().chain(&mut self.windows) {
+            *range = splice.carry_window(*range);
+        }
+        self.windows.extend(splice.new_ranges());
+        for layer in &mut self.layers {
+            layer.splice(&splice);
+        }
+    }
+
+    /// Do whatever parsing the tree and its layers still need. Interrupted, it
+    /// keeps the steps it finished and leaves the rest for the next call.
+    fn settle(&mut self, source: &dyn ChunkSource, stop: Stop<'_>) -> Result<(), Error> {
+        match self.root {
+            Root::Parsed => {}
+            Root::Edited => {
+                let new = parse(&mut self.parser, source, Some(&self.tree), stop)?;
+                for range in self.tree.changed_ranges(&new) {
+                    self.windows.push(range);
+                    self.changed.push(range);
+                }
+                self.tree = new;
+                self.root = Root::Parsed;
+            }
+            Root::Lost => {
+                self.tree = parse(&mut self.parser, source, None, stop)?;
+                self.root = Root::Parsed;
+                self.layers.clear();
+                self.changed_all = true;
+                self.windows = vec![Range {
+                    start_byte: 0,
+                    start_point: Point::default(),
+                    end_byte: source.len_bytes(),
+                    end_point: self.tree.root_node().end_position(),
+                }];
+            }
+        }
+        if self.windows.is_empty() {
+            return Ok(());
+        }
+        self.reconcile_layers(source, stop)?;
+        if std::mem::take(&mut self.lagging) {
+            self.changed.append(&mut self.windows);
+        } else {
+            self.windows.clear();
+        }
+        self.cap_changed();
         Ok(())
     }
 
-    /// Bring a background-assembled tree (`docs/async-loop.org` AL1-7's
-    /// install step) up to the buffer's current version by replaying the
-    /// edit log accumulated since the snapshot was taken. The log must
-    /// contain *exactly* the edits applied since the snapshot — draining and
-    /// discarding any earlier history at snapshot time is the caller's job
-    /// (the background analogue of [`new`](Self::new)'s discard-then-parse
-    /// ordering).
+    fn cap_changed(&mut self) {
+        self.changed_all |= self.changed.len() > CHANGED_RANGE_CAP;
+        if self.changed_all {
+            self.changed.clear();
+        }
+    }
+
+    /// Bring a tree from [`from_snapshot`](Self::from_snapshot) up to the
+    /// buffer's current version (`docs/async-loop.org` AL1-7's install step)
+    /// by replaying the edit log accumulated since the snapshot was taken. The
+    /// log must contain *exactly* the edits applied since the snapshot —
+    /// draining and discarding any earlier history at snapshot time is the
+    /// caller's job (the background analogue of [`new`](Self::new)'s
+    /// discard-then-parse ordering).
     ///
     /// A no-op returning `Done` when the tree is already current — unlike
     /// [`sync`](Self::sync), this does *not* drain the log in that case:
-    /// nothing here consumed it, so a version-equal caller has nothing to
-    /// reconcile and the log stays intact for whoever drains it next.
-    /// Otherwise: on [`SyntaxDrain::Edits`], replay each edit into the tree
-    /// and reparse incrementally once (same as [`sync`](Self::sync)'s edits
-    /// branch), always setting `changed_all` instead of computing changed
-    /// ranges — install always full-repaints, so per-range bookkeeping is
-    /// skipped — then stamp the version and return `Done`. On
-    /// [`SyntaxDrain::Overflowed`] (or the practically-unreachable case
-    /// where the reparse itself fails), the tree and version are left
-    /// untouched — stale — and [`CatchUp::Overflowed`] is returned; the
-    /// caller respawns a background parse from a fresh snapshot rather than
-    /// catching up in place.
-    pub fn catch_up(&mut self, buffer: &mut Buffer) -> CatchUp {
+    /// nothing here consumed it, so the log stays intact for whoever drains it
+    /// next. Otherwise the edits are spliced in and reparsed within `budget`;
+    /// `Done` promises current offsets, and a parse that ran out of time
+    /// leaves the tree inexact as [`sync_within`](Self::sync_within) does. On
+    /// [`SyntaxDrain::Overflowed`] the tree and version are left untouched —
+    /// stale — and [`CatchUp::Overflowed`] is returned; the caller respawns a
+    /// background parse from a fresh snapshot rather than catching up in place.
+    pub fn catch_up(&mut self, buffer: &mut Buffer, budget: Duration) -> CatchUp {
         if self.version == buffer.version() {
-            // The background root parse produced no layers; discover them now
-            // without draining the log (nothing here consumes it — a
-            // version-equal caller reconciles only the forest).
-            self.reconcile_layers(buffer, &[], None);
             return CatchUp::Done;
         }
         let SyntaxDrain::Edits(edits) = buffer.take_syntax_edits() else {
             return CatchUp::Overflowed;
         };
-        for edit in &edits {
-            self.tree.edit(&input_edit(edit));
-        }
-        let Ok(new) = parse(&mut self.parser, buffer, Some(&self.tree)) else {
-            return CatchUp::Overflowed;
-        };
-        self.tree = new;
-        self.changed.clear();
-        self.changed_all = true;
-        // Layers start empty here (from a background root parse), so this is
-        // fresh whole-tree discovery; `changed_all` suppresses the row folding.
-        self.reconcile_layers(buffer, &edits, None);
+        self.splice(&edits);
         self.version = buffer.version();
-        CatchUp::Done
+        match self.sync_within(buffer, budget) {
+            Ok(_) => CatchUp::Done,
+            Err(_) => CatchUp::Overflowed,
+        }
+    }
+
+    /// Split off a copy that can finish this parse on another thread, and
+    /// start recording the edits [`adopt`](Self::adopt) will have to replay
+    /// onto it. `buffer` must be at [`version`](Self::version).
+    pub fn fork(&mut self, buffer: &Buffer) -> Result<Reparse, Error> {
+        let grammar =
+            language(&self.name).ok_or_else(|| Error::UnknownLanguage(self.name.clone()))?;
+        let mut parser = Parser::new();
+        parser.set_language(&grammar)?;
+        self.replay = Some(Replay::Edits(Vec::new()));
+        Ok(Reparse {
+            syntax: Self {
+                name: self.name.clone(),
+                parser,
+                tree: self.tree.clone(),
+                root: self.root,
+                version: self.version,
+                epoch: self.epoch,
+                changed: Vec::new(),
+                changed_all: false,
+                injections: self.injections.clone(),
+                layers: self.layers.clone(),
+                injected: self.injected.clone(),
+                windows: self.windows.clone(),
+                lagging: self.lagging,
+                replay: None,
+            },
+            store: buffer.snapshot_store(),
+        })
+    }
+
+    /// Whether text changed since the last [`fork`](Self::fork), so its result
+    /// will not be the current text's parse.
+    pub fn outran_fork(&self) -> bool {
+        match &self.replay {
+            Some(Replay::Edits(edits)) => !edits.is_empty(),
+            Some(Replay::Overflowed) => true,
+            None => false,
+        }
+    }
+
+    /// Take over a finished [`fork`](Self::fork), replaying the edits made
+    /// while it ran. The offsets stay at the current version; the structure is
+    /// exact if there were none, and otherwise newer than what it replaces.
+    /// Returns `false`, keeping this tree, when `done` is of no use: it came
+    /// from another attach, too much was edited since, or this tree is already
+    /// exact.
+    ///
+    /// Otherwise `done` holds the replaced state afterwards. Freeing a tree
+    /// that shares little with its successor takes milliseconds, which the
+    /// caller may want to spend elsewhere.
+    pub fn adopt(&mut self, done: &mut Syntax) -> bool {
+        if self.is_exact() || self.epoch != done.epoch {
+            return false;
+        }
+        let Some(Replay::Edits(edits)) = self.replay.take() else {
+            return false;
+        };
+        done.splice(&edits);
+        done.version = self.version;
+        done.lagging |= !edits.is_empty();
+        done.changed_all |= self.changed_all;
+        done.changed.append(&mut self.changed);
+        done.cap_changed();
+        std::mem::swap(self, done);
+        true
     }
 
     /// Drain the lines whose syntactic structure changed since the last
@@ -738,12 +1033,16 @@ impl Syntax {
     /// with render damage: line-shifting edits are structural and carry
     /// open-tail damage of their own (docs/treesitter.org §6, HL-2).
     pub fn take_changed_lines(&mut self) -> ChangedLines {
+        let changed = std::mem::take(&mut self.changed);
         if std::mem::take(&mut self.changed_all) {
-            self.changed.clear();
-            ChangedLines::All
-        } else {
-            ChangedLines::Ranges(std::mem::take(&mut self.changed))
+            return ChangedLines::All;
         }
+        ChangedLines::Ranges(
+            changed
+                .iter()
+                .map(|range| (range.start_point.row, range.end_point.row))
+                .collect(),
+        )
     }
 
     /// The language this syntax state parses.
@@ -903,265 +1202,202 @@ impl Syntax {
         &self.layers
     }
 
-    /// Reconcile the injection forest after a root reparse (TS7-2/4). `window`
-    /// is the byte span the root's edits could have moved injection membership
-    /// within (`None` for a whole-tree rediscovery — attach / overflow /
-    /// catch-up). Called from every path that (re)parses the root, so the
-    /// forest never lags the tree it was injected from.
+    /// Bring the injection forest in line with the freshly parsed root
+    /// (TS7-2/4), looking only at `windows`: the text that was edited and the
+    /// text whose structure changed. Regions elsewhere were already moved when
+    /// the edits were spliced in, so a keystroke costs work proportional to
+    /// the edit, not the document (docs §11.1 as-built).
     ///
-    /// The incremental path (`Some`) is the keystroke hot path: it runs the
-    /// injections query only over `window`, arithmetic-shifts every untouched
-    /// region, and reparses only the regions the edit actually reached — never
-    /// the whole document (docs §11.1 as-built). The full path re-discovers the
-    /// whole tree and rebuilds every layer from scratch. Layer fan-out one level
-    /// down (TS7-3) is bounded by the registry: in v1 only `markdown` and
-    /// `markdown_inline` inject, and the inline layer's targets (html/latex)
-    /// have no grammar, so the forest is flat in practice.
-    fn reconcile_layers(
-        &mut self,
-        buffer: &Buffer,
-        edits: &[SyntaxEdit],
-        window: Option<(usize, usize)>,
-    ) {
-        // Nothing injects and nothing to retire: the common non-markdown case.
-        if self.injections.is_none() && self.layers.is_empty() {
-            return;
-        }
+    /// Within the windows discovery decides everything: a region it finds
+    /// again unchanged keeps its tree, one it finds changed or new is parsed,
+    /// and one it does not find is gone. Nothing is committed until all of
+    /// that has succeeded, so an interrupted pass leaves the old forest.
+    ///
+    /// Layer fan-out one level down (TS7-3) is bounded by the registry: in v1
+    /// only `markdown` and `markdown_inline` inject, and the inline layer's
+    /// targets (html/latex) have no grammar, so the forest is flat in practice.
+    fn reconcile_layers(&mut self, source: &dyn ChunkSource, stop: Stop<'_>) -> Result<(), Error> {
+        let Some(query) = self.injections.clone() else {
+            return Ok(());
+        };
+        // One byte more on each side: an edit can end or extend a node it only
+        // touches, and the cursor skips nodes that merely touch its range.
+        let mut windows: Vec<(usize, usize)> = self
+            .windows
+            .iter()
+            .map(|range| (range.start_byte.saturating_sub(1), range.end_byte + 1))
+            .collect();
+        normalize(&mut windows);
 
-        let fold = match window {
-            Some(win) => self.reconcile_window(buffer, edits, win),
-            None => self.rediscover_all(buffer),
+        let mut found = loop {
+            let met = self.cover_met_regions(&mut windows);
+            let mut found = Vec::new();
+            discover(&mut found, &query, &self.tree, source, &windows, stop)?;
+            // An injection found here can reach past the windows and displace
+            // regions out there (a fence renamed from rust to lua, a fence
+            // left unclosed), so those have to be judged as well.
+            let mut reach = windows.clone();
+            reach.extend(
+                found
+                    .iter()
+                    .map(|found| (found.extent.start_byte, found.extent.end_byte)),
+            );
+            normalize(&mut reach);
+            if self.count_met(&reach) == met {
+                break found;
+            }
+            windows = reach;
         };
 
-        if !self.changed_all {
-            self.changed.extend(fold);
-            if self.changed.len() > CHANGED_RANGE_CAP {
-                self.changed.clear();
-                self.changed_all = true;
-            }
-        }
-    }
-
-    /// Whole-tree forest rebuild (attach / overflow / catch-up): discover every
-    /// injection and build each layer's regions from scratch. Returns the rows
-    /// to fold into invalidation (all covered rows — the consumer full-repaints
-    /// on these events anyway).
-    fn rediscover_all(&mut self, buffer: &Buffer) -> Vec<(usize, usize)> {
-        let mut targets = TargetLanguages::default();
-        if let Some(query) = &self.injections {
-            discover_into(&mut targets, query, &self.tree, buffer, None);
-        }
-        let mut built: Vec<Layer> = Vec::new();
-        let mut fold: Vec<(usize, usize)> = Vec::new();
+        let mut reused: Vec<Vec<bool>> = self
+            .layers
+            .iter()
+            .map(|layer| vec![false; layer.regions.len()])
+            .collect();
+        let mut fresh: Vec<(String, Region)> = Vec::new();
+        let mut parsers: HashMap<String, Parser> = HashMap::new();
         let mut index = 0;
-        // `discover_into` may append to `targets.order` as layers parse, so
-        // re-read the length each iteration rather than snapshotting it.
-        while index < targets.order.len() {
-            let language_name = targets.order[index].clone();
+        while index < found.len() {
+            let name = std::mem::take(&mut found[index].language);
+            let Found { range, extent, .. } = found[index];
             index += 1;
-            let Some(ranges) = targets.ranges.remove(&language_name) else {
+            if !self.injected.contains_key(&name) {
+                let injected = language(&name).map(|grammar| Injected {
+                    injections: compile_injections(&name, &grammar),
+                    grammar,
+                });
+                self.injected.insert(name.clone(), injected);
+            }
+            // Unknown injected language (```brainfuck, html/yaml/latex): skip
+            // silently (TS7-2), leaving the region root-styled.
+            let Some(Some(injected)) = self.injected.get(&name) else {
                 continue;
             };
-            let Some(grammar) = language(&language_name) else {
-                // Unknown injected language (```brainfuck, html/yaml/latex):
-                // skip silently (TS7-2), leaving the region root-styled.
-                continue;
-            };
-            if let Ok(layer) = Layer::create(&language_name, &grammar, ranges, buffer) {
-                fold.extend(range_rows(&layer.ranges));
-                // One level down (TS7-3), over each of this layer's fresh region
-                // trees; the registry (only `markdown_inline` here) terminates it.
-                if let Some(query) = &layer.injections {
-                    for region in &layer.regions {
-                        discover_into(&mut targets, query, &region.tree, buffer, None);
-                    }
-                }
-                built.push(layer);
-            }
-        }
-        self.layers = built;
-        fold
-    }
-
-    /// Incremental forest reconcile scoped to the edit's changed `window`
-    /// (post-edit byte coordinates). Regions outside the window only shift;
-    /// membership changes and content reparses happen only inside it, so a
-    /// keystroke costs work proportional to the edit, not the document.
-    fn reconcile_window(
-        &mut self,
-        buffer: &Buffer,
-        edits: &[SyntaxEdit],
-        window: (usize, usize),
-    ) -> Vec<(usize, usize)> {
-        let (lo, hi) = window;
-        let mut old = std::mem::take(&mut self.layers);
-
-        // Scoped discovery: only injections intersecting the window.
-        let mut targets = TargetLanguages::default();
-        if let Some(query) = &self.injections {
-            discover_into(&mut targets, query, &self.tree, buffer, Some(window));
-        }
-
-        // Process every existing layer (to keep its out-of-window regions) and
-        // every newly discovered language, in a stable order; fan-out appends.
-        let mut order: Vec<String> = old.iter().map(|layer| layer.name.clone()).collect();
-        for language_name in &targets.order {
-            if !order.contains(language_name) {
-                order.push(language_name.clone());
-            }
-        }
-        let mut built: Vec<Layer> = Vec::new();
-        let mut fold: Vec<(usize, usize)> = Vec::new();
-        let mut index = 0;
-        while index < order.len() {
-            let language_name = order[index].clone();
-            index += 1;
-            let window_ranges = targets.ranges.remove(&language_name).unwrap_or_default();
-            let existing = old
+            let within = [(range.start_byte, range.end_byte)];
+            let existing = self
+                .layers
                 .iter()
-                .position(|layer| layer.name == language_name)
-                .map(|position| old.remove(position));
-
-            let built_layer = match existing {
-                Some(layer) => {
-                    Self::update_window(layer, window_ranges, window, edits, buffer, &mut fold)
+                .position(|layer| layer.name == name)
+                .and_then(|layer| Some((layer, self.layers[layer].reusable(range)?)));
+            if let Some((layer, region)) = existing {
+                reused[layer][region] = true;
+                let region = &mut self.layers[layer].regions[region];
+                region.extent = extent;
+                if let Some(query) = &injected.injections {
+                    discover(&mut found, query, &region.tree, source, &within, stop)?;
                 }
-                None => {
-                    // A newly injected language: it just appeared, so every range
-                    // is in-window. Unknown language → skip silently (TS7-2).
-                    if window_ranges.is_empty() {
-                        None
-                    } else if let Some(grammar) = language(&language_name) {
-                        Layer::create(&language_name, &grammar, window_ranges, buffer)
-                            .ok()
-                            .inspect(|layer| fold.extend(range_rows(&layer.ranges)))
-                    } else {
-                        None
-                    }
+                continue;
+            }
+            let parser = match parsers.entry(name.clone()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let mut parser = Parser::new();
+                    parser.set_language(&injected.grammar)?;
+                    entry.insert(parser)
                 }
             };
-
-            if let Some(layer) = built_layer {
-                // One level down (TS7-3), scoped like the root discovery to the
-                // in-window region trees so nested injections are rediscovered
-                // only where the edit reached.
-                if let Some(query) = &layer.injections {
-                    for region in &layer.regions {
-                        if region.range.start_byte < hi && region.range.end_byte > lo {
-                            discover_into(&mut targets, query, &region.tree, buffer, Some(window));
-                        }
-                    }
-                    for language_name in &targets.order {
-                        if !order.contains(language_name) {
-                            order.push(language_name.clone());
-                        }
-                    }
-                }
-                built.push(layer);
+            let tree = match parse_region(parser, range, source, stop) {
+                Ok(tree) => tree,
+                Err(Error::Interrupted) => return Err(Error::Interrupted),
+                // One unparsable region stays root-styled.
+                Err(_) => continue,
+            };
+            if let Some(query) = &injected.injections {
+                discover(&mut found, query, &tree, source, &within, stop)?;
             }
+            let region = Region {
+                range,
+                extent,
+                tree,
+                dirty: false,
+            };
+            fresh.push((name, region));
         }
-        self.layers = built;
-        fold
-    }
 
-    /// Reconcile one surviving layer's regions against the window's freshly
-    /// discovered ranges. Every region an edit *touched* (pre-edit overlap) is
-    /// dirty — dropped and left for discovery to rebuild, since a deletion can
-    /// collapse a range to the window boundary where geometry alone can't tell
-    /// it apart from a stable neighbour. Untouched regions shift; those outside
-    /// the window are kept as-is, those inside are matched against discovery
-    /// (positional match, no content edit → reuse the shifted tree; otherwise
-    /// reparse just that region). Dropped/reparsed regions' rows fold into
-    /// invalidation. `None` when the layer emptied.
-    fn update_window(
-        mut layer: Layer,
-        window_ranges: Vec<Range>,
-        window: (usize, usize),
-        edits: &[SyntaxEdit],
-        buffer: &Buffer,
-        fold: &mut Vec<(usize, usize)>,
-    ) -> Option<Layer> {
-        let (lo, hi) = window;
-        let first_edit = edits.iter().map(|edit| edit.start_byte).min().unwrap_or(0);
-        let mut kept: Vec<Region> = Vec::new();
-        let mut reusable: Vec<Region> = Vec::new();
-        for mut region in std::mem::take(&mut layer.regions) {
-            let touched = edits.iter().any(|edit| {
-                edit.start_byte < region.range.end_byte
-                    && edit.old_end_byte > region.range.start_byte
+        for (layer, reused) in self.layers.iter_mut().zip(&reused) {
+            let mut kept = vec![true; reused.len()];
+            for &window in &windows {
+                for index in layer.met_by(window) {
+                    kept[index] = reused[index];
+                }
+            }
+            let changed = &mut self.changed;
+            let mut kept = kept.into_iter();
+            layer.regions.retain(|region| {
+                let keep = kept.next().unwrap_or(true);
+                if !keep {
+                    changed.push(region.range);
+                }
+                keep
             });
-            if touched {
-                // Dirty: its content or extent changed. Drop it; discovery
-                // rebuilds whatever still exists. Invalidate its shifted rows.
-                let shifted = shift_range(region.range, edits);
-                fold.push((shifted.start_point.row, shifted.end_point.row));
-                continue;
-            }
-            // Untouched: only moved. Shift it to post-edit coordinates.
-            if region.range.end_byte > first_edit {
-                for edit in edits {
-                    region.tree.edit(&input_edit(edit));
-                }
-                region.range = shift_range(region.range, edits);
-            }
-            if region.range.end_byte <= lo || region.range.start_byte >= hi {
-                kept.push(region);
-            } else {
-                reusable.push(region);
-            }
         }
-
-        let overlaps = |range: &Range, wr: &Range| {
-            range.start_byte < wr.end_byte && range.end_byte > wr.start_byte
-        };
-        let mut result = kept;
-        for wr in window_ranges {
-            let same = |region: &Region| {
-                region.range.start_byte == wr.start_byte && region.range.end_byte == wr.end_byte
+        #[cfg(test)]
+        let survivors: Vec<String> = self.layers.iter().map(|l| l.name.clone()).collect();
+        for (name, region) in fresh {
+            self.changed.push(region.range);
+            let position = match self.layers.iter().position(|layer| layer.name == name) {
+                Some(position) => position,
+                None => {
+                    self.layers.push(Layer::new(&name));
+                    self.layers.len() - 1
+                }
             };
-            // A kept out-of-window region discovery also returned at the window
-            // boundary (set_byte_range includes boundary-touching nodes): already
-            // present, do not duplicate it.
-            if result.iter().any(same) {
-                continue;
+            let layer = &mut self.layers[position];
+            #[cfg(test)]
+            {
+                layer.region_reparses += usize::from(survivors.contains(&name));
             }
-            // Discovery is authoritative over the bytes it covers: an untouched
-            // region overlapping this range is a stale extent an out-of-window
-            // edit reshaped (a fence left unclosed grows its content past the
-            // edit) — drop it and let this range stand.
-            result.retain(|region| !overlaps(&region.range, &wr));
-            // Reuse a shifted in-window region only when it matches position:
-            // an untouched region that discovery re-found unchanged.
-            if let Some(position) = reusable.iter().position(same) {
-                result.push(reusable.swap_remove(position));
-                continue;
-            }
-            if let Ok(tree) = parse_region(&mut layer.parser, wr, buffer) {
-                fold.push((wr.start_point.row, wr.end_point.row));
-                #[cfg(test)]
-                {
-                    layer.region_reparses += 1;
+            layer.regions.push(region);
+        }
+        self.layers.retain(|layer| !layer.regions.is_empty());
+        for layer in &mut self.layers {
+            layer.regions.sort_by_key(|region| region.range.start_byte);
+            layer.sync_ranges();
+        }
+        Ok(())
+    }
+
+    /// Grow `windows` until no region is cut by a window's edge, and return
+    /// how many regions they then hold.
+    fn cover_met_regions(&self, windows: &mut Vec<(usize, usize)>) -> usize {
+        let mut met = self.count_met(windows);
+        loop {
+            let mut covered = windows.clone();
+            for layer in &self.layers {
+                for &window in windows.iter() {
+                    covered.extend(
+                        layer.regions[layer.met_by(window)]
+                            .iter()
+                            .map(|region| (region.extent.start_byte, region.extent.end_byte)),
+                    );
                 }
-                result.push(Region { range: wr, tree });
             }
+            normalize(&mut covered);
+            *windows = covered;
+            let now = self.count_met(windows);
+            if now == met {
+                return met;
+            }
+            met = now;
         }
-        // Any untouched in-window region discovery did not re-find is kept, so
-        // scoped discovery clipping a boundary node never unstyles live text —
-        // unless a discovered range already supersedes it.
-        reusable.retain(|region| {
-            !result
-                .iter()
-                .any(|kept| overlaps(&kept.range, &region.range))
-        });
-        result.append(&mut reusable);
-        result.sort_by_key(|region| region.range.start_byte);
-        layer.regions = result;
-        layer.sync_ranges();
-        if layer.regions.is_empty() {
-            None
-        } else {
-            Some(layer)
-        }
+    }
+
+    /// How many regions meet any of `windows`, which must be disjoint and
+    /// ascending.
+    fn count_met(&self, windows: &[(usize, usize)]) -> usize {
+        self.layers
+            .iter()
+            .map(|layer| {
+                let mut past = 0;
+                let mut count = 0;
+                for &window in windows {
+                    let met = layer.met_by(window);
+                    count += met.end.saturating_sub(met.start.max(past));
+                    past = past.max(met.end);
+                }
+                count
+            })
+            .sum()
     }
 
     /// The root node's s-expression — test and `describe-node` debug surface,
@@ -1173,10 +1409,10 @@ impl Syntax {
 
 /// Streams a node's text out of the buffer chunk-by-chunk for query text
 /// predicates — the query path's analogue of the parse callback.
-struct ChunkText<'a>(&'a Buffer);
+struct ChunkText<'a>(&'a dyn ChunkSource);
 
 struct ChunkIter<'a> {
-    buffer: &'a Buffer,
+    source: &'a dyn ChunkSource,
     at: usize,
     end: usize,
 }
@@ -1188,7 +1424,7 @@ impl<'a> Iterator for ChunkIter<'a> {
         if self.at >= self.end {
             return None;
         }
-        let (chunk, start) = self.buffer.chunk_at_byte(self.at);
+        let (chunk, start) = self.source.chunk_at_byte(self.at);
         let lo = self.at - start;
         let hi = chunk.len().min(self.end - start);
         if hi <= lo {
@@ -1204,7 +1440,7 @@ impl<'a> TextProvider<&'a [u8]> for ChunkText<'a> {
 
     fn text(&mut self, node: tree_sitter::Node) -> ChunkIter<'a> {
         ChunkIter {
-            buffer: self.0,
+            source: self.0,
             at: node.start_byte(),
             end: node.end_byte().min(self.0.len_bytes()),
         }
@@ -1297,64 +1533,96 @@ fn input_edit(e: &SyntaxEdit) -> InputEdit {
     }
 }
 
-/// A source the incremental parser can stream chunks from: either a
-/// [`Buffer`] (interactive [`sync`](Syntax::sync)) or a bare [`TextStore`]
-/// snapshot (background parsing, `docs/async-loop.org` AL1-6) — one streaming
-/// implementation serves both.
+/// Text the parser and the query predicates can stream chunks from: either a
+/// [`Buffer`] or a bare [`TextStore`] snapshot (background parsing,
+/// `docs/async-loop.org` AL1-6).
 trait ChunkSource {
+    fn len_bytes(&self) -> usize;
     fn chunk_at_byte(&self, byte: usize) -> (&str, usize);
 }
 
 impl ChunkSource for Buffer {
+    fn len_bytes(&self) -> usize {
+        Buffer::len_bytes(self)
+    }
+
     fn chunk_at_byte(&self, byte: usize) -> (&str, usize) {
         Buffer::chunk_at_byte(self, byte)
     }
 }
 
-// Written over `dyn TextStore + 'a` rather than bare `dyn TextStore`: an
-// `impl` item's trait-object bound defaults to `'static`, which would make
-// this apply only to a `'static` store and force every caller's borrow to
-// outlive the function — exactly the borrow a snapshot is meant to avoid.
-impl<'a> ChunkSource for dyn TextStore + 'a {
+impl ChunkSource for &(dyn TextStore + '_) {
+    fn len_bytes(&self) -> usize {
+        TextStore::len_bytes(*self)
+    }
+
     fn chunk_at_byte(&self, byte: usize) -> (&str, usize) {
-        TextStore::chunk_at_byte(self, byte)
+        TextStore::chunk_at_byte(*self, byte)
     }
 }
 
-/// Parse `source` (incrementally when `old` is given), streaming text through
-/// its chunks — no full-text materialization.
-fn parse<S: ChunkSource + ?Sized>(
-    parser: &mut Parser,
-    source: &S,
-    old: Option<&Tree>,
-) -> Result<Tree, Error> {
-    parser
-        .parse_with_options(
-            &mut |byte, _point| {
-                let (chunk, start) = source.chunk_at_byte(byte);
-                &chunk.as_bytes()[byte - start..]
-            },
-            old,
-            None,
-        )
-        .ok_or(Error::ParseFailed)
+/// The text of `[start, end)`, clamped to the source.
+fn text_of(source: &dyn ChunkSource, start: usize, end: usize) -> String {
+    let bytes: Vec<u8> = ChunkIter {
+        source,
+        at: start,
+        end: end.min(source.len_bytes()),
+    }
+    .flatten()
+    .copied()
+    .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Full non-incremental parse of a store snapshot: the function a background
-/// scheduler task calls (`docs/async-loop.org` AL1-6). Touches no [`Buffer`],
-/// no Lua, and no global mutable state — [`Syntax::from_background`] reads
-/// the epoch counter at install time, not here.
-pub fn parse_snapshot(name: &str, store: &dyn TextStore) -> Result<(Parser, Tree), Error> {
-    let lang = language(name).ok_or_else(|| Error::UnknownLanguage(name.to_owned()))?;
-    let mut parser = Parser::new();
-    parser.set_language(&lang)?;
-    let tree = parse(&mut parser, store, None)?;
-    Ok((parser, tree))
+/// Parse `source` (incrementally when `old` is given), streaming text through
+/// its chunks — no full-text materialization. Fails with
+/// [`Error::Interrupted`] once `stop` answers `true`, leaving the parser ready
+/// for an unrelated parse.
+///
+/// Tree-sitter polls its progress callback every hundred operations, and one
+/// operation can lex to the end of the buffer (an unclosed string), so the
+/// callback alone overruns a deadline by many times the budget. Reads happen
+/// far more often. Once `stop` has answered, they report the end of the text,
+/// which makes the remaining operations cheap and brings the next poll at once;
+/// whatever that parse produces is discarded.
+fn parse(
+    parser: &mut Parser,
+    source: &dyn ChunkSource,
+    old: Option<&Tree>,
+    stop: Stop<'_>,
+) -> Result<Tree, Error> {
+    let stopped = Cell::new(false);
+    let poll = || {
+        if !stopped.get() && stop() {
+            stopped.set(true);
+        }
+        stopped.get()
+    };
+    let mut progress = |_: &ParseState| poll();
+    let parsed = parser.parse_with_options(
+        &mut |byte, _point| {
+            if poll() {
+                return &[][..];
+            }
+            let (chunk, start) = source.chunk_at_byte(byte);
+            &chunk.as_bytes()[byte - start..]
+        },
+        old,
+        Some(ParseOptions::new().progress_callback(&mut progress)),
+    );
+    if stopped.get() {
+        // An aborted parser otherwise resumes where it stopped.
+        parser.reset();
+        return Err(Error::Interrupted);
+    }
+    parsed.ok_or(Error::ParseFailed)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use iota_core::edit::EditOp;
+
     use super::*;
 
     /// Every compiled-in grammar, including the registry-internal
@@ -1964,33 +2232,34 @@ mod tests {
     // ── Background parse (docs/async-loop.org AL1-6/7) ────────────────────
 
     #[test]
-    fn parse_snapshot_matches_an_inline_attach_parse() {
+    fn a_snapshot_parse_matches_an_inline_attach_parse() {
         let mut buf = Buffer::from("fn main() { let x = 1; }\n");
         let snapshot = buf.snapshot_store();
-        let (_parser, tree) = parse_snapshot("rust", snapshot.as_ref()).unwrap();
+        let parsed =
+            Syntax::from_snapshot("rust", snapshot.as_ref(), buf.version(), &|| false).unwrap();
         let syntax = Syntax::new("rust", &mut buf).unwrap();
-        assert_eq!(tree.root_node().to_sexp(), syntax.root_sexp());
+        assert_eq!(parsed.root_sexp(), syntax.root_sexp());
     }
 
     #[test]
-    fn parse_snapshot_unknown_language_is_an_error() {
+    fn a_snapshot_parse_of_an_unknown_language_is_an_error() {
         let buf = Buffer::from("");
         let snapshot = buf.snapshot_store();
         assert!(matches!(
-            parse_snapshot("cobol", snapshot.as_ref()),
+            Syntax::from_snapshot("cobol", snapshot.as_ref(), 0, &|| false),
             Err(Error::UnknownLanguage(_))
         ));
     }
 
     #[test]
-    fn from_background_then_catch_up_matches_a_fresh_parse_after_edits() {
+    fn from_snapshot_then_catch_up_matches_a_fresh_parse_after_edits() {
         let mut buf = Buffer::from("fn main() {}\n");
         let snapshot = buf.snapshot_store();
-        let (parser, tree) = parse_snapshot("rust", snapshot.as_ref()).unwrap();
-        let mut syntax = Syntax::from_background("rust", parser, tree, buf.version());
+        let mut syntax =
+            Syntax::from_snapshot("rust", snapshot.as_ref(), buf.version(), &|| false).unwrap();
 
         buf.insert(11, "let x = 1;").unwrap();
-        assert_eq!(syntax.catch_up(&mut buf), CatchUp::Done);
+        assert_eq!(syntax.catch_up(&mut buf, Duration::MAX), CatchUp::Done);
         assert_eq!(syntax.version(), buf.version());
         assert_matches_fresh(&buf, &syntax);
     }
@@ -2000,12 +2269,12 @@ mod tests {
         let mut buf = Buffer::from("fn main() {}\n");
         buf.insert(11, "//x").unwrap();
         let snapshot = buf.snapshot_store();
-        let (parser, tree) = parse_snapshot("rust", snapshot.as_ref()).unwrap();
         // Stamped to the buffer's current version without ever draining the
         // log: a version-equal catch_up must leave it for the next drain.
-        let mut syntax = Syntax::from_background("rust", parser, tree, buf.version());
+        let mut syntax =
+            Syntax::from_snapshot("rust", snapshot.as_ref(), buf.version(), &|| false).unwrap();
 
-        assert_eq!(syntax.catch_up(&mut buf), CatchUp::Done);
+        assert_eq!(syntax.catch_up(&mut buf, Duration::MAX), CatchUp::Done);
         assert!(matches!(
             buf.take_syntax_edits(),
             SyntaxDrain::Edits(edits) if edits.len() == 1
@@ -2016,14 +2285,17 @@ mod tests {
     fn catch_up_overflow_leaves_the_tree_and_version_stale() {
         let mut buf = Buffer::from("fn main() {}\n");
         let snapshot = buf.snapshot_store();
-        let (parser, tree) = parse_snapshot("rust", snapshot.as_ref()).unwrap();
-        let mut syntax = Syntax::from_background("rust", parser, tree, buf.version());
+        let mut syntax =
+            Syntax::from_snapshot("rust", snapshot.as_ref(), buf.version(), &|| false).unwrap();
         let stale_version = syntax.version();
 
         for _ in 0..600 {
             buf.insert(0, "//c\n").unwrap();
         }
-        assert_eq!(syntax.catch_up(&mut buf), CatchUp::Overflowed);
+        assert_eq!(
+            syntax.catch_up(&mut buf, Duration::MAX),
+            CatchUp::Overflowed
+        );
         assert_eq!(syntax.version(), stale_version);
     }
 
@@ -2271,5 +2543,389 @@ mod tests {
         syntax.sync(&mut buf).unwrap();
         assert_matches_fresh(&buf, &syntax);
         assert_layers_match_fresh(&buf, &syntax);
+    }
+
+    /// The forest as `(language, [(start, end, sexp)])`, language order aside:
+    /// layers of different languages never overlap, so their order is not
+    /// observable, and an incremental forest keeps the order it grew in.
+    ///
+    /// A region with a syntax error is compared by extent only. Tree-sitter
+    /// weighs a repair by its absolute offset when included ranges are set, so
+    /// the same erroneous text can be repaired differently once it has moved.
+    fn forest(syntax: &Syntax) -> Vec<(String, Vec<(Range, String)>)> {
+        let mut layers: Vec<(String, Vec<(Range, String)>)> = syntax
+            .layers()
+            .iter()
+            .map(|layer| {
+                let regions = layer.regions.iter().map(|region| {
+                    let root = region.tree.root_node();
+                    let shape = if root.has_error() {
+                        "(error)".to_owned()
+                    } else {
+                        root.to_sexp()
+                    };
+                    (region.range, shape)
+                });
+                assert!(layer.regions.iter().all(|region| !region.dirty));
+                (layer.name.clone(), regions.collect())
+            })
+            .collect();
+        layers.sort_by(|a, b| a.0.cmp(&b.0));
+        layers
+    }
+
+    /// Root, layer set, region ranges (points included) and region trees all
+    /// equal what a fresh attach builds.
+    fn assert_forest_matches_fresh(buf: &Buffer, syntax: &Syntax) {
+        assert!(syntax.is_exact());
+        assert_eq!(syntax.version(), buf.version());
+        let text = buf.text();
+        let mut fresh_buf = Buffer::from(text.as_str());
+        let fresh = Syntax::new(syntax.language_name(), &mut fresh_buf).unwrap();
+        assert_eq!(syntax.root_sexp(), fresh.root_sexp(), "root of {text:?}");
+        assert_eq!(forest(syntax), forest(&fresh), "layers of {text:?}");
+    }
+
+    /// Deterministic pseudo-random numbers for the edit storms.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn below(&mut self, bound: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((self.0 >> 33) as usize) % bound.max(1)
+        }
+    }
+
+    const MARKDOWN_BITS: [&str; 14] = [
+        "x",
+        "\n",
+        "\n\n",
+        "`",
+        "*em* ",
+        "fn ",
+        "```rust\n",
+        "```\n",
+        "```lua\nlocal x = 1\n```\n",
+        "{}",
+        "# ",
+        "lua",
+        "- ",
+        "    ",
+    ];
+
+    /// One command's worth of edits at several places, submitted in document
+    /// order. The buffer applies them last to first, as it does for multiple
+    /// carets and for replace-all.
+    fn random_batch(rng: &mut Lcg, buf: &mut Buffer) {
+        let text = buf.text();
+        let mut at = 0;
+        let mut ops = Vec::new();
+        for _ in 0..1 + rng.below(6) {
+            at += rng.below(text.len() / 3 + 2);
+            if at > text.len() {
+                break;
+            }
+            match rng.below(3) {
+                0 => {
+                    let end = (at + 1 + rng.below(12)).min(text.len());
+                    if end > at {
+                        ops.push(EditOp::Delete { range: at..end });
+                        at = end + 1;
+                    }
+                }
+                _ => {
+                    ops.push(EditOp::Insert {
+                        at,
+                        text: MARKDOWN_BITS[rng.below(MARKDOWN_BITS.len())].into(),
+                    });
+                    at += 1;
+                }
+            }
+        }
+        buf.apply(&ops).unwrap();
+        if rng.below(8) == 0 {
+            buf.commit_undo();
+            buf.undo();
+        }
+    }
+
+    const MARKDOWN_SEED: &str = "# Doc\n\nintro *em* text\n\n```rust\nfn f() { let a = 1; }\n```\n\n\
+        mid `code`\n\n```lua\nlocal t = {}\n```\n\n- item *one*\n- item two\n\nend\n";
+
+    #[test]
+    fn random_batches_keep_layers_equal_to_a_fresh_parse_after_every_sync() {
+        for seed in 0..12 {
+            let mut rng = Lcg(seed);
+            let (mut buf, mut syntax) = markdown_buffer(MARKDOWN_SEED);
+            for _ in 0..25 {
+                for _ in 0..1 + rng.below(3) {
+                    random_batch(&mut rng, &mut buf);
+                }
+                syntax.sync(&mut buf).unwrap();
+                assert_forest_matches_fresh(&buf, &syntax);
+            }
+        }
+    }
+
+    #[test]
+    fn a_replace_all_keeps_the_fence_below_it() {
+        let mut text = String::new();
+        for i in 0..20 {
+            text.push_str(&format!("Paragraph {i} uses foo in *emphasis* text.\n\n"));
+        }
+        text.push_str("```rust\nfn foo() { let x = 1; }\n```\n");
+        let (mut buf, mut syntax) = markdown_buffer(&text);
+        let spec = iota_core::search::SearchSpec {
+            pattern: "foo".into(),
+            ..Default::default()
+        };
+        buf.replace_all(&spec, "foobarbazquux", None).unwrap();
+        syntax.sync(&mut buf).unwrap();
+        assert_forest_matches_fresh(&buf, &syntax);
+    }
+
+    #[test]
+    fn edits_in_two_batches_reach_the_fence_they_landed_in() {
+        let (mut buf, mut syntax) =
+            markdown_buffer("intro\n\n```rust\nfn main() {}\n```\n\nmid\n\nend\n");
+        buf.insert(0, &"long prefix ".repeat(10)).unwrap();
+        let at = buf.text().find("main() {}").unwrap() + 8;
+        buf.insert(at, " let y = 2; ").unwrap();
+        syntax.sync(&mut buf).unwrap();
+        assert_forest_matches_fresh(&buf, &syntax);
+    }
+
+    #[test]
+    fn renaming_a_fence_moves_its_content_to_the_other_layer() {
+        let (mut buf, mut syntax) = markdown_buffer("```rust\nlocal x = 1\n```\n\ntext\n");
+        buf.delete(3, 7).unwrap();
+        buf.insert(3, "lua").unwrap();
+        syntax.sync(&mut buf).unwrap();
+        assert!(layer(&syntax, "rust").is_none());
+        assert!(layer(&syntax, "lua").is_some());
+        assert_forest_matches_fresh(&buf, &syntax);
+
+        buf.delete(3, 6).unwrap();
+        syntax.sync(&mut buf).unwrap();
+        assert!(layer(&syntax, "lua").is_none());
+        assert_forest_matches_fresh(&buf, &syntax);
+    }
+
+    // ── Budgeted parses ──────────────────────────────────────────────────
+
+    /// Lua whose reparse after an unclosed quote is quadratic.
+    fn lua_table(rows: usize) -> String {
+        let mut text = String::from("return {\n");
+        for i in 0..rows {
+            text.push_str(&format!("  [\"key{i}\"] = {{ {i}, \"v\" }},\n"));
+        }
+        text.push_str("}\n");
+        text
+    }
+
+    #[test]
+    fn an_interrupted_parse_keeps_the_old_tree_at_the_new_offsets() {
+        let mut buf = Buffer::from(lua_table(50).as_str());
+        let mut syntax = Syntax::new("lua", &mut buf).unwrap();
+        let shape = syntax.root_sexp();
+        let key = buf.text().find("key40").unwrap();
+        let before = syntax.node_at(key, key + 5).unwrap();
+
+        buf.insert(9, "\"").unwrap();
+        let synced = syntax.sync_within(&mut buf, Duration::ZERO).unwrap();
+        assert_eq!(synced, Synced::Deferred);
+        assert!(!syntax.is_exact());
+        assert_eq!(syntax.version(), buf.version());
+        assert_eq!(syntax.root_sexp(), shape);
+        let after = syntax.node_at(key + 1, key + 6).unwrap();
+        assert_eq!(
+            (after.kind, after.start, after.end),
+            (before.kind, before.start + 1, before.end + 1)
+        );
+
+        syntax.sync(&mut buf).unwrap();
+        assert!(syntax.is_exact());
+        assert_matches_fresh(&buf, &syntax);
+    }
+
+    #[test]
+    fn an_interrupted_overflow_is_lost_until_a_parse_finishes() {
+        let (mut buf, mut syntax) = markdown_buffer(MARKDOWN_SEED);
+        for _ in 0..600 {
+            buf.insert(0, "*c*\n\n").unwrap();
+        }
+        let synced = syntax.sync_within(&mut buf, Duration::ZERO).unwrap();
+        assert_eq!(synced, Synced::Deferred);
+        assert!(syntax.is_lost());
+        let mut done = syntax.fork(&buf).unwrap().run(&|| false).unwrap();
+        // Edits made while the tree is lost are still owed to the fork.
+        buf.insert(0, "one more\n\n").unwrap();
+        syntax.defer(&mut buf);
+        assert!(syntax.adopt(&mut done));
+        assert_eq!(syntax.take_changed_lines(), ChangedLines::All);
+        syntax.sync(&mut buf).unwrap();
+        assert_forest_matches_fresh(&buf, &syntax);
+    }
+
+    /// The bound itself, on the input that needs it: a single lexer call runs
+    /// to the end of this buffer, so polling only between parser operations
+    /// overshoots several times over.
+    #[test]
+    fn a_budget_holds_even_when_one_token_spans_the_buffer() {
+        struct Counted<'a> {
+            text: &'a Buffer,
+            reads: Cell<usize>,
+        }
+        impl ChunkSource for Counted<'_> {
+            fn len_bytes(&self) -> usize {
+                self.text.len_bytes()
+            }
+            fn chunk_at_byte(&self, byte: usize) -> (&str, usize) {
+                self.reads.set(self.reads.get() + 1);
+                self.text.chunk_at_byte(byte)
+            }
+        }
+
+        let mut buf = Buffer::from(lua_table(4000).as_str());
+        let mut syntax = Syntax::new("lua", &mut buf).unwrap();
+        buf.insert(9, "\"").unwrap();
+        syntax.absorb(&mut buf);
+        let counted = Counted {
+            text: &buf,
+            reads: Cell::new(0),
+        };
+        // Time passes with the text read, so it runs out inside the token.
+        let stop = || counted.reads.get() >= 20;
+        assert!(matches!(
+            syntax.settle(&counted, &stop),
+            Err(Error::Interrupted)
+        ));
+        assert_eq!(counted.reads.get(), 20, "the refusal ends the reading");
+        // The parser is reusable for another text afterwards.
+        buf.delete(9, 10).unwrap();
+        syntax.sync(&mut buf).unwrap();
+        assert_matches_fresh(&buf, &syntax);
+    }
+
+    #[test]
+    fn a_fork_is_adopted_once_and_only_while_it_is_needed() {
+        let (mut buf, mut syntax) = rust_buffer("fn a() {}\nfn b() {}\n");
+        buf.insert(0, "/*").unwrap();
+        syntax.sync_within(&mut buf, Duration::ZERO).unwrap();
+        let fork = syntax.fork(&buf).unwrap();
+        assert!(!syntax.outran_fork());
+        assert!(matches!(fork.run(&|| true), Err(Error::Interrupted)));
+
+        let mut done = syntax.fork(&buf).unwrap().run(&|| false).unwrap();
+        assert!(syntax.adopt(&mut done));
+        assert_matches_fresh(&buf, &syntax);
+
+        // A tree some command parsed to completion is kept.
+        buf.insert(0, "x").unwrap();
+        syntax.sync_within(&mut buf, Duration::ZERO).unwrap();
+        let mut done = syntax.fork(&buf).unwrap().run(&|| false).unwrap();
+        syntax.sync(&mut buf).unwrap();
+        assert!(!syntax.adopt(&mut done));
+
+        // And one from an earlier attach is refused.
+        buf.insert(0, "x").unwrap();
+        syntax.sync_within(&mut buf, Duration::ZERO).unwrap();
+        let mut done = syntax.fork(&buf).unwrap().run(&|| false).unwrap();
+        let mut other = Syntax::new("rust", &mut buf).unwrap();
+        buf.insert(0, "x").unwrap();
+        other.sync_within(&mut buf, Duration::ZERO).unwrap();
+        let _ = other.fork(&buf).unwrap();
+        assert!(!other.adopt(&mut done));
+    }
+
+    #[test]
+    fn a_deferred_parse_reports_rows_in_the_current_frame() {
+        let (mut buf, mut syntax) = rust_buffer("fn a() {}\nfn b() {}\nfn c() {}\n");
+        // Comments out row 2 only.
+        let at = buf.text().find("fn c").unwrap();
+        buf.insert(at, "//").unwrap();
+        syntax.sync_within(&mut buf, Duration::ZERO).unwrap();
+        assert_eq!(
+            syntax.take_changed_lines(),
+            ChangedLines::Ranges(Vec::new())
+        );
+        let mut done = syntax.fork(&buf).unwrap().run(&|| false).unwrap();
+        buf.insert(0, "\n\n").unwrap();
+        syntax.defer(&mut buf);
+        assert!(syntax.outran_fork());
+        assert!(syntax.adopt(&mut done));
+        let ChangedLines::Ranges(rows) = syntax.take_changed_lines() else {
+            unreachable!("a one-line change is reported by row");
+        };
+        assert!(rows.iter().any(|&(first, last)| first <= 4 && last >= 4));
+        assert!(rows.iter().all(|&(first, _)| first >= 4), "{rows:?}");
+        syntax.sync(&mut buf).unwrap();
+        assert_matches_fresh(&buf, &syntax);
+    }
+
+    /// Every interleaving the highlighter can produce — deferrals, forks that
+    /// are overtaken, abandoned or adopted, blocking syncs in between — ends
+    /// at the fresh parse once a sync completes.
+    #[test]
+    fn random_deferrals_and_forks_converge_to_a_fresh_parse() {
+        for seed in 0..12 {
+            let mut rng = Lcg(seed + 1000);
+            let (mut buf, mut syntax) = markdown_buffer(MARKDOWN_SEED);
+            let mut fork: Option<Reparse> = None;
+            for _ in 0..40 {
+                random_batch(&mut rng, &mut buf);
+                match rng.below(6) {
+                    0 => {
+                        syntax.sync(&mut buf).unwrap();
+                        assert_forest_matches_fresh(&buf, &syntax);
+                    }
+                    1 => {
+                        syntax.sync_within(&mut buf, Duration::ZERO).unwrap();
+                    }
+                    _ => {
+                        syntax.defer(&mut buf);
+                    }
+                }
+                let bytes = buf.len_bytes();
+                for range in syntax.layers().iter().flat_map(Layer::ranges) {
+                    assert!(range.start_byte <= range.end_byte && range.end_byte <= bytes);
+                }
+                match fork.take() {
+                    Some(running) if rng.below(2) == 0 => {
+                        let mut done = running.run(&|| false).unwrap();
+                        let overtaken = syntax.outran_fork();
+                        if syntax.adopt(&mut done) && !overtaken {
+                            assert_forest_matches_fresh(&buf, &syntax);
+                        }
+                    }
+                    Some(running) => fork = Some(running),
+                    None => fork = Some(syntax.fork(&buf).unwrap()),
+                }
+            }
+            syntax.sync(&mut buf).unwrap();
+            assert_forest_matches_fresh(&buf, &syntax);
+        }
+    }
+
+    /// An interruption at any point of the reconcile leaves a state the next
+    /// sync can finish from.
+    #[test]
+    fn a_parse_interrupted_anywhere_can_be_finished() {
+        for patience in (0..400).step_by(7) {
+            let (mut buf, mut syntax) = markdown_buffer(MARKDOWN_SEED);
+            buf.insert(0, "```\n").unwrap();
+            let at = buf.text().find("intro").unwrap();
+            buf.insert(at, "*new* ").unwrap();
+            syntax.absorb(&mut buf);
+            let asked = Cell::new(0);
+            let stop = || {
+                asked.set(asked.get() + 1);
+                asked.get() > patience
+            };
+            let finished = syntax.settle(&buf, &stop).is_ok();
+            assert_eq!(finished, syntax.is_exact());
+            syntax.sync(&mut buf).unwrap();
+            assert_forest_matches_fresh(&buf, &syntax);
+        }
     }
 }

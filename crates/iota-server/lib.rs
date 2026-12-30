@@ -2520,9 +2520,10 @@ fn render_connection(
 /// that keeps an unchanged window from emitting a spurious empty delta. It fires
 /// when the window: mirrors the acting view (F-3, a shared caret/scroll moved
 /// with no version bump); was never rendered or its buffer advanced (P4-10, the
-/// acting delta drained the damage so this re-syncs with a snapshot); or its rect
-/// changed (a split/resize restamped this view's height, G3-3). The snapshot-vs-
-/// delta decision itself stays inside `render`.
+/// acting delta drained the damage so this re-syncs with a snapshot); was
+/// restyled without an edit; or its rect changed (a split/resize restamped this
+/// view's height, G3-3). The snapshot-vs-delta decision itself stays inside
+/// `render`.
 fn needs_resync(
     conn: &Connection,
     runtime: &LuaRuntime,
@@ -2542,10 +2543,24 @@ fn needs_resync(
     if last.map_or(0, |state| state.panel_epoch) != panel::epoch(runtime.lua(), core) {
         return true;
     }
+    // Neither does a restyle: a language attached, or a tree that replaced the
+    // approximate one this window drew from.
+    if last.map(|state| state.syntax_epoch) != Some(view_syntax_epoch(runtime, core)) {
+        return true;
+    }
     match (last, view_viewport(runtime, core)) {
         (Some(last), Some((top, height))) => last.top_line != top || last.height != height,
         _ => false,
     }
+}
+
+/// The [`highlight::epoch`](iota_lua::highlight::epoch) of `core`'s buffer.
+fn view_syntax_epoch(runtime: &LuaRuntime, core: CoreViewId) -> u64 {
+    let buffer = runtime
+        .lua()
+        .app_data_ref::<Editor>()
+        .and_then(|editor| editor.view(core).map(|view| view.buffer_id()));
+    buffer.map_or(0, |id| iota_lua::highlight::epoch(runtime.lua(), id))
 }
 
 /// A view's current viewport origin and height — the `(top_line, height)` the
@@ -2950,6 +2965,79 @@ mod tests {
         client
             .send(FromClient::Notification(ClientNotification::Goodbye))
             .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    /// A tree that lands in the background restyles lines nobody edited, at a
+    /// version every window has already drawn. The first window to render
+    /// drains that damage, so the others need telling some other way.
+    #[test]
+    fn a_background_reparse_restyles_every_window() {
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            let server = Server::new().unwrap();
+            let none = std::time::Duration::ZERO;
+            syntax_jobs::set_budgets(server.runtime.lua(), none, none);
+            server
+                .load_config(
+                    r#"iota.command.define("open-comment", function(ctx)
+                         ctx.view:buffer():insert(0, "/*")
+                       end)"#,
+                )
+                .unwrap();
+            server.serve(None, vec![server_a, server_b])
+        });
+        hello(&client_a);
+        hello(&client_b);
+
+        /// Read until line 1, last received as `text`, is one styled run or
+        /// not.
+        fn until_line_1(client: &iota_protocol::ClientTransport, text: &str, one_run: bool) {
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                assert!(Instant::now() < deadline, "line 1 was never restyled");
+                let Some(message) = client.try_recv().unwrap() else {
+                    std::thread::yield_now();
+                    continue;
+                };
+                let lines = match message {
+                    FromServer::Notification(ServerNotification::ViewSnapshot(s)) => s.lines,
+                    FromServer::Notification(ServerNotification::ViewDelta(d)) => d.lines,
+                    _ => continue,
+                };
+                let Some(line) = lines.iter().find(|line| line.line == 1) else {
+                    continue;
+                };
+                let styled = line.spans.iter().any(|span| span.style.0 > 0);
+                let whole = line.spans.len() == 1 && line.spans[0].text == text;
+                if styled && whole == one_run {
+                    return;
+                }
+            }
+        }
+
+        client_a
+            .send(text_input("\nfn main() {}\n*/ fn f() {}\n"))
+            .unwrap();
+        client_a
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "set-language".to_owned(),
+                    args: vec!["rust".to_owned()],
+                },
+            ))
+            .unwrap();
+        for client in [&client_a, &client_b] {
+            until_line_1(client, "fn main() {}", false);
+        }
+        client_a.send(execute("open-comment")).unwrap();
+        for client in [&client_a, &client_b] {
+            until_line_1(client, "fn main() {}", true);
+        }
+
+        drop(client_a);
+        drop(client_b);
         handle.join().unwrap().unwrap();
     }
 
@@ -7442,6 +7530,191 @@ mod tests {
                 drop(c);
             }
             handle.join().unwrap().unwrap();
+        }
+    }
+
+    /// Highlighting's worst inputs, timed on the main thread: one-line JSON
+    /// (every span on one line), an unclosed quote or bracket (error recovery
+    /// over the rest of the buffer), and ten thousand search matches on one
+    /// line. `key` is the edit plus its render and wire encoding, `later` the
+    /// slowest render that installed a background parse, `settled` the time
+    /// from the key until the tree matched the text. The numbers are in
+    /// docs/treesitter.org §6.6. Run:
+    /// `cargo test -p iota-server --release measure_highlight_worst -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    #[allow(clippy::print_stdout)]
+    fn measure_highlight_worst() {
+        struct Screen {
+            srv: Server,
+            buffer: BufferId,
+            view: CoreViewId,
+            last: Option<render::RenderState>,
+            idle_tasks: usize,
+            opened: Instant,
+        }
+
+        impl Screen {
+            fn new(text: &str, language: Option<&str>) -> Self {
+                let srv = Server::new().unwrap();
+                let idle_tasks = srv._background.metrics().num_alive_tasks();
+                let lua = srv.runtime.lua();
+                lua.globals().set("text", text).unwrap();
+                srv.load_config("buf = iota.create_buffer(text)").unwrap();
+                let (buffer, view) = {
+                    let mut editor = lua.app_data_mut::<Editor>().unwrap();
+                    let created =
+                        |id: &BufferId| editor.buffer(*id).unwrap().len_bytes() == text.len();
+                    let buffer = editor.buffer_ids().find(created).unwrap();
+                    let view = editor.open_view(buffer).unwrap();
+                    editor.view_mut(view).unwrap().set_viewport_height(50);
+                    (buffer, view)
+                };
+                lua.globals().set("lang", language).unwrap();
+                let opened = Instant::now();
+                srv.load_config("buf:set_language(lang)").unwrap();
+                Self {
+                    srv,
+                    buffer,
+                    view,
+                    last: None,
+                    idle_tasks,
+                    opened,
+                }
+            }
+
+            fn draw(&mut self) {
+                let lua = self.srv.runtime.lua();
+                let last = self.last.take();
+                let (message, state) =
+                    render::render(lua, self.view, iota_protocol::ViewId(1), last).unwrap();
+                self.last = Some(state);
+                let message = match message {
+                    render::Render::Snapshot(snap) => ServerNotification::ViewSnapshot(snap),
+                    render::Render::Delta(delta) => ServerNotification::ViewDelta(delta),
+                };
+                iota_protocol::encode(&FromServer::Notification(message)).unwrap();
+            }
+
+            /// Run the background parses out; the slowest main-thread step.
+            fn settle(&mut self) -> Duration {
+                let mut slowest = Duration::ZERO;
+                loop {
+                    let busy = self.srv._background.metrics().num_alive_tasks() > self.idle_tasks;
+                    let started = Instant::now();
+                    let installed = syntax_jobs::install_ready(self.srv.runtime.lua());
+                    if installed.contains(&self.buffer) {
+                        self.draw();
+                        slowest = slowest.max(started.elapsed());
+                    } else if !busy {
+                        return slowest;
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+
+            fn key(&mut self, lua: &str) -> (Duration, Duration, Duration) {
+                let started = Instant::now();
+                self.srv.load_config(lua).unwrap();
+                self.draw();
+                let key = started.elapsed();
+                let later = self.settle();
+                (key, later, started.elapsed())
+            }
+        }
+
+        let ms = |d: Duration| format!("{:.2}", d.as_secs_f64() * 1e3);
+        println!("{:<34} {:>9} {:>9} {:>9}", "ms", "key", "later", "settled");
+        let row = |label: &str, (key, later, settled): (Duration, Duration, Duration)| {
+            println!(
+                "{label:<34} {:>9} {:>9} {:>9}",
+                ms(key),
+                ms(later),
+                ms(settled)
+            );
+        };
+
+        let only = std::env::var("ONLY").unwrap_or_default();
+        for kib in [48usize, 100, 400, 1024] {
+            if !"json".contains(&only) {
+                break;
+            }
+            let mut json = String::from("[");
+            while json.len() < kib * 1024 {
+                json.push_str(r#"{"id":12345,"name":"widget","tags":["a","b"],"ok":true},"#);
+            }
+            json.push_str("0]");
+            let mut screen = Screen::new(&json, Some("json"));
+            screen.draw();
+            let key = screen.opened.elapsed();
+            let later = screen.settle();
+            row(
+                &format!("json {kib} KiB, open"),
+                (key, later, screen.opened.elapsed()),
+            );
+            screen.key(r#"buf:insert(8, "1")"#);
+            row(
+                &format!("json {kib} KiB, a digit"),
+                screen.key(r#"buf:insert(8, "1")"#),
+            );
+        }
+
+        let vim = include_str!("../../runtime/vim/init.lua").to_owned();
+        let mut table = String::from("return {\n");
+        while table.len() < 300 * 1024 {
+            table.push_str("  { name = \"widget\", size = 12, tags = { \"a\", 'b' } },\n");
+        }
+        table.push_str("}\n");
+        let quarters: &[usize] = &[1, 3, 5, 7];
+        for (label, text, eighths) in [
+            ("vim/init.lua", &vim, quarters),
+            ("lua table 300 KiB", &table, &[2]),
+        ] {
+            if !"lua".contains(&only) {
+                break;
+            }
+            for typed in ["x", "\"", "("] {
+                let mut slowest = [(Duration::ZERO, Duration::ZERO, Duration::ZERO); 3];
+                for eighth in eighths {
+                    let mut screen = Screen::new(text, Some("lua"));
+                    screen.draw();
+                    screen.settle();
+                    let line = text[..text.len() * eighth / 8].rfind('\n').unwrap() + 1;
+                    let keys = [
+                        format!("buf:insert({line}, {typed:?})"),
+                        format!("buf:insert({}, 'a')", line + 1),
+                        format!("buf:delete({line}, {})", line + 2),
+                    ];
+                    for (slowest, key) in slowest.iter_mut().zip(&keys) {
+                        let took = screen.key(key);
+                        slowest.0 = slowest.0.max(took.0);
+                        slowest.1 = slowest.1.max(took.1);
+                        slowest.2 = slowest.2.max(took.2);
+                    }
+                }
+                for (what, slowest) in ["typed", "then a", "both deleted"].iter().zip(slowest) {
+                    row(&format!("{label}, {typed} {what}"), slowest);
+                }
+            }
+        }
+
+        if "matches".contains(&only) {
+            let mut screen = Screen::new(&"ab ".repeat(10_000), None);
+            screen.draw();
+            {
+                let lua = screen.srv.runtime.lua();
+                let mut editor = lua.app_data_mut::<Editor>().unwrap();
+                let version = editor.buffer(screen.buffer).unwrap().version();
+                let spans = (0..10_000).map(|i| (i * 3..i * 3 + 2, 1u32)).collect();
+                let overlay = iota_core::view::Overlay { version, spans };
+                let view = editor.view_mut(screen.view).unwrap();
+                view.set_overlay("search", overlay);
+            }
+            let started = Instant::now();
+            screen.draw();
+            let key = started.elapsed();
+            row("10000 matches on one line", (key, Duration::ZERO, key));
         }
     }
 

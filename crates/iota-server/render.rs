@@ -62,6 +62,10 @@ pub(crate) struct RenderState {
     /// render message; it does not force a snapshot, since the panel rides
     /// its own notification.
     pub(crate) panel_epoch: u64,
+    /// The buffer's [`highlight::epoch`] at that render. A tree that lands in
+    /// the background restyles lines without an edit, and the first window to
+    /// render drains that damage; a mismatch re-snapshots the others.
+    pub(crate) syntax_epoch: u64,
     /// A signature of the view's non-collapsed cursors — every `(anchor,
     /// head)` pair, hashed; `0` when every cursor is collapsed
     /// (docs/keybinding_packages.org K-10). Selections are painted from the
@@ -166,6 +170,7 @@ pub(crate) fn render(
     damage.merge(&highlight::refresh(lua, buffer_id, &damage));
 
     let diag_epoch = diagnostics::epoch(lua, buffer_id);
+    let syntax_epoch = highlight::epoch(lua, buffer_id);
     let state = RenderState {
         top_line,
         height,
@@ -174,6 +179,7 @@ pub(crate) fn render(
         path,
         overlay_epoch,
         diag_epoch,
+        syntax_epoch,
         panel_epoch: panel::epoch(lua, core_view),
         selection_sig,
     };
@@ -191,6 +197,9 @@ pub(crate) fn render(
         .as_ref()
         .is_some_and(|l| l.overlay_epoch != overlay_epoch);
     let diagnostics_changed = last.as_ref().is_some_and(|l| l.diag_epoch != diag_epoch);
+    let syntax_changed = last
+        .as_ref()
+        .is_some_and(|l| l.syntax_epoch != syntax_epoch);
     let selection_changed = last
         .as_ref()
         .is_some_and(|l| l.selection_sig != selection_sig);
@@ -198,6 +207,7 @@ pub(crate) fn render(
         || stale_without_damage
         || overlay_changed
         || diagnostics_changed
+        || syntax_changed
         || selection_changed
     {
         return Some((
@@ -402,12 +412,11 @@ fn merge_overlays(
     }
     names.sort_unstable();
 
-    let lines = line_extents(buffer, indices);
+    let lines = highlight::line_extents(buffer, indices);
     let mut map = spans.unwrap_or_default();
     for name in names {
-        paint_ranges(&mut map, &lines, &view.overlays()[name].spans);
+        highlight::paint_ranges(&mut map, &lines, &view.overlays()[name].spans);
     }
-    sort_painted(&mut map);
     Some(map)
 }
 
@@ -454,70 +463,10 @@ fn merge_selections(
     let ranges: Vec<(std::ops::Range<usize>, u32)> =
         ranges.into_iter().map(|range| (range, style)).collect();
 
-    let lines = line_extents(buffer, indices);
+    let lines = highlight::line_extents(buffer, indices);
     let mut map = spans.unwrap_or_default();
-    paint_ranges(&mut map, &lines, &ranges);
-    sort_painted(&mut map);
+    highlight::paint_ranges(&mut map, &lines, &ranges);
     Some(map)
-}
-
-/// The `(line, start, end)` byte extents of `indices` — content only, no
-/// line ending. Computed once per merge; `indices` ascend at every call site,
-/// which the two-pointer walk in [`paint_ranges`] relies on.
-fn line_extents(buffer: &Buffer, indices: &[usize]) -> Vec<(usize, usize, usize)> {
-    let mut lines = Vec::with_capacity(indices.len());
-    for &line in indices {
-        let Ok(start) = buffer.line_to_byte(line) else {
-            continue;
-        };
-        let content = buffer
-            .line(line)
-            .map(|text| text.trim_end_matches(['\n', '\r']).len())
-            .unwrap_or(0);
-        lines.push((line, start, start + content));
-    }
-    lines
-}
-
-/// Paint buffer-offset `ranges` (sorted by start) onto the per-line spans,
-/// clamped to each line's content. Ascending lines against sorted ranges:
-/// `base` only ever moves forward, so the walk is O(lines + ranges).
-fn paint_ranges(
-    map: &mut std::collections::HashMap<usize, Vec<LineSpan>>,
-    lines: &[(usize, usize, usize)],
-    ranges: &[(std::ops::Range<usize>, u32)],
-) {
-    let mut base = 0;
-    for &(line, start, end) in lines {
-        while base < ranges.len() && ranges[base].0.end <= start {
-            base += 1;
-        }
-        for (range, style) in &ranges[base..] {
-            if range.start >= end {
-                break;
-            }
-            if range.end <= start {
-                continue;
-            }
-            let spans = map.entry(line).or_default();
-            highlight::paint(
-                spans,
-                LineSpan {
-                    start: range.start.max(start) - start,
-                    end: range.end.min(end) - start,
-                    style: *style,
-                },
-            );
-        }
-    }
-}
-
-/// `paint` appends the winning span; downstream baking expects start order
-/// (the highlight path restores it via its own coalesce pass).
-fn sort_painted(map: &mut std::collections::HashMap<usize, Vec<LineSpan>>) {
-    for spans in map.values_mut() {
-        spans.sort_by_key(|span| span.start);
-    }
 }
 
 /// The K-10 selection signature: a hash of every non-collapsed cursor's

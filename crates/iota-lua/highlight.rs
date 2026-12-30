@@ -10,7 +10,8 @@
 //! Like the [`syntax`](crate::syntax) store, accessors move state out of the
 //! app-data entry and put it back, so no two app-data borrows ever overlap.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use iota_core::buffer::{Buffer, BufferId};
@@ -19,7 +20,7 @@ use iota_core::editor::Editor;
 use iota_treesitter::{Capture, ChangedLines, CompiledQuery, Syntax};
 use mlua::{Function, Lua, Table};
 
-use crate::syntax;
+use crate::{syntax, syntax_jobs};
 
 /// One styled run within a line: byte offsets relative to the line start
 /// (EOL excluded) and an interned style id. Gaps between spans render in the
@@ -111,6 +112,11 @@ struct HighlightStore {
     /// Buffers whose whole viewport must be resent: attaching or detaching a
     /// language restyles everything without producing buffer damage.
     repaint: HashSet<BufferId>,
+    /// Buffers whose tree a background parse replaced since the last refresh.
+    replaced: HashSet<BufferId>,
+    /// Per buffer, how often its lines were restyled without an edit; see
+    /// [`epoch`].
+    epochs: HashMap<BufferId, u64>,
 }
 
 fn with_store<R>(lua: &Lua, f: impl FnOnce(&mut HighlightStore) -> R) -> R {
@@ -129,6 +135,8 @@ fn with_store<R>(lua: &Lua, f: impl FnOnce(&mut HighlightStore) -> R) -> R {
 /// (programmer error); policy being absent entirely (core Lua not loaded)
 /// just resolves nothing.
 pub(crate) fn attach(lua: &Lua, id: BufferId, language: &str) -> mlua::Result<()> {
+    // A reparse of the previous attachment has nothing left to finish.
+    syntax_jobs::forget(lua, id);
     with_store(lua, |store| {
         store.map.remove(&id);
         store.repaint.insert(id);
@@ -159,6 +167,20 @@ pub(crate) fn detach(lua: &Lua, id: BufferId) {
             store.repaint.insert(id);
         }
     });
+}
+
+/// Note that a background parse replaced `id`'s tree, so the next
+/// [`refresh`] restyles lines at a version its windows have already drawn.
+pub(crate) fn replaced(lua: &Lua, id: BufferId) {
+    with_store(lua, |store| store.replaced.insert(id));
+}
+
+/// A counter that moves whenever `id`'s lines are restyled without an edit: an
+/// attach, a detach, or a parse that finished after its text was drawn. The
+/// first window to refresh drains the damage, and the buffer version does not
+/// move, so this is what tells the other windows to redraw.
+pub fn epoch(lua: &Lua, id: BufferId) -> u64 {
+    with_store(lua, |store| store.epochs.get(&id).copied().unwrap_or(0))
 }
 
 /// Resolve the query's capture names to interned style ids through Lua
@@ -315,10 +337,19 @@ fn parse_hex(hex: &str) -> Option<(u8, u8, u8)> {
 /// *extra* damage — lines whose highlighting changed without a text edit —
 /// for the caller to merge into its delta (HL-2, HL-5). Cheap no-op for
 /// buffers with no syntax attached.
+///
+/// The sync has a time budget when background parsing is installed
+/// ([`syntax_jobs::sync_for_render`]). A parse that exceeds it leaves the
+/// previous structure at the new offsets, which colors all but the edited
+/// text correctly until the finished tree lands.
 pub fn refresh(lua: &Lua, id: BufferId, damage: &Damage) -> Damage {
     let mut extra = Damage::default();
-    if with_store(lua, |store| store.repaint.remove(&id)) {
+    let (repaint, replaced) = with_store(lua, |store| {
+        (store.repaint.remove(&id), store.replaced.remove(&id))
+    });
+    if repaint {
         extra.from = Some(0);
+        bump_epoch(lua, id);
     }
     let Some(mut hl) = with_store(lua, |store| store.map.remove(&id)) else {
         return extra;
@@ -328,16 +359,24 @@ pub fn refresh(lua: &Lua, id: BufferId, damage: &Damage) -> Damage {
         return extra;
     };
 
+    let late = replaced || !syn.is_exact();
     let synced = {
         let mut editor = lua.app_data_mut::<Editor>();
         editor
             .as_mut()
             .and_then(|e| e.buffer_mut(id))
-            .map(|buffer| syn.sync(buffer).map(|()| buffer.version()))
+            .map(|buffer| {
+                syntax_jobs::sync_for_render(lua, id, &mut syn, buffer).map(|()| buffer.version())
+            })
     };
     match synced {
         Some(Ok(version)) => {
-            match syn.take_changed_lines() {
+            let changed = syn.take_changed_lines();
+            let drawn = hl.version == Some(version);
+            if (late || drawn) && !repaint && changed != ChangedLines::Ranges(Vec::new()) {
+                bump_epoch(lua, id);
+            }
+            match changed {
                 ChangedLines::All => {
                     hl.cache.clear();
                     extra.from = Some(0);
@@ -361,6 +400,10 @@ pub fn refresh(lua: &Lua, id: BufferId, damage: &Damage) -> Damage {
             hl.cache
                 .retain(|&line, _| !damage.contains(line) && !extra.contains(line));
             hl.version = Some(version);
+            if syn.is_lost() {
+                hl.cache.clear();
+                hl.version = None;
+            }
         }
         Some(Err(err)) => {
             // A failed reparse leaves the old tree; render unstyled rather
@@ -392,6 +435,10 @@ pub fn refresh(lua: &Lua, id: BufferId, damage: &Damage) -> Damage {
     syntax::put(lua, id, syn);
     with_store(lua, |store| store.map.insert(id, hl));
     extra
+}
+
+fn bump_epoch(lua: &Lua, id: BufferId) {
+    with_store(lua, |store| *store.epochs.entry(id).or_default() += 1);
 }
 
 /// Spans for each requested line, computing and caching the missing ones.
@@ -457,10 +504,18 @@ pub fn styles_since(lua: &Lua, mark: u32) -> (Vec<(u32, StyleDef)>, u32) {
     (new, registry.all.len() as u32)
 }
 
+/// Bytes of one line that get syntax highlighting; the rest renders in the
+/// default style. A whole line is resent whenever anything on it changes, so
+/// its styled runs are a per-keystroke cost of querying, encoding, decoding
+/// and drawing. Measured on one-line JSON of 100 KB to 1 MB: 7–8 ms to render
+/// and encode, half a frame, against 13–15 ms at twice this and no bound
+/// without it. Only generated and minified text has such lines.
+const STYLED_LINE_MAX: usize = 32 * 1024;
+
 /// Spans for the missing lines: the root's captures first, then each injected
 /// layer's over its intersecting lines (TS7-6). One query run per source over
-/// the lines' covering byte range; captures are clamped per intersecting line
-/// and painted in result order, later paint winning (HL-6) — so layer spans
+/// each stretch of lines; captures are clamped per intersecting line and
+/// painted in result order, later paint winning (HL-6) — so layer spans
 /// override the root's `@none` fence interiors with no new paint machinery.
 fn compute_lines(
     syn: &Syntax,
@@ -468,60 +523,68 @@ fn compute_lines(
     buffer: &Buffer,
     lines: &[usize],
 ) -> HashMap<usize, Vec<LineSpan>> {
-    let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(lines.len());
-    for &line in lines {
-        let Ok(start) = buffer.line_to_byte(line) else {
+    let mut extents = line_extents(buffer, lines);
+    extents.sort_unstable();
+    // A stretch ends at a line too long to style whole, so that no query runs
+    // over the part of it that is skipped.
+    let mut stretches: Vec<Vec<LineExtent>> = Vec::new();
+    let mut open = false;
+    for (line, start, end) in extents {
+        let mut styled = (line, start, end.min(start + STYLED_LINE_MAX));
+        while !buffer.is_char_boundary(styled.2) {
+            styled.2 -= 1;
+        }
+        match stretches.last_mut() {
+            Some(stretch) if open => stretch.push(styled),
+            _ => stretches.push(vec![styled]),
+        }
+        open = styled.2 == end;
+    }
+
+    let mut out = HashMap::new();
+    for stretch in &stretches {
+        let (Some(&(_, lo, _)), Some(&(.., hi))) = (stretch.first(), stretch.last()) else {
             continue;
         };
-        let content = buffer
-            .line(line)
-            .map(|text| text.trim_end_matches(['\n', '\r']).len())
-            .unwrap_or(0);
-        ranges.push((line, start, start + content));
-    }
-    let mut out: HashMap<usize, Vec<LineSpan>> = ranges
-        .iter()
-        .map(|&(line, ..)| (line, Vec::new()))
-        .collect();
-
-    let Some(lo) = ranges.iter().map(|&(_, start, _)| start).min() else {
-        return out;
-    };
-    let hi = ranges.iter().map(|&(.., end)| end).max().unwrap_or(lo);
-
-    if let Ok(captures) = syn.captures(&hl.root.query, buffer, Some((lo, hi))) {
-        paint_captures(&mut out, &ranges, &captures, &hl.root.styles);
-    }
-
-    // Layers after the root, discovery order: later paint wins (HL-6), so a
-    // fenced-code / inline layer overrides the root's fence-interior `@none`.
-    for layer in syn.layers() {
-        if !layer
-            .ranges()
-            .iter()
-            .any(|range| range.start_byte < hi && range.end_byte > lo)
-        {
-            continue;
+        let mut paints: Vec<Vec<Paint>> = vec![Vec::new(); stretch.len()];
+        if let Ok(captures) = syn.captures(&hl.root.query, buffer, Some((lo, hi))) {
+            paint_captures(&mut paints, stretch, &captures, &hl.root.styles);
         }
-        let Some(Some(state)) = hl.layers.get(layer.language()) else {
-            continue;
-        };
-        if let Ok(captures) = layer.captures(&state.query, buffer, Some((lo, hi))) {
-            paint_captures(&mut out, &ranges, &captures, &state.styles);
-        }
-    }
 
-    for spans in out.values_mut() {
-        coalesce(spans);
+        // Layers after the root, discovery order: later paint wins (HL-6), so a
+        // fenced-code / inline layer overrides the root's fence-interior `@none`.
+        for layer in syn.layers() {
+            if !layer
+                .ranges()
+                .iter()
+                .any(|range| range.start_byte < hi && range.end_byte > lo)
+            {
+                continue;
+            }
+            let Some(Some(state)) = hl.layers.get(layer.language()) else {
+                continue;
+            };
+            if let Ok(captures) = layer.captures(&state.query, buffer, Some((lo, hi))) {
+                paint_captures(&mut paints, stretch, &captures, &state.styles);
+            }
+        }
+
+        for (&(line, ..), paints) in stretch.iter().zip(&paints) {
+            let mut spans = Vec::new();
+            paint_all(&mut spans, paints);
+            coalesce(&mut spans);
+            out.insert(line, spans);
+        }
     }
     out
 }
 
-/// Clamp each capture to every line it intersects and paint it (later paint
-/// wins). Shared by the root and each layer so the merge is one code path.
+/// Clamp each capture to every line it intersects and queue its paint there.
+/// Shared by the root and each layer so the merge is one code path. `lines`
+/// ascend; `paints` runs parallel to it.
 fn paint_captures(
-    out: &mut HashMap<usize, Vec<LineSpan>>,
-    ranges: &[(usize, usize, usize)],
+    paints: &mut [Vec<Paint>],
+    lines: &[LineExtent],
     captures: &[Capture<'_>],
     styles: &HashMap<String, u32>,
 ) {
@@ -541,81 +604,144 @@ fn paint_captures(
                 None => continue,
             }
         };
-        for &(line, start, end) in ranges {
-            if capture.start < end
-                && capture.end > start
-                && let Some(spans) = out.get_mut(&line)
-            {
-                let clamped_start = capture.start.max(start) - start;
-                let clamped_end = capture.end.min(end) - start;
-                match style {
-                    Some(style) => paint(
-                        spans,
-                        LineSpan {
-                            start: clamped_start,
-                            end: clamped_end,
-                            style,
-                        },
-                    ),
-                    None => clear(spans, clamped_start, clamped_end),
-                }
+        let first = lines.partition_point(|&(.., end)| end <= capture.start);
+        for (&(_, start, end), paints) in lines[first..].iter().zip(&mut paints[first..]) {
+            if start >= capture.end {
+                break;
             }
+            paints.push(Paint {
+                start: capture.start.max(start) - start,
+                end: capture.end.min(end).saturating_sub(start),
+                style,
+            });
         }
     }
 }
 
-/// Overlay `new` on `spans`: overlapped stretches of existing spans are
-/// trimmed away, so the latest paint wins. The HL-6 merge primitive — shared
-/// by capture painting (root, then injection layers) and the server's
-/// view-overlay pass (docs/search.org §5), so the merge stays one code path.
-pub fn paint(spans: &mut Vec<LineSpan>, new: LineSpan) {
-    if new.start >= new.end {
-        return;
-    }
-    let mut result = Vec::with_capacity(spans.len() + 1);
-    for &span in spans.iter() {
-        if span.end <= new.start || span.start >= new.end {
-            result.push(span);
-            continue;
-        }
-        if span.start < new.start {
-            result.push(LineSpan {
-                end: new.start,
-                ..span
-            });
-        }
-        if span.end > new.end {
-            result.push(LineSpan {
-                start: new.end,
-                ..span
-            });
-        }
-    }
-    result.push(new);
-    *spans = result;
+/// One stretch of a line to restyle: laid down in `style`, or cleared back to
+/// the default when there is none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Paint {
+    pub start: usize,
+    pub end: usize,
+    pub style: Option<u32>,
 }
 
-/// Remove the `[from, to)` stretch from `spans`, trimming or splitting any
-/// overlapping run — `paint` without laying down a new span. Backs an `@none`
-/// capture, which clears highlight under it (nvim semantics).
-fn clear(spans: &mut Vec<LineSpan>, from: usize, to: usize) {
-    if from >= to {
+/// Lay `paints` over `spans` in order: each covers whatever it overlaps, so
+/// the latest paint wins and earlier ones survive where nothing covers them.
+/// The HL-6 merge primitive — shared by capture painting (root, then injection
+/// layers), diagnostics and the server's view-overlay pass (docs/search.org
+/// §5), so the merge stays one code path. `spans` must be disjoint; the result
+/// is disjoint and ascending. Touching runs of one style are left separate.
+///
+/// One sweep over the starts, with the paints covering the current position in
+/// a heap: O(n log n) however many of them share a line.
+pub fn paint_all(spans: &mut Vec<LineSpan>, paints: &[Paint]) {
+    if paints.is_empty() {
         return;
     }
-    let mut result = Vec::with_capacity(spans.len());
-    for &span in spans.iter() {
-        if span.end <= from || span.start >= to {
-            result.push(span);
+    let mut layers: Vec<Paint> = spans
+        .iter()
+        .map(|span| Paint {
+            start: span.start,
+            end: span.end,
+            style: Some(span.style),
+        })
+        .collect();
+    layers.extend(paints.iter().filter(|paint| paint.start < paint.end));
+    let mut by_start: Vec<usize> = (0..layers.len()).collect();
+    by_start.sort_by_key(|&index| layers[index].start);
+
+    spans.clear();
+    // The indices of the paints covering `at`, latest on top. One that ended
+    // is dropped when it surfaces.
+    let mut covering: BinaryHeap<usize> = BinaryHeap::new();
+    let mut upcoming = by_start.into_iter().peekable();
+    let mut at = 0;
+    // The paint the last span came from, for as long as nothing interrupts it.
+    let mut running = None;
+    loop {
+        while covering.peek().is_some_and(|&top| layers[top].end <= at) {
+            covering.pop();
+        }
+        let next = upcoming.peek().map(|&index| layers[index].start);
+        let Some(&top) = covering.peek() else {
+            let Some(next) = next else { break };
+            at = next;
+            while let Some(index) = upcoming.next_if(|&index| layers[index].start == at) {
+                covering.push(index);
+            }
             continue;
+        };
+        let until = next.map_or(layers[top].end, |next| next.min(layers[top].end));
+        if until > at {
+            match spans.last_mut() {
+                Some(last) if running == Some(top) && last.end == at => last.end = until,
+                _ => spans.extend(layers[top].style.map(|style| LineSpan {
+                    start: at,
+                    end: until,
+                    style,
+                })),
+            }
+            running = Some(top);
+            at = until;
         }
-        if span.start < from {
-            result.push(LineSpan { end: from, ..span });
-        }
-        if span.end > to {
-            result.push(LineSpan { start: to, ..span });
+        while let Some(index) = upcoming.next_if(|&index| layers[index].start <= at) {
+            covering.push(index);
         }
     }
-    *spans = result;
+}
+
+/// A line's index and the byte range of its content, line ending excluded.
+pub type LineExtent = (usize, usize, usize);
+
+/// The extents of `lines`, in the order given.
+pub fn line_extents(buffer: &Buffer, lines: &[usize]) -> Vec<LineExtent> {
+    let mut extents = Vec::with_capacity(lines.len());
+    for &line in lines {
+        let Ok(start) = buffer.line_to_byte(line) else {
+            continue;
+        };
+        let content = buffer
+            .line(line)
+            .map(|text| text.trim_end_matches(['\n', '\r']).len())
+            .unwrap_or(0);
+        extents.push((line, start, start + content));
+    }
+    extents
+}
+
+/// Paint buffer-offset `ranges` (sorted by start) onto the per-line spans of
+/// `lines` (ascending), clamped to each line's content.
+pub fn paint_ranges(
+    map: &mut HashMap<usize, Vec<LineSpan>>,
+    lines: &[LineExtent],
+    ranges: &[(Range<usize>, u32)],
+) {
+    let mut paints = Vec::new();
+    let mut base = 0;
+    for &(line, start, end) in lines {
+        while base < ranges.len() && ranges[base].0.end <= start {
+            base += 1;
+        }
+        paints.clear();
+        for (range, style) in &ranges[base..] {
+            if range.start >= end {
+                break;
+            }
+            if range.end <= start {
+                continue;
+            }
+            paints.push(Paint {
+                start: range.start.max(start) - start,
+                end: range.end.min(end) - start,
+                style: Some(*style),
+            });
+        }
+        if !paints.is_empty() {
+            paint_all(map.entry(line).or_default(), &paints);
+        }
+    }
 }
 
 /// Sort by start and merge adjacent runs sharing a style.
@@ -649,6 +775,14 @@ mod tests {
 
     fn span(start: usize, end: usize, style: u32) -> LineSpan {
         LineSpan { start, end, style }
+    }
+
+    fn paint(start: usize, end: usize, style: u32) -> Paint {
+        Paint {
+            start,
+            end,
+            style: Some(style),
+        }
     }
 
     /// A runtime with the full core policy layer loaded and one buffer,
@@ -815,6 +949,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_line_past_the_cap_keeps_its_tail_unstyled() {
+        // Three bytes, then two-byte characters: the cap falls inside one.
+        let long = format!("[ \"{}\", \"tail\"]", "é".repeat(STYLED_LINE_MAX));
+        let (runtime, id) = setup(&format!("[true]\n{long}\n[true]\n"));
+        runtime.exec(r#"buf:set_language("json")"#).unwrap();
+        let damage = take_buffer_damage(&runtime, id);
+        refresh(runtime.lua(), id, &damage);
+
+        let spans = line_spans(runtime.lua(), id, &[0, 1, 2]).unwrap();
+        assert!(!spans[&0].is_empty());
+        assert_eq!(spans[&0], spans[&2], "the lines around it are styled whole");
+        let end = spans[&1].last().unwrap().end;
+        assert!(end <= STYLED_LINE_MAX && end > STYLED_LINE_MAX - 4, "{end}");
+        assert!(long.is_char_boundary(end));
+    }
+
+    #[tokio::test]
     async fn a_fenced_code_layer_paints_the_keyword_style() {
         // Line 0: ```rust   Line 1: fn main() {}   Line 2: ```
         let (runtime, id) = setup("```rust\nfn main() {}\n```\n");
@@ -926,7 +1077,7 @@ mod tests {
     #[test]
     fn paint_splits_overlapped_spans_and_later_wins() {
         let mut spans = vec![span(0, 10, 1)];
-        paint(&mut spans, span(3, 6, 2));
+        paint_all(&mut spans, &[paint(3, 6, 2)]);
         coalesce(&mut spans);
         assert_eq!(spans, vec![span(0, 3, 1), span(3, 6, 2), span(6, 10, 1)]);
     }
@@ -934,10 +1085,81 @@ mod tests {
     #[test]
     fn paint_ignores_empty_and_coalesce_merges_adjacent() {
         let mut spans = vec![span(0, 4, 1)];
-        paint(&mut spans, span(2, 2, 9));
-        paint(&mut spans, span(4, 8, 1));
+        paint_all(&mut spans, &[paint(2, 2, 9), paint(4, 8, 1)]);
         coalesce(&mut spans);
         assert_eq!(spans, vec![span(0, 8, 1)]);
+    }
+
+    /// The paint rule in its plainest form, one paint at a time over the whole
+    /// line, to hold [`paint_all`]'s sweep against.
+    fn paint_one_by_one(spans: &mut Vec<LineSpan>, paints: &[Paint]) {
+        for paint in paints.iter().filter(|paint| paint.start < paint.end) {
+            let mut result = Vec::with_capacity(spans.len() + 1);
+            for &span in spans.iter() {
+                if span.end <= paint.start || span.start >= paint.end {
+                    result.push(span);
+                    continue;
+                }
+                if span.start < paint.start {
+                    result.push(LineSpan {
+                        end: paint.start,
+                        ..span
+                    });
+                }
+                if span.end > paint.end {
+                    result.push(LineSpan {
+                        start: paint.end,
+                        ..span
+                    });
+                }
+            }
+            result.extend(paint.style.map(|style| LineSpan {
+                start: paint.start,
+                end: paint.end,
+                style,
+            }));
+            *spans = result;
+        }
+        spans.sort_by_key(|span| span.start);
+    }
+
+    #[test]
+    fn painting_at_once_equals_painting_one_by_one() {
+        let mut seed: u64 = 42;
+        let mut below = |bound: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 33) as usize) % bound
+        };
+        for round in 0..20_000 {
+            // Short lines force shared starts, nesting, exact covers and empty
+            // paints; longer ones leave gaps.
+            let width = 4 + below(30);
+            let mut base = Vec::new();
+            let mut at = below(3);
+            while at < width && round % 3 != 0 {
+                let end = (at + 1 + below(5)).min(width);
+                base.push(span(at, end, 1 + below(3) as u32));
+                at = end + below(3);
+            }
+            let paints: Vec<Paint> = (0..below(12))
+                .map(|_| {
+                    let start = below(width);
+                    Paint {
+                        start,
+                        end: (start + below(9)).min(width),
+                        style: (below(4) != 0).then(|| 1 + below(3) as u32),
+                    }
+                })
+                .collect();
+            let mut expected = base.clone();
+            paint_one_by_one(&mut expected, &paints);
+            let mut got = base.clone();
+            paint_all(&mut got, &paints);
+            assert_eq!(got, expected, "{base:?} under {paints:?}");
+            coalesce(&mut expected);
+            coalesce(&mut got);
+            assert_eq!(got, expected);
+        }
     }
 
     #[test]
