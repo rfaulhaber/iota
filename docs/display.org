@@ -216,7 +216,7 @@ Ryan decided the approach, that both clients are supported equally, the timing b
   #+end_src
   A styled range does not grow when text is inserted at either edge, so text appended after it starts unstyled. A line item follows its line when lines are inserted above it. It is dropped when the line is deleted together with its newline, and never moves to a neighbor. Emptying the line but keeping its newline keeps the item. A range that becomes empty is dropped. A dropped item does not come back with a later insert or an undo; whoever set it sets it again. An unknown group paints nothing, as for overlays. A malformed item raises.
 
-  /Storage note:/ an item is a pair of marks, the start one moving after inserted text and the end one staying before it, and it is dead once they meet. A line item's pair covers the line and its newline. The last line of a buffer may have no newline, or no text at all, so its item needs a rule of its own: it lives until the line itself is gone. Diagnostics swap a crossed pair back into order, which would revive dead items here.
+  /Storage note:/ an item is a pair of marks, the start one moving after inserted text and the end one staying before it, and it is dead once they meet. A line item's pair covers the line and its newline. A last line without a newline is held by its text, so there the item is also dropped when the text is emptied. An empty last line is held by the newline before it, and an empty buffer has nothing to hold an item, so it takes none. Diagnostics swap a crossed pair back into order, which would revive dead items here.
 
   Paint order is syntax, decorations by namespace name, diagnostics, view overlays, selections. For two fills or two signs on one line, the later namespace wins, and within a namespace the later item.
 
@@ -278,7 +278,7 @@ DV-8 and the rest of DV-14, with =Wrap= in DV-18 and DV-21. The largest slice.
 DV-4 and DV-9. No feature uses them yet, so the display gallery is what exercises them.
 
 * 9. Testing
-- *One gallery, both clients.* A Lua file under =test_config/= builds a buffer that shows every hint, plus a panel. A matching set of protocol messages lives in =iota-client= as a test fixture. The TUI draws the fixture through =TestBackend=, and the GUI tests its rectangles and glyph positions. A new hint is not finished until it is in the gallery and asserted in both.
+- *One gallery, both clients.* A Lua file, =examples/display_gallery/init.lua=, builds a buffer that shows every hint, plus a panel. A matching set of protocol messages lives in =iota-client= as a test fixture. The TUI draws the fixture through =TestBackend=, and the GUI tests its rectangles and glyph positions. A new hint is not finished until it is in the gallery and asserted in both.
 - *The shared layout and the server's places* are tested together, as a model of one server and up to three clients of different sizes. It delivers random keys, wheel turns, edits, deletions and resizes in random order, lets the messages run dry, and then checks:
   - every client shows the line the server has for it, and the caret is visible in every window that follows;
   - after a scroll, all mirrors are on the same line;
@@ -286,7 +286,9 @@ DV-4 and DV-9. No feature uses them yet, so the display gallery is what exercise
   - no row is blank for want of a line, and from rest the wheel can move one full window;
   - one event is followed by a bounded number of messages and then silence.
 
-  The rules above were tried this way in a throwaway model before they were written down: 8,000 random runs passed. Each rule has to be shown to matter, so the test also runs with one removed at a time and must fail: the acknowledgment, the version test, the placement test, the mark, the margin, showing the caret, and the difference between a layout report and a scroll. All seven failed in the model.
+  Clients in the test paint after every message in half the runs, and after a batch of them in the other half, because batching hides mirrors that push each other back and forth.
+
+  The rules above were tried this way in a throwaway model before they were written down: 8,000 random runs passed under each schedule. Each rule has to be shown to matter, so the test also runs with one removed at a time and must fail: the acknowledgment, the version test, the placement test, the mark, the margin, showing the caret, and the difference between a layout report and a scroll. All seven failed in the model.
 - *Decorations* get property tests beside the mark tests: after any edits, no range lies outside the buffer, none has grown past its original text, and no line item sits on a line other than its own. Named cases: delete a decorated line, delete the decorated last line, insert above, delete everything and insert, delete and undo.
 - *Settings:* one test per way the value can change in DV-18.
 - *Changes without an edit:* server tests that drive Lua and read the messages, for each value in DV-21, on the acting window, a second window, another client's window on the same buffer, a mirror, and from a background command that resumed.
