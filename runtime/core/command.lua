@@ -365,11 +365,14 @@ local function must_park(name)
   end
 end
 
--- Save `view`'s buffer, optionally adopting `path` first. Returns the status on
--- success or `nil, { code, message }` on refusal (lossy/no-path/in-flight), a
--- write failure (`io_write`), or a file that changed on disk since the buffer
--- read it (`changed_on_disk`, async-loop.org §8.5) — `opts.force` skips that
--- check. Refusals surface before the yield, so a doomed save never demotes.
+-- Save `view`'s buffer, to `path` when given: a path naming another file becomes
+-- the buffer's once the write has landed, so a save that fails or is refused
+-- leaves the buffer on the file it had. Returns the status on success or
+-- `nil, { code, message }` on refusal (lossy/no-path/in-flight), a write failure
+-- (`io_write`), a file that changed on disk since the buffer read it
+-- (`changed_on_disk`, async-loop.org §8.5) or one this process may not write
+-- (`read_only`) — `opts.force` skips those two checks. Refusals the buffer alone
+-- decides surface before the yield, so a doomed save never demotes.
 function iota.io.save(view, path, opts)
   must_park("iota.io.save")
   local token, err = view:stage_save(path, opts)
@@ -453,13 +456,15 @@ end
 
 -- Write `text` to `path` atomically, creating parent directories. One writer
 -- per path (AL2-3) is shared with buffer saves: a write to a path with one in
--- flight is refused (`write_in_flight`), not queued.
-function iota.fs.write(path, text)
+-- flight is refused (`write_in_flight`), not queued. With `opts.backup` a file
+-- already there is first renamed to `<path>.bak` (`.bak2` and so on when that
+-- name is taken); if it cannot be, nothing is written.
+function iota.fs.write(path, text, opts)
   assert(type(path) == "string", "iota.fs.write: path must be a string")
   assert(type(text) == "string", "iota.fs.write: text must be a string")
   must_park("iota.fs.write")
   if iota.fs.__stage_put == nil then return fs_unavailable() end
-  local token = iota.fs.__stage_put(path, text)
+  local token = iota.fs.__stage_put(path, text, opts and opts.backup)
   if token == nil then
     return nil, { code = "write_in_flight", message = "a write to " .. path .. " is in flight" }
   end
@@ -491,11 +496,38 @@ end
 -- Leaving runs `before-quit` first so a session can be written from inside the
 -- quitting command's coroutine (workspaces_sessions.org WS-13); the effect is
 -- pushed only after every handler — and any write it parked on — has finished.
-function iota.quit(ctx)
+--
+-- Before either, when the server is about to stop and unsaved text would go
+-- with it (WS-21), the person is asked, and anything but yes stays. `opts.force`
+-- skips the question, and a context that cannot park is not asked: it has nobody
+-- to wait for.
+local function may_leave(kind, opts)
+  if opts and opts.force or not coroutine.isyieldable() then return true end
+  local at_exit = iota.recovery and iota.recovery.__at_exit
+  if not at_exit then return true end
+  if kind == "quit" and not iota.__quit_stops_server() then return true end
+  local agreed = 0
+  while true do
+    local _, lost = at_exit()
+    -- Counted again after each answer: other clients edit while it waits.
+    if lost <= agreed then return true end
+    local answer = iota.prompt(string.format("%d unsaved %s will be lost, not kept for recovery; %s anyway? (y/n) ",
+      lost, lost == 1 and "buffer" or "buffers", kind == "quit" and "quit" or "shut down"))
+    if answer == nil or not answer:match("^%s*[yY]") then
+      iota.message(kind .. ": cancelled")
+      return false
+    end
+    agreed = lost
+  end
+end
+
+function iota.quit(ctx, opts)
+  if not may_leave("quit", opts) then return end
   iota.hook.run("before-quit", { kind = "quit", client = ctx and ctx.client or nil })
   iota.__quit()
 end
-function iota.shutdown(ctx)
+function iota.shutdown(ctx, opts)
+  if not may_leave("shutdown", opts) then return end
   iota.hook.run("before-quit", { kind = "shutdown", client = ctx and ctx.client or nil })
   iota.__shutdown()
 end

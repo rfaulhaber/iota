@@ -16,11 +16,12 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use camino::Utf8PathBuf;
-use iota_core::buffer::Buffer;
+use camino::{Utf8Path, Utf8PathBuf};
+use iota_core::buffer::{Buffer, BufferId};
 use iota_core::cursor::{CursorKind, CursorSnapshot, ResolvedCursor};
 use iota_core::edit::EditOp;
 use iota_core::editor::{DEFAULT_COALESCE_IDLE, Editor};
+use iota_core::io::Expected;
 use iota_core::unit::TextUnit;
 use iota_core::view::{Overlay, View, ViewId};
 use mlua::{IntoLuaMulti, MultiValue, Table, UserData, Value};
@@ -590,97 +591,32 @@ impl UserData for ViewHandle {
         // Lua's `iota.io.*` shims stage here, yield the `io` effect, and apply
         // here on resume; the atomic write / read runs in between, off-thread.
 
-        // Stage a save (AL2-3): adopt an explicit `path`, refuse a lossy-loaded
-        // or pathless buffer and a path already being written, snapshot the
-        // store, record the buffer version, and register the write. Returns
-        // the token, or `nil, { code, message }` on refusal. The snapshot and
-        // version are read under this one borrow so they describe the same
-        // instant: `commit_save` compares `version`, not bytes, against the
-        // buffer at commit time, so the version at snapshot time is the whole
-        // staleness contract. Materializing and encoding the snapshot happens
-        // in the background job, off the keystroke path (AL2-3).
+        // Stage a save (AL2-3) to the buffer's own file, or to `path` when
+        // that names another: see `prepare_save`. Returns the token, or
+        // `nil, { code, message }` on refusal.
         //
-        // `opts.force` skips the changed-on-disk check (docs/async-loop.org
-        // §8.5); otherwise the write expects the file the buffer recorded, or
-        // none where it recorded none (F1-1).
+        // `opts.force` skips the changed-on-disk and read-only checks
+        // (docs/async-loop.org §8.5); otherwise the write expects the file the
+        // buffer recorded, or none where it recorded none (F1-1).
         methods.add_method(
             "stage_save",
             |lua, this, (path, opts): (Option<String>, Option<Table>)| {
                 let force = parse_force(opts.as_ref())?;
-                let prepared = Self::with_editor_mut(lua, |editor| {
-                    let buffer_id = editor
+                let prepared = Self::with_editor(lua, |editor| {
+                    let id = editor
                         .view(this.id)
                         .map(|v| v.buffer_id())
                         .ok_or_else(view_closed)?;
-                    if let Some(path) = path.as_deref()
-                        && let Some(buffer) = editor.buffer_mut(buffer_id)
-                        && !names_the_same_file(buffer, path)
-                    {
-                        buffer.set_file_path(Some(Utf8PathBuf::from(path)));
-                    }
-                    let buffer = editor.buffer(buffer_id).ok_or_else(view_closed)?;
-                    if buffer.is_lossy_load() {
-                        return Ok(Err((
-                            "lossy_load",
-                            "refusing to save a lossy-loaded buffer".to_owned(),
-                        )));
-                    }
-                    let Some(save_path) = buffer.file_path().map(|p| p.to_owned()) else {
-                        return Ok(Err(("no_path", "buffer has no file path".to_owned())));
-                    };
-                    let content = io_effects::PendingContent::Snapshot {
-                        store: buffer.snapshot_store(),
-                        encoding: buffer.encoding(),
-                    };
-                    let version = buffer.version();
-                    let expected = save_expectation(buffer, force);
-                    Ok(Ok((buffer_id, save_path, version, content, expected)))
+                    let buffer = editor.buffer(id).ok_or_else(view_closed)?;
+                    Ok(prepare_save(id, buffer, path.as_deref(), force))
                 })?;
-                match prepared {
-                    Err((code, message)) => io_refusal(lua, code, message),
-                    Ok((buffer_id, save_path, version, content, expected)) => {
-                        match io_effects::stage_write(
-                            lua, buffer_id, save_path, version, content, expected,
-                        )? {
-                            Some(token) => token.into_lua_multi(lua),
-                            None => io_refusal(
-                                lua,
-                                "save_in_flight",
-                                "a save to this path is already in progress".to_owned(),
-                            ),
-                        }
-                    }
-                }
+                stage_prepared(lua, prepared)
             },
         );
 
-        // Commit a completed save (AL2-3): clear `modified` only if the
-        // buffer's version is unchanged since `stage_save` read it — an edit
-        // landing between stage and commit bumps the version, so the buffer
-        // stays dirty even though the write itself succeeded.
         // `_this` is unused: the token names its own buffer.
         methods.add_method("commit_save", |lua, _this, token: u64| {
-            let Some(staged) = io_effects::consume_write(lua, token) else {
-                return io_refusal(
-                    lua,
-                    "stale_token",
-                    "no staged write for this token".to_owned(),
-                );
-            };
-            let outcome = Self::with_editor_mut(lua, |editor| {
-                let Some(buffer) = editor.buffer_mut(staged.buffer) else {
-                    return Ok(Err(("no_buffer", "buffer closed".to_owned())));
-                };
-                record_landed(buffer, &staged);
-                if buffer.version() == staged.version {
-                    buffer.set_modified(false);
-                }
-                Ok(Ok(format!("wrote {}", staged.path)))
-            })?;
-            match outcome {
-                Ok(status) => status.into_lua_multi(lua),
-                Err((code, message)) => io_refusal(lua, code, message),
-            }
+            commit_save(lua, token)
         });
 
         // Register intent to open `path` (AL2-4). The only failure a closed view.
@@ -773,7 +709,7 @@ impl UserData for ViewHandle {
     }
 }
 
-/// `opts.force` of a `stage_save`: skip the changed-on-disk check (F1-5).
+/// `opts.force` of a `stage_save`: skip the disk checks (F1-5).
 pub(crate) fn parse_force(opts: Option<&Table>) -> mlua::Result<bool> {
     Ok(opts
         .map(|opts| opts.get::<Option<bool>>("force"))
@@ -784,19 +720,126 @@ pub(crate) fn parse_force(opts: Option<&Table>) -> mlua::Result<bool> {
 
 /// Whether `path` is a re-spelling of the file `buffer` already names —
 /// `./a.txt` for `a.txt` — rather than a save-as. Only a lexically different
-/// target rebinds the buffer (and so drops its recorded identity, F1-1).
+/// target is expected to be absent (F1-1) and rebinds the buffer.
 fn names_the_same_file(buffer: &Buffer, path: &str) -> bool {
     buffer.file_path().is_some_and(|current| {
         io_effects::resolve_path(current.as_str()) == io_effects::resolve_path(path)
     })
 }
 
-/// What an unforced save must find on disk (docs/async-loop.org §8.5).
-pub(crate) fn save_expectation(buffer: &Buffer, force: bool) -> iota_core::io::Expected {
-    if force {
-        iota_core::io::Expected::Any
-    } else {
-        iota_core::io::Expected::of(buffer.disk_identity())
+/// A save of `buffer` to its own file, or to `target` when that names another
+/// one, ready to stage; or the refusal's code and message. The buffer is only
+/// read: a save-as changes its path in [`commit_save`], so a save that is
+/// refused, fails or is declined leaves it as it was.
+///
+/// The snapshot and version are read under one borrow so they describe the
+/// same instant: the commit compares `version`, not bytes, so the version at
+/// snapshot time is the whole staleness contract. Materializing and encoding
+/// the snapshot happens in the background job, off the keystroke path (AL2-3).
+pub(crate) fn prepare_save(
+    id: BufferId,
+    buffer: &Buffer,
+    target: Option<&str>,
+    force: bool,
+) -> Result<io_effects::SaveRequest, (&'static str, String)> {
+    if buffer.is_lossy_load() {
+        return Err((
+            "lossy_load",
+            "refusing to save a lossy-loaded buffer".to_owned(),
+        ));
+    }
+    let own = buffer.file_path().map(Utf8Path::to_owned);
+    let elsewhere = target.filter(|target| !names_the_same_file(buffer, target));
+    let (path, binding, recorded) = match (elsewhere, own) {
+        // The recorded identity is the old file's, so a save-as expects
+        // nothing at its target: a file there is a conflict.
+        (Some(target), from) => (
+            Utf8PathBuf::from(target),
+            io_effects::Binding::Adopt { from },
+            None,
+        ),
+        (None, Some(own)) => (own, io_effects::Binding::Own, buffer.disk_identity()),
+        (None, None) => return Err(("no_path", "buffer has no file path".to_owned())),
+    };
+    Ok(io_effects::SaveRequest {
+        buffer: id,
+        path,
+        binding,
+        version: buffer.version(),
+        content: io_effects::PendingContent::Snapshot {
+            store: buffer.snapshot_store(),
+            encoding: buffer.encoding(),
+        },
+        expected: if force {
+            Expected::Any
+        } else {
+            Expected::of(recorded)
+        },
+    })
+}
+
+/// Register a prepared save: its token, or the refusal.
+pub(crate) fn stage_prepared(
+    lua: &mlua::Lua,
+    prepared: Result<io_effects::SaveRequest, (&'static str, String)>,
+) -> mlua::Result<MultiValue> {
+    match prepared {
+        Err((code, message)) => io_refusal(lua, code, message),
+        Ok(request) => match io_effects::stage_save(lua, request)? {
+            Some(token) => token.into_lua_multi(lua),
+            None => io_refusal(
+                lua,
+                "save_in_flight",
+                "a save to this path is already in progress".to_owned(),
+            ),
+        },
+    }
+}
+
+/// Commit a completed save (AL2-3) on the resumed segment, and return its
+/// status.
+pub(crate) fn commit_save(lua: &mlua::Lua, token: u64) -> mlua::Result<MultiValue> {
+    let Some(staged) = io_effects::consume_write(lua, token) else {
+        return io_refusal(
+            lua,
+            "stale_token",
+            "no staged write for this token".to_owned(),
+        );
+    };
+    let mut editor = lua
+        .app_data_mut::<Editor>()
+        .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+    let Some(buffer) = editor.buffer_mut(staged.buffer) else {
+        return io_refusal(lua, "no_buffer", "buffer closed".to_owned());
+    };
+    settle_landed(buffer, &staged);
+    format!("wrote {}", staged.path).into_lua_multi(lua)
+}
+
+/// What a landed write means for its buffer. `modified` clears only if the
+/// version is the one that was staged: an edit since leaves the disk behind
+/// the buffer. A save-as adopts its path here, unless the buffer was bound to
+/// yet another file meanwhile; then the write was a copy, and says nothing
+/// about the file the buffer names now.
+fn settle_landed(buffer: &mut Buffer, staged: &io_effects::StagedWrite) {
+    let current = buffer.version() == staged.version;
+    if let io_effects::Binding::Adopt { from } = &staged.binding {
+        if buffer.file_path() != from.as_deref() {
+            return;
+        }
+        buffer.set_file_path(Some(staged.path.clone()));
+        // A reload of the old file mid-write leaves the buffer clean against
+        // that file, not against this one.
+        if !current {
+            buffer.set_modified(true);
+        }
+    }
+    if buffer.file_path() != Some(staged.path.as_path()) {
+        return;
+    }
+    record_landed(buffer, staged);
+    if current {
+        buffer.set_modified(false);
     }
 }
 

@@ -103,8 +103,8 @@ enum ResumeValue {
 
 /// An environmental failure crossing the park/resume boundary (AL2-2): the
 /// message every shim relays, plus a code for the failures Lua tells apart by
-/// name — `changed_on_disk` (docs/async-loop.org §8.5, F1-4) and a state
-/// file's `not_found` (WS-15). `None` leaves the shim's generic code in place.
+/// name — `changed_on_disk` and `read_only` (docs/async-loop.org §8.5, F1-4)
+/// and a state file's `not_found` (WS-15). `None` leaves the shim's generic code in place.
 struct JobFailure {
     code: Option<&'static str>,
     message: String,
@@ -120,10 +120,11 @@ impl From<String> for JobFailure {
 }
 
 impl JobFailure {
-    /// A core I/O error, with the disk conflict named for the `save` command.
+    /// A core I/O error, with the refusals the `save` command asks about named.
     fn from_io(err: &iota_core::error::Error) -> Self {
         let code = match err {
             iota_core::error::Error::ChangedOnDisk { .. } => Some("changed_on_disk"),
+            iota_core::error::Error::ReadOnly { .. } => Some("read_only"),
             _ => None,
         };
         Self {
@@ -854,12 +855,16 @@ impl Dispatcher {
                             Ok::<(), JobError>(())
                         }))
                     }
-                    IoJobStart::Put { path, bytes } => {
+                    IoJobStart::Put {
+                        path,
+                        bytes,
+                        backup,
+                    } => {
                         Some(self.scheduler.spawn(move |_cancel| async move {
                             // Runs to completion like a save: the temp+rename
                             // lands wholly or not at all, and the marker must
                             // clear either way for the shutdown drain (AL2-5).
-                            let outcome = io_effects::put_bytes(&path, bytes)
+                            let outcome = io_effects::put_bytes(&path, bytes, backup)
                                 .await
                                 .map_err(|err| format!("write failed: {err}"));
                             io_effects::finish_put(&staging, token, &path);
@@ -2404,6 +2409,246 @@ mod tests {
         );
         assert_eq!(fs_err::read_to_string(&path).unwrap(), "two one original\n");
         assert!(!runtime.eval::<bool>("TEST_BUFFER:is_modified()").unwrap());
+    }
+
+    // ── A save-as adopts its path at the commit ──────────────────────
+
+    /// A view on `a.txt`, read from disk and edited, with `TEST_PATH` pointed
+    /// at `target`.
+    fn editing_a(
+        runtime: &Rt,
+        dispatcher: &mut Dispatcher,
+        dir: &tempfile::TempDir,
+        target: &camino::Utf8Path,
+    ) -> camino::Utf8PathBuf {
+        open_test_view(runtime);
+        let a = io_path(dir, "a.txt");
+        fs_err::write(&a, b"a\n").unwrap();
+        load_into_test_view(runtime, dispatcher, &a);
+        runtime.exec(r#"TEST_BUFFER:insert(0, "my ")"#).unwrap();
+        define_save_command(runtime);
+        aim_at(runtime, target);
+        a
+    }
+
+    fn aim_at(runtime: &Rt, target: &camino::Utf8Path) {
+        let globals = runtime.lua().globals();
+        globals.set("TEST_PATH", target.as_str()).unwrap();
+    }
+
+    /// The buffer's path, and what it believes about the disk.
+    fn bound_to(runtime: &Rt) -> (Option<String>, Option<iota_core::io::FileIdentity>) {
+        let editor = runtime.lua().app_data_ref::<Editor>().unwrap();
+        let id = editor.buffer_ids().next().unwrap();
+        let buffer = editor.buffer(id).unwrap();
+        (
+            buffer.file_path().map(|path| path.to_string()),
+            buffer.disk_identity(),
+        )
+    }
+
+    fn save_error(runtime: &Rt) -> Option<String> {
+        runtime.eval("SAVE_ERR and SAVE_ERR.code").unwrap()
+    }
+
+    fn is_modified(runtime: &Rt) -> bool {
+        runtime.eval("TEST_BUFFER:is_modified()").unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_or_refused_save_as_leaves_the_buffer_on_its_file() {
+        let (runtime, mut dispatcher) = setup();
+        let dir = io_tempdir();
+        let nowhere = io_path(&dir, "missing/x.txt");
+        let a = editing_a(&runtime, &mut dispatcher, &dir, &nowhere);
+        let before = bound_to(&runtime);
+        assert_eq!(before.0.as_deref(), Some(a.as_str()));
+        let taken = io_path(&dir, "taken.txt");
+        fs_err::write(&taken, b"taken\n").unwrap();
+
+        for (target, code) in [(&nowhere, "io_write"), (&taken, "changed_on_disk")] {
+            aim_at(&runtime, target);
+            save_test_view(&runtime, &mut dispatcher, "io_save");
+            assert_eq!(save_error(&runtime).as_deref(), Some(code));
+            assert_eq!(bound_to(&runtime), before, "after {code}");
+            assert!(is_modified(&runtime));
+        }
+        assert_eq!(fs_err::read_to_string(&taken).unwrap(), "taken\n");
+
+        // A plain save still goes to the file the buffer came from.
+        runtime.exec("TEST_PATH = nil").unwrap();
+        save_test_view(&runtime, &mut dispatcher, "io_save");
+        assert_eq!(save_error(&runtime), None);
+        assert_eq!(fs_err::read_to_string(&a).unwrap(), "my a\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_as_adopts_its_path_when_it_commits() {
+        let (runtime, mut dispatcher) = setup();
+        let dir = io_tempdir();
+        let b = io_path(&dir, "b.txt");
+        let a = editing_a(&runtime, &mut dispatcher, &dir, &b);
+        let before = bound_to(&runtime);
+
+        dispatcher.dispatch(runtime.lua(), "io_save").unwrap();
+        assert_eq!(bound_to(&runtime), before, "not while the write runs");
+        pump_to_completion(&runtime, &mut dispatcher);
+
+        assert_eq!(save_error(&runtime), None);
+        let on_disk = iota_core::io::FileIdentity::from_metadata(&fs_err::metadata(&b).unwrap());
+        assert_eq!(bound_to(&runtime), (Some(b.to_string()), Some(on_disk)));
+        assert!(!is_modified(&runtime));
+        assert_eq!(fs_err::read_to_string(&b).unwrap(), "my a\n");
+        assert_eq!(fs_err::read_to_string(&a).unwrap(), "a\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_to_another_spelling_of_the_file_is_a_plain_save() {
+        let (runtime, mut dispatcher) = setup();
+        let dir = io_tempdir();
+        let respelled = io_path(&dir, "./a.txt");
+        let a = editing_a(&runtime, &mut dispatcher, &dir, &respelled);
+
+        save_test_view(&runtime, &mut dispatcher, "io_save");
+
+        assert_eq!(save_error(&runtime), None);
+        assert_eq!(bound_to(&runtime).0.as_deref(), Some(a.as_str()));
+        assert_eq!(fs_err::read_to_string(&a).unwrap(), "my a\n");
+    }
+
+    /// An edit landing mid-write leaves the buffer dirty under its new path,
+    /// and a reload of the old file mid-write does too: neither text is what
+    /// the new file holds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_as_overtaken_by_a_change_adopts_the_path_modified() {
+        for reloaded in [false, true] {
+            let (runtime, mut dispatcher) = setup();
+            let dir = io_tempdir();
+            let b = io_path(&dir, "b.txt");
+            editing_a(&runtime, &mut dispatcher, &dir, &b);
+
+            dispatcher.dispatch(runtime.lua(), "io_save").unwrap();
+            runtime.exec(r#"TEST_BUFFER:insert(0, "all ")"#).unwrap();
+            if reloaded {
+                let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+                let id = editor.buffer_ids().next().unwrap();
+                editor.buffer_mut(id).unwrap().set_modified(false);
+            }
+            pump_to_completion(&runtime, &mut dispatcher);
+
+            assert_eq!(bound_to(&runtime).0.as_deref(), Some(b.as_str()));
+            assert!(is_modified(&runtime));
+            assert_eq!(fs_err::read_to_string(&b).unwrap(), "my a\n");
+            save_test_view(&runtime, &mut dispatcher, "io_save");
+            assert_eq!(save_error(&runtime), None, "no conflict with itself");
+            assert_eq!(fs_err::read_to_string(&b).unwrap(), "all my a\n");
+        }
+    }
+
+    /// A buffer bound to a third file mid-write keeps it, and stays modified:
+    /// the write was a copy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_as_does_not_take_a_buffer_bound_elsewhere_meanwhile() {
+        let (runtime, mut dispatcher) = setup();
+        let dir = io_tempdir();
+        let b = io_path(&dir, "b.txt");
+        editing_a(&runtime, &mut dispatcher, &dir, &b);
+
+        dispatcher.dispatch(runtime.lua(), "io_save").unwrap();
+        runtime
+            .exec(r#"TEST_BUFFER:set_file_path("/elsewhere/c.txt")"#)
+            .unwrap();
+        pump_to_completion(&runtime, &mut dispatcher);
+
+        assert_eq!(save_error(&runtime), None);
+        assert_eq!(
+            bound_to(&runtime),
+            (Some("/elsewhere/c.txt".to_owned()), None)
+        );
+        assert!(is_modified(&runtime));
+        assert_eq!(fs_err::read_to_string(&b).unwrap(), "my a\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_as_of_a_buffer_closed_meanwhile_reports_it() {
+        let (runtime, mut dispatcher) = setup();
+        let dir = io_tempdir();
+        let b = io_path(&dir, "b.txt");
+        editing_a(&runtime, &mut dispatcher, &dir, &b);
+
+        dispatcher.dispatch(runtime.lua(), "io_save").unwrap();
+        runtime.exec("TEST_BUFFER:close()").unwrap();
+        pump_to_completion(&runtime, &mut dispatcher);
+
+        assert_eq!(save_error(&runtime).as_deref(), Some("no_buffer"));
+        assert_eq!(fs_err::read_to_string(&b).unwrap(), "my a\n");
+    }
+
+    /// The C-g sweep of a save-as that landed: the buffer keeps its file and
+    /// what it knows of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_as_cancelled_after_it_landed_does_not_bind_the_buffer() {
+        let (runtime, mut dispatcher) = setup();
+        let dir = io_tempdir();
+        let b = io_path(&dir, "b.txt");
+        let a = editing_a(&runtime, &mut dispatcher, &dir, &b);
+        let before = bound_to(&runtime);
+
+        dispatcher.dispatch(runtime.lua(), "io_save").unwrap();
+        assert!(io_effects::drain_writes(
+            runtime.lua(),
+            Duration::from_secs(5)
+        ));
+        dispatcher.cancel_all();
+        io_effects::clear(runtime.lua());
+
+        assert_eq!(fs_err::read_to_string(&b).unwrap(), "my a\n");
+        assert_eq!(bound_to(&runtime), before);
+        assert!(is_modified(&runtime));
+        runtime.exec("TEST_PATH = nil").unwrap();
+        save_test_view(&runtime, &mut dispatcher, "io_save");
+        assert_eq!(save_error(&runtime), None);
+        assert_eq!(fs_err::read_to_string(&a).unwrap(), "my a\n");
+    }
+
+    /// A read-only file is refused under its own code, through a view and
+    /// through the bare buffer an LSP edit saves, and a forced save replaces
+    /// it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_read_only_file_is_refused_with_its_own_code() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (runtime, mut dispatcher) = setup();
+        let dir = io_tempdir();
+        let path = io_path(&dir, "a.txt");
+        let a = editing_a(&runtime, &mut dispatcher, &dir, &path);
+        fs_err::set_permissions(&a, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if fs_err::metadata(&a).unwrap().uid() == 0 {
+            return;
+        }
+
+        save_test_view(&runtime, &mut dispatcher, "io_save");
+        assert_eq!(save_error(&runtime).as_deref(), Some("read_only"));
+        assert_eq!(fs_err::read_to_string(&a).unwrap(), "a\n");
+        assert!(is_modified(&runtime));
+
+        runtime
+            .exec(
+                r#"iota.command.define("io_buffer_save", function()
+                       local token = TEST_BUFFER:stage_save()
+                       local ok, _, code = coroutine.yield({ __effect = "io", token = token })
+                       SAVE_ERR = { code = ok and "saved" or code }
+                   end)"#,
+            )
+            .unwrap();
+        save_test_view(&runtime, &mut dispatcher, "io_buffer_save");
+        assert_eq!(save_error(&runtime).as_deref(), Some("read_only"));
+
+        define_forced_save_command(&runtime);
+        save_test_view(&runtime, &mut dispatcher, "io_save_force");
+        assert_eq!(save_error(&runtime), None);
+        assert_eq!(fs_err::read_to_string(&a).unwrap(), "my a\n");
+        assert_eq!(fs_err::metadata(&a).unwrap().mode() & 0o777, 0o444);
     }
 
     // ── RR-5: the measure_long_line_stage_save harness, H3(c) (P3) ───────

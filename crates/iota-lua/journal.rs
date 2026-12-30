@@ -58,6 +58,9 @@ static INSTALLS: AtomicU64 = AtomicU64::new(0);
 struct Entry {
     /// The buffer version the last sweep saw.
     seen_version: u64,
+    /// The path the last sweep saw. A save-as moves a buffer to another file
+    /// without changing its version, and a journal is offered back by path.
+    seen_path: Option<Utf8PathBuf>,
     /// The version the buffer's journal is settled at — written or being
     /// written, adopted, declined by the policy, or not journalable. `None`
     /// sends the buffer to the next tick.
@@ -66,6 +69,8 @@ struct Entry {
     /// the write is spawned, so a sweep that finds the buffer clean before
     /// it lands still removes it.
     file: Option<Utf8PathBuf>,
+    /// The latest write of the buffer's journal failed.
+    write_failed: bool,
     /// The size-cap report went out; it is made once per buffer.
     cap_reported: bool,
     /// The unjournalable path was logged; it is logged once per buffer.
@@ -73,11 +78,13 @@ struct Entry {
 }
 
 impl Entry {
-    fn new(version: u64) -> Self {
+    fn new(version: u64, path: Option<&Utf8Path>) -> Self {
         Self {
             seen_version: version,
+            seen_path: path.map(Utf8Path::to_owned),
             journaled_version: None,
             file: None,
+            write_failed: false,
             cap_reported: false,
             path_logged: false,
         }
@@ -297,12 +304,19 @@ fn sweep(lua: &Lua) -> bool {
         let version = buffer.version();
         let Some(entry) = state.entries.get_mut(&id) else {
             changed |= buffer.is_modified();
-            state.entries.insert(id, Entry::new(version));
+            state
+                .entries
+                .insert(id, Entry::new(version, buffer.file_path()));
             continue;
         };
         if entry.seen_version != version {
             entry.seen_version = version;
             changed = true;
+        }
+        if entry.seen_path.as_deref() != buffer.file_path() {
+            entry.seen_path = buffer.file_path().map(Utf8Path::to_owned);
+            entry.journaled_version = None;
+            changed |= buffer.is_modified();
         }
         if entry.file.is_some() && !journal_wanted(buffer) {
             given_up.extend(entry.file.take());
@@ -410,6 +424,7 @@ fn take_outcomes(lua: &Lua) -> bool {
                 // tick, keeping the journal this write was to replace.
                 (Err(err), Some(entry)) => {
                     entry.journaled_version = None;
+                    entry.write_failed = true;
                     if let Some(previous) = replaces {
                         entry.file = Some(previous);
                         state.orphan(file.clone());
@@ -418,7 +433,10 @@ fn take_outcomes(lua: &Lua) -> bool {
                 }
                 // Landed, or the buffer has moved on from this file: the
                 // journal it replaced is done with.
-                (result, _) => {
+                (result, current) => {
+                    if let Some(entry) = current {
+                        entry.write_failed = false;
+                    }
                     if let Some(previous) = replaces {
                         state.orphan(previous);
                     }
@@ -548,7 +566,7 @@ fn spawn_writes(
         let entry = state
             .entries
             .entry(id)
-            .or_insert_with(|| Entry::new(version));
+            .or_insert_with(|| Entry::new(version, buffer.file_path()));
         if !allowed {
             entry.journaled_version = Some(version);
             if let Some(file) = entry.file.take() {
@@ -927,7 +945,7 @@ fn adopt(lua: &Lua, id: BufferId, file: Utf8PathBuf, version: u64) {
         let entry = state
             .entries
             .entry(id)
-            .or_insert_with(|| Entry::new(version));
+            .or_insert_with(|| Entry::new(version, None));
         entry.seen_version = version;
         entry.journaled_version = None;
         if let Some(previous) = entry.file.replace(file.clone())
@@ -978,7 +996,8 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
 
     // Whether the tick would write `buf`'s journal if the policy agreed: a
     // state directory, unsaved text, within the cap, a path or root a header
-    // can carry. What the hot-exit report counts as kept.
+    // can carry, and no failure the last time it tried. What a quit counts as
+    // kept.
     recovery.set(
         "__journalable",
         lua.create_function(|lua, buffer: UserDataRef<BufferHandle>| {
@@ -992,11 +1011,25 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                 .app_data_ref::<Editor>()
                 .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
             let id = buffer.id();
+            let failed = state
+                .entries
+                .get(&id)
+                .is_some_and(|entry| entry.write_failed);
             Ok(editor.buffer(id).is_some_and(|buf| {
                 journal_wanted(buf)
+                    && !failed
                     && buf.len_bytes() <= state.cap
                     && unwritable_place(&journal_kind(&editor, id, buf)).is_none()
             }))
+        })?,
+    )?;
+
+    // Whether the journal directory takes a file now. A quit asks before it
+    // relies on the exit's own journal writes, whose failure nobody would see.
+    recovery.set(
+        "__writable",
+        lua.create_function(|lua, ()| {
+            Ok(journal_dir(lua).is_some_and(|dir| core_io::can_write_private(&dir)))
         })?,
     )?;
 
@@ -1824,6 +1857,29 @@ mod tests {
         assert_eq!(journal.text, "more typed one\n");
     }
 
+    /// A save-as whose write an edit overtook leaves the buffer modified under
+    /// a new path at an unchanged version. Its journal follows without waiting
+    /// for the next edit, or a crash would offer the text for the old file.
+    #[tokio::test]
+    async fn a_path_change_alone_moves_the_journal() {
+        let mut f = fixture();
+        let old = f.open("a.txt", "one\n").await;
+        f.journal_typed("typed ").await;
+        assert_eq!(f.journals(), vec![f.own(&old)]);
+
+        let new = f.path("b.txt");
+        f.rt.lua().globals().set("NEW", new.as_str()).unwrap();
+        f.rt.exec("BUF:set_file_path(NEW)").unwrap();
+        note_edits(f.rt.lua());
+        assert!(drain(f.rt.lua()), "the path change arms the tick");
+        f.settle().await;
+        f.settle().await;
+
+        assert_eq!(f.journals(), vec![f.own(&new)]);
+        let journal = core_io::read_journal(&f.own(&new)).await.unwrap();
+        assert_eq!(journal.header.kind, file_kind(&new));
+    }
+
     /// A buffer that goes clean while a job holds its journal file queues
     /// the removal; when it changes again before the removal could start,
     /// the new write supersedes it rather than being deleted after landing.
@@ -2060,6 +2116,12 @@ mod tests {
             "{text}"
         );
 
+        let journalable = |f: &Fixture| -> bool {
+            f.rt.eval("return iota.recovery.__journalable(BUF)")
+                .unwrap()
+        };
+        assert!(!journalable(&f), "the last write failed");
+
         f.journal_typed("more ").await;
         assert!(ui_effects(&f.rt).is_empty(), "one report per process");
 
@@ -2070,6 +2132,7 @@ mod tests {
         assert!(drain(f.rt.lua()));
         f.settle().await;
         assert_eq!(text_of(&f.own(&path)).await, "more typed one\n");
+        assert!(journalable(&f), "a landed write clears the failure");
     }
 
     // ── Listing and recovery (WS-22) ─────────────────────────────────

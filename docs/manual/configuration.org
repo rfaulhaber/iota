@@ -265,12 +265,18 @@ Two more things keep work safe. A file changed by another program
 while open is reloaded when the buffer has no unsaved changes
 (=file.autoread=), and otherwise reported, with =reload= and =reload!=
 to take the disk's version; a file removed from disk is reported, and
-saving a buffer over a changed file asks first. And every buffer's
+saving a buffer over a changed file, or over one you have no write
+permission for, asks first. And every buffer's
 unsaved changes are journaled to the state directory (=recovery.journal=),
 so after a crash the next launch offers them back when the file or
 the workspace opens; =recover-list= lists the journals left behind,
 with =<cr>= recovering one, and =recover-discard= deletes a file's.
-Nothing is recovered unasked.
+Nothing is recovered unasked. Quitting with unsaved changes is
+therefore safe and does not ask, unless a buffer's changes would not be
+kept — journaling is off for it, it is too large to journal, or the
+state directory cannot be written. Then the last client's =quit=, and
+any =shutdown=, asks before it loses them; =quit!= and =shutdown!= do
+not.
 
 * Environment variables and flags
 | Variable        | Moves                                        | Default                                           |

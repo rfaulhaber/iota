@@ -58,6 +58,8 @@ enum Staged {
     Write {
         buffer: BufferId,
         path: Utf8PathBuf,
+        /// Whether the commit binds the buffer to `path`.
+        binding: Binding,
         version: u64,
         content: Option<PendingContent>,
         /// What the write must find at `path` (docs/async-loop.org §8.5).
@@ -87,6 +89,8 @@ enum Staged {
     Put {
         path: Utf8PathBuf,
         bytes: Option<Vec<u8>>,
+        /// Rename a file already at `path` to a `.bak` name first.
+        backup: bool,
     },
     /// A file removal for `iota.fs.remove` (WS-15) that has not completed.
     PendingRemove { path: Utf8PathBuf },
@@ -143,10 +147,33 @@ pub(crate) struct LoadedFile {
     pub new_file: bool,
 }
 
+/// How a save's target relates to its buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Binding {
+    /// The buffer's own file.
+    Own,
+    /// A save-as: the buffer, bound to `from` at the stage, takes the new
+    /// path only once the write has landed and is committed. Until then a
+    /// refusal, a failure or a cancel has nothing to undo.
+    Adopt { from: Option<Utf8PathBuf> },
+}
+
+/// A save to stage ([`stage_save`]).
+pub(crate) struct SaveRequest {
+    pub buffer: BufferId,
+    pub path: Utf8PathBuf,
+    pub binding: Binding,
+    /// The buffer's version at the snapshot in `content`.
+    pub version: u64,
+    pub content: PendingContent,
+    pub expected: Expected,
+}
+
 /// What `commit_save` needs off the consumed [`Staged::Write`] entry.
 pub(crate) struct StagedWrite {
     pub buffer: BufferId,
     pub path: Utf8PathBuf,
+    pub binding: Binding,
     pub version: u64,
     /// What the write landed, to record on the buffer (F1-1).
     pub identity: Option<FileIdentity>,
@@ -169,7 +196,11 @@ pub(crate) enum IoJobStart {
     Text { path: Utf8PathBuf },
     /// Write `bytes` to `path` atomically, creating parents (WS-15); `bytes`
     /// was taken from the entry.
-    Put { path: Utf8PathBuf, bytes: Vec<u8> },
+    Put {
+        path: Utf8PathBuf,
+        bytes: Vec<u8>,
+        backup: bool,
+    },
     /// Remove the file at `path` (WS-15).
     Remove { path: Utf8PathBuf },
     /// List the foreign journals `query` describes, staging the rows back
@@ -296,9 +327,16 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     fs.set(
         "__stage_put",
-        lua.create_function(|lua, (path, text): (String, mlua::String)| {
-            stage_put(lua, resolve_path(&path), text.as_bytes().to_vec())
-        })?,
+        lua.create_function(
+            |lua, (path, text, backup): (String, mlua::String, Option<bool>)| {
+                stage_put(
+                    lua,
+                    resolve_path(&path),
+                    text.as_bytes().to_vec(),
+                    backup.unwrap_or(false),
+                )
+            },
+        )?,
     )?;
     fs.set(
         "__stage_remove",
@@ -327,8 +365,10 @@ pub(crate) fn handle(lua: &Lua) -> mlua::Result<IoStaging> {
 }
 
 /// The state of a staged write to `path`, if any. `path` is compared as
-/// stored — the spelling [`stage_write`] was given, which is the buffer's own
-/// `file_path()`. A write still running outranks a landed one, since it may
+/// stored — the spelling [`stage_save`] was given, which for a plain save is
+/// the buffer's own `file_path()`. A save-as is named by its target, so the
+/// buffer it comes from, still watching its old file, does not match. A write
+/// still running outranks a landed one, since it may
 /// yet replace the file again.
 pub(crate) fn pending_write(lua: &Lua, path: &Utf8Path) -> Option<PendingWrite> {
     let staging = lua.app_data_ref::<IoStaging>()?;
@@ -355,10 +395,8 @@ pub(crate) fn pending_write(lua: &Lua, path: &Utf8Path) -> Option<PendingWrite> 
     landed.map(PendingWrite::Landed)
 }
 
-/// Register a save: record the staged `content`, the buffer `version` at
-/// snapshot time, what the write must find at `path`, and mark `path` in
-/// flight. Returns the token, or `None` if a write to `path` is already
-/// pending — one writer per path (AL2-3).
+/// [`stage_save`] of a buffer to its own file, for tests.
+#[cfg(test)]
 pub(crate) fn stage_write(
     lua: &Lua,
     buffer: BufferId,
@@ -367,6 +405,30 @@ pub(crate) fn stage_write(
     content: PendingContent,
     expected: Expected,
 ) -> mlua::Result<Option<u64>> {
+    stage_save(
+        lua,
+        SaveRequest {
+            buffer,
+            path,
+            binding: Binding::Own,
+            version,
+            content,
+            expected,
+        },
+    )
+}
+
+/// Register a save and mark its path in flight. Returns the token, or `None`
+/// if a write to the path is already pending — one writer per path (AL2-3).
+pub(crate) fn stage_save(lua: &Lua, request: SaveRequest) -> mlua::Result<Option<u64>> {
+    let SaveRequest {
+        buffer,
+        path,
+        binding,
+        version,
+        content,
+        expected,
+    } = request;
     let staging = lua.app_data_ref::<IoStaging>().ok_or_else(not_installed)?;
     let mut inner = staging.inner.lock();
     if inner.writes_in_flight.contains(&path) {
@@ -380,6 +442,7 @@ pub(crate) fn stage_write(
         Staged::Write {
             buffer,
             path,
+            binding,
             version,
             content: Some(content),
             expected,
@@ -469,8 +532,14 @@ pub(crate) fn stage_text(lua: &Lua, path: Utf8PathBuf) -> mlua::Result<u64> {
 
 /// Register a whole-file write (WS-15). Shares the one-writer-per-path rule
 /// and the in-flight set with buffer saves: `None` when a write to `path` is
-/// already pending, whichever kind it is.
-pub(crate) fn stage_put(lua: &Lua, path: Utf8PathBuf, bytes: Vec<u8>) -> mlua::Result<Option<u64>> {
+/// already pending, whichever kind it is. With `backup`, a file already there
+/// is set aside under a `.bak` name rather than replaced.
+pub(crate) fn stage_put(
+    lua: &Lua,
+    path: Utf8PathBuf,
+    bytes: Vec<u8>,
+    backup: bool,
+) -> mlua::Result<Option<u64>> {
     let staging = lua.app_data_ref::<IoStaging>().ok_or_else(not_installed)?;
     let mut inner = staging.inner.lock();
     if inner.writes_in_flight.contains(&path) {
@@ -484,6 +553,7 @@ pub(crate) fn stage_put(lua: &Lua, path: Utf8PathBuf, bytes: Vec<u8>) -> mlua::R
         Staged::Put {
             path,
             bytes: Some(bytes),
+            backup,
         },
     );
     Ok(Some(token))
@@ -587,10 +657,15 @@ pub(crate) fn begin_job(lua: &Lua, token: u64) -> IoJobStart {
         Some(Staged::PendingRead { path }) => IoJobStart::Read { path: path.clone() },
         Some(Staged::PendingList { path }) => IoJobStart::List { path: path.clone() },
         Some(Staged::PendingText { path }) => IoJobStart::Text { path: path.clone() },
-        Some(Staged::Put { path, bytes }) => match bytes.take() {
+        Some(Staged::Put {
+            path,
+            bytes,
+            backup,
+        }) => match bytes.take() {
             Some(bytes) => IoJobStart::Put {
                 path: path.clone(),
                 bytes,
+                backup: *backup,
             },
             None => IoJobStart::Unknown,
         },
@@ -622,12 +697,14 @@ pub(crate) fn consume_write(lua: &Lua, token: u64) -> Option<StagedWrite> {
         Some(Staged::Write {
             buffer,
             path,
+            binding,
             version,
             landed,
             ..
         }) => Some(StagedWrite {
             buffer,
             path,
+            binding,
             version,
             identity: landed,
         }),
@@ -869,12 +946,19 @@ pub(crate) async fn read_text(path: &Utf8Path) -> Result<String, ReadTextError> 
 /// directories first. A state file is the user's own history and text, so
 /// on Unix the directories are made `0o700` (the XDG rule for a state home)
 /// and the file lands `0o600` from its temp file on, with no wider moment.
-pub(crate) async fn put_bytes(path: &Utf8Path, bytes: Vec<u8>) -> Result<(), String> {
+/// With `backup`, a file already there moves to a `.bak` name first; if it
+/// cannot, nothing is written.
+pub(crate) async fn put_bytes(path: &Utf8Path, bytes: Vec<u8>, backup: bool) -> Result<(), String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_str().is_empty()) {
         let parent = parent.to_owned();
         tokio::task::spawn_blocking(move || iota_core::io::create_private_dirs(&parent))
             .await
             .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+    }
+    if backup {
+        iota_core::io::set_aside(path)
+            .await
             .map_err(|e| e.to_string())?;
     }
     iota_core::io::write_atomic_private(path, bytes)
@@ -1007,7 +1091,8 @@ pub fn drain_writes(lua: &Lua, timeout: Duration) -> bool {
 /// recorded on the buffer as `commit_save` would have (F1-1); only the
 /// `modified` flag, which the cancelled command never got to clear, stays.
 /// Otherwise the watcher would take the editor's own write for another
-/// program's (WS-16).
+/// program's (WS-16). A save-as is the exception: cancelled before its commit,
+/// it leaves the buffer on the file it had, which the write says nothing about.
 pub fn clear(lua: &Lua) {
     let Some(staging) = lua.app_data_ref::<IoStaging>() else {
         return;
@@ -1030,7 +1115,7 @@ pub fn clear(lua: &Lua) {
                     false
                 }
             }
-            Staged::Put { path, bytes } if writes_in_flight.contains(path) => {
+            Staged::Put { path, bytes, .. } if writes_in_flight.contains(path) => {
                 if bytes.is_none() {
                     true
                 } else {
@@ -1041,6 +1126,7 @@ pub fn clear(lua: &Lua) {
             Staged::Write {
                 buffer,
                 path,
+                binding: Binding::Own,
                 version,
                 landed: Some(identity),
                 ..
@@ -1048,6 +1134,7 @@ pub fn clear(lua: &Lua) {
                 landed_orphans.push(StagedWrite {
                     buffer: *buffer,
                     path: path.clone(),
+                    binding: Binding::Own,
                     version: *version,
                     identity: Some(*identity),
                 });
@@ -1410,7 +1497,7 @@ mod tests {
     #[test]
     fn pending_write_sees_a_put_in_flight() {
         let lua = lua_with_staging();
-        let token = stage_put(&lua, Utf8PathBuf::from("/p"), vec![1])
+        let token = stage_put(&lua, Utf8PathBuf::from("/p"), vec![1], false)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -1469,7 +1556,7 @@ mod tests {
             },
         );
         let write = stage_bytes_write(&lua, "/w");
-        let put = stage_put(&lua, Utf8PathBuf::from("/p"), vec![1])
+        let put = stage_put(&lua, Utf8PathBuf::from("/p"), vec![1], false)
             .unwrap()
             .unwrap();
         let remove = stage_remove(&lua, Utf8PathBuf::from("/x"))
@@ -1591,7 +1678,7 @@ mod tests {
     #[test]
     fn a_put_shares_the_one_writer_per_path_rule_with_saves() {
         let lua = lua_with_staging();
-        let put = stage_put(&lua, Utf8PathBuf::from("/p"), vec![1])
+        let put = stage_put(&lua, Utf8PathBuf::from("/p"), vec![1], false)
             .unwrap()
             .unwrap();
         // A save to the same path while the put is in flight is refused, and
@@ -1609,12 +1696,12 @@ mod tests {
             .is_none()
         );
         assert!(
-            stage_put(&lua, Utf8PathBuf::from("/p"), vec![3])
+            stage_put(&lua, Utf8PathBuf::from("/p"), vec![3], false)
                 .unwrap()
                 .is_none()
         );
         assert_eq!(pending_writes(&lua), 1);
-        let IoJobStart::Put { path, bytes } = begin_job(&lua, put) else {
+        let IoJobStart::Put { path, bytes, .. } = begin_job(&lua, put) else {
             panic!("expected a put job");
         };
         assert_eq!(path, Utf8PathBuf::from("/p"));
@@ -1625,7 +1712,7 @@ mod tests {
         assert_eq!(pending_writes(&lua), 0);
         // The entry left with the marker; the path is writable again.
         assert!(
-            stage_put(&lua, Utf8PathBuf::from("/p"), vec![4])
+            stage_put(&lua, Utf8PathBuf::from("/p"), vec![4], false)
                 .unwrap()
                 .is_some()
         );
@@ -1635,7 +1722,7 @@ mod tests {
     fn clear_sweeps_pending_fs_jobs_but_keeps_an_in_flight_put() {
         let lua = lua_with_staging();
         let text = stage_text(&lua, Utf8PathBuf::from("/t")).unwrap();
-        let put = stage_put(&lua, Utf8PathBuf::from("/p"), vec![1])
+        let put = stage_put(&lua, Utf8PathBuf::from("/p"), vec![1], false)
             .unwrap()
             .unwrap();
         let remove = stage_remove(&lua, Utf8PathBuf::from("/r"))
@@ -1656,7 +1743,7 @@ mod tests {
         assert!(matches!(begin_job(&lua, remove), IoJobStart::Unknown));
         assert_eq!(pending_writes(&lua), 1);
         assert!(
-            stage_put(&lua, Utf8PathBuf::from("/p"), vec![2])
+            stage_put(&lua, Utf8PathBuf::from("/p"), vec![2], false)
                 .unwrap()
                 .is_none()
         );
@@ -1679,7 +1766,7 @@ mod tests {
         let lua = lua_with_staging();
         // Both kinds staged; the put is spawned (payload taken), the write is
         // not — its yield never reached the dispatcher.
-        let put = stage_put(&lua, Utf8PathBuf::from("/p"), vec![1])
+        let put = stage_put(&lua, Utf8PathBuf::from("/p"), vec![1], false)
             .unwrap()
             .unwrap();
         assert!(matches!(begin_job(&lua, put), IoJobStart::Put { .. }));
@@ -1713,7 +1800,7 @@ mod tests {
             .is_some()
         );
         assert!(
-            stage_put(&lua, Utf8PathBuf::from("/p"), vec![4])
+            stage_put(&lua, Utf8PathBuf::from("/p"), vec![4], false)
                 .unwrap()
                 .is_none()
         );
@@ -1770,17 +1857,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
         let target = root.join("a").join("b").join("state.lua");
-        put_bytes(&target, b"return {}\n".to_vec()).await.unwrap();
+        put_bytes(&target, b"return {}\n".to_vec(), false)
+            .await
+            .unwrap();
         assert_eq!(
             fs_err::read_to_string(target.as_std_path()).unwrap(),
             "return {}\n"
         );
-        put_bytes(&target, b"return { 1 }\n".to_vec())
+        put_bytes(&target, b"return { 1 }\n".to_vec(), true)
             .await
             .unwrap();
         assert_eq!(
             fs_err::read_to_string(target.as_std_path()).unwrap(),
             "return { 1 }\n"
+        );
+        assert_eq!(
+            fs_err::read_to_string(format!("{target}.bak")).unwrap(),
+            "return {}\n",
+            "a backup keeps the file it replaces"
         );
         #[cfg(unix)]
         {
@@ -1814,7 +1908,9 @@ mod tests {
         assert!(claim_path(&staging, path));
         assert!(!claim_path(&staging, path), "one writer per path");
         assert!(
-            stage_put(&lua, path.to_owned(), vec![1]).unwrap().is_none(),
+            stage_put(&lua, path.to_owned(), vec![1], false)
+                .unwrap()
+                .is_none(),
             "a put waits its turn too"
         );
 

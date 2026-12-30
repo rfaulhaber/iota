@@ -1684,12 +1684,12 @@ async fn the_hot_exit_report_counts_only_journaled_buffers() {
         .unwrap();
     said(&fx.rt);
 
-    fx.cmd("quit", &[]);
+    fx.cmd("quit!", &[]);
     fx.settle().await;
     assert!(said(&fx.rt).contains(&"message: 1 unsaved buffer kept for recovery".to_owned()));
 
     fx.rt.exec("iota.paths.state = nil").unwrap();
-    fx.cmd("quit", &[]);
+    fx.cmd("quit!", &[]);
     fx.settle().await;
     assert!(!said(&fx.rt).iter().any(|s| s.contains("kept for recovery")));
 }
@@ -1728,10 +1728,218 @@ async fn a_buffer_over_the_cap_is_not_counted_as_kept() {
     crate::journal::set_cap(fx.rt.lua(), 8);
     said(&fx.rt);
 
-    fx.cmd("quit", &[]);
+    fx.cmd("quit!", &[]);
     fx.settle().await;
 
     assert!(said(&fx.rt).contains(&"message: 1 unsaved buffer kept for recovery".to_owned()));
+}
+
+const ONE_LOST: &str = "1 unsaved buffer will be lost, not kept for recovery; quit anyway? (y/n) ";
+
+/// Whether a quit or a shutdown went through since the last call.
+fn left(fx: &Fx) -> bool {
+    ui_effects(&fx.rt)
+        .iter()
+        .any(|e| matches!(e, ui::UiEffect::Quit | ui::UiEffect::Shutdown))
+}
+
+/// `quit` with the open buffer for `path` about to be lost: the question names
+/// one buffer, and only yes leaves.
+async fn assert_quit_asks(fx: &mut Fx, why: &str) {
+    left(fx);
+    said(&fx.rt);
+    assert_eq!(fx.ask("quit", &[], "n").await, ONE_LOST, "{why}");
+    assert!(!left(fx), "{why}: declining stays");
+    assert_eq!(said(&fx.rt), vec!["message: quit: cancelled"], "{why}");
+    fx.cmd("quit", &[]);
+    let (id, _) = fx.prompt().await;
+    fx.answer(id, None).await;
+    assert!(!left(fx), "{why}: a dismissed prompt stays");
+    fx.ask("quit", &[], "y").await;
+    assert!(left(fx), "{why}: yes leaves");
+}
+
+async fn assert_quit_is_silent(fx: &mut Fx, why: &str) {
+    left(fx);
+    fx.cmd("quit", &[]);
+    fx.settle().await;
+    assert!(left(fx), "{why}");
+}
+
+/// Every reason the journal does not hold a buffer makes a quit ask first.
+#[tokio::test]
+async fn quitting_asks_about_text_the_journal_would_not_keep() {
+    let mut fx = fixture().await;
+    let a = fx.file("a.txt", DISK);
+    fx.open(&a).await;
+    assert_quit_is_silent(&mut fx, "nothing unsaved").await;
+    touch(&fx, &a);
+    assert_quit_is_silent(&mut fx, "the journal keeps it").await;
+
+    fx.rt
+        .exec(r#"iota.settings.set("recovery.journal", false)"#)
+        .unwrap();
+    assert_quit_asks(&mut fx, "the setting is off").await;
+    fx.rt
+        .exec(r#"iota.settings.set("recovery.journal", true)"#)
+        .unwrap();
+
+    crate::journal::set_cap(fx.rt.lua(), 2);
+    assert_quit_asks(&mut fx, "over the cap").await;
+    crate::journal::set_cap(fx.rt.lua(), 1024);
+
+    fx.rt.exec("iota.paths.state = nil").unwrap();
+    assert_quit_asks(&mut fx, "no state directory").await;
+    fx.rt.exec("iota.paths.state = STATE").unwrap();
+    assert_quit_is_silent(&mut fx, "kept again").await;
+
+    fx.rt
+        .exec(r#"iota.buffer.find(P):set_file_path(ROOT .. "/a\tb.txt")"#)
+        .unwrap();
+    assert_quit_asks(&mut fx, "a path the header cannot carry").await;
+}
+
+/// A state directory nothing can be written to is found out at the quit, even
+/// when no journal write has been tried yet.
+#[tokio::test]
+async fn quitting_asks_when_the_state_directory_cannot_be_written() {
+    let mut fx = fixture().await;
+    let a = fx.file("a.txt", DISK);
+    fx.open(&a).await;
+    fs_err::create_dir_all(&fx.state).unwrap();
+    fs_err::write(fx.journals(), "in the way").unwrap();
+    touch(&fx, &a);
+
+    assert_quit_asks(&mut fx, "nothing can be written").await;
+}
+
+/// The forced forms never ask, and neither does a quit nobody can answer.
+#[tokio::test]
+async fn a_forced_quit_does_not_ask() {
+    let mut fx = fixture().await;
+    let a = fx.file("a.txt", DISK);
+    fx.open(&a).await;
+    touch(&fx, &a);
+    fx.rt.exec("iota.paths.state = nil").unwrap();
+
+    for name in ["quit!", "shutdown!"] {
+        left(&fx);
+        fx.cmd(name, &[]);
+        fx.settle().await;
+        assert!(left(&fx), "{name}");
+    }
+    fx.rt.exec("iota.quit()").unwrap();
+    assert!(left(&fx), "outside a command");
+}
+
+/// Buffers holding nobody's work are not worth a question: an emptied scratch
+/// and a results buffer.
+#[tokio::test]
+async fn quitting_does_not_ask_about_buffers_that_hold_no_work() {
+    let mut fx = fixture().await;
+    fx.rt.exec("iota.paths.state = nil").unwrap();
+    fx.rt
+        .exec(
+            r#"local b = iota.create_buffer("")
+               b:sync(); b:insert(0, "x"); b:sync(); b:delete(0, 1)"#,
+        )
+        .unwrap();
+    fx.cmd("list-buffers", &[]);
+    fx.settle().await;
+
+    assert_quit_is_silent(&mut fx, "no work").await;
+}
+
+/// A client leaving a server that goes on without it loses nothing; stopping
+/// that server does.
+#[tokio::test]
+async fn only_the_end_of_the_server_asks() {
+    let mut fx = fixture().await;
+    let a = fx.file("a.txt", DISK);
+    fx.open(&a).await;
+    touch(&fx, &a);
+    fx.rt.exec("iota.paths.state = nil").unwrap();
+
+    ui::set_attached(fx.rt.lua(), true, 1);
+    assert_quit_is_silent(&mut fx, "a daemon outlives its last client").await;
+    ui::set_attached(fx.rt.lua(), false, 2);
+    assert_quit_is_silent(&mut fx, "another client remains").await;
+    ui::set_attached(fx.rt.lua(), false, 1);
+    assert_quit_asks(&mut fx, "the last client").await;
+
+    ui::set_attached(fx.rt.lua(), true, 2);
+    left(&fx);
+    let asked = fx.ask("shutdown", &[], "n").await;
+    assert!(asked.contains("shut down anyway?"), "{asked}");
+    assert!(!left(&fx));
+    fx.ask("shutdown", &[], "y").await;
+    assert!(left(&fx));
+}
+
+/// More text put at risk while the question waits is asked about again.
+#[tokio::test]
+async fn a_buffer_modified_while_asked_is_asked_about_too() {
+    let mut fx = fixture().await;
+    let a = fx.file("a.txt", DISK);
+    let b = fx.file("b.txt", "beta\n");
+    fx.open(&a).await;
+    fx.open(&b).await;
+    touch(&fx, &a);
+    fx.rt.exec("iota.paths.state = nil").unwrap();
+    left(&fx);
+
+    fx.cmd("quit", &[]);
+    let (id, first) = fx.prompt().await;
+    assert_eq!(first, ONE_LOST);
+    touch(&fx, &b);
+    fx.d.resolve(id, Some("y".to_owned()));
+    let (id, second) = fx.prompt().await;
+    assert!(
+        second.starts_with("2 unsaved buffers will be lost"),
+        "{second}"
+    );
+    fx.answer(id, Some("n")).await;
+    assert!(!left(&fx));
+}
+
+// ── A refused session file ─────────────────────────────────────────────────
+
+/// A session file this iota cannot read survives the run's own saves: the
+/// first one sets it aside, later ones replace the new file as usual.
+#[tokio::test]
+async fn a_refused_session_file_is_set_aside_by_the_next_save() {
+    for text in [&b"return { version = 99 }\n"[..], b"not lua (", b"\xff\xfe"] {
+        let mut fx = fixture().await;
+        let file = session_file(&fx);
+        let aside = Utf8PathBuf::from(format!("{file}.bak"));
+        fs_err::create_dir_all(file.parent().unwrap()).unwrap();
+        fs_err::write(&file, text).unwrap();
+        said(&fx.rt);
+
+        fx.cmd("session-restore", &[]);
+        fx.settle().await;
+        let told = said(&fx.rt);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(
+            told[0].contains("in place") && told[0].contains(".bak"),
+            "{told:?}"
+        );
+        assert_eq!(fs_err::read(&file).unwrap(), text, "left where it was");
+        assert!(!aside.exists());
+
+        for _ in 0..2 {
+            fx.rt.exec("iota.session.__touch()").unwrap();
+            tick(&mut fx).await;
+            assert!(said(&fx.rt).is_empty());
+            assert_eq!(fs_err::read(&aside).unwrap(), text);
+            assert!(
+                fs_err::read_to_string(&file)
+                    .unwrap()
+                    .contains("version = 1")
+            );
+        }
+        assert_eq!(names(file.parent().unwrap()).len(), 2, "one set aside");
+    }
 }
 
 // ── One journal, one buffer ────────────────────────────────────────────────

@@ -143,6 +143,20 @@ iota.command.define("workspace-list", function(ctx)
   iota.status(#lines .. (#lines == 1 and " workspace" or " workspaces"))
 end, { desc = "List the workspaces; <cr> switches to one" })
 
+-- Whether `ws` holds unsaved work, reporting how many buffers if so.
+local function refuse_modified(ws)
+  local modified = 0
+  for _, buf in ipairs(ws:buffers()) do
+    if buf:is_modified() and not iota.buffer.is_transient(buf) then
+      modified = modified + 1
+    end
+  end
+  if modified == 0 then return false end
+  iota.message(string.format("workspace-close: %d modified buffer%s in %s; save them or use workspace-close!",
+    modified, modified == 1 and "" or "s", ws:name()))
+  return true
+end
+
 -- Close a workspace: every member buffer is killed (each window showing one
 -- falls back the way `kill-buffer` does), then the workspace goes. Refused
 -- with a count while any member is modified, unless forced.
@@ -158,17 +172,7 @@ local function close_workspace(ctx, what, force)
     iota.message("workspace-close: the default workspace cannot be closed")
     return
   end
-  local modified = 0
-  for _, buf in ipairs(ws:buffers()) do
-    if buf:is_modified() and not iota.buffer.is_transient(buf) then
-      modified = modified + 1
-    end
-  end
-  if modified > 0 and not force then
-    iota.message(string.format("workspace-close: %d modified buffer%s in %s; save them or use workspace-close!",
-      modified, modified == 1 and "" or "s", ws:name()))
-    return
-  end
+  if not force and refuse_modified(ws) then return end
   local name = ws:name()
   -- The session is written while its buffers still exist (WS-13), so the
   -- workspace reopens where it was left; a failed write only reports.
@@ -177,9 +181,13 @@ local function close_workspace(ctx, what, force)
     if not saved and serr.code ~= "unavailable" then
       iota.message("session: not saved: " .. serr.message)
     end
+    -- The save parks, and the buffers stay editable meanwhile.
+    if not force and refuse_modified(ws) then return end
   end
   for _, buf in ipairs(ws:buffers()) do
-    iota.buffer.kill(ctx, buf, true)
+    -- A results buffer is modified by construction and never anyone's work.
+    local ok, why = iota.buffer.kill(ctx, buf, force or iota.buffer.is_transient(buf))
+    if not ok then iota.message("workspace-close: " .. why); return end
   end
   -- A kill with nothing else open gives its window a fresh scratch, placed
   -- beside the buffer it replaces — here, in the workspace that is closing.

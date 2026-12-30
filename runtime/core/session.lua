@@ -39,6 +39,10 @@ local write_failed = false
 -- its `saved` stamp, which changes on every save and so cannot say whether the
 -- state did.
 local last_body = {}
+-- session file -> true for one this process could not read. Its first write
+-- there renames the file aside instead of replacing it: it may be a newer
+-- iota's, or worth repairing by hand.
+local refused = {}
 -- `{ path, cursors, at }` records for files no longer open, most recent first.
 local positions = {}
 
@@ -235,13 +239,14 @@ end
 
 -- Write a prepared session [yields].
 local function write(file, text, body)
-  local called, ok, err = pcall(iota.fs.write, file, text)
+  local called, ok, err = pcall(iota.fs.write, file, text, { backup = refused[file] })
   if not called then ok, err = nil, { code = "unavailable", message = tostring(ok) } end
   if not ok then
     mark_dirty()
     return nil, err
   end
   last_body[file] = body
+  refused[file] = nil
   return true
 end
 
@@ -398,11 +403,11 @@ end
 -- `file` — without a state directory or a saved session, when the setting is
 -- "never" (or "prompt" and declined), or when the workspace already has a
 -- file open, which is how a second client of a running server arrives. A
--- session this iota cannot read is reported and left in place. Everything
--- that yields (the read, the prompt, one load per file) comes before anything
--- is applied, so a C-g leaves the layout and the file untouched; what the
--- gather saw is checked again just before the apply, since other commands ran
--- while it was parked. Whatever was restored, a crash's unsaved changes are
+-- session this iota cannot read is reported and left in place, and the next
+-- save renames it rather than write over it. Everything that yields (the
+-- read, the prompt, one load per file) comes before anything is applied, so a
+-- C-g leaves the layout and the file untouched; what the gather saw is checked
+-- again just before the apply, since other commands ran while it was parked. Whatever was restored, a crash's unsaved changes are
 -- then offered back before `file` opens.
 function iota.session.restore(ctx, file)
   local ws = acting_workspace(ctx)
@@ -428,18 +433,19 @@ function iota.session.restore(ctx, file)
   local mode = iota.settings.get("session.restore", { workspace = ws })
   if not session_file or mode == "never" or has_pathed_buffer(ws) then return open_file() end
 
+  local function refuse(why)
+    refused[session_file] = true
+    iota.message("session: " .. why .. "; left " .. session_file
+      .. " in place (the next save keeps it beside the new one, as .bak)")
+    return open_file()
+  end
   local text, err = iota.fs.read(session_file)
   if not text then
-    if err.code ~= "not_found" then
-      iota.message("session: cannot read " .. session_file .. ": " .. err.message)
-    end
-    return open_file()
+    if err.code == "not_found" then return open_file() end
+    return refuse("cannot read it: " .. err.message)
   end
   local data, why = decode(text)
-  if not data then
-    iota.message("session: " .. why .. "; left " .. session_file .. " in place")
-    return open_file()
-  end
+  if not data then return refuse(why) end
   if type(data.buffers) == "table" then
     for _, entry in ipairs(data.buffers) do
       if type(entry) == "table" and type(entry.path) == "string" then

@@ -523,66 +523,17 @@ impl UserData for BufferHandle {
             status.into_lua_multi(lua)
         });
 
-        // Stage a save of this buffer to its own path (no adoption — a
-        // gather-loaded buffer got its path from the load). The snapshot and
-        // version are read under this one `with_buffer` borrow, same as
-        // `ViewHandle::stage_save`; materializing and encoding it happens in
-        // the background job (AL2-3).
+        // The view methods' save (`crate::view::prepare_save`) for a buffer no
+        // view shows, always to its own path.
         methods.add_method("stage_save", |lua, this, opts: Option<Table>| {
             let force = crate::view::parse_force(opts.as_ref())?;
             let prepared = this.with_buffer(lua, |buf| {
-                if buf.is_lossy_load() {
-                    return Ok(Err((
-                        "lossy_load",
-                        "refusing to save a lossy-loaded buffer".to_owned(),
-                    )));
-                }
-                let Some(path) = buf.file_path().map(|p| p.to_owned()) else {
-                    return Ok(Err(("no_path", "buffer has no file path".to_owned())));
-                };
-                let content = io_effects::PendingContent::Snapshot {
-                    store: buf.snapshot_store(),
-                    encoding: buf.encoding(),
-                };
-                let expected = crate::view::save_expectation(buf, force);
-                Ok(Ok((path, buf.version(), content, expected)))
+                Ok(crate::view::prepare_save(this.id, buf, None, force))
             })?;
-            match prepared {
-                Err((code, message)) => io_refusal(lua, code, message),
-                Ok((path, version, content, expected)) => {
-                    match io_effects::stage_write(lua, this.id, path, version, content, expected)? {
-                        Some(token) => token.into_lua_multi(lua),
-                        None => io_refusal(
-                            lua,
-                            "save_in_flight",
-                            "a save to this path is already in progress".to_owned(),
-                        ),
-                    }
-                }
-            }
+            crate::view::stage_prepared(lua, prepared)
         });
-
-        // `_this` unused, exactly as in the view method: the token names
-        // its own buffer.
         methods.add_method("commit_save", |lua, _this, token: u64| {
-            let Some(staged) = io_effects::consume_write(lua, token) else {
-                return io_refusal(
-                    lua,
-                    "stale_token",
-                    "no staged write for this token".to_owned(),
-                );
-            };
-            let mut editor = lua
-                .app_data_mut::<Editor>()
-                .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
-            let Some(buf) = editor.buffer_mut(staged.buffer) else {
-                return io_refusal(lua, "no_buffer", "buffer closed".to_owned());
-            };
-            crate::view::record_landed(buf, &staged);
-            if buf.version() == staged.version {
-                buf.set_modified(false);
-            }
-            format!("wrote {}", staged.path).into_lua_multi(lua)
+            crate::view::commit_save(lua, token)
         });
 
         // Close the buffer, discarding every view on it. Detaches from the
