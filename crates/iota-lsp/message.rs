@@ -48,6 +48,9 @@ pub struct ResponseError {
 /// failures (a response whose body was unreadable).
 pub const INTERNAL_ERROR: i64 = -32603;
 
+/// JSON-RPC's MethodNotFound code: how a server's request is declined.
+pub const METHOD_NOT_FOUND: i64 = -32601;
+
 /// An inbound payload that cannot be mapped onto [`Message`] at all.
 /// The reader loop logs and drops these; framing is unaffected.
 #[derive(Debug, Error, PartialEq, Eq)]

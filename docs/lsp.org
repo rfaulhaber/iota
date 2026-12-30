@@ -255,12 +255,12 @@ results buffers (SR-6), and the styled-span render bake (TS-3/SR-2).
   command; =LspStaging= joins the CG1-4 sweep order with the CG1-5 uniform
   rule (evict staged params/responses; a response landing post-sweep re-
   orphans, bounded, next sweep owns it); a best-effort =$/cancelRequest= goes
-  to the server for in-flight ids. Server crash or unresponsive-on-shutdown:
+  to the server for in-flight ids. Server crash:
   status message, affected buffers detach to server-less (diagnostics cleared,
   requests fail =nil, {code="lsp_down"}=), no auto-restart at alpha — =:lsp-
-  restart= re-runs =ensure=. Editor shutdown: =shutdown=/=exit= per server
-  with a bounded wait (the AL2-5 drain precedent, same 5 s ceiling), then
-  kill.
+  restart= re-runs =ensure=.
+
+  A server the editor stops, for whatever reason, is stopped by the protocol: the =shutdown= request, its response, the =exit= notification, then the end of its process. One second covers all of it, at most half of that for the response; a process still there afterwards is killed. Quitting the editor does this for every server at once and waits, so a hung server delays the quit by a second and several hung ones by no more, while servers that answer add only the time they take. A restart or an idle stop does it in the background.
 
   /Rationale:/ Every clause is an existing pattern applied to a new registry —
   the design goal is that LSP adds zero novel lifecycle semantics. Auto-
@@ -362,6 +362,10 @@ runs the L-10 detach. =:lsp-status= lists instances, roots, states, and
 open-document counts — the observability command, first, because every
 debugging session starts there.
 
+An instance outlives its last document by five minutes and is then stopped (L-10). Closing one file on the way to the next should not cost a reindex, which takes a large project minutes; past that, an index nobody consults is only memory, often gigabytes of it. A document that attaches in time cancels the countdown, which is a scheduler sleep that rings the doorbell, like the flush deadline. A dead instance goes the same way, so a file opened after that starts the server again.
+
+A buffer whose server could not start waits for it: =:lsp-restart= from any of the waiting buffers tries again for all of them, and when anything else starts that server first (the next file opened in the project), they attach along with it. This holds for a first start and for a restart alike, so a restart that fails, say on a mistyped command, loses no attachment.
+
 * 5. Document sync detail
 Per-buffer sync state lives beside the store snapshot machinery:
 ={ attached_instance, last_flushed_version, dirty, deadline }=. The
@@ -390,7 +394,7 @@ injections and overlays. Ranges resolve mark→offset at paint time (the
 marks are current by definition); severity groups (=error= →
 =diagnostic.error= etc.) resolve through the style registry exactly as
 =search.match= does (SR-2), with theme entries for underline-styled
-defaults. A publish for an unattached/closed buffer drops silently.
+defaults. A publish for an unattached/closed buffer drops silently, so nothing accumulates for files that are not open, and closing a buffer drops what it held.
 
 Navigation is neutral core policy over the bulk read: =]d= / =[d=
 (package bindings) → =lsp-next-diagnostic= moves the primary cursor to
@@ -589,12 +593,7 @@ queue-behind-initialize ordering. Findings:
 - *The lifecycle machine advances only in =pump()=, on the owning
   thread.* The reader/writer tasks carry bytes, never state — nothing
   to lock, and every transition is single-threaded by construction.
-- *Shutdown does not await the shutdown /response/.* =shutdown= then
-  =exit= are enqueued in order, the outbound channel closes (the
-  writer drains and closes the server's stdin), and one bounded wait
-  watches for EOF; past the deadline the drop path kills. =Drop= is
-  the universal escalation — dropping any instance aborts the tasks
-  and fires the kill switch, so a live server cannot leak.
+- *Shutdown waits for the response, then for the process.* =exit= follows the answer to =shutdown=, or half the allowed time without one; then the outbound channel closes (the writer drains and closes the server's stdin). What is waited for next is the process and not the end of its output, since a helper the server started can hold its stdout open. Requests the server makes meanwhile are declined, because it may be waiting on one before it answers. A server that has not answered =initialize= is sent =exit= alone, as the protocol allows it no request yet. =Drop= is the universal escalation — dropping any instance aborts the tasks and kills the process, so a live server cannot leak.
 - *Crash-mid-request is crate mechanism:* EOF fails every pending
   request with a synthesized =SERVER_DIED= (-32099) error response
   (token-sorted, deterministic) before =Exited= — §11's "resumes
@@ -642,7 +641,8 @@ Findings:
 - *Dead instances stay listed* with inert sync entries (every send
   requires =Ready=), which satisfies no-auto-restart literally: later
   ensures attach inertly to the dead instance until =:lsp-restart=
-  drops it and re-ensures its buffers against a fresh spawn.
+  drops it and re-ensures its buffers against a fresh spawn, or until it
+  has been without a buffer for as long as an idle one is kept (§4).
 - Server-initiated requests are declined with MethodNotFound until a
   handler exists — rust-analyzer falls back to initializationOptions
   when =workspace/configuration= fails, which is exactly the L-7

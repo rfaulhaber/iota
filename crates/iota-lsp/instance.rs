@@ -17,12 +17,14 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use iota_core::textstore::TextStore;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::process::Child;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout_at};
 
 use crate::Error;
 use crate::codec::{self, FrameDecoder};
-use crate::message::{INTERNAL_ERROR, Message, RequestId, ResponseError};
+use crate::message::{INTERNAL_ERROR, METHOD_NOT_FOUND, Message, RequestId, ResponseError};
 use crate::transport::Transport;
 
 /// The doorbell rung after each inbound push, so an otherwise-idle serve
@@ -78,7 +80,9 @@ pub enum Event {
 /// How [`ServerInstance::shutdown`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownOutcome {
+    /// The server left by itself, or had already gone.
     Clean,
+    /// It outstayed the wait.
     Killed,
 }
 
@@ -149,17 +153,20 @@ impl Outgoing {
 
 pub struct ServerInstance {
     state: Lifecycle,
-    /// `None` once shutdown has begun — dropping the sender is what
-    /// makes the writer task drain and close the server's stdin.
+    /// `None` once `exit` is queued — dropping the sender is what makes
+    /// the writer task drain and close the server's stdin.
     outbound: Option<mpsc::UnboundedSender<Outgoing>>,
     inbound: Receiver<Inbound>,
+    /// Signaled with every push onto `inbound`, for the one reader that
+    /// waits for traffic instead of pumping it: [`Self::shutdown`].
+    arrived: Arc<Notify>,
     pending: HashMap<RequestId, Pending>,
     next_id: i64,
     capabilities: Option<lsp_types::ServerCapabilities>,
     server_info: Option<lsp_types::ServerInfo>,
     reader: JoinHandle<()>,
     writer: JoinHandle<()>,
-    kill: Option<Box<dyn FnOnce() + Send>>,
+    process: Option<Child>,
 }
 
 impl ServerInstance {
@@ -179,19 +186,28 @@ impl ServerInstance {
         let (in_tx, in_rx) = unbounded();
 
         let writer = handle.spawn(write_loop(parts.writer, out_rx));
-        let reader = handle.spawn(read_loop(parts.reader, in_tx, waker));
+        let arrived = Arc::new(Notify::new());
+        let ring: Waker = {
+            let arrived = Arc::clone(&arrived);
+            Arc::new(move || {
+                arrived.notify_one();
+                waker();
+            })
+        };
+        let reader = handle.spawn(read_loop(parts.reader, in_tx, ring));
 
         let mut instance = ServerInstance {
             state: Lifecycle::Starting,
             outbound: Some(out_tx),
             inbound: in_rx,
+            arrived,
             pending: HashMap::new(),
             next_id: 0,
             capabilities: None,
             server_info: None,
             reader,
             writer,
-            kill: Some(parts.kill),
+            process: parts.process,
         };
         let id = instance.mint_id();
         instance.pending.insert(id.clone(), Pending::Initialize);
@@ -402,31 +418,81 @@ impl ServerInstance {
         events
     }
 
-    /// The bounded L-10 teardown: enqueue `shutdown` then `exit`, close
-    /// the outbound channel (the writer drains in order, then closes the
-    /// server's stdin), and wait up to `grace` for the server to hang
-    /// up; past the deadline it is killed. The shutdown *response* is
-    /// not individually awaited — write ordering delivers the pair, and
-    /// EOF is the only signal that matters.
+    /// The bounded L-10 teardown: the `shutdown` request, its response,
+    /// the `exit` notification, then the end of the process. Whatever has
+    /// not happened within `grace` is not waited for, and a process still
+    /// running then is killed. At most half of `grace` goes to the
+    /// response, so a server that never answers is still told to exit and
+    /// has time to.
+    ///
+    /// Only a `Ready` server gets the request: the protocol allows none
+    /// before `initialize` is answered, but does allow `exit`.
     pub async fn shutdown(mut self, grace: Duration) -> ShutdownOutcome {
-        if self.state == Lifecycle::Dead {
+        let exited = match &mut self.process {
+            Some(process) => matches!(process.try_wait(), Ok(Some(_))),
+            None => false,
+        };
+        if exited || self.reader.is_finished() {
             return ShutdownOutcome::Clean;
         }
-        let id = self.mint_id();
-        self.enqueue(Message::Request {
-            id,
-            method: "shutdown".into(),
-            params: Value::Null,
-        });
+        let begun = Instant::now();
+        if self.state == Lifecycle::Ready {
+            let id = self.mint_id();
+            self.enqueue(Message::Request {
+                id: id.clone(),
+                method: "shutdown".into(),
+                params: Value::Null,
+            });
+            let _ = timeout_at(begun + grace / 2, self.response_to(&id)).await;
+        }
         self.enqueue(Message::Notification {
             method: "exit".into(),
             params: Value::Null,
         });
         self.outbound = None;
-        match tokio::time::timeout(grace, &mut self.reader).await {
-            Ok(_) => ShutdownOutcome::Clean,
-            // The drop below fires the kill switch and aborts the tasks.
+        // The process, not the end of its output: a helper it started can
+        // hold the inherited stdout open after the server has gone.
+        let gone = async {
+            match &mut self.process {
+                Some(process) => {
+                    let _ = process.wait().await;
+                }
+                None => {
+                    let _ = (&mut self.reader).await;
+                }
+            }
+        };
+        match timeout_at(begun + grace, gone).await {
+            Ok(()) => ShutdownOutcome::Clean,
+            // The drop below kills the process and aborts the tasks.
             Err(_) => ShutdownOutcome::Killed,
+        }
+    }
+
+    /// Wait for the response to `id`, or for the server to hang up. The
+    /// owner is gone, so everything else that arrives is discarded, except
+    /// that a request is declined: a server may hold its own response back
+    /// until it is answered.
+    async fn response_to(&mut self, id: &RequestId) {
+        loop {
+            while let Ok(inbound) = self.inbound.try_recv() {
+                match inbound {
+                    Inbound::Eof => return,
+                    Inbound::Message(Message::Response { id: answered, .. }) if answered == *id => {
+                        return;
+                    }
+                    Inbound::Message(Message::Request { id, .. }) => self.respond(
+                        id,
+                        Err(ResponseError {
+                            code: METHOD_NOT_FOUND,
+                            message: "the editor is shutting this server down".into(),
+                            data: None,
+                        }),
+                    ),
+                    Inbound::Message(_) => {}
+                }
+            }
+            self.arrived.notified().await;
         }
     }
 
@@ -520,17 +586,17 @@ impl ServerInstance {
     }
 }
 
-/// Dropping an instance hard-stops it: tasks abort and the kill switch
-/// fires (a no-op or an error on a server that already exited). The
-/// graceful path is [`ServerInstance::shutdown`], which consumes the
+/// Dropping an instance hard-stops it: the tasks abort and the process is
+/// killed (an error, ignored, on one that already exited; tokio reaps it).
+/// The graceful path is [`ServerInstance::shutdown`], which consumes the
 /// instance and leans on this drop for its escalation — a live server
 /// can never be leaked by losing its instance.
 impl Drop for ServerInstance {
     fn drop(&mut self) {
         self.reader.abort();
         self.writer.abort();
-        if let Some(kill) = self.kill.take() {
-            kill();
+        if let Some(process) = &mut self.process {
+            let _ = process.start_kill();
         }
     }
 }
@@ -954,6 +1020,142 @@ mod tests {
         let outcome = instance.shutdown(Duration::from_millis(100)).await;
         assert_eq!(outcome, ShutdownOutcome::Killed);
         drop(peer);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exit_waits_for_the_answer_to_shutdown() {
+        let (instance, mut peer) = ready_instance(noop_waker()).await;
+        peer.recv().await.unwrap(); // initialized
+        let handle = tokio::spawn(instance.shutdown(Duration::from_secs(10)));
+        let Some(Message::Request { id, .. }) = peer.recv().await else {
+            panic!("expected the shutdown request");
+        };
+        // A request of the server's own is declined, not left hanging, and
+        // is no answer.
+        peer.send(Message::Request {
+            id: RequestId::Number(41),
+            method: "workspace/configuration".into(),
+            params: Value::Null,
+        })
+        .await
+        .unwrap();
+        let Some(Message::Response { id: declined, .. }) = peer.recv().await else {
+            panic!("expected the server's request to be declined");
+        };
+        assert_eq!(declined, RequestId::Number(41));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.recv())
+                .await
+                .is_err(),
+            "nothing follows an unanswered shutdown"
+        );
+        peer.send(Message::Response {
+            id,
+            result: Ok(Value::Null),
+        })
+        .await
+        .unwrap();
+        let Some(Message::Notification { method, .. }) = peer.recv().await else {
+            panic!("expected the exit notification");
+        };
+        assert_eq!(method, "exit");
+        peer.close();
+        assert_eq!(handle.await.unwrap(), ShutdownOutcome::Clean);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silent_server_is_still_told_to_exit() {
+        let (instance, mut peer) = ready_instance(noop_waker()).await;
+        peer.recv().await.unwrap(); // initialized
+        let handle = tokio::spawn(instance.shutdown(Duration::from_secs(1)));
+        for expected in ["shutdown", "exit"] {
+            let method = match peer.recv().await {
+                Some(Message::Request { method, .. } | Message::Notification { method, .. }) => {
+                    method
+                }
+                other => panic!("expected {expected}, got {other:?}"),
+            };
+            assert_eq!(method, expected);
+        }
+        peer.close();
+        assert_eq!(handle.await.unwrap(), ShutdownOutcome::Clean);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_still_starting_gets_exit_and_no_request() {
+        let (instance, mut peer) = start_instance(noop_waker());
+        peer.recv().await.unwrap(); // initialize
+        let handle = tokio::spawn(instance.shutdown(Duration::from_secs(5)));
+        let Some(Message::Notification { method, .. }) = peer.recv().await else {
+            panic!("expected the exit notification");
+        };
+        assert_eq!(method, "exit");
+        assert!(peer.recv().await.is_none());
+        peer.close();
+        assert_eq!(handle.await.unwrap(), ShutdownOutcome::Clean);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pipe_nobody_reads_does_not_hold_up_the_shutdown() {
+        let (mut instance, peer) = ready_instance(noop_waker()).await;
+        let text = "x".repeat(4 * 1024 * 1024);
+        let store = iota_core::textstore::RopeyStore::from_text(&text);
+        instance
+            .did_open("file:///t/a.rs", "rust", 1, Box::new(store))
+            .unwrap();
+        let begun = std::time::Instant::now();
+        let outcome = instance.shutdown(Duration::from_millis(200)).await;
+        assert_eq!(outcome, ShutdownOutcome::Killed);
+        assert!(begun.elapsed() < Duration::from_secs(2));
+        drop(peer);
+    }
+
+    /// Start a real process: `script` run by `sh`.
+    #[cfg(unix)]
+    fn start_script(script: &str) -> ServerInstance {
+        let dir = camino::Utf8Path::new("/");
+        let args = ["-c".to_owned(), script.to_owned()];
+        let transport = crate::transport::ChildTransport::spawn("sh", &args, dir).unwrap();
+        ServerInstance::start(
+            Box::new(transport),
+            &tokio::runtime::Handle::current(),
+            noop_waker(),
+            json!({}),
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_process_that_ignores_exit_is_killed() {
+        let instance = start_script("exec sleep 60");
+        let pid = instance.process.as_ref().unwrap().id().unwrap();
+        let alive = || {
+            std::process::Command::new("sh")
+                .args(["-c", &format!("kill -0 {pid} 2>/dev/null")])
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(alive());
+        let outcome = instance.shutdown(Duration::from_millis(100)).await;
+        assert_eq!(outcome, ShutdownOutcome::Killed);
+        for _ in 0..400 {
+            if !alive() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("process {pid} outlived its shutdown");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_helper_holding_stdout_does_not_hold_up_the_shutdown() {
+        let instance = start_script("sleep 5 & cat >/dev/null");
+        let begun = std::time::Instant::now();
+        let outcome = instance.shutdown(Duration::from_secs(4)).await;
+        assert_eq!(outcome, ShutdownOutcome::Clean);
+        assert!(begun.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test(flavor = "multi_thread")]

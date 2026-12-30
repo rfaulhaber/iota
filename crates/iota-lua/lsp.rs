@@ -43,8 +43,10 @@ use iota_core::io::FileIdentity;
 use iota_core::textstore::TextStore;
 use iota_core::view::ViewId;
 use iota_lsp::ResponseError;
-use iota_lsp::instance::{Event, Lifecycle, RequestToken, SERVER_DIED, ServerInstance};
-use iota_lsp::message::RequestId;
+use iota_lsp::instance::{
+    Event, Lifecycle, RequestToken, SERVER_DIED, ServerInstance, ShutdownOutcome,
+};
+use iota_lsp::message::{METHOD_NOT_FOUND, RequestId};
 use iota_lsp::transport::{ChildTransport, Transport};
 use iota_lsp::uri::{file_uri, uri_to_path};
 use mlua::{IntoLuaMulti, Lua, LuaSerdeExt};
@@ -62,6 +64,16 @@ use crate::syntax;
 /// (servers debounce analysis internally, so finer granularity buys
 /// nothing).
 pub const LSP_SYNC_DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// How long a stopping server gets to answer `shutdown` and leave before it
+/// is killed (L-10). Quitting waits for this, so it bounds what a hung server
+/// adds to it; servers wind down in parallel, so several cost no more than one.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+
+/// How long a server outlives its last document. Closing one file on the way
+/// to the next must not cost a reindex, which takes a large project minutes;
+/// past that, an index nobody consults is only memory, often gigabytes of it.
+const IDLE_STOP: Duration = Duration::from_secs(5 * 60);
 
 /// The doorbell rung by the flush timer (the `syntax_jobs` waker shape).
 type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -89,6 +101,9 @@ struct Instance {
     root: Utf8PathBuf,
     server: ServerInstance,
     buffers: Vec<BufferId>,
+    /// When to stop it for having no buffers ([`IDLE_STOP`]); `None` while
+    /// it has any.
+    stop_at: Option<Instant>,
 }
 
 /// Per-buffer sync ledger (L-4/§5). `opened` stays false until the
@@ -322,9 +337,17 @@ struct LspState {
     waker: Mutex<Waker>,
     factory: TransportFactory,
     debounce: Duration,
+    idle_stop: Duration,
     registry: Vec<ServerSpec>,
     instances: HashMap<u64, Instance>,
     next_instance: u64,
+    /// Servers on their way out ([`retire`]), so that quitting can wait for
+    /// them.
+    retiring: Vec<tokio::task::JoinHandle<()>>,
+    /// The buffers left without a server because theirs could not start, by
+    /// the `(name, root)` it was meant to run as: whom `:lsp-restart` tries
+    /// again for, and who else attaches once that server does start.
+    waiting: HashMap<(String, Utf8PathBuf), Vec<BufferId>>,
     sync: HashMap<BufferId, BufferSync>,
     /// The resolved path each buffer had when [`ensure_buffer`] last ran,
     /// whatever came of it (`None` for a buffer without one). A save under
@@ -366,9 +389,12 @@ pub fn install_with(
         waker: Mutex::new(waker),
         factory,
         debounce,
+        idle_stop: IDLE_STOP,
         registry: Vec::new(),
         instances: HashMap::new(),
         next_instance: 0,
+        retiring: Vec::new(),
+        waiting: HashMap::new(),
         sync: HashMap::new(),
         ensured: HashMap::new(),
         next_request: 0,
@@ -393,13 +419,15 @@ pub fn set_waker(lua: &Lua, waker: Arc<dyn Fn() + Send + Sync>) {
 
 // ── The wake path ────────────────────────────────────────────────────
 
-/// Drain inbound server traffic and flush due buffers. Called by the
+/// Drain inbound server traffic, flush due buffers, and stop servers that
+/// have been without a document for long enough. Called by the
 /// server on each doorbell wake; never blocks. Returns the buffers whose
 /// diagnostics changed — the server renders their windows (the
 /// `syntax_jobs::install_ready` shape).
 pub fn drain(lua: &Lua) -> Vec<BufferId> {
     pump_instances(lua);
     flush_due(lua);
+    stop_idle(lua);
     diagnostics::take_repaint(lua)
 }
 
@@ -438,14 +466,19 @@ pub fn note_edits(lua: &Lua) {
         }
     }
     if armed {
-        let waker = state.waker.lock().clone();
-        let debounce = state.debounce;
-        state.scheduler.spawn(move |_cancel| async move {
-            tokio::time::sleep(debounce).await;
-            waker();
-            Ok(())
-        });
+        ring_after(state, state.debounce);
     }
+}
+
+/// Ring the doorbell once `delay` has passed, so [`drain`] sees a deadline
+/// come due on an otherwise idle loop.
+fn ring_after(state: &LspState, delay: Duration) {
+    let waker = state.waker.lock().clone();
+    state.scheduler.spawn(move |_cancel| async move {
+        tokio::time::sleep(delay).await;
+        waker();
+        Ok(())
+    });
 }
 
 /// The request barrier (L-4): flush this buffer now if its text has
@@ -542,7 +575,7 @@ fn pump_instances(lua: &Lua) {
                     instance.server.respond(
                         id,
                         Err(iota_lsp::ResponseError {
-                            code: -32601,
+                            code: METHOD_NOT_FOUND,
                             message: format!("iota does not handle {method}"),
                             data: None,
                         }),
@@ -663,12 +696,28 @@ fn flush_due(lua: &Lua) {
         flush_entry(&editor, instance, *id, entry);
     }
     for id in vanished {
-        detach_entry(state, &editor, id);
-        state.ensured.remove(&id);
-        // The buffer is gone, and its marks with it: forget the record
-        // rather than clearing it (nothing shows it, nothing repaints).
-        diagnostics::remove(lua, id);
+        forget_buffer(lua, state, &editor, id);
     }
+}
+
+/// Drop everything held for a buffer that is closing or gone.
+fn forget_buffer(lua: &Lua, state: &mut LspState, editor: &Editor, id: BufferId) {
+    detach_entry(state, editor, id);
+    state.ensured.remove(&id);
+    state.waiting.retain(|_, buffers| {
+        buffers.retain(|b| *b != id);
+        !buffers.is_empty()
+    });
+    state
+        .completion_batches
+        .retain(|_, batch| batch.buffer != id);
+    let batches = &state.completion_batches;
+    state
+        .batch_order
+        .retain(|token| batches.contains_key(token));
+    // Its marks go with the buffer, so the record is forgotten rather than
+    // cleared: nothing shows it, nothing repaints.
+    diagnostics::remove(lua, id);
 }
 
 /// Flush one buffer if its text moved past the last flush. LSP version
@@ -712,7 +761,8 @@ fn send_did_open(editor: &Editor, instance: &mut Instance, id: BufferId, entry: 
 }
 
 /// Remove a buffer's attachment: final flush (didClose must be ordered
-/// after the last change), then `didClose`, then forget the ledger row.
+/// after the last change), then `didClose`, then forget the ledger row. The
+/// last one to go starts the server's [`IDLE_STOP`] countdown.
 fn detach_entry(state: &mut LspState, editor: &Editor, id: BufferId) {
     let Some(mut entry) = state.sync.remove(&id) else {
         return;
@@ -728,6 +778,84 @@ fn detach_entry(state: &mut LspState, editor: &Editor, id: BufferId) {
             json!({ "textDocument": { "uri": entry.uri } }),
         );
         log::debug!("lsp: didClose {}", entry.uri);
+    }
+    if instance.buffers.is_empty() {
+        instance.stop_at = Some(Instant::now() + state.idle_stop);
+        ring_after(state, state.idle_stop);
+    }
+}
+
+// ── Stopping servers (L-10) ──────────────────────────────────────────
+
+/// Wind an instance down off this thread: `shutdown`, `exit`, and the kill
+/// if it is still there after [`SHUTDOWN_GRACE`]. The caller has already
+/// dealt with its buffers and its in-flight requests.
+fn retire(state: &mut LspState, instance: Instance) {
+    let Instance {
+        name, root, server, ..
+    } = instance;
+    state.retiring.retain(|task| !task.is_finished());
+    state.retiring.push(state.handle.spawn(async move {
+        match server.shutdown(SHUTDOWN_GRACE).await {
+            ShutdownOutcome::Clean => log::info!("lsp: {name} ({root}) stopped"),
+            ShutdownOutcome::Killed => {
+                log::warn!("lsp: {name} ({root}) did not exit when asked; killed");
+            }
+        }
+    }));
+}
+
+/// Stop the servers whose [`IDLE_STOP`] countdown ran out. A crashed one goes
+/// the same way, so the next file to open starts it afresh.
+fn stop_idle(lua: &Lua) {
+    let Some(mut state) = lua.app_data_mut::<LspState>() else {
+        return;
+    };
+    let state = &mut *state;
+    let now = Instant::now();
+    let idle: Vec<u64> = state
+        .instances
+        .iter()
+        .filter(|(_, instance)| instance.stop_at.is_some_and(|at| at <= now))
+        .map(|(&iid, _)| iid)
+        .collect();
+    for iid in idle {
+        fail_pending_for(state, iid, "language server stopped");
+        if let Some(instance) = state.instances.remove(&iid) {
+            retire(state, instance);
+        }
+    }
+}
+
+/// Stop every server and wait for them to go, at most a little over
+/// [`SHUTDOWN_GRACE`]. The serve loop calls this on its way out; the wait is
+/// what lets servers finish writing their caches, since the runtime carrying
+/// the shutdowns dies with the loop.
+pub fn shutdown_all(lua: &Lua) {
+    /// What the tasks may need past their own deadline to notice it.
+    const SLACK: Duration = Duration::from_millis(250);
+
+    let Some(mut state) = lua.app_data_mut::<LspState>() else {
+        return;
+    };
+    let state = &mut *state;
+    state.sync.clear();
+    for (_, instance) in std::mem::take(&mut state.instances) {
+        retire(state, instance);
+    }
+    let retiring = std::mem::take(&mut state.retiring);
+    if retiring.is_empty() {
+        return;
+    }
+    let (gone, all_gone) = crossbeam_channel::bounded::<()>(1);
+    state.handle.spawn(async move {
+        for task in retiring {
+            let _ = task.await;
+        }
+        let _ = gone.send(());
+    });
+    if all_gone.recv_timeout(SHUTDOWN_GRACE + SLACK).is_err() {
+        log::warn!("lsp: quitting before every language server has stopped");
     }
 }
 
@@ -748,7 +876,38 @@ pub(crate) enum EnsureOutcome {
 /// re-ensuring an unchanged attachment is a no-op; a changed language,
 /// path, or root closes the old attachment first. A buffer with no
 /// language/path/matching spec detaches.
+///
+/// When the server could not start before and now runs, the buffers that were
+/// waiting for it attach along with this one.
 pub(crate) fn ensure_buffer(lua: &Lua, id: BufferId) -> EnsureOutcome {
+    let outcome = attach_buffer(lua, id);
+    if matches!(outcome, EnsureOutcome::Attached(_)) {
+        for other in take_waiting_with(lua, id) {
+            attach_buffer(lua, other);
+        }
+    }
+    outcome
+}
+
+/// The buffers waiting for the server `id` is attached to, taken off the
+/// waiting list.
+fn take_waiting_with(lua: &Lua, id: BufferId) -> Vec<BufferId> {
+    let Some(mut state) = lua.app_data_mut::<LspState>() else {
+        return Vec::new();
+    };
+    let state = &mut *state;
+    if state.waiting.is_empty() {
+        return Vec::new();
+    }
+    state
+        .sync
+        .get(&id)
+        .and_then(|entry| state.instances.get(&entry.instance))
+        .and_then(|i| state.waiting.remove(&(i.name.clone(), i.root.clone())))
+        .unwrap_or_default()
+}
+
+fn attach_buffer(lua: &Lua, id: BufferId) -> EnsureOutcome {
     let language = syntax::language_of(lua, id);
     let (path, workspace_root) = {
         let Some(editor) = lua.app_data_ref::<Editor>() else {
@@ -840,6 +999,10 @@ pub(crate) fn ensure_buffer(lua: &Lua, id: BufferId) -> EnsureOutcome {
                 match (state.factory)(&cmd, &args, &root) {
                     Ok(transport) => transport,
                     Err(err) => {
+                        let waiting = state.waiting.entry((spec_name, root)).or_default();
+                        if !waiting.contains(&id) {
+                            waiting.push(id);
+                        }
                         return EnsureOutcome::Failed {
                             code: "spawn_failed",
                             message: format!("{cmd}: {err}"),
@@ -864,6 +1027,7 @@ pub(crate) fn ensure_buffer(lua: &Lua, id: BufferId) -> EnsureOutcome {
                     root,
                     server,
                     buffers: Vec::new(),
+                    stop_at: None,
                 },
             );
             iid
@@ -887,6 +1051,7 @@ pub(crate) fn ensure_buffer(lua: &Lua, id: BufferId) -> EnsureOutcome {
         if !instance.buffers.contains(&id) {
             instance.buffers.push(id);
         }
+        instance.stop_at = None;
         if instance.server.state() == Lifecycle::Ready
             && let Some(editor) = lua.app_data_ref::<Editor>()
             && let Some(entry) = state.sync.get_mut(&id)
@@ -941,24 +1106,49 @@ fn announce_save(lua: &Lua, id: BufferId) {
     log::debug!("lsp: didSave {}", entry.uri);
 }
 
-/// Drop this buffer's instance (killing a live server) and re-ensure
-/// every buffer that was attached to it — the `:lsp-restart` verb
-/// (L-10's manual recovery; there is no automatic one).
-pub(crate) fn restart_for(lua: &Lua, id: BufferId) -> Option<String> {
+/// Stop this buffer's server and ensure every buffer that was attached to
+/// it again — the `:lsp-restart` verb (L-10's manual recovery; there is no
+/// automatic one). Also the retry for a server that could not start, from any
+/// of the buffers waiting for it. Returns the server's name, or the
+/// `(code, message)` of what went wrong.
+///
+/// The old server winds down in the background, alongside the new one.
+pub(crate) fn restart_for(lua: &Lua, id: BufferId) -> Result<String, (&'static str, String)> {
+    let no_server = || {
+        (
+            "no_server",
+            "no language server attached to this buffer".to_owned(),
+        )
+    };
     let (orphans, waker) = {
-        let mut state = lua.app_data_mut::<LspState>()?;
-        let iid = state.sync.get(&id)?.instance;
-        let instance = state.instances.remove(&iid)?;
-        for buffer in &instance.buffers {
-            state.sync.remove(buffer);
-        }
-        // The dropped instance's reader dies with it, so no SERVER_DIED
-        // synthesis will arrive for its in-flight requests — fail them
-        // here or their parked commands hang until C-g.
-        fail_pending_for(&mut state, iid, "language server restarted");
-        log::info!("lsp: restarting {} ({})", instance.name, instance.root);
-        (instance.buffers, state.waker.lock().clone())
-        // `instance` drops here: tasks abort, the kill switch fires.
+        let mut state = lua.app_data_mut::<LspState>().ok_or_else(no_server)?;
+        let state = &mut *state;
+        let attached = state.sync.get(&id).map(|entry| entry.instance);
+        let orphans = match attached.and_then(|iid| Some((iid, state.instances.remove(&iid)?))) {
+            Some((iid, mut instance)) => {
+                let buffers = std::mem::take(&mut instance.buffers);
+                for buffer in &buffers {
+                    state.sync.remove(buffer);
+                }
+                // Nothing pumps a retiring server, so no SERVER_DIED
+                // synthesis will arrive for its in-flight requests — fail
+                // them here or their parked commands hang until C-g.
+                fail_pending_for(state, iid, "language server restarted");
+                log::info!("lsp: restarting {} ({})", instance.name, instance.root);
+                retire(state, instance);
+                buffers
+            }
+            None => {
+                let key = state
+                    .waiting
+                    .iter()
+                    .find(|(_, buffers)| buffers.contains(&id))
+                    .map(|(key, _)| key.clone())
+                    .ok_or_else(no_server)?;
+                state.waiting.remove(&key).unwrap_or_default()
+            }
+        };
+        (orphans, state.waker.lock().clone())
     };
     // Squiggles clear now rather than lingering until the fresh server's
     // first publish; the waker ring repaints the cleared windows.
@@ -972,12 +1162,18 @@ pub(crate) fn restart_for(lua: &Lua, id: BufferId) -> Option<String> {
         waker();
     }
     let mut name = None;
+    let mut failure = None;
     for buffer in orphans {
-        if let EnsureOutcome::Attached(attached) = ensure_buffer(lua, buffer) {
-            name = Some(attached);
+        match ensure_buffer(lua, buffer) {
+            EnsureOutcome::Attached(attached) => name = Some(attached),
+            EnsureOutcome::Failed { code, message } => failure = Some((code, message)),
+            EnsureOutcome::Detached => {}
         }
     }
-    name
+    match failure {
+        Some(failure) => Err(failure),
+        None => name.ok_or_else(no_server),
+    }
 }
 
 // ── Requests (L-3, slice LS-4) ───────────────────────────────────────
@@ -2600,9 +2796,8 @@ fn completion_finish(
     table.into_lua_multi(lua)
 }
 
-/// A buffer is being closed from Lua: if the ledger holds it, detach —
-/// `didClose`, diagnostics drop, instance bookkeeping — before the
-/// editor entry disappears.
+/// A buffer is being closed from Lua: detach it and drop what is held for
+/// it before the editor entry disappears, which `didClose` still reads.
 pub(crate) fn buffer_closed(lua: &Lua, id: BufferId) {
     let Some(mut state) = lua.app_data_mut::<LspState>() else {
         return;
@@ -2610,11 +2805,7 @@ pub(crate) fn buffer_closed(lua: &Lua, id: BufferId) {
     let Some(editor) = lua.app_data_ref::<Editor>() else {
         return;
     };
-    let state = &mut *state;
-    state.ensured.remove(&id);
-    if state.sync.contains_key(&id) {
-        detach_entry(state, &editor, id);
-    }
+    forget_buffer(lua, &mut state, &editor, id);
 }
 
 /// Bare `TextEdit[]` (a formatting response, or one file's slot in a
@@ -3324,12 +3515,8 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, buffer: mlua::AnyUserData| {
             let id = buffer.borrow::<BufferHandle>()?.id();
             match restart_for(lua, id) {
-                Some(name) => name.into_lua_multi(lua),
-                None => lsp_failure(
-                    lua,
-                    "no_server",
-                    "no language server attached to this buffer".to_owned(),
-                ),
+                Ok(name) => name.into_lua_multi(lua),
+                Err((code, message)) => lsp_failure(lua, code, message),
             }
         })?,
     )?;
@@ -4043,7 +4230,7 @@ mod tests {
         // L-10: recovery is manual. Restart re-runs ensure for the
         // instance's buffers against a fresh spawn.
         let spawns = restart_spawns(&runtime);
-        let name = restart_for(runtime.lua(), id);
+        let name = restart_for(runtime.lua(), id).ok();
         assert_eq!(name.as_deref(), Some("rust-analyzer"));
         let mut spawn = spawns.try_recv().expect("restart spawns anew");
         answer_initialize(&mut spawn.peer).await;
@@ -4056,6 +4243,274 @@ mod tests {
             panic!("expected didOpen");
         };
         assert_eq!(method, "textDocument/didOpen");
+    }
+
+    /// What the peer has been sent and is not a response, by method, until
+    /// it hears nothing for a moment.
+    async fn methods_sent(peer: &mut ScriptedPeer) -> Vec<String> {
+        let mut methods = Vec::new();
+        while let Ok(Some(message)) =
+            tokio::time::timeout(Duration::from_millis(100), peer.recv()).await
+        {
+            if let Message::Request { method, .. } | Message::Notification { method, .. } = message
+            {
+                methods.push(method);
+            }
+        }
+        methods
+    }
+
+    /// Play a server that shuts down as the protocol says: answer
+    /// `shutdown`, hang up on `exit`. Returns every method it was sent.
+    async fn play_shutdown(mut peer: ScriptedPeer) -> Vec<String> {
+        let mut methods = Vec::new();
+        while let Some(message) = peer.recv().await {
+            match message {
+                Message::Request { id, method, .. } => {
+                    methods.push(method);
+                    let result = Ok(Value::Null);
+                    peer.send(Message::Response { id, result }).await.unwrap();
+                }
+                Message::Notification { method, .. } => {
+                    let last = method == "exit";
+                    methods.push(method);
+                    if last {
+                        break;
+                    }
+                }
+                Message::Response { .. } => {}
+            }
+        }
+        methods
+    }
+
+    fn instance_count(runtime: &LuaRuntime) -> usize {
+        let state = runtime.lua().app_data_ref::<LspState>().unwrap();
+        state.instances.len()
+    }
+
+    fn set_idle_stop(runtime: &LuaRuntime, after: Duration) {
+        let mut state = runtime.lua().app_data_mut::<LspState>().unwrap();
+        state.idle_stop = after;
+    }
+
+    /// Make every further spawn fail with `message`.
+    fn fail_spawns(runtime: &LuaRuntime, message: &'static str) {
+        let mut state = runtime.lua().app_data_mut::<LspState>().unwrap();
+        state.factory = Box::new(move |_, _, _| Err(std::io::Error::other(message)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quitting_shuts_the_server_down_by_the_protocol() {
+        let (runtime, _d, _dir, _root, _id, peer) = ready_project(Duration::from_secs(60)).await;
+        let server = tokio::spawn(play_shutdown(peer));
+        let begun = Instant::now();
+        shutdown_all(runtime.lua());
+        assert!(begun.elapsed() < SHUTDOWN_GRACE / 2, "an answer is enough");
+        assert_eq!(server.await.unwrap(), ["shutdown", "exit"]);
+        assert_eq!(instance_count(&runtime), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quitting_waits_for_silent_servers_together_and_not_for_long() {
+        let (runtime, _d, spawns) = setup(Duration::from_secs(60));
+        register_rust_analyzer(&runtime);
+        let projects: Vec<_> = (0..3).map(|_| project_dir()).collect();
+        let mut peers = Vec::new();
+        for (i, (_dir, root)) in projects.iter().enumerate() {
+            open_rust_buffer(&runtime, &root.join("src/main.rs"), &format!("b{i}"));
+            let mut peer = spawns.try_recv().unwrap().peer;
+            answer_initialize(&mut peer).await;
+            peers.push(peer);
+        }
+        let begun = Instant::now();
+        shutdown_all(runtime.lua());
+        assert!(begun.elapsed() < SHUTDOWN_GRACE * 2);
+        drop(peers);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restart_shuts_the_old_server_down_without_waiting_for_it() {
+        let (runtime, _d, _dir, _root, id, mut old) = ready_project(Duration::from_secs(60)).await;
+        let spawns = restart_spawns(&runtime);
+        let begun = Instant::now();
+        restart_for(runtime.lua(), id).unwrap();
+        assert!(begun.elapsed() < SHUTDOWN_GRACE / 4);
+        spawns
+            .try_recv()
+            .expect("the new server is already starting");
+        let Message::Request { method, .. } = recv_msg(&mut old).await else {
+            panic!("expected the shutdown request");
+        };
+        assert_eq!(method, "shutdown");
+        let Message::Notification { method, .. } = recv_msg(&mut old).await else {
+            panic!("expected the exit notification");
+        };
+        assert_eq!(method, "exit");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quitting_waits_for_a_server_a_restart_is_still_stopping() {
+        let (runtime, _d, _dir, _root, id, silent) = ready_project(Duration::from_secs(60)).await;
+        fail_spawns(&runtime, "no such binary");
+        assert!(restart_for(runtime.lua(), id).is_err());
+        let begun = Instant::now();
+        shutdown_all(runtime.lua());
+        assert!(begun.elapsed() > SHUTDOWN_GRACE / 2);
+        drop(silent);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_stops_once_its_last_document_has_been_closed_a_while() {
+        let (runtime, _d, _dir, root, _id, peer) = ready_project(Duration::from_secs(60)).await;
+        set_idle_stop(&runtime, Duration::from_millis(300));
+        open_rust_buffer(&runtime, &root.join("src/other.rs"), "b2");
+        // The timer rings the doorbell itself: nothing else wakes an idle
+        // editor.
+        let (rang, rings) = unbounded();
+        set_waker(
+            runtime.lua(),
+            Arc::new(move || {
+                let _ = rang.send(());
+            }),
+        );
+        let server = tokio::spawn(play_shutdown(peer));
+        runtime.exec("b1:close()").unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        drain(runtime.lua());
+        assert_eq!(instance_count(&runtime), 1, "one document is still open");
+        assert!(rings.try_recv().is_err());
+
+        runtime.exec("b2:close()").unwrap();
+        drain(runtime.lua());
+        assert_eq!(instance_count(&runtime), 1, "not at once");
+        rings
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the countdown ends in a wake");
+        drain(runtime.lua());
+        assert_eq!(instance_count(&runtime), 0);
+        assert_eq!(
+            server.await.unwrap(),
+            [
+                "textDocument/didOpen",
+                "textDocument/didClose",
+                "textDocument/didClose",
+                "shutdown",
+                "exit"
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_document_opened_in_time_keeps_the_server() {
+        let (runtime, _d, _dir, root, _id, mut peer) = ready_project(Duration::from_secs(60)).await;
+        set_idle_stop(&runtime, Duration::from_millis(50));
+        runtime.exec("b1:close()").unwrap();
+        open_rust_buffer(&runtime, &root.join("src/other.rs"), "b2");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drain(runtime.lua());
+        assert_eq!(only_instance_state(&runtime), Lifecycle::Ready);
+        assert_eq!(
+            methods_sent(&mut peer).await,
+            ["textDocument/didClose", "textDocument/didOpen"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_buffer_leaves_nothing_behind() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let uri = file_uri(&root.join("src/main.rs"));
+        let publish = publish_msg(&uri, 0, one_diag(0, 2, "stays?"));
+        peer.send(publish).await.unwrap();
+        drain_until_repaint(&runtime).await;
+        assert_ne!(diagnostics::epoch(runtime.lua(), id), 0);
+        seed_prefix(&runtime, id);
+        lsp_only_sources(&runtime);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        let result = Ok(json!([{ "label": "seated" }]));
+        peer.send(Message::Response { id: rid, result })
+            .await
+            .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        let batches = || {
+            let state = runtime.lua().app_data_ref::<LspState>().unwrap();
+            (state.completion_batches.len(), state.batch_order.len())
+        };
+        assert_eq!(batches(), (1, 1));
+
+        runtime.exec("b1:close()").unwrap();
+        assert_eq!(diagnostics::epoch(runtime.lua(), id), 0);
+        assert_eq!(batches(), (0, 0));
+        let state = runtime.lua().app_data_ref::<LspState>().unwrap();
+        assert!(state.sync.is_empty() && state.ensured.is_empty());
+    }
+
+    /// Both buffers of a project whose restart just failed.
+    async fn failed_restart() -> (LuaRuntime, Dispatcher, tempfile::TempDir, [BufferId; 2]) {
+        let (runtime, d, dir, root, first, _peer) = ready_project(Duration::from_secs(60)).await;
+        let second = open_rust_buffer(&runtime, &root.join("src/other.rs"), "b2");
+        fail_spawns(&runtime, "no such binary");
+        for id in [first, second, first] {
+            let (code, message) = restart_for(runtime.lua(), id).unwrap_err();
+            assert_eq!(code, "spawn_failed", "{message}");
+        }
+        assert_eq!(instance_count(&runtime), 0);
+        (runtime, d, dir, [first, second])
+    }
+
+    fn attached(runtime: &LuaRuntime) -> std::collections::HashSet<BufferId> {
+        let state = runtime.lua().app_data_ref::<LspState>().unwrap();
+        state.sync.keys().copied().collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_restart_can_be_run_again_for_every_buffer_it_left() {
+        let (runtime, _d, _dir, ids) = failed_restart().await;
+        let spawns = restart_spawns(&runtime);
+        let name = restart_for(runtime.lua(), ids[1]).unwrap();
+        assert_eq!(name, "rust-analyzer");
+        assert_eq!(attached(&runtime), ids.into());
+        spawns.try_recv().unwrap();
+        assert!(spawns.try_recv().is_err(), "one server for both");
+        let state = runtime.lua().app_data_ref::<LspState>().unwrap();
+        assert!(state.waiting.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_opened_after_a_failed_restart_brings_the_others_back() {
+        let (runtime, _d, dir, ids) = failed_restart().await;
+        let spawns = restart_spawns(&runtime);
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        let third = open_rust_buffer(&runtime, &root.join("src/third.rs"), "b3");
+        assert_eq!(attached(&runtime), [ids[0], ids[1], third].into());
+        spawns.try_recv().unwrap();
+        assert!(spawns.try_recv().is_err(), "one server for all");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_buffer_closed_while_it_waits_for_a_server_is_forgotten() {
+        let (runtime, _d, _dir, ids) = failed_restart().await;
+        runtime.exec("b1:close()").unwrap();
+        let _spawns = restart_spawns(&runtime);
+        restart_for(runtime.lua(), ids[1]).unwrap();
+        assert_eq!(attached(&runtime), [ids[1]].into());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restarting_reports_why_the_server_cannot_start() {
+        let (runtime, mut dispatcher, _dir, _root, id, _peer) =
+            ready_project(Duration::from_secs(60)).await;
+        open_view(&runtime, id, "v1");
+        fail_spawns(&runtime, "no such binary");
+        for _ in 0..2 {
+            run_command(&runtime, &mut dispatcher, "lsp-restart");
+            let texts = ui_texts(&runtime);
+            assert!(
+                texts.iter().any(|text| text.contains("no such binary")),
+                "{texts:?}"
+            );
+        }
     }
 
     /// Swap the installed factory for a fresh recording one (the setup

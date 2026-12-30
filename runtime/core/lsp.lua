@@ -944,9 +944,10 @@ iota.command.define("lsp-status", function()
   iota.message("lsp: " .. table.concat(parts, "; "))
 end, { desc = "List running language servers" })
 
--- Manual recovery (L-10: no auto-restart): drop the current buffer's
--- instance — killing it if it still lives — and re-ensure every buffer
--- that was attached to it.
+-- Manual recovery (L-10: no auto-restart): stop the current buffer's
+-- server and re-ensure every buffer that was attached to it. When the server
+-- cannot start, those buffers wait for it, and running this again from any of
+-- them tries again.
 iota.command.define("lsp-restart", function(ctx)
   if iota.lsp.__restart == nil then
     iota.message("lsp: unavailable")
