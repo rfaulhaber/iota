@@ -96,9 +96,13 @@ Session files are keyed by workspace root, one per root
 (=docs/workspaces_sessions.org= WS-8, §8). Two servers running on the
 same root — two terminals, each with its own in-process server — both
 write that one file, and the last writer's layout is what the next
-start restores. Nothing else is lost: journals are per process, so
-neither server overwrites the other's, and each sees the other's live
-journals as foreign and offers them at its start (answer =n=). A lock
+start restores. Journals are per process, so neither server overwrites
+the other's, but each sees the other's live journals as foreign and
+offers them at its start. Answer =n=: a =y= takes the journal over and
+removes the file. Its owner notices at its next look, at most 30
+seconds later, or before it quits, and writes it again; if it crashes
+in between, its unsaved text survives only in the server that
+recovered it. A lock
 file or a pid check is the vim answer, and a later slice if it bites; a
 second client attached to one daemon shares a server and has no such
 race.
@@ -130,6 +134,10 @@ Coloring no longer waits for a slow parse, but a command that edits by structure
 * TODO Closing the terminal window ends iota without restoring it
 
 SIGHUP keeps its default action in the TUI (=crates/iota-tui/signal.rs=): the terminal it announces is gone, and the input library reads such a terminal in a loop. The terminal that closed needs no restoring; unsaved text is kept by the crash-recovery journal as after any crash.
+
+* TODO Quitting does not ask about an unmodified buffer whose file is gone
+
+When another program deletes an open file and the buffer has no unsaved changes, the buffer holds the last copy of the text. Quitting asks about unsaved changes only, so that copy goes without a question. The external-change notice says the file was removed when it happens; saving the buffer writes it back.
 
 * TODO On Windows, a directory deleted and made again is no longer watched
 
