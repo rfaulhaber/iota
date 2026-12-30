@@ -267,11 +267,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "__stage_list",
         lua.create_function(|lua, path: String| stage_list(lua, Utf8PathBuf::from(path)))?,
     )?;
-    // `iota.io.resolve(path)`: the absolute, lexically normalized form of a
-    // path — what "is this file already open" compares (item 79). Purely
-    // lexical: no filesystem access, symlinks untouched, so it never parks and
-    // never turns a missing file into an error; a relative path joins the
-    // server's working directory exactly as a read would resolve it.
+    // `iota.io.resolve(path)`: the absolute, normalized form of a path — what
+    // "is this file already open" compares (item 79). It never parks and never
+    // turns a missing file into an error; a relative path joins the server's
+    // working directory exactly as a read would resolve it. Symlinks stay as
+    // spelled, except one a `..` follows (`resolve_path`).
     io.set(
         "resolve",
         lua.create_function(|_lua, path: String| Ok(resolve_path(&path).into_string()))?,
@@ -452,9 +452,12 @@ pub(crate) fn stage_save(lua: &Lua, request: SaveRequest) -> mlua::Result<Option
     Ok(Some(token))
 }
 
-/// The absolute, lexically normalized form of `path`: joined to the working
-/// directory when relative, `.` dropped, `..` folded into its parent (a `..`
-/// at the root stays at the root). No filesystem access.
+/// The absolute, normalized form of `path`: joined to the working directory
+/// when relative, `.` dropped, `..` folded into its parent (a `..` at the root
+/// stays at the root). The one thing looked up is whether the component before
+/// a `..` is a symlink, since the kernel takes the parent of the directory it
+/// points to: folding it as text would name another file. A path with no `..`
+/// touches no filesystem.
 pub(crate) fn resolve_path(path: &str) -> Utf8PathBuf {
     let given = Utf8PathBuf::from(path);
     let absolute = if given.is_absolute() {
@@ -471,6 +474,9 @@ pub(crate) fn resolve_path(path: &str) -> Utf8PathBuf {
         match component {
             camino::Utf8Component::CurDir => {}
             camino::Utf8Component::ParentDir => {
+                if let Some(target) = followed_link(&out) {
+                    out = target;
+                }
                 out.pop();
             }
             other => out.push(other.as_str()),
@@ -479,7 +485,39 @@ pub(crate) fn resolve_path(path: &str) -> Utf8PathBuf {
     out
 }
 
-/// The filesystem's spelling of `path`: lexically resolved, then every
+/// The directory the symlink at `path` leads to; `None` for anything else, a
+/// link that leads nowhere included.
+#[cfg(unix)]
+fn followed_link(path: &Utf8Path) -> Option<Utf8PathBuf> {
+    let link = fs_err::symlink_metadata(path.as_std_path()).ok()?;
+    if !link.file_type().is_symlink() {
+        return None;
+    }
+    let target = fs_err::canonicalize(path.as_std_path()).ok()?;
+    Utf8PathBuf::from_path_buf(target).ok()
+}
+
+/// Win32 folds `..` as text before it opens anything.
+#[cfg(not(unix))]
+fn followed_link(_path: &Utf8Path) -> Option<Utf8PathBuf> {
+    None
+}
+
+/// Whether two resolved paths are one directory entry: the same name in the
+/// same directory, whichever symlinks lead there. The entry itself is not
+/// followed and need not exist.
+pub(crate) fn same_entry(a: &Utf8Path, b: &Utf8Path) -> bool {
+    if a.file_name().is_none() || a.file_name() != b.file_name() {
+        return false;
+    }
+    let directory = |path: &Utf8Path| fs_err::canonicalize(path.parent()?.as_std_path()).ok();
+    match (directory(a), directory(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// The filesystem's spelling of `path`: resolved, then every
 /// symlink followed. `None` when the path does not exist or is not UTF-8.
 /// Windows reports a `\\?\` verbatim path, which Win32 never normalizes and
 /// nothing else in the tree spells, so the prefix comes off (the `iota-lsp`
@@ -1207,6 +1245,50 @@ mod tests {
         let via_real = canonical_path(real.to_str().unwrap()).unwrap();
         assert_eq!(via_alias, via_real);
         assert!(via_real.ends_with("/real"), "{via_real}");
+    }
+
+    #[test]
+    fn a_path_is_resolved_whether_or_not_it_exists() {
+        assert_eq!(resolve_path("/no/such/./dir/../x.txt"), "/no/such/x.txt");
+        assert_eq!(resolve_path("/../x.txt"), "/x.txt");
+        assert!(resolve_path("x.txt").is_absolute());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_step_out_of_a_symlinked_directory_leaves_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(fs_err::canonicalize(dir.path()).unwrap()).unwrap();
+        fs_err::create_dir_all(root.join("elsewhere/dir")).unwrap();
+        fs_err::os::unix::fs::symlink("elsewhere/dir", root.join("link")).unwrap();
+        let resolve = |path: &str| resolve_path(root.join(path).as_str());
+
+        assert_eq!(resolve("link/../x.txt"), root.join("elsewhere/x.txt"));
+        assert_eq!(resolve("link/../../x.txt"), root.join("x.txt"));
+        assert_eq!(
+            resolve("elsewhere/dir/../x.txt"),
+            root.join("elsewhere/x.txt")
+        );
+        // The name a file was opened under is kept where it is not misleading.
+        assert_eq!(resolve("link/x.txt"), root.join("link/x.txt"));
+        assert_eq!(resolve("link/.//x.txt"), root.join("link/x.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_entry_has_many_spellings_and_a_symlinked_file_is_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(fs_err::canonicalize(dir.path()).unwrap()).unwrap();
+        fs_err::create_dir(root.join("real")).unwrap();
+        fs_err::write(root.join("real/x.txt"), "x").unwrap();
+        fs_err::os::unix::fs::symlink("real", root.join("alias")).unwrap();
+        fs_err::os::unix::fs::symlink("x.txt", root.join("real/ln.txt")).unwrap();
+        let same = |a: &str, b: &str| same_entry(&root.join(a), &root.join(b));
+
+        assert!(same("alias/x.txt", "real/x.txt"));
+        assert!(same("alias/new.txt", "real/new.txt"), "not there yet");
+        assert!(!same("real/ln.txt", "real/x.txt"));
+        assert!(!same("gone/x.txt", "real/x.txt"));
     }
 
     #[test]

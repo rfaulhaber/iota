@@ -883,6 +883,11 @@ bg =#3e4452= through the full pipeline and clearing on
   =iota.mode.enter=): =buffer-open= never fires for =iota.create_buffer=,
   so the detection diff cannot see the results buffer. The =search-results=
   mode's =<cr>=/=q= ride the mode-keymap slot between state map and base.
+- *Results that become a file* (2026-12-30): saving the results buffer to
+  a path makes it an ordinary file buffer. Its modes are detected again, so
+  it leaves =search-results=; leaving the mode ends the session, a walk
+  still running stops, and the next search opens a window of its own. A
+  file opened from an empty results window is likewise never loaded into it.
 - *Cursor pinned to the first result* after the first append — found in
   smoke: the first insert lands /at/ the origin-position cursor, whose right
   gravity would otherwise carry it (and the follow-caret viewport) to the

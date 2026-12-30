@@ -21,7 +21,7 @@ use iota_core::buffer::{Buffer, BufferId};
 use iota_core::cursor::{CursorKind, CursorSnapshot, ResolvedCursor};
 use iota_core::edit::EditOp;
 use iota_core::editor::{DEFAULT_COALESCE_IDLE, Editor};
-use iota_core::io::Expected;
+use iota_core::io::{Expected, FileIdentity};
 use iota_core::unit::TextUnit;
 use iota_core::view::{Overlay, View, ViewId};
 use mlua::{IntoLuaMulti, MultiValue, Table, UserData, Value};
@@ -595,20 +595,21 @@ impl UserData for ViewHandle {
         // that names another: see `prepare_save`. Returns the token, or
         // `nil, { code, message }` on refusal.
         //
-        // `opts.force` skips the changed-on-disk and read-only checks
-        // (docs/async-loop.org §8.5); otherwise the write expects the file the
-        // buffer recorded, or none where it recorded none (F1-1).
+        // `opts` relaxes the changed-on-disk and read-only checks
+        // (docs/async-loop.org §8.5, `parse_consent`); without it the write
+        // expects the file the buffer recorded, or none where it recorded none
+        // (F1-1).
         methods.add_method(
             "stage_save",
             |lua, this, (path, opts): (Option<String>, Option<Table>)| {
-                let force = parse_force(opts.as_ref())?;
+                let consent = parse_consent(opts.as_ref())?;
                 let prepared = Self::with_editor(lua, |editor| {
                     let id = editor
                         .view(this.id)
                         .map(|v| v.buffer_id())
                         .ok_or_else(view_closed)?;
                     let buffer = editor.buffer(id).ok_or_else(view_closed)?;
-                    Ok(prepare_save(id, buffer, path.as_deref(), force))
+                    Ok(prepare_save(id, buffer, path.as_deref(), consent))
                 })?;
                 stage_prepared(lua, prepared)
             },
@@ -667,13 +668,15 @@ impl UserData for ViewHandle {
                         });
                     }
                     buffer.apply(&ops)?;
+                    buffer.record_load(file_encoding, lossy);
                     view.normalize(buffer);
                     Ok(())
                 });
                 if let Err(err) = replaced {
                     return Ok(Err(("io_apply", format!("open failed: {err}"))));
                 }
-                // Metadata (not undoable): the file becomes the save target, and
+                // The rest is about the file, not the text, so no undo touches
+                // it: the file becomes the save target, and
                 // a freshly loaded buffer is unmodified. A missing file loaded
                 // empty still adopts its path so the first save creates it (G5-2).
                 if let Some(buffer) = editor.buffer_mut(buffer_id) {
@@ -690,8 +693,6 @@ impl UserData for ViewHandle {
                     }
                     buffer.set_file_path(Some(path.clone()));
                     buffer.set_disk_identity(identity);
-                    buffer.set_encoding(file_encoding);
-                    buffer.set_lossy_load(lossy);
                     buffer.set_modified(false);
                 }
                 let status = if new_file {
@@ -709,21 +710,50 @@ impl UserData for ViewHandle {
     }
 }
 
-/// `opts.force` of a `stage_save`: skip the disk checks (F1-5).
-pub(crate) fn parse_force(opts: Option<&Table>) -> mlua::Result<bool> {
-    Ok(opts
-        .map(|opts| opts.get::<Option<bool>>("force"))
-        .transpose()?
-        .flatten()
-        .unwrap_or(false))
+/// What the user has agreed a save may replace, beyond the file the buffer
+/// recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Consent {
+    /// Nothing: a file that changed, or that is read-only, is refused.
+    None,
+    /// `opts.seen`: the file an earlier attempt was refused over. A question
+    /// waits as long as a person does, so the answer covers that file and not
+    /// one written since.
+    Seen(FileIdentity),
+    /// `opts.force`: whatever is there (F1-5).
+    Any,
+}
+
+/// The [`Consent`] in a `stage_save`'s options.
+pub(crate) fn parse_consent(opts: Option<&Table>) -> mlua::Result<Consent> {
+    let Some(opts) = opts else {
+        return Ok(Consent::None);
+    };
+    if opts.get::<Option<bool>>("force")?.unwrap_or(false) {
+        return Ok(Consent::Any);
+    }
+    match opts.get::<Option<String>>("seen")? {
+        None => Ok(Consent::None),
+        Some(seen) => FileIdentity::from_header(&seen)
+            .map(Consent::Seen)
+            .ok_or_else(|| {
+                mlua::Error::external("save: opts.seen must be the `seen` of a refused save")
+            }),
+    }
 }
 
 /// Whether `path` is a re-spelling of the file `buffer` already names —
-/// `./a.txt` for `a.txt` — rather than a save-as. Only a lexically different
-/// target is expected to be absent (F1-1) and rebinds the buffer.
+/// `./a.txt` for `a.txt`, or a way there through a symlinked directory — rather
+/// than a save-as. Only a different target is expected to be absent (F1-1) and
+/// rebinds the buffer. A link to the file is a different target: the two are
+/// separate directory entries, and a save to either says which it means.
 fn names_the_same_file(buffer: &Buffer, path: &str) -> bool {
     buffer.file_path().is_some_and(|current| {
-        io_effects::resolve_path(current.as_str()) == io_effects::resolve_path(path)
+        let (own, given) = (
+            io_effects::resolve_path(current.as_str()),
+            io_effects::resolve_path(path),
+        );
+        own == given || io_effects::same_entry(&own, &given)
     })
 }
 
@@ -740,7 +770,7 @@ pub(crate) fn prepare_save(
     id: BufferId,
     buffer: &Buffer,
     target: Option<&str>,
-    force: bool,
+    consent: Consent,
 ) -> Result<io_effects::SaveRequest, (&'static str, String)> {
     if buffer.is_lossy_load() {
         return Err((
@@ -770,10 +800,10 @@ pub(crate) fn prepare_save(
             store: buffer.snapshot_store(),
             encoding: buffer.encoding(),
         },
-        expected: if force {
-            Expected::Any
-        } else {
-            Expected::of(recorded)
+        expected: match consent {
+            Consent::None => Expected::of(recorded),
+            Consent::Seen(file) => Expected::Agreed(file),
+            Consent::Any => Expected::Any,
         },
     })
 }

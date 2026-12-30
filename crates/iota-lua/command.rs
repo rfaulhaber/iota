@@ -96,8 +96,8 @@ enum ResumeValue {
     /// Resume with a string (e.g. the result of a fetch).
     Text(String),
     /// Resume with an environmental outcome: `Ok(())` → `true`; `Err(failure)`
-    /// → `nil, message` — plus the failure's code as a third value when it
-    /// carries one. Used by the file-IO effects (AL2-2, F1-4).
+    /// → `nil, message, code, seen`, the last two when the failure carries
+    /// them. Used by the file-IO effects (AL2-2, F1-4).
     Outcome(Result<(), JobFailure>),
 }
 
@@ -108,6 +108,11 @@ enum ResumeValue {
 struct JobFailure {
     code: Option<&'static str>,
     message: String,
+    /// The file a save was refused over ([`FileIdentity::to_header`]), opaque
+    /// to Lua, which hands it back once the user agrees to replace it.
+    ///
+    /// [`FileIdentity::to_header`]: iota_core::io::FileIdentity::to_header
+    seen: Option<String>,
 }
 
 impl From<String> for JobFailure {
@@ -115,6 +120,7 @@ impl From<String> for JobFailure {
         Self {
             code: None,
             message,
+            seen: None,
         }
     }
 }
@@ -122,14 +128,17 @@ impl From<String> for JobFailure {
 impl JobFailure {
     /// A core I/O error, with the refusals the `save` command asks about named.
     fn from_io(err: &iota_core::error::Error) -> Self {
-        let code = match err {
-            iota_core::error::Error::ChangedOnDisk { .. } => Some("changed_on_disk"),
-            iota_core::error::Error::ReadOnly { .. } => Some("read_only"),
-            _ => None,
+        let (code, found) = match err {
+            iota_core::error::Error::ChangedOnDisk { found, .. } => {
+                (Some("changed_on_disk"), *found)
+            }
+            iota_core::error::Error::ReadOnly { found, .. } => (Some("read_only"), Some(*found)),
+            _ => (None, None),
         };
         Self {
             code,
             message: err.to_string(),
+            seen: found.map(|file| file.to_header()),
         }
     }
 }
@@ -141,13 +150,10 @@ impl ResumeValue {
             ResumeValue::Text(text) => Value::String(lua.create_string(&text)?).into_lua_multi(lua),
             ResumeValue::Outcome(Ok(())) => true.into_lua_multi(lua),
             ResumeValue::Outcome(Err(JobFailure {
-                code: Some(code),
+                code,
                 message,
-            })) => (Value::Nil, message, code).into_lua_multi(lua),
-            ResumeValue::Outcome(Err(JobFailure {
-                code: None,
-                message,
-            })) => (Value::Nil, message).into_lua_multi(lua),
+                seen,
+            })) => (Value::Nil, message, code, seen).into_lua_multi(lua),
         }
     }
 }
@@ -707,6 +713,21 @@ impl Dispatcher {
                     }
                 }
             }
+            // The journal's flush before a quit (WS-21): park until its writes
+            // have landed, or for `ms`. Nothing is staged; the resumed segment
+            // asks the journal how they went.
+            "journal_wait" => {
+                let ms: u64 = table.get("ms")?;
+                let settled = journal::settled(lua, Duration::from_millis(ms));
+                Some(self.scheduler.spawn(move |_cancel| async move {
+                    settled.await;
+                    gate.send(Resumption {
+                        id,
+                        value: ResumeValue::Unit,
+                    });
+                    Ok::<(), JobError>(())
+                }))
+            }
             // File IO (AL2-1): the payload was staged on the main thread; the
             // job carries only a handle to the staging map, moving the payload
             // across the boundary exactly once inside Rust.
@@ -845,6 +866,7 @@ impl Dispatcher {
                                         Err(JobFailure {
                                             code: err.not_found.then_some("not_found"),
                                             message: format!("read failed: {}", err.message),
+                                            seen: None,
                                         })
                                     }
                                 };

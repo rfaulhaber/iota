@@ -13,6 +13,21 @@ iota.project = iota.project or {}
 
 local sessions = {}  -- client id → results session
 
+-- Drop a session: its walk stops, and whatever still holds it finds its
+-- generation moved on.
+local function retire(client, session)
+  session.generation = session.generation + 1
+  if session.handle then session.handle:cancel() end
+  sessions[client] = nil
+end
+
+-- Whether a session's buffer may be written to. A buffer that has a file, or
+-- that left the results mode some other way, holds the user's text from then
+-- on, and a session that has not heard of it yet must not touch it.
+local function owns_buffer(session)
+  return iota.buffer.is_transient(session.buffer)
+end
+
 -- A destroyed view retires the session it belonged to (the walker's parked
 -- consumer wakes from the cancel and exits, `quit`'s own exit path) or, if
 -- it was only the session's origin, leaves the session live but jump-less —
@@ -23,9 +38,7 @@ iota.hook.add("view-closed", function(ev)
   local id = ev.view:id()
   for client, session in pairs(sessions) do
     if session.view:id() == id then
-      session.generation = session.generation + 1
-      if session.handle then session.handle:cancel() end
-      sessions[client] = nil
+      retire(client, session)
     elseif session.origin_view and session.origin_view:id() == id then
       session.origin_view = nil
       session.origin_buffer = nil
@@ -58,11 +71,18 @@ local function session_for_buffer(bufid)
   return nil
 end
 
+-- Whether `session` still owns the results at the `generation` its caller
+-- began, so that a command which parked meanwhile may go on writing them.
+function iota.project.__current(session, generation)
+  return session.generation == generation and owns_buffer(session)
+end
+
 -- Ensure this client has a results buffer on screen: reuse the previous
--- session's window when the tree still shows it (cancelling its walk and
--- clearing its lines), otherwise split a fresh view onto a new scratch
--- buffer. The `search-results` mode activates by hand — scratch buffers
--- never fire `buffer-open`, so the detection diff never sees them.
+-- session's window when the tree still shows it and its buffer is still a
+-- results buffer (cancelling its walk and clearing its lines), otherwise split
+-- a fresh view onto a new scratch buffer. The `search-results` mode activates by
+-- hand: scratch buffers never fire `buffer-open`, so the detection diff never
+-- sees them.
 -- `opts.on_select` (optional) replaces the `<cr>` action for this fill: the
 -- command and settings browsers select a row rather than jump to a
 -- location. It is reset on every fill, so a reused window never keeps a
@@ -71,9 +91,9 @@ local function begin_session(ctx, opts)
   local on_select = opts and opts.on_select or nil
   local previous = sessions[ctx.client]
   if previous then
-    previous.generation = previous.generation + 1
-    if previous.handle then previous.handle:cancel() end
-    if iota.window.focus_view(ctx, previous.view:id()) then
+    if owns_buffer(previous) and iota.window.focus_view(ctx, previous.view:id()) then
+      previous.generation = previous.generation + 1
+      if previous.handle then previous.handle:cancel() end
       local buf = previous.buffer
       buf:sync()
       if buf:len_bytes() > 0 then buf:delete(0, buf:len_bytes()) end
@@ -83,7 +103,7 @@ local function begin_session(ctx, opts)
       previous.on_select = on_select
       return previous
     end
-    sessions[ctx.client] = nil
+    retire(ctx.client, previous)
   end
   local buf = iota.create_buffer("", { workspace = ctx.workspace })
   local view = iota.window.split(ctx, "h", buf)
@@ -187,11 +207,7 @@ end
 -- buffer.
 local function quit(ctx)
   local session = session_for_buffer(ctx.buffer:id())
-  if session then
-    session.generation = session.generation + 1
-    if session.handle then session.handle:cancel() end
-    sessions[session.client] = nil
-  end
+  if session then retire(session.client, session) end
   iota.window.close(ctx)
   iota.status("")
 end
@@ -213,7 +229,23 @@ iota.mode.define("search-results", {
     ["<cr>"]    = { run = select, desc = "Open the entry under the caret" },
     ["q"]       = { run = quit, desc = "Close the results window" },
   },
+  hooks = {
+    -- The buffer has become something else, a file most likely.
+    exit = function(ev)
+      local session = session_for_buffer(ev.buffer:id())
+      if session then retire(session.client, session) end
+    end,
+  },
 })
+
+-- Results saved to a file are that file from then on: the buffer takes the
+-- modes its name calls for, and leaves this one, with its keys and session.
+iota.hook.add("buffer-save", function(ev)
+  if not (ev and ev.buffer and ev.path) then return end
+  for _, name in ipairs(iota.mode.active(ev.buffer)) do
+    if name == "search-results" then return iota.mode.__redetect(ev) end
+  end
+end, { id = "project.buffer-save" })
 
 -- `project-search <pattern>`: stream matches across the workspace into the
 -- results window. A prompted line is one pattern (docs/commands.org MX-4);
@@ -247,9 +279,12 @@ iota.command.define("project-search", function(ctx, pattern)
   local matches, lines, files, last_path = 0, 0, 0, nil
   while true do
     local entries, done, clipped = next_batch(handle)
-    -- A newer search or a `q` superseded this session while we were parked:
-    -- the walk is already cancelled, so just stop consuming.
-    if session.generation ~= generation then return end
+    -- A newer search or a `q` superseded this session while we were parked,
+    -- or the buffer became the user's: stop consuming.
+    if not iota.project.__current(session, generation) then
+      handle:cancel()
+      return
+    end
     if entries then
       local chunk = {}
       for _, e in ipairs(entries) do

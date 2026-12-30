@@ -2729,6 +2729,41 @@ pub(crate) mod tests {
         assert!(text.contains("b.txt:1:9: another cat"), "got: {text}");
     }
 
+    /// A search whose results buffer becomes a file's before the walk is done
+    /// stops there, whether a save said so or a script bound the path: what it
+    /// finds later does not go into the file's buffer.
+    #[tokio::test]
+    async fn a_late_walk_batch_leaves_results_that_became_a_file_alone() {
+        for saved in [true, false] {
+            let (rt, mut d, mut r, v) = setup();
+            let dir = tempfile::tempdir().unwrap();
+            let root = fixture_root(&dir);
+            fs_err::write(root.join("a.txt"), "cat").unwrap();
+            install_project_search(&rt, v, &root);
+            cmd(&mut r, &rt, &mut d, v, "project-search", &["cat"]);
+            assert_eq!(d.parked_count(), 1, "the walk has not reported yet");
+            let (client, results_view, _) = last_layout(&rt);
+            rt.exec(&format!(
+                r#"local b = iota.buffers()[#iota.buffers()]
+                   assert(iota.buffer.is_transient(b))
+                   b:sync(); b:insert(0, "mine now"); b:set_file_path({:?})
+                   if {saved} then
+                     iota.hook.run("buffer-save", {{ buffer = b, path = b:file_path() }})
+                   end"#,
+                root.join("out.txt").as_str()
+            ))
+            .unwrap();
+            let live: bool = rt
+                .eval(&format!("return iota.project.__has_session({client})"))
+                .unwrap();
+            assert_eq!(live, !saved, "a save ends the session");
+
+            drive_io(&rt, &mut d).await;
+
+            assert_eq!(view_text(&rt, results_view), "mine now");
+        }
+    }
+
     #[tokio::test]
     async fn results_buffer_enter_jumps_to_the_match() {
         let (rt, mut d, mut r, v) = setup();
@@ -6145,6 +6180,130 @@ pub(crate) mod tests {
         let editor = rt.lua().app_data_ref::<Editor>().unwrap();
         let bid = editor.view(v).unwrap().buffer_id();
         assert!(!editor.buffer(bid).unwrap().is_modified());
+    }
+
+    /// The yes is about the file the question was about: one that changed
+    /// again while it was open is asked about again, and only the version the
+    /// last yes saw is replaced.
+    #[tokio::test]
+    async fn a_file_that_changes_while_the_overwrite_prompt_is_open_is_asked_about_again() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/shared.txt", dir.path().display());
+        open_then_change_on_disk(&rt, &mut d, &mut r, v, &path).await;
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "X").unwrap();
+
+        cmd(&mut r, &rt, &mut d, v, "save", &[]);
+        let (id, _) = drive_to_prompt(&rt, &mut d).await.unwrap();
+        fs_err::write(&path, "and rewritten once more, meanwhile").unwrap();
+        d.resolve(id, Some("y".to_owned()));
+        let again = drive_to_prompt(&rt, &mut d).await;
+        assert_eq!(
+            fs_err::read_to_string(&path).unwrap(),
+            "and rewritten once more, meanwhile"
+        );
+        let (id, message) = again.unwrap();
+        assert!(message.contains("changed on disk"), "got: {message}");
+
+        d.resolve(id, Some("y".to_owned()));
+        drive_io(&rt, &mut d).await;
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "Xoriginal");
+    }
+
+    /// Agreeing to replace a read-only file is no answer about a change to it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_read_only_file_that_changes_while_asked_is_asked_about_again() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (rt, mut d, mut r, v) = setup_cua();
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/ro.txt", dir.path().display());
+        edit(&mut r, &rt, &mut d, v, &path, "original").await;
+        if fs_err::metadata(&path).unwrap().uid() == 0 {
+            return;
+        }
+        let mode = |mode| {
+            fs_err::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o444);
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "X").unwrap();
+
+        cmd(&mut r, &rt, &mut d, v, "save", &[]);
+        let (id, message) = drive_to_prompt(&rt, &mut d).await.unwrap();
+        assert!(message.contains("read-only"), "got: {message}");
+        mode(0o644);
+        fs_err::write(&path, "theirs, meanwhile").unwrap();
+        mode(0o444);
+        d.resolve(id, Some("y".to_owned()));
+        let (id, message) = drive_to_prompt(&rt, &mut d).await.unwrap();
+        assert!(message.contains("changed on disk"), "got: {message}");
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "theirs, meanwhile");
+
+        d.resolve(id, Some("y".to_owned()));
+        drive_io(&rt, &mut d).await;
+        assert_eq!(
+            fs_err::read_to_string(&path).unwrap(),
+            "Xoriginal",
+            "one yes covers the change and the mode"
+        );
+    }
+
+    /// `..` after a symlinked directory leaves the directory it points to,
+    /// as it does for every other program: a save there is a save to another
+    /// file, which is asked about, and the buffer's own stays as it is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_save_through_a_symlinked_directorys_parent_names_the_other_file() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        let dir = tempfile::tempdir().unwrap();
+        let root = fixture_root(&dir);
+        fs_err::create_dir_all(root.join("elsewhere/dir")).unwrap();
+        fs_err::write(root.join("elsewhere/x.txt"), "other").unwrap();
+        fs_err::os::unix::fs::symlink(root.join("elsewhere/dir"), root.join("link")).unwrap();
+        let own = root.join("x.txt");
+        edit(&mut r, &rt, &mut d, v, own.as_str(), "own").await;
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "X").unwrap();
+
+        let target = root.join("link/../x.txt");
+        cmd(&mut r, &rt, &mut d, v, "save", &[target.as_str()]);
+        let (id, message) = drive_to_prompt(&rt, &mut d).await.unwrap();
+        assert!(message.contains("exists on disk"), "got: {message}");
+        d.resolve(id, Some("y".to_owned()));
+        drive_io(&rt, &mut d).await;
+
+        assert_eq!(fs_err::read_to_string(&own).unwrap(), "own");
+        assert_eq!(
+            fs_err::read_to_string(root.join("elsewhere/x.txt")).unwrap(),
+            "Xown"
+        );
+    }
+
+    /// The buffer's own file by a path through a symlinked directory is still
+    /// its own file: saved without a question. A symlink to the file is not:
+    /// it is a name of its own.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_save_to_the_own_file_through_a_symlinked_directory_does_not_ask() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        let dir = tempfile::tempdir().unwrap();
+        let root = fixture_root(&dir);
+        fs_err::create_dir(root.join("real")).unwrap();
+        fs_err::os::unix::fs::symlink("real", root.join("alias")).unwrap();
+        fs_err::os::unix::fs::symlink("x.txt", root.join("real/ln.txt")).unwrap();
+        let own = root.join("real/x.txt");
+        edit(&mut r, &rt, &mut d, v, own.as_str(), "own").await;
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "X").unwrap();
+
+        let alias = root.join("alias/x.txt");
+        cmd(&mut r, &rt, &mut d, v, "save", &[alias.as_str()]);
+        let prompt = drive_to_prompt(&rt, &mut d).await;
+        assert!(prompt.is_none(), "{prompt:?}");
+        assert_eq!(fs_err::read_to_string(&own).unwrap(), "Xown");
+
+        let link = root.join("real/ln.txt");
+        cmd(&mut r, &rt, &mut d, v, "save", &[link.as_str()]);
+        let (_, message) = drive_to_prompt(&rt, &mut d).await.unwrap();
+        assert!(message.contains("exists on disk"), "got: {message}");
     }
 
     /// Any answer but yes leaves the disk and the buffer alone.

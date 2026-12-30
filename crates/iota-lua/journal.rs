@@ -5,7 +5,9 @@
 //!
 //! The AL1-1 wake-source shape shared with `lsp` and `watch`: `install`,
 //! `set_waker`, a per-segment `note_edits` sweep, and a `drain` on the
-//! doorbell. `flush` runs once as the serve loop ends (hot exit).
+//! doorbell. `flush` runs as the serve loop ends (hot exit), and a command that
+//! is about to end it flushes first and waits for the writes, so that what it
+//! tells the user was kept is read off the disk (WS-21).
 //!
 //! A process owns the journals it wrote — named for its instance — and the
 //! foreign ones it adopted by recovering them (WS-22); it writes and removes
@@ -32,6 +34,7 @@ use iota_core::io::{
 use iota_core::textstore::TextStore;
 use mlua::{Function, IntoLuaMulti, Lua, Table, UserDataRef, Value};
 use slotmap::Key;
+use tokio::sync::watch;
 
 use crate::buffer::BufferHandle;
 use crate::io_effects::{self, IoStaging};
@@ -54,6 +57,22 @@ type Waker = Arc<dyn Fn() + Send + Sync>;
 /// never share an instance.
 static INSTALLS: AtomicU64 = AtomicU64::new(0);
 
+/// How often the journals are looked at again while a buffer has unsaved text
+/// and nothing changes.
+const JOURNAL_RECHECK: Duration = Duration::from_secs(30);
+
+/// The longest a quit waits for the journal's writes (WS-21).
+const FLUSH_WAIT: Duration = Duration::from_secs(5);
+
+/// The newest journal write spawned for a buffer.
+#[derive(Clone, Copy)]
+struct Written {
+    /// The buffer version it snapshots.
+    version: u64,
+    /// The write has finished and the file held this version when it did.
+    landed: bool,
+}
+
 /// What the journal knows of one open buffer.
 struct Entry {
     /// The buffer version the last sweep saw.
@@ -61,16 +80,19 @@ struct Entry {
     /// The path the last sweep saw. A save-as moves a buffer to another file
     /// without changing its version, and a journal is offered back by path.
     seen_path: Option<Utf8PathBuf>,
-    /// The version the buffer's journal is settled at — written or being
-    /// written, adopted, declined by the policy, or not journalable. `None`
-    /// sends the buffer to the next tick.
-    journaled_version: Option<u64>,
+    /// The newest write to `file`; `None` when `file` is not known to hold
+    /// any version of the buffer, which sends the buffer to the next tick.
+    /// Only a write sets it: a buffer the policy declined, or that cannot be
+    /// journaled, is simply considered again, since the setting, the policy or
+    /// the buffer's size may have changed with no edit to say so.
+    written: Option<Written>,
     /// The journal this process wrote or adopted for the buffer. Set when
     /// the write is spawned, so a sweep that finds the buffer clean before
     /// it lands still removes it.
     file: Option<Utf8PathBuf>,
-    /// The latest write of the buffer's journal failed.
-    write_failed: bool,
+    /// The version whose write failed last, and why; cleared by a write that
+    /// lands.
+    failed: Option<(u64, String)>,
     /// The size-cap report went out; it is made once per buffer.
     cap_reported: bool,
     /// The unjournalable path was logged; it is logged once per buffer.
@@ -82,18 +104,62 @@ impl Entry {
         Self {
             seen_version: version,
             seen_path: path.map(Utf8Path::to_owned),
-            journaled_version: None,
+            written: None,
             file: None,
-            write_failed: false,
+            failed: None,
             cap_reported: false,
             path_logged: false,
         }
+    }
+
+    /// Keep the buffer's text out of the journal from here on. Returns the file
+    /// it leaves behind, which would otherwise go on offering older text than
+    /// the buffer's as its unsaved changes.
+    fn give_up(&mut self) -> Option<Utf8PathBuf> {
+        self.written = None;
+        self.failed = None;
+        self.file.take()
+    }
+
+    /// Whether a write of `version` has landed.
+    fn landed_at(&self, version: u64) -> bool {
+        self.written
+            .is_some_and(|written| written.landed && written.version == version)
+    }
+}
+
+/// What a journal job reports to the main thread.
+enum Outcome {
+    Write(WriteOutcome),
+    /// The buffer's journal is no longer on disk: another server on the
+    /// workspace recovered it and removed it, or somebody cleaned up.
+    Vanished {
+        buffer: BufferId,
+        file: Utf8PathBuf,
+    },
+}
+
+/// Counts a journal job for [`settled`] while it lives, however it ends.
+struct JobGuard(Arc<watch::Sender<usize>>);
+
+impl JobGuard {
+    fn new(jobs: &Arc<watch::Sender<usize>>) -> Self {
+        jobs.send_modify(|count| *count += 1);
+        Self(Arc::clone(jobs))
+    }
+}
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
     }
 }
 
 /// A finished journal write, for the drain.
 struct WriteOutcome {
     buffer: BufferId,
+    /// The buffer version the write snapshots.
+    version: u64,
     file: Utf8PathBuf,
     /// The buffer's previous journal, removed once this one has landed so
     /// the text is on disk somewhere throughout.
@@ -108,20 +174,30 @@ struct JournalState {
     instance: String,
     idle: Duration,
     ceiling: Duration,
+    /// How long a command's flush waits for its writes.
+    flush_wait: Duration,
     cap: usize,
     entries: HashMap<BufferId, Entry>,
     /// The first change since the last tick, which the ceiling counts from.
     first_pending: Option<Instant>,
     /// When the next tick is due; `None` with nothing pending.
     deadline: Option<Instant>,
+    /// When to look at the journals again with nothing changed: while any
+    /// buffer has unsaved text, its journal may have vanished, its write may
+    /// have failed, or the policy may answer differently.
+    recheck_at: Option<Instant>,
     /// When the one outstanding timer rings.
     timer_at: Option<Instant>,
     /// Journals this process gave up, waiting for a removal job.
     orphans: Vec<Utf8PathBuf>,
     /// Foreign journals this process recovered: its own from then on.
     adopted: HashSet<Utf8PathBuf>,
-    outcomes_tx: Sender<WriteOutcome>,
-    outcomes: Receiver<WriteOutcome>,
+    outcomes_tx: Sender<Outcome>,
+    outcomes: Receiver<Outcome>,
+    /// How many write and removal jobs are running.
+    jobs: Arc<watch::Sender<usize>>,
+    /// The zero of the clock a command's flush counts its wait on.
+    epoch: Instant,
     /// A write failure was reported; later ones are only logged.
     failure_reported: bool,
 }
@@ -134,8 +210,18 @@ impl JournalState {
         let first = *self.first_pending.get_or_insert(now);
         let deadline = (now + self.idle).min(first + self.ceiling);
         self.deadline = Some(deadline);
-        if self.timer_at.is_none_or(|at| at > deadline) {
-            self.start_timer(deadline);
+        self.arm_timer();
+    }
+
+    /// Have a timer ring by the earlier of the tick and the recheck.
+    fn arm_timer(&mut self) {
+        let next = match (self.deadline, self.recheck_at) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(at), None) | (None, Some(at)) => at,
+            (None, None) => return,
+        };
+        if self.timer_at.is_none_or(|at| at > next) {
+            self.start_timer(next);
         }
     }
 
@@ -175,15 +261,19 @@ pub fn install(lua: &Lua, scheduler: Arc<Scheduler>) -> mlua::Result<()> {
         instance: format!("{started:x}p{:x}i{install:x}", std::process::id()),
         idle: JOURNAL_IDLE,
         ceiling: JOURNAL_CEILING,
+        flush_wait: FLUSH_WAIT,
         cap: JOURNAL_TEXT_CAP,
         entries: HashMap::new(),
         first_pending: None,
         deadline: None,
+        recheck_at: None,
         timer_at: None,
         orphans: Vec::new(),
         adopted: HashSet::new(),
         outcomes_tx,
         outcomes,
+        jobs: Arc::new(watch::Sender::new(0)),
+        epoch: Instant::now(),
         failure_reported: false,
     });
     register_bindings(lua)
@@ -196,9 +286,7 @@ pub fn set_waker(lua: &Lua, waker: Arc<dyn Fn() + Send + Sync>) {
         // A timer started before now rings the old doorbell, and a deadline
         // counted on it would wait for an unrelated wake.
         state.timer_at = None;
-        if let Some(deadline) = state.deadline {
-            state.start_timer(deadline);
-        }
+        state.arm_timer();
     }
 }
 
@@ -207,6 +295,13 @@ pub fn set_timing(lua: &Lua, idle: Duration, ceiling: Duration) {
     if let Some(mut state) = lua.app_data_mut::<JournalState>() {
         state.idle = idle;
         state.ceiling = ceiling;
+    }
+}
+
+/// Shorten how long a quit waits for the journal's writes — tests.
+pub fn set_flush_wait(lua: &Lua, wait: Duration) {
+    if let Some(mut state) = lua.app_data_mut::<JournalState>() {
+        state.flush_wait = wait;
     }
 }
 
@@ -315,12 +410,12 @@ fn sweep(lua: &Lua) -> bool {
         }
         if entry.seen_path.as_deref() != buffer.file_path() {
             entry.seen_path = buffer.file_path().map(Utf8Path::to_owned);
-            entry.journaled_version = None;
+            entry.written = None;
             changed |= buffer.is_modified();
         }
         if entry.file.is_some() && !journal_wanted(buffer) {
             given_up.extend(entry.file.take());
-            entry.journaled_version = None;
+            entry.written = None;
         }
     }
     // Every open buffer has an entry by now, so a surplus is closed ones.
@@ -339,12 +434,13 @@ fn sweep(lua: &Lua) -> bool {
     changed
 }
 
-/// On the doorbell: settle finished writes, and at the deadline journal what
-/// changed and fire `journal-tick`. Returns whether Lua ran or a report was
-/// queued, so the caller drains the segment's tail ownerless.
+/// On the doorbell: settle finished writes, at the deadline journal what
+/// changed and fire `journal-tick`, and at the recheck look at the journals
+/// again without firing it. Returns whether Lua ran or a report was queued, so
+/// the caller drains the segment's tail ownerless.
 pub fn drain(lua: &Lua) -> bool {
     let reported = take_outcomes(lua);
-    let due = {
+    let (ticking, rechecking) = {
         let Some(mut state) = lua.app_data_mut::<JournalState>() else {
             return reported;
         };
@@ -352,55 +448,97 @@ pub fn drain(lua: &Lua) -> bool {
         if state.timer_at.is_some_and(|at| at <= now) {
             state.timer_at = None;
         }
-        match state.deadline {
-            Some(deadline) if deadline <= now => true,
-            Some(deadline) => {
-                if state.timer_at.is_none() {
-                    state.start_timer(deadline);
-                }
-                false
-            }
-            None => false,
+        let due = |at: Option<Instant>| at.is_some_and(|at| at <= now);
+        let verdict = (due(state.deadline), due(state.recheck_at));
+        if verdict == (false, false) {
+            state.arm_timer();
         }
+        verdict
     };
-    if !due {
+    if !ticking && !rechecking {
         remove_orphans(lua);
         return reported;
     }
-    let waiting = journal_changed(lua);
+    let waiting = journal_changed(lua, true);
+    find_vanished(lua);
     remove_orphans(lua);
+    let unsaved = lua.app_data_ref::<Editor>().is_some_and(|editor| {
+        editor
+            .buffer_ids()
+            .any(|id| editor.buffer(id).is_some_and(journal_wanted))
+    });
     if let Some(mut state) = lua.app_data_mut::<JournalState>() {
+        let now = Instant::now();
         if waiting {
             // A write held back by one in flight on its file stays due, and
             // the doorbell that job rings on landing retries it. Its first
             // change still counts, so typing meanwhile cannot push the retry
             // past the ceiling.
-            state.deadline = Some(Instant::now());
-        } else {
+            state.deadline = Some(now);
+        } else if ticking {
             state.first_pending = None;
             state.deadline = None;
         }
+        state.recheck_at = unsaved.then(|| now + JOURNAL_RECHECK);
+        if !waiting {
+            state.arm_timer();
+        }
     }
-    fire_journal_tick(lua);
+    if ticking {
+        fire_journal_tick(lua);
+    }
     true
 }
 
-/// As the serve loop ends: journal every modified buffer not yet journaled
-/// and remove clean buffers' journals. Run it twice with the writes drained
-/// between: a write the first round spawns retires the journal it replaces
-/// only once it has landed, and a file whose earlier write was still in
-/// flight is only journaled then.
+/// As the serve loop ends: journal every modified buffer whose text no journal
+/// holds and remove clean buffers' journals. Run it twice with the writes
+/// drained between: a write the first round spawns retires the journal it
+/// replaces only once it has landed, and a file whose earlier write was still
+/// in flight is only journaled then.
 pub fn flush(lua: &Lua) {
     take_outcomes(lua);
     sweep(lua);
-    journal_changed(lua);
+    forget_vanished(lua);
+    journal_changed(lua, true);
     remove_orphans(lua);
 }
 
-/// Settle finished writes: a landed one retires the journal it replaces; a
-/// failed one sends its buffer back to the next tick. The first failure in
-/// the process is reported to the buffer's sessions, the rest only logged.
-/// Returns whether a report was queued.
+/// After the last [`flush`] has been waited for: log, as errors, the buffers
+/// whose writes failed or never landed, since no session is left to tell.
+/// Returns how many there are. A buffer the policy or the cap keeps out of the
+/// journal is not among them.
+pub fn report_unkept(lua: &Lua) -> usize {
+    take_outcomes(lua);
+    let (Some(state), Some(editor)) = (
+        lua.app_data_ref::<JournalState>(),
+        lua.app_data_ref::<Editor>(),
+    ) else {
+        return 0;
+    };
+    let mut unkept = 0;
+    for (&id, entry) in &state.entries {
+        let Some(buffer) = editor.buffer(id).filter(|buffer| journal_wanted(buffer)) else {
+            continue;
+        };
+        let version = buffer.version();
+        let why = match (&entry.failed, entry.written) {
+            (_, Some(written)) if written.landed && written.version == version => continue,
+            (Some((_, why)), _) => why.as_str(),
+            (None, Some(_)) => "the write did not finish",
+            (None, None) => continue,
+        };
+        unkept += 1;
+        let name = buffer.file_path().map_or("[No Name]", Utf8Path::as_str);
+        log::error!("journal: the unsaved changes to {name} were not kept: {why}");
+    }
+    unkept
+}
+
+/// Settle finished jobs: a write that landed retires the journal it replaces;
+/// one that failed sends its buffer back to the next tick; a journal that
+/// vanished makes that tick due. The first failure in the process is reported
+/// to the buffer's sessions, the rest only logged. Returns whether a report was
+/// queued.
 fn take_outcomes(lua: &Lua) -> bool {
     let mut report = None;
     {
@@ -411,10 +549,24 @@ fn take_outcomes(lua: &Lua) -> bool {
         while let Ok(outcome) = state.outcomes.try_recv() {
             let WriteOutcome {
                 buffer,
+                version,
                 file,
                 replaces,
                 result,
-            } = outcome;
+            } = match outcome {
+                Outcome::Write(outcome) => outcome,
+                Outcome::Vanished { buffer, file } => {
+                    // A write spawned since the look puts the file back.
+                    if let Some(entry) = state.entries.get_mut(&buffer)
+                        && entry.file.as_ref() == Some(&file)
+                        && entry.written.is_some_and(|written| written.landed)
+                    {
+                        entry.written = None;
+                        state.note_change(Instant::now());
+                    }
+                    continue;
+                }
+            };
             let current = state
                 .entries
                 .get_mut(&buffer)
@@ -423,8 +575,8 @@ fn take_outcomes(lua: &Lua) -> bool {
                 // The buffer still names this file: it goes back to the next
                 // tick, keeping the journal this write was to replace.
                 (Err(err), Some(entry)) => {
-                    entry.journaled_version = None;
-                    entry.write_failed = true;
+                    entry.written = None;
+                    entry.failed = Some((version, err.clone()));
                     if let Some(previous) = replaces {
                         entry.file = Some(previous);
                         state.orphan(file.clone());
@@ -435,7 +587,12 @@ fn take_outcomes(lua: &Lua) -> bool {
                 // journal it replaced is done with.
                 (result, current) => {
                     if let Some(entry) = current {
-                        entry.write_failed = false;
+                        entry.failed = None;
+                        if let Some(written) = &mut entry.written
+                            && written.version == version
+                        {
+                            written.landed = true;
+                        }
                     }
                     if let Some(previous) = replaces {
                         state.orphan(previous);
@@ -469,32 +626,117 @@ fn take_outcomes(lua: &Lua) -> bool {
     }
 }
 
-/// Journal every buffer whose changes since its last journal are not
-/// journaled, as the policy allows: a snapshot of each under one borrow of
-/// the editor, written by a job per file. Returns whether a write had to
-/// wait for another in flight on its file; that buffer stays unjournaled.
-fn journal_changed(lua: &Lua) -> bool {
+/// The unsaved buffers whose journal is believed to hold their text as it is,
+/// with that journal.
+fn held(state: &JournalState, editor: &Editor) -> Vec<(BufferId, Utf8PathBuf)> {
+    state
+        .entries
+        .iter()
+        .filter_map(|(&id, entry)| {
+            let buffer = editor.buffer(id).filter(|buffer| journal_wanted(buffer))?;
+            let file = entry.file.as_ref()?;
+            entry
+                .landed_at(buffer.version())
+                .then(|| (id, file.clone()))
+        })
+        .collect()
+}
+
+/// Look, off the main thread, whether the journals written before are still
+/// there. Nothing claims the files: a buffer edited meanwhile may write its
+/// own at the same time, and [`take_outcomes`] tells that case apart.
+fn find_vanished(lua: &Lua) {
+    let (Some(state), Some(editor)) = (
+        lua.app_data_ref::<JournalState>(),
+        lua.app_data_ref::<Editor>(),
+    ) else {
+        return;
+    };
+    let files = held(&state, &editor);
+    if files.is_empty() {
+        return;
+    }
+    let outcomes = state.outcomes_tx.clone();
+    let waker = Arc::clone(&state.waker);
+    state.scheduler.spawn(move |_cancel| async move {
+        let mut found = false;
+        for (buffer, file) in files {
+            let gone = fs_err::tokio::metadata(file.as_std_path())
+                .await
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
+            if gone {
+                found = true;
+                let _ = outcomes.send(Outcome::Vanished { buffer, file });
+            }
+        }
+        if found {
+            waker();
+        }
+        Ok(())
+    });
+}
+
+/// [`find_vanished`] for a caller about to rely on the journals: looked up on
+/// the spot, and a buffer whose journal is gone is journaled by the
+/// [`journal_changed`] that follows.
+fn forget_vanished(lua: &Lua) {
+    let (Some(mut state), Some(editor)) = (
+        lua.app_data_mut::<JournalState>(),
+        lua.app_data_ref::<Editor>(),
+    ) else {
+        return;
+    };
+    for (id, file) in held(&state, &editor) {
+        if !on_disk(&file)
+            && let Some(entry) = state.entries.get_mut(&id)
+        {
+            entry.written = None;
+        }
+    }
+}
+
+fn on_disk(file: &Utf8Path) -> bool {
+    fs_err::metadata(file.as_std_path()).is_ok_and(|metadata| metadata.is_file())
+}
+
+/// Resolve once no journal job is running, or after `limit`.
+pub(crate) fn settled(
+    lua: &Lua,
+    limit: Duration,
+) -> impl Future<Output = ()> + Send + 'static + use<> {
+    let jobs = lua
+        .app_data_ref::<JournalState>()
+        .map(|state| state.jobs.subscribe());
+    async move {
+        // A write held back by a job that is not the journal's own has none to
+        // wait for; the pause keeps its caller's retries apart.
+        const PAUSE: Duration = Duration::from_millis(20);
+        let Some(mut jobs) = jobs else { return };
+        if *jobs.borrow() == 0 {
+            tokio::time::sleep(PAUSE.min(limit)).await;
+            return;
+        }
+        let _ = tokio::time::timeout(limit, jobs.wait_for(|count| *count == 0)).await;
+    }
+}
+
+/// Journal every unsaved buffer the policy allows whose text as it is no
+/// journal holds or is being given: a snapshot of each under one borrow of the
+/// editor, written by a job per file. The policy is asked of the settled ones
+/// too, since it may have changed its mind. Without `retry`, a version whose
+/// write has failed is left at that. Returns whether a write had to wait for
+/// another in flight on its file; that buffer stays unjournaled.
+fn journal_changed(lua: &Lua, retry: bool) -> bool {
     let Some(dir) = journal_dir(lua) else {
         return false;
     };
     let candidates: Vec<BufferId> = {
-        let Some(state) = lua.app_data_ref::<JournalState>() else {
-            return false;
-        };
         let Some(editor) = lua.app_data_ref::<Editor>() else {
             return false;
         };
         editor
             .buffer_ids()
-            .filter(|id| {
-                editor.buffer(*id).is_some_and(|buffer| {
-                    journal_wanted(buffer)
-                        && state
-                            .entries
-                            .get(id)
-                            .is_none_or(|entry| entry.journaled_version != Some(buffer.version()))
-                })
-            })
+            .filter(|id| editor.buffer(*id).is_some_and(journal_wanted))
             .collect()
     };
     if candidates.is_empty() {
@@ -508,7 +750,7 @@ fn journal_changed(lua: &Lua) -> bool {
     let Ok(staging) = io_effects::handle(lua) else {
         return false;
     };
-    let (waiting, reports) = spawn_writes(lua, &staging, &dir, &verdicts);
+    let (waiting, reports) = spawn_writes(lua, &staging, &dir, &verdicts, retry);
     for effect in reports {
         if let Err(err) = ui::push(lua, effect) {
             log::warn!("journal: cannot report a buffer over the cap: {err}");
@@ -545,6 +787,7 @@ fn spawn_writes(
     staging: &IoStaging,
     dir: &Utf8Path,
     verdicts: &[(BufferId, bool)],
+    retry: bool,
 ) -> (bool, Vec<UiEffect>) {
     let mut waiting = false;
     let mut reports = Vec::new();
@@ -568,8 +811,7 @@ fn spawn_writes(
             .entry(id)
             .or_insert_with(|| Entry::new(version, buffer.file_path()));
         if !allowed {
-            entry.journaled_version = Some(version);
-            if let Some(file) = entry.file.take() {
+            if let Some(file) = entry.give_up() {
                 state.orphan(file);
             }
             continue;
@@ -580,10 +822,7 @@ fn spawn_writes(
                 entry.path_logged = true;
                 log::warn!("journal: {place:?} holds a tab or a newline; not journaled");
             }
-            // A journal left from before would go on offering older text
-            // than the buffer's as its unsaved changes.
-            entry.journaled_version = Some(version);
-            if let Some(file) = entry.file.take() {
+            if let Some(file) = entry.give_up() {
                 state.orphan(file);
             }
             continue;
@@ -600,18 +839,31 @@ fn spawn_writes(
                     ),
                 });
             }
-            entry.journaled_version = Some(version);
-            if let Some(file) = entry.file.take() {
+            if let Some(file) = entry.give_up() {
                 state.orphan(file);
             }
             continue;
         }
         let file = journal_file(dir, &kind, &state.instance, id);
+        let written = entry.file.as_ref() == Some(&file)
+            && entry
+                .written
+                .is_some_and(|written| written.version == version);
+        let failed = entry
+            .failed
+            .as_ref()
+            .is_some_and(|(failed, _)| *failed == version);
+        if written || (failed && !retry) {
+            continue;
+        }
         if !io_effects::claim_path(staging, &file) {
             waiting = true;
             continue;
         }
-        entry.journaled_version = Some(version);
+        entry.written = Some(Written {
+            version,
+            landed: false,
+        });
         let replaces = entry
             .file
             .replace(file.clone())
@@ -629,6 +881,7 @@ fn spawn_writes(
             staging.clone(),
             WriteJob {
                 buffer: id,
+                version,
                 file,
                 replaces,
                 header,
@@ -689,6 +942,7 @@ fn cap_label(bytes: usize) -> String {
 /// One journal write, with its snapshot taken on the main thread.
 struct WriteJob {
     buffer: BufferId,
+    version: u64,
     file: Utf8PathBuf,
     replaces: Option<Utf8PathBuf>,
     header: JournalHeader,
@@ -698,9 +952,11 @@ struct WriteJob {
 fn spawn_write(state: &JournalState, staging: IoStaging, job: WriteJob) {
     let outcomes = state.outcomes_tx.clone();
     let waker = Arc::clone(&state.waker);
+    let guard = JobGuard::new(&state.jobs);
     state.scheduler.spawn(move |_cancel| async move {
         let WriteJob {
             buffer,
+            version,
             file,
             replaces,
             header,
@@ -712,13 +968,17 @@ fn spawn_write(state: &JournalState, staging: IoStaging, job: WriteJob) {
         let result = core_io::write_journal(&file, &header, text)
             .await
             .map_err(|err| err.to_string());
-        let _ = outcomes.send(WriteOutcome {
+        let _ = outcomes.send(Outcome::Write(WriteOutcome {
             buffer,
+            version,
             file: file.clone(),
             replaces,
             result,
-        });
+        }));
         io_effects::release_path(&staging, &file);
+        // Before the doorbell, and after the outcome and the claim: whoever
+        // waited for the last job then finds both settled.
+        drop(guard);
         waker();
         Ok(())
     });
@@ -739,18 +999,21 @@ fn remove_orphans(lua: &Lua) {
     let state = &mut *state;
     let scheduler = &state.scheduler;
     let waker = &state.waker;
+    let jobs = &state.jobs;
     state.orphans.retain(|file| {
         if !io_effects::claim_path(&staging, file) {
             return true;
         }
         let staging = staging.clone();
         let waker = Arc::clone(waker);
+        let guard = JobGuard::new(jobs);
         let file = file.clone();
         scheduler.spawn(move |_cancel| async move {
             if let Err(err) = io_effects::remove_path(&file).await {
                 log::warn!("journal: cannot remove {file}: {err}");
             }
             io_effects::release_path(&staging, &file);
+            drop(guard);
             waker();
             Ok(())
         });
@@ -947,7 +1210,7 @@ fn adopt(lua: &Lua, id: BufferId, file: Utf8PathBuf, version: u64) {
             .entry(id)
             .or_insert_with(|| Entry::new(version, None));
         entry.seen_version = version;
-        entry.journaled_version = None;
+        entry.written = None;
         if let Some(previous) = entry.file.replace(file.clone())
             && previous != file
         {
@@ -956,6 +1219,20 @@ fn adopt(lua: &Lua, id: BufferId, file: Utf8PathBuf, version: u64) {
         state.note_change(Instant::now());
     }
     remove_orphans(lua);
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Whether an unsaved buffer's newest journal write has not landed yet.
+fn writing(lua: &Lua) -> bool {
+    lua.app_data_ref::<JournalState>().is_some_and(|state| {
+        state
+            .entries
+            .values()
+            .any(|entry| entry.written.is_some_and(|written| !written.landed))
+    })
 }
 
 /// Whether a buffer other than `id` names `file` as its journal.
@@ -996,8 +1273,8 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
 
     // Whether the tick would write `buf`'s journal if the policy agreed: a
     // state directory, unsaved text, within the cap, a path or root a header
-    // can carry, and no failure the last time it tried. What a quit counts as
-    // kept.
+    // can carry, and no failure the last time it tried. What a quit that cannot
+    // wait for the writes goes by.
     recovery.set(
         "__journalable",
         lua.create_function(|lua, buffer: UserDataRef<BufferHandle>| {
@@ -1014,7 +1291,7 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
             let failed = state
                 .entries
                 .get(&id)
-                .is_some_and(|entry| entry.write_failed);
+                .is_some_and(|entry| entry.failed.is_some());
             Ok(editor.buffer(id).is_some_and(|buf| {
                 journal_wanted(buf)
                     && !failed
@@ -1024,12 +1301,66 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // Whether the journal directory takes a file now. A quit asks before it
-    // relies on the exit's own journal writes, whose failure nobody would see.
+    // Whether the journal directory takes a file now: the rest of what a quit
+    // that cannot wait goes by. A full filesystem still takes an empty file,
+    // so this promises less than `__kept`.
     recovery.set(
         "__writable",
         lua.create_function(|lua, ()| {
             Ok(journal_dir(lua).is_some_and(|dir| core_io::can_write_private(&dir)))
+        })?,
+    )?;
+
+    // One round of a flush a command waits for (WS-21): journal every unsaved
+    // buffer the policy allows, as `flush` does at the exit. `limit` is when to
+    // give up, nil on the first round, which also retries writes that failed
+    // before; pass back the one returned. Returns whether another round is
+    // needed once the `journal_wait` effect has resumed, the limit, and how many
+    // milliseconds are left of it. A round that needs no other leaves every
+    // buffer's journal settled for the segment it ran in.
+    recovery.set(
+        "__flush",
+        lua.create_function(|lua, limit: Option<u64>| {
+            take_outcomes(lua);
+            let (now, wait) = match lua.app_data_ref::<JournalState>() {
+                Some(state) => (millis(state.epoch.elapsed()), millis(state.flush_wait)),
+                None => return Ok((false, 0, 0)),
+            };
+            let first = limit.is_none();
+            let limit = limit.unwrap_or(now + wait);
+            sweep(lua);
+            forget_vanished(lua);
+            let waiting = journal_changed(lua, first);
+            remove_orphans(lua);
+            let left = limit.saturating_sub(now);
+            let again = left > 0 && (waiting || writing(lua));
+            Ok((again, limit, left))
+        })?,
+    )?;
+
+    // Whether a journal on disk holds `buf`'s text as it is now, where the next
+    // start looks for one.
+    recovery.set(
+        "__kept",
+        lua.create_function(|lua, buffer: UserDataRef<BufferHandle>| {
+            take_outcomes(lua);
+            let id = buffer.id();
+            let dir = journal_dir(lua);
+            let file = {
+                let (Some(state), Some(editor)) = (
+                    lua.app_data_ref::<JournalState>(),
+                    lua.app_data_ref::<Editor>(),
+                ) else {
+                    return Ok(false);
+                };
+                let version = editor.buffer(id).map(Buffer::version);
+                state
+                    .entries
+                    .get(&id)
+                    .filter(|entry| version.is_some_and(|version| entry.landed_at(version)))
+                    .and_then(|entry| entry.file.clone())
+            };
+            Ok(file.is_some_and(|file| file.parent() == dir.as_deref() && on_disk(&file)))
         })?,
     )?;
 
@@ -1164,6 +1495,7 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                     if !ops.is_empty() {
                         buf.apply(&ops)?;
                     }
+                    buf.record_load(header.encoding, header.lossy);
                     Ok(())
                 });
                 if let Err(err) = replaced {
@@ -1173,8 +1505,6 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                     return io_refusal(lua, "no_buffer", "buffer closed".to_owned());
                 };
                 buf.set_modified(true);
-                buf.set_encoding(header.encoding);
-                buf.set_lossy_load(header.lossy);
                 buf.set_disk_identity(identity);
                 buf.version()
             };
@@ -1511,7 +1841,7 @@ mod tests {
 
     /// The journal has no thread of its own; its off-main-thread work is
     /// the closures it hands the scheduler — the timer, a write, an orphan
-    /// removal — and none of them may reach Lua: every `&Lua`-taking entry
+    /// removal, the look for vanished files — and none of them may reach Lua: every `&Lua`-taking entry
     /// point of this module runs on the main thread. `Lua` is `Send` under
     /// mlua's `send` feature, so a captured handle would compile; each
     /// spawned body is scanned for one instead.
@@ -1547,8 +1877,8 @@ mod tests {
             rest = &body[end..];
         }
         assert_eq!(
-            bodies, 3,
-            "the spawn sites: the timer, a write, an orphan removal"
+            bodies, 4,
+            "the spawn sites: the timer, a write, an orphan removal, the look for vanished files"
         );
     }
 
@@ -2133,6 +2463,181 @@ mod tests {
         f.settle().await;
         assert_eq!(text_of(&f.own(&path)).await, "more typed one\n");
         assert!(journalable(&f), "a landed write clears the failure");
+    }
+
+    // ── Settled for now, and settled on disk (WS-20/WS-21) ───────────
+
+    impl Fixture {
+        /// Run a recheck, and let what it starts land: first the look for
+        /// vanished files, then the writes that look asks for.
+        async fn recheck(&self) {
+            {
+                let mut state = self.rt.lua().app_data_mut::<JournalState>().unwrap();
+                assert!(state.recheck_at.is_some(), "no recheck is due");
+                state.recheck_at = Some(Instant::now());
+            }
+            assert!(drain(self.rt.lua()));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let jobs = {
+                    let state = self.rt.lua().app_data_ref::<JournalState>().unwrap();
+                    state.scheduler.active_job_count()
+                };
+                // The recheck's own timer is the one job that stays.
+                if jobs <= 1 && io_effects::pending_writes(self.rt.lua()) == 0 {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "a journal job never finished");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            drain(self.rt.lua());
+            self.settle().await;
+        }
+
+        fn kept(&self) -> bool {
+            self.rt.eval("return iota.recovery.__kept(BUF)").unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_vanished_journal_is_written_again_with_no_edit() {
+        let mut f = fixture();
+        let path = f.open("a.txt", "one\n").await;
+        f.journal_typed("typed ").await;
+        let own = f.own(&path);
+        fs_err::remove_file(&own).unwrap();
+        let ticks = f.ticks();
+        f.recheck().await;
+        f.settle().await;
+
+        assert_eq!(text_of(&own).await, "typed one\n");
+        assert!(f.ticks() > ticks, "the rewrite is a tick of its own");
+        assert!(f.kept());
+    }
+
+    /// The recheck asks everything again: a buffer declined or over the cap
+    /// had nothing to do at its version, and that can change with no edit.
+    #[tokio::test]
+    async fn a_recheck_journals_a_buffer_that_was_kept_out_before() {
+        let mut f = fixture();
+        let path = f.open("a.txt", "one\n").await;
+        f.rt.exec("DECLINE = true").unwrap();
+        f.journal_typed("typed ").await;
+        assert!(f.journals().is_empty());
+        assert!(!f.kept());
+
+        f.rt.exec("DECLINE = false").unwrap();
+        let ticks = f.ticks();
+        f.recheck().await;
+        assert_eq!(text_of(&f.own(&path)).await, "typed one\n");
+        assert!(f.kept());
+        assert_eq!(f.ticks(), ticks, "a recheck is not a tick");
+
+        set_cap(f.rt.lua(), 2);
+        f.recheck().await;
+        assert!(f.journals().is_empty(), "the cap came down");
+        assert!(!f.kept());
+        set_cap(f.rt.lua(), 1024);
+        f.recheck().await;
+        assert!(f.kept());
+
+        f.rt.exec("DECLINE = true").unwrap();
+        f.recheck().await;
+        assert!(f.journals().is_empty(), "the policy changed its mind");
+        assert!(!f.kept());
+    }
+
+    #[tokio::test]
+    async fn the_recheck_runs_only_while_something_is_unsaved() {
+        let mut f = fixture();
+        f.open("a.txt", "one\n").await;
+        f.journal_typed("typed ").await;
+        let recheck_at = |f: &Fixture| {
+            let state = f.rt.lua().app_data_ref::<JournalState>().unwrap();
+            (state.recheck_at, state.timer_at)
+        };
+        let (due, timer) = recheck_at(&f);
+        assert!(due.is_some());
+        assert_eq!(due, timer, "and its timer is out");
+
+        f.run("t-save", &[]).await;
+        note_edits(f.rt.lua());
+        f.rt.exec("iota.recovery.__arm()").unwrap();
+        assert!(drain(f.rt.lua()));
+        assert_eq!(recheck_at(&f).0, None);
+    }
+
+    /// A buffer bound to another path is another file's unsaved changes.
+    #[tokio::test]
+    async fn a_new_path_is_journaled_under_its_own_name() {
+        let mut f = fixture();
+        f.open("a.txt", "one\n").await;
+        f.journal_typed("typed ").await;
+        let moved = f.path("b.txt");
+        f.rt.lua().globals().set("MOVED", moved.as_str()).unwrap();
+        f.rt.exec("BUF:set_file_path(MOVED)").unwrap();
+
+        f.recheck().await;
+        f.settle().await;
+
+        assert_eq!(f.journals(), vec![f.own(&moved)]);
+        assert!(f.kept());
+    }
+
+    #[tokio::test]
+    async fn kept_means_a_file_on_disk_with_this_very_text() {
+        let mut f = fixture();
+        let path = f.open("a.txt", "one\n").await;
+        assert!(!f.kept(), "nothing written");
+
+        f.type_text("typed ");
+        assert!(drain(f.rt.lua()));
+        assert!(!f.kept(), "spawned is not landed");
+        f.settle().await;
+        assert!(f.kept());
+
+        f.type_text("more ");
+        assert!(!f.kept(), "older text");
+        assert!(drain(f.rt.lua()));
+        f.settle().await;
+        assert!(f.kept());
+
+        f.rt.exec("iota.paths.state = '/elsewhere'").unwrap();
+        assert!(!f.kept(), "the next start would not look here");
+        f.rt.exec("iota.paths.state = STATE").unwrap();
+        fs_err::remove_file(f.own(&path)).unwrap();
+        assert!(!f.kept(), "removed behind our back");
+    }
+
+    /// The exit has no session left to tell, so what its flush could not write
+    /// is counted for the log. What was never to be written is not.
+    #[tokio::test]
+    async fn the_exit_reports_the_text_its_flush_did_not_keep() {
+        let mut f = fixture();
+        let path = f.open("a.txt", "one\n").await;
+        f.type_text("typed ");
+        flush(f.rt.lua());
+        f.settle().await;
+        flush(f.rt.lua());
+        assert_eq!(report_unkept(f.rt.lua()), 0, "kept");
+
+        fs_err::remove_dir_all(f.dir()).unwrap();
+        fs_err::write(f.dir(), "in the way").unwrap();
+        flush(f.rt.lua());
+        assert_eq!(report_unkept(f.rt.lua()), 1, "still being written");
+        f.settle().await;
+        assert_eq!(report_unkept(f.rt.lua()), 1, "failed");
+
+        fs_err::remove_file(f.dir()).unwrap();
+        flush(f.rt.lua());
+        f.settle().await;
+        assert_eq!(report_unkept(f.rt.lua()), 0, "the retry kept it");
+        assert_eq!(text_of(&f.own(&path)).await, "typed one\n");
+
+        f.rt.exec("DECLINE = true").unwrap();
+        flush(f.rt.lua());
+        f.settle().await;
+        assert_eq!(report_unkept(f.rt.lua()), 0, "declined, not failed");
     }
 
     // ── Listing and recovery (WS-22) ─────────────────────────────────

@@ -1,5 +1,7 @@
 use thiserror::Error;
 
+use crate::io::FileIdentity;
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Error)]
@@ -69,12 +71,18 @@ pub enum Error {
         /// A file exists where none was expected (a new-file open, a save-as),
         /// as opposed to a known file whose identity moved.
         appeared: bool,
+        /// The file the write found; `None` when the target vanished again.
+        found: Option<FileIdentity>,
     },
 
     /// An existing file the process may not write. A rename would replace it
     /// all the same, so a save has to be forced to do that.
     #[error("{path} is read-only")]
-    ReadOnly { path: camino::Utf8PathBuf },
+    ReadOnly {
+        path: camino::Utf8PathBuf,
+        /// The file the write found.
+        found: FileIdentity,
+    },
 
     #[error("journal {path}: {reason}")]
     MalformedJournal {

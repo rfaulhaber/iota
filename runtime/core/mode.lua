@@ -165,10 +165,11 @@ local function file_info(payload)
   }
 end
 
--- The `buffer-open` handler (M-4): recompute the desired mode set and diff it
--- against what is active — exit the departed, enter the arrived, store the new
--- ordered set. Re-opening the same type is a no-op; switching type swaps.
-local function on_buffer_open(payload)
+-- Recompute the desired mode set for `payload` (`{ view, buffer, path }`, the
+-- `buffer-open` shape) and diff it against what is active (M-4) — exit the
+-- departed, enter the arrived, store the new ordered set. Re-opening the same
+-- type is a no-op; switching type swaps.
+function iota.mode.__redetect(payload)
   local buffer, view = payload.buffer, payload.view
   if not buffer then return end
   local bufid = buffer:id()
@@ -191,7 +192,7 @@ local function on_buffer_open(payload)
   iota.mode.__active[bufid] = desired
 end
 
-iota.hook.add("buffer-open", on_buffer_open, { id = "mode-activation" })
+iota.hook.add("buffer-open", iota.mode.__redetect, { id = "mode-activation" })
 
 -- The keymap candidate maps an open buffer's active modes contribute, highest
 -- category priority first (the stored order). Consulted by `iota.keymap.walk`

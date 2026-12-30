@@ -95,12 +95,17 @@ iota.settings.define{
   doc = "Journal this buffer's unsaved changes so a crash does not lose them",
 }
 
--- Asked by the journal's drain, at each tick, of every modified buffer that has
--- changed since it was journaled. The setting turns journaling off, not the tick.
+-- Asked by the journal's drain, at each tick, of every modified buffer. The
+-- setting turns journaling off, not the tick.
 function iota.recovery.__journal_policy(buf)
   return iota.settings.get("recovery.journal", { buffer = buf }) ~= false
     and not iota.buffer.is_transient(buf)
 end
+
+-- A buffer whose journaling was just turned on, or off, waits for no edit.
+iota.hook.add("setting-changed", function(ev)
+  if ev and ev.name == "recovery.journal" and iota.recovery.__arm then iota.recovery.__arm() end
+end, { id = "recovery.setting-changed" })
 
 local function resolve(path)
   if iota.io and iota.io.resolve then return iota.io.resolve(path) end
@@ -410,22 +415,44 @@ local function allowed(buf)
   return not ok or verdict
 end
 
+-- Write out the journals and wait for them [yields], for a bounded time. Returns
+-- false where nothing can wait.
+local function flush()
+  if not (coroutine.isyieldable() and iota.recovery.__flush) then return false end
+  local again, limit, left
+  while true do
+    again, limit, left = iota.recovery.__flush(limit)
+    if not again then return true end
+    coroutine.yield({ __effect = "journal_wait", ms = left })
+  end
+end
+
 -- How many buffers with unsaved text the server's exit would keep in the
--- journal, and how many it would lose (WS-21). The engine's `__journalable`
--- answers for what it can write (a state directory, unsaved text, under the
--- cap, a path a header can carry, no failure the last time), the policy for what
--- it may, and `__writable` for whether the directory takes a file at this
--- moment. An emptied scratch and a results buffer hold nobody's work and are in
--- neither count.
+-- journal, and how many it would lose (WS-21) [yields, inside a command]. The
+-- journals are written first, so kept means that one on disk holds the buffer's
+-- text as it is; a write that fails, or has not landed in time, counts as lost.
+-- Outside a command, where nothing can wait, the count is a forecast: the
+-- engine's `__journalable` answers for what it can write (a state directory,
+-- unsaved text, under the cap, a path a header can carry, no failure the last
+-- time), the policy for what it may, and `__writable` for whether the directory
+-- takes a file at this moment. An emptied scratch and a results buffer hold
+-- nobody's work and are in neither count.
 function iota.recovery.__at_exit()
+  local written = flush()
   local journalable = iota.recovery.__journalable
   local kept, lost, writable = 0, 0, nil
   for _, buf in ipairs(iota.buffers()) do
     if buf:is_modified() and (buf:file_path() or buf:len_bytes() > 0)
         and not iota.buffer.is_transient(buf) then
-      local keeps = journalable and journalable(buf) and allowed(buf)
-      if keeps and writable == nil then writable = iota.recovery.__writable() end
-      if keeps and writable then
+      local keeps
+      if written then
+        keeps = iota.recovery.__kept(buf)
+      else
+        keeps = journalable and journalable(buf) and allowed(buf)
+        if keeps and writable == nil then writable = iota.recovery.__writable() end
+        keeps = keeps and writable
+      end
+      if keeps then
         kept = kept + 1
       else
         lost = lost + 1

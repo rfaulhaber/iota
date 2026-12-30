@@ -397,17 +397,20 @@ end
 -- `nil, { code, message }` on refusal (lossy/no-path/in-flight), a write failure
 -- (`io_write`), a file that changed on disk since the buffer read it
 -- (`changed_on_disk`, async-loop.org §8.5) or one this process may not write
--- (`read_only`) — `opts.force` skips those two checks. Refusals the buffer alone
--- decides surface before the yield, so a doomed save never demotes.
+-- (`read_only`). Those two carry the file that was found as `seen`; passed back
+-- as `opts.seen` once the user agrees, it lets the save replace that file, and a
+-- file written since is refused again. `opts.force` skips both checks. Refusals
+-- the buffer alone decides surface before the yield, so a doomed save never
+-- demotes.
 function iota.io.save(view, path, opts)
   must_park("iota.io.save")
   local token, err = view:stage_save(path, opts)
   if not token then
     return nil, err
   end
-  local ok, why, code = coroutine.yield({ __effect = "io", token = token })
+  local ok, why, code, seen = coroutine.yield({ __effect = "io", token = token })
   if not ok then
-    return nil, { code = code or "io_write", message = why }
+    return nil, { code = code or "io_write", message = why, seen = seen }
   end
   return view:commit_save(token)
 end
@@ -523,8 +526,9 @@ end
 -- quitting command's coroutine (workspaces_sessions.org WS-13); the effect is
 -- pushed only after every handler — and any write it parked on — has finished.
 --
--- Before either, when the server is about to stop and unsaved text would go
--- with it (WS-21), the person is asked, and anything but yes stays. `opts.force`
+-- Before either, when the server is about to stop, the journals are written, and
+-- if unsaved text would still go with it (WS-21) the person is asked, and
+-- anything but yes stays. `opts.force`
 -- skips the question, and a context that cannot park is not asked: it has nobody
 -- to wait for.
 local function may_leave(kind, opts)

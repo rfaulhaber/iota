@@ -711,10 +711,12 @@ iota.buffer.is_open = is_open
 -- Whether `buf` is a results surface (the `search-results` mode): filled by
 -- inserts, so `is_modified` reads true, yet nothing in it is the user's
 -- work. Counts of unsaved buffers and refusals that protect them skip these.
+-- A buffer with a file is never one, whatever its mode: saving results to a
+-- file makes them the user's.
 function iota.buffer.is_transient(buf)
   if not (iota.mode and iota.mode.active) then return false end
   for _, name in ipairs(iota.mode.active(buf)) do
-    if name == "search-results" then return true end
+    if name == "search-results" then return is_open(buf) and buf:file_path() == nil end
   end
   return false
 end
@@ -813,7 +815,9 @@ end
 -- Open `path` in the focused window [yields]: an already-open buffer is
 -- shown (a switch); an untouched unnamed scratch buffer (the startup buffer)
 -- is loaded in place, vim's rule, so the first `:e` leaves no empty buffer
--- behind; otherwise the file loads into a new buffer that is then shown.
+-- behind; otherwise the file loads into a new buffer that is then shown. An
+-- empty results buffer is not such a scratch: whichever command fills the
+-- results next would clear the file out of it.
 -- Returns `view, status, kind` with `kind` = "switched" | "loaded", or
 -- `nil, err`.
 function iota.buffer.open(ctx, path)
@@ -826,7 +830,8 @@ function iota.buffer.open(ctx, path)
   local t = tree_for(ctx)
   local view = t.focus.view
   local cur = view:buffer()
-  if cur:file_path() == nil and not cur:is_modified() and cur:len_bytes() == 0 then
+  if cur:file_path() == nil and not cur:is_modified() and cur:len_bytes() == 0
+      and not iota.buffer.is_transient(cur) then
     local status, err = iota.io.edit(view, path)
     if not status then return nil, err end
     iota.workspace.place(cur, path, ctx.workspace)
