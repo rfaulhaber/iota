@@ -13,7 +13,7 @@
 //! layer keeps its own app-data state beside the editor's, so borrows are
 //! scoped per phase instead of held across the whole render.
 
-use iota_core::buffer::{Buffer, BufferId};
+use iota_core::buffer::Buffer;
 use iota_core::editor::Editor;
 use iota_core::view::{View, ViewId as CoreViewId};
 use iota_lua::diagnostics;
@@ -76,6 +76,14 @@ pub(crate) struct RenderState {
     pub(crate) selection_sig: u64,
 }
 
+impl RenderState {
+    /// Whether the primary caret was inside the viewport.
+    fn shows_caret(&self) -> bool {
+        self.caret
+            .is_some_and(|(line, _)| (self.top_line..self.top_line + self.height).contains(&line))
+    }
+}
+
 /// One render message: a full snapshot or a damaged-line delta.
 pub(crate) enum Render {
     Snapshot(ViewSnapshot),
@@ -98,6 +106,7 @@ pub(crate) fn render(
         height,
         version,
         caret,
+        carried,
         path,
         mut damage,
         overlay_epoch,
@@ -109,13 +118,13 @@ pub(crate) fn render(
         // G1-2/G1-5: the view carries its own height (last focuser/resizer
         // wins), read here in place of the per-connection height.
         let height = view.viewport_height() as u64;
-        let scroll_top = view.scroll_top();
-        let (top_line, version, caret, path, selection_sig) = {
+        let (top_line, version, caret, carried, path, selection_sig) = {
             let buffer = editor.buffer(buffer_id)?;
             (
-                buffer.byte_to_line(scroll_top).unwrap_or(0) as u64,
+                buffer.byte_to_line(view.scroll_top(buffer)).unwrap_or(0) as u64,
                 buffer.version(),
                 primary_caret(view, buffer),
+                view.caret_was_carried(buffer),
                 buffer.file_path().map(|p| p.to_string()),
                 selection_signature(view, buffer),
             )
@@ -135,6 +144,7 @@ pub(crate) fn render(
             height,
             version,
             caret,
+            carried,
             path,
             damage,
             overlay_epoch,
@@ -151,18 +161,30 @@ pub(crate) fn render(
     // was ever seen. A view's first render counts as a move: no peek can exist
     // yet, and a caret placed before the view was ever drawn (a restored
     // session, a buffer switch) must not start off-screen
-    // (workspaces_sessions.org WS-10). This runs before the viewport-changed
-    // test below, so a clamped render naturally re-snapshots.
+    // (workspaces_sessions.org WS-10).
+    //
+    // A caret that edits elsewhere carried along did not move in that sense,
+    // whatever line and column it has now: a peek stays a peek. But one that
+    // was in sight stays in sight, whether text arrived between it and the
+    // top line or the top line left it behind. This runs before the
+    // viewport-changed test below, so a clamped render naturally
+    // re-snapshots.
     if let Some((caret_line, _)) = caret
-        && last.as_ref().is_none_or(|prev| prev.caret != caret)
         && (caret_line < top_line || caret_line >= top_line + height)
+        && last.as_ref().is_none_or(|prev| {
+            let moved = !carried && prev.caret != caret;
+            moved || (prev.version != version && prev.shows_caret())
+        })
     {
         top_line = if caret_line < top_line {
             caret_line
         } else {
             caret_line - (height - 1)
         };
-        set_scroll_line(lua, core_view, buffer_id, top_line);
+        set_scroll_line(lua, core_view, top_line);
+    }
+    if let Some((view, buffer)) = lua.app_data_mut::<Editor>()?.view_and_buffer_mut(core_view) {
+        view.set_drawn_caret(buffer);
     }
 
     // Sync the syntax tree and fold in lines whose highlighting changed
@@ -341,7 +363,7 @@ pub(crate) fn snapshot(
         // G1-2: the viewport spans the view's own height from its scroll top.
         let height = view.viewport_height();
         let buffer = editor.buffer(buffer_id)?;
-        let top_line = buffer.byte_to_line(view.scroll_top()).unwrap_or(0);
+        let top_line = buffer.byte_to_line(view.scroll_top(buffer)).unwrap_or(0);
         let end = (top_line + height).min(buffer.len_lines());
         let indices: Vec<usize> = (top_line..end).collect();
         (
@@ -563,18 +585,12 @@ fn primary_caret(view: &View, buffer: &Buffer) -> Option<(u64, u64)> {
 
 /// Move `core`'s scroll top to the byte offset of `line` (the G1-1 clamp),
 /// using the same line→byte conversion `ViewportMoved` performs.
-fn set_scroll_line(lua: &Lua, core: CoreViewId, buffer_id: BufferId, line: u64) {
-    let Some(mut editor) = lua.app_data_mut::<Editor>() else {
-        return;
-    };
-    let Some(offset) = editor
-        .buffer(buffer_id)
-        .and_then(|buffer| buffer.line_to_byte(line as usize).ok())
-    else {
-        return;
-    };
-    if let Some(view) = editor.view_mut(core) {
-        view.set_scroll_top(offset);
+fn set_scroll_line(lua: &Lua, core: CoreViewId, line: u64) {
+    if let Some(mut editor) = lua.app_data_mut::<Editor>()
+        && let Some((view, buffer)) = editor.view_and_buffer_mut(core)
+        && let Ok(offset) = buffer.line_to_byte(line as usize)
+    {
+        view.set_scroll_top(buffer, offset);
     }
 }
 
@@ -681,6 +697,7 @@ mod tests {
     // ── Overlay merge (docs/search.org §5) ────────────────────────────
 
     use iota_core::buffer::BufferId;
+    use iota_core::edit::EditOp;
     use iota_core::view::Overlay;
 
     /// A view on `buffer` with a "search" overlay of `spans`, stamped with
@@ -1060,12 +1077,168 @@ mod tests {
         assert!(snapshot.lines.iter().any(|line| line.line == 200));
 
         let editor = lua.app_data_ref::<Editor>().unwrap();
-        let scroll_top = editor.view(core_view).unwrap().scroll_top();
+        let scroll_top = editor
+            .view(core_view)
+            .unwrap()
+            .scroll_top(editor.buffer(id).unwrap());
         let expected = editor
             .buffer(id)
             .unwrap()
             .line_to_byte(state.top_line as usize)
             .unwrap();
         assert_eq!(scroll_top, expected, "the clamp persists the new scroll");
+    }
+
+    // ── Edits made elsewhere (DESIGN §3.2) ───────────────────────────────
+
+    /// Two views on thirty numbered lines, five rows each. The second is
+    /// scrolled to line 10 with its caret on line `caret`, and drawn once.
+    async fn typing_and_watching(
+        caret: usize,
+    ) -> (
+        iota_lua::runtime::LuaRuntime,
+        BufferId,
+        CoreViewId,
+        CoreViewId,
+        RenderState,
+    ) {
+        let text: String = (0..30).map(|i| format!("line {i}\n")).collect();
+        let (runtime, id, typing) = runtime_with_view(&text).await;
+        let watching = {
+            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+            let watching = editor.open_view(id).unwrap();
+            let (view, buffer) = editor.view_and_buffer_mut(watching).unwrap();
+            view.set_viewport_height(5);
+            let (top, at) = (
+                buffer.line_to_byte(10).unwrap(),
+                buffer.line_to_byte(caret).unwrap(),
+            );
+            view.primary().move_to(buffer, at + 2).unwrap();
+            view.set_scroll_top(buffer, top);
+            watching
+        };
+        let state = draw(&runtime, watching, None);
+        // A first draw reveals the caret; a peek away from it comes after.
+        set_scroll_line(runtime.lua(), watching, 10);
+        let state = draw(&runtime, watching, Some(state));
+        assert_eq!(state.top_line, 10);
+        (runtime, id, typing, watching, state)
+    }
+
+    fn draw(
+        runtime: &iota_lua::runtime::LuaRuntime,
+        view: CoreViewId,
+        last: Option<RenderState>,
+    ) -> RenderState {
+        render(runtime.lua(), view, WireViewId(0), last).unwrap().1
+    }
+
+    fn edit(
+        runtime: &iota_lua::runtime::LuaRuntime,
+        view: CoreViewId,
+        line: usize,
+        delete: usize,
+        text: &str,
+    ) {
+        let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+        let buffer = editor.buffer(editor.view(view).unwrap().buffer_id());
+        let at = buffer.unwrap().line_to_byte(line).unwrap();
+        let end = buffer.unwrap().line_to_byte(line + delete).unwrap();
+        editor
+            .edit(
+                view,
+                &[
+                    EditOp::Delete { range: at..end },
+                    EditOp::Insert {
+                        at,
+                        text: text.to_owned(),
+                    },
+                ],
+            )
+            .unwrap();
+    }
+
+    fn caret_line(state: &RenderState) -> u64 {
+        state.caret.unwrap().0
+    }
+
+    #[tokio::test]
+    async fn an_edit_above_a_window_does_not_scroll_it() {
+        let (runtime, _, typing, watching, state) = typing_and_watching(12).await;
+        edit(&runtime, typing, 0, 0, "one\ntwo\nthree\n");
+        let state = draw(&runtime, watching, Some(state));
+        assert_eq!((state.top_line, caret_line(&state)), (13, 15));
+        edit(&runtime, typing, 0, 6, "");
+        let state = draw(&runtime, watching, Some(state));
+        assert_eq!((state.top_line, caret_line(&state)), (7, 9));
+        for _ in 0..2 {
+            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+            assert!(editor.undo(typing).unwrap());
+        }
+        let state = draw(&runtime, watching, Some(state));
+        assert_eq!((state.top_line, caret_line(&state)), (10, 12));
+    }
+
+    /// The caret is on line 25, out of sight: the window was wheeled away.
+    /// An edit above changes its line number without having moved it.
+    #[tokio::test]
+    async fn an_edit_above_a_peeking_window_leaves_the_peek() {
+        let (runtime, _, typing, watching, state) = typing_and_watching(25).await;
+        edit(&runtime, typing, 0, 0, "one\ntwo\n");
+        let state = draw(&runtime, watching, Some(state));
+        assert_eq!((state.top_line, caret_line(&state)), (12, 27));
+        edit(&runtime, typing, 20, 0, "below\n");
+        let state = draw(&runtime, watching, Some(state));
+        assert_eq!((state.top_line, caret_line(&state)), (12, 28));
+
+        // Typing in the peeking window itself brings its caret back.
+        {
+            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+            let head = {
+                let view = editor.view(watching).unwrap();
+                let buffer = editor.buffer(view.buffer_id()).unwrap();
+                view.primary().head_offset(buffer).unwrap()
+            };
+            editor
+                .edit(
+                    watching,
+                    &[EditOp::Insert {
+                        at: head,
+                        text: "x".to_owned(),
+                    }],
+                )
+                .unwrap();
+        }
+        let state = draw(&runtime, watching, Some(state));
+        assert_eq!((state.top_line, caret_line(&state)), (24, 28));
+    }
+
+    #[tokio::test]
+    async fn a_caret_pushed_out_of_sight_by_another_window_stays_visible() {
+        let (runtime, id, typing, watching, state) = typing_and_watching(13).await;
+        edit(&runtime, typing, 12, 0, "a\nb\nc\nd\ne\n");
+        let state = draw(&runtime, watching, Some(state));
+        assert_eq!((state.top_line, caret_line(&state)), (14, 18));
+
+        // The whole text replaced, by a reload or a format: the carets go to
+        // the end with the text that held them, and the window goes along.
+        {
+            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+            let len = editor.buffer(id).unwrap().len_bytes();
+            editor
+                .transact_buffer(id, |buffer| {
+                    buffer.apply(&[
+                        EditOp::Delete { range: 0..len },
+                        EditOp::Insert {
+                            at: 0,
+                            text: "row\n".repeat(40),
+                        },
+                    ])?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let state = draw(&runtime, watching, Some(state));
+        assert!(state.shows_caret());
     }
 }

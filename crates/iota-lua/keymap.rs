@@ -402,13 +402,21 @@ fn forget_pending(lua: &Lua, view: ViewId) -> mlua::Result<()> {
     Ok(())
 }
 
+/// The largest count a prefix can spell; digits past it change nothing. vim's
+/// own limit: high enough to name any line of any file (`{count}G`), and low
+/// enough that a package can multiply one by another, or by a window's
+/// height, in Lua's integers. It does not bound what a command does with the
+/// count. That is each counted loop's own part: it stops at the first step
+/// that moves nothing, so its cost is the text's and not the number's.
+const MAX_COUNT: u32 = 99_999_999;
+
 /// Multiply the counts on either side of a register prefix (§9.4). Absent
 /// factors are 1, but if *both* are absent the result stays `None` so
 /// "no count was given" remains distinguishable from an explicit `1`.
 fn combine_counts(before: Option<u32>, after: Option<u32>) -> Option<u32> {
     match (before, after) {
         (None, None) => None,
-        (a, b) => Some(a.unwrap_or(1).saturating_mul(b.unwrap_or(1))),
+        (a, b) => Some(a.unwrap_or(1).saturating_mul(b.unwrap_or(1)).min(MAX_COUNT)),
     }
 }
 
@@ -598,7 +606,7 @@ impl InputRouter {
                 && (digit != 0 || pending.count.is_some())
             {
                 let acc = pending.count.unwrap_or(0);
-                pending.count = Some(acc.saturating_mul(10).saturating_add(digit));
+                pending.count = Some(acc.saturating_mul(10).saturating_add(digit).min(MAX_COUNT));
                 return Ok(());
             }
         }

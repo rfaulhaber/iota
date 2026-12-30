@@ -4,8 +4,8 @@
 //! a designated primary, and a scroll position (DESIGN §2.1, §3.1). Cursors
 //! belong to views, never to buffers; two views of the same buffer have
 //! independent cursors and scroll. Because cursors are marks in the buffer,
-//! every view's cursors remap automatically when the buffer is edited — no
-//! matter which view drove the edit (§3.2).
+//! and the scroll position an anchor in it, every view's remap automatically
+//! when the buffer is edited — no matter which view drove the edit (§3.2).
 //!
 //! A view references its buffer by id only. Operations that create, move, or
 //! remove cursors therefore take the owning [`Buffer`] so they can manage the
@@ -15,10 +15,12 @@ use std::collections::HashMap;
 
 use slotmap::new_key_type;
 
+use crate::anchor::AnchorId;
 use crate::buffer::{Buffer, BufferId};
 use crate::cursor::{Cursor, CursorKind, CursorSnapshot, ResolvedCursor};
 use crate::edit::ByteRange;
 use crate::error::{Error, Result};
+use crate::mark::{Bias, MarkId};
 
 new_key_type! {
     /// Stable identifier for a view within the editor.
@@ -47,9 +49,14 @@ pub struct View {
     buffer: BufferId,
     cursors: Vec<Cursor>,
     primary: usize,
-    /// Byte offset of the start of the topmost visible line. A simple scroll
-    /// model for now; it can become a mark-backed anchor later.
-    scroll_top: usize,
+    /// The topmost visible line, anchored in the buffer so an edit made
+    /// elsewhere does not scroll the text under it.
+    scroll_top: AnchorId,
+    /// Where the primary caret was when the view was last drawn, as a mark:
+    /// a caret still on it has been carried by edits and moved by nothing
+    /// else. `None` until the first draw, and from an edit made through this
+    /// view until the next.
+    drawn_caret: Option<MarkId>,
     /// Visible text rows (G1-2). View-scoped because scroll is view-scoped:
     /// mirrors at different terminal sizes share one viewport, so the last
     /// reported size wins — the same rule scroll already follows. Written from
@@ -89,7 +96,8 @@ impl View {
             buffer: buffer_id,
             cursors: vec![cursor],
             primary: 0,
-            scroll_top: 0,
+            scroll_top: buffer.create_scroll_anchor(),
+            drawn_caret: None,
             viewport_height: DEFAULT_VIEWPORT_HEIGHT,
             state: DEFAULT_STATE.to_owned(),
             overlays: HashMap::new(),
@@ -288,9 +296,11 @@ impl View {
             .unwrap_or(self.cursors.len() - 1);
     }
 
-    /// Free the marks of every cursor — call before dropping the view so its
-    /// marks don't linger in the buffer.
+    /// Free the marks of every cursor and the scroll anchor — call before
+    /// dropping the view so they don't linger in the buffer.
     pub fn release(&mut self, buffer: &mut Buffer) {
+        buffer.remove_scroll_anchor(self.scroll_top);
+        self.forget_drawn_caret(buffer);
         for cursor in &self.cursors {
             free_marks(buffer, cursor);
         }
@@ -347,12 +357,49 @@ impl View {
 
     // ── Scroll ───────────────────────────────────────────────────────
 
-    pub fn scroll_top(&self) -> usize {
+    /// Byte offset of the topmost visible line: its start, or a place inside
+    /// it once a deletion has joined it onto the line before.
+    pub fn scroll_top(&self, buffer: &Buffer) -> usize {
+        buffer.scroll_anchor(self.scroll_top).unwrap_or(0)
+    }
+
+    /// Put the line starting at `offset` at the top.
+    pub fn set_scroll_top(&mut self, buffer: &mut Buffer, offset: usize) {
+        buffer.set_scroll_anchor(self.scroll_top, offset);
+    }
+
+    /// The anchor behind [`scroll_top`](View::scroll_top).
+    pub(crate) fn scroll_anchor(&self) -> AnchorId {
         self.scroll_top
     }
 
-    pub fn set_scroll_top(&mut self, offset: usize) {
-        self.scroll_top = offset;
+    /// Record the primary caret as drawn where it is.
+    pub fn set_drawn_caret(&mut self, buffer: &mut Buffer) {
+        let Some(head) = self.primary().head_offset(buffer) else {
+            return;
+        };
+        let kept = self
+            .drawn_caret
+            .is_some_and(|mark| buffer.set_mark(mark, head).unwrap_or(false));
+        if !kept {
+            // The caret's own gravity, so the two ride an insertion together.
+            self.drawn_caret = buffer.create_mark(head, Bias::After).ok();
+        }
+    }
+
+    /// Whether whatever moved the primary caret since it was last drawn was
+    /// edits made elsewhere, and nothing this view did.
+    pub fn caret_was_carried(&self, buffer: &Buffer) -> bool {
+        self.drawn_caret
+            .and_then(|mark| buffer.mark_offset(mark))
+            .is_some_and(|drawn| self.primary().head_offset(buffer) == Some(drawn))
+    }
+
+    /// This view edited its buffer: where its caret goes is its own doing.
+    pub(crate) fn forget_drawn_caret(&mut self, buffer: &mut Buffer) {
+        if let Some(mark) = self.drawn_caret.take() {
+            buffer.remove_mark(mark);
+        }
     }
 
     /// Visible text rows (G1-2): the last size a client reported, 24 until one

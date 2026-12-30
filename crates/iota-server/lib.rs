@@ -2407,20 +2407,11 @@ fn set_view_height(runtime: &LuaRuntime, core: CoreViewId, height: u64) {
 }
 
 fn set_scroll(runtime: &LuaRuntime, core: CoreViewId, top_line: u64) {
-    let Some(mut editor) = runtime.lua().app_data_mut::<Editor>() else {
-        return;
-    };
-    let Some(buffer_id) = editor.view(core).map(|view| view.buffer_id()) else {
-        return;
-    };
-    let Some(offset) = editor
-        .buffer(buffer_id)
-        .and_then(|buffer| buffer.line_to_byte(top_line as usize).ok())
-    else {
-        return;
-    };
-    if let Some(view) = editor.view_mut(core) {
-        view.set_scroll_top(offset);
+    if let Some(mut editor) = runtime.lua().app_data_mut::<Editor>()
+        && let Some((view, buffer)) = editor.view_and_buffer_mut(core)
+        && let Ok(offset) = buffer.line_to_byte(top_line as usize)
+    {
+        view.set_scroll_top(buffer, offset);
     }
 }
 
@@ -2584,7 +2575,7 @@ fn view_viewport(runtime: &LuaRuntime, core: CoreViewId) -> Option<(u64, u64)> {
     let view = editor.view(core)?;
     let height = view.viewport_height() as u64;
     let buffer = editor.buffer(view.buffer_id())?;
-    let top = buffer.byte_to_line(view.scroll_top()).unwrap_or(0) as u64;
+    let top = buffer.byte_to_line(view.scroll_top(buffer)).unwrap_or(0) as u64;
     Some((top, height))
 }
 

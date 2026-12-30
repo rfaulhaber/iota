@@ -103,6 +103,7 @@ to views.
   the same view.
 - Edits are buffer-level: every view of a buffer sees an edit immediately;
   non-acting views' cursors remap via marks.
+- A view's top line is a /scroll anchor/ in the buffer (=iota-core/anchor.rs=), stepped through every change beside the marks: an edit above it in another window, by a language server, a reload or an undo moves its line number and not the text in the window. A line opened at the top line's start shows at the top of the window it was typed in and goes above the top line of any other. Replaced text keeps the top at the same line number within it. A caret an edit elsewhere leaves outside a viewport it was inside of is scrolled back into sight; one that was already outside (a wheel peek) is left there.
 - View lifecycle: a view closes with its last window. Its cursor set is
   snapshotted first and kept per path by the session layer, so a window that
   returns to the buffer — or a restored session — gets the cursors back
@@ -198,8 +199,7 @@ Every command invocation runs in a fresh Lua coroutine.
 ** 4.3 Marks
 A mark is a Rust-side position that the core remaps on every applied edit
 batch (bias: before/after, configurable per mark). Marks are the foundation
-for cursors, saved positions, demoted-coroutine captures, and view scroll
-anchors. Remapping folds each recorded change over each mark; for a
+for cursors, saved positions and demoted-coroutine captures. Remapping folds each recorded change over each mark; for a
 small batch that fold is a plain walk, and for a large batch over many
 marks (=MarkStore::remap= estimates the two costs) it runs over marks
 sorted by current offset with the shifts kept lazy in a Fenwick tree —

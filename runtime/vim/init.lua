@@ -86,7 +86,11 @@ local WORD_OPTS = { stop_at_empty_line = true }
 local function word_motion(scan, mode, inclusive, opts)
   return function(buf, head, count)
     local pos = head
-    for _ = 1, count do pos = scan(buf, pos, mode, opts) end
+    for _ = 1, count do
+      local nxt = scan(buf, pos, mode, opts)
+      if nxt == pos then break end
+      pos = nxt
+    end
     -- With no further word the scan runs to the end of the buffer, past a
     -- final newline; vim's caret stays on the last line — an inclusive
     -- motion's on its last character, which is what it includes.
@@ -181,7 +185,7 @@ local function is_empty_line(buf, line) return buf:line_content_len(line) == 0 e
 iota.motion.define("}", function(buf, head, count)
   local pos, last = head, iota.vim.last_line(buf)
   for _ = 1, count do
-    local l = buf:byte_to_line(pos)
+    local l, from = buf:byte_to_line(pos), pos
     if l > last then break end
     while l <= last and is_empty_line(buf, l) do l = l + 1 end
     while l <= last and not is_empty_line(buf, l) do l = l + 1 end
@@ -190,6 +194,7 @@ iota.motion.define("}", function(buf, head, count)
     else
       pos = buf:line_to_byte(l)
     end
+    if pos == from then break end
   end
   return pos, false
 end, { desc = "To the next paragraph boundary" })
@@ -199,7 +204,9 @@ iota.motion.define("{", function(buf, head, count)
     local l = math.min(buf:byte_to_line(pos), iota.vim.last_line(buf))
     while l > 0 and is_empty_line(buf, l) do l = l - 1 end
     while l > 0 and not is_empty_line(buf, l) do l = l - 1 end
-    pos = buf:line_to_byte(l)
+    local start = buf:line_to_byte(l)
+    if start == pos then break end
+    pos = start
   end
   return pos, false
 end, { desc = "To the previous paragraph boundary" })
@@ -237,37 +244,29 @@ local BRACKET_OPEN = { ["("] = ")", ["["] = "]", ["{"] = "}" }
 local BRACKET_CLOSE = { [")"] = "(", ["]"] = "[", ["}"] = "{" }
 
 local function match_forward(buf, from, open, close)
-  local len = buf:len_bytes()
-  local depth, p = 1, from
-  while p < len do
-    p = buf:next_boundary(p) or len
-    if p >= len then break end
-    local c = buf:char_at(p)
-    if c == open then depth = depth + 1
-    elseif c == close then
-      depth = depth - 1
-      if depth == 0 then return p end
-    end
-  end
-  return nil
+  return buf:find_unmatched(open, close, from, "forward")
 end
 
 -- The scan starts one boundary *before* `pos`, so a closer sitting at `pos`
 -- is never counted: whether `pos` is that closer or ordinary content inside
--- the pair, the first unmatched opener met going back is the one wanted,
--- and the depth starts at zero in both cases.
+-- the pair, the first unmatched opener met going back is the one wanted.
 local function match_backward(buf, pos, open, close)
-  local depth, p = 0, pos
-  while p > 0 do
-    p = buf:prev_boundary(p) or 0
-    local c = buf:char_at(p)
-    if c == close then depth = depth + 1
-    elseif c == open then
-      if depth == 0 then return p end
-      depth = depth - 1
-    end
+  return buf:find_unmatched(open, close, pos, "backward")
+end
+
+-- The first place in `text`, from its 1-based index `init` on, where a byte of
+-- the Lua character set `set` starts a character of the buffer, `text` being
+-- the buffer's from `base`. The set is ASCII, and after an ASCII byte such a
+-- one always starts a character; after anything else it may belong to a
+-- cluster already begun, which the buffer knows.
+local function find_delimiter(buf, base, text, set, init)
+  while true do
+    local i = text:find(set, init)
+    if not i then return nil end
+    local at = base + i - 1
+    if i > 1 and text:byte(i - 1) < 0x80 or buf:snap_to_boundary(at) == at then return i end
+    init = i + 1
   end
-  return nil
 end
 
 -- Scan forward on the caret's line for the first of `( ) [ ] { }`; jump to
@@ -276,15 +275,13 @@ end
 iota.motion.define("%", function(buf, head, _count)
   local line = buf:byte_to_line(head)
   local line_end = buf:line_to_byte(line) + buf:line_content_len(line)
-  local pos, ch = head, nil
-  while pos < line_end do
-    local c = buf:char_at(pos)
-    if BRACKET_OPEN[c] or BRACKET_CLOSE[c] then ch = c; break end
-    pos = buf:next_boundary(pos) or line_end
-  end
-  if not ch then return head, false end
-  local target = BRACKET_OPEN[ch] and match_forward(buf, pos, ch, BRACKET_OPEN[ch])
-    or match_backward(buf, pos, BRACKET_CLOSE[ch], ch)
+  local text = buf:slice(head, math.max(head, line_end))
+  local i = find_delimiter(buf, head, text, "[%(%)%[%]{}]", 1)
+  if not i then return head, false end
+  local pos, ch = head + i - 1, text:sub(i, i)
+  local target
+  if BRACKET_OPEN[ch] then target = match_forward(buf, pos, ch, BRACKET_OPEN[ch])
+  else target = match_backward(buf, pos, BRACKET_CLOSE[ch], ch) end
   if not target then return head, false end
   return target, true
 end, { desc = "To the bracket matching the first one on the line (inclusive)" })
@@ -444,19 +441,26 @@ end
 local function quote_spans(buf, line, quote)
   local start = buf:line_to_byte(line)
   local stop = start + buf:line_content_len(line)
-  local spans, open, pos = {}, nil, start
-  while pos < stop do
-    local c = buf:char_at(pos)
-    if c == "\\" then
-      pos = buf:next_boundary(pos) or stop
-      pos = buf:next_boundary(pos) or stop
+  local text, set = buf:slice(start, stop), "[\\" .. quote .. "]"
+  local spans, open = {}, nil
+  local i = find_delimiter(buf, start, text, set, 1)
+  while i do
+    local pos, nxt = start + i - 1, i + 1
+    if text:sub(i, i) == quote then
+      if open then spans[#spans + 1] = { open, pos }; open = nil
+      else open = pos end
     else
-      if c == quote then
-        if open then spans[#spans + 1] = { open, pos }; open = nil
-        else open = pos end
+      -- Past the backslash's own cluster and the one it escapes, a byte each
+      -- unless something outside ASCII extends them.
+      local escaped, following = text:byte(i + 1, i + 2)
+      if escaped and escaped < 0x80 and (following or 0) < 0x80 then
+        nxt = i + 2
+      else
+        local after = buf:next_boundary(pos) or stop
+        nxt = (buf:next_boundary(after) or stop) - start + 1
       end
-      pos = buf:next_boundary(pos) or stop
     end
+    i = find_delimiter(buf, start, text, set, nxt)
   end
   return spans
 end
@@ -868,14 +872,7 @@ iota.operator.define("case-upper", { after = "normal", apply = case_apply("upper
 -- The char-boundary-snapped byte offset of (line, col), clamped to the row.
 local function row_pos(buf, line, col)
   local start = buf:line_to_byte(line)
-  local limit = start + math.min(col, buf:line_content_len(line))
-  local pos = start
-  while pos < limit do
-    local nb = buf:next_boundary(pos)
-    if not nb or nb > limit then break end
-    pos = nb
-  end
-  return pos
+  return buf:snap_to_boundary(start + math.min(col, buf:line_content_len(line)))
 end
 
 -- ── Page motions (G1-2/G1-3) ─────────────────────────────────────────────
@@ -1219,13 +1216,12 @@ local function macro_run(ctx, reg, count)
     return
   end
   local slots = iota.register.get(reg:lower())
-  local text = slots and slots[1]
-  if not text or #text == 0 then
+  local tokens = macro_split(slots and slots[1] or "")
+  if #tokens == 0 then
     iota.message("Register " .. reg .. " is empty")
     return
   end
   last_macro = reg
-  local tokens = macro_split(text)
   for _ = 1, count do
     local ok, err = iota.keymap.inject(ctx.view, tokens)
     if not ok then
@@ -1840,11 +1836,9 @@ local block_insert = {}  -- view id -> true while a block change's insert sessio
 local function block_sels(buf, rect)
   local sels = iota.cursors.block_selections(buf, rect.anchor, rect.head)
   for _, s in ipairs(sels) do
-    local line = buf:byte_to_line(s.anchor)
-    local line_end = buf:line_to_byte(line) + buf:line_content_len(line)
     if rect.to_eol then
-      s.head = line_end
-    elseif s.head < line_end then
+      s.head = s.stop
+    elseif s.head < s.stop then
       s.head = buf:next_boundary(s.head) or s.head
     end
   end
@@ -1870,8 +1864,10 @@ local function block_step_col(ctx, dir)
   for _ = 1, ctx.count or 1 do
     if dir > 0 then
       local nb = buf:next_boundary(pos)
-      if nb and nb <= line_end then pos = nb end
-    elseif pos > start then
+      if not nb or nb > line_end then break end
+      pos = nb
+    else
+      if pos <= start then break end
       pos = buf:prev_boundary(pos) or start
     end
   end
@@ -2855,6 +2851,13 @@ local function rest_on_character(ctx)
   end)
 end
 
+-- `u` and `C-r`: `count` steps, or as many as the history has.
+local function history_step(ctx, step)
+  for _ = 1, ctx.count or 1 do
+    if not ctx.view[step](ctx.view) then break end
+  end
+end
+
 iota.state.define("normal", {
   settle = rest_on_character,
   cursor = "block",
@@ -2907,8 +2910,8 @@ iota.state.define("normal", {
     ["x"] = { run = function(ctx) rec_x(ctx) end, desc = "Delete the character under the caret" },
     ["X"] = { run = function(ctx) rec_X(ctx) end, desc = "Delete before the caret" },
     ["~"] = { run = function(ctx) rec_tilde(ctx) end, desc = "Toggle the case of the character under the caret" },
-    ["u"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:undo() end end, desc = "Undo" },
-    ["C-r"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:redo() end end, desc = "Redo" },
+    ["u"] = { run = function(ctx) history_step(ctx, "undo") end, desc = "Undo" },
+    ["C-r"] = { run = function(ctx) history_step(ctx, "redo") end, desc = "Redo" },
     ["d"] = { run = function(ctx) iota.op.enter(ctx, "delete") end,
       desc = "Delete with a motion or text object" },
     ["c"] = { run = function(ctx) iota.op.enter(ctx, "change") end,
