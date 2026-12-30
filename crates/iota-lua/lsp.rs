@@ -53,6 +53,7 @@ use serde_json::{Value, json};
 
 use crate::buffer::BufferHandle;
 use crate::diagnostics;
+use crate::io_effects::resolve_path;
 use crate::scheduler::Scheduler;
 use crate::syntax;
 
@@ -95,6 +96,10 @@ struct Instance {
 /// taken at send time so nothing typed while the server booted is lost.
 struct BufferSync {
     instance: u64,
+    /// The attached file, resolved ([`resolve_path`]): what anything the
+    /// server names is matched against. The URI is only its spelling on the
+    /// outgoing wire — servers escape the same path differently.
+    path: Utf8PathBuf,
     uri: String,
     language_id: String,
     opened: bool,
@@ -321,6 +326,11 @@ struct LspState {
     instances: HashMap<u64, Instance>,
     next_instance: u64,
     sync: HashMap<BufferId, BufferSync>,
+    /// The resolved path each buffer had when [`ensure_buffer`] last ran,
+    /// whatever came of it (`None` for a buffer without one). A save under
+    /// another path re-ensures; a save under the same one does not, so a
+    /// server that failed to start is not started again by every save.
+    ensured: HashMap<BufferId, Option<Utf8PathBuf>>,
     next_request: u64,
     pending: HashMap<u64, PendingLspRequest>,
     staged_edits: HashMap<u64, StagedEdit>,
@@ -360,6 +370,7 @@ pub fn install_with(
         instances: HashMap::new(),
         next_instance: 0,
         sync: HashMap::new(),
+        ensured: HashMap::new(),
         next_request: 0,
         pending: HashMap::new(),
         staged_edits: HashMap::new(),
@@ -586,7 +597,8 @@ fn gate_publish(
     mut params: Value,
 ) -> Option<(BufferId, Value, bool)> {
     let uri = params["uri"].as_str()?;
-    let (&id, entry) = sync.iter().find(|(_, entry)| entry.uri == uri)?;
+    let path = server_path(uri)?;
+    let (&id, entry) = sync.iter().find(|(_, entry)| entry.path == path)?;
     if !entry.opened {
         log::debug!("lsp: dropping publish for unattached {uri}");
         return None;
@@ -652,6 +664,7 @@ fn flush_due(lua: &Lua) {
     }
     for id in vanished {
         detach_entry(state, &editor, id);
+        state.ensured.remove(&id);
         // The buffer is gone, and its marks with it: forget the record
         // rather than clearing it (nothing shows it, nothing repaints).
         diagnostics::remove(lua, id);
@@ -741,9 +754,7 @@ pub(crate) fn ensure_buffer(lua: &Lua, id: BufferId) -> EnsureOutcome {
         let Some(editor) = lua.app_data_ref::<Editor>() else {
             return EnsureOutcome::Detached;
         };
-        let path = editor
-            .buffer(id)
-            .and_then(|b| b.file_path().map(|p| p.to_owned()));
+        let path = editor.buffer(id).and_then(resolved_file_path);
         // The buffer's own workspace (WS-1), not the default one: two
         // projects open at once fall back to two roots.
         let root = editor
@@ -756,6 +767,7 @@ pub(crate) fn ensure_buffer(lua: &Lua, id: BufferId) -> EnsureOutcome {
         return EnsureOutcome::Detached;
     };
     let state = &mut *state;
+    state.ensured.insert(id, path.clone());
 
     let desired = language.as_ref().and_then(|language| {
         let path = path?;
@@ -763,7 +775,6 @@ pub(crate) fn ensure_buffer(lua: &Lua, id: BufferId) -> EnsureOutcome {
             .registry
             .iter()
             .position(|s| s.languages.iter().any(|l| l == language))?;
-        let path = absolutize(path, workspace_root.as_deref());
         let start = path
             .parent()
             .map(|p| p.to_owned())
@@ -773,10 +784,10 @@ pub(crate) fn ensure_buffer(lua: &Lua, id: BufferId) -> EnsureOutcome {
             &state.registry[spec_idx].root_markers,
             workspace_root.as_deref(),
         );
-        Some((spec_idx, root, file_uri(&path), language.clone()))
+        Some((spec_idx, root, path, language.clone()))
     });
 
-    let Some((spec_idx, root, uri, language)) = desired else {
+    let Some((spec_idx, root, path, language)) = desired else {
         if state.sync.contains_key(&id)
             && let Some(mut editor) = lua.app_data_mut::<Editor>()
         {
@@ -792,7 +803,7 @@ pub(crate) fn ensure_buffer(lua: &Lua, id: BufferId) -> EnsureOutcome {
     let spec_name = state.registry[spec_idx].name.clone();
 
     if let Some(entry) = state.sync.get(&id) {
-        let unchanged = entry.uri == uri
+        let unchanged = entry.path == path
             && entry.language_id == language
             && state
                 .instances
@@ -863,7 +874,8 @@ pub(crate) fn ensure_buffer(lua: &Lua, id: BufferId) -> EnsureOutcome {
         id,
         BufferSync {
             instance: iid,
-            uri,
+            uri: file_uri(&path),
+            path,
             language_id: language,
             opened: false,
             dirty: false,
@@ -887,8 +899,25 @@ pub(crate) fn ensure_buffer(lua: &Lua, id: BufferId) -> EnsureOutcome {
 
 /// Flush any pending change, then announce the save (`didSave`,
 /// includeText false). The `buffer-save` typed event calls this.
-pub(crate) fn did_save_for(lua: &Lua, id: BufferId) {
+///
+/// A save that gave the buffer another path (save-as, a scratch buffer's
+/// first save) re-ensures first: the attachment names a document by path,
+/// and left on the old one it would aim the server's next edit of that file
+/// at this buffer. Returns that ensure's outcome, `None` when none ran.
+pub(crate) fn did_save_for(lua: &Lua, id: BufferId) -> Option<EnsureOutcome> {
+    let moved = {
+        let state = lua.app_data_ref::<LspState>()?;
+        let editor = lua.app_data_ref::<Editor>()?;
+        let path = editor.buffer(id).and_then(resolved_file_path);
+        state.ensured.get(&id).cloned().flatten() != path
+    };
+    let outcome = moved.then(|| ensure_buffer(lua, id));
     flush_before_request(lua, id);
+    announce_save(lua, id);
+    outcome
+}
+
+fn announce_save(lua: &Lua, id: BufferId) {
     let Some(mut state) = lua.app_data_mut::<LspState>() else {
         return;
     };
@@ -1207,7 +1236,7 @@ fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
         let open: HashMap<Utf8PathBuf, BufferId> = state
             .sync
             .iter()
-            .filter_map(|(&id, entry)| Some((uri_to_path(&entry.uri)?, id)))
+            .map(|(&id, entry)| (entry.path.clone(), id))
             .collect();
         (pending, open)
     };
@@ -1316,9 +1345,10 @@ fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
             stage_edit_summary(lua, files, pending.utf16, &pending.flushed)
         }
         RequestKind::CodeAction => {
-            let Some(actions) = result.as_array().filter(|a| !a.is_empty()) else {
+            let actions = into_items(result);
+            if actions.is_empty() {
                 return mlua::Value::Nil.into_lua_multi(lua);
-            };
+            }
             let titles = lua.create_table()?;
             for (i, action) in actions.iter().enumerate() {
                 titles.set(i + 1, action["title"].as_str().unwrap_or("(untitled)"))?;
@@ -1335,7 +1365,7 @@ fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
                         instance: pending.instance,
                         utf16: pending.utf16,
                         flushed: pending.flushed,
-                        actions: actions.clone(),
+                        actions,
                     },
                 );
                 token
@@ -1365,14 +1395,8 @@ fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
             // `CompletionItem[] | CompletionList | null`. An empty batch
             // still crosses when `isIncomplete` is set — installing it
             // clears the source's stale batch and arms the re-query (CP-9).
-            let (incomplete, mut items): (bool, Vec<Value>) = match &result {
-                Value::Array(items) => (false, items.clone()),
-                Value::Object(_) => (
-                    result["isIncomplete"].as_bool().unwrap_or(false),
-                    result["items"].as_array().cloned().unwrap_or_default(),
-                ),
-                _ => (false, Vec::new()),
-            };
+            let incomplete = result["isIncomplete"].as_bool().unwrap_or(false);
+            let mut items = into_items(result);
             if items.is_empty() && !incomplete {
                 return mlua::Value::Nil.into_lua_multi(lua);
             }
@@ -1895,6 +1919,7 @@ fn fail_pending_for(state: &mut LspState, iid: u64, message: &str) {
 fn classify_target(
     editor: &Editor,
     ledger: &HashMap<Utf8PathBuf, BufferId>,
+    unattached: &HashMap<Utf8PathBuf, BufferId>,
     flushed: &HashMap<BufferId, u64>,
     path: &Utf8Path,
 ) -> Result<Option<(BufferId, u64)>, (&'static str, String)> {
@@ -1913,18 +1938,16 @@ fn classify_target(
         }
         return Ok(Some((id, expected)));
     }
-    for id in editor.buffer_ids() {
-        let Some(buffer) = editor.buffer(id) else {
-            continue;
-        };
-        if buffer.file_path() == Some(path) {
-            if buffer.is_modified() {
-                return Err(("stale", format!("{path} has unsaved changes — save first")));
-            }
-            return Ok(Some((id, buffer.version())));
-        }
+    let Some((id, buffer)) = unattached
+        .get(path)
+        .and_then(|&id| Some((id, editor.buffer(id)?)))
+    else {
+        return Ok(None);
+    };
+    if buffer.is_modified() {
+        return Err(("stale", format!("{path} has unsaved changes — save first")));
     }
-    Ok(None)
+    Ok(Some((id, buffer.version())))
 }
 
 /// The file at `path` as the gather's load will see it, symlinks followed:
@@ -1958,11 +1981,21 @@ fn stage_edit_summary(
         let ledger: HashMap<Utf8PathBuf, BufferId> = state
             .sync
             .iter()
-            .filter_map(|(&id, entry)| Some((uri_to_path(&entry.uri)?, id)))
+            .map(|(&id, entry)| (entry.path.clone(), id))
             .collect();
+        // Resolved once per response: a rename can reach every file of a
+        // project while a hundred buffers are open.
+        let mut unattached: HashMap<Utf8PathBuf, BufferId> = HashMap::new();
+        for id in editor.buffer_ids() {
+            if !state.sync.contains_key(&id)
+                && let Some(path) = editor.buffer(id).and_then(resolved_file_path)
+            {
+                unattached.entry(path).or_insert(id);
+            }
+        }
         let mut staged_files = Vec::new();
         for (path, edits) in files {
-            let open = match classify_target(&editor, &ledger, flushed, &path) {
+            let open = match classify_target(&editor, &ledger, &unattached, flushed, &path) {
                 Ok(open) => open,
                 Err((code, message)) => return lsp_failure(lua, code, message),
             };
@@ -2367,8 +2400,7 @@ fn completion_extras(
         let path = state
             .sync
             .get(&id)
-            .and_then(|entry| uri_to_path(&entry.uri))
-            .map_or_else(|| "the buffer".to_owned(), |path| path.to_string());
+            .map_or_else(|| "the buffer".to_owned(), |entry| entry.path.to_string());
         lsp_failure(
             lua,
             "stale",
@@ -2579,6 +2611,7 @@ pub(crate) fn buffer_closed(lua: &Lua, id: BufferId) {
         return;
     };
     let state = &mut *state;
+    state.ensured.remove(&id);
     if state.sync.contains_key(&id) {
         detach_entry(state, &editor, id);
     }
@@ -2648,7 +2681,7 @@ fn normalize_text_edit(edit: &Value) -> Result<WireEdit, String> {
 fn normalize_workspace_edit(result: &Value) -> Result<Vec<(Utf8PathBuf, Vec<WireEdit>)>, String> {
     let mut files: Vec<(Utf8PathBuf, Vec<WireEdit>)> = Vec::new();
     let mut push = |uri: &str, edits: Vec<WireEdit>| -> Result<(), String> {
-        let Some(path) = uri_to_path(uri) else {
+        let Some(path) = server_path(uri) else {
             return Err(format!("edit targets a non-file uri: {uri}"));
         };
         match files.iter_mut().find(|(p, _)| p == &path) {
@@ -2693,7 +2726,7 @@ fn resolve_location(
     utf16: bool,
     (uri, line, character): (String, u64, u64),
 ) -> Option<LocationRow> {
-    let path = uri_to_path(&uri)?;
+    let path = server_path(&uri)?;
     let resolved = open_buffers.get(&path).and_then(|&id| {
         let editor = lua.app_data_ref::<Editor>()?;
         let buffer = editor.buffer(id)?;
@@ -2948,53 +2981,6 @@ fn normalize_signature(result: &Value, utf16: bool) -> Option<SignatureHelp> {
     })
 }
 
-/// The text-shaped reads position conversion needs, so one implementation
-/// serves both a live buffer and a retained request snapshot (CP-9's *S*
-/// coordinates, whose text is a bare [`TextStore`] with no buffer around
-/// it).
-trait PositionText {
-    fn len_lines(&self) -> usize;
-    fn len_bytes(&self) -> usize;
-    fn line_start(&self, line: usize) -> Option<usize>;
-    fn line_text(&self, line: usize) -> Option<String>;
-}
-
-impl PositionText for Buffer {
-    fn len_lines(&self) -> usize {
-        Buffer::len_lines(self)
-    }
-
-    fn len_bytes(&self) -> usize {
-        Buffer::len_bytes(self)
-    }
-
-    fn line_start(&self, line: usize) -> Option<usize> {
-        Buffer::line_to_byte(self, line).ok()
-    }
-
-    fn line_text(&self, line: usize) -> Option<String> {
-        Buffer::line(self, line).ok()
-    }
-}
-
-impl PositionText for dyn TextStore {
-    fn len_lines(&self) -> usize {
-        TextStore::len_lines(self)
-    }
-
-    fn len_bytes(&self) -> usize {
-        TextStore::len_bytes(self)
-    }
-
-    fn line_start(&self, line: usize) -> Option<usize> {
-        (line < TextStore::len_lines(self)).then(|| TextStore::line_to_byte(self, line))
-    }
-
-    fn line_text(&self, line: usize) -> Option<String> {
-        (line < TextStore::len_lines(self)).then(|| TextStore::line_text(self, line))
-    }
-}
-
 /// Convert one LSP position to a byte offset against `text`. Publishes are
 /// gated on version equality, request-time conversions run against
 /// just-flushed text, and response-time conversions run against the
@@ -3003,66 +2989,52 @@ impl PositionText for dyn TextStore {
 /// EOF, column past the content → content end, column mid-codepoint →
 /// snapped to the boundary before it. A caller that must not act on a
 /// clamped answer checks the wire line itself (`completion_rows`).
-fn position_to_offset_in<T: PositionText + ?Sized>(
-    text: &T,
+///
+/// Every step is an index lookup, never a walk of the line: a server can
+/// name thousands of positions on one line of a minified file.
+fn position_to_offset_in(
+    text: &dyn TextStore,
     (line, character): (u64, u64),
     utf16: bool,
 ) -> usize {
-    let line = line as usize;
+    let line = usize::try_from(line).unwrap_or(usize::MAX);
     if line >= text.len_lines() {
         return text.len_bytes();
     }
-    let Some(start) = text.line_start(line) else {
-        return text.len_bytes();
-    };
-    let Some(line_text) = text.line_text(line) else {
-        return start;
-    };
-    let content = line_text.trim_end_matches(['\n', '\r']);
-    let target = character as usize;
-    let mut units = 0usize;
-    let mut bytes = 0usize;
-    for ch in content.chars() {
-        let step = if utf16 { ch.len_utf16() } else { ch.len_utf8() };
-        if units + step > target {
-            break;
-        }
-        units += step;
-        bytes += ch.len_utf8();
-        if units == target {
-            break;
-        }
+    let character = usize::try_from(character).unwrap_or(usize::MAX);
+    let start = text.line_to_byte(line);
+    let end = start + text.line_content_len_bytes(line);
+    if utf16 {
+        let unit = text.byte_to_utf16(start).saturating_add(character);
+        return text.utf16_to_byte(unit.min(text.byte_to_utf16(end)));
     }
-    start + bytes
+    let mut offset = start.saturating_add(character).min(end);
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
 }
 
 pub(crate) fn position_to_offset(buffer: &Buffer, position: (u64, u64), utf16: bool) -> usize {
-    position_to_offset_in(buffer, position, utf16)
+    position_to_offset_in(buffer.store(), position, utf16)
 }
 
 /// [`position_to_offset`]'s inverse, for request params: a byte offset
 /// (clamped to the buffer) becomes `(line, character)` in the negotiated
-/// encoding.
+/// encoding. In UTF-16 an offset inside a character answers the character's
+/// end.
 fn offset_to_position(buffer: &Buffer, offset: usize, utf16: bool) -> (u64, u64) {
-    let offset = offset.min(buffer.len_bytes());
-    let Ok((line, byte_col)) = buffer.byte_to_line_col(offset) else {
-        return (0, 0);
-    };
+    let text = buffer.store();
+    let mut offset = offset.min(text.len_bytes());
+    let line = text.byte_to_line(offset);
+    let start = text.line_to_byte(line);
     if !utf16 {
-        return (line as u64, byte_col as u64);
+        return (line as u64, (offset - start) as u64);
     }
-    let Ok(text) = buffer.line(line) else {
-        return (line as u64, 0);
-    };
-    let mut units = 0usize;
-    let mut bytes = 0usize;
-    for ch in text.chars() {
-        if bytes >= byte_col {
-            break;
-        }
-        units += ch.len_utf16();
-        bytes += ch.len_utf8();
+    while !text.is_char_boundary(offset) {
+        offset += 1;
     }
+    let units = text.byte_to_utf16(offset) - text.byte_to_utf16(start);
     (line as u64, units as u64)
 }
 
@@ -3072,13 +3044,31 @@ fn version_i32(version: u64) -> i32 {
     i32::try_from(version).unwrap_or(i32::MAX)
 }
 
-fn absolutize(path: Utf8PathBuf, workspace_root: Option<&Utf8Path>) -> Utf8PathBuf {
-    if path.is_absolute() {
-        return path;
-    }
-    match workspace_root {
-        Some(root) => root.join(path),
-        None => path,
+/// The file `buffer` names, resolved as every other path is: against the
+/// process working directory, `.` and `..` folded.
+fn resolved_file_path(buffer: &Buffer) -> Option<Utf8PathBuf> {
+    buffer.file_path().map(|path| resolve_path(path.as_str()))
+}
+
+/// The file a server's URI names, in the form [`resolved_file_path`] gives,
+/// so the two compare as paths whatever the server escapes in its URIs. (Path
+/// equality also ignores a Windows drive letter's case, on which servers
+/// differ.) `None` for a URI that is no `file://` path.
+fn server_path(uri: &str) -> Option<Utf8PathBuf> {
+    uri_to_path(uri).map(|path| resolve_path(path.as_str()))
+}
+
+/// The entries of a list response, moved out of it: a bare array, or the
+/// `items` of a list object. A server may send tens of thousands of entries
+/// to a caller that keeps a fraction. Empty for any other shape.
+fn into_items(result: Value) -> Vec<Value> {
+    match result {
+        Value::Array(items) => items,
+        Value::Object(mut list) => match list.remove("items") {
+            Some(Value::Array(items)) => items,
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
     }
 }
 
@@ -3302,7 +3292,9 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                 let Some(buffer) = editor.buffer(id) else {
                     continue;
                 };
-                let Some(path) = buffer.file_path().map(|p| p.to_string()) else {
+                // Resolved, so the display can make it root-relative and the
+                // jump can find the file again from there.
+                let Some(path) = resolved_file_path(buffer).map(Utf8PathBuf::into_string) else {
                     continue;
                 };
                 for row in diagnostics::rows(lua, buffer, id, None) {
@@ -3346,8 +3338,10 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
         "__did_save",
         lua.create_function(|lua, buffer: mlua::AnyUserData| {
             let id = buffer.borrow::<BufferHandle>()?.id();
-            did_save_for(lua, id);
-            Ok(())
+            match did_save_for(lua, id) {
+                Some(EnsureOutcome::Failed { code, message }) => lsp_failure(lua, code, message),
+                _ => Ok(mlua::MultiValue::new()),
+            }
         })?,
     )?;
 
@@ -9571,5 +9565,484 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
             p50(&mut wresume_us),
         );
         let _ = edits;
+    }
+
+    // ── Which line, which file ───────────────────────────────────────
+
+    /// The conversion the indexed one replaces, walking the line's text: the
+    /// oracle for the clamping rules.
+    fn walked_position_to_offset(
+        text: &dyn TextStore,
+        (line, character): (u64, u64),
+        utf16: bool,
+    ) -> usize {
+        let line = line as usize;
+        if line >= text.len_lines() {
+            return text.len_bytes();
+        }
+        let line_text = text.line_text(line);
+        let target = character as usize;
+        let mut units = 0usize;
+        let mut bytes = 0usize;
+        for ch in line_text.trim_end_matches(['\n', '\r']).chars() {
+            let step = if utf16 { ch.len_utf16() } else { ch.len_utf8() };
+            if units + step > target {
+                break;
+            }
+            units += step;
+            bytes += ch.len_utf8();
+            if units == target {
+                break;
+            }
+        }
+        text.line_to_byte(line) + bytes
+    }
+
+    fn walked_offset_to_position(buffer: &Buffer, offset: usize, utf16: bool) -> (u64, u64) {
+        let offset = offset.min(buffer.len_bytes());
+        let (line, byte_col) = buffer.byte_to_line_col(offset).unwrap();
+        if !utf16 {
+            return (line as u64, byte_col as u64);
+        }
+        let mut units = 0usize;
+        let mut bytes = 0usize;
+        for ch in buffer.line(line).unwrap().chars() {
+            if bytes >= byte_col {
+                break;
+            }
+            units += ch.len_utf16();
+            bytes += ch.len_utf8();
+        }
+        (line as u64, units as u64)
+    }
+
+    #[test]
+    fn position_conversion_matches_a_walk_of_the_line() {
+        let pieces = [
+            "a", "bc", "é", "漢", "😀", "e\u{301}", "\n", "\r\n", "\r", "\u{c}", "\u{2028}",
+        ];
+        let mut seed: u64 = 3;
+        let mut step = |bound: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as usize % bound
+        };
+        for round in 0..400 {
+            // Every few rounds, long enough to span many rope leaves.
+            let count = if round % 8 == 0 { 4000 } else { step(40) };
+            // Fewer line endings in the long texts, so their lines are long.
+            let kinds = if round % 16 == 0 { 6 } else { pieces.len() };
+            let text: String = (0..count).map(|_| pieces[step(kinds)]).collect();
+            let buffer = Buffer::from(text.as_str());
+            let widest = (0..buffer.len_lines())
+                .map(|line| buffer.line(line).unwrap().len())
+                .max()
+                .unwrap();
+            for _ in 0..60 {
+                let utf16 = step(2) == 0;
+                let position = (
+                    step(buffer.len_lines() + 2) as u64,
+                    if step(20) == 0 {
+                        u64::MAX
+                    } else {
+                        step(widest + 4) as u64
+                    },
+                );
+                assert_eq!(
+                    position_to_offset(&buffer, position, utf16),
+                    walked_position_to_offset(buffer.store(), position, utf16),
+                    "{position:?} utf16={utf16} in {text:?}"
+                );
+                let offset = step(text.len() + 3);
+                assert_eq!(
+                    offset_to_position(&buffer, offset, utf16),
+                    walked_offset_to_position(&buffer, offset, utf16),
+                    "{offset} utf16={utf16} in {text:?}"
+                );
+            }
+        }
+    }
+
+    /// Before and after, in one binary. Run:
+    /// `cargo test -p iota-lua --release measure_position -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement"]
+    #[allow(clippy::print_stdout)]
+    fn measure_position_conversion_on_a_long_line() {
+        let unit = "function f(a,b){return a+b};";
+        for kib in [1usize, 64, 256, 1024] {
+            let buffer = Buffer::from(unit.repeat(kib * 1024 / unit.len()).as_str());
+            let positions: Vec<(u64, u64)> = (0..2000u64)
+                .map(|i| (0, i * buffer.len_bytes() as u64 / 2000))
+                .collect();
+            let time = |run: &dyn Fn(&(u64, u64)) -> usize| {
+                let start = Instant::now();
+                let sum: usize = positions.iter().map(run).sum();
+                std::hint::black_box(sum);
+                start.elapsed()
+            };
+            let to = time(&|&p| position_to_offset(&buffer, p, true));
+            let to_walked = time(&|&p| walked_position_to_offset(buffer.store(), p, true));
+            let from = time(&|&(_, c)| offset_to_position(&buffer, c as usize, true).1 as usize);
+            let from_walked =
+                time(&|&(_, c)| walked_offset_to_position(&buffer, c as usize, true).1 as usize);
+            println!(
+                "{kib:>5} KiB line, 2000 positions: to offset {to_walked:?} -> {to:?}, \
+                 from offset {from_walked:?} -> {from:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_list_response_is_moved_out_not_copied() {
+        for wrap in [false, true] {
+            let items: Vec<Value> = (0..3).map(|i| json!({ "label": i })).collect();
+            let at = items.as_ptr();
+            let result = if wrap {
+                let mut list = serde_json::Map::new();
+                list.insert("items".to_owned(), Value::Array(items));
+                Value::Object(list)
+            } else {
+                Value::Array(items)
+            };
+            let moved = into_items(result);
+            assert_eq!(moved.len(), 3);
+            assert_eq!(moved.as_ptr(), at);
+        }
+        assert!(into_items(Value::Null).is_empty());
+        assert!(into_items(json!({ "isIncomplete": true })).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_edit_below_a_character_only_unicode_calls_a_break_lands_on_its_line() {
+        for (sep, breaks) in [
+            ("\u{b}", 0),
+            ("\u{c}", 0),
+            ("\u{85}", 0),
+            ("\u{2028}", 0),
+            ("\u{2029}", 0),
+            ("\r", 1),
+            ("\r\n", 1),
+        ] {
+            let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+                ready_project(Duration::from_secs(60)).await;
+            edit_buffer(&runtime, id, &format!("// page{sep}two\nlet old = 1;\n"));
+            open_view(&runtime, id, "v1");
+            flush_before_request(runtime.lua(), id);
+            let _ = recv_msg(&mut peer).await;
+            dispatch_body(
+                &runtime,
+                &mut dispatcher,
+                r#"
+                local s, e = iota.lsp.rename(v1, "new_name")
+                if e then got = e.code return end
+                local r, ae = iota.lsp.apply_edit(s)
+                got = r and r.applied or ae.code
+                "#,
+            );
+            let main = root.join("src").join("main.rs");
+            answer_rename(&mut peer, &[(&main, 1 + breaks, 4, 7)]).await;
+            resolve_parked(&runtime, &mut dispatcher).await;
+            assert_eq!(
+                text_of(&runtime, id),
+                format!("// page{sep}two\nlet new_name = 1;\nfn main() {{}}\n"),
+                "{sep:?}"
+            );
+        }
+    }
+
+    /// `path` spelled relative to the test process's working directory, which
+    /// is neither the project nor any workspace root.
+    #[cfg(unix)]
+    fn relative_spelling(path: &Utf8Path) -> Utf8PathBuf {
+        let cwd = std::env::current_dir().unwrap();
+        let up = "../".repeat(cwd.components().count() - 1);
+        Utf8PathBuf::from(format!("{up}{}", path.as_str().trim_start_matches('/')))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relative_path_names_the_file_under_the_working_directory() {
+        let (runtime, mut dispatcher, spawns) = setup(Duration::from_secs(60));
+        let (_dir, root) = project_dir();
+        {
+            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+            let workspace = editor.default_workspace();
+            editor
+                .workspace_mut(workspace)
+                .unwrap()
+                .set_root(Some(root.clone()));
+        }
+        register_rust_analyzer(&runtime);
+        let main = root.join("src").join("main.rs");
+        let id = open_rust_buffer(&runtime, &relative_spelling(&main), "b1");
+        let mut spawn = spawns.try_recv().unwrap();
+        assert_eq!(spawn.root, root);
+        answer_initialize_with(&mut spawn.peer, full_caps()).await;
+        drain_until_ready(&runtime).await;
+        let _ = recv_msg(&mut spawn.peer).await;
+        let Message::Notification { method, params } = recv_msg(&mut spawn.peer).await else {
+            panic!("expected didOpen");
+        };
+        assert_eq!(method, "textDocument/didOpen");
+        assert_eq!(params["textDocument"]["uri"], file_uri(&main));
+
+        // The diagnostics list names the file, not the spelling: the display
+        // is relative to the workspace, which is not the working directory.
+        let version = version_i32(buffer_version(&runtime, id));
+        spawn
+            .peer
+            .send(publish_msg(&file_uri(&main), version, one_diag(3, 7, "x")))
+            .await
+            .unwrap();
+        assert_eq!(drain_until_repaint(&runtime).await, vec![id]);
+        let row: String = runtime
+            .eval("return iota.lsp.__diagnostics()[1].path")
+            .unwrap();
+        assert_eq!(row, main.as_str());
+
+        // An edit of that file lands in this buffer, not in a second copy.
+        open_view(&runtime, id, "v1");
+        dispatch_body(
+            &runtime,
+            &mut dispatcher,
+            r#"
+            local s, e = iota.lsp.rename(v1, "new_name")
+            if e then got = e.code return end
+            local r, ae = iota.lsp.apply_edit(s)
+            got = r and (r.applied .. " loaded " .. r.loaded) or ae.code
+            "#,
+        );
+        answer_rename(&mut spawn.peer, &[(&main, 0, 3, 7)]).await;
+        resolve_parked(&runtime, &mut dispatcher).await;
+        let got: String = runtime.eval("return got").unwrap();
+        assert_eq!(got, "1 loaded 0");
+        assert_eq!(text_of(&runtime, id), "fn new_name() {}\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unattached_buffer_is_found_however_its_path_is_spelled() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let util = root.join("src").join("util.rs");
+        let spelled = Utf8PathBuf::from(format!("{root}/src/./../src/util.rs"));
+        let b2 = {
+            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+            let b2 = editor.create_buffer_from_text("fn util() {}\n");
+            editor.buffer_mut(b2).unwrap().set_file_path(Some(spelled));
+            b2
+        };
+        open_view(&runtime, id, "v1");
+        let rename = r#"
+            local s, e = iota.lsp.rename(v1, "new_name")
+            if e then got = e.code return end
+            local r, ae = iota.lsp.apply_edit(s)
+            got = r and (r.applied .. " loaded " .. r.loaded) or ae.code
+        "#;
+        dispatch_body(&runtime, &mut dispatcher, rename);
+        answer_rename(&mut peer, &[(&util, 0, 3, 7)]).await;
+        resolve_parked(&runtime, &mut dispatcher).await;
+        assert_eq!(runtime.eval::<String>("return got").unwrap(), "1 loaded 0");
+        assert_eq!(text_of(&runtime, b2), "fn new_name() {}\n");
+
+        // That rename left it modified; the server still answers from disk.
+        dispatch_body(&runtime, &mut dispatcher, rename);
+        answer_rename(&mut peer, &[(&util, 0, 3, 7)]).await;
+        resolve_parked(&runtime, &mut dispatcher).await;
+        assert_eq!(runtime.eval::<String>("return got").unwrap(), "stale");
+        assert_eq!(text_of(&runtime, b2), "fn new_name() {}\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_publish_finds_its_buffer_whatever_the_uri_escapes() {
+        let (runtime, _d, spawns) = setup(Duration::from_secs(60));
+        let (_dir, parent) = project_dir();
+        let root = parent.join("c++@x");
+        fs_err::create_dir_all(root.join("src").as_std_path()).unwrap();
+        fs_err::write(root.join("Cargo.toml").as_std_path(), "[package]").unwrap();
+        register_rust_analyzer(&runtime);
+        let path = root.join("src").join("main.rs");
+        let id = open_rust_buffer(&runtime, &path, "b1");
+        let mut spawn = spawns.try_recv().unwrap();
+        answer_initialize_with(&mut spawn.peer, full_caps()).await;
+        drain_until_ready(&runtime).await;
+        let version = version_i32(buffer_version(&runtime, id));
+        for (n, uri) in [
+            file_uri(&path),
+            format!("file://{path}"),
+            format!("file://localhost{parent}/c%2b%2B@x/src/./main.rs"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let message = format!("boom {n}");
+            spawn
+                .peer
+                .send(publish_msg(&uri, version, one_diag(3, 7, &message)))
+                .await
+                .unwrap();
+            assert_eq!(drain_until_repaint(&runtime).await, vec![id], "{uri}");
+            let got: String = runtime.eval("return b1:diagnostics()[1].message").unwrap();
+            assert_eq!(got, message);
+        }
+    }
+
+    fn set_path(runtime: &LuaRuntime, id: BufferId, path: &Utf8Path) {
+        let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+        editor
+            .buffer_mut(id)
+            .unwrap()
+            .set_file_path(Some(path.to_owned()));
+    }
+
+    /// The document notifications sent until traffic stops, as
+    /// `(method, uri)`.
+    async fn document_traffic(peer: &mut ScriptedPeer) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        while let Ok(Some(message)) =
+            tokio::time::timeout(Duration::from_millis(100), peer.recv()).await
+        {
+            if let Message::Notification { method, params } = message
+                && let Some(uri) = params["textDocument"]["uri"].as_str()
+            {
+                out.push((method, uri.to_owned()));
+            }
+        }
+        out
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_save_as_moves_the_attachment_before_announcing_the_save() {
+        let (runtime, _d, _dir, root, id, mut peer) = ready_project(Duration::from_secs(60)).await;
+        let old = file_uri(&root.join("src").join("main.rs"));
+        let new_path = root.join("src").join("copy.rs");
+        let new = file_uri(&new_path);
+        edit_buffer(&runtime, id, "y");
+        set_path(&runtime, id, &new_path);
+        let save = "iota.hook.run('buffer-save', { buffer = b1 })";
+        runtime.exec(save).unwrap();
+        let sent = |method: &str, uri: &str| (format!("textDocument/{method}"), uri.to_owned());
+        assert_eq!(
+            document_traffic(&mut peer).await,
+            vec![
+                sent("didChange", &old),
+                sent("didClose", &old),
+                sent("didOpen", &new),
+                sent("didSave", &new),
+            ]
+        );
+        // The next save is an ordinary one, and so is one that only
+        // re-spells the path.
+        set_path(
+            &runtime,
+            id,
+            &Utf8PathBuf::from(format!("{root}/src/./copy.rs")),
+        );
+        runtime.exec(save).unwrap();
+        assert_eq!(
+            document_traffic(&mut peer).await,
+            vec![sent("didSave", &new)]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scratch_buffer_attaches_when_its_first_save_names_it() {
+        let (runtime, _d, _dir, root, _id, mut peer) = ready_project(Duration::from_secs(60)).await;
+        runtime
+            .exec(
+                r#"
+                scratch = iota.create_buffer("fn scratch() {}\n")
+                scratch:set_language("rust")
+                assert(iota.lsp.ensure(scratch) == nil, "no path to attach under")
+                "#,
+            )
+            .unwrap();
+        let id = {
+            let handle: mlua::AnyUserData = runtime.lua().globals().get("scratch").unwrap();
+            handle.borrow::<BufferHandle>().unwrap().id()
+        };
+        let path = root.join("src").join("scratch.rs");
+        set_path(&runtime, id, &path);
+        runtime
+            .exec("iota.hook.run('buffer-save', { buffer = scratch })")
+            .unwrap();
+        assert_eq!(
+            document_traffic(&mut peer).await,
+            vec![
+                ("textDocument/didOpen".to_owned(), file_uri(&path)),
+                ("textDocument/didSave".to_owned(), file_uri(&path)),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_cannot_start_is_retried_by_a_save_as_only() {
+        let (runtime, _d, _spawns) =
+            setup_with_factory(Duration::from_secs(60), Some("no such binary"));
+        let (_dir, root) = project_dir();
+        register_rust_analyzer(&runtime);
+        let id = open_rust_buffer(&runtime, &root.join("src").join("main.rs"), "b1");
+        let failures = || {
+            ui_texts(&runtime)
+                .iter()
+                .filter(|text| text.contains("no such binary"))
+                .count()
+        };
+        assert_eq!(failures(), 1, "the open reports it");
+        let save = "iota.hook.run('buffer-save', { buffer = b1 })";
+        runtime.exec(save).unwrap();
+        assert_eq!(failures(), 0);
+        set_path(&runtime, id, &root.join("src").join("other.rs"));
+        runtime.exec(save).unwrap();
+        assert_eq!(failures(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_superseded_requery_is_canceled() {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        seed_prefix(&runtime, id);
+        lsp_only_sources(&runtime);
+        let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
+        peer.send(Message::Response {
+            id: rid,
+            result: Ok(json!({ "isIncomplete": true, "items": [{ "label": "seed_one" }] })),
+        })
+        .await
+        .unwrap();
+        resolve_parked(&runtime, &mut dispatcher).await;
+        for typed in ["e", "d", "_", "o", "n"] {
+            runtime.exec(&format!("v1:insert('{typed}')")).unwrap();
+            crate::completion::sweep(runtime.lua(), None);
+            dispatcher.drain_spawns(runtime.lua());
+            // The wake between keystrokes, which is when a canceled gather
+            // resumes and ends.
+            for _ in 0..5 {
+                drain(runtime.lua());
+                let _ = dispatcher
+                    .pump_blocking(runtime.lua(), Duration::from_millis(5))
+                    .unwrap();
+            }
+        }
+        let mut asked = Vec::new();
+        let mut canceled = Vec::new();
+        while let Ok(Some(message)) =
+            tokio::time::timeout(Duration::from_millis(100), peer.recv()).await
+        {
+            match message {
+                Message::Request { id, method, .. } if method == "textDocument/completion" => {
+                    asked.push(match id {
+                        RequestId::Number(n) => json!(n),
+                        RequestId::String(s) => json!(s),
+                    });
+                }
+                Message::Notification { method, params } if method == "$/cancelRequest" => {
+                    canceled.push(params["id"].clone());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(asked.len(), 5);
+        assert_eq!(canceled, asked[..4], "all but the newest");
     }
 }

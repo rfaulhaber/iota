@@ -35,9 +35,9 @@ pub struct SearchSpec {
     /// `\b(?:pattern)\b`; the regex crate's `\b` is Unicode-aware).
     pub whole_word: bool,
     /// Keep only the first match on each line — vim's `:s` without the `g`
-    /// flag (docs/keybinding_packages.org §4.2). A line is delimited by `\n`
-    /// in the searched text; a match that itself spans lines counts for the
-    /// line it starts on.
+    /// flag (docs/keybinding_packages.org §4.2). A line ends where the
+    /// buffer's do: at LF, CRLF or a lone CR. A match that itself spans lines
+    /// counts for the line it starts on.
     pub first_per_line: bool,
 }
 
@@ -66,13 +66,19 @@ pub struct SearchQuery {
 
 /// Whether a match starting at `start` shares its line with the previous
 /// kept match — the `first_per_line` filter. `prev_start` is that match's
-/// start; a newline anywhere between the two starts puts them on different
+/// start; a line break anywhere between the two starts puts them on different
 /// lines.
 fn same_line_as(text: &str, prev_start: Option<usize>, start: usize) -> bool {
-    match prev_start {
-        Some(prev) => !text[prev..start].contains('\n'),
-        None => false,
-    }
+    let Some(prev) = prev_start else {
+        return false;
+    };
+    let between = &text[prev..start];
+    // A match on the LF of a CRLF is still on the line that CRLF ends.
+    let between = match between.strip_suffix('\r') {
+        Some(rest) if text[start..].starts_with('\n') => rest,
+        _ => between,
+    };
+    !between.contains(['\n', '\r'])
 }
 
 impl SearchQuery {
@@ -87,6 +93,9 @@ impl SearchQuery {
         }
         let regex = RegexBuilder::new(&pattern)
             .case_insensitive(spec.case_insensitive)
+            // `.` and the line anchors end a line where the buffer does; the
+            // default takes the CR of a CRLF for the line's last character.
+            .crlf(true)
             .build()
             .map_err(|e| Error::InvalidPattern {
                 message: e.to_string(),
@@ -512,5 +521,37 @@ mod tests {
                 println!("{size_kib:>5} KiB  scan/{label} {scan:>6} µs");
             }
         }
+    }
+
+    #[test]
+    fn a_dot_stops_before_either_half_of_a_line_ending() {
+        let s = regex_spec("b.*");
+        assert_eq!(find(&s, "ab c\r\nd"), vec![1..4]);
+        assert_eq!(find(&s, "ab c\rd"), vec![1..4]);
+        // Multi-line anchors sit at the same breaks.
+        assert_eq!(
+            find(&regex_spec("(?m)c$"), "c\r\nc\rc\nxc"),
+            vec![0..1, 3..4, 5..6, 8..9]
+        );
+        assert_eq!(
+            find(&regex_spec("(?m)^c"), "c\r\nc\rc\nxc"),
+            vec![0..1, 3..4, 5..6]
+        );
+    }
+
+    #[test]
+    fn first_per_line_counts_lines_as_the_buffer_does() {
+        let s = SearchSpec {
+            first_per_line: true,
+            ..spec("a")
+        };
+        assert_eq!(find(&s, "aa\raa\r\naa\naa"), vec![0..1, 3..4, 7..8, 10..11]);
+        assert_eq!(find(&s, "a\u{c}a\u{2028}a"), vec![0..1]);
+        // Both halves of a CRLF belong to the line it ends.
+        let s = SearchSpec {
+            first_per_line: true,
+            ..regex_spec(r"\s")
+        };
+        assert_eq!(find(&s, "a b\r\nc"), vec![1..2]);
     }
 }

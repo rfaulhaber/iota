@@ -315,7 +315,10 @@ local function spawn_gather(view, meta, p)
         break
       end
     end
-    meta.inflight[spec.name] = nil
+    -- A gather that was re-queried meanwhile leaves the entry alone: it holds
+    -- the successor's token by then, and without it the next re-query could
+    -- not cancel that request.
+    if meta.seq[spec.name] == seq then meta.inflight[spec.name] = nil end
     if result ~= nil then
       install_batch(view, meta, spec, result, seq)
     elseif err and err.code ~= "cancelled" then

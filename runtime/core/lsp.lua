@@ -73,10 +73,13 @@ iota.hook.add("buffer-open", function(payload)
 end, { id = "lsp-ensure", after = { "mode-activation" } })
 
 -- The buffer-save event (E-2's seam, fired by the save command): flush
--- pending changes, then didSave (L-4's flush points).
+-- pending changes, then didSave (L-4's flush points). A save that moved the
+-- buffer to another path re-ensures first, and that can fail to start a
+-- server.
 iota.hook.add("buffer-save", function(payload)
   if payload.buffer and iota.lsp.__did_save then
-    iota.lsp.__did_save(payload.buffer)
+    local _, err = iota.lsp.__did_save(payload.buffer)
+    if err then iota.message("lsp: " .. err.message) end
   end
 end, { id = "lsp-did-save" })
 

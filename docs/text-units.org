@@ -30,24 +30,7 @@ axis and does not move (review pin I4, =KNOWN-ISSUES.org=).
   a bounded window of its line; only a run of regional indicators, whose
   parity rule looks back to the run's start, pulls in the whole run.
 
-  /Rationale:/ The cluster is where editors have converged — Neovim
-  0.11 (utf8proc), Helix (the same crate), VS Code (its own UAX #29
-  walker); Kakoune and mainline Vim step scalars or a composing-mark
-  table, and neither is a model to copy. Extended rather than legacy
-  clusters because only the extended rules cluster Indic conjuncts
-  (GB9c) and spacing marks. A line is a self-contained string for the
-  rules: every line break the store recognises (LF; CRLF, kept whole;
-  VT, FF, NEL, LS, PS) is a =Control=, and GB4/GB5 break on both sides
-  of one, so no cluster crosses a line and the line's boundaries are the
-  text's. The crate's own chunked driving (=GraphemeCursor= with
-  =PreContext= / =PrevChunk= / =NextChunk=, Helix's reference loop) was
-  the first cut and was refuted at the seams: fed a second chunk, the
-  crate decides "no break" after a =Prepend= without looking across the
-  seam (a Prepend before a newline), and counts a regional indicator
-  twice after pre-context (a Prepend before a flag pair) — both
-  reproduced at rope-leaf boundaries. A single chunk that reaches the
-  line start never enters that code, and the window keeps a long line
-  from costing its length on every step.
+  /Rationale:/ The cluster is where editors have converged — Neovim 0.11 (utf8proc), Helix (the same crate), VS Code (its own UAX #29 walker); Kakoune and mainline Vim step scalars or a composing-mark table, and neither is a model to copy. Extended rather than legacy clusters because only the extended rules cluster Indic conjuncts (GB9c) and spacing marks. A line is a self-contained string for the rules: every line break the store recognizes (LF; CRLF, kept whole; a lone CR) is a =Control=, and GB4/GB5 break on both sides of one, so no cluster crosses a line and the line's boundaries are the text's. The breaks only Unicode adds (VT, FF, NEL, LS, PS) are ordinary characters inside a line, each a cluster of its own, because LSP ends lines at the first three alone and the two must number lines alike. The crate's own chunked driving (=GraphemeCursor= with =PreContext= / =PrevChunk= / =NextChunk=, Helix's reference loop) was the first cut and was refuted at the seams: fed a second chunk, the crate decides "no break" after a =Prepend= without looking across the seam (a Prepend before a newline), and counts a regional indicator twice after pre-context (a Prepend before a flag pair) — both reproduced at rope-leaf boundaries. A single chunk that reaches the line start never enters that code, and the window keeps a long line from costing its length on every step.
 
 - TU-2 :: *=grapheme= is the default of every stepping surface;
   =unit = "char"= opts out per call.* =buffer:next_boundary(offset,

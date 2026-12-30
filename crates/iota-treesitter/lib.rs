@@ -680,6 +680,12 @@ impl Syntax {
                 self.reconcile_layers(buffer, &[], None);
             }
         }
+        // Rows end at LF alone. In a text with a lone CR they number other
+        // lines than the ones the consumer paints, so no range is reportable.
+        if !buffer.store().rows_are_lines() {
+            self.changed.clear();
+            self.changed_all = true;
+        }
         self.version = buffer.version();
         Ok(())
     }
@@ -2271,5 +2277,51 @@ mod tests {
         syntax.sync(&mut buf).unwrap();
         assert_matches_fresh(&buf, &syntax);
         assert_layers_match_fresh(&buf, &syntax);
+    }
+
+    #[test]
+    fn a_burst_of_edits_around_lone_crs_matches_a_fresh_parse() {
+        // A lone CR ends a buffer line and no tree-sitter row, so every point
+        // handed over has to be in rows; the root's end point shows a drift
+        // the node kinds alone would hide.
+        let (mut buf, mut syntax) =
+            markdown_buffer("one\rtwo\n\n*em* text\r\n\n```rust\nfn a() {}\n```\n\rend\n");
+        let mut seed: u64 = 0x5DEE_CE66D;
+        for _ in 0..300 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let at = (seed >> 33) as usize % (buf.len_bytes() + 1);
+            if seed & (1 << 20) == 0 {
+                let end = (at + 3).min(buf.len_bytes());
+                buf.delete(at, end).unwrap();
+            } else {
+                let texts = ["x", "\r", "\n", "\r\n", "*", "fn "];
+                buf.insert(at, texts[(seed >> 40) as usize % 6]).unwrap();
+            }
+            syntax.sync(&mut buf).unwrap();
+            let mut fresh_buf = Buffer::from(buf.text().as_str());
+            let fresh = Syntax::new("markdown", &mut fresh_buf).unwrap();
+            assert_eq!(
+                syntax.tree.root_node().range(),
+                fresh.tree.root_node().range(),
+                "{:?}",
+                buf.text()
+            );
+        }
+    }
+
+    #[test]
+    fn a_text_with_a_lone_cr_reports_everything_changed() {
+        let (mut buf, mut syntax) = rust_buffer("// a\nfn main() {}\n/* c */\n");
+        syntax.take_changed_lines();
+        buf.insert(3, "\r").unwrap();
+        syntax.sync(&mut buf).unwrap();
+        assert_eq!(syntax.take_changed_lines(), ChangedLines::All);
+        // Completed to a CRLF, rows are lines again.
+        buf.insert(4, "\n").unwrap();
+        syntax.sync(&mut buf).unwrap();
+        assert!(matches!(
+            syntax.take_changed_lines(),
+            ChangedLines::Ranges(_)
+        ));
     }
 }

@@ -650,9 +650,7 @@ Findings:
 - The registry stores Rust-side behind =iota.lsp.register= (still
   Lua-fed policy); embeddings without =lsp::install= get inert
   soft-fails from every =iota.lsp.*= wrapper.
-- The =buffer-save= typed event (E-2's gap) is fired by the base save
-  command on a completed write; core/lsp.lua bridges it to
-  flush-then-didSave.
+- The =buffer-save= typed event (E-2's gap) is fired by the base save command on a completed write; core/lsp.lua bridges it to flush-then-didSave. A save that finds the buffer's path different from the one it was last attached under (save-as, a scratch buffer's first save) re-runs ensure first, so the server gets didClose for the old name and didOpen for the new one before the didSave.
 
 *LS-3 (2026-08-24).* As designed — =iota-lua/diagnostics.rs= (store,
 publish install, paint merge, bulk reads), the publish gate and clears
@@ -727,15 +725,7 @@ unopened-file passthrough row. Findings:
   =(buffer, kind, primary head offset)= — which cursor asks is L-8
   policy — and the engine owns encoding: =offset_to_position= for
   params, the LS-3 converter (now shared from =lsp.rs=) for results.
-- *Location rows resolve against open buffers at take time.* The sync
-  ledger's uri→buffer map gives byte-exact 1-based columns plus line
-  text in one bulk crossing; unopened files pass wire coordinates
-  through (display drift for utf-16 servers accepted, clamped at
-  jump). Rows keep the wire =character= so the cross-file jump
-  re-resolves exactly via =__position_offset= after the load — a
-  same-path check picks caret-move vs the io-effect edit (the =:e=
-  model: the jump's load detaches the old document and opens the new
-  one on the same instance).
+- *Location rows resolve against open buffers at take time.* The sync ledger's path→buffer map (paths absolute and normalized, so a server's own escaping of a URI does not matter) gives byte-exact 1-based columns plus line text in one bulk crossing; unopened files pass wire coordinates through (display drift for utf-16 servers accepted, clamped at jump). Rows keep the wire =character= so the cross-file jump re-resolves exactly via =__position_offset= after the load — a same-path check picks caret-move vs the io-effect edit (the =:e= model: the jump's load detaches the old document and opens the new one on the same instance).
 - *=restart_for= synthesizes =SERVER_DIED= for its in-flight ids* —
   dropping the instance aborts the reader that would have done it, so
   without the sweep its parked commands would hang until C-g. Crash

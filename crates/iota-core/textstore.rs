@@ -19,6 +19,12 @@ use crate::edit::ByteRange;
 
 /// Byte-oriented text storage. Offsets are byte offsets on UTF-8 boundaries.
 ///
+/// A line ends at LF, CRLF or a lone CR and nowhere else: the language server
+/// protocol's set, so a line number means the same line to iota and to a
+/// server. Form feed, VT, NEL, LS and PS are ordinary characters inside a
+/// line. Tree-sitter ends a row at LF only; [`row_col`](TextStore::row_col)
+/// is the conversion into its coordinates.
+///
 /// Callers are responsible for passing valid, on-boundary offsets;
 /// [`Buffer`](crate::buffer::Buffer) validates before delegating here.
 pub trait TextStore: Debug + Send + Sync {
@@ -49,6 +55,23 @@ pub trait TextStore: Debug + Send + Sync {
     /// The full text of line `line`, including its line ending if present.
     fn line_text(&self, line: usize) -> String;
 
+    /// `byte` as a `(row, byte column)` in tree-sitter's coordinates, whose
+    /// rows end at LF alone.
+    fn row_col(&self, byte: usize) -> (usize, usize);
+
+    /// Whether every line ends at an LF, making tree-sitter's row numbers the
+    /// store's own line numbers. False exactly when the text holds a lone CR.
+    fn rows_are_lines(&self) -> bool;
+
+    /// The number of UTF-16 code units before `byte`, which must be a
+    /// character boundary.
+    fn byte_to_utf16(&self, byte: usize) -> usize;
+
+    /// The byte offset of the character holding UTF-16 code unit `unit`
+    /// (`0..=` the text's length in units). A unit inside a surrogate pair
+    /// answers the pair's start.
+    fn utf16_to_byte(&self, unit: usize) -> usize;
+
     /// The character whose first byte is at `byte` (which must be a boundary).
     fn char_at(&self, byte: usize) -> char;
 
@@ -75,16 +98,24 @@ pub trait TextStore: Debug + Send + Sync {
 #[derive(Debug, Clone, Default)]
 pub struct RopeyStore {
     rope: Rope,
+    /// LF bytes in the rope. Ropey counts line breaks of every kind; the
+    /// difference is what tells a text with lone CRs apart in O(1).
+    line_feeds: usize,
+}
+
+fn count_line_feeds(text: &str) -> usize {
+    text.bytes().filter(|&byte| byte == b'\n').count()
 }
 
 impl RopeyStore {
     pub fn new() -> Self {
-        Self { rope: Rope::new() }
+        Self::default()
     }
 
     pub fn from_text(text: &str) -> Self {
         Self {
             rope: Rope::from_str(text),
+            line_feeds: count_line_feeds(text),
         }
     }
 }
@@ -105,11 +136,18 @@ impl TextStore for RopeyStore {
     fn insert(&mut self, at: usize, text: &str) {
         let char_idx = self.rope.byte_to_char(at);
         self.rope.insert(char_idx, text);
+        self.line_feeds += count_line_feeds(text);
     }
 
     fn remove(&mut self, range: ByteRange) {
         let start = self.rope.byte_to_char(range.start);
         let end = self.rope.byte_to_char(range.end);
+        self.line_feeds -= self
+            .rope
+            .slice(start..end)
+            .chunks()
+            .map(count_line_feeds)
+            .sum::<usize>();
         self.rope.remove(start..end);
     }
 
@@ -127,6 +165,37 @@ impl TextStore for RopeyStore {
 
     fn line_text(&self, line: usize) -> String {
         self.rope.line(line).to_string()
+    }
+
+    fn row_col(&self, byte: usize) -> (usize, usize) {
+        if self.rows_are_lines() {
+            let line = self.rope.byte_to_line(byte);
+            return (line, byte - self.rope.line_to_byte(line));
+        }
+        // No index counts LFs alone, so a text with lone CRs pays a scan.
+        let mut row = 0;
+        let mut row_start = 0;
+        let mut at = 0;
+        for chunk in self.rope.byte_slice(..byte).chunks() {
+            row += count_line_feeds(chunk);
+            if let Some(last) = chunk.rfind('\n') {
+                row_start = at + last + 1;
+            }
+            at += chunk.len();
+        }
+        (row, byte - row_start)
+    }
+
+    fn rows_are_lines(&self) -> bool {
+        self.rope.len_lines() == self.line_feeds + 1
+    }
+
+    fn byte_to_utf16(&self, byte: usize) -> usize {
+        self.rope.char_to_utf16_cu(self.rope.byte_to_char(byte))
+    }
+
+    fn utf16_to_byte(&self, unit: usize) -> usize {
+        self.rope.char_to_byte(self.rope.utf16_cu_to_char(unit))
     }
 
     fn char_at(&self, byte: usize) -> char {
@@ -151,17 +220,16 @@ impl TextStore for RopeyStore {
     }
 }
 
-/// Byte length of a line slice excluding a trailing `\n` or `\r\n`.
+/// Byte length of a line slice excluding its line ending (`\n`, `\r\n` or a
+/// lone `\r`, all of them one byte per character).
 fn strip_line_ending_byte_len(line: RopeSlice<'_>) -> usize {
-    let nchars = line.len_chars();
-    let mut len = line.len_bytes();
-    if nchars > 0 && line.char(nchars - 1) == '\n' {
-        len -= 1; // '\n' is one byte
-        if nchars > 1 && line.char(nchars - 2) == '\r' {
-            len -= 1; // '\r' is one byte
-        }
+    let len = line.len_bytes();
+    let from_end = |n: usize| line.get_byte(len.checked_sub(n)?);
+    match from_end(1) {
+        Some(b'\n') if from_end(2) == Some(b'\r') => len - 2,
+        Some(b'\n' | b'\r') => len - 1,
+        _ => len,
     }
-    len
 }
 
 #[cfg(test)]
@@ -179,5 +247,106 @@ mod tests {
 
         assert_eq!(snapshot.slice(0..snapshot.len_bytes()), "hello world");
         assert_eq!(store.slice(0..store.len_bytes()), "llo, there world");
+    }
+
+    /// Characters that end a line in one model or another, with fillers of
+    /// every UTF-8 and UTF-16 width.
+    const ALPHABET: [&str; 12] = [
+        "\r", "\n", "\r\n", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}", "x", "é", "漢",
+        "😀",
+    ];
+
+    fn step(seed: &mut u64) -> usize {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (*seed >> 33) as usize
+    }
+
+    /// Line contents by the language server protocol's rule.
+    fn protocol_lines(text: &str) -> Vec<String> {
+        text.replace("\r\n", "\n")
+            .split(['\n', '\r'])
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Every line of `store`, and the positions at every `stride`th
+    /// character, against a scan of its text.
+    fn check_against_a_scan(store: &RopeyStore, stride: usize) {
+        let text = store.slice(0..store.len_bytes());
+        let lines = protocol_lines(&text);
+        assert_eq!(store.len_lines(), lines.len(), "{text:?}");
+        for (line, content) in lines.iter().enumerate() {
+            let start = store.line_to_byte(line);
+            let end = start + store.line_content_len_bytes(line);
+            assert_eq!(&text[start..end], content, "line {line} of {text:?}");
+        }
+        assert_eq!(
+            store.rows_are_lines(),
+            !text.replace("\r\n", "\n").contains('\r'),
+            "{text:?}"
+        );
+        for (byte, _) in text
+            .char_indices()
+            .step_by(stride)
+            .chain([(text.len(), ' ')])
+        {
+            let before = &text[..byte];
+            let row = before.matches('\n').count();
+            let row_start = before.rfind('\n').map_or(0, |last| last + 1);
+            assert_eq!(store.row_col(byte), (row, byte - row_start), "{text:?}");
+            let units = before.encode_utf16().count();
+            assert_eq!(store.byte_to_utf16(byte), units, "{text:?}");
+            assert_eq!(store.utf16_to_byte(units), byte, "{text:?}");
+        }
+    }
+
+    fn edit_at_random(store: &mut RopeyStore, seed: &mut u64) {
+        let len = store.len_bytes();
+        let at = (0..=step(seed) % (len + 1))
+            .rev()
+            .find(|&byte| store.is_char_boundary(byte))
+            .unwrap();
+        if step(seed).is_multiple_of(3) {
+            let end = (at + step(seed) % 5..=len)
+                .find(|&byte| store.is_char_boundary(byte))
+                .unwrap_or(len);
+            store.remove(at..end);
+        } else {
+            let text: String = (0..1 + step(seed) % 3)
+                .map(|_| ALPHABET[step(seed) % ALPHABET.len()])
+                .collect();
+            store.insert(at, &text);
+        }
+    }
+
+    #[test]
+    fn lines_rows_and_utf16_units_agree_with_a_scan_after_any_edit() {
+        let mut seed = 7;
+        let mut store = RopeyStore::from_text("a\rb\r\nc\n");
+        for _ in 0..1000 {
+            if store.len_bytes() > 80 {
+                store.remove(0..store.len_bytes());
+            }
+            edit_at_random(&mut store, &mut seed);
+            check_against_a_scan(&store, 1);
+        }
+        // Across rope leaves, where a CRLF can fall on a seam.
+        let text: String = (0..6000)
+            .map(|_| ALPHABET[step(&mut seed) % ALPHABET.len()])
+            .collect();
+        let mut store = RopeyStore::from_text(&text);
+        for _ in 0..30 {
+            for _ in 0..10 {
+                edit_at_random(&mut store, &mut seed);
+            }
+            check_against_a_scan(&store, 501);
+        }
+    }
+
+    #[test]
+    fn a_unit_inside_a_surrogate_pair_answers_its_character() {
+        let store = RopeyStore::from_text("a😀b");
+        assert_eq!(store.utf16_to_byte(2), 1);
+        assert_eq!(store.utf16_to_byte(3), 5);
     }
 }

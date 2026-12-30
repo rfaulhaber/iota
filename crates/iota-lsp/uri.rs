@@ -3,8 +3,9 @@
 //! LSP identifies documents by URI; iota identifies them by
 //! [`Utf8Path`]. The mapping lives here so the encoding rules exist
 //! exactly once. Only absolute paths make valid file URIs — callers
-//! absolutize first (the ensure path joins relative paths onto the
-//! workspace root).
+//! resolve a relative path first. Servers escape more or less of a path than
+//! [`file_uri`] does, so an incoming URI is compared by the path it decodes
+//! to, never as a string.
 //!
 //! A `file://` URI is POSIX-shaped, so Windows paths need their own rules
 //! to match what rust-analyzer and VS Code put on the wire: backslashes

@@ -7,9 +7,10 @@
 //! `ViewDelta` covering only those lines.
 //!
 //! Non-structural edits damage the single line they touch. A **structural**
-//! edit — one whose text contains a newline, changing the buffer's line
-//! count — damages from its line to the end of the buffer, since every
-//! following line shifts index. That open tail also keeps accumulation sound
+//! edit — one that changes the buffer's line count — damages from its line to
+//! the end of the buffer, since every following line shifts index. The count
+//! decides, not the edit's text: a lone CR ends a line without a `\n`, and a
+//! `\n` typed after one completes a CRLF without ending another. That open tail also keeps accumulation sound
 //! within a reverse-positional batch: a specific damaged line recorded at a
 //! higher offset stays correct unless a later, lower structural edit shifts
 //! it — and that edit's tail covers it.

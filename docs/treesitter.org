@@ -58,8 +58,7 @@ the store as it was when that individual change applied. So the buffer
 records a =SyntaxEdit= per change on the single mutation path, exactly where
 damage is recorded, and the syntax layer drains them:
 
-- =start= is resolved against the pre-change store (=byte_to_line= +
-  =line_to_byte=, byte columns — the same space tree-sitter uses).
+- =start= is resolved against the pre-change store (=TextStore::row_col=, byte columns — the same space tree-sitter uses). A tree-sitter row ends at LF alone, while a buffer line also ends at a lone CR, so a row is a line number only in a text without lone CRs (=rows_are_lines=).
 - Both /end/ points are derived from the change's own text (=Edit= carries
   the inserted or deleted text): advance the start point over the text's
   newlines. No post-hoc store queries, no second traversal.
@@ -258,10 +257,7 @@ way they override =capture_groups=.
   colored =StyleTableUpdate= and a three-span highlighted line (57 bytes
   encoded — the palette indirection keeps highlighted deltas well inside
   the DESIGN §6.3 budget).
-- =Syntax::sync= accumulates =changed_ranges= rows across syncs (capped at
-  256 ranges, collapsing to "all changed"); =Syntax::take_changed_lines=
-  drains them. Accumulated rows stay mergeable with later render damage
-  because line-shifting edits are structural and carry open-tail damage.
+- =Syntax::sync= accumulates =changed_ranges= rows across syncs (capped at 256 ranges, collapsing to "all changed"); =Syntax::take_changed_lines= drains them. A text holding a lone CR always reports "all changed", since its rows are not its line numbers. Accumulated rows stay mergeable with later render damage because line-shifting edits are structural and carry open-tail damage.
 - Missing policy degrades cleanly: no =iota.syntax.styles_for= (core Lua
   not loaded) or an unthemed group → captures resolve to nothing → default
   styling, no errors. A language with no bundled highlights query attaches
