@@ -811,6 +811,7 @@ pub async fn write_journal(
 fn write_journal_blocking(target: &Utf8Path, line: &str, text: &str) -> Result<()> {
     let parent = parent_dir_for_temp(target);
     create_private_dirs(&parent)?;
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {
