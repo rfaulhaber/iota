@@ -123,6 +123,14 @@ window and a windowed line message, two additive arms at a (2, 2)
 bump, gated on a dogfood complaint about a line over 100 KB
 (=docs/documentation_and_polish.org= DP-16).
 
+* TODO An indenting newline waits for the parse in a badly broken file
+
+Coloring no longer waits for a slow parse, but a command that edits by structure does: a wrong tree would make a wrong edit, so =<cr>= with a language attached, the syntax motions and the text objects parse to completion first (=docs/treesitter.org= §6.6). Tree-sitter's error recovery can take seconds on one shape of file: an unclosed quote near the top of a generated table of several hundred KB. Closing the quote ends it. Ordinary source files are well inside a frame.
+
+* TODO Closing the terminal window ends iota without restoring it
+
+SIGHUP keeps its default action in the TUI (=crates/iota-tui/signal.rs=): the terminal it announces is gone, and the input library reads such a terminal in a loop. The terminal that closed needs no restoring; unsaved text is kept by the crash-recovery journal as after any crash.
+
 * TODO On Windows, a directory deleted and made again is no longer watched
 
 The file watcher watches each open file's directory and learns that the directory itself went away — removed, or renamed aside — from an event naming it (=crates/iota-lua/watch.rs=, =lose=; =docs/workspaces_sessions.org= WS-16, §5). inotify and FSEvents send one; Windows' =ReadDirectoryChangesW= reports only changes inside the watched directory. A directory replaced under an open file there (a branch switch that removes and restores it, a build step that regenerates it) keeps the dead watch, and later changes to the file are not announced until it is reopened. A save still checks the file's identity first (plan item 79, F1-3), so nothing is overwritten silently. The fix is a watch on each route's parent on Windows; the test that pins the behaviour runs on Linux and macOS (=a_directory_replaced_within_the_debounce_is_watched_afresh=).

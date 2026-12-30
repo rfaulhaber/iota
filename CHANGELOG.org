@@ -27,6 +27,20 @@ the next start, files changed by other programs noticed, unsaved
 changes kept across a crash, and a preview before a multi-file edit
 lands.
 
+** Fixes from the pre-1.0 review
+A whole-project review for bugs, security and performance ran before the tag. What a user would notice:
+
+- /Files./ A save-as that fails or is declined leaves the buffer on its old file. A save keeps the file's owner and group, asks before replacing a read-only file, and checks for another program's write a second time just before it lands. Opening a directory, a pipe or a device is refused with a message. File names with spaces work on the command line (=:w my file.txt=).
+- /Leaving./ =quit= and =shutdown= ask when unsaved text would really be lost, because crash recovery is not keeping it; =quit!=, =shutdown!= and vim's =:q!= do not ask. A session file iota cannot read is kept as =.bak= instead of being overwritten.
+- /The terminal./ Control characters in a file, a file name or a message are shown (=^[=, =<9b>=) instead of reaching the terminal. SIGTERM and SIGINT restore the terminal. Losing the server is reported, and failures exit nonzero. =S-<tab>= and =<insert>= can be bound. Several windows on one buffer keep up with typing, and an idle editor stops redrawing.
+- /Prompts./ Keys pressed at the command line, in a search or in an interactive replace no longer reach the document. Asking to save twice no longer locks the keyboard.
+- /vim./ =cc=, =x=, =dw=, =p=, =dd= and the visual operators were compared with nvim over thousands of random sequences and corrected: edits stay on their line, registers keep empty lines, and the caret rests on a character. In =:s=, =^= and =$= match on every line, =\s+$= cannot join lines, and =\t= inserts a tab. =:bd! name= closes the buffer it names.
+- /emacs and cua./ A kill followed by a yank restores the exact text, =C-k= with a number counts lines from point, and the case commands handle accented letters. In cua, Enter and Tab replace the selection.
+- /Language servers./ Lines end only at LF, CRLF and a lone CR, as the protocol defines, so a form feed or a Unicode separator no longer shifts a server's edits. Relative paths, unusual file names and save-as keep the server and the buffer on the same file.
+- /Speed./ Long lines and slow parses no longer freeze typing: a parse that takes more than a few milliseconds finishes in the background, and syntax color stops after the first 32 KiB of one line.
+- /The daemon./ A second daemon refuses to take over a running one's socket, running out of file descriptors no longer makes a daemon unreachable, and a client checks who owns the socket directory before it connects.
+- /Errors./ A command that raises shows its error in the message area. =require= no longer looks in the working directory.
+
 ** Measurement (Phase 12, RS-10)
 - =IOTA_STATS=1= logs, with no =RUST_LOG= needed, how long each startup
   phase took — the async runtime, the Lua runtime, the engine, the
