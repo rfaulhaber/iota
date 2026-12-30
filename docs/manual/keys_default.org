@@ -36,53 +36,56 @@ above. Inside the editor, =describe-key= explains any key and
 
 * Insert
 The state the default package lives in: every key not listed inserts
-itself.
+itself. Typing over a selection replaces it, and so do =<cr>= and
+=<tab>=, which then do what they do with nothing selected: a newline
+is indented when a language is attached, and in Markdown a tab is an
+indent's worth of spaces.
 
 # begin generated: keys:cua:state:insert
-| Keys        | Does                                                       | Command           | Where        |
-|-------------+------------------------------------------------------------+-------------------+--------------|
-| <bs>        | Delete the selection, or the character before the caret    |                   | state:insert |
-| <cr>        | Insert a newline, indenting it when a language is attached |                   | base         |
-| <del>       | Delete the selection, or the character after the caret     |                   | state:insert |
-| <down>      | Move down a line                                           |                   | state:insert |
-| <end>       | Move to the end of the line                                |                   | base         |
-| <esc>       | Drop the selection                                         |                   | state:insert |
-| <f1>        | Open the help index, or search help for a word             | =help=            | state:insert |
-| <f3>        | Jump to the next search match                              | =search-next=     | state:insert |
-| <home>      | Move to the start of the line                              |                   | base         |
-| <left>      | Move left                                                  |                   | state:insert |
-| <pagedown>  | Move down a page                                           |                   | base         |
-| <pageup>    | Move up a page                                             |                   | base         |
-| <right>     | Move right                                                 |                   | state:insert |
-| <tab>       | Insert a tab                                               |                   | base         |
-| <up>        | Move up a line                                             |                   | state:insert |
-| C-<end>     | Move to the end of the buffer                              |                   | state:insert |
-| C-<home>    | Move to the start of the buffer                            |                   | state:insert |
-| C-<left>    | Move to the previous word                                  |                   | state:insert |
-| C-<right>   | Move to the next word                                      |                   | state:insert |
-| C-S-<left>  | Extend the selection to the previous word                  |                   | state:insert |
-| C-S-<right> | Extend the selection to the next word                      |                   | state:insert |
-| C-a         | Select the whole buffer                                    |                   | state:insert |
-| C-c         | Copy the selection                                         |                   | state:insert |
-| C-f         | Find text incrementally                                    |                   | state:insert |
-| C-g         | Cancel the pending operator and every background command   | =cancel=          | base         |
-| C-n         | Open the completion menu, or select the next item          | =completion-next= | base         |
-| C-o         | Open a file, switching to it if already open               | =edit=            | state:insert |
-| C-p         | Open the completion menu, or select the previous item      | =completion-prev= | base         |
-| C-q         | Close this client, ending its session                      | =quit=            | state:insert |
-| C-s         | Save the buffer, asking for a path if it has none          | =save=            | base         |
-| C-v         | Paste                                                      |                   | state:insert |
-| C-x         | Cut the selection                                          |                   | state:insert |
-| C-y         | Redo                                                       |                   | base         |
-| C-z         | Undo                                                       |                   | base         |
-| M-x         | Run a command by name                                      | =command-line=    | state:insert |
-| S-<down>    | Extend the selection down a line                           |                   | state:insert |
-| S-<end>     | Extend the selection to the end of the line                |                   | state:insert |
-| S-<f3>      | Jump to the previous search match                          | =search-prev=     | state:insert |
-| S-<home>    | Extend the selection to the start of the line              |                   | state:insert |
-| S-<left>    | Extend the selection left                                  |                   | state:insert |
-| S-<right>   | Extend the selection right                                 |                   | state:insert |
-| S-<up>      | Extend the selection up a line                             |                   | state:insert |
+| Keys        | Does                                                     | Command           | Where        |
+|-------------+----------------------------------------------------------+-------------------+--------------|
+| <bs>        | Delete the selection, or the character before the caret  |                   | state:insert |
+| <cr>        | Insert a newline, replacing any selection (conditional)  |                   | state:insert |
+| <del>       | Delete the selection, or the character after the caret   |                   | state:insert |
+| <down>      | Move down a line                                         |                   | state:insert |
+| <end>       | Move to the end of the line                              |                   | base         |
+| <esc>       | Drop the selection                                       |                   | state:insert |
+| <f1>        | Open the help index, or search help for a word           | =help=            | state:insert |
+| <f3>        | Jump to the next search match                            | =search-next=     | state:insert |
+| <home>      | Move to the start of the line                            |                   | base         |
+| <left>      | Move left                                                |                   | state:insert |
+| <pagedown>  | Move down a page                                         |                   | base         |
+| <pageup>    | Move up a page                                           |                   | base         |
+| <right>     | Move right                                               |                   | state:insert |
+| <tab>       | Insert a tab, replacing any selection (conditional)      |                   | state:insert |
+| <up>        | Move up a line                                           |                   | state:insert |
+| C-<end>     | Move to the end of the buffer                            |                   | state:insert |
+| C-<home>    | Move to the start of the buffer                          |                   | state:insert |
+| C-<left>    | Move to the previous word                                |                   | state:insert |
+| C-<right>   | Move to the next word                                    |                   | state:insert |
+| C-S-<left>  | Extend the selection to the previous word                |                   | state:insert |
+| C-S-<right> | Extend the selection to the next word                    |                   | state:insert |
+| C-a         | Select the whole buffer                                  |                   | state:insert |
+| C-c         | Copy the selection                                       |                   | state:insert |
+| C-f         | Find text incrementally                                  |                   | state:insert |
+| C-g         | Cancel the pending operator and every background command | =cancel=          | base         |
+| C-n         | Open the completion menu, or select the next item        | =completion-next= | base         |
+| C-o         | Open a file, switching to it if already open             | =edit=            | state:insert |
+| C-p         | Open the completion menu, or select the previous item    | =completion-prev= | base         |
+| C-q         | Close this client, ending its session                    | =quit=            | state:insert |
+| C-s         | Save the buffer, asking for a path if it has none        | =save=            | base         |
+| C-v         | Paste                                                    |                   | state:insert |
+| C-x         | Cut the selection                                        |                   | state:insert |
+| C-y         | Redo                                                     |                   | base         |
+| C-z         | Undo                                                     |                   | base         |
+| M-x         | Run a command by name                                    | =command-line=    | state:insert |
+| S-<down>    | Extend the selection down a line                         |                   | state:insert |
+| S-<end>     | Extend the selection to the end of the line              |                   | state:insert |
+| S-<f3>      | Jump to the previous search match                        | =search-prev=     | state:insert |
+| S-<home>    | Extend the selection to the start of the line            |                   | state:insert |
+| S-<left>    | Extend the selection left                                |                   | state:insert |
+| S-<right>   | Extend the selection right                               |                   | state:insert |
+| S-<up>      | Extend the selection up a line                           |                   | state:insert |
 # end generated
 
 * The command line

@@ -134,9 +134,10 @@ local function cmd(name, fn, opts)
     this[id] = name
     local before = ctx.buffer:version()
     fn(ctx)
-    if not opts.keeps_arg then args[id] = nil end
     if not opts.keeps_mark and ctx.buffer:version() ~= before then deactivate(ctx) end
-    last[id] = name
+    -- A prefix command is not a `last-command`: a kill after `M-1` still
+    -- appends to the kill before it.
+    if not opts.keeps_arg then args[id], last[id] = nil, name end
   end
   -- A free name is registered with this wrapper as its body and the key
   -- binds it by name. A name already taken — by a core command, or by an
@@ -323,7 +324,9 @@ end
 -- ── The kill ring (K-12) ─────────────────────────────────────────────────────
 -- A package-local ring whose head mirrors into the unnamed register and the
 -- system clipboard (cua's write-through), so a kill here pastes anywhere.
--- Consecutive kills append (or prepend, for backward kills) to one entry.
+-- Consecutive kills append (or prepend, for backward kills) to one entry. A
+-- kill is charwise even when it ends in a newline, so a yank puts back exactly
+-- the text killed.
 
 local RING_CAP = 60
 local ring = { entries = {}, index = 0 }   -- index: 0 = the head
@@ -333,7 +336,7 @@ local KILLS = {
   ["backward-kill-word"] = true, ["kill-ring-save"] = true,
 }
 
-local function push_kill(ctx, slots, linewise, backward)
+local function push_kill(ctx, slots, backward)
   local id = ctx.view:id()
   local head = ring.entries[#ring.entries]
   if head and KILLS[last[id]] then
@@ -346,17 +349,14 @@ local function push_kill(ctx, slots, linewise, backward)
     for i, s in ipairs(slots) do
       head.slots[i] = backward and (s .. head.slots[i]) or (head.slots[i] .. s)
     end
-    head.linewise = head.linewise or linewise
   else
-    ring.entries[#ring.entries + 1] = { slots = slots, linewise = linewise }
+    ring.entries[#ring.entries + 1] = { slots = slots }
     if #ring.entries > RING_CAP then table.remove(ring.entries, 1) end
   end
   ring.index = 0
   local top = ring.entries[#ring.entries]
-  local joined = table.concat(top.slots, "\n")
-  if top.linewise then joined = joined .. "\n" end
-  iota.clipboard.write(joined)
-  iota.register.set('"', top.slots, top.linewise)
+  iota.clipboard.write(table.concat(top.slots, "\n"))
+  iota.register.set('"', top.slots)
 end
 
 -- The entry `index` steps back from the head, or nil.
@@ -365,32 +365,50 @@ local function ring_entry(index)
 end
 
 -- Kill each cursor's `[from, to)` from `region_fn(buf, cur)` as one undo
--- node, recording the text first.
-local function kill_regions(ctx, region_fn, linewise, backward)
+-- node, recording the text first. Spans that overlap or touch are one kill
+-- with one slot: their carets meet, and no character is taken twice.
+local function kill_regions(ctx, region_fn, backward)
   local buf = ctx.buffer
-  local slots, edits, carets = {}, {}, {}
+  local spans = {}
   for i, cur in ipairs(ctx.view:cursors()) do
     local from, to = region_fn(buf, cur)
-    slots[i] = buf:slice(from, to)
-    if from < to then edits[#edits + 1] = { op = "delete", start = from, ["end"] = to } end
-    carets[i] = from
+    spans[i] = { from = from, to = to, cursor = i }
   end
-  push_kill(ctx, slots, linewise, backward)
+  table.sort(spans, function(a, b) return a.from < b.from end)
+  local merged, carets = {}, {}
+  for _, span in ipairs(spans) do
+    local top = merged[#merged]
+    if top and span.from <= top.to then
+      top.to = math.max(top.to, span.to)
+    else
+      top = { from = span.from, to = span.to }
+      merged[#merged + 1] = top
+    end
+    carets[span.cursor] = top.from
+  end
+  local slots, edits = {}, {}
+  for i, span in ipairs(merged) do
+    slots[i] = buf:slice(span.from, span.to)
+    if span.from < span.to then
+      edits[#edits + 1] = { op = "delete", start = span.from, ["end"] = span.to }
+    end
+  end
+  push_kill(ctx, slots, backward)
   ctx.view:apply_operator(edits, carets)
 end
 
--- `C-k`: to the end of the line, or the newline itself when already there;
--- with an argument, that many whole lines.
+-- `C-k`: to the end of the line, or the newline itself when already there.
+-- With an argument N, from point through the Nth newline; with 0, back to the
+-- start of the line.
 local function kill_line(ctx)
   local n = arg(ctx, nil)
   if n then
     kill_regions(ctx, function(buf, cur)
       local line = buf:byte_to_line(cur.head)
-      local from = buf:line_to_byte(line)
-      local last_line = math.min(line + n, buf:len_lines())
-      local to = last_line < buf:len_lines() and buf:line_to_byte(last_line) or buf:len_bytes()
-      return from, to
-    end, true)
+      if n == 0 then return buf:line_to_byte(line), cur.head end
+      local to = line + n < buf:len_lines() and buf:line_to_byte(line + n) or buf:len_bytes()
+      return cur.head, to
+    end, n == 0)
     return
   end
   kill_regions(ctx, function(buf, cur)
@@ -399,14 +417,14 @@ local function kill_line(ctx)
     if cur.head < eol then return cur.head, eol end
     local nb = buf:next_boundary(cur.head)
     return cur.head, nb or cur.head
-  end, false)
+  end)
 end
 
 local function kill_region(ctx)
   if not has_region(ctx) then iota.message("The mark is not active now"); return end
   kill_regions(ctx, function(_buf, cur)
     return math.min(cur.anchor, cur.head), math.max(cur.anchor, cur.head)
-  end, false)
+  end)
   active[ctx.view:id()] = nil
 end
 
@@ -417,7 +435,7 @@ local function kill_ring_save(ctx)
   for i, cur in ipairs(ctx.view:cursors()) do
     slots[i] = buf:slice(math.min(cur.anchor, cur.head), math.max(cur.anchor, cur.head))
   end
-  push_kill(ctx, slots, false)
+  push_kill(ctx, slots)
   deactivate(ctx)
 end
 
@@ -425,14 +443,14 @@ local function kill_word(ctx)
   local n = arg(ctx, 1)
   kill_regions(ctx, function(buf, cur)
     return cur.head, (word_forward(buf, cur.head, n))
-  end, false)
+  end)
 end
 
 local function backward_kill_word(ctx)
   local n = arg(ctx, 1)
   kill_regions(ctx, function(buf, cur)
     return (word_backward(buf, cur.head, n)), cur.head
-  end, false, true)
+  end, true)
 end
 
 -- Insert `entry` at every caret (slot i → cursor i, else joined) and remember
@@ -446,9 +464,8 @@ local function insert_entry(ctx, entry)
   for i, cur in ipairs(cursors) do
     local text = entry.slots[i]
     if text == nil or #entry.slots ~= #cursors then
-      text = table.concat(entry.slots, entry.linewise and "\n" or "")
+      text = table.concat(entry.slots, "\n")
     end
-    if entry.linewise then text = text .. "\n" end
     edits[#edits + 1] = { op = "insert", at = cur.head, text = text }
     carets[i] = cur.head
     from_marks[i] = cur.head
@@ -472,13 +489,11 @@ local function yank(ctx)
   local text = iota.clipboard.read()
   local head = ring_entry(0)
   if text ~= nil and #text > 0 then
-    local linewise = text:sub(-1) == "\n"
-    if linewise then text = text:sub(1, -2) end
     local joined = head and table.concat(head.slots, "\n") or nil
     if text ~= joined then
-      ring.entries[#ring.entries + 1] = { slots = { text }, linewise = linewise }
+      ring.entries[#ring.entries + 1] = { slots = { text } }
       if #ring.entries > RING_CAP then table.remove(ring.entries, 1) end
-      iota.register.set('"', { text }, linewise)
+      iota.register.set('"', { text })
     end
   end
   ring.index = 0
@@ -565,20 +580,48 @@ local function case_word(transform)
   return function(ctx)
     local n = arg(ctx, 1)
     local buf = ctx.buffer
-    local edits, carets = {}, {}
+    -- A caret inside another's span takes only what lies past it, so no
+    -- character is rewritten twice.
+    local spans, done = {}, 0
     for i, cur in ipairs(ctx.view:cursors()) do
       local to = (word_forward(buf, cur.head, n))
-      if to > cur.head then
-        edits[#edits + 1] = { op = "delete", start = cur.head, ["end"] = to }
-        edits[#edits + 1] = { op = "insert", at = cur.head, text = transform(buf:slice(cur.head, to)) }
+      spans[i] = { from = math.max(cur.head, done), to = to }
+      done = math.max(done, to)
+    end
+    -- A case mapping may change the length, so each caret has to ride the
+    -- edits: last span first, the new text inserted behind the old before the
+    -- old is deleted, which ends the caret at its own span's end even where
+    -- the next span starts there.
+    local edits, carets = {}, {}
+    for i = #spans, 1, -1 do
+      local from, to = spans[i].from, spans[i].to
+      if from < to then
+        edits[#edits + 1] = { op = "insert", at = to, text = transform(buf:slice(from, to)) }
+        edits[#edits + 1] = { op = "delete", start = from, ["end"] = to }
       end
       carets[i] = to
     end
     ctx.view:apply_operator(edits, carets)
   end
 end
+
+-- Every word in `s` capitalized, a word being what the motions take it to be.
 local function capitalize(s)
-  return (s:gsub("(%w)(%w*)", function(first, rest) return first:upper() .. rest:lower() end))
+  local out, word = {}, {}
+  local function flush()
+    out[#out + 1] = iota.text.capitalize(table.concat(word))
+    word = {}
+  end
+  for _, cluster in ipairs(iota.text.graphemes(s)) do
+    if iota.text.class(cluster, "word") == "word" then
+      word[#word + 1] = cluster
+    else
+      flush()
+      out[#out + 1] = cluster
+    end
+  end
+  flush()
+  return table.concat(out)
 end
 
 -- `M-^`: join this line to the previous one with a single space.
@@ -685,8 +728,8 @@ local keymaps = {
   ["<bs>"]      = cmd("delete-backward-char", delete_backward_char, { desc = "Delete the character before point" }),
   ["C-o"]       = cmd("open-line", open_line, { desc = "Insert a newline after point" }),
   ["C-t"]       = cmd("transpose-chars", transpose_chars, { desc = "Swap the characters around point" }),
-  ["M-u"]       = cmd("upcase-word", case_word(string.upper), { desc = "Upcase to the end of the word" }),
-  ["M-l"]       = cmd("downcase-word", case_word(string.lower), { desc = "Downcase to the end of the word" }),
+  ["M-u"]       = cmd("upcase-word", case_word(iota.text.upper), { desc = "Upcase to the end of the word" }),
+  ["M-l"]       = cmd("downcase-word", case_word(iota.text.lower), { desc = "Downcase to the end of the word" }),
   ["M-c"]       = cmd("capitalize-word", case_word(capitalize), { desc = "Capitalize the word" }),
   ["M-^"]       = cmd("delete-indentation", delete_indentation, { desc = "Join this line to the previous one" }),
   ["<tab>"]     = { run = "indent-line", desc = "Reindent the line" },

@@ -643,6 +643,12 @@ space and word, punctuation counting as word).
   "" stays "".
 - ~iota.text.extends(s)~ :: Whether ~s~ begins with a scalar that
   extends the cluster before it (a combining mark, a joiner).
+- ~iota.text.upper(s)~ :: ~s~ in uppercase by the full Unicode
+  mappings, so the length may change (ß becomes SS). Lua's own
+  ~string.upper~ only maps ASCII.
+- ~iota.text.lower(s)~ :: ~s~ in lowercase, likewise.
+- ~iota.text.capitalize(s)~ :: ~s~, taken as one word, with its first
+  letter or digit titlecased and the rest lowercased.
 - ~iota.text.is_space(c)~ :: Whether the character ~c~ is whitespace.
 - ~iota.text.class(c, mode)~ :: The class of ~c~ under ~mode~:
   "space", "word" or "punct". A byte at or above 0x80 is a word
