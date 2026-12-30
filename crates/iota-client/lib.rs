@@ -8,6 +8,7 @@
 //!
 //! Per Protocol Discipline (Rule 2), this crate depends only on `iota-protocol`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use crossbeam_channel::Receiver;
@@ -44,6 +45,33 @@ impl From<Disconnected> for ClientError {
     fn from(_: Disconnected) -> Self {
         ClientError::Disconnected
     }
+}
+
+/// `text` as a terminal may be handed it: every control character it would act
+/// on is spelled out — C0 and DEL in caret notation (`^[`, `^?`), C1 as
+/// `<9b>` — so a file's contents, its name or a server's message cannot drive
+/// the terminal. Tabs and line endings (`\n`, `\r\n`) pass through; laying
+/// them out is the caller's job.
+pub fn printable(text: &str) -> Cow<'_, str> {
+    let acts = |c: char| c.is_control() && c != '\t' && c != '\n';
+    if !text.chars().any(acts) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' if chars.peek() == Some(&'\n') => out.push(c),
+            c if !acts(c) => out.push(c),
+            '\0'..='\x1f' => {
+                out.push('^');
+                out.push(char::from(c as u8 + b'@'));
+            }
+            '\x7f' => out.push_str("^?"),
+            c => out.push_str(&format!("<{:02x}>", u32::from(c))),
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// The client's read model of one view, rebuilt from server render messages.
@@ -126,6 +154,8 @@ pub struct Client {
     status: String,
     message: String,
     running: bool,
+    /// Advances with everything that may have changed the read model.
+    revision: u64,
     /// Per-view mode string, read model over `ModeChanged` (P4-24).
     modes: HashMap<ViewId, String>,
     /// Per-view caret appearance, read model over `CursorStyle` (P4-25).
@@ -157,6 +187,7 @@ impl std::fmt::Debug for Client {
             .field("status", &self.status)
             .field("message", &self.message)
             .field("running", &self.running)
+            .field("revision", &self.revision)
             .field("modes", &self.modes)
             .field("cursor_styles", &self.cursor_styles)
             .field("layout", &self.layout)
@@ -186,6 +217,7 @@ impl Client {
             status: String::new(),
             message: String::new(),
             running: true,
+            revision: 0,
             modes: HashMap::new(),
             cursor_styles: HashMap::new(),
             panels: HashMap::new(),
@@ -332,6 +364,7 @@ impl Client {
         // The first view ever announced is this connection's own (from
         // Hello); subsequent views (e.g. a mirrored one) were appended after.
         self.focused = self.view_order.first().copied();
+        self.revision += 1;
         Ok(())
     }
 
@@ -455,6 +488,7 @@ impl Client {
     }
 
     fn process(&mut self, message: FromServer) -> Result<(), ClientError> {
+        self.revision += 1;
         match message {
             FromServer::Notification(notification) => self.apply(notification),
             FromServer::Request { id, request } => self.answer(id, request)?,
@@ -590,6 +624,13 @@ impl Client {
     /// this regardless, so there is nothing to reconcile with the server.
     pub fn clear_message(&mut self) {
         self.message.clear();
+        self.revision += 1;
+    }
+
+    /// A count that advances whenever the read model may have changed, so a
+    /// client can tell whether what it last painted is still current.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Whether the server is still up (cleared by a `Shutdown` notification).
@@ -651,6 +692,61 @@ mod tests {
     use iota_protocol::{
         CursorShape, HelloResult, LineUpdate, StyleId, Window, WindowId, in_process,
     };
+
+    #[test]
+    fn printable_spells_out_control_characters() {
+        assert_eq!(printable("\x1b]52;c;aGk=\x07"), "^[]52;c;aGk=^G");
+        assert_eq!(printable("a\0b\x1fc\x7fd"), "a^@b^_c^?d");
+        assert_eq!(printable("\u{80}\u{9b}31m\u{9f}"), "<80><9b>31m<9f>");
+        // A lone carriage return rewrites the line; part of a CR LF it only
+        // ends it.
+        assert_eq!(printable("abc\rXYZ\r"), "abc^MXYZ^M");
+        assert_eq!(printable("one\r\ntwo\n\tthree"), "one\r\ntwo\n\tthree");
+    }
+
+    #[test]
+    fn printable_leaves_no_control_character_that_acts() {
+        for c in ('\0'..='\u{9f}').filter(|c| c.is_control()) {
+            let out = printable(&c.to_string()).into_owned();
+            let passes = c == '\t' || c == '\n';
+            assert_eq!(out.chars().any(char::is_control), passes, "{c:?}");
+        }
+        assert!(matches!(printable("日本 text\t\n"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn revision_advances_only_when_the_read_model_may_have_changed() {
+        let (client_t, server_t) = in_process();
+        server_t
+            .send(FromServer::Response {
+                id: RequestId(0),
+                result: Ok(ServerResponse::Hello(HelloResult {
+                    server_name: "test".to_owned(),
+                    version: PROTOCOL_VERSION,
+                })),
+            })
+            .unwrap();
+        server_t
+            .send(FromServer::Notification(snapshot_for(ViewId(1))))
+            .unwrap();
+        let mut client = Client::connect(client_t, "test").unwrap();
+
+        let painted = client.revision();
+        client.drain().unwrap();
+        assert_eq!(client.revision(), painted, "nothing was waiting");
+
+        server_t
+            .send(FromServer::Notification(ServerNotification::MessageArea {
+                text: "saved".to_owned(),
+            }))
+            .unwrap();
+        client.drain().unwrap();
+        let announced = client.revision();
+        assert_ne!(announced, painted);
+
+        client.clear_message();
+        assert_ne!(client.revision(), announced);
+    }
 
     #[test]
     fn delta_patches_cached_lines() {
