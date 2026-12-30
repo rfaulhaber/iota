@@ -372,7 +372,9 @@ pub fn refresh(lua: &Lua, id: BufferId, damage: &Damage) -> Damage {
     match synced {
         Some(Ok(version)) => {
             let changed = syn.take_changed_lines();
-            let drawn = hl.version == Some(version);
+            // Windows may hold this version already, drawn from an older
+            // structure or, with no version, unstyled for want of any.
+            let drawn = hl.version.is_none_or(|drawn| drawn == version);
             if (late || drawn) && !repaint && changed != ChangedLines::Ranges(Vec::new()) {
                 bump_epoch(lua, id);
             }

@@ -617,6 +617,7 @@ impl UserData for BufferHandle {
         // dead handle is a no-op.
         methods.add_method("close", |lua, this, ()| {
             crate::lsp::buffer_closed(lua, this.id);
+            crate::syntax_jobs::forget(lua, this.id);
             let mut editor = lua
                 .app_data_mut::<Editor>()
                 .ok_or_else(|| mlua::Error::external("editor not initialized"))?;

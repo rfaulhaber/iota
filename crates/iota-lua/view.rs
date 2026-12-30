@@ -944,6 +944,18 @@ pub fn notify_view_closed(lua: &mlua::Lua, view: ViewId) {
     notify_view_closed_with(lua, view, None);
 }
 
+/// Tell the window module that the server put `client` in front of `view` alone
+/// (`iota.window.__seed`).
+pub fn seed_windows(lua: &mlua::Lua, client: u64, view: ViewId) {
+    let seeded = lua
+        .load("iota.window.__seed(...)")
+        .set_name("=seed-windows")
+        .call::<()>((client, ViewHandle::new(view)));
+    if let Err(err) = seeded {
+        log::warn!("cannot seed the windows of client {client}: {err}");
+    }
+}
+
 /// [`notify_view_closed`] with the view's last position as `payload.snapshot`
 /// (`{ path, cursors }`, the cursors in `view:cursors()`'s row shape). The
 /// field is absent for `None`.

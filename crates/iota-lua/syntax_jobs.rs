@@ -450,7 +450,11 @@ fn install_reparse(
         // in another job.
         crate::highlight::replaced(lua, id);
         installed.push(id);
-    } else if !syn.is_exact() {
+    } else if syn.is_exact() {
+        // A structural query finished the parse first, with no render to show
+        // for it in the windows drawn from the older structure.
+        installed.push(id);
+    } else {
         let mut editor = lua.app_data_mut::<Editor>();
         let buffer = editor.as_mut().and_then(|editor| editor.buffer_mut(id));
         if let (Some(buffer), Some(mut jobs)) = (buffer, lua.app_data_mut::<SyntaxJobs>()) {
@@ -885,6 +889,39 @@ mod tests {
         assert!(install_ready(runtime.lua()).is_empty());
     }
 
+    /// The query may come from another window's command, so nothing draws this
+    /// buffer afterwards but the job's landing.
+    #[tokio::test]
+    async fn a_parse_a_query_finished_first_still_reaches_the_windows() {
+        let (runtime, id) = deferring("local x = 1\n");
+        runtime.exec(r#"buf:insert(12, "local y = 2\n")"#).unwrap();
+        refresh(&runtime, id);
+        assert!(!exact(&runtime, id));
+        runtime.exec("buf:syntax_root()").unwrap();
+        assert!(exact(&runtime, id));
+
+        drain_until_installed(&runtime, id).await;
+        let epoch = crate::highlight::epoch(runtime.lua(), id);
+        refresh(&runtime, id);
+        assert_ne!(crate::highlight::epoch(runtime.lua(), id), epoch);
+    }
+
+    /// With the tree lost the windows are drawn unstyled, and have to hear of
+    /// the styles that a query brings.
+    #[tokio::test]
+    async fn a_query_after_an_edit_log_overflow_restyles_the_windows() {
+        let (runtime, id) = deferring(&"local x = 1\n".repeat(600));
+        runtime
+            .exec("for i = 600, 1, -1 do buf:insert((i - 1) * 12, \"local y = 2\\n\") end")
+            .unwrap();
+        refresh(&runtime, id);
+        assert!(!exact(&runtime, id));
+        let epoch = crate::highlight::epoch(runtime.lua(), id);
+        runtime.exec("buf:syntax_root()").unwrap();
+        refresh(&runtime, id);
+        assert_ne!(crate::highlight::epoch(runtime.lua(), id), epoch);
+    }
+
     #[tokio::test]
     async fn an_edit_log_overflow_converges_through_the_background() {
         let (runtime, id) = deferring("local x = 1\n");
@@ -927,7 +964,7 @@ mod tests {
 
     #[tokio::test]
     async fn detaching_or_closing_stops_the_parse() {
-        for stop in ["detach", "attach", "close"] {
+        for stop in ["detach", "attach", "close from Lua", "close"] {
             let (runtime, id) = deferring(&long_table());
             runtime.exec(r#"buf:insert(9, '"')"#).unwrap();
             refresh(&runtime, id);
@@ -936,12 +973,16 @@ mod tests {
             match stop {
                 "detach" => runtime.exec("buf:set_language(nil)").unwrap(),
                 "attach" => runtime.exec(r#"buf:set_language("json")"#).unwrap(),
+                "close from Lua" => runtime.exec("buf:close()").unwrap(),
                 _ => {
                     let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
                     editor.close_buffer(id);
                 }
             }
-            assert!(install_ready(runtime.lua()).is_empty());
+            // Closed from Lua, it stops with no wake to notice.
+            if stop != "close from Lua" {
+                assert!(install_ready(runtime.lua()).is_empty());
+            }
             until_idle(&scheduler(&runtime), Duration::from_secs(2)).await;
             assert!(install_ready(runtime.lua()).is_empty(), "{stop}");
         }

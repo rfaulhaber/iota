@@ -1071,9 +1071,10 @@ impl ServeLoop {
                         runtime,
                         &mut session.conn,
                         &session.transport,
+                        id,
                         request_id,
                         request,
-                        *shared_buffer,
+                        shared_buffer,
                         primary_view,
                     )
                     .is_err(),
@@ -1595,6 +1596,18 @@ impl ServeLoop {
             }
         };
 
+        // The primary view went with its buffer: whoever showed it now shows
+        // what took its place, which is what a later mirror should join.
+        if let Some(primary) = *primary_view
+            && previously_visible.contains(&primary)
+            && runtime
+                .lua()
+                .app_data_ref::<Editor>()
+                .is_some_and(|editor| editor.view(primary).is_none())
+        {
+            *primary_view = Some(focused);
+        }
+
         // G3-4: close views that dropped out of this connection's visible set and
         // are shown by no connection (spare the session primary — F-4's rule,
         // shared via `views_to_close`). Computed after the cache above so `spared`
@@ -2004,9 +2017,10 @@ fn handle_request(
     runtime: &LuaRuntime,
     conn: &mut Connection,
     transport: &ServerTransport,
+    client: ConnId,
     id: RequestId,
     request: ClientRequest,
-    shared_buffer: BufferId,
+    shared_buffer: &mut BufferId,
     primary_view: &mut Option<CoreViewId>,
 ) -> Result<(), Disconnected> {
     match request {
@@ -2033,7 +2047,17 @@ fn handle_request(
             // Each client opens its *own* view onto the *shared* scratch buffer
             // (P4-9): independent views, shared state.
             let opened = match runtime.lua().app_data_mut::<Editor>() {
-                Some(mut editor) => editor.open_view(shared_buffer),
+                Some(mut editor) => {
+                    // Somebody may have closed it, or the primary view with
+                    // the buffer it showed.
+                    if editor.buffer(*shared_buffer).is_none() {
+                        *shared_buffer = editor.create_buffer_from_text("");
+                    }
+                    if primary_view.is_some_and(|view| editor.view(view).is_none()) {
+                        *primary_view = None;
+                    }
+                    editor.open_view(*shared_buffer)
+                }
                 None => {
                     log::error!("editor not initialized");
                     return transport.send(reject("editor not initialized", id));
@@ -2052,6 +2076,7 @@ fn handle_request(
             let wire_view = conn.register_view(core_view);
             conn.focused = Some(wire_view);
             conn.own_view = Some(wire_view);
+            iota_lua::view::seed_windows(runtime.lua(), client, core_view);
             // G1-2: the focuser stamps its size on the view (last writer wins);
             // before any `Resize`, this is the default height.
             set_view_height(runtime, core_view, conn.height);
@@ -2096,6 +2121,7 @@ fn handle_request(
             };
             let wire_view = conn.register_view(core_view);
             conn.focused = Some(wire_view);
+            iota_lua::view::seed_windows(runtime.lua(), client, core_view);
             // G1-2: the mirroring client sizes the shared view too (last writer
             // wins — mirrors at different terminal sizes resolve to the latest).
             set_view_height(runtime, core_view, conn.height);
@@ -3772,6 +3798,82 @@ mod tests {
         drop(client_a);
         drop(client_b);
         handle.join().unwrap().unwrap();
+    }
+
+    /// A client that has run no command yet follows a kill of the buffer it
+    /// looks at, as one that has.
+    #[test]
+    fn killing_a_buffer_another_client_shows_moves_that_client_on() {
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let handle = std::thread::spawn(move || {
+            Server::new().unwrap().serve(None, vec![server_a, server_b])
+        });
+        hello(&client_a);
+        hello(&client_b);
+        client_a.send(text_input("doomed")).unwrap();
+        recv_text_containing(&client_b, "doomed");
+
+        client_a
+            .send(FromClient::Notification(
+                ClientNotification::ExecuteCommand {
+                    command: "kill-buffer".to_owned(),
+                    args: vec!["!".to_owned()],
+                },
+            ))
+            .unwrap();
+        recv_layout(&client_b);
+        client_b.send(text_input("typed after")).unwrap();
+        recv_text_containing(&client_b, "typed after");
+        recv_text_containing(&client_a, "typed after");
+
+        drop(client_a);
+        drop(client_b);
+        handle.join().unwrap().unwrap();
+    }
+
+    /// The scratch buffer clients start on can be closed; the next client
+    /// starts on a new one.
+    #[test]
+    fn a_client_connects_after_the_startup_buffer_was_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/run/s.sock", dir.path().display());
+        let listener = iota_protocol::listen(&path).unwrap();
+        let handle = std::thread::spawn(move || Server::new().unwrap().serve_socket(listener));
+
+        let client_a = iota_protocol::connect(&path).unwrap();
+        hello(&client_a);
+        client_a.send(execute("kill-buffer")).unwrap();
+        recv_layout(&client_a);
+
+        let client_b = iota_protocol::connect(&path).unwrap();
+        hello(&client_b);
+        client_b.send(text_input("here")).unwrap();
+        recv_text_containing(&client_b, "here");
+        // The primary view died with the buffer, and has a successor.
+        client_b
+            .send(FromClient::Request {
+                id: RequestId(1),
+                request: ClientRequest::AttachView {
+                    view: WireViewId(0),
+                },
+            })
+            .unwrap();
+        client_a.send(text_input("mirrored")).unwrap();
+        recv_text_containing(&client_b, "mirrored");
+
+        client_b.send(execute("shutdown!")).unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    /// Block until a render whose lines contain `wanted`.
+    fn recv_text_containing(client: &iota_protocol::ClientTransport, wanted: &str) {
+        loop {
+            let message = client.recv().unwrap();
+            if render_text(&message).is_some_and(|text| text.contains(wanted)) {
+                return;
+            }
+        }
     }
 
     #[test]

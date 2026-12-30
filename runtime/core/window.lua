@@ -982,6 +982,8 @@ function iota.buffer.kill(ctx, buf, force)
     end
     return fallback
   end
+  -- Clients that mirror one view go on mirroring the one that replaces it.
+  local replaced = {}
   for client, t in pairs(trees) do
     local changed = false
     for _, leaf in ipairs(collect_leaves(t.root)) do
@@ -990,12 +992,16 @@ function iota.buffer.kill(ctx, buf, force)
       -- the kill down with it.
       local alive, shown = pcall(function() return leaf.view:buffer():id() end)
       if alive and shown == id then
-        local target = fallback_for(leaf.view)
         local old = leaf.view
-        remember_position(old)
-        local view = iota.open_view(target)
-        view:set_state(old:state())
-        restore_position(view, target)
+        local view = replaced[old:id()]
+        if not view then
+          local target = fallback_for(old)
+          remember_position(old)
+          view = iota.open_view(target)
+          view:set_state(old:state())
+          restore_position(view, target)
+          replaced[old:id()] = view
+        end
         leaf.view = view
         changed = true
       end
@@ -1217,6 +1223,24 @@ function iota.jumps.list(ctx)
   return out, ring.index
 end
 
+local function free_jumps(t)
+  for _, leaf in ipairs(collect_leaves(t.root)) do
+    if leaf.jumps then
+      for _, entry in ipairs(leaf.jumps.entries) do free_entry(entry) end
+    end
+  end
+end
+
+-- The server put `client` in front of `view` alone: on connecting, and on
+-- mirroring another client. Its tree cannot wait for its first command, since
+-- another client may close the buffer it is looking at before that.
+function iota.window.__seed(client, view)
+  if departed[client] then return end
+  if trees[client] then free_jumps(trees[client]) end
+  local leaf = { view = view }
+  trees[client] = { root = leaf, focus = leaf }
+end
+
 -- Drop a departed client's tree, and the jump marks its windows hold, and
 -- refuse it a new tree. Its views go with the client; a later command over
 -- the tree would raise on them.
@@ -1224,11 +1248,7 @@ function iota.window.__forget_client(client)
   departed[client] = true
   local t = trees[client]
   if not t then return end
-  for _, leaf in ipairs(collect_leaves(t.root)) do
-    if leaf.jumps then
-      for _, entry in ipairs(leaf.jumps.entries) do free_entry(entry) end
-    end
-  end
+  free_jumps(t)
   trees[client] = nil
   laid_out[client] = nil
 end

@@ -855,6 +855,11 @@ impl Syntax {
                 }
             }
         }
+        self.reached(buffer);
+    }
+
+    /// Note that the offsets are `buffer`'s current ones.
+    fn reached(&mut self, buffer: &Buffer) {
         self.rows_are_lines = buffer.store().rows_are_lines();
         if !self.rows_are_lines {
             self.changed_all = true;
@@ -964,7 +969,7 @@ impl Syntax {
             return CatchUp::Overflowed;
         };
         self.splice(&edits);
-        self.version = buffer.version();
+        self.reached(buffer);
         match self.sync_within(buffer, budget) {
             Ok(_) => CatchUp::Done,
             Err(_) => CatchUp::Overflowed,
@@ -2275,6 +2280,23 @@ mod tests {
         assert_eq!(syntax.catch_up(&mut buf, Duration::MAX), CatchUp::Done);
         assert_eq!(syntax.version(), buf.version());
         assert_matches_fresh(&buf, &syntax);
+    }
+
+    /// tree-sitter numbers rows by LF alone, so where a lone CR ends a line its
+    /// rows name the wrong ones.
+    #[test]
+    fn catching_up_on_text_with_a_lone_cr_changes_every_line() {
+        let mut buf = Buffer::from("local a = 1\rlocal b = 2\nlocal c = 3\n");
+        let _ = buf.take_syntax_edits();
+        let mut syntax =
+            Syntax::from_snapshot("lua", buf.snapshot_store().as_ref(), buf.version(), &|| {
+                false
+            })
+            .unwrap();
+        syntax.take_changed_lines();
+        buf.insert(24, "--").unwrap();
+        assert_eq!(syntax.catch_up(&mut buf, Duration::MAX), CatchUp::Done);
+        assert_eq!(syntax.take_changed_lines(), ChangedLines::All);
     }
 
     #[test]
