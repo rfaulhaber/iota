@@ -457,9 +457,12 @@ fn clip_at_cap(text: &str, start: usize, end: usize) -> usize {
 /// the clip is dropped from `ranges` rather than kept with nothing to
 /// highlight.
 fn group_by_line(path: &str, text: &str, ranges: &[std::ops::Range<usize>]) -> Vec<Entry> {
+    // Lines as the buffer the jump opens will count them: LF, CRLF or a lone
+    // CR ends one (`iota_core::textstore::TextStore`).
+    let bytes = text.as_bytes();
     let mut starts = vec![0usize];
-    for (i, b) in text.bytes().enumerate() {
-        if b == b'\n' {
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' || (b == b'\r' && bytes.get(i + 1) != Some(&b'\n')) {
             starts.push(i + 1);
         }
     }
@@ -469,14 +472,9 @@ fn group_by_line(path: &str, text: &str, ranges: &[std::ops::Range<usize>]) -> V
     for range in ranges {
         let line = starts.partition_point(|&s| s <= range.start) - 1;
         let line_start = starts[line];
-        let line_end = starts
-            .get(line + 1)
-            .map_or(text.len(), |&next| (next - 1).max(line_start));
-        let line_end = if text[line_start..line_end].ends_with('\r') {
-            line_end - 1
-        } else {
-            line_end
-        };
+        let line_end = starts.get(line + 1).map_or(text.len(), |&next| {
+            line_start + text[line_start..next].trim_end_matches(['\n', '\r']).len()
+        });
         let rel = (
             range.start - line_start,
             range.end.min(line_end).max(range.start) - line_start,
@@ -1263,5 +1261,28 @@ mod tests {
             )
             .unwrap();
         assert_eq!(code, "bad_pattern");
+    }
+
+    #[test]
+    fn entries_name_the_line_the_opened_buffer_gives_the_match() {
+        let text = "cat\u{c}cat\rcat\r\ncat\u{2028}cat\ncat\r";
+        let buffer = iota_core::buffer::Buffer::from(text);
+        let ranges: Vec<_> = text
+            .match_indices("cat")
+            .map(|(i, m)| i..i + m.len())
+            .collect();
+        let entries = group_by_line("f", text, &ranges);
+        let mut expected: Vec<(usize, String)> = Vec::new();
+        for range in &ranges {
+            let line = buffer.byte_to_line(range.start).unwrap();
+            let len = buffer.line_content_len_bytes(line).unwrap();
+            let row = (line + 1, buffer.line(line).unwrap()[..len].to_owned());
+            if expected.last() != Some(&row) {
+                expected.push(row);
+            }
+        }
+        let got: Vec<(usize, String)> = entries.iter().map(|e| (e.line, e.text.clone())).collect();
+        assert_eq!(got, expected);
+        assert_eq!(got.len(), 4);
     }
 }

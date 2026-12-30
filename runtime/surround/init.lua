@@ -297,8 +297,12 @@ function iota.surround.add(ctx, pair, region_fn)
   iota.op.run(ctx, {
     apply = function(region)
       local to = region.to
-      -- A linewise region ends after its newline; the closer belongs before it.
-      if region.linewise and to > region.from and ctx.buffer:matches_before(to, "\n") then to = to - 1 end
+      -- A linewise region ends after its line ending, which may be a CRLF;
+      -- the closer belongs before it.
+      if region.linewise and to > region.from then
+        local line = ctx.buffer:byte_to_line(to - 1)
+        to = math.max(region.from, ctx.buffer:line_to_byte(line) + ctx.buffer:line_content_len(line))
+      end
       return {
         { op = "insert", at = region.from, text = spec.open },
         { op = "insert", at = to, text = spec.close },

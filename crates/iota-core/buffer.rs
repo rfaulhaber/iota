@@ -216,31 +216,30 @@ impl Buffer {
     /// application order (highest offset first) so lower offsets stay valid.
     fn commit_changes_to_store(&mut self, changes: &[Edit]) {
         for change in changes {
-            // Damage and syntax-edit points before mutating: the change's own
-            // text never affects the newlines *before* its position, so its
-            // line index is the same on either side — but its start offset is
-            // only guaranteed valid now.
+            // The start's line and point come from before the mutation, the
+            // only store the offset is guaranteed valid in.
             let line = self.store.byte_to_line(change.pos());
-            if change.text().contains('\n') {
-                self.damage.structural(line);
-            } else {
-                self.damage.line(line);
+            let lines_before = self.store.len_lines();
+            if self.syntax_edits.is_recording() {
+                let (row, col) = self.store.row_col(change.pos());
+                let point = EditPoint { row, col };
+                self.syntax_edits.record(match change {
+                    Edit::Insert { pos, text } => SyntaxEdit::insert(*pos, point, text),
+                    Edit::Delete { pos, text } => SyntaxEdit::delete(*pos, point, text),
+                });
             }
-            let start_point = EditPoint {
-                row: line,
-                col: change.pos() - self.store.line_to_byte(line),
-            };
             match change {
-                Edit::Insert { pos, text } => {
-                    self.syntax_edits
-                        .record(SyntaxEdit::insert(*pos, start_point, text));
-                    self.store.insert(*pos, text);
-                }
-                Edit::Delete { pos, text } => {
-                    self.syntax_edits
-                        .record(SyntaxEdit::delete(*pos, start_point, text));
-                    self.store.remove(*pos..*pos + text.len());
-                }
+                Edit::Insert { pos, text } => self.store.insert(*pos, text),
+                Edit::Delete { pos, text } => self.store.remove(*pos..*pos + text.len()),
+            }
+            if self.store.len_lines() == lines_before {
+                // Joining or splitting a CRLF moves the start to a neighboring
+                // line while the count stands still, so the line it lands on
+                // changed as well.
+                self.damage.line(line);
+                self.damage.line(self.store.byte_to_line(change.pos()));
+            } else {
+                self.damage.structural(line);
             }
         }
         if !changes.is_empty() {
@@ -637,6 +636,12 @@ impl Buffer {
     /// parse callback) stream the text without materializing it.
     pub fn chunk_at_byte(&self, byte: usize) -> (&str, usize) {
         self.store.chunk_at_byte(byte)
+    }
+
+    /// The live text store, for reads that serve a buffer and a retained
+    /// [`snapshot_store`](Buffer::snapshot_store) alike.
+    pub fn store(&self) -> &dyn TextStore {
+        &*self.store
     }
 
     // ── Text units (docs/text-units.org) ─────────────────────────────
@@ -2106,5 +2111,86 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn damage_covers_every_line_an_edit_changed_whatever_ends_it() {
+        fn contents(buf: &Buffer) -> Vec<String> {
+            (0..buf.len_lines())
+                .map(|line| {
+                    let len = buf.line_content_len_bytes(line).unwrap();
+                    buf.line(line).unwrap()[..len].to_owned()
+                })
+                .collect()
+        }
+        let texts = [
+            "\r", "\n", "\r\n", "x", "\nx", "x\r", "\u{c}", "\u{2028}", "\r\n\r",
+        ];
+        let mut seed: u64 = 11;
+        let mut step = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as usize
+        };
+        let mut buf = Buffer::from("a\r\nb\rc\nd");
+        for _ in 0..4000 {
+            if buf.len_bytes() > 60 {
+                buf.delete(0, buf.len_bytes()).unwrap();
+                buf.take_damage();
+            }
+            let before = contents(&buf);
+            let text = buf.text();
+            let ops: Vec<EditOp> = (0..1 + step() % 3)
+                .filter_map(|_| {
+                    let start = step() % (text.len() + 1);
+                    let end = (start + step() % 4).min(text.len());
+                    if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+                        None
+                    } else if step() % 2 == 0 {
+                        Some(EditOp::Delete { range: start..end })
+                    } else {
+                        Some(EditOp::Insert {
+                            at: start,
+                            text: texts[step() % texts.len()].to_owned(),
+                        })
+                    }
+                })
+                .collect();
+            buf.apply(&ops).unwrap();
+            let damage = buf.take_damage();
+            let after = contents(&buf);
+            for line in 0..before.len().max(after.len()) {
+                assert!(
+                    before.get(line) == after.get(line) || damage.contains(line),
+                    "line {line} changed undamaged: {text:?} {ops:?} {damage:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_lone_cr_is_structural_and_a_form_feed_is_not() {
+        let mut buf = Buffer::from("one\ntwo\nthree\n");
+        buf.insert(1, "\u{c}").unwrap();
+        let damage = buf.take_damage();
+        assert!(damage.contains(0) && !damage.contains(1));
+        buf.insert(1, "\r").unwrap();
+        assert!(buf.take_damage().contains(4), "every later line moved down");
+        // Completing the CRLF ends no other line, so nothing below moves.
+        buf.insert(2, "\n").unwrap();
+        assert!(!buf.take_damage().contains(3));
+        buf.delete(1, 3).unwrap();
+        assert!(buf.take_damage().contains(3), "every later line moved up");
+    }
+
+    #[test]
+    fn syntax_edit_points_count_rows_at_lf_alone() {
+        // The lone CR ends a line but no tree-sitter row.
+        let mut buf = Buffer::from("a\rb\ncd\re");
+        assert_eq!(buf.byte_to_line(7).unwrap(), 3);
+        buf.take_syntax_edits();
+        buf.insert(7, "x\r\ny").unwrap();
+        let e = &drained_edits(&mut buf)[0];
+        assert_eq!(e.start_point, EditPoint { row: 1, col: 3 });
+        assert_eq!(e.new_end_point, EditPoint { row: 2, col: 1 });
     }
 }

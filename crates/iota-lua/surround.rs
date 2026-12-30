@@ -163,6 +163,31 @@ async fn add_surrounds_the_word_or_the_selection() {
 }
 
 #[tokio::test]
+async fn a_linewise_add_closes_before_the_whole_line_ending() {
+    for (ending, len) in [("\n", 1), ("\r\n", 2), ("\r", 1), ("", 0)] {
+        let (rt, mut d, mut r, v) = setup(Package::Cua);
+        require_surround(&rt);
+        // Quoted, not `seed`: a Lua long bracket folds a CRLF to a newline.
+        rt.exec(&format!(
+            "TEST_VIEW:buffer():insert(0, {:?})",
+            format!("word{ending}")
+        ))
+        .unwrap();
+        rt.exec(&format!(
+            r#"iota.command.define("wrap-line", function(ctx)
+                 iota.surround.add(ctx, "(", function()
+                   return {{ from = 0, to = {}, linewise = true }}
+                 end)
+               end)"#,
+            4 + len
+        ))
+        .unwrap();
+        cmd(&mut r, &rt, &mut d, v, "wrap-line", &[]);
+        assert_eq!(view_text(&rt, v), format!("(word){ending}"), "{ending:?}");
+    }
+}
+
+#[tokio::test]
 async fn change_and_delete_find_the_innermost_enclosing_pair() {
     let (rt, mut d, mut r, v) = setup(Package::Cua);
     require_surround(&rt);
@@ -624,7 +649,7 @@ fn the_api_scan_sees_the_calls() {
         "iota.op.run(",
         "iota.text.word_at(",
         "iota.state.define(",
-        ":matches_before(",
+        ":line_content_len(",
     ] {
         assert!(source.contains(name), "expected the package to call {name}");
     }

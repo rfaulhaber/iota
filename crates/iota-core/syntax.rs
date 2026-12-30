@@ -15,7 +15,8 @@
 //! reparse from scratch. A buffer with no syntax consumer attached therefore
 //! pays O(cap) memory, never unbounded growth.
 
-/// A `(row, byte-column)` position — the coordinate space tree-sitter shares.
+/// A `(row, byte-column)` position in tree-sitter's coordinates: a row ends at
+/// LF alone, so with a lone CR in the text a row is not a buffer line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EditPoint {
     pub row: usize,
@@ -88,6 +89,12 @@ pub(crate) struct SyntaxLog {
 }
 
 impl SyntaxLog {
+    /// Whether [`record`](Self::record) would keep an edit. Resolving an
+    /// edit's points can scan the text, so nobody does it for a full log.
+    pub(crate) fn is_recording(&self) -> bool {
+        !self.overflowed
+    }
+
     pub(crate) fn record(&mut self, edit: SyntaxEdit) {
         if self.overflowed {
             return;

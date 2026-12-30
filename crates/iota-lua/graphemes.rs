@@ -455,3 +455,52 @@ async fn vim_insert_record_drops_what_the_buffer_backspace_removed() {
     key(&mut r, &rt, &mut d, v, ".");
     assert_eq!(view_text(&rt, v), "\u{1F1FA}\u{1F1F8}\n\u{1F1FA}\u{1F1F8}");
 }
+
+// ── Line endings ─────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_form_feed_or_unicode_separator_is_an_ordinary_character_in_its_line() {
+    for sep in ["\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}"] {
+        let text = format!("one\na{sep}bc\nlast");
+        let line_end = 4 + 3 + sep.len();
+        let (rt, mut d, mut r, v) = setup_cua();
+        seed(&rt, &mut r, &mut d, v, &text);
+        place(&rt, &mut r, &mut d, v, &[4]);
+        key(&mut r, &rt, &mut d, v, "<right>");
+        key(&mut r, &rt, &mut d, v, "<right>");
+        assert_eq!(caret(&rt, v), 5 + sep.len(), "{sep:?}: one step over it");
+        key(&mut r, &rt, &mut d, v, "<end>");
+        assert_eq!(caret(&rt, v), line_end, "{sep:?}");
+        key(&mut r, &rt, &mut d, v, "<home>");
+        assert_eq!(caret(&rt, v), 4, "{sep:?}");
+        key(&mut r, &rt, &mut d, v, "<down>");
+        assert_eq!(caret(&rt, v), line_end + 1, "{sep:?}: the next line");
+
+        let (rt, mut d, mut r, v) = setup();
+        seed(&rt, &mut r, &mut d, v, &text);
+        set_state(&rt, v, "normal");
+        place(&rt, &mut r, &mut d, v, &[line_end - 1]);
+        key(&mut r, &rt, &mut d, v, "d");
+        key(&mut r, &rt, &mut d, v, "d");
+        assert_eq!(view_text(&rt, v), "one\nlast", "{sep:?}: the whole line");
+    }
+}
+
+#[tokio::test]
+async fn a_lone_cr_ends_its_line() {
+    let (rt, mut d, mut r, v) = setup_cua();
+    seed(&rt, &mut r, &mut d, v, "one\rtwo\rlast");
+    place(&rt, &mut r, &mut d, v, &[5]);
+    key(&mut r, &rt, &mut d, v, "<end>");
+    assert_eq!(caret(&rt, v), 7, "before the CR, not after it");
+    key(&mut r, &rt, &mut d, v, "<up>");
+    assert_eq!(caret(&rt, v), 3);
+
+    let (rt, mut d, mut r, v) = setup();
+    seed(&rt, &mut r, &mut d, v, "one\rtwo\rlast");
+    set_state(&rt, v, "normal");
+    place(&rt, &mut r, &mut d, v, &[5]);
+    key(&mut r, &rt, &mut d, v, "d");
+    key(&mut r, &rt, &mut d, v, "d");
+    assert_eq!(view_text(&rt, v), "one\rlast");
+}

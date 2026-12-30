@@ -7,10 +7,11 @@
 //! unit is a separate axis and is not touched here (review pin I4).
 //!
 //! Stepping runs `unicode_segmentation::GraphemeCursor` over one chunk of the
-//! caret's *line*. Every line break the store recognises is a `Control` for
-//! UAX #29 (LF; CRLF, kept whole; VT, FF, NEL, LS, PS), and GB4/GB5 break on
-//! both sides of a control, so no cluster crosses a line and a line is a
-//! self-contained string for the rules. The chunk starts as a bounded window
+//! caret's *line*. Every line break the store recognizes (LF; CRLF, kept
+//! whole; a lone CR) is a break on both sides for UAX #29 (GB4/GB5), so no
+//! cluster crosses a line and a line is a self-contained string for the rules.
+//! The controls that end no line — VT, FF, NEL, LS, PS — are clusters of
+//! their own inside one. The chunk starts as a bounded window
 //! around the offset and doubles toward the line's ends whenever the cursor
 //! asks for more, restarting fresh each time — the crate's handling of a
 //! *second* chunk has holes (a `Prepend` before a control at the seam decides
@@ -593,5 +594,19 @@ mod tests {
         let parts: Vec<&str> = graphemes(&text).collect();
         assert_eq!(parts, vec!["a", family, "e\u{301}"]);
         assert_eq!(graphemes("").count(), 0);
+    }
+
+    #[test]
+    fn controls_that_end_no_line_are_clusters_inside_one() {
+        for control in ["\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}"] {
+            let text = format!("a{control}e\u{301}\rb");
+            let store = RopeyStore::from_text(&text);
+            assert_eq!(store.len_lines(), 2, "{control:?}: only the CR ends a line");
+            assert_eq!(forward(&store, 0, TextUnit::Grapheme), oracle(&text));
+            assert_eq!(
+                backward(&store, text.len(), TextUnit::Grapheme),
+                oracle(&text)
+            );
+        }
     }
 }

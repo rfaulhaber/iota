@@ -3,6 +3,7 @@
 //! hit-testing on one layout (GU-4/GU-7 — the three can never disagree
 //! because they all read the same shaped line).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use iota_protocol::{CursorShape, Layout, Rgb, Style as ProtoStyle, StyleId, StyledSpan, ViewId};
@@ -83,6 +84,23 @@ pub(crate) fn span_color(style: &ProtoStyle) -> glyphon::Color {
         .map_or(DEFAULT_FG, |Rgb { r, g, b }| glyphon::Color::rgb(r, g, b))
 }
 
+/// `text` with the characters the shaper would start another row at replaced.
+/// It splits rich text at every bidi paragraph separator, while an editor line
+/// ends only at LF, CRLF or a lone CR and may hold the rest. Each stand-in is
+/// a blank of the same byte length, so glyph offsets still index the line.
+fn one_row(text: &str) -> Cow<'_, str> {
+    let stand_in = |c: char| match c {
+        '\u{1c}'..='\u{1e}' => Some(' '),
+        '\u{85}' => Some('\u{a0}'),
+        '\u{2029}' => Some('\u{2002}'),
+        _ => None,
+    };
+    if text.chars().all(|c| stand_in(c).is_none()) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(text.chars().map(|c| stand_in(c).unwrap_or(c)).collect())
+}
+
 /// Shape one logical line: a single shaping run over the concatenated span
 /// texts (GU-7 — span boundaries color glyphs, never split the shaping
 /// input, so ligatures survive a highlighter's span cuts), colored per span
@@ -103,9 +121,11 @@ pub(crate) fn shape_line(
     let mut buffer = glyphon::Buffer::new(font_system, glyphon::Metrics::new(font_size, line_h));
     buffer.set_size(None, Some(line_h));
     buffer.set_tab_width(tab_width);
+    let texts: Vec<Cow<'_, str>> = spans.iter().map(|span| one_row(&span.text)).collect();
     let rich: Vec<(&str, glyphon::Attrs)> = spans
         .iter()
-        .map(|span| {
+        .zip(&texts)
+        .map(|(span, text)| {
             let style = style_of(span.style);
             let mut attrs = base_attrs(family).color(span_color(&style));
             if style.bold {
@@ -114,7 +134,7 @@ pub(crate) fn shape_line(
             if style.italic {
                 attrs = attrs.style(glyphon::Style::Italic);
             }
-            (span.text.as_str(), attrs)
+            (text.as_ref(), attrs)
         })
         .collect();
     buffer.set_rich_text(rich, &base_attrs(family), glyphon::Shaping::Advanced, None);
@@ -684,6 +704,27 @@ mod tests {
             text: text.to_owned(),
             style: StyleId(style),
         }
+    }
+
+    // ── Separators inside a line ────────────────────────────────────────────
+
+    #[test]
+    fn a_separator_inside_a_line_starts_no_second_row() {
+        let text = "a\u{1c}b\u{1d}c\u{1e}d\u{85}e\u{2029}f\u{2028}g\u{c}h";
+        let row = one_row(text);
+        let starts = |s: &str| s.char_indices().map(|(byte, _)| byte).collect::<Vec<_>>();
+        assert_eq!(starts(&row), starts(text));
+        assert!(matches!(one_row("plain\ttext"), Cow::Borrowed(_)));
+
+        let mut fonts = crate::gfx::load_font_system();
+        if fonts.db().is_empty() {
+            return; // no fonts to shape with on this host
+        }
+        let shaped = shape_line(&mut fonts, None, 14.0, 18.0, 8, &[span(text, 0)], |_| {
+            ProtoStyle::default()
+        });
+        assert_eq!(shaped.lines.len(), 1);
+        assert_eq!(shaped.lines[0].text().len(), text.len());
     }
 
     // ── LineCache invalidation (§6: the wrong-line-invalidation bug class) ──
