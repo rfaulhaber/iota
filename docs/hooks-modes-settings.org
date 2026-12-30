@@ -304,6 +304,7 @@ with. Closes Phase 3. Grounded in the existing =Server::load_config= seam.
   function over the three env values (testable without touching process env).
   The dir is prepended to =package.path= (=<dir>/?.lua=, =<dir>/?/init.lua=) so a
   config can =require("my_module")= from beside =init.lua= — the "require paths".
+  Lua's own relative entries (=./?.lua=, =./?.so=) are removed: the working directory is the project being edited, and nothing in it should run because a =require= missed.
 
 - *C-4 (server mechanism, binary policy).* =iota-server= owns the mechanism:
   =Server::new= registers the package loaders; =Server::load_user_config(dir)=

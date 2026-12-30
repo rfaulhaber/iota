@@ -862,7 +862,8 @@ impl InputRouter {
     /// Dispatch `function` with `ctx`, then fire any state-entry/exit hooks the
     /// command's `set_state` calls triggered (§4.1), then the resting state's
     /// `settle`. Every command reaches Lua through this seam, so hooks fire in
-    /// the same input cycle as their cause.
+    /// the same input cycle as their cause. A body that raises may have
+    /// switched state first, so its error waits until they have run.
     fn dispatch_and_fire(
         &mut self,
         lua: &Lua,
@@ -872,9 +873,10 @@ impl InputRouter {
         function: Function,
         ctx: Table,
     ) -> mlua::Result<()> {
-        dispatcher.dispatch_function(lua, function, Value::Table(ctx))?;
+        let outcome = dispatcher.dispatch_function(lua, function, Value::Table(ctx));
         self.fire_state_hooks(lua, dispatcher, client)?;
-        self.settle(lua, dispatcher, client, view)
+        self.settle(lua, dispatcher, client, view)?;
+        outcome.map(|_| ())
     }
 
     /// Run the `settle` hook of the state `view` is in now that a command has
@@ -1001,7 +1003,9 @@ impl InputRouter {
     }
 
     /// Fire the single earliest-due pending sequence as of `now`, returning the
-    /// connection that armed it. `None` when nothing is due. Firing exactly one
+    /// connection that armed it. `None` when nothing is due. A binding that
+    /// raises is reported to that connection here; `Err` is a sequence whose
+    /// view closed under it, which nobody is waiting on. Firing exactly one
     /// per call lets the server drain that firing's effects as its own attributed
     /// segment (AL1-4) before firing the next; the caller loops until it gets
     /// `None`, draining between calls.
@@ -1023,7 +1027,15 @@ impl InputRouter {
         let Some((view, client)) = next else {
             return Ok(None);
         };
-        self.resolve_on_timeout(lua, dispatcher, view)?;
+        if let Err(err) = self.resolve_on_timeout(lua, dispatcher, view) {
+            let alive = lua
+                .app_data_ref::<Editor>()
+                .is_some_and(|editor| editor.view(view).is_some());
+            if !alive {
+                return Err(err);
+            }
+            crate::ui::report_error(lua, "a key sequence", &err);
+        }
         Ok(Some(client))
     }
 
@@ -9653,10 +9665,13 @@ pub(crate) mod tests {
         // arms the timeout; the re-walk on expiry raises.
         key(&mut r, &rt, &mut d, v, "g");
         let deadline = r.next_timeout_deadline(rt.lua()).unwrap();
-        assert!(
+        let _ = messages(&rt);
+        assert_eq!(
             r.fire_next_due(rt.lua(), &mut d, deadline + Duration::from_millis(1))
-                .is_err()
+                .unwrap(),
+            Some(TEST_CLIENT)
         );
+        assert!(messages(&rt).iter().any(|m| m.contains("boom")));
         assert!(!has_pending(rt.lua(), v));
         assert!(
             r.next_deadline(rt.lua()).is_none(),
@@ -15256,5 +15271,49 @@ pub(crate) mod tests {
             same("nothing", iota.command.split_args("nothing", " a  b "), "nothing", { "a", "b" })
         "#,
         );
+    }
+
+    #[tokio::test]
+    async fn a_motion_that_raises_ends_the_pending_operator() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "one two")
+            .unwrap();
+        runtime_define(
+            &rt,
+            r#"
+            iota.state.keymap("operator-pending")["Q"] = { run = function(ctx)
+              iota.op.complete(ctx, function() error("no such place") end)
+            end }
+        "#,
+        );
+        set_state(&rt, v, "normal");
+        key(&mut r, &rt, &mut d, v, "d");
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "operator-pending");
+        let err = r
+            .feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "Q", None)
+            .unwrap_err();
+        assert!(crate::ui::brief_error(&err).contains("no such place"));
+        assert_eq!(view_state(rt.lua(), v).unwrap(), "normal");
+        assert_eq!(view_text(&rt, v), "one two");
+    }
+
+    #[tokio::test]
+    async fn state_hooks_run_for_a_command_that_raised_after_switching() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"
+            iota.state.define("entered", { on_enter = function() ENTERED = true end })
+            iota.command.define("half", function(ctx)
+              ctx.view:set_state("entered")
+              error("half way")
+            end)
+        "#,
+        );
+        assert!(
+            r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "half", &[])
+                .is_err()
+        );
+        assert!(rt.eval::<bool>("return ENTERED == true").unwrap());
     }
 }

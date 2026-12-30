@@ -12,6 +12,23 @@ pub struct LuaRuntime {
     lua: Lua,
 }
 
+/// Drop the relative entries (`./?.lua`, `./?.so`) from `require`'s search
+/// paths. The working directory is the project being edited, and a `require`
+/// that misses everywhere else must not run a file found there.
+fn drop_relative_search_paths(lua: &Lua) -> mlua::Result<()> {
+    let package: mlua::Table = lua.globals().get("package")?;
+    for key in ["path", "cpath"] {
+        let entries: String = package.get(key)?;
+        let kept: Vec<&str> = entries
+            .split(';')
+            // `!` is the directory of the executable, on Windows.
+            .filter(|entry| entry.starts_with('!') || camino::Utf8Path::new(entry).is_absolute())
+            .collect();
+        package.set(key, kept.join(";"))?;
+    }
+    Ok(())
+}
+
 impl LuaRuntime {
     /// Create a new Lua runtime, registering the editor API.
     ///
@@ -20,6 +37,7 @@ impl LuaRuntime {
     /// / `lua.app_data_mut()`.
     pub fn new(state: Editor) -> mlua::Result<Self> {
         let lua = Lua::new();
+        drop_relative_search_paths(&lua)?;
         lua.set_app_data(state);
 
         Self::register_api(&lua)?;
@@ -348,6 +366,21 @@ mod tests {
             local ok, err = pcall(function() return m:position() end)
             assert(not ok, "reading a freed mark should raise")
             assert(tostring(err):find("freed"), "unexpected error: " .. tostring(err))
+        "#,
+        )
+    }
+
+    #[test]
+    fn require_searches_no_relative_directory() -> mlua::Result<()> {
+        let rt = runtime();
+        rt.exec(
+            r#"
+            for _, key in ipairs({ "path", "cpath" }) do
+              assert(#package[key] > 0, key .. " keeps the installed directories")
+              for entry in package[key]:gmatch("[^;]+") do
+                assert(not entry:match("^%."), key .. " has " .. entry)
+              end
+            end
         "#,
         )
     }

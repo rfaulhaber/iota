@@ -674,8 +674,9 @@ impl ServeLoop {
     /// recorded owner, rendered with the input path's fan-out — then install
     /// finished background parses, rendering exactly the windows that show
     /// them. Returns whether a resumed command asked the server to stop. A
-    /// resumed command's Lua error is logged and retires the command, the
-    /// dispatch-boundary rule (decision #12); its segment still drains.
+    /// resumed command's Lua error is reported to its owner and retires the
+    /// command, the dispatch-boundary rule (decision #12); its segment still
+    /// drains.
     fn drain_background(&mut self) -> bool {
         loop {
             let pumped = {
@@ -694,7 +695,7 @@ impl ServeLoop {
             };
             let Some(pumped) = pumped else { break };
             if let Some(error) = &pumped.error {
-                log::warn!("resumed command failed: {error}");
+                ui::report_error(self.runtime.lua(), "a resumed command", error);
             }
             let owner = if pumped.terminal {
                 self.command_owners.remove(&pumped.id)
@@ -714,7 +715,7 @@ impl ServeLoop {
                 } = &mut *self;
                 let client = owner.unwrap_or(0);
                 if let Err(err) = input.fire_pending_hooks(runtime.lua(), dispatcher, client) {
-                    log::warn!("state hooks after a resumed segment failed: {err}");
+                    ui::report_error(runtime.lua(), "a state hook", &err);
                 }
             }
             let flags = self.after_segment(owner);
@@ -877,7 +878,7 @@ impl ServeLoop {
                 ..
             } = &mut *self;
             if let Err(err) = input.drain_injection(runtime.lua(), dispatcher, owner.unwrap_or(0)) {
-                log::warn!("macro replay failed: {err}");
+                ui::report_error(runtime.lua(), "macro replay", &err);
             }
         }
         // The LSP dirty sweep (docs/lsp.org L-4): every edit source ends its
@@ -2275,13 +2276,13 @@ fn handle_notification(
                     &token,
                     text.as_deref(),
                 ) {
-                    log::warn!("key dispatch failed: {err}");
+                    ui::report_error(runtime.lua(), "a key binding", &err);
                 }
             }
         }
         ClientNotification::TextInput { text } => {
             if let Err(err) = input.feed_text(runtime.lua(), dispatcher, client, core_view, &text) {
-                log::warn!("text input failed: {err}");
+                ui::report_error(runtime.lua(), "text input", &err);
             }
         }
         ClientNotification::Resize { width, height } => {
@@ -2384,7 +2385,7 @@ fn execute_command(
                 text: format!("unknown command: {command}"),
             }))?;
         }
-        Err(err) => log::warn!("command {command:?} failed: {err}"),
+        Err(err) => ui::report_error(runtime.lua(), &format!("command {command:?}"), &err),
     }
     Ok(())
 }
@@ -3615,6 +3616,47 @@ mod tests {
         let srv = Server::new().unwrap();
         assert!(srv.load_user_config(cfg).unwrap());
         assert_eq!(srv.runtime.eval::<i64>("return REQUIRED").unwrap(), 7);
+    }
+
+    #[test]
+    fn a_command_that_raises_says_so_to_its_client() {
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(
+                r#"
+                iota.command.define("boom", function() error("it broke", 0) end)
+                iota.command.define("late", function()
+                  iota.async.sleep(1)
+                  error("it broke later", 0)
+                end)
+                iota.keymap.base["C-b"] = { run = "boom" }
+                "#,
+            )
+            .unwrap();
+            srv.run(server)
+        });
+        hello(&client);
+        let execute = |command: &str| {
+            client
+                .send(FromClient::Notification(
+                    ClientNotification::ExecuteCommand {
+                        command: command.to_owned(),
+                        args: vec![],
+                    },
+                ))
+                .unwrap();
+        };
+        execute("boom");
+        assert_eq!(recv_message(&client), "it broke");
+        client.send(ctrl_key('b')).unwrap();
+        assert_eq!(recv_message(&client), "it broke");
+        execute("late");
+        assert_eq!(recv_message(&client), "it broke later");
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
     }
 
     #[test]
@@ -6234,6 +6276,16 @@ mod tests {
     /// notifications are skipped. A slept command's status arrives behind its
     /// owner's observer renders (AL1-4), so a matcher — not a fixed message
     /// count — is the robust way to reach it.
+    fn recv_message(client: &iota_protocol::ClientTransport) -> String {
+        loop {
+            if let FromServer::Notification(ServerNotification::MessageArea { text }) =
+                client.recv().unwrap()
+            {
+                return text;
+            }
+        }
+    }
+
     fn recv_status(client: &iota_protocol::ClientTransport) -> String {
         loop {
             if let FromServer::Notification(ServerNotification::StatusUpdate { text }) =

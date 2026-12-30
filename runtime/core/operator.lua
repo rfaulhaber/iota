@@ -202,7 +202,14 @@ function iota.op.complete(ctx, region_fn)
   if ctx.register == nil then ctx.register = pending.register end
   local op = { apply = pending.operator, collect = pending.collect, after = pending.after, rest = pending.rest }
   iota.op.__pending[ctx.view:id()] = nil
-  iota.op.run(ctx, op, function(buf, cur) return region_fn(buf, cur, count) end)
+  -- A motion or an operator that raises must not leave the view waiting for a
+  -- motion with no operator to give it to.
+  local ok, err = pcall(iota.op.run, ctx, op,
+    function(buf, cur) return region_fn(buf, cur, count) end)
+  if not ok then
+    iota.op.cancel(ctx)
+    error(err, 0)
+  end
 end
 
 -- Apply operator `op_name` to each cursor's *selection* (object→verb, as in vim

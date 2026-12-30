@@ -303,6 +303,16 @@ pub fn brief_error(err: &mlua::Error) -> String {
         .to_owned()
 }
 
+/// Report a Lua error that ended `what` at the dispatch boundary: its one line
+/// in the message area of the client the current segment belongs to, the whole
+/// of it, traceback included, in the log.
+pub fn report_error(lua: &Lua, what: &str, err: &mlua::Error) {
+    log::warn!("{what} failed: {err}");
+    if let Err(err) = message(lua, brief_error(err)) {
+        log::warn!("could not report the failure: {err}");
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
