@@ -176,7 +176,7 @@ Ryan decided the approach, that both clients are supported equally, the timing b
 
 ** Wrapping and the viewport
 - DV-13 :: *Every window has its own place in the text, held by a mark.* A window here is one client's view of a buffer. The server keeps for each a mark at the start of the first visible line, a placement number, and whether the window is following the caret. The rules are the same with and without wrapping:
-  1. An edit moves the mark with its text and does not change the placement number. If the line is deleted, the mark falls to the line that takes its number, or to the last line left.
+  1. An edit moves the mark with its text and does not change the placement number. If the line is deleted, the mark falls to the line that takes its number, or to the last line left. Text inserted exactly at the place goes above the window when the user has scrolled away, so what they are reading stays put. It goes into the window when the window follows or sits at the top of the buffer, so text pasted into an empty buffer is seen.
   2. When the caret moves, every window showing that view follows it. An edit made elsewhere that only shifts the caret's line number is not a caret move. A window's first render follows.
   3. While a window follows, each render checks that the caret's line is within the window's own height of its place. If it is not, the place moves the least distance that puts it there, and the placement number goes up.
   4. A user's scroll moves the window's place and stops the following. Every other window showing the view goes to the same line, stops following, and has its placement number raised.
