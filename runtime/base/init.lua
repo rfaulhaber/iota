@@ -23,19 +23,20 @@ iota.state.define("insert", {
 -- is never asked. A file that changed on disk since the buffer read it — or
 -- one that exists where the buffer expected none, a save-as — is refused by
 -- the write (§8.5), and so is a file this process may not write: ask before
--- overwriting, and retry forced on yes; `ctx.args.force` (vim's `:w!`) is that
--- answer given up front. Other refusals and write failures surface their
--- message as a status.
+-- overwriting. A yes is about the file that was found (`err.seen`), so one
+-- written while the question waited is asked about in turn. `ctx.args.force`
+-- (vim's `:w!`) overwrites whatever is there, unasked. Other refusals and write
+-- failures surface their message as a status.
 iota.command.define("save", function(ctx, path)
   local opts = ctx.args and ctx.args.force and { force = true } or nil
   local status, err = iota.io.save(ctx.view, path, opts)
-  if err and (err.code == "changed_on_disk" or err.code == "read_only") then
+  while err and (err.code == "changed_on_disk" or err.code == "read_only") do
     local answer = iota.prompt(err.message .. "; overwrite? (y/n) ")
     if answer == nil or not answer:match("^%s*[yY]") then
       iota.message("save: cancelled")
       return
     end
-    status, err = iota.io.save(ctx.view, path, { force = true })
+    status, err = iota.io.save(ctx.view, path, { seen = err.seen })
   end
   if err then
     iota.status(err.message)

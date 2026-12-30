@@ -701,7 +701,7 @@ place with its carets kept, a modified one is flagged for this check, and
   unwritable directory without parsing prose. A third resume value is
   additive — the shims that ignore it see exactly what they saw before.
 
-  /As amended (2026-12-30):/ the write job also sets =read_only= (AL2-8). A file that is both changed and read-only reports =changed_on_disk=, since one =force= answers both and the conflict is the question that matters.
+  /As amended (2026-12-30):/ the write job also sets =read_only= (AL2-8). A file that is both changed and read-only reports =changed_on_disk=, since one =y= answers both and the conflict is the question that matters. Both codes come with a fourth resume value, =seen=: the identity of the file the save was refused over, as an opaque string, which =iota.io.save= hands on as =err.seen=.
 
 - F1-5 :: *=force= is an option on =stage_save=, threaded through
   =iota.io.save(view, path, { force = true })=; the =save= command prompts
@@ -722,9 +722,12 @@ place with its carets kept, a modified one is flagged for this check, and
 
   /As amended (2026-12-30):/ the =save= command asks the same question for =read_only=, and a workspace edit reports it as a kept failure the same way.
 
+  /As amended (2026-12-30):/ a =y= is about the file the question named. The =save= command retries with ={ seen = err.seen }=, which passes =Expected::Agreed(identity)=: that very file may be replaced, read-only or not, and one that changed again while the question was open is a conflict again and asked about again. =:w!= and =force= remain =Expected::Any=.
+
 *** 8.5.2 Surfaces
 #+begin_src lua
-iota.io.save(view, path?, opts?)   -- opts.force skips the disk check
+iota.io.save(view, path?, opts?)   -- opts.force skips the disk check;
+                                   -- opts.seen = err.seen agrees to one file
 view:stage_save(path?, opts?)      -- nil, { code = "changed_on_disk" } only via the yield
 buffer:stage_save(opts?)           -- the LSP's detached-buffer save
 #+end_src

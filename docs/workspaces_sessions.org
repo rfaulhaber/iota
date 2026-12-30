@@ -121,7 +121,7 @@ journal keeps (WS-21).
   workspace.* =iota.create_buffer(text, { workspace })= is additive;
   =iota.buffer.open=, the session restore and the LSP's gather all
   place through =iota.workspace.place(buffer, path?, fallback?)=,
-  which resolves the path lexically (=iota.io.resolve=: a buffer's own
+  which resolves the path (=iota.io.resolve=: a buffer's own
   =file_path= may be relative, as typed) and =adopt=s after creation.
   Opening a path already open anywhere switches to that buffer, in
   whatever workspace it lives. Prefix means path components: a root
@@ -625,6 +625,8 @@ journal keeps (WS-21).
 
   /As amended (2026-12-30):/ a path change alone counts as a change to journal, so after a save-as or a rename the journal moves to the new path without waiting for an edit.
 
+  /As amended (2026-12-30):/ having nothing to do for a buffer and holding a journal of its text are kept apart. Only a write records a version, first as spawned and then as landed, so a buffer the policy declined, that is over the cap, whose path cannot be carried or whose write failed is considered again at every look, since each of those can change with no edit. Changing =recovery.journal= arms a tick. While any buffer has unsaved text a second deadline, 30 s after the last look, runs the same pass without firing =journal-tick=; both passes also check off the main thread that each journal believed written is still on disk (one =stat= per unsaved buffer), and one that has vanished — another server on the workspace recovered it, somebody cleaned the directory — is written again.
+
 - WS-21 :: *Cleanup on every transition to clean, by sweep; a
   modified buffer at exit keeps its journal — hot exit.* The same
   per-segment scan removes a buffer's own journal once the buffer is
@@ -651,7 +653,7 @@ journal keeps (WS-21).
   construction where calls at each site would miss one (WS-16's
   argument).
 
-  /As amended (2026-12-30):/ a quit that would lose text asks. =iota.quit= and =iota.shutdown= count the modified buffers whose changes the exit flush would not journal — no state directory, =recovery.journal= off for the buffer, over the size cap, a path the header cannot carry, a failed journal write, or a journal directory that cannot be written (=iota.recovery.__writable= tries it) — and ask one question naming the number; any answer but =y= stays. Only a request that ends the server asks: =shutdown=, or =quit= from the last client of a server without a listener (=iota.__quit_stops_server=, which the server keeps current as clients come and go). The hot-exit rule is unchanged where the journal does keep the text. =quit!=, =shutdown!= and =opts.force= skip the question, and so does a context that cannot park. A client that hangs up or sends =Goodbye= cannot be asked.
+  /As amended (2026-12-30):/ a quit that would lose text asks. =iota.quit= and =iota.shutdown= write the journals first and wait for them (=iota.recovery.__flush= and the =journal_wait= effect: the command parks, so the editor stays live, and gives up after 5 s), then count as kept the modified buffers whose journal is on disk and holds their text as it is (=__kept=). Every other one — no state directory, =recovery.journal= off for the buffer, over the size cap, a path the header cannot carry, a write that failed or has not landed — is counted as lost, and one question names the number; any answer but =y= stays. The flush and the count are repeated after the answer, so text put at risk while the question waited is asked about too. Only a request that ends the server asks: =shutdown=, or =quit= from the last client of a server without a listener (=iota.__quit_stops_server=, which the server keeps current as clients come and go). The hot-exit rule is unchanged where the journal does keep the text. =quit!=, =shutdown!= and =opts.force= skip the question, and so does a context that cannot park, where the report is a forecast (=__journalable=, the policy, and =__writable= trying the directory). A client that hangs up or sends =Goodbye= cannot be asked. The exit still flushes, for what was typed after the count and for every exit that asked nothing; unsaved text that flush was to write and could not is logged as an error, there being no session left to tell.
 
 - WS-22 :: *Recovery is offered, never forced; declining keeps the
   journal.* =session-restore= ends, whatever it restored, with a
@@ -882,10 +884,13 @@ iota.hook: "journal-tick" {}          -- fired at the deadline, outside any coro
 Privates: =__arm()=, =__journal_policy(buf)= (Lua, asked by the
 drain), =__journalable(buf)= (whether the tick could write the buffer:
 a state directory, unsaved text, under the cap, a path a header can
-carry — the hot-exit count asks it),
+carry — the hot-exit count asks it where it cannot wait),
 =__writable()= (whether the journal directory takes a file, by creating
-and removing one), =__at_exit()= (Lua: how many modified buffers an exit
-would keep and how many it would lose),
+and removing one), =__flush(limit)= (one round of writing the journals
+for a caller that waits: whether another is needed, the limit to pass
+back, the milliseconds left), =__kept(buf)= (a journal on disk holds the
+buffer's text as it is), =__at_exit()= (Lua: how many modified buffers an
+exit keeps and how many it would lose),
 =__stage_list=/=__take_list=/=__stage_read=/=__matches=/=__apply=
 (Rust; =__apply= refuses =stale_token=, =no_buffer=, =path_changed=,
 =adopted=). Settings: =recovery.journal= (boolean, default
@@ -917,8 +922,11 @@ another.
 - *Two servers on one workspace*: last session writer wins. Journals
   are per process, so neither overwrites the other's; each sees the
   other's live journals as foreign and offers them at its start, and
-  =n= is the answer. Accepted; a lock file or a pid check is the vim
-  answer and a later slice if it bites.
+  =n= is the answer. A =y= retires the file, and its owner writes it
+  again at its next look, at most 30 s later, or before its quit
+  (WS-20, WS-21); should the owner crash in between, the text is in the
+  recovering server's journal only. Accepted; a lock file or a pid check
+  is the vim answer and a later slice if it bites.
 - *Two journals for one file* (a declined recovery, then another
   crash): the newest is offered; the older stays in =recover-list=
   until recovered or discarded.
@@ -951,7 +959,9 @@ another.
   recreates the file.
 - *Lossy-loaded buffers*: the journal carries the flag; a recovered
   buffer is still refused a save until acknowledged
-  (=Error::LossyLoadNotAcknowledged=).
+  (=Error::LossyLoadNotAcknowledged=). An undo past a recovery or a
+  reload brings back the earlier text's flag and encoding with it, and
+  a redo the later's (=DESIGN.org= §11).
 - *A workspace closed while a client shows its buffers*: =kill= gives
   every window a fallback (item 79), so no window shows a dead view.
 - *The same path opened from two workspaces*: the existing buffer is
@@ -960,10 +970,16 @@ another.
   any other; a scratch comes back as a scratch.
 - *A results buffer* (=search-results= mode): modified by construction,
   never the user's work — excluded from unsaved counts, close
-  refusals, journals and hot exit (=iota.buffer.is_transient=).
+  refusals, journals and hot exit (=iota.buffer.is_transient=). One
+  that takes a path (=:w out.txt=) is that file from then on: it leaves
+  the mode, its session ends, and it counts as any file does. A file
+  opened from a results window gets a buffer of its own even when the
+  results are empty.
 - *A relative buffer path* (=iota -f src/lib.rs= records what was
-  typed): placement and the session resolve it lexically against the
-  server's directory; the buffer keeps its spelling.
+  typed): placement and the session resolve it against the server's
+  directory; the buffer keeps its spelling. Resolving is textual except
+  for =..= after a symlinked directory, which leaves the directory the
+  link leads to, as opening the path would.
 - *A symlink alias of a root*: a different workspace, since roots and
   buffer paths are lexical; the canonical root keys only the session.
 - *=set_root= on a live workspace*: its buffers keep their membership

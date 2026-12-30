@@ -1902,6 +1902,313 @@ async fn a_buffer_modified_while_asked_is_asked_about_too() {
     assert!(!left(&fx));
 }
 
+/// Journaling turned on again is journaling: with no edit since, the quit
+/// writes the journal it speaks of.
+#[tokio::test]
+async fn a_quit_after_journaling_came_back_on_writes_the_journal_it_reports() {
+    let mut fx = fixture().await;
+    quick_timing(&fx);
+    let a = fx.file("a.txt", DISK);
+    fx.open(&a).await;
+    fx.rt
+        .exec(r#"iota.settings.set("recovery.journal", false)"#)
+        .unwrap();
+    touch(&fx, &a);
+    fx.rt
+        .exec(r#"TICKED = 0; iota.hook.add("journal-tick", function() TICKED = TICKED + 1 end)"#)
+        .unwrap();
+    journal_until(&mut fx, |fx| {
+        fx.rt.eval::<i64>("return TICKED").unwrap() > 0
+    })
+    .await;
+    let journal = own_journal(&fx, &a);
+    assert!(!journal.exists());
+
+    // Longer than this test, so that the setting's own tick writes nothing.
+    crate::journal::set_timing(
+        fx.rt.lua(),
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+    );
+    fx.rt
+        .exec(r#"iota.settings.set("recovery.journal", true)"#)
+        .unwrap();
+    said(&fx.rt);
+    fx.cmd("quit", &[]);
+    fx.settle().await;
+
+    assert!(said(&fx.rt).contains(&"message: 1 unsaved buffer kept for recovery".to_owned()));
+    assert_eq!(journal_texts(&fx.journals()), vec![format!("X{DISK}")]);
+}
+
+/// Changing the setting is reason enough for a tick.
+#[tokio::test]
+async fn turning_journaling_on_or_off_takes_effect_without_an_edit() {
+    let mut fx = fixture().await;
+    quick_timing(&fx);
+    let a = fx.file("a.txt", DISK);
+    fx.open(&a).await;
+    touch(&fx, &a);
+    let journal = own_journal(&fx, &a);
+    journal_until(&mut fx, |_| journal.exists()).await;
+
+    fx.rt
+        .exec(r#"iota.settings.set("recovery.journal", false)"#)
+        .unwrap();
+    journal_until(&mut fx, |_| !journal.exists()).await;
+    fx.rt
+        .exec(r#"iota.settings.set("recovery.journal", true)"#)
+        .unwrap();
+    journal_until(&mut fx, |_| journal.exists()).await;
+}
+
+/// Another server on the workspace recovered this one's journal and removed
+/// it: the quit puts it back before it calls the text kept.
+#[tokio::test]
+async fn a_quit_writes_a_journal_that_vanished_again() {
+    let mut fx = fixture().await;
+    let a = fx.file("a.txt", DISK);
+    fx.open(&a).await;
+    touch(&fx, &a);
+    fx.cmd("quit", &[]);
+    fx.settle().await;
+    let journal = own_journal(&fx, &a);
+    fs_err::remove_file(&journal).unwrap();
+    said(&fx.rt);
+
+    fx.cmd("quit", &[]);
+    fx.settle().await;
+
+    assert!(said(&fx.rt).contains(&"message: 1 unsaved buffer kept for recovery".to_owned()));
+    assert!(journal.exists());
+}
+
+/// The state directory takes an empty file and not the journal: only the
+/// write itself can tell, and the quit goes by it.
+#[tokio::test]
+async fn a_quit_whose_journal_write_fails_asks() {
+    let mut fx = fixture().await;
+    let a = fx.file("a.txt", DISK);
+    fx.open(&a).await;
+    touch(&fx, &a);
+    // The rename onto a directory fails; the directory around it is writable.
+    fs_err::create_dir_all(own_journal(&fx, &a)).unwrap();
+    assert!(
+        fx.rt
+            .eval::<bool>("return iota.recovery.__writable()")
+            .unwrap()
+    );
+
+    assert_quit_asks(&mut fx, "the write fails").await;
+}
+
+/// A write that never lands holds the quit up for a bounded time, during
+/// which other commands run and what is typed is counted too.
+#[tokio::test]
+async fn a_quit_waits_a_bounded_time_and_the_editor_stays_live() {
+    let mut fx = fixture().await;
+    let a = fx.file("a.txt", DISK);
+    let b = fx.file("b.txt", "beta\n");
+    fx.open(&a).await;
+    fx.open(&b).await;
+    touch(&fx, &a);
+    crate::journal::set_flush_wait(fx.rt.lua(), Duration::from_millis(200));
+    // The place `a`'s journal goes is held by a job that never ends.
+    let staging = crate::io_effects::handle(fx.rt.lua()).unwrap();
+    assert!(crate::io_effects::claim_path(
+        &staging,
+        &own_journal(&fx, &a)
+    ));
+
+    left(&fx);
+    fx.cmd("quit", &[]);
+    fx.d.pump(fx.rt.lua()).unwrap();
+    assert_eq!(fx.d.parked_count(), 1, "waiting");
+    assert!(!fx.asks());
+    fx.cmd("caret_at", &["1"]);
+    assert_eq!(head(&fx.rt, fx.v), 1, "another command ran meanwhile");
+    touch(&fx, &b);
+
+    let (id, asked) = fx.prompt().await;
+    assert_eq!(asked, ONE_LOST, "`a` is stuck, `b` was journaled");
+    assert_eq!(journal_texts(&fx.journals()), vec!["Xbeta\n"]);
+    fx.answer(id, Some("n")).await;
+    assert!(!left(&fx));
+}
+
+/// What is typed between the answer and the end of the server is flushed by
+/// the exit itself.
+#[tokio::test]
+async fn edits_after_the_question_are_flushed_at_the_exit() {
+    let mut fx = fixture().await;
+    let a = fx.file("a.txt", DISK);
+    fx.open(&a).await;
+    touch(&fx, &a);
+    fx.cmd("quit", &[]);
+    fx.settle().await;
+    touch(&fx, &a);
+
+    crate::journal::note_edits(fx.rt.lua());
+    hot_exit(&fx).await;
+
+    assert_eq!(journal_texts(&fx.journals()), vec![format!("XX{DISK}")]);
+    assert_eq!(crate::journal::report_unkept(fx.rt.lua()), 0);
+}
+
+// ── Lossy text and undo ────────────────────────────────────────────────────
+
+/// Undoing past a load that read clean text returns to the text that did not,
+/// and to the refusal to write it over the file: past a reload and past a
+/// recovery alike.
+#[tokio::test]
+async fn undo_past_a_load_brings_the_lossy_refusal_back() {
+    for recovered in [false, true] {
+        let mut fx = fixture().await;
+        let a = fx.root.join("a.txt");
+        fs_err::write(&a, b"caf\xff\n").unwrap();
+        if recovered {
+            fx.foreign(&a, "café\n").await;
+            fx.ask("edit", &[a.as_str()], "y").await;
+        } else {
+            fx.open(&a).await;
+            fs_err::write(&a, "café\n").unwrap();
+            fx.cmd("reload", &[]);
+            fx.settle().await;
+        }
+        assert_eq!(fx.text(&a).as_deref(), Some("café\n"));
+        let on_disk = fs_err::read(&a).unwrap();
+
+        undo(&fx.rt, fx.v);
+        assert_eq!(fx.text(&a).as_deref(), Some("caf\u{fffd}\n"));
+        said(&fx.rt);
+        fx.cmd("save", &[]);
+        fx.settle().await;
+
+        assert_eq!(fs_err::read(&a).unwrap(), on_disk, "{recovered}");
+        let told = said(&fx.rt);
+        assert!(told.iter().any(|s| s.contains("lossy")), "{told:?}");
+    }
+}
+
+// ── A results window and the user's files ──────────────────────────────────
+
+/// Show an empty results window and return its view.
+fn empty_results(fx: &mut Fx) -> ViewId {
+    fx.rt
+        .exec(
+            r#"iota.command.define("t-results", function(ctx)
+                 iota.project.results_session(ctx)
+               end)"#,
+        )
+        .unwrap();
+    ui_effects(&fx.rt);
+    fx.cmd("t-results", &[]);
+    focused_view(&fx.rt)
+}
+
+/// A file opened in an empty results window is not loaded into the results
+/// buffer, which the next list command empties.
+#[tokio::test]
+async fn a_file_opened_in_a_results_window_survives_the_next_list() {
+    let mut fx = fixture().await;
+    let a = fx.file("a.txt", DISK);
+    let results = empty_results(&mut fx);
+
+    cmd(&mut fx.r, &fx.rt, &mut fx.d, results, "edit", &[a.as_str()]);
+    fx.settle().await;
+    touch(&fx, &a);
+    let shown = focused_view(&fx.rt);
+    assert_eq!(view_text(&fx.rt, shown), format!("X{DISK}"));
+    cmd(&mut fx.r, &fx.rt, &mut fx.d, shown, "list-buffers", &[]);
+    fx.settle().await;
+
+    assert_eq!(fx.text(&a).as_deref(), Some("Xon disk\n"));
+    said(&fx.rt);
+    fx.cmd("quit", &[]);
+    fx.settle().await;
+    assert!(said(&fx.rt).contains(&"message: 1 unsaved buffer kept for recovery".to_owned()));
+    assert_eq!(journal_texts(&fx.journals()), vec!["Xon disk\n"]);
+}
+
+/// Results saved to a file are a file from then on: counted and journaled,
+/// spared by the next list, and rid of the results keys.
+#[tokio::test]
+async fn results_saved_to_a_file_are_that_file() {
+    let mut fx = fixture().await;
+    let out = fx.root.join("out.txt");
+    ui_effects(&fx.rt);
+    fx.cmd("list-buffers", &[]);
+    fx.settle().await;
+    let results = focused_view(&fx.rt);
+    cmd(
+        &mut fx.r,
+        &fx.rt,
+        &mut fx.d,
+        results,
+        "save",
+        &[out.as_str()],
+    );
+    fx.settle().await;
+    let saved = fs_err::read_to_string(&out).unwrap();
+    fx.global("P", out.as_str());
+    let modes: String = fx
+        .rt
+        .eval("return table.concat(iota.mode.active(iota.buffer.find(P)), ' ')")
+        .unwrap();
+    assert!(!modes.contains("search-results"), "{modes}");
+    let client = TEST_CLIENT;
+    assert!(
+        !fx.rt
+            .eval::<bool>(&format!("return iota.project.__has_session({client})"))
+            .unwrap()
+    );
+    touch(&fx, &out);
+
+    cmd(&mut fx.r, &fx.rt, &mut fx.d, results, "list-buffers", &[]);
+    fx.settle().await;
+
+    assert_eq!(fx.text(&out), Some(format!("X{saved}")));
+    said(&fx.rt);
+    fx.cmd("quit", &[]);
+    fx.settle().await;
+    assert!(said(&fx.rt).contains(&"message: 1 unsaved buffer kept for recovery".to_owned()));
+    assert_eq!(journal_texts(&fx.journals()), vec![format!("X{saved}")]);
+}
+
+/// A path given to a results buffer by a script, with no save to announce it,
+/// protects the buffer all the same.
+#[tokio::test]
+async fn a_results_buffer_bound_to_a_path_is_never_transient() {
+    let mut fx = fixture().await;
+    let out = fx.root.join("out.txt");
+    ui_effects(&fx.rt);
+    fx.cmd("list-buffers", &[]);
+    fx.settle().await;
+    let results = focused_view(&fx.rt);
+    let listed = view_text(&fx.rt, results);
+    fx.global("P", out.as_str());
+    fx.rt
+        .exec(
+            r#"for _, b in ipairs(iota.buffers()) do
+                 if iota.buffer.is_transient(b) then
+                   b:set_file_path(P)
+                   assert(not iota.buffer.is_transient(b))
+                 end
+               end"#,
+        )
+        .unwrap();
+
+    cmd(&mut fx.r, &fx.rt, &mut fx.d, results, "list-buffers", &[]);
+    fx.settle().await;
+
+    assert_eq!(fx.text(&out), Some(listed.clone()));
+    said(&fx.rt);
+    fx.cmd("quit", &[]);
+    fx.settle().await;
+    assert!(said(&fx.rt).contains(&"message: 1 unsaved buffer kept for recovery".to_owned()));
+    assert_eq!(journal_texts(&fx.journals()), vec![listed]);
+}
+
 // ── A refused session file ─────────────────────────────────────────────────
 
 /// A session file this iota cannot read survives the run's own saves: the

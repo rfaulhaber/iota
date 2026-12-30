@@ -140,6 +140,10 @@ fn parse_header_time(text: &str) -> Option<SystemTime> {
 pub enum Expected {
     /// Replace whatever is there — a forced save.
     Any,
+    /// This file, which an earlier attempt was refused over and the user then
+    /// agreed to replace, read-only or not. The answer is about the file they
+    /// were asked about: one that differs from it is a conflict again.
+    Agreed(FileIdentity),
     /// Nothing: a new-file open or a save-as onto a fresh path. A file that
     /// appeared there since is a conflict.
     NoFile,
@@ -168,13 +172,16 @@ fn check_expected(
 ) -> Result<()> {
     let appeared = match (expected, current) {
         (Expected::Any, _) | (_, None) => return Ok(()),
-        (Expected::File(recorded), Some(found)) if recorded == found => return Ok(()),
-        (Expected::File(_), Some(_)) => false,
+        (Expected::File(known) | Expected::Agreed(known), Some(found)) if known == found => {
+            return Ok(());
+        }
+        (Expected::File(_) | Expected::Agreed(_), Some(_)) => false,
         (Expected::NoFile, Some(_)) => true,
     };
     Err(Error::ChangedOnDisk {
         path: target.to_owned(),
         appeared,
+        found: current,
     })
 }
 
@@ -265,7 +272,8 @@ pub async fn save_buffer(buffer: &mut Buffer, force: bool) -> Result<()> {
 /// - **ACLs and extended attributes are not carried over**: they belong to
 ///   the inode the rename replaces.
 /// - **A file the process may not write is refused** (`Error::ReadOnly`)
-///   unless the write is forced (`Expected::Any`). The rename itself needs
+///   unless the write is forced (`Expected::Any`) or the user agreed to
+///   replace that very file (`Expected::Agreed`). The rename itself needs
 ///   only the directory, so without the check a read-only file would be
 ///   replaced unasked. The kernel is asked, by opening the file for writing,
 ///   since the mode bits say nothing of ACLs, immutable flags or root. A
@@ -296,9 +304,8 @@ pub async fn save_buffer(buffer: &mut Buffer, force: bool) -> Result<()> {
 /// before it writes anything and again right before the rename, since the
 /// fsync between them can take long enough for another program to write the
 /// file. A mismatch is `Error::ChangedOnDisk` with the target untouched. A
-/// conflict outranks a read-only file: answering the read-only question
-/// forces the write, and that must not also overwrite a change nobody was
-/// told about.
+/// conflict outranks a read-only file: agreeing to replace a read-only file
+/// must not also overwrite a change nobody was told about.
 ///
 /// Returns the identity of the file it renamed into place, read off the temp
 /// file before the rename so it can describe nobody else's write (F1-2).
@@ -454,10 +461,11 @@ fn sync_parent_dir(dir: &Utf8Path) {
 /// Any other failure to open it (a running executable is `ETXTBSY`) says
 /// nothing about permission, and the rename does not need the file open.
 #[cfg(unix)]
-fn check_writable(target: &Utf8Path, destination: &Utf8Path) -> Result<()> {
+fn check_writable(target: &Utf8Path, destination: &Utf8Path, found: FileIdentity) -> Result<()> {
     match fs_err::OpenOptions::new().write(true).open(destination) {
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Err(Error::ReadOnly {
             path: target.to_owned(),
+            found,
         }),
         _ => Ok(()),
     }
@@ -515,8 +523,10 @@ fn write_atomic_blocking(
         expected,
         existing.as_ref().map(|file| file.identity),
     )?;
-    if existing.is_some() && expected != Expected::Any {
-        check_writable(target, &destination)?;
+    if let Some(file) = &existing
+        && !matches!(expected, Expected::Any | Expected::Agreed(_))
+    {
+        check_writable(target, &destination, file.identity)?;
     }
     let parent = parent_dir_for_temp(&destination);
     let new_file = existing.is_none() && mode_override.is_none();
@@ -551,13 +561,15 @@ fn write_atomic_blocking(
     synced();
     if expected != Expected::Any {
         let now = resolve_write_target(target)?;
-        check_expected(target, expected, now.existing.map(|file| file.identity))?;
+        let found = now.existing.map(|file| file.identity);
+        check_expected(target, expected, found)?;
         // A symlink pointed elsewhere meanwhile: the temp file sits beside a
         // file `target` no longer names.
         if now.destination != destination {
             return Err(Error::ChangedOnDisk {
                 path: target.to_owned(),
                 appeared: false,
+                found,
             });
         }
     }
@@ -1406,6 +1418,64 @@ mod tests {
         assert_eq!(fs_err::read(&path).unwrap(), b"forced");
     }
 
+    /// Agreeing to replace a file covers that file and no later one, at both
+    /// looks.
+    #[tokio::test]
+    async fn an_agreed_write_replaces_only_the_file_agreed_to() {
+        let dir = tempdir();
+        let path = path_in(&dir, "a.txt");
+        fs_err::write(&path, b"theirs").unwrap();
+        let agreed = Expected::Agreed(identity_of(&path));
+
+        let err = write_atomic_blocking(&path, b"mine", agreed, None, || {
+            fs_err::write(&path, b"theirs, meanwhile").unwrap();
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::ChangedOnDisk { .. }), "{err}");
+
+        let err = write_atomic(&path, b"mine".to_vec(), agreed)
+            .await
+            .unwrap_err();
+        let now = identity_of(&path);
+        assert!(
+            matches!(&err, Error::ChangedOnDisk { found: Some(found), .. } if *found == now),
+            "{err} names what to agree to next"
+        );
+        assert_eq!(fs_err::read(&path).unwrap(), b"theirs, meanwhile");
+
+        write_atomic(&path, b"mine".to_vec(), Expected::Agreed(now))
+            .await
+            .unwrap();
+        assert_eq!(fs_err::read(&path).unwrap(), b"mine");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_agreed_write_replaces_a_read_only_file() {
+        let dir = tempdir();
+        if is_root(&dir) {
+            return;
+        }
+        let path = path_in(&dir, "ro.txt");
+        fs_err::write(&path, b"original").unwrap();
+        chmod(&path, 0o444);
+        let known = identity_of(&path);
+
+        let err = write_atomic(&path, b"mine".to_vec(), Expected::File(known))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::ReadOnly { found, .. } if *found == known),
+            "{err}"
+        );
+        write_atomic(&path, b"mine".to_vec(), Expected::Agreed(known))
+            .await
+            .unwrap();
+
+        assert_eq!(fs_err::read(&path).unwrap(), b"mine");
+        assert_eq!(mode_of(&path), 0o444);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_symlink_pointed_elsewhere_during_the_fsync_is_a_conflict() {
@@ -1459,8 +1529,8 @@ mod tests {
         assert!(!buf.is_modified());
     }
 
-    /// The two questions a refusal can lead to are answered with one force,
-    /// so the one that loses somebody's text is the one asked.
+    /// One yes covers both reasons for a refusal, so the one that loses
+    /// somebody's text is the one asked about.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_conflict_outranks_a_read_only_file() {

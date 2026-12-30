@@ -497,6 +497,7 @@ impl UserData for BufferHandle {
                 if !ops.is_empty() {
                     buf.apply(&ops)?;
                 }
+                buf.record_load(file_encoding, lossy);
                 Ok(())
             });
             if let Err(err) = replaced {
@@ -512,8 +513,6 @@ impl UserData for BufferHandle {
             }
             buf.set_file_path(Some(path.clone()));
             buf.set_disk_identity(identity);
-            buf.set_encoding(file_encoding);
-            buf.set_lossy_load(lossy);
             buf.set_modified(false);
             let status = if new_file {
                 format!("\"{path}\" [new file]")
@@ -526,9 +525,9 @@ impl UserData for BufferHandle {
         // The view methods' save (`crate::view::prepare_save`) for a buffer no
         // view shows, always to its own path.
         methods.add_method("stage_save", |lua, this, opts: Option<Table>| {
-            let force = crate::view::parse_force(opts.as_ref())?;
+            let consent = crate::view::parse_consent(opts.as_ref())?;
             let prepared = this.with_buffer(lua, |buf| {
-                Ok(crate::view::prepare_save(this.id, buf, None, force))
+                Ok(crate::view::prepare_save(this.id, buf, None, consent))
             })?;
             crate::view::stage_prepared(lua, prepared)
         });

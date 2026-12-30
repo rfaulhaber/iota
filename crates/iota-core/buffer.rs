@@ -13,7 +13,7 @@ use crate::mark::{Bias, MarkId, MarkStore};
 use crate::search::{MATCH_CAP, Matches, SearchQuery, SearchSpec};
 use crate::syntax::{EditPoint, SyntaxDrain, SyntaxEdit, SyntaxLog};
 use crate::textstore::{RopeyStore, TextStore};
-use crate::undo::{UndoCursors, UndoStep, UndoTree};
+use crate::undo::{Provenance, UndoCursors, UndoStep, UndoTree};
 use crate::unit::{self, TextUnit};
 use crate::view::ViewId;
 
@@ -70,11 +70,10 @@ pub struct Buffer {
     syntax_edits: SyntaxLog,
     file_path: Option<Utf8PathBuf>,
     modified: bool,
-    encoding: Encoding,
-    /// Set when the buffer was loaded from a file containing invalid byte
-    /// sequences for its encoding. Save is refused while this flag is true
-    /// so we don't silently round-trip lossy transformations.
-    lossy_load: bool,
+    /// The encoding the buffer saves in, and whether its text was loaded from
+    /// a file holding invalid byte sequences for it. Save is refused while it
+    /// was, so we don't silently round-trip lossy transformations.
+    provenance: Provenance,
     /// What was on disk at `file_path` when the buffer was read or last
     /// written; `None` when no file is expected there (docs/async-loop.org
     /// §8.5, F1-1). A save compares against it before replacing the file.
@@ -95,8 +94,10 @@ impl Default for Buffer {
             syntax_edits: SyntaxLog::default(),
             file_path: None,
             modified: false,
-            encoding: Encoding::default(),
-            lossy_load: false,
+            provenance: Provenance {
+                encoding: Encoding::default(),
+                lossy: false,
+            },
             disk_identity: None,
             disk_state: DiskState::InSync,
         }
@@ -115,8 +116,10 @@ impl From<&str> for Buffer {
             syntax_edits: SyntaxLog::default(),
             file_path: None,
             modified: false,
-            encoding: Encoding::default(),
-            lossy_load: false,
+            provenance: Provenance {
+                encoding: Encoding::default(),
+                lossy: false,
+            },
             disk_identity: None,
             disk_state: DiskState::InSync,
         }
@@ -758,6 +761,7 @@ impl Buffer {
         // being undone is the one this commit creates.
         self.undo.commit();
         let cursors = self.undo.current_cursors().cloned();
+        self.undo.cross(&mut self.provenance);
         let edits = self.undo.undo()?;
         self.commit_changes_to_store(&edits);
         Some(UndoStep { edits, cursors })
@@ -771,6 +775,7 @@ impl Buffer {
         self.undo.commit();
         let cursors = self.undo.redo_target_cursors().cloned();
         let edits = self.undo.redo()?;
+        self.undo.cross(&mut self.provenance);
         self.commit_changes_to_store(&edits);
         Some(UndoStep { edits, cursors })
     }
@@ -875,12 +880,12 @@ impl Buffer {
     }
 
     pub fn encoding(&self) -> Encoding {
-        self.encoding
+        self.provenance.encoding
     }
 
     /// Override the buffer's encoding (e.g. user picks "save as UTF-8").
     pub fn set_encoding(&mut self, encoding: Encoding) {
-        self.encoding = encoding;
+        self.provenance.encoding = encoding;
     }
 
     /// Whether the buffer was loaded with lossy decoding.
@@ -889,18 +894,33 @@ impl Buffer {
     /// [`acknowledge_lossy_load`](Self::acknowledge_lossy_load) once the
     /// user has accepted that saving will not preserve the original bytes.
     pub fn is_lossy_load(&self) -> bool {
-        self.lossy_load
+        self.provenance.lossy
     }
 
-    /// Set the `lossy_load` flag, e.g. when reloading a file into an existing
-    /// buffer (`:e`) whose bytes did not decode cleanly.
+    /// Record that the text just applied was read from bytes in `encoding`,
+    /// cleanly or not. Belongs in the same transaction as the edits that
+    /// install the text: undoing them brings back the earlier text's encoding
+    /// and lossy flag, and redoing them these.
+    pub fn record_load(&mut self, encoding: Encoding, lossy: bool) {
+        let loaded = Provenance { encoding, lossy };
+        // Two lossy texts are told apart even though their flags are equal:
+        // acknowledging one says nothing about the other.
+        if self.undo.has_pending() || loaded != self.provenance {
+            self.undo.record_load(self.provenance);
+        }
+        self.provenance = loaded;
+    }
+
+    /// Set the `lossy_load` flag of the text as it stands.
     pub fn set_lossy_load(&mut self, lossy: bool) {
-        self.lossy_load = lossy;
+        self.provenance.lossy = lossy;
     }
 
-    /// Clear the `lossy_load` flag, allowing save to proceed.
+    /// Clear the `lossy_load` flag, allowing save to proceed. This covers the
+    /// text the load installed and its edits, not a text an undo or a redo
+    /// reaches past a load.
     pub fn acknowledge_lossy_load(&mut self) {
-        self.lossy_load = false;
+        self.provenance.lossy = false;
     }
 
     /// The file this buffer believes is at [`file_path`](Self::file_path):
@@ -948,8 +968,10 @@ impl Buffer {
             syntax_edits: SyntaxLog::default(),
             file_path,
             modified: false,
-            encoding,
-            lossy_load,
+            provenance: Provenance {
+                encoding,
+                lossy: lossy_load,
+            },
             disk_identity: None,
             disk_state: DiskState::InSync,
         }
@@ -1813,6 +1835,110 @@ mod tests {
         assert!(buf.is_lossy_load());
         buf.acknowledge_lossy_load();
         assert!(!buf.is_lossy_load());
+    }
+
+    /// Replace the whole text with what a reload read, as one undo step.
+    fn reload(buf: &mut Buffer, text: &str, encoding: Encoding, lossy: bool) {
+        buf.commit_undo();
+        buf.apply(&[
+            EditOp::Delete {
+                range: 0..buf.len_bytes(),
+            },
+            EditOp::Insert {
+                at: 0,
+                text: text.to_owned(),
+            },
+        ])
+        .unwrap();
+        buf.record_load(encoding, lossy);
+        buf.commit_undo();
+    }
+
+    #[test]
+    fn undo_and_redo_carry_the_lossy_flag_with_the_text() {
+        let mut buf = Buffer::from_loaded("caf\u{fffd}", None, Encoding::Utf8, true);
+        reload(&mut buf, "café", Encoding::Utf8, false);
+        assert!(!buf.is_lossy_load());
+
+        buf.undo();
+        assert_eq!(buf.text(), "caf\u{fffd}");
+        assert!(buf.is_lossy_load(), "the lossy text is back");
+
+        buf.redo();
+        assert_eq!(buf.text(), "café");
+        assert!(!buf.is_lossy_load());
+
+        buf.undo();
+        assert!(buf.is_lossy_load(), "and again");
+    }
+
+    #[test]
+    fn undo_past_an_edit_leaves_the_lossy_flag_alone() {
+        let mut buf = Buffer::from_loaded("caf\u{fffd}", None, Encoding::Utf8, true);
+        buf.insert(0, "a ").unwrap();
+        buf.commit_undo();
+        buf.acknowledge_lossy_load();
+
+        buf.undo();
+
+        assert!(!buf.is_lossy_load(), "the same load, acknowledged");
+    }
+
+    #[test]
+    fn an_acknowledgment_covers_only_the_text_it_was_given_for() {
+        let mut buf = Buffer::from_loaded("caf\u{fffd}", None, Encoding::Utf8, true);
+        reload(&mut buf, "th\u{fffd}", Encoding::Utf8, true);
+        buf.acknowledge_lossy_load();
+
+        buf.undo();
+        assert!(buf.is_lossy_load(), "nobody accepted losing this one");
+        buf.redo();
+        assert!(!buf.is_lossy_load(), "accepted before");
+    }
+
+    #[test]
+    fn undo_and_redo_carry_the_encoding_with_the_text() {
+        let mut buf = Buffer::from_loaded("one", None, Encoding::Utf8Bom, false);
+        reload(&mut buf, "two", Encoding::Utf8, false);
+
+        buf.undo();
+        assert_eq!(buf.encoding(), Encoding::Utf8Bom);
+        buf.redo();
+        assert_eq!(buf.encoding(), Encoding::Utf8);
+    }
+
+    /// The bytes behind a text can change without the text: U+FFFD itself is
+    /// valid UTF-8.
+    #[test]
+    fn a_load_of_equal_text_is_a_step_when_it_changes_the_flag() {
+        let mut buf = Buffer::from_loaded("caf\u{fffd}", None, Encoding::Utf8, true);
+        buf.record_load(Encoding::Utf8, false);
+        buf.commit_undo();
+        assert!(!buf.is_lossy_load());
+
+        assert!(buf.undo().is_some());
+        assert!(buf.is_lossy_load());
+
+        let mut buf = Buffer::from_loaded("same", None, Encoding::Utf8, false);
+        buf.record_load(Encoding::Utf8, false);
+        buf.commit_undo();
+        assert!(buf.undo().is_none(), "nothing changed, nothing to undo");
+    }
+
+    #[test]
+    fn a_branch_away_from_a_load_keeps_the_flag_of_its_own_text() {
+        let mut buf = Buffer::from_loaded("caf\u{fffd}", None, Encoding::Utf8, true);
+        reload(&mut buf, "café", Encoding::Utf8, false);
+        buf.undo();
+        buf.insert(0, "a ").unwrap();
+        buf.commit_undo();
+        assert!(buf.is_lossy_load());
+
+        buf.undo();
+        buf.redo();
+
+        assert_eq!(buf.text(), "a caf\u{fffd}");
+        assert!(buf.is_lossy_load());
     }
 
     #[test]

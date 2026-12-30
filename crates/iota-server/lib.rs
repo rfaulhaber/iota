@@ -544,6 +544,7 @@ impl ServeLoop {
         ) {
             log::warn!("stopping with file writes still in flight after 5s");
         }
+        journal::report_unkept(self.runtime.lua());
         // Language servers last: the files are safe by now, and this wait is
         // for the servers' own tidying up (docs/lsp.org L-10).
         lsp::shutdown_all(self.runtime.lua());

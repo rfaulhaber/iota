@@ -534,11 +534,11 @@ local function wants_confirm(ctx, summary)
 end
 
 -- Write the preview's rows into its results buffer. Cosmetic, so it never
--- raises into the command: a results window another command refilled or
--- `q` closed while the edit parked has moved on (its generation says so),
--- and a results buffer killed outright is skipped.
+-- raises into the command: a results window another command refilled, `q`
+-- closed or the user saved to a file while the edit parked has moved on, and
+-- a results buffer killed outright is skipped.
 local function show_rows(preview)
-  if preview.session.generation ~= preview.generation then return end
+  if not iota.project.__current(preview.session, preview.generation) then return end
   local lines = {}
   for i, row in ipairs(preview.rows) do lines[i] = row.text end
   pcall(function()

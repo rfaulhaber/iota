@@ -186,7 +186,7 @@ local function build(ctx, ws)
   local buffers, listed = {}, {}
   for _, buf in ipairs(ws:buffers()) do
     local path = buf:file_path()
-    if path and not iota.buffer.is_transient(buf) then
+    if path then
       path = resolve(path)
       listed[path] = true
       buffers[#buffers + 1] = {
@@ -327,7 +327,7 @@ local restoring = {}
 
 local function has_pathed_buffer(ws)
   for _, buf in ipairs(ws:buffers()) do
-    if buf:file_path() and not iota.buffer.is_transient(buf) and not restoring[buf:id()] then
+    if buf:file_path() and not restoring[buf:id()] then
       return true
     end
   end

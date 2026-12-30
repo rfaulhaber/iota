@@ -170,7 +170,8 @@ buffer resources: free one when done.
   replaced by U+FFFD on load. A lossy buffer refuses to save until
   acknowledged.
 - ~Buffer:acknowledge_lossy_load()~ :: Accept the replacement
-  characters, allowing a save.
+  characters, allowing a save. Undoing past a reload or a recovery
+  returns to the earlier text's own flag.
 - ~Buffer:disk_state()~ :: How the file on disk compares with what the
   buffer last read or wrote: "in_sync", "changed" or "removed".
 - ~Buffer:views()~ :: Every live view on the buffer, whichever client
@@ -344,7 +345,8 @@ commands do it.
 - ~iota.buffer.is_transient(buf)~ :: Whether ~buf~ is a results
   surface (the =search-results= mode): filled by inserts, so
   ~is_modified~ reads true, yet nothing in it is the user's work.
-  Unsaved-buffer counts and refusals skip these.
+  Unsaved-buffer counts and refusals skip these. False once the buffer
+  has a file.
 
 * Cursors: =iota.cursors=
 Multi-cursor creation idioms over the view primitives.
@@ -1031,15 +1033,17 @@ buffers; there is always a default one.
 - ~iota.fs.remove(path)~ :: Remove the file at ~path~ [yields]; a file
   already gone counts as removed. Refused (~write_in_flight~) while a
   write to it is landing.
-- ~iota.io.save(view, path, opts)~ :: Save ~view~'s buffer [yields], to ~path~ when given; the buffer takes ~path~ as its own once the write has landed, and keeps its old one when it fails. Returns the status, or ~nil, err~: a refusal before the yield (lossy, no path, in flight), a failed write (~io_write~), a file changed on disk since the buffer read it (~changed_on_disk~), or one without write permission (~read_only~). ~opts.force~ overrides the last two.
+- ~iota.io.save(view, path, opts)~ :: Save ~view~'s buffer [yields], to ~path~ when given; the buffer takes ~path~ as its own once the write has landed, and keeps its old one when it fails. Returns the status, or ~nil, err~: a refusal before the yield (lossy, no path, in flight), a failed write (~io_write~), a file changed on disk since the buffer read it (~changed_on_disk~), or one without write permission (~read_only~). The last two carry ~err.seen~, the file that was found there: passing it back as ~opts.seen~ replaces that file and no other, so a file that changed again since is refused again. ~opts.force~ replaces whatever is there.
 - ~iota.io.edit(view, path)~ :: Load ~path~ into ~view~'s buffer
   wholesale [yields]; ~path~ already resolved. Returns the open
   status, or ~nil, err~.
 - ~iota.io.list_dir(path)~ :: The entries of a directory as
   ~{ name, dir }~ rows sorted by name [yields]; ~nil, err~ on failure.
-- ~iota.io.resolve(path)~ :: The absolute, lexically normalized form
-  of ~path~, no filesystem access: what "is this file already open"
-  compares.
+- ~iota.io.resolve(path)~ :: The absolute, normalized form of
+  ~path~: what "is this file already open" compares. Symlinks keep
+  their names, except that =..= after a symlinked directory leaves the
+  directory it leads to; nothing on disk is looked at otherwise, and
+  ~path~ need not exist.
 - ~iota.io.canonical(path)~ :: The filesystem's own spelling of
   ~path~, symlinks followed, or nil when it does not exist. One
   synchronous ~realpath~.
@@ -1140,7 +1144,8 @@ the stability promise.
   refuses a read that found no file.
 - ~Buffer:stage_save(opts)~ :: Snapshot the buffer for a write to its
   own path; the token, or ~nil, err~. ~opts.force~ skips the
-  changed-on-disk and read-only checks.
+  changed-on-disk and read-only checks, ~opts.seen~ skips them for the
+  one file an earlier write was refused over (~iota.io.save~).
 - ~Buffer:commit_save(token)~ :: Commit a completed write, clearing
   ~modified~ only if the version has not moved since the snapshot.
 - ~Buffer:stage_replace(spec, replacement)~ :: Snapshot the buffer for a

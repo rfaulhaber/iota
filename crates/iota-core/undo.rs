@@ -12,7 +12,19 @@
 pub use crate::edit::Edit;
 
 use crate::cursor::CursorSnapshot;
+use crate::encoding::Encoding;
 use crate::view::ViewId;
+
+/// How a buffer's text came from bytes, which decides whether and how it may
+/// go back to them. It belongs to the text a load installed and to whatever is
+/// edited from it, so an undo past a load returns to the earlier text's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Provenance {
+    pub encoding: Encoding,
+    /// The bytes did not decode cleanly, so writing the text back would lose
+    /// some of them.
+    pub lossy: bool,
+}
 
 /// Cursor/view state attached to a committed undo node (DESIGN §7).
 ///
@@ -63,6 +75,11 @@ struct UndoNode {
     /// `None` for the root and for edits not driven through a view (e.g. direct
     /// buffer edits in tests).
     cursors: Option<UndoCursors>,
+    /// For a node that holds a load: the [`Provenance`] of the text on the
+    /// side of the node the buffer is not on. Crossing the node exchanges it
+    /// with the buffer's, so an acknowledged lossy load stays acknowledged for
+    /// its own text and for no other.
+    across: Option<Provenance>,
 }
 
 // ── UndoTree ────────────────────────────────────────────────────────
@@ -100,6 +117,8 @@ pub struct UndoTree {
     /// [`undo`](UndoTree::undo)/[`redo`](UndoTree::redo), which is what makes
     /// undoing a still-open coalesced group restore the right cursors.
     pending_cursors: Option<UndoCursors>,
+    /// The provenance before the pending group's first load, if it holds one.
+    pending_load: Option<Provenance>,
     /// Next sequence number to assign.
     next_seq: u64,
 }
@@ -120,12 +139,14 @@ impl UndoTree {
             preferred_child: None,
             seq: 0,
             cursors: None,
+            across: None,
         };
         Self {
             nodes: vec![root],
             current: 0,
             pending: Vec::new(),
             pending_cursors: None,
+            pending_load: None,
             next_seq: 1,
         }
     }
@@ -140,14 +161,21 @@ impl UndoTree {
         self.pending.push(edit);
     }
 
+    /// Note that the pending group loads other bytes over text whose
+    /// provenance is `before`. A load whose text happens to equal what it
+    /// replaced records no edit, and still becomes a node.
+    pub(crate) fn record_load(&mut self, before: Provenance) {
+        self.pending_load.get_or_insert(before);
+    }
+
     /// Commit pending edits as a new undo node (a single undo step).
     ///
     /// The new node becomes a child of the current node, and the current
-    /// position advances to it. If pending edits are empty, this is a no-op.
+    /// position advances to it. With nothing pending, this is a no-op.
     ///
     /// Returns `true` if a node was created.
     pub fn commit(&mut self) -> bool {
-        if self.pending.is_empty() {
+        if !self.has_pending() {
             return false;
         }
 
@@ -163,6 +191,7 @@ impl UndoTree {
             preferred_child: None,
             seq,
             cursors: self.pending_cursors.take(),
+            across: self.pending_load.take(),
         });
 
         self.nodes[self.current].children.push(new_id);
@@ -173,7 +202,16 @@ impl UndoTree {
 
     /// Whether there are uncommitted pending edits.
     pub fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.is_empty() || self.pending_load.is_some()
+    }
+
+    /// Exchange the buffer's provenance with the current node's, for the step
+    /// about to leave it (an undo) or that has just entered it (a redo). The
+    /// root holds no load, so an undo with nowhere to go exchanges nothing.
+    pub(crate) fn cross(&mut self, provenance: &mut Provenance) {
+        if let Some(across) = &mut self.nodes[self.current].across {
+            std::mem::swap(across, provenance);
+        }
     }
 
     // ── Cursor / view metadata (DESIGN §7) ───────────────────────────
@@ -217,6 +255,7 @@ impl UndoTree {
     /// changes.
     pub fn discard_pending(&mut self) -> Vec<Edit> {
         self.pending_cursors = None;
+        self.pending_load = None;
         let pending = std::mem::take(&mut self.pending);
         pending.iter().rev().map(|e| e.inverse()).collect()
     }
@@ -324,7 +363,7 @@ impl UndoTree {
 
     /// Whether the tree has no committed edits and no pending edits.
     pub fn is_empty(&self) -> bool {
-        self.nodes.len() == 1 && self.pending.is_empty()
+        self.nodes.len() == 1 && !self.has_pending()
     }
 
     /// How many undo steps deep the current position is from the root.
