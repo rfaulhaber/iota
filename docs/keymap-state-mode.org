@@ -152,6 +152,8 @@ handlers per event (that is the Phase 3 typed-hook system); a state has at most
 one =on_enter=/=on_exit=, and an erroring hook surfaces through the normal
 dispatch error boundary.
 
+*The =settle= hook.* A state may also carry =settle(ctx)=, run after every dispatch that leaves the view in that state, once the transition queue has drained. It is for an invariant the state holds over the caret whatever command ran: vim's normal state uses it to keep the caret on a line's last character instead of past it, so no motion, delete or undo has to know the rule. Packages whose states define none (emacs, cua) pay one table lookup. It runs after a demoted command's first segment, not after its later ones.
+
 * 5. Keymaps as tries
 A keymap is a trie keyed by canonical tokens. *Decision — represent it as
 nested Lua tables*, a node per table:

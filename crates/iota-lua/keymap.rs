@@ -549,7 +549,7 @@ impl InputRouter {
             if token.chars().count() == 1 {
                 let ctx = build_context(lua, client, view, Some(token), text, count, None, &[])?;
                 ctx.set("arg", token)?;
-                self.dispatch_and_fire(lua, dispatcher, client, run, Value::Table(ctx))?;
+                self.dispatch_and_fire(lua, dispatcher, client, view, run, ctx)?;
             }
             return Ok(());
         }
@@ -687,7 +687,7 @@ impl InputRouter {
             // The entry outlives the dispatch on purpose: a command may read
             // the sequence that invoked it through `iota.keymap.pending`. It is
             // dropped whether or not the dispatch raised.
-            let result = self.dispatch_and_fire(lua, dispatcher, client, run, Value::Table(ctx));
+            let result = self.dispatch_and_fire(lua, dispatcher, client, view, run, ctx);
             forget_pending(lua, view)?;
             result
         } else {
@@ -836,7 +836,7 @@ impl InputRouter {
         forget_pending(lua, view)?;
         let ctx = build_context(lua, client, view, None, Some(text), None, None, &[])?;
         let commit = keymap_fn(lua, "commit_text")?;
-        self.dispatch_and_fire(lua, dispatcher, client, commit, Value::Table(ctx))?;
+        self.dispatch_and_fire(lua, dispatcher, client, view, commit, ctx)?;
         Ok(())
     }
 
@@ -855,23 +855,52 @@ impl InputRouter {
             return Ok(false);
         };
         let ctx = build_context(lua, client, view, None, None, None, None, args)?;
-        self.dispatch_and_fire(lua, dispatcher, client, function, Value::Table(ctx))?;
+        self.dispatch_and_fire(lua, dispatcher, client, view, function, ctx)?;
         Ok(true)
     }
 
-    /// Dispatch `function` with `arg`, then fire any state-entry/exit hooks the
-    /// command's `set_state` calls triggered (§4.1). Every command reaches Lua
-    /// through this seam, so hooks fire in the same input cycle as their cause.
+    /// Dispatch `function` with `ctx`, then fire any state-entry/exit hooks the
+    /// command's `set_state` calls triggered (§4.1), then the resting state's
+    /// `settle`. Every command reaches Lua through this seam, so hooks fire in
+    /// the same input cycle as their cause.
     fn dispatch_and_fire(
         &mut self,
         lua: &Lua,
         dispatcher: &mut Dispatcher,
         client: u64,
+        view: ViewId,
         function: Function,
-        arg: Value,
+        ctx: Table,
     ) -> mlua::Result<()> {
-        dispatcher.dispatch_function(lua, function, arg)?;
-        self.fire_state_hooks(lua, dispatcher, client)
+        dispatcher.dispatch_function(lua, function, Value::Table(ctx))?;
+        self.fire_state_hooks(lua, dispatcher, client)?;
+        self.settle(lua, dispatcher, client, view)
+    }
+
+    /// Run the `settle` hook of the state `view` is in now that a command has
+    /// finished (§4.1): where a state keeps an invariant over the caret that
+    /// every command, whatever package it came from, may have left broken. A
+    /// view the command closed has nothing to settle.
+    fn settle(
+        &mut self,
+        lua: &Lua,
+        dispatcher: &mut Dispatcher,
+        client: u64,
+        view: ViewId,
+    ) -> mlua::Result<()> {
+        let state = match lua.app_data_ref::<Editor>() {
+            Some(editor) => match editor.view(view) {
+                Some(view) => view.state().to_owned(),
+                None => return Ok(()),
+            },
+            None => return Ok(()),
+        };
+        let Some(hook) = state_hook(lua, &state, "settle")? else {
+            return Ok(());
+        };
+        let ctx = build_context(lua, client, view, None, None, None, None, &[])?;
+        dispatcher.dispatch_function(lua, hook, Value::Table(ctx))?;
+        Ok(())
     }
 
     /// Drain the recorded state transitions and dispatch each state's `on_exit`
@@ -1041,7 +1070,7 @@ impl InputRouter {
         .and_then(|ctx| {
             let outcome = walk(lua, &ctx, &tokens)?;
             if let Some(run) = outcome.run {
-                self.dispatch_and_fire(lua, dispatcher, client, run, Value::Table(ctx))
+                self.dispatch_and_fire(lua, dispatcher, client, view, run, ctx)
             } else {
                 self.flush_to_fallback(lua, dispatcher, client, view, outcome.fallback.as_ref())
             }
@@ -1087,7 +1116,7 @@ impl InputRouter {
                 None,
                 &[],
             )?;
-            self.dispatch_and_fire(lua, dispatcher, client, fallback.clone(), Value::Table(ctx))?;
+            self.dispatch_and_fire(lua, dispatcher, client, view, fallback.clone(), ctx)?;
         }
         Ok(())
     }
@@ -4698,7 +4727,11 @@ pub(crate) mod tests {
         for t in ["k", "0", "v", "]", "f", "d"] {
             key(&mut r, &rt, &mut d, v, t);
         }
-        assert_eq!(view_text(&rt, v), "fn b() {}");
+        assert_eq!(
+            view_text(&rt, v),
+            "n b() {}",
+            "inclusive of the character the motion lands on"
+        );
     }
 
     #[tokio::test]
@@ -10395,6 +10428,554 @@ pub(crate) mod tests {
         assert_eq!(focused, left);
     }
 
+    // ── Wrong edits against Neovim ───────────────────────────────────────
+    // The expected text and carets of these tables are what Neovim leaves for
+    // the same keys (`startofline`, `noautoindent`, `nofixendofline`).
+
+    /// Put `text` in the buffer with one caret at each of `carets`, in normal
+    /// state.
+    fn seed_carets(
+        rt: &LuaRuntime,
+        r: &mut InputRouter,
+        d: &mut Dispatcher,
+        v: ViewId,
+        text: &str,
+        carets: &[usize],
+    ) {
+        if !text.is_empty() {
+            r.feed_text(rt.lua(), d, TEST_CLIENT, v, text).unwrap();
+        }
+        set_state(rt, v, "normal");
+        let list: Vec<String> = carets.iter().map(usize::to_string).collect();
+        rt.exec(&format!(
+            "iota.command.define('seed-carets', function(ctx)\n\
+               local sels = {{}}\n\
+               for i, at in ipairs({{ {} }}) do sels[i] = {{ anchor = at, head = at }} end\n\
+               ctx.view:set_selections(sels)\n\
+             end)",
+            list.join(", ")
+        ))
+        .unwrap();
+        cmd(r, rt, d, v, "seed-carets", &[]);
+    }
+
+    /// Feed `sequence`, vim-style: one key per character, `<…>` one key.
+    fn feed_sequence(
+        rt: &LuaRuntime,
+        r: &mut InputRouter,
+        d: &mut Dispatcher,
+        v: ViewId,
+        sequence: &str,
+    ) {
+        let mut rest = sequence;
+        while let Some(c) = rest.chars().next() {
+            let len = match rest.find('>') {
+                Some(end) if c == '<' => end + 1,
+                _ => c.len_utf8(),
+            };
+            let (token, tail) = rest.split_at(len);
+            let token = match token {
+                "<space>" => " ",
+                "<M-r>" => "M-r",
+                other => other,
+            };
+            let text = (len == c.len_utf8()).then_some(token);
+            r.feed_key(rt.lua(), d, TEST_CLIENT, v, token, text)
+                .unwrap();
+            rest = tail;
+        }
+    }
+
+    fn caret_offsets(rt: &LuaRuntime, v: ViewId) -> Vec<usize> {
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let view = editor.view(v).unwrap();
+        let buffer = editor.buffer(view.buffer_id()).unwrap();
+        view.cursors()
+            .iter()
+            .map(|c| c.head_offset(buffer).unwrap())
+            .collect()
+    }
+
+    /// Run `(keys, text, expected text, expected caret)` rows from a caret at
+    /// the start of the buffer, reporting every row that differs.
+    async fn check_nvim_rows(rows: &[(&str, &str, &str, usize)]) {
+        let mut wrong = Vec::new();
+        for (sequence, text, want, caret) in rows {
+            let (rt, mut d, mut r, v) = setup();
+            seed_carets(&rt, &mut r, &mut d, v, text, &[0]);
+            feed_sequence(&rt, &mut r, &mut d, v, sequence);
+            let got = (view_text(&rt, v), caret_offset(&rt, v));
+            if got != ((*want).to_string(), *caret) {
+                wrong.push(format!(
+                    "{sequence:?} on {text:?}: {got:?}, not {:?}",
+                    (want, caret)
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// `cc`, `cj`, `cip` and `Vc` delete what is on their lines and leave one empty line to type on, wherever in the buffer they are.
+    #[tokio::test]
+    async fn vim_linewise_change_leaves_one_empty_line() {
+        check_nvim_rows(&[
+            ("jccQ<esc>", "a\nb\nc\n", "a\nQ\nc\n", 2),
+            ("GccQ<esc>", "a\nb\nc", "a\nb\nQ", 4),
+            ("GccQ<esc>", "a\nb\nc\n", "a\nb\nQ\n", 4),
+            ("j3ccQ<esc>", "a\nb\nc\nd\n", "a\nQ\n", 2),
+            ("j9ccQ<esc>", "a\nb\nc", "a\nQ", 2),
+            ("jcjQ<esc>", "a\nb\nc\nd\n", "a\nQ\nd\n", 2),
+            ("jckQ<esc>", "a\nb\nc\nd\n", "Q\nc\nd\n", 0),
+            ("GckQ<esc>", "a\nb\nc\nd", "a\nb\nQ", 4),
+            ("jcGQ<esc>", "a\nb\nc\nd", "a\nQ", 2),
+            ("jcggQ<esc>", "a\nb\nc\nd", "Q\nc\nd", 0),
+            ("jcipQ<esc>", "a\n\n\nb\n", "a\nQ\nb\n", 2),
+            ("cipQ<esc>", "a\nb\n\nc\n", "Q\n\nc\n", 0),
+            ("GcipQ<esc>", "a\n\nb\nc", "a\n\nQ", 3),
+            ("VcQ<esc>", "a\nb\n", "Q\nb\n", 0),
+            ("jVjcQ<esc>", "a\nb\nc\n", "a\nQ\n", 2),
+            ("jVcQ<esc>", "a\nb", "a\nQ", 2),
+            ("ccQ<esc>", "", "Q", 0),
+            ("ccQ<esc>", "a", "Q", 0),
+            ("jccQ<esc>", "a\n\nb\n", "a\nQ\nb\n", 2),
+            ("jccQ<esc>jp", "a\nb\nc\n", "a\nQ\nc\nb\n", 6),
+            ("j2ccQ<esc>j.", "a\nb\nc\nd\n", "a\nQ\nd\n", 4),
+            ("jccQ<esc>u", "a\nb\nc\n", "a\nb\nc\n", 2),
+            ("jccñ<esc>", "é\nñandú\nq\n", "é\nñ\nq\n", 3),
+            ("jccQ<esc>", "a\r\nb\r\nc\r\n", "a\r\nQ\r\nc\r\n", 3),
+            ("GccQ<esc>", "a\r\nb", "a\r\nQ", 3),
+            ("jcjQ<esc>", "a\r\nb\r\nc\r\n", "a\r\nQ\r\n", 3),
+        ])
+        .await;
+    }
+
+    /// `x`, `cl`, `dw`, `daw` and a characterwise paste never take or cross a newline, whatever their count.
+    #[tokio::test]
+    async fn vim_character_edits_stay_on_their_line() {
+        check_nvim_rows(&[
+            ("$x", "ab\ncd\n", "a\ncd\n", 0),
+            ("$xx", "ab\ncd\n", "\ncd\n", 0),
+            ("9x", "ab\ncd\n", "\ncd\n", 0),
+            ("l9x", "abc\nd", "a\nd", 0),
+            ("x", "\nab\n", "\nab\n", 0),
+            ("yljxp", "ab\n\ncd\n", "ab\na\ncd\n", 3),
+            ("$dl", "ab\ncd\n", "a\ncd\n", 0),
+            ("9dl", "ab\ncd\n", "\ncd\n", 0),
+            ("$clQ<esc>", "ab\ncd\n", "aQ\ncd\n", 1),
+            ("l5clQ<esc>", "abc\nd\n", "aQ\nd\n", 1),
+            ("wdw", "ab cd\nef\n", "ab \nef\n", 2),
+            ("wdw", "ab cd  \n  ef\n", "ab \n  ef\n", 2),
+            ("w2dw", "ab cd\nef gh\n", "ab gh\n", 3),
+            ("wdW", "ab c.d\nef\n", "ab \nef\n", 2),
+            ("Gwdw", "a\nb c", "a\nb ", 3),
+            ("wdaw", "ab cd\nef\n", "ab\nef\n", 1),
+            ("wdiw", "ab cd\nef\n", "ab \nef\n", 2),
+            ("daw", "ab\nef\n", "\nef\n", 0),
+            ("jdiw", "ab\n\ncd\n", "ab\n\ncd\n", 3),
+            ("daw", "  ab\ncd\n", "\ncd\n", 0),
+            ("lldaw", "ab  \n  cd ef\n", "ab ef\n", 2),
+            ("yl$p", "ab\ncd\n", "aba\ncd\n", 2),
+            ("yljp", "ab\n\ncd\n", "ab\na\ncd\n", 3),
+            ("ylGp", "ab\ncd", "ab\ncad", 4),
+            ("$xp", "ab\ncd\n", "ab\ncd\n", 1),
+            ("vjyP", "ab\ncd\nef\n", "ab\ncab\ncd\nef\n", 0),
+            ("$xj.", "abc\ndef\n", "ab\ndf\n", 4),
+            ("9xu", "ab\ncd\n", "ab\ncd\n", 0),
+            ("$x", "aé\nñ\n", "a\nñ\n", 0),
+            ("$x", "ae\u{301}\nb\n", "a\nb\n", 0),
+            ("$x", "ab\r\ncd\r\n", "a\r\ncd\r\n", 0),
+            ("9x", "ab\r\ncd\r\n", "\r\ncd\r\n", 0),
+            ("wdw", "ab cd\r\nef\r\n", "ab \r\nef\r\n", 2),
+            ("x", "", "", 0),
+            ("D", "\nab\n", "\nab\n", 0),
+            ("yljDp", "ab\n\ncd\n", "ab\na\ncd\n", 3),
+        ])
+        .await;
+    }
+
+    /// A normal-state caret stops on its line's last character, whichever command brought it there; insert and visual reach past it.
+    #[tokio::test]
+    async fn vim_normal_caret_rests_on_the_last_character() {
+        check_nvim_rows(&[
+            ("$", "abc\nd\n", "abc\nd\n", 2),
+            ("9l", "abc\nd\n", "abc\nd\n", 2),
+            ("$j", "abc\nd\n", "abc\nd\n", 4),
+            ("w", "abc", "abc", 2),
+            ("ww", "ab cd\n", "ab cd\n", 4),
+            ("}", "a\nbc\n", "a\nbc\n", 3),
+            ("j$", "ab\n\nc\n", "ab\n\nc\n", 3),
+            ("$x", "abc", "ab", 1),
+            ("wD", "ab cd\n", "ab \n", 2),
+            ("$<space>", "ab\ncd\n", "ab\ncd\n", 3),
+            ("j<bs>", "ab\ncd\n", "ab\ncd\n", 1),
+            ("AQ<esc>", "abc\nd\n", "abcQ\nd\n", 3),
+            ("$iQ<esc>", "abc\nd\n", "abQc\nd\n", 2),
+            ("$vd", "abc\nd\n", "ab\nd\n", 1),
+            ("v$d", "ab\ncd\n", "cd\n", 0),
+            ("9l", "añé\nd\n", "añé\nd\n", 3),
+            ("$", "ae\u{301}\nd\n", "ae\u{301}\nd\n", 1),
+            ("$", "ab\r\ncd\r\n", "ab\r\ncd\r\n", 1),
+            ("j", "ab\n", "ab\n", 0),
+            ("G", "ab\ncd\n", "ab\ncd\n", 3),
+            ("$xu", "abc\n", "abc\n", 2),
+        ])
+        .await;
+    }
+
+    /// A match at a line's end is stepped past from the character the caret settled on, and the caret after `:s` repeats the search without selecting.
+    #[tokio::test]
+    async fn vim_search_repeats_past_a_match_at_the_line_end() {
+        check_nvim_rows(&[
+            ("/<M-r>$<cr>x", "ab\ncd\n\nef\n", "a\ncd\n\nef\n", 0),
+            ("/<M-r>$<cr>nx", "ab\ncd\n\nef\n", "ab\nc\n\nef\n", 3),
+            ("/<M-r>$<cr>2n", "ab\ncd\n\nef\n", "ab\ncd\n\nef\n", 6),
+            ("/<M-r>$<cr>nnnx", "ab\ncd\n\nef\n", "ab\ncd\n\ne\n", 7),
+            ("/<M-r>$<cr>nnNx", "ab\ncd\n\nef\n", "ab\nc\n\nef\n", 3),
+            ("$/<M-r>$<cr>x", "ab\ncd\n", "ab\nc\n", 3),
+            ("/<M-r>b$<cr>nx", "ab\ncb\n", "ab\nc\n", 3),
+            (":s/a/x/<cr>nx", "a b\na c\n", "x b\n c\n", 4),
+        ])
+        .await;
+    }
+
+    /// A linewise yank or delete keeps an empty first line, an over-long count stops at the last line without its newline, and the caret rests on the last line that is left.
+    #[tokio::test]
+    async fn vim_linewise_registers_and_rest() {
+        check_nvim_rows(&[
+            ("j2yyp", "ab\n\ncd\n", "ab\n\n\ncd\ncd\n", 4),
+            ("jyyp", "ab\n\ncd\n", "ab\n\n\ncd\n", 4),
+            ("jyjp", "ab\n\ncd\n", "ab\n\n\ncd\ncd\n", 4),
+            ("jdjp", "a\n\n\nb\n", "a\nb\n\n\n", 4),
+            ("jdipp", "a\n\n\nb\n", "a\nb\n\n\n", 4),
+            ("jVjyp", "ab\n\ncd\n", "ab\n\n\ncd\ncd\n", 4),
+            ("j2ddu", "ab\n\ncd\n", "ab\n\ncd\n", 3),
+            ("Gdd", "a\nb\n", "a\n", 0),
+            ("Gdd", "a\nb", "a", 0),
+            ("Gdd", "  a\nb\n", "  a\n", 2),
+            ("jd9d", "a\nb\nc\n", "a\n", 0),
+            ("9dd", "a\nb\n", "", 0),
+            ("9dd", "a\nb", "", 0),
+            ("G2dd", "a\nb\n", "a\nb\n", 2),
+            ("dj", "a\n", "a\n", 0),
+            ("Gdd", "a\n\nb", "a\n", 2),
+            ("dd", "", "", 0),
+            ("ddp", "a\n", "\na\n", 1),
+            ("ddp", "a\nb", "b\na", 2),
+            ("GddP", "a\nb", "b\na", 0),
+            ("jdd", "a\r\nb\r\n", "a\r\n", 0),
+            ("jdd", "a\r\nb", "a", 0),
+            ("ddp", "a\r\nb\r\n", "b\r\na\r\n", 3),
+            ("yyp", "a\r\nb", "a\r\na\r\nb", 3),
+            ("j2yyp", "ab\r\n\r\ncd\r\n", "ab\r\n\r\n\r\ncd\r\ncd\r\n", 6),
+            ("lyyp", "é\nñ", "é\né\nñ", 3),
+            ("dw", "\nab\n", "ab\n", 0),
+            ("d}", "a\nb\n\nc\n", "\nc\n", 0),
+            ("ld}", "ab\nc\n\nd\n", "a\n\nd\n", 0),
+            ("jdb", "ab\ncd\n", "cd\n", 0),
+            ("dc", "a\nb\n", "a\nb\n", 0),
+            ("yd", "a\nb\n", "a\nb\n", 0),
+            ("cfzQ<esc>", "ab\nc\n", "ab\nc\n", 0),
+        ])
+        .await;
+    }
+
+    /// Visual includes the characters under both ends, measures motions from the true caret, and moves the grown side when the caret crosses the anchor.
+    #[tokio::test]
+    async fn vim_visual_covers_both_ends() {
+        check_nvim_rows(&[
+            ("wved", "abc def\n", "abc \n", 3),
+            ("ved", "abc def ghi\n", " def ghi\n", 0),
+            ("vwd", "abc def ghi\n", "ef ghi\n", 0),
+            ("vwwd", "abc def ghi\n", "hi\n", 0),
+            ("wevbd", "abc def ghi\n", "abc  ghi\n", 4),
+            ("wevhd", "abc def ghi\n", "abc d ghi\n", 5),
+            ("wevhhd", "abc def ghi\n", "abc  ghi\n", 4),
+            ("wvbd", "abc def ghi\n", "ef ghi\n", 0),
+            ("wvbwd", "abc def ghi\n", "abc ef ghi\n", 4),
+            ("wvhlld", "abc def ghi\n", "abc f ghi\n", 4),
+            ("wvbbd", "abc def ghi\n", "ef ghi\n", 0),
+            ("vipJ", "a\nb\n\nc\n", "a b\n\nc\n", 1),
+            ("vipd", "a\nb\n\nc\n", "\nc\n", 0),
+            ("vipcQ<esc>", "a\nb\n\nc\n", "Q\n\nc\n", 0),
+            ("vjJ", "a\nb\nc\n", "a b\nc\n", 1),
+            ("vkJ", "a\nb\nc\n", "a b\nc\n", 1),
+            ("llvjd", "abc\nx\ndef\n", "abdef\n", 2),
+            ("v$d", "ab\ncd\n", "cd\n", 0),
+            ("lvjd", "ab\ncd\nef\n", "a\nef\n", 0),
+            ("jv$d", "ab\ncd\n", "ab\n\n", 3),
+            ("jv$d", "ab\ncd", "ab\n", 3),
+            ("jvd", "a\n\nb\n", "a\nb\n", 2),
+            ("ve<esc>x", "abc def\n", "ab def\n", 2),
+            ("wvb<esc>x", "abc def\n", "bc def\n", 0),
+            ("vfcd", "abcd c\n", "d c\n", 0),
+            ("vtcd", "abcd c\n", "cd c\n", 0),
+            ("$vFbd", "abcd c\n", "a\n", 0),
+            ("wvecQ<esc>", "abc def\n", "abc Q\n", 4),
+            ("vldj.", "abc\ndef\n", "c\nf\n", 2),
+            ("vjVd", "a\nb\nc\n", "c\n", 0),
+            ("viwd", "ab cd\n", " cd\n", 0),
+            ("lvhd", "ñéa\n", "a\n", 0),
+            ("vld", "e\u{301}e\u{301}x\n", "x\n", 0),
+            ("$vhd", "ae\u{301}b\n", "a\n", 0),
+            ("v$d", "ab\r\ncd\r\n", "cd\r\n", 0),
+            ("vd", "", "", 0),
+        ])
+        .await;
+    }
+
+    /// The same commands under several carets: every caret's edit lands, one
+    /// undo takes them all back, and carets that share a line or a word are one
+    /// application.
+    #[tokio::test]
+    async fn vim_line_and_character_edits_hold_for_every_caret() {
+        type Row<'a> = (&'a str, &'a str, &'a [usize], &'a str, &'a [usize]);
+        let rows: &[Row] = &[
+            ("ccQ<esc>", "a\nb\nc\n", &[0, 4], "Q\nb\nQ\n", &[0, 4]),
+            ("ccQ<esc>", "a\nb\nc", &[2, 4], "a\nQ\nQ", &[2, 4]),
+            ("ccQ<esc>", "ab\nc", &[0, 1], "Q\nc", &[0]),
+            ("dd", "a\nb\nc", &[2, 4], "a", &[0]),
+            ("dd", "a\nb\nc\n", &[0, 4], "b\n", &[0]),
+            ("dd", "a\n\nb\n\n", &[2, 5], "a\nb\n", &[2]),
+            ("2dd", "a\nb\nc\nd\n", &[0, 2], "d\n", &[0]),
+            ("x", "ab\ncd\n", &[1, 4], "a\nc\n", &[0, 2]),
+            ("5x", "abcd\nef\n", &[1, 2], "a\nef\n", &[0]),
+            ("dw", "ab cd\nef gh\n", &[3, 9], "ab \nef \n", &[2, 6]),
+            ("$", "abc\nd\n\n", &[0, 4, 6], "abc\nd\n\n", &[2, 4, 6]),
+            ("l", "ab\ncd\n", &[0, 3], "ab\ncd\n", &[1, 4]),
+            ("yyp", "a\nb\n", &[0, 2], "a\na\nb\nb\n", &[2, 6]),
+            ("yiwP", "ab cd\n", &[0, 1], "abab cd\n", &[1]),
+            ("ved", "ab cd\nef gh\n", &[0, 6], " cd\n gh\n", &[0, 4]),
+            ("evbd", "ab cd\nef gh\n", &[0, 6], " cd\n gh\n", &[0, 4]),
+            ("vj<esc>", "ab\ncd\nef\n", &[0, 3], "ab\ncd\nef\n", &[3, 6]),
+        ];
+        let mut wrong = Vec::new();
+        for (sequence, text, carets, want, rest) in rows {
+            let (rt, mut d, mut r, v) = setup();
+            seed_carets(&rt, &mut r, &mut d, v, text, carets);
+            feed_sequence(&rt, &mut r, &mut d, v, sequence);
+            let got = (view_text(&rt, v), caret_offsets(&rt, v));
+            if got != ((*want).to_string(), rest.to_vec()) {
+                wrong.push(format!(
+                    "{sequence:?} on {text:?} at {carets:?}: {got:?}, not {:?}",
+                    (want, rest)
+                ));
+            }
+            if want != text {
+                key(&mut r, &rt, &mut d, v, "u");
+                let back = view_text(&rt, v);
+                if back != *text {
+                    wrong.push(format!(
+                        "{sequence:?} on {text:?} at {carets:?}: one undo leaves {back:?}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A cut that takes nothing leaves the registers alone, a linewise one
+    /// holds an empty first line, and a register's line breaks are `\n`
+    /// whatever the buffer's are.
+    #[tokio::test]
+    async fn vim_registers_hold_what_was_taken() {
+        for (sequence, text, want) in [
+            ("yljx", "ab\n\ncd\n", "a"),
+            ("yljD", "ab\n\ncd\n", "a"),
+            ("j2dd", "ab\n\ncd\n", "\ncd"),
+            ("Gdd", "ab\n\ncd", "cd"),
+            ("j9dd", "a\nb\nc\n", "b\nc"),
+            ("jcc<esc>", "a\nb\nc\n", "b"),
+            ("vipcQ<esc>", "a\nb\n\nc\n", "a\nb"),
+            ("2dd", "a\r\nb\r\n", "a\nb"),
+            ("v$y", "ab\ncd\n", "ab\n"),
+            ("Gv$y", "ab\ncd\n", "cd"),
+        ] {
+            let (rt, mut d, mut r, v) = setup();
+            seed_carets(&rt, &mut r, &mut d, v, text, &[0]);
+            feed_sequence(&rt, &mut r, &mut d, v, sequence);
+            let got: String = rt.eval(r#"return iota.register.get('"')[1]"#).unwrap();
+            assert_eq!(got, want, "{sequence:?} on {text:?}");
+        }
+    }
+
+    /// Typing past a final newline leaves the caret on the empty line below
+    /// it, where the next command picks up; motions do not go there.
+    #[tokio::test]
+    async fn vim_caret_stays_where_a_typed_newline_left_it() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        feed_sequence(&rt, &mut r, &mut d, v, "iab<cr><esc>");
+        assert_eq!(caret_offset(&rt, v), 3);
+        feed_sequence(&rt, &mut r, &mut d, v, "jicd<esc>");
+        assert_eq!(view_text(&rt, v), "ab\ncd");
+    }
+
+    /// The caret rule is the vim normal state's `settle` hook: the modeless
+    /// packages keep a caret at the end of the line, and a selection another
+    /// command makes in normal state is not touched.
+    #[tokio::test]
+    async fn the_caret_rule_belongs_to_vims_normal_state() {
+        for (rt, mut d, mut r, v) in [setup_emacs(), setup_cua()] {
+            r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abc\nd")
+                .unwrap();
+            for k in ["<up>", "<end>"] {
+                key(&mut r, &rt, &mut d, v, k);
+            }
+            assert_eq!(caret_offset(&rt, v), 3);
+        }
+        let (rt, mut d, mut r, v) = setup();
+        seed_carets(&rt, &mut r, &mut d, v, "abc\nd\n", &[0]);
+        rt.exec("iota.command.define('pick', function(ctx) ctx.view:set_selections({ { anchor = 0, head = 3 } }) end)")
+            .unwrap();
+        cmd(&mut r, &rt, &mut d, v, "pick", &[]);
+        assert_eq!(caret_offset(&rt, v), 3);
+    }
+
+    /// A state's `settle` runs after every command that leaves the view in it,
+    /// after the entry hook, and not in another state.
+    #[tokio::test]
+    async fn settle_runs_after_each_command_in_its_state() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        rt.exec(
+            "LOG = {}\n\
+             iota.state.define('probe', {\n\
+               on_enter = function() LOG[#LOG + 1] = 'enter' end,\n\
+               settle = function(ctx) LOG[#LOG + 1] = 'settle ' .. ctx.view:state() end,\n\
+               keymaps = { a = { run = function() LOG[#LOG + 1] = 'a' end },\n\
+                           q = { run = function(ctx) ctx.view:set_state('insert') end } },\n\
+             })\n\
+             iota.command.define('go-probe', function(ctx) ctx.view:set_state('probe') end)",
+        )
+        .unwrap();
+        cmd(&mut r, &rt, &mut d, v, "go-probe", &[]);
+        for k in ["a", "q", "x"] {
+            key(&mut r, &rt, &mut d, v, k);
+        }
+        let log: Vec<String> = rt.eval("return LOG").unwrap();
+        assert_eq!(log, ["enter", "settle probe", "a", "settle probe"]);
+    }
+
+    /// `:s` matches line by line as vim does: `^` and `$` are line boundaries,
+    /// the empty line after a final newline is not one of the lines, only a
+    /// spelled `\n` takes a newline, and what `n` counts and `c` offers is what
+    /// the plain form replaces.
+    #[tokio::test]
+    async fn ex_substitute_matches_line_by_line_in_all_three_forms() {
+        let rows = [
+            ("%s/$/!/", "a\nb\n", "a!\nb!\n"),
+            ("%s/^/> /", "a\nb\nc\n", "> a\n> b\n> c\n"),
+            ("%s/\\s+$//", "a  \nb  \nc\n", "a\nb\nc\n"),
+            ("s/\\s+$//", "a  \nb\n", "a\nb\n"),
+            ("%s/\\s+$//", "a \n\n\nb \n", "a\n\n\nb\n"),
+            ("%s/\\s*$/;/", "a \nb\n", "a;\nb;\n"),
+            ("%s/^$/-/", "a\n\nb\n", "a\n-\nb\n"),
+            ("%s/$/!/", "a\nb", "a!\nb!"),
+            ("%s/$/!/g", "a\nb\n", "a!\nb!\n"),
+            ("%s/^/> /g", "a\n\nb", "> a\n> \n> b"),
+            ("2,3s/^/> /", "a\nb\nc\nd\n", "a\n> b\n> c\nd\n"),
+            ("2,$s/;$//", "a;\nb;\nc;\n", "a;\nb\nc\n"),
+            ("s/^/x/", "\n", "x\n"),
+            ("s/^/x/", "ab\nc\n", "xab\nc\n"),
+            ("%s/^\\s+//", "  a\n\tb\n", "a\nb\n"),
+            ("%s/\\n/,/", "a\nb\nc\n", "a,b,c,\n"),
+            ("s/\\n//", "a\nb\nc\n", "ab\nc\n"),
+            ("%s/a\\nb/x/", "a\nb\na\nb\n", "x\nx\n"),
+            ("%s/b\\s*\\n/-/", "b  \n\nc\n", "-\nc\n"),
+            ("%s/b[^x]*\\n/-/", "bc\nd\nx\n", "-d\nx\n"),
+            ("s/,/, ", "a,b\n", "a, b\n"),
+            ("s/,/\\t/", "a,b\n", "a\tb\n"),
+            ("s/,/\\r/", "a,b\n", "a\nb\n"),
+            ("s/a/$1$$/", "a\n", "$1$$\n"),
+            ("s /a/x/", "a\n", "x\n"),
+            ("%s/a/x/", "a a\na a\n", "x a\nx a\n"),
+            ("%s/a/x/g", "a a\na a\n", "x x\nx x\n"),
+            ("%s/$/!/", "a\r\nb\r\n", "a!\r\nb!\r\n"),
+            ("%s/;$//", "a;\r\nb;\r\n", "a\r\nb\r\n"),
+            ("%s/\\s+$//", "a \r\nb\t\r\n", "a\r\nb\r\n"),
+            ("s/,/\\r/", "a,b\r\n", "a\r\nb\r\n"),
+            ("%s/a\\nb/x/", "a\r\nb\r\nc\r\n", "x\r\nc\r\n"),
+            ("%s/$/ñ/", "aé\n日\n", "aéñ\n日ñ\n"),
+            ("%s/.$/x/", "aé\n日\n", "ax\nx\n"),
+        ];
+        let count = |rt: &LuaRuntime, suffix: &str| -> usize {
+            messages(rt)
+                .iter()
+                .filter(|m| m.contains(suffix))
+                .filter_map(|m| m.split(' ').next()?.parse().ok())
+                .next_back()
+                .unwrap_or(0)
+        };
+        let mut wrong = Vec::new();
+        for (line, text, want) in rows {
+            let open = |line: &str| {
+                let (rt, mut d, mut r, v) = setup();
+                seed_carets(&rt, &mut r, &mut d, v, text, &[0]);
+                let _ = ui_effects(&rt);
+                ex(&mut r, &rt, &mut d, v, line);
+                (rt, d, r, v)
+            };
+            let (rt, _, _, v) = open(line);
+            let replaced = count(&rt, "substitution");
+            if view_text(&rt, v) != want {
+                wrong.push(format!(
+                    ":{line} on {text:?}: {:?}, not {want:?}",
+                    view_text(&rt, v)
+                ));
+            }
+            // An unclosed body takes its flags after a closing delimiter.
+            let closed = if line.matches('/').count() == 2 {
+                format!("{line}/")
+            } else {
+                line.to_string()
+            };
+            let (rt, _, _, v) = open(&format!("{closed}n"));
+            let counted = count(&rt, "match");
+            if counted != replaced || view_text(&rt, v) != text {
+                wrong.push(format!(
+                    ":{line} on {text:?}: replaced {replaced}, `n` counts {counted}"
+                ));
+            }
+            for answer in ["!", "y"] {
+                let (rt, mut d, mut r, v) = open(&format!("{closed}c"));
+                let mut asked = 0;
+                while state_of(&rt, v) == "replace-pending" {
+                    key(&mut r, &rt, &mut d, v, answer);
+                    asked += 1;
+                }
+                if view_text(&rt, v) != want || (answer == "y" && asked != replaced) {
+                    wrong.push(format!(
+                        ":{line} on {text:?}: `c` and {asked} × {answer:?} leave {:?}",
+                        view_text(&rt, v)
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// `:s…/c` keeps to its range at both ends, and to one match a line without
+    /// `g`, whichever way each question is answered.
+    #[tokio::test]
+    async fn ex_substitute_confirm_stays_in_its_range() {
+        for (line, answers, want) in [
+            ("2,3s/a/x/c", "yy", "a a\nx a\nx a\na a\n"),
+            ("2,3s/a/x/gc", "yyyy", "a a\nx x\nx x\na a\n"),
+            ("2,3s/a/x/c", "ny", "a a\na a\nx a\na a\n"),
+            ("2,3s/a/aaa/gc", "ynyn", "a a\naaa a\naaa a\na a\n"),
+            ("2,3s/a/x/c", "yq", "a a\nx a\na a\na a\n"),
+        ] {
+            let (rt, mut d, mut r, v) = setup();
+            seed_carets(&rt, &mut r, &mut d, v, "a a\na a\na a\na a\n", &[0]);
+            ex(&mut r, &rt, &mut d, v, line);
+            for answer in answers.chars() {
+                assert_eq!(state_of(&rt, v), "replace-pending", "{line} {answers}");
+                key(&mut r, &rt, &mut d, v, &answer.to_string());
+            }
+            assert_eq!(state_of(&rt, v), "normal", "{line} {answers}");
+            assert_eq!(view_text(&rt, v), want, "{line} {answers}");
+        }
+    }
+
     // ── Slice KS-6: the emacs package (docs/keybinding_packages.org §5) ──
 
     /// The primary caret's byte offset.
@@ -10882,8 +11463,8 @@ pub(crate) mod tests {
         key(&mut r, &rt, &mut d, v, "}");
         assert_eq!(
             caret_offset(&rt, v),
-            5,
-            "the end of `b`, the last paragraph"
+            4,
+            "the last character of `b`, the last paragraph"
         );
         key(&mut r, &rt, &mut d, v, "{");
         assert_eq!(caret_offset(&rt, v), 3, "the blank line right before `b`");
@@ -11436,7 +12017,7 @@ pub(crate) mod tests {
         key(&mut r, &rt, &mut d, v, "w");
         key(&mut r, &rt, &mut d, v, "D");
         assert_eq!(view_text(&rt, v), "hello \nnext");
-        assert_eq!(caret_offset(&rt, v), 6);
+        assert_eq!(caret_offset(&rt, v), 5, "on the last character left");
         let reg = rt
             .eval::<String>(r#"local s = iota.register.get('"'); return s[1]"#)
             .unwrap();
@@ -11457,7 +12038,7 @@ pub(crate) mod tests {
         assert_eq!(view_text(&rt, v), "a\ncd");
         key(&mut r, &rt, &mut d, v, "j");
         key(&mut r, &rt, &mut d, v, ".");
-        assert_eq!(view_text(&rt, v), "a\nc");
+        assert_eq!(view_text(&rt, v), "a\n");
     }
 
     /// `C` deletes to the end of the line and enters insert; `.` replays the
@@ -11805,8 +12386,8 @@ pub(crate) mod tests {
         }
         assert_eq!(
             view_text(&rt, v),
-            "ab\n",
-            "clipped to the line's two characters"
+            "ab\nd",
+            "clipped to the one character before the caret"
         );
         assert_eq!(caret_offset(&rt, v), 3);
     }
@@ -11829,8 +12410,8 @@ pub(crate) mod tests {
         }
         assert_eq!(
             caret_offset(&rt, v),
-            2,
-            "wrapped onto the previous line's end"
+            1,
+            "wrapped onto the previous line's last character"
         );
         key(&mut r, &rt, &mut d, v, "<cr>");
         assert_eq!(view_text(&rt, v), "ab\n  cd", "`<cr>` inserts nothing");
@@ -11847,7 +12428,7 @@ pub(crate) mod tests {
         }
         assert_eq!(
             view_text(&rt, v),
-            "ab\n  ",
+            "ab\n c",
             "insert mode still deletes backward"
         );
     }

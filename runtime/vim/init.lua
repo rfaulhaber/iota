@@ -11,16 +11,60 @@
 
 -- ── Motions: function(buf, head, count) -> to_offset, inclusive[, "linewise"] ─
 
+-- The start and end of the line holding `pos` — the end being where its
+-- newline is, one past its last character — and the line's index.
+local function line_bounds(buf, pos)
+  local line = buf:byte_to_line(pos)
+  local start = buf:line_to_byte(line)
+  return start, start + buf:line_content_len(line), line
+end
+
+-- `h` and `l` stay on their line. `l` stops on the line's end rather than
+-- its last character, so `dl` there deletes that character and visual can
+-- take the newline; the normal state brings its own caret back (`settle`).
 iota.motion.define("l", function(buf, head, count)
-  local pos = head
-  for _ = 1, count do pos = buf:next_boundary(pos) or pos end
+  local pos, _, stop = head, line_bounds(buf, head)
+  for _ = 1, count do
+    if pos >= stop then break end
+    pos = buf:next_boundary(pos) or stop
+  end
   return pos, false
 end, { desc = "Right one character" })
 iota.motion.define("h", function(buf, head, count)
-  local pos = head
-  for _ = 1, count do pos = buf:prev_boundary(pos) or pos end
+  local pos, start = head, (line_bounds(buf, head))
+  for _ = 1, count do
+    if pos <= start then break end
+    pos = buf:prev_boundary(pos) or start
+  end
   return pos, false
 end, { desc = "Left one character" })
+
+-- `<space>` and `<bs>`/`C-h`: `l` and `h` that go on to the next line (vim's
+-- default `whichwrap`). To an operator and in visual the newline is a
+-- character of its own to stop on and take; a normal caret passes over it.
+local function wrap_motion(dir, over_newline)
+  return function(buf, head, count)
+    local pos = head
+    for _ = 1, count do
+      local nxt = dir > 0 and buf:next_boundary(pos) or dir < 0 and buf:prev_boundary(pos)
+      if not nxt then break end
+      pos = nxt
+      if over_newline then
+        local start, stop = line_bounds(buf, pos)
+        if pos == stop and stop > start then
+          pos = dir > 0 and buf:next_boundary(pos) or dir < 0 and buf:prev_boundary(pos) or pos
+        end
+      end
+    end
+    -- The empty line a final newline leaves is not a line to wrap onto.
+    if dir > 0 and buf:byte_to_line(pos) > iota.vim.last_line(buf) then
+      local _, stop = line_bounds(buf, buf:line_to_byte(iota.vim.last_line(buf)))
+      pos = math.max(head, stop)
+    end
+    return pos, false
+  end
+end
+
 iota.motion.define("0", function(buf, head, _count)
   return buf:line_to_byte(buf:byte_to_line(head)), false
 end, { desc = "To the start of the line" })
@@ -43,9 +87,36 @@ local function word_motion(scan, mode, inclusive, opts)
   return function(buf, head, count)
     local pos = head
     for _ = 1, count do pos = scan(buf, pos, mode, opts) end
+    -- With no further word the scan runs to the end of the buffer, past a
+    -- final newline; vim's caret stays on the last line — an inclusive
+    -- motion's on its last character, which is what it includes.
+    local start, stop = line_bounds(buf, buf:line_to_byte(iota.vim.last_line(buf)))
+    if inclusive and stop > start then stop = buf:prev_boundary(stop) or start end
+    if head <= stop then pos = math.min(pos, stop) end
     return pos, inclusive
   end
 end
+
+-- `w`/`W` after an operator: the last word counted ends the region at the end
+-- of its own line, so `dw` on a line's last word leaves the newline and the
+-- next line's indentation alone. From an empty line it reaches the next.
+local function operator_word(mode)
+  local step = word_motion(iota.text.next_word_start, mode, false, WORD_OPTS)
+  return function(buf, head, count)
+    local pos = count > 1 and step(buf, head, count - 1) or head
+    local start, stop, line = line_bounds(buf, pos)
+    if start == stop and line < iota.vim.last_line(buf) then return buf:line_to_byte(line + 1), false end
+    local first = pos < stop and iota.text.class(buf:char_at(pos), mode)
+    while pos < stop and first ~= "space" and iota.text.class(buf:char_at(pos), mode) == first do
+      pos = buf:next_boundary(pos) or stop
+    end
+    while pos < stop and iota.text.class(buf:char_at(pos), mode) == "space" do
+      pos = buf:next_boundary(pos) or stop
+    end
+    return pos, false
+  end
+end
+local OPERATOR_WORDS = { w = operator_word("word"), W = operator_word("WORD") }
 iota.motion.define("w", word_motion(iota.text.next_word_start, "word", false, WORD_OPTS),
   { desc = "To the next word start" })
 iota.motion.define("b", word_motion(iota.text.prev_word_start, "word", false, WORD_OPTS),
@@ -223,17 +294,30 @@ end, { desc = "To the bracket matching the first one on the line (inclusive)" })
 -- `iw`/`iW`: the run under the caret (K-8's word/WORD classes). `aw`/`aW`
 -- add the trailing blanks on the line — never the newline, so `daw` on a
 -- line's last word does not join the next line — or, with none, the leading
--- blanks; on whitespace the object is that run plus the word after it (vim).
+-- blanks, unless they are the line's indentation. A run stops at the ends of the caret's line: a newline is whitespace
+-- to the scanner, and an empty line has no inner word. On whitespace, `aw` is
+-- that run plus the word after it, which vim looks for on the lines below too,
+-- as far as an empty one; with no word to reach there is no object.
 local function blank(c) return c == " " or c == "\t" end
-local function around_word(buf, head, mode)
+local function inner_word(buf, head, mode)
   local from, to = iota.text.word_at(buf, head, mode)
+  local start, stop = line_bounds(buf, head)
+  from = math.max(from, start)
+  return from, math.max(from, math.min(to, stop))
+end
+local function around_word(buf, head, mode)
+  local from, to = inner_word(buf, head, mode)
   local len = buf:len_bytes()
-  if from < to and iota.text.class(buf:char_at(from), mode) == "space" then
-    if to < len and not iota.text.is_space(buf:char_at(to)) then
-      local _, word_to = iota.text.word_at(buf, to, mode)
-      return { from = from, to = word_to }
+  if from == to or iota.text.class(buf:char_at(from), mode) == "space" then
+    local own_line = buf:byte_to_line(head)
+    while to < len and iota.text.is_space(buf:char_at(to)) do
+      local start, stop, line = line_bounds(buf, to)
+      if line > own_line and start == stop then return { from = from, to = to } end
+      to = buf:next_boundary(to) or len
     end
-    return { from = from, to = to }
+    if to >= len then return { from = head, to = head } end
+    local _, word_to = iota.text.word_at(buf, to, mode)
+    return { from = from, to = word_to }
   end
   local added = false
   while to < len and blank(buf:char_at(to)) do
@@ -241,21 +325,22 @@ local function around_word(buf, head, mode)
     added = true
   end
   if added then return { from = from, to = to } end
-  while from > 0 do
-    local pb = buf:prev_boundary(from) or 0
+  local start, lead = (line_bounds(buf, from)), from
+  while lead > start do
+    local pb = buf:prev_boundary(lead) or start
     if not blank(buf:char_at(pb)) then break end
-    from = pb
+    lead = pb
   end
-  return { from = from, to = to }
+  return { from = lead > start and lead or from, to = to }
 end
 iota.textobject.define("iw", function(buf, head)
-  local from, to = iota.text.word_at(buf, head, "word")
+  local from, to = inner_word(buf, head, "word")
   return { from = from, to = to }
 end, { desc = "Inner word" })
 iota.textobject.define("aw", function(buf, head) return around_word(buf, head, "word") end,
   { desc = "A word, with its trailing blanks" })
 iota.textobject.define("iW", function(buf, head)
-  local from, to = iota.text.word_at(buf, head, "WORD")
+  local from, to = inner_word(buf, head, "WORD")
   return { from = from, to = to }
 end, { desc = "Inner WORD" })
 iota.textobject.define("aW", function(buf, head) return around_word(buf, head, "WORD") end,
@@ -272,19 +357,6 @@ local function fn_object(inner)
 end
 iota.textobject.define("af", fn_object(false), { desc = "A function (the whole definition)" })
 iota.textobject.define("if", fn_object(true), { desc = "Inner function (its body)" })
-
--- Whole-line span `[from_line, to_line]` as a linewise region; mirrors
--- `iota.op.region_linewise`'s last-line rule (eat the preceding newline
--- instead of a following one that does not exist).
-local function line_span(buf, from_line, to_line)
-  local from = buf:line_to_byte(from_line)
-  local after = to_line + 1
-  if after < buf:len_lines() then
-    return { from = from, to = buf:line_to_byte(after), linewise = true }
-  end
-  if from > 0 then from = from - 1 end
-  return { from = from, to = buf:len_bytes(), linewise = true }
-end
 
 local function line_empty(buf, line) return buf:line_content_len(line) == 0 end
 
@@ -305,7 +377,7 @@ end
 iota.textobject.define("ip", function(buf, head)
   local line = math.min(buf:byte_to_line(head), iota.vim.last_line(buf))
   local from, to = paragraph_run(buf, line, line_empty(buf, line))
-  return line_span(buf, from, to)
+  return iota.op.region_lines(buf, from, to)
 end, { desc = "Inner paragraph" })
 iota.textobject.define("ap", function(buf, head)
   local last = iota.vim.last_line(buf)
@@ -324,7 +396,7 @@ iota.textobject.define("ap", function(buf, head)
     local from2 = (paragraph_run(buf, from - 1, true))
     from = from2
   end
-  return line_span(buf, from, to)
+  return iota.op.region_lines(buf, from, to)
 end, { desc = "A paragraph, with the blank lines after it" })
 
 -- ── Bracket and quote text objects ──────────────────────────────────────────
@@ -535,25 +607,107 @@ end
 
 -- Gather each cursor's region text and route it into registers. `is_cut`
 -- distinguishes delete/change (fills the numbered ring / small-delete) from
--- yank (fills `"0`); a linewise grab is normalized to bare line content so
--- paste can re-add newlines.
+-- yank (fills `"0`). A linewise grab is held as bare line content, and every
+-- line break as "\n" whatever the buffer uses, so paste can write them in the
+-- target's own way. A cut that takes nothing is no cut, and leaves the
+-- registers as they were.
 local function collect_register(ctx, regions, is_cut)
+  local buf = ctx.buffer
   local linewise = regions[1] and regions[1].linewise or false
   local blockwise = regions[1] and regions[1].blockwise or nil
-  local slots, multiline = {}, blockwise ~= nil
-  for i, r in ipairs(regions) do
-    local s = ctx.buffer:slice(r.from, r.to)
-    if linewise then s = (s:gsub("^\n", "")):gsub("\n$", "") end
-    if s:find("\n") then multiline = true end
-    slots[i] = s
+  local slots, multiline, taken, seen = {}, blockwise ~= nil, false, {}
+  for _, r in ipairs(regions) do
+    local from, to = r.from, r.to
+    if r.linewise then
+      local from_line, to_line = iota.op.lines_of(buf, r)
+      if from_line then
+        from = buf:line_to_byte(from_line)
+        to = buf:line_to_byte(to_line) + buf:line_content_len(to_line)
+      end
+    end
+    -- Cursors sharing one region took one thing, not one each.
+    local span = from .. ":" .. to
+    if blockwise or not seen[span] then
+      seen[span] = true
+      local s = buf:slice(from, to):gsub("\r\n", "\n")
+      if s:find("\n") then multiline = true end
+      if r.to > r.from then taken = true end
+      slots[#slots + 1] = s
+    end
   end
-  if is_cut then store_cut(ctx.register, slots, linewise, blockwise, multiline)
-  else store_yank(ctx.register, slots, linewise, blockwise) end
+  if is_cut then
+    if taken then store_cut(ctx.register, slots, linewise, blockwise, multiline) end
+  else
+    store_yank(ctx.register, slots, linewise, blockwise)
+  end
 end
 
-local function delete_edits(region)
-  if region.from >= region.to then return {} end
-  return { { op = "delete", start = region.from, ["end"] = region.to } }
+-- What `delete` removes. Taking the buffer's last line takes the newline
+-- before it; when other cursors take the lines above, that newline is the one
+-- before *theirs*.
+local function delete_edits(region, ctx, regions)
+  local buf = ctx.buffer
+  local from = region.from
+  if region.from_line and region.to == buf:len_bytes() then
+    local first = region.from_line
+    for i = #regions, 1, -1 do
+      local r = regions[i]
+      if r.from_line and r.from_line < first and r.to_line >= first - 1 then first = r.from_line end
+    end
+    from = iota.op.region_lines(buf, first, region.to_line).from
+    region.unterminated = from < buf:line_to_byte(first)
+  end
+  if from >= region.to then return {} end
+  return { { op = "delete", start = from, ["end"] = region.to } }
+end
+
+-- What `change` removes: of whole lines only their text, so one empty line is
+-- left to type on.
+local function change_edits(region, ctx, regions)
+  if not region.linewise then return delete_edits(region, ctx, regions) end
+  local buf = ctx.buffer
+  local from_line, to_line = iota.op.lines_of(buf, region)
+  if not from_line then return {} end
+  local from = buf:line_to_byte(from_line)
+  local to = buf:line_to_byte(to_line) + buf:line_content_len(to_line)
+  if from >= to then return {} end
+  return { { op = "delete", start = from, ["end"] = to } }
+end
+
+-- The region behind cursor `i` once the edit has landed. Carets that met are
+-- one cursor by then; those of one operator mostly share a shape, so the
+-- first region stands for a set that no longer lines up.
+local function region_after(ctx, regions, i)
+  return #ctx.view:cursors() == #regions and regions[i] or regions[1]
+end
+
+-- `dd` and every other linewise delete rests on the first non-blank of the
+-- line that took the deleted ones' place, or of the last line when they were
+-- at the end. When the deleted lines had no final newline, neither has the
+-- line left last, so an empty one there is a line and not the end of the text.
+local function rest_after_delete(ctx, regions)
+  local buf, targets = ctx.buffer, {}
+  for i, cur in ipairs(ctx.view:cursors()) do
+    targets[i] = cur.head
+    local region = region_after(ctx, regions, i)
+    if region.linewise then
+      local last = region.unterminated and buf:len_lines() - 1 or iota.vim.last_line(buf)
+      local line = math.min(buf:byte_to_line(cur.head), last)
+      targets[i] = iota.text.first_non_blank(buf, line)
+    end
+  end
+  return targets
+end
+
+-- A yank rests at the start of what it took. For whole lines reached by a
+-- motion that is the upper end of the motion, column and all (`yj` and `yy`
+-- do not move the caret), which the region carries as `caret`.
+local function rest_after_yank(ctx, regions)
+  local targets = {}
+  for i, cur in ipairs(ctx.view:cursors()) do
+    targets[i] = region_after(ctx, regions, i).caret or cur.head
+  end
+  return targets
 end
 
 -- ── Operators ───────────────────────────────────────────────────────────────
@@ -564,36 +718,20 @@ local function cut_collect(ctx, regions) collect_register(ctx, regions, true) en
 local function yank_collect(ctx, regions) collect_register(ctx, regions, false) end
 
 iota.operator.define("delete", { after = "normal", collect = cut_collect, apply = delete_edits,
-  desc = "Delete into the register" })
-iota.operator.define("change", { after = "insert", collect = cut_collect, apply = delete_edits,
+  rest = rest_after_delete, desc = "Delete into the register" })
+iota.operator.define("change", { after = "insert", collect = cut_collect, apply = change_edits,
   desc = "Delete into the register and enter insert" })
 iota.operator.define("yank",   { after = "normal", collect = yank_collect, apply = function() return {} end,
-  desc = "Copy into the register" })
+  rest = rest_after_yank, desc = "Copy into the register" })
 
 -- `>`/`<`/`=`/`g~`/`gu`/`gU` (docs/keybinding_packages.org §4): indent, reindent,
 -- and case operators. None touch a register — `iota.op.run` only calls
 -- `op.collect` when one is set, and these define none.
 
--- The line range `region`'s bytes touch, ignoring its own `linewise` flag: an
--- indent/reindent operator always works on whole lines however its region was
--- built (`>w`, `>>`, `>ip` all indent the same lines). An empty region (a
--- motion that held still, or an empty text object) touches nothing.
---
--- A linewise region covering the buffer's last line eats the *preceding*
--- newline instead of a following one that does not exist (`whole_lines`,
--- `line_span` above) — so `region.from` can land one byte into the line
--- before the true first line. Recognizable as not actually being that
--- line's start; charwise regions (`>w`, `gUiw`) never do this, so the check
--- is gated on `linewise`.
-local function covering_lines(buf, region)
-  if region.to <= region.from then return nil end
-  local to_line = buf:byte_to_line(buf:prev_boundary(region.to) or region.from)
-  local from_line = buf:byte_to_line(region.from)
-  if region.linewise and region.from ~= buf:line_to_byte(from_line) then
-    from_line = from_line + 1
-  end
-  return from_line, math.max(from_line, to_line)
-end
+-- These work on `iota.op.lines_of` a region: an indent/reindent operator takes
+-- whole lines however its region was built (`>w`, `>>`, `>ip` all indent the
+-- same lines), and an empty region (a motion that held still, or an empty text
+-- object) touches nothing.
 
 -- `>`/`<`: shift each covered line by one `iota.syntax.indent_unit(buf)` —
 -- inserted for `>`, or removed for `<` as up to that many leading blank bytes
@@ -602,7 +740,7 @@ end
 local function indent_apply(dir)
   return function(region, ctx)
     local buf = ctx.buffer
-    local from_line, to_line = covering_lines(buf, region)
+    local from_line, to_line = iota.op.lines_of(buf, region)
     if not from_line then return {} end
     local unit = iota.syntax.indent_unit(buf)
     local edits = {}
@@ -652,7 +790,7 @@ local function reindent_edits(buf, line)
 end
 local function reindent_apply(region, ctx)
   local buf = ctx.buffer
-  local from_line, to_line = covering_lines(buf, region)
+  local from_line, to_line = iota.op.lines_of(buf, region)
   if not from_line then return {} end
   local edits = {}
   for line = from_line, to_line do
@@ -692,7 +830,7 @@ local function rest_first_non_blank(ctx, regions)
   local buf = ctx.buffer
   local targets = {}
   for i, cur in ipairs(ctx.view:cursors()) do
-    local from_line = covering_lines(buf, regions[i])
+    local from_line = iota.op.lines_of(buf, regions[i])
     targets[i] = from_line and iota.text.first_non_blank(buf, from_line) or cur.head
   end
   return targets
@@ -702,7 +840,7 @@ local function rest_region_start(ctx, regions)
   local targets = {}
   for i, cur in ipairs(ctx.view:cursors()) do
     local region = regions[i]
-    local from_line = covering_lines(buf, region)
+    local from_line = iota.op.lines_of(buf, region)
     if not from_line then
       targets[i] = cur.head
     elseif region.linewise then
@@ -753,14 +891,15 @@ end
 -- clamps to the first/last line rather than erroring off either end.
 local function vertical_n(buf, head, lines, down)
   local line, col = buf:byte_to_line_col(head)
-  local last = iota.vim.last_line(buf)
+  -- A caret on the empty line after a final newline (typed there, not reached
+  -- by a motion) is already below the last line, and stays.
+  local last = math.max(line, iota.vim.last_line(buf))
   local target = down and math.min(line + lines, last) or math.max(line - lines, 0)
+  if target == line then return head end
   return row_pos(buf, target, col)
 end
 
--- `j`/`k` as operator motions (`dj`, `dk`, `yj`): linewise over `vertical_n`.
--- The normal-state `j`/`k` bindings keep using `ctx.view:move` unchanged —
--- these exist only for operator-pending and visual (charwise extend).
+-- `j`/`k`: linewise as operator motions (`dj`, `dk`, `yj`), over `vertical_n`.
 iota.motion.define("j", function(buf, head, count)
   return vertical_n(buf, head, count, true), false, "linewise"
 end, { desc = "Down a line (linewise)" })
@@ -771,10 +910,12 @@ end, { desc = "Up a line (linewise)" })
 -- `<cr>` is vim's other spelling of `+`.
 iota.motion.define("+", function(buf, head, count)
   local pos = vertical_n(buf, head, count, true)
+  if pos == head then return head, false, "linewise" end
   return iota.text.first_non_blank(buf, buf:byte_to_line(pos)), false, "linewise"
 end, { desc = "Down a line, onto its first non-blank (linewise)" })
 iota.motion.define("-", function(buf, head, count)
   local pos = vertical_n(buf, head, count, false)
+  if pos == head then return head, false, "linewise" end
   return iota.text.first_non_blank(buf, buf:byte_to_line(pos)), false, "linewise"
 end, { desc = "Up a line, onto its first non-blank (linewise)" })
 
@@ -823,6 +964,25 @@ local function half_page(ctx, down)
   return function(buf, head, _count) return vertical_n(buf, head, lines, down), false end
 end
 
+-- The line break `line` ends in, or the one before it when it is the last:
+-- what text added there should break its lines with.
+function iota.vim.line_ending(buf, line)
+  for l = line, math.max(line - 1, 0), -1 do
+    if l + 1 < buf:len_lines() then
+      return buf:slice(buf:line_to_byte(l) + buf:line_content_len(l), buf:line_to_byte(l + 1))
+    end
+  end
+  return "\n"
+end
+
+-- Where `p` (`after`) or `P` puts characters: past the one under the caret,
+-- but never past the newline — on an empty line, at the caret.
+local function paste_point(buf, head, after)
+  local _, stop = line_bounds(buf, head)
+  if after and head < stop then return buf:next_boundary(head) or stop end
+  return head
+end
+
 -- Paste a block-shaped register (keymap §9.3): slot j lands at (caret line +
 -- j, the caret's byte column clamped to that row) — each caret spawns the
 -- whole rectangle. Rows past end-of-buffer are appended as one newline-joined
@@ -832,7 +992,7 @@ local function block_paste(ctx, slots, after)
   local buf = ctx.buffer
   local edits, carets = {}, {}
   for i, cur in ipairs(ctx.view:cursors()) do
-    local at = after and (buf:next_boundary(cur.head) or cur.head) or cur.head
+    local at = paste_point(buf, cur.head, after)
     local line, col = buf:byte_to_line_col(at)
     carets[i] = at
     local overflow = {}
@@ -866,9 +1026,9 @@ end
 -- lines below (`p`) or above (`P`); char-wise inserts after (`p`) or at (`P`)
 -- the caret. A block-shaped register rebuilds its rectangle instead. Vim
 -- rests the caret on the first non-blank of the first pasted line (linewise)
--- or the pasted text's last character (charwise) — `carets` above are
--- pre-edit insert points, so the true target is set in a second, edit-less
--- `apply_operator` once the insert has landed.
+-- or the pasted text's last character (charwise; its first when the text
+-- spans lines) — `carets` are pre-edit insert points, so the true target is
+-- set in a second, edit-less `apply_operator` once the insert has landed.
 function iota.op.paste(ctx, after)
   local name = ctx.register or '"'
   local slots, linewise, blockwise
@@ -900,41 +1060,41 @@ function iota.op.paste(ctx, after)
   local cursors = ctx.view:cursors()
   -- Per cursor: the bytes its insert adds, and where within them the caret
   -- rests (vim: a linewise paste on the first pasted line's first non-blank,
-  -- a charwise one on the pasted text's last character).
+  -- a charwise one on the pasted text's last character, or its first when it
+  -- spans lines).
   local edits, carets, lengths, rests = {}, {}, {}, {}
   for i, cur in ipairs(cursors) do
     local text = slots[i]
     if text == nil or #slots ~= #cursors then
       text = table.concat(slots, linewise and "\n" or "")
     end
+    local buf = ctx.buffer
+    local line = buf:byte_to_line(cur.head)
+    local eol = iota.vim.line_ending(buf, line)
+    local multiline = text:find("\n", 1, true) ~= nil
+    text = text:gsub("\r?\n", eol)
     if linewise then
-      local line = ctx.buffer:byte_to_line(cur.head)
-      local at
+      local at, insert, lead
       if not after then
-        at = ctx.buffer:line_to_byte(line)
-        edits[#edits + 1] = { op = "insert", at = at, text = text .. "\n" }
-        rests[i] = leading_blank_bytes(text)
-      elseif line + 1 < ctx.buffer:len_lines() then
-        at = ctx.buffer:line_to_byte(line + 1)
-        edits[#edits + 1] = { op = "insert", at = at, text = text .. "\n" }
-        rests[i] = leading_blank_bytes(text)
+        at, insert, lead = buf:line_to_byte(line), text .. eol, 0
+      elseif line + 1 < buf:len_lines() then
+        at, insert, lead = buf:line_to_byte(line + 1), text .. eol, 0
       else
         -- Last line: append below it. The caret is a *pre-edit* coordinate
         -- (`apply_operator` positions carets before applying edits), so it must
-        -- be `at` (end of buffer), not `at + 1` — which only exists once the
-        -- pasted "\n" lands and would be out of bounds pre-edit.
-        at = ctx.buffer:len_bytes()
-        edits[#edits + 1] = { op = "insert", at = at, text = "\n" .. text }
-        rests[i] = 1 + leading_blank_bytes(text)
+        -- be `at` (end of buffer), not past the line break the paste itself
+        -- brings. An empty last line has no text that lacked a final newline,
+        -- so what is pasted below it gets one.
+        at, insert, lead = buf:len_bytes(), eol .. text, #eol
+        if buf:line_content_len(line) == 0 then insert = insert .. eol end
       end
-      carets[i] = at
-      lengths[i] = #text + 1
+      edits[#edits + 1] = { op = "insert", at = at, text = insert }
+      carets[i], lengths[i], rests[i] = at, #insert, lead + leading_blank_bytes(text)
     else
-      local at = after and (ctx.buffer:next_boundary(cur.head) or cur.head) or cur.head
+      -- Nothing to paste leaves the caret where it is.
+      local at = paste_point(buf, cur.head, after and #text > 0)
       edits[#edits + 1] = { op = "insert", at = at, text = text }
-      carets[i] = at
-      lengths[i] = #text
-      rests[i] = #text
+      carets[i], lengths[i], rests[i] = at, #text, multiline and 0 or #text
     end
   end
   ctx.view:apply_operator(edits, carets)
@@ -1199,7 +1359,10 @@ local function finish_insert(ctx)
   if not prefix and #text == 0 then return end
   last[vid] = { replay = function(c)
     c.view:begin_undo_group()
-    if prefix then prefix(c) end
+    if prefix and prefix(c) == false then
+      c.view:end_undo_group()
+      return
+    end
     if #text > 0 then
       if mode == "replace" then type_over(c, text) else c.view:insert(text) end
     end
@@ -1220,17 +1383,36 @@ local function play(ctx)
   if not ok then error(err) end
 end
 
+-- A region builder here answers nil when its motion fails — `dfz` with no `z`,
+-- `dj` on the last line — which is not the same as covering nothing. The
+-- primary cursor decides for the operator: on a failure it is dropped, without
+-- reaching insert for a `c`. Any other cursor whose motion fails sits it out.
+local function primary_applies(ctx, region_fn)
+  for _, cur in ipairs(ctx.view:cursors()) do
+    if cur.primary then return region_fn(ctx.buffer, cur) ~= nil end
+  end
+  return false
+end
+local function or_nothing(region_fn)
+  return function(buf, cur)
+    return region_fn(buf, cur) or { from = cur.head, to = cur.head, caret = cur.head }
+  end
+end
+
 -- Record a change for `.` after its edit ran: a delete-class op finalizes now; a
 -- change (after = insert) defers, finalizing the inserted text on <esc>. Yank
 -- and other non-change ops record nothing. The register selection is part of
--- the record; a prefix on `.` itself overrides it (vim's `["x].`).
+-- the record; a prefix on `.` itself overrides it (vim's `["x].`). The replay
+-- returns false when the motion fails where it is replayed, so the text typed
+-- after a change is not typed there either.
 local function record_change(ctx, op_name, region_fn)
   if not (op_name and CHANGE_OP[op_name]) then return end
   local op = iota.operator.__defs[op_name]
   local reg = ctx.register
   local replay = function(c)
+    if not primary_applies(c, region_fn) then return false end
     if c.register == nil then c.register = reg end
-    iota.op.run(c, op, region_fn)
+    iota.op.run(c, op, or_nothing(region_fn))
   end
   if op.after == "insert" then begin_insert(ctx, replay) else set_last(ctx, replay) end
 end
@@ -1243,47 +1425,112 @@ local function begin_change_group(ctx, op_name)
   if op and op.after == "insert" then ctx.view:begin_undo_group() end
 end
 
--- Operator-pending completions that also record. Each reads the pending operator
--- BEFORE completing (completion clears it) and captures a self-contained region
--- builder so replay reconstructs the region at the current cursor.
+-- The region an operator takes with `motion`: the neutral builder's, plus
+-- vim's rules for a characterwise motion that crosses lines
+-- (`:help exclusive-linewise`). An exclusive one that ends at column 0 stops
+-- at the end of the line before, and takes whole lines if it also began at or
+-- before its line's first non-blank (`d}` from a line's start). A delete that
+-- began there and leaves only blanks after its end is linewise too. Nil when
+-- the motion fails.
+local MUST_MOVE = { b = true, B = true, ["%"] = true }
+local LINE_STEP = { j = true, k = true, ["+"] = true, ["-"] = true }
+local function motion_region(buf, cur, motion, count, op_name)
+  local head = cur.head
+  local fn = OPERATOR_WORDS[motion] or type(motion) == "function" and motion or iota.motion.__defs[motion]
+  local to, inclusive, shape = fn(buf, head, count)
+  -- A find-char closure's third value is whether it found its character.
+  if shape == false or (MUST_MOVE[motion] and to == head) then return nil end
+  local lo, hi = math.min(head, to), math.max(head, to)
+  local first, last = buf:byte_to_line(lo), buf:byte_to_line(hi)
+  local function lines(from_line, to_line)
+    local region = iota.op.region_lines(buf, from_line, to_line)
+    region.caret = lo
+    return region
+  end
+  if shape == "linewise" then
+    if LINE_STEP[motion] and first == last then return nil end
+    return lines(first, last)
+  end
+  if inclusive then
+    -- With no word left on it, `e` rests on an empty last line, whose newline
+    -- is the buffer's final one and not a character to include.
+    local _, stop = line_bounds(buf, buf:line_to_byte(iota.vim.last_line(buf)))
+    if hi ~= stop then hi = buf:next_boundary(hi) or hi end
+  elseif last > first and hi == buf:line_to_byte(last) then
+    last = last - 1
+    if lo <= iota.text.first_non_blank(buf, first) then return lines(first, last) end
+    hi = buf:line_to_byte(last) + buf:line_content_len(last)
+  end
+  if op_name == "delete" and last > first and lo <= iota.text.first_non_blank(buf, first) then
+    local rest = buf:slice(hi, math.max(hi, buf:line_to_byte(last) + buf:line_content_len(last)))
+    if not rest:find("[^ \t]") then return lines(first, last) end
+  end
+  return { from = lo, to = hi }
+end
+
+-- `dd`, `cc`, `yy` over `count` lines, clipped to the ones there are; on the
+-- last line a count that asks for more fails, as `dj` does there.
+local function lines_region(buf, cur, count)
+  local line = buf:byte_to_line(cur.head)
+  if count > 1 and line >= iota.vim.last_line(buf) then return nil end
+  local region = iota.op.region_linewise(buf, cur, count)
+  region.caret = cur.head
+  return region
+end
+
+-- Operator-pending completions that also record. `region_fn(buf, cur, count,
+-- op_name)` is captured with the composed count, so replay reconstructs the
+-- region at the current cursor.
+local function rec_operator(ctx, region_fn)
+  local p = iota.op.pending(ctx)
+  if not p then return iota.op.cancel(ctx) end
+  local count = (p.count or 1) * (ctx.count or 1)
+  local function region(buf, cur) return region_fn(buf, cur, count, p.name) end
+  if not primary_applies(ctx, region) then return iota.op.cancel(ctx) end
+  begin_change_group(ctx, p.name)
+  iota.op.complete(ctx, or_nothing(region))
+  record_change(ctx, p.name, region)
+end
+
 local function rec_motion(ctx, motion)
-  local p = iota.op.__pending[ctx.view:id()]
-  local op_name = p and p.name
-  local count = ((p and p.count) or 1) * (ctx.count or 1)
-  begin_change_group(ctx, op_name)
-  iota.op.complete_motion(ctx, motion)
-  record_change(ctx, op_name, function(buf, cur) return iota.op.region_motion(buf, cur, motion, count) end)
+  rec_operator(ctx, function(buf, cur, count, op_name) return motion_region(buf, cur, motion, count, op_name) end)
+end
+
+-- `<space>` and `<bs>` as operator motions. A `d<bs>` or `c<bs>` that comes to
+-- rest on the newline of a line with text takes that newline, exempt from the
+-- rule that stops an exclusive motion at the line before (vim's own exception).
+local function rec_wrap(ctx, dir)
+  rec_operator(ctx, function(buf, cur, count, op_name)
+    if dir < 0 and (op_name == "delete" or op_name == "change") then
+      local region = iota.op.region_motion(buf, cur, wrap_motion(-1, false), count)
+      if not line_empty(buf, buf:byte_to_line(region.from)) then return region end
+    end
+    return motion_region(buf, cur, wrap_motion(dir, dir < 0), count, op_name)
+  end)
 end
 
 local function rec_textobject(ctx, name)
-  local p = iota.op.__pending[ctx.view:id()]
-  local op_name = p and p.name
-  begin_change_group(ctx, op_name)
-  iota.op.complete_textobject(ctx, name)
-  record_change(ctx, op_name, function(buf, cur) return iota.op.region_textobject(buf, cur, name) end)
+  rec_operator(ctx, function(buf, cur) return iota.op.region_textobject(buf, cur, name) end)
 end
 
 -- Bracket pairs bypass the named-registry seam (`rec_textobject`) because
 -- `2i(` needs a count and a text object's signature is `(buf, head)` — no
--- count, unlike a motion's. `iota.op.complete` already computes the composed
--- count for its region_fn; the replay closure bakes in the value at record
--- time, matching `rec_motion`'s pattern.
+-- count, unlike a motion's.
 local function rec_pair(ctx, open, close, inner)
-  local p = iota.op.__pending[ctx.view:id()]
-  local op_name = p and p.name
-  local level = ((p and p.count) or 1) * (ctx.count or 1)
-  begin_change_group(ctx, op_name)
-  iota.op.complete(ctx, function(buf, cur, count) return pair_region(buf, cur.head, open, close, inner, count) end)
-  record_change(ctx, op_name, function(buf, cur) return pair_region(buf, cur.head, open, close, inner, level) end)
+  rec_operator(ctx, function(buf, cur, count) return pair_region(buf, cur.head, open, close, inner, count) end)
 end
 
-local function rec_linewise(ctx)
-  local p = iota.op.__pending[ctx.view:id()]
-  local op_name = p and p.name
-  local count = ((p and p.count) or 1) * (ctx.count or 1)
-  begin_change_group(ctx, op_name)
-  iota.op.complete_linewise(ctx)
-  record_change(ctx, op_name, function(buf, cur) return iota.op.region_linewise(buf, cur, count) end)
+-- The doubled operator key: `dd`, `cc`, `>>`, and the last key again for the
+-- `g` operators (`guu`). After another operator the key means nothing (`dc`,
+-- `yd`), and cancels.
+local DOUBLED = {
+  d = "delete", c = "change", y = "yank", [">"] = "indent-right", ["<"] = "indent-left",
+  ["="] = "reindent", u = "case-lower", U = "case-upper", ["~"] = "case-toggle",
+}
+local function rec_linewise(ctx, key)
+  local p = iota.op.pending(ctx)
+  if not p or p.name ~= DOUBLED[key] then return iota.op.cancel(ctx) end
+  rec_operator(ctx, lines_region)
 end
 
 -- `D`/`C`: vim's `d$`/`c$` as one key. The region, register routing and
@@ -1293,30 +1540,40 @@ end
 local function rec_to_line_end(ctx, op_name)
   local count = ctx.count or 1
   local op = iota.operator.__defs[op_name]
-  local function region(buf, cur) return iota.op.region_motion(buf, cur, "$", count) end
+  local function region(buf, cur) return motion_region(buf, cur, "$", count, op_name) end
   begin_change_group(ctx, op_name)
   iota.op.run(ctx, op, region)
   record_change(ctx, op_name, region)
 end
 
--- Single-shot changes (record their own effect). A counted `x` groups its
--- per-char deletes into one undo node, both live and on replay. `x` also fills
--- the register as a small delete (vim: `xp` transposes), grabbing the doomed
--- chars per cursor before deleting; a prefix register on `x` (or `.`) targets it.
+-- Single-shot changes (record their own effect). `x` deletes `count`
+-- characters from the caret, never past the line's end, as one batch. It also
+-- fills the register as a small delete (vim: `xp` transposes); on an empty
+-- line it takes nothing and leaves the register alone. A cursor's run stops at
+-- the next cursor, whose own run goes on from there. A prefix register on `x`
+-- (or `.`) targets it.
 local function rec_x(ctx)
   local count = ctx.count or 1
   local reg = ctx.register
   local function run(c)
-    local slots = {}
-    for i, cur in ipairs(c.view:cursors()) do
+    local buf = c.buffer
+    local cursors = c.view:cursors()
+    local slots, edits, carets = {}, {}, {}
+    for i, cur in ipairs(cursors) do
+      local _, stop = line_bounds(buf, cur.head)
+      local following = cursors[i + 1]
+      if following and following.head > cur.head then stop = math.min(stop, following.head) end
       local to = cur.head
-      for _ = 1, count do to = c.buffer:next_boundary(to) or to end
-      slots[i] = c.buffer:slice(cur.head, to)
+      for _ = 1, count do
+        if to >= stop then break end
+        to = buf:next_boundary(to) or stop
+      end
+      slots[i], carets[i] = buf:slice(cur.head, to), cur.head
+      if to > cur.head then edits[#edits + 1] = { op = "delete", start = cur.head, ["end"] = to } end
     end
+    if #edits == 0 then return end
     store_cut(c.register or reg, slots, false, nil, false)
-    c.view:begin_undo_group()
-    for _ = 1, count do c.view:delete_forward() end
-    c.view:end_undo_group()
+    c.view:apply_operator(edits, carets)
   end
   run(ctx)
   set_last(ctx, run)
@@ -1401,9 +1658,9 @@ end
 -- is what the ex marks `'<`/`'>` read (`iota.vim.mark_position`).
 --
 -- `a`/`h` are caller-supplied, not read off the selection here: visual-line's
--- rendered selection endpoints are whole-line span boundaries (`line_span`'s
--- `to` is one line *past* the head line unless it hit the last-line special
--- case), not a position on the head line itself, so a vline caller passes a
+-- rendered selection endpoints are whole-line span boundaries (a line
+-- region's `to` is one line *past* the head line unless it hit the last-line
+-- special case), not a position on the head line itself, so a vline caller passes a
 -- byte inside each tracked line instead — the charwise caller passes the
 -- selection's own anchor/head, which need no such translation.
 local last_visual = {}  -- view id -> { buffer = id, anchor = mark, head = mark, linewise = bool, block = bool }
@@ -1450,12 +1707,79 @@ local function primary_anchor_head(ctx)
   end
 end
 
+-- Visual is inclusive: the characters under both its ends belong to it. The
+-- engine's selections are half-open, so the later end is stored one boundary
+-- past its character, and which end that is changes when the caret crosses the
+-- anchor. `visual_ends` reads the two characters back from a cursor and
+-- `visual_span` stores them; everything that moves or asks about the caret in
+-- visual goes through this pair.
+local function visual_ends(buf, cur)
+  local anchor, head = cur.anchor, cur.head
+  if head > anchor then head = buf:prev_boundary(head) or head
+  elseif head < anchor then anchor = buf:prev_boundary(anchor) or anchor end
+  return anchor, head
+end
+local function visual_span(buf, anchor, head)
+  if head < anchor then return { anchor = buf:next_boundary(anchor) or anchor, head = head } end
+  return { anchor = anchor, head = buf:next_boundary(head) or head }
+end
+
+-- Rewrite every selection through `fn(buf, cur) -> { anchor, head }`.
+local function map_selections(ctx, fn)
+  local sels, primary = {}, 1
+  for i, cur in ipairs(ctx.view:cursors()) do
+    sels[i] = fn(ctx.buffer, cur)
+    if cur.primary then primary = i end
+  end
+  ctx.view:set_selections(sels, primary)
+end
+
+local function visual_enter(ctx)
+  map_selections(ctx, function(buf, cur) return visual_span(buf, cur.head, cur.head) end)
+  ctx.view:set_state("visual")
+end
+
+-- A visual motion runs from the character under the caret. `$`, `l` and the
+-- vertical motions may rest on a newline and so take it; `}` with no blank
+-- line below rests on the last character of the buffer's last line.
+local function visual_move(ctx, motion)
+  local fn = type(motion) == "function" and motion or iota.motion.__defs[motion]
+  map_selections(ctx, function(buf, cur)
+    local anchor, head = visual_ends(buf, cur)
+    local to = fn(buf, head, ctx.count or 1)
+    if motion == "}" then
+      local start, stop = line_bounds(buf, to)
+      if to == stop and stop > start then to = buf:prev_boundary(stop) or start end
+    end
+    return visual_span(buf, anchor, to)
+  end)
+end
+
+-- End the selection with every caret on the character it was on.
+local function visual_collapse(ctx)
+  map_selections(ctx, function(buf, cur)
+    local _, head = visual_ends(buf, cur)
+    return { anchor = head, head = head }
+  end)
+  ctx.view:set_state("normal")
+end
+
 -- `<esc>`/`v` in visual: end the charwise selection, recording it.
 local function visual_exit(ctx)
   local anchor, head = primary_anchor_head(ctx)
   if anchor then save_last_visual(ctx, false, anchor, head) end
-  ctx.view:collapse_selections()
-  ctx.view:set_state("normal")
+  visual_collapse(ctx)
+end
+
+-- The region of a characterwise selection. The buffer's final newline ends its
+-- last line rather than separating it from another, so a selection that
+-- reaches it (`v$` there) does not take it.
+local function visual_region(buf, from, to)
+  if to == buf:len_bytes() then
+    local _, stop = line_bounds(buf, buf:line_to_byte(iota.vim.last_line(buf)))
+    to = math.max(from, math.min(to, stop))
+  end
+  return { from = from, to = to }
 end
 
 -- Visual verbs: apply the operator to the selection and record it for `.` with
@@ -1467,25 +1791,36 @@ end
 local function rec_visual(ctx, op_name)
   local anchor, head = primary_anchor_head(ctx)
   if anchor then save_last_visual(ctx, false, anchor, head) end
-  local extent = 0
+  -- A selection covers at least the place it is on, even with no character.
+  local extent, one_line = 0, true
   for _, cur in ipairs(ctx.view:cursors()) do
     if cur.primary then
       local pos, to = math.min(cur.anchor, cur.head), math.max(cur.anchor, cur.head)
+      local _, stop = line_bounds(ctx.buffer, pos)
+      one_line = to <= stop
       while pos < to do
         pos = ctx.buffer:next_boundary(pos) or to
         extent = extent + 1
       end
     end
   end
+  extent = math.max(extent, 1)
   begin_change_group(ctx, op_name)
-  iota.op.apply_selection(ctx, op_name)
+  iota.op.run(ctx, iota.operator.__defs[op_name], function(buf, cur)
+    return visual_region(buf, math.min(cur.anchor, cur.head), math.max(cur.anchor, cur.head))
+  end)
   record_change(ctx, op_name, function(buf, cur)
     local to, len = cur.head, buf:len_bytes()
-    for _ = 1, extent do
+    local _, stop = line_bounds(buf, to)
+    for i = 1, extent do
       if to >= len then break end
+      -- Visual can rest on a line's newline and take it, and so can its
+      -- repeat; a selection that would run on from there does not fit on
+      -- this line, and fails.
+      if one_line and to == stop and i < extent then return nil end
       to = buf:next_boundary(to) or len
     end
-    return { from = cur.head, to = to }
+    return visual_region(buf, cur.head, to)
   end)
 end
 
@@ -1983,9 +2318,11 @@ local function rec_visual_join(ctx)
   local buf = ctx.buffer
   local anchor, head = primary_anchor_head(ctx)
   if anchor then save_last_visual(ctx, false, anchor, head) end
-  local from_line = buf:byte_to_line(math.min(anchor, head))
-  local to_line = buf:byte_to_line(math.max(anchor, head))
-  ctx.view:collapse_selections()
+  local first, final = visual_ends(buf, { anchor = anchor, head = head })
+  local from_line = buf:byte_to_line(math.min(first, final))
+  local to_line = buf:byte_to_line(math.max(first, final))
+  local start = math.min(first, final)
+  ctx.view:set_selections({ { anchor = start, head = start } })
   ctx.view:set_state("normal")
   do_join(ctx, from_line, math.max(to_line - from_line, 1))
 end
@@ -2107,8 +2444,8 @@ iota.state.define("replace", {
 -- A visual-line session is a cursor set of one, like visual-block's rectangle
 -- (§9.3): the tracked anchor/head *lines* are the source of truth, and the
 -- selection — whole lines from the lower to the higher — is re-derived after
--- every motion rather than grown incrementally, through the same `line_span`
--- whole-line builder the `ip`/`ap` text objects use above.
+-- every motion rather than grown incrementally, through the same
+-- whole-line builder (`iota.op.region_lines`) the `ip`/`ap` text objects use.
 
 local vline = {}  -- view id -> { anchor_line, head }  (head: a byte offset the underlying "cursor" moves through)
 
@@ -2117,7 +2454,7 @@ local function vline_rebuild(ctx)
   local buf = ctx.buffer
   local head_line = buf:byte_to_line(v.head)
   local lo, hi = math.min(v.anchor_line, head_line), math.max(v.anchor_line, head_line)
-  local span = line_span(buf, lo, hi)
+  local span = iota.op.region_lines(buf, lo, hi)
   local anchor, head = span.from, span.to
   if head_line < v.anchor_line then anchor, head = span.to, span.from end
   ctx.view:set_selections({ { anchor = anchor, head = head } })
@@ -2145,10 +2482,8 @@ end
 -- `V` from visual: keep the current selection's span, now as whole lines — a
 -- shape switch, not an exit, so it does not update `gv`'s record.
 local function vline_from_visual(ctx)
-  local a, h
-  for _, cur in ipairs(ctx.view:cursors()) do
-    if cur.primary then a, h = cur.anchor, cur.head end
-  end
+  local anchor, head = primary_anchor_head(ctx)
+  local a, h = visual_ends(ctx.buffer, { anchor = anchor, head = head })
   vline[ctx.view:id()] = { anchor_line = ctx.buffer:byte_to_line(a), head = h }
   vline_rebuild(ctx)
   ctx.view:set_state("visual-line")
@@ -2159,7 +2494,7 @@ local function vline_exit(ctx)
   local buf = ctx.buffer
   save_last_visual(ctx, true, buf:line_to_byte(v.anchor_line), buf:line_to_byte(buf:byte_to_line(v.head)))
   vline[ctx.view:id()] = nil
-  ctx.view:collapse_selections()
+  ctx.view:set_selections({ { anchor = v.head, head = v.head } })
   ctx.view:set_state("normal")
 end
 
@@ -2177,10 +2512,14 @@ local function rec_vline(ctx, op_name)
   vline[vid] = nil
   local op = iota.operator.__defs[op_name]
   begin_change_group(ctx, op_name)
-  iota.op.run(ctx, op, function(b, _cur) return line_span(b, lo, hi) end)
+  iota.op.run(ctx, op, function(b, _cur)
+    local region = iota.op.region_lines(b, lo, hi)
+    region.caret = math.min(b:line_to_byte(v.anchor_line), v.head)
+    return region
+  end)
   record_change(ctx, op_name, function(b, cur)
     local line = b:byte_to_line(cur.head)
-    return line_span(b, line, math.min(line + extent - 1, iota.vim.last_line(b)))
+    return iota.op.region_lines(b, line, line + extent - 1)
   end)
 end
 
@@ -2192,7 +2531,8 @@ local function rec_vline_join(ctx)
   local hi = math.max(v.anchor_line, buf:byte_to_line(v.head))
   save_last_visual(ctx, true, buf:line_to_byte(lo), buf:line_to_byte(hi))
   vline[vid] = nil
-  ctx.view:collapse_selections()
+  local start = buf:line_to_byte(lo)
+  ctx.view:set_selections({ { anchor = start, head = start } })
   ctx.view:set_state("normal")
   do_join(ctx, lo, math.max(hi - lo, 1))
 end
@@ -2304,52 +2644,17 @@ local function find_move(ctx, kind, char, is_repeat)
   if not is_repeat then record_find(ctx, kind, char) end
   iota.op.move(ctx, find_motion(kind, char, is_repeat))
 end
--- Visual find can't route through `iota.op.extend`: that state grows each head
--- one boundary past the visually-highlighted caret (the vim `v` inclusivity
--- policy), and searching from the grown boundary would skip a match sitting
--- right under the caret (`vfx` on "axbx" would jump to the second `x`). So search
--- from the true caret — head-1 on a rightward selection, head on a leftward one —
--- then apply the same inclusive-grow the other visual motions get.
 local function find_extend(ctx, kind, char, is_repeat)
   if not char then return end
   if not is_repeat then record_find(ctx, kind, char) end
-  local buf = ctx.buffer
-  local motion = find_motion(kind, char, is_repeat)
-  local count = ctx.count or 1
-  local targets = {}
-  for i, cur in ipairs(ctx.view:cursors()) do
-    local origin = (cur.head > cur.anchor) and (buf:prev_boundary(cur.head) or cur.head) or cur.head
-    local to, inclusive, found = motion(buf, origin, count)
-    if not found then
-      to = cur.head
-    elseif inclusive and to < buf:len_bytes() then
-      to = buf:next_boundary(to) or to
-    end
-    targets[i] = to
-  end
-  ctx.view:extend(targets)
+  visual_move(ctx, find_motion(kind, char, is_repeat))
 end
-
--- Does `motion` locate its target under the primary cursor at `count`? An
--- operator aborts on a failed find (vim: `dfz` with no `z` does nothing; a change
--- must *not* fall through into insert on the empty region a miss would produce).
-local function find_hits(ctx, motion, count)
-  for _, cur in ipairs(ctx.view:cursors()) do
-    if cur.primary then
-      local _, _, found = motion(ctx.buffer, cur.head, count)
-      return found
-    end
-  end
-  return false
-end
+-- A find that misses fails the operator (`motion_region`): `dfz` with no `z`
+-- does nothing, and `cfz` does not reach insert.
 local function find_operate(ctx, kind, char, is_repeat)
   if not char then return end
   if not is_repeat then record_find(ctx, kind, char) end
-  local p = iota.op.__pending[ctx.view:id()]
-  local count = ((p and p.count) or 1) * (ctx.count or 1)
-  local motion = find_motion(kind, char, is_repeat)
-  if not find_hits(ctx, motion, count) then iota.op.cancel(ctx); return end
-  rec_motion(ctx, motion)
+  rec_motion(ctx, find_motion(kind, char, is_repeat))
 end
 
 -- Install `f`/`F`/`t`/`T` (each captures the target char as `ctx.arg`, §6.1) and
@@ -2519,27 +2824,59 @@ local function not_ui_mode_key(ctx)
   return true
 end
 
+-- Where a normal-state caret put at `pos` settles: on the last character of
+-- its line when `pos` is past it, else where it was put.
+local function resting_place(buf, pos)
+  local start, stop = line_bounds(buf, pos)
+  if pos < stop or start == stop then return pos end
+  return buf:prev_boundary(stop) or start
+end
+
+-- A normal-state caret sits on a character: on a line that has any, the last
+-- one is as far right as it goes. Every command that could leave it past that
+-- — a motion to the line's end, a delete of the last character, an undo — is
+-- brought back here rather than in each command. A selection something else
+-- made is left alone, as is a caret on an empty line, the one after a final
+-- newline included: `<esc>` after a typed `<cr>` stays where it was typed.
+local function rest_on_character(ctx)
+  local buf, past_end = ctx.buffer, false
+  local function settled(cur)
+    if cur.anchor ~= cur.head then return nil end
+    local pos = resting_place(buf, cur.head)
+    return pos ~= cur.head and pos or nil
+  end
+  for _, cur in ipairs(ctx.view:cursors()) do
+    if settled(cur) then past_end = true; break end
+  end
+  if not past_end then return end
+  map_selections(ctx, function(_, cur)
+    local pos = settled(cur)
+    return { anchor = pos or cur.anchor, head = pos or cur.head }
+  end)
+end
+
 iota.state.define("normal", {
+  settle = rest_on_character,
   cursor = "block",
   count = "prefix",
   register = "prefix",
   fallback = function(_ctx) end,
   keymaps = {
     ["i"] = { run = function(ctx) rec_insert(ctx) end, desc = "Insert before the caret" },
-    ["h"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("left") end end,
+    ["h"] = { run = function(ctx) iota.op.move(ctx, "h") end,
       desc = "Move the caret left" },
-    ["l"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("right") end end,
+    ["l"] = { run = function(ctx) iota.op.move(ctx, "l") end,
       desc = "Move the caret right" },
     -- The keys the base map edits with never type in normal mode: `<bs>`
     -- and space are `h`/`l` that wrap across lines (vim's default
     -- `whichwrap`), `<del>` is `x`, `<cr>` is `+`, `<tab>` is `C-i`. Each
     -- yields to a UI mode's own binding of the key (a results window's
     -- `<cr>`), which the state map would otherwise outrank.
-    ["<bs>"] = { run = function(ctx) iota.op.move(ctx, "h") end, when = not_ui_mode_key,
+    ["<bs>"] = { run = function(ctx) iota.op.move(ctx, wrap_motion(-1, true)) end, when = not_ui_mode_key,
       desc = "Move the caret left, wrapping lines" },
-    ["C-h"] = { run = function(ctx) iota.op.move(ctx, "h") end, when = not_ui_mode_key,
+    ["C-h"] = { run = function(ctx) iota.op.move(ctx, wrap_motion(-1, true)) end, when = not_ui_mode_key,
       desc = "Move the caret left, wrapping lines" },
-    [" "] = { run = function(ctx) iota.op.move(ctx, "l") end, when = not_ui_mode_key,
+    [" "] = { run = function(ctx) iota.op.move(ctx, wrap_motion(1, true)) end, when = not_ui_mode_key,
       desc = "Move the caret right, wrapping lines" },
     ["<del>"] = { run = function(ctx) rec_x(ctx) end, when = not_ui_mode_key,
       desc = "Delete the character under the caret" },
@@ -2548,12 +2885,12 @@ iota.state.define("normal", {
     ["+"] = { run = function(ctx) iota.op.move(ctx, "+") end, desc = "Move down to the first non-blank" },
     ["-"] = { run = function(ctx) iota.op.move(ctx, "-") end, desc = "Move up to the first non-blank" },
     ["<tab>"] = { run = "jump-forward", when = not_ui_mode_key, desc = "Go forward in the jump list" },
-    ["j"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("down") end end,
+    ["j"] = { run = function(ctx) iota.op.move(ctx, "j") end,
       desc = "Move the caret down" },
-    ["k"] = { run = function(ctx) for _ = 1, (ctx.count or 1) do ctx.view:move("up") end end,
+    ["k"] = { run = function(ctx) iota.op.move(ctx, "k") end,
       desc = "Move the caret up" },
-    ["0"] = { run = function(ctx) ctx.view:move("line_start") end, desc = "Move to the start of the line" },
-    ["$"] = { run = function(ctx) ctx.view:move("line_end") end, desc = "Move to the end of the line" },
+    ["0"] = { run = function(ctx) iota.op.move(ctx, "0") end, desc = "Move to the start of the line" },
+    ["$"] = { run = function(ctx) iota.op.move(ctx, "$") end, desc = "Move to the end of the line" },
     ["^"] = { run = function(ctx) iota.op.move(ctx, "^") end,
       desc = "Move to the first non-blank of the line" },
     ["{"] = { run = function(ctx) iota.op.move(ctx, "{") end, desc = "Move to the previous paragraph" },
@@ -2662,17 +2999,7 @@ iota.state.define("normal", {
     ["C-i"] = { run = "jump-forward", desc = "Go forward in the jump list" },
     ["C-^"] = { run = "buffer-alternate", desc = "Show the alternate buffer" },
     ["C-6"] = { run = "buffer-alternate", desc = "Show the alternate buffer" },
-    ["v"] = { run = function(ctx)
-      -- Vim's visual is inclusive of the char under the cursor: grow each head
-      -- one boundary forward so a bare `vd` deletes that char. Selections stay
-      -- half-open in the engine; this +1 is the vim package's inclusivity policy.
-      local targets = {}
-      for i, cur in ipairs(ctx.view:cursors()) do
-        targets[i] = ctx.buffer:next_boundary(cur.head) or cur.head
-      end
-      ctx.view:extend(targets)
-      ctx.view:set_state("visual")
-    end, desc = "Enter visual mode" },
+    ["v"] = { run = function(ctx) visual_enter(ctx) end, desc = "Enter visual mode" },
     ["C-v"] = { run = function(ctx) block_enter(ctx) end, desc = "Enter visual block mode" },
     -- Window splits (G3-7): the classic `C-w` chords over the neutral
     -- `iota.window` split-tree. Multi-token trie (Slice B), like `]f`/`[f`.
@@ -2766,64 +3093,64 @@ iota.state.define("visual", {
     ["v"]     = { run = function(ctx) visual_exit(ctx) end, desc = "Exit visual mode" },
     [":"] = { run = "ex", desc = "Enter the ex command line with the selected lines as the range" },
     ["V"] = { run = function(ctx) vline_from_visual(ctx) end, desc = "Switch to visual line mode" },
-    ["h"] = { run = function(ctx) iota.op.extend(ctx, "h") end, desc = "Extend the selection left" },
-    ["l"] = { run = function(ctx) iota.op.extend(ctx, "l") end, desc = "Extend the selection right" },
+    ["h"] = { run = function(ctx) visual_move(ctx, "h") end, desc = "Extend the selection left" },
+    ["l"] = { run = function(ctx) visual_move(ctx, "l") end, desc = "Extend the selection right" },
     -- The base map's editing keys, as in normal mode: motions or the
     -- selection's delete, never typing.
-    ["<bs>"] = { run = function(ctx) iota.op.extend(ctx, "h") end, desc = "Extend the selection left" },
-    [" "] = { run = function(ctx) iota.op.extend(ctx, "l") end, desc = "Extend the selection right" },
-    ["<cr>"] = { run = function(ctx) iota.op.extend(ctx, "+") end,
+    ["<bs>"] = { run = function(ctx) visual_move(ctx, wrap_motion(-1, false)) end, desc = "Extend the selection left" },
+    [" "] = { run = function(ctx) visual_move(ctx, wrap_motion(1, false)) end, desc = "Extend the selection right" },
+    ["<cr>"] = { run = function(ctx) visual_move(ctx, "+") end,
       desc = "Extend the selection down to the first non-blank" },
     ["<del>"] = { run = function(ctx) rec_visual(ctx, "delete") end, desc = "Delete the selection" },
     ["<tab>"] = { run = function(_ctx) end, desc = "Nothing: Tab does not type in visual mode" },
-    ["0"] = { run = function(ctx) iota.op.extend(ctx, "0") end,
+    ["0"] = { run = function(ctx) visual_move(ctx, "0") end,
       desc = "Extend the selection to the start of the line" },
-    ["$"] = { run = function(ctx) iota.op.extend(ctx, "$") end,
+    ["$"] = { run = function(ctx) visual_move(ctx, "$") end,
       desc = "Extend the selection to the end of the line" },
-    ["^"] = { run = function(ctx) iota.op.extend(ctx, "^") end,
+    ["^"] = { run = function(ctx) visual_move(ctx, "^") end,
       desc = "Extend the selection to the first non-blank" },
-    ["{"] = { run = function(ctx) iota.op.extend(ctx, "{") end,
+    ["{"] = { run = function(ctx) visual_move(ctx, "{") end,
       desc = "Extend the selection to the previous paragraph" },
-    ["}"] = { run = function(ctx) iota.op.extend(ctx, "}") end,
+    ["}"] = { run = function(ctx) visual_move(ctx, "}") end,
       desc = "Extend the selection to the next paragraph" },
-    ["%"] = { run = function(ctx) iota.op.extend(ctx, "%") end,
+    ["%"] = { run = function(ctx) visual_move(ctx, "%") end,
       desc = "Extend the selection to the matching bracket" },
-    ["H"] = { run = function(ctx) iota.op.extend(ctx, viewport_motion(ctx.view, "H")) end,
+    ["H"] = { run = function(ctx) visual_move(ctx, viewport_motion(ctx.view, "H")) end,
       desc = "Extend the selection to the top of the window" },
-    ["M"] = { run = function(ctx) iota.op.extend(ctx, viewport_motion(ctx.view, "M")) end,
+    ["M"] = { run = function(ctx) visual_move(ctx, viewport_motion(ctx.view, "M")) end,
       desc = "Extend the selection to the middle of the window" },
-    ["L"] = { run = function(ctx) iota.op.extend(ctx, viewport_motion(ctx.view, "L")) end,
+    ["L"] = { run = function(ctx) visual_move(ctx, viewport_motion(ctx.view, "L")) end,
       desc = "Extend the selection to the bottom of the window" },
-    ["G"] = { run = function(ctx) iota.op.extend(ctx, G_motion(ctx)) end,
+    ["G"] = { run = function(ctx) visual_move(ctx, G_motion(ctx)) end,
       desc = "Extend the selection to the last line (or line N)" },
-    ["j"] = { run = function(ctx) iota.op.extend(ctx, "j") end, desc = "Extend the selection down" },
-    ["k"] = { run = function(ctx) iota.op.extend(ctx, "k") end, desc = "Extend the selection up" },
-    ["w"] = { run = function(ctx) iota.op.extend(ctx, "w") end,
+    ["j"] = { run = function(ctx) visual_move(ctx, "j") end, desc = "Extend the selection down" },
+    ["k"] = { run = function(ctx) visual_move(ctx, "k") end, desc = "Extend the selection up" },
+    ["w"] = { run = function(ctx) visual_move(ctx, "w") end,
       desc = "Extend the selection to the next word start" },
-    ["b"] = { run = function(ctx) iota.op.extend(ctx, "b") end,
+    ["b"] = { run = function(ctx) visual_move(ctx, "b") end,
       desc = "Extend the selection to the previous word start" },
-    ["e"] = { run = function(ctx) iota.op.extend(ctx, "e") end,
+    ["e"] = { run = function(ctx) visual_move(ctx, "e") end,
       desc = "Extend the selection to the end of the word" },
-    ["W"] = { run = function(ctx) iota.op.extend(ctx, "W") end,
+    ["W"] = { run = function(ctx) visual_move(ctx, "W") end,
       desc = "Extend the selection to the next WORD start" },
-    ["B"] = { run = function(ctx) iota.op.extend(ctx, "B") end,
+    ["B"] = { run = function(ctx) visual_move(ctx, "B") end,
       desc = "Extend the selection to the previous WORD start" },
-    ["E"] = { run = function(ctx) iota.op.extend(ctx, "E") end,
+    ["E"] = { run = function(ctx) visual_move(ctx, "E") end,
       desc = "Extend the selection to the end of the WORD" },
-    ["g"] = { ["g"] = { run = function(ctx) iota.op.extend(ctx, "gg") end,
+    ["g"] = { ["g"] = { run = function(ctx) visual_move(ctx, "gg") end,
       desc = "Extend the selection to the first line (or line N)" } },
-    ["]"] = { ["f"] = { run = function(ctx) iota.op.extend(ctx, "]f") end,
+    ["]"] = { ["f"] = { run = function(ctx) visual_move(ctx, "]f") end,
       desc = "Extend the selection to the next function start" } },
-    ["["] = { ["f"] = { run = function(ctx) iota.op.extend(ctx, "[f") end,
+    ["["] = { ["f"] = { run = function(ctx) visual_move(ctx, "[f") end,
       desc = "Extend the selection to the previous function start" } },
     -- Page motions (G1-3): grow the selection a full/half page up/down.
-    ["C-f"] = { run = function(ctx) iota.op.extend(ctx, page_motion(ctx.view, true)) end,
+    ["C-f"] = { run = function(ctx) visual_move(ctx, page_motion(ctx.view, true)) end,
       desc = "Extend the selection down a page" },
-    ["C-b"] = { run = function(ctx) iota.op.extend(ctx, page_motion(ctx.view, false)) end,
+    ["C-b"] = { run = function(ctx) visual_move(ctx, page_motion(ctx.view, false)) end,
       desc = "Extend the selection up a page" },
-    ["C-d"] = { run = function(ctx) iota.op.extend(ctx, half_page(ctx, true)) end,
+    ["C-d"] = { run = function(ctx) visual_move(ctx, half_page(ctx, true)) end,
       desc = "Extend the selection down half a page (a count sets the size)" },
-    ["C-u"] = { run = function(ctx) iota.op.extend(ctx, half_page(ctx, false)) end,
+    ["C-u"] = { run = function(ctx) visual_move(ctx, half_page(ctx, false)) end,
       desc = "Extend the selection up half a page (a count sets the size)" },
     ["d"] = { run = function(ctx) rec_visual(ctx, "delete") end, desc = "Delete the selection" },
     ["c"] = { run = function(ctx) rec_visual(ctx, "change") end, desc = "Change the selection" },
@@ -2854,8 +3181,8 @@ iota.state.define("visual-line", {
     [":"] = { run = "ex", desc = "Enter the ex command line with the selected lines as the range" },
     ["h"] = { run = function(ctx) vline_move(ctx, "h") end, desc = "Move the head left" },
     ["l"] = { run = function(ctx) vline_move(ctx, "l") end, desc = "Move the head right" },
-    ["<bs>"] = { run = function(ctx) vline_move(ctx, "h") end, desc = "Move the head left" },
-    [" "] = { run = function(ctx) vline_move(ctx, "l") end, desc = "Move the head right" },
+    ["<bs>"] = { run = function(ctx) vline_move(ctx, wrap_motion(-1, false)) end, desc = "Move the head left" },
+    [" "] = { run = function(ctx) vline_move(ctx, wrap_motion(1, false)) end, desc = "Move the head right" },
     ["<cr>"] = { run = function(ctx) vline_move(ctx, "j") end, desc = "Move the head down" },
     ["<del>"] = { run = function(ctx) rec_vline(ctx, "delete") end, desc = "Delete the selected lines" },
     ["<tab>"] = { run = function(_ctx) end, desc = "Nothing: Tab does not type in visual line mode" },
@@ -2958,29 +3285,11 @@ iota.state.define("operator-pending", {
     ["l"] = { run = function(ctx) rec_motion(ctx, "l") end, desc = "Move the caret right" },
     -- The base map's editing keys: `<bs>`/space are the wrapping `h`/`l`,
     -- `<cr>` is `+`; `<del>` and `<tab>` are no motion, so they cancel.
-    ["<bs>"] = { run = function(ctx) rec_motion(ctx, "h") end, desc = "Move the caret left, wrapping lines" },
-    [" "] = { run = function(ctx) rec_motion(ctx, "l") end, desc = "Move the caret right, wrapping lines" },
-    ["<cr>"] = { run = function(ctx)
-      if ctx.buffer:byte_to_line(primary_head(ctx)) >= iota.vim.last_line(ctx.buffer) then
-        iota.op.cancel(ctx)
-      else
-        rec_motion(ctx, "+")
-      end
-    end, desc = "Move down to the first non-blank" },
-    ["+"] = { run = function(ctx)
-      if ctx.buffer:byte_to_line(primary_head(ctx)) >= iota.vim.last_line(ctx.buffer) then
-        iota.op.cancel(ctx)
-      else
-        rec_motion(ctx, "+")
-      end
-    end, desc = "Move down to the first non-blank" },
-    ["-"] = { run = function(ctx)
-      if ctx.buffer:byte_to_line(primary_head(ctx)) == 0 then
-        iota.op.cancel(ctx)
-      else
-        rec_motion(ctx, "-")
-      end
-    end, desc = "Move up to the first non-blank" },
+    ["<bs>"] = { run = function(ctx) rec_wrap(ctx, -1) end, desc = "Move the caret left, wrapping lines" },
+    [" "] = { run = function(ctx) rec_wrap(ctx, 1) end, desc = "Move the caret right, wrapping lines" },
+    ["<cr>"] = { run = function(ctx) rec_motion(ctx, "+") end, desc = "Move down to the first non-blank" },
+    ["+"] = { run = function(ctx) rec_motion(ctx, "+") end, desc = "Move down to the first non-blank" },
+    ["-"] = { run = function(ctx) rec_motion(ctx, "-") end, desc = "Move up to the first non-blank" },
     ["<del>"] = { run = function(ctx) iota.op.cancel(ctx) end, desc = "Cancel the pending operator" },
     ["<tab>"] = { run = function(ctx) iota.op.cancel(ctx) end, desc = "Cancel the pending operator" },
     ["0"] = { run = function(ctx) rec_motion(ctx, "0") end, desc = "Move to the start of the line" },
@@ -3001,20 +3310,8 @@ iota.state.define("operator-pending", {
     -- A vertical motion that cannot move at all aborts the operator (vim:
     -- `dj` on the last line and `dk` on the first delete nothing); one that
     -- can move part of a count goes as far as it can.
-    ["j"] = { run = function(ctx)
-      if ctx.buffer:byte_to_line(primary_head(ctx)) >= iota.vim.last_line(ctx.buffer) then
-        iota.op.cancel(ctx)
-      else
-        rec_motion(ctx, "j")
-      end
-    end, desc = "Move down a line" },
-    ["k"] = { run = function(ctx)
-      if ctx.buffer:byte_to_line(primary_head(ctx)) == 0 then
-        iota.op.cancel(ctx)
-      else
-        rec_motion(ctx, "k")
-      end
-    end, desc = "Move up a line" },
+    ["j"] = { run = function(ctx) rec_motion(ctx, "j") end, desc = "Move down a line" },
+    ["k"] = { run = function(ctx) rec_motion(ctx, "k") end, desc = "Move up a line" },
     ["w"] = { run = function(ctx) rec_motion(ctx, "w") end, desc = "Move to the next word start" },
     ["b"] = { run = function(ctx) rec_motion(ctx, "b") end, desc = "Move to the previous word start" },
     ["e"] = { run = function(ctx) rec_motion(ctx, "e") end, desc = "Move to the end of the word" },
@@ -3023,23 +3320,23 @@ iota.state.define("operator-pending", {
     ["E"] = { run = function(ctx) rec_motion(ctx, "E") end, desc = "Move to the end of the WORD" },
     ["g"] = { ["g"] = { run = function(ctx) rec_motion(ctx, "gg") end,
       desc = "Go to the first line (or line N)" } },
-    ["d"] = { run = function(ctx) rec_linewise(ctx) end,
+    ["d"] = { run = function(ctx) rec_linewise(ctx, "d") end,
       desc = "Apply the pending operator to whole line(s)" },
-    ["c"] = { run = function(ctx) rec_linewise(ctx) end,
+    ["c"] = { run = function(ctx) rec_linewise(ctx, "c") end,
       desc = "Apply the pending operator to whole line(s)" },
-    ["y"] = { run = function(ctx) rec_linewise(ctx) end,
+    ["y"] = { run = function(ctx) rec_linewise(ctx, "y") end,
       desc = "Apply the pending operator to whole line(s)" },
-    [">"] = { run = function(ctx) rec_linewise(ctx) end,
+    [">"] = { run = function(ctx) rec_linewise(ctx, ">") end,
       desc = "Apply the pending operator to whole line(s)" },
-    ["<"] = { run = function(ctx) rec_linewise(ctx) end,
+    ["<"] = { run = function(ctx) rec_linewise(ctx, "<") end,
       desc = "Apply the pending operator to whole line(s)" },
-    ["="] = { run = function(ctx) rec_linewise(ctx) end,
+    ["="] = { run = function(ctx) rec_linewise(ctx, "=") end,
       desc = "Apply the pending operator to whole line(s)" },
-    ["u"] = { run = function(ctx) rec_linewise(ctx) end,
+    ["u"] = { run = function(ctx) rec_linewise(ctx, "u") end,
       desc = "Apply the pending operator to whole line(s)" },
-    ["U"] = { run = function(ctx) rec_linewise(ctx) end,
+    ["U"] = { run = function(ctx) rec_linewise(ctx, "U") end,
       desc = "Apply the pending operator to whole line(s)" },
-    ["~"] = { run = function(ctx) rec_linewise(ctx) end,
+    ["~"] = { run = function(ctx) rec_linewise(ctx, "~") end,
       desc = "Apply the pending operator to whole line(s)" },
     ["]"] = { ["f"] = { run = function(ctx) rec_motion(ctx, "]f") end,
       desc = "Move to the next function start" } },
@@ -3074,16 +3371,29 @@ install_find_keys(iota.state.__defs.visual.keymaps, find_extend)
 install_find_keys(iota.state.__defs["operator-pending"].keymaps, find_operate, iota.op.cancel)
 
 -- Set each cursor's selection to a registered text object's region (visual
--- object→verb, §4: "so `viw`, `vi(` work"), keeping the primary index.
+-- object→verb, §4: "so `viw`, `vi(` work"), found from the character under the
+-- caret. An object that is not there leaves the selection as it was; one made
+-- of whole lines (`vip`) switches to visual-line, which tracks a single
+-- cursor, so a multi-cursor set keeps the lines as characterwise selections.
 local function select_textobject(ctx, name)
   local fn = iota.textobject.__defs[name]
-  local sels, primary = {}, 1
-  for i, cur in ipairs(ctx.view:cursors()) do
-    local r = fn(ctx.buffer, cur.head)
-    sels[i] = { anchor = r.from, head = r.to }
-    if cur.primary then primary = i end
+  local cursors = ctx.view:cursors()
+  if #cursors == 1 then
+    local _, head = visual_ends(ctx.buffer, cursors[1])
+    local r = fn(ctx.buffer, head)
+    if r.linewise and r.from_line then
+      vline[ctx.view:id()] = { anchor_line = r.from_line, head = ctx.buffer:line_to_byte(r.to_line) }
+      vline_rebuild(ctx)
+      ctx.view:set_state("visual-line")
+      return
+    end
   end
-  ctx.view:set_selections(sels, primary)
+  map_selections(ctx, function(buf, cur)
+    local _, head = visual_ends(buf, cur)
+    local r = fn(buf, head)
+    if r.to <= r.from then return { anchor = cur.anchor, head = cur.head } end
+    return { anchor = r.from, head = r.to }
+  end)
 end
 
 -- Every text-object key vim exposes after an operator or in visual (§4): the
@@ -3173,6 +3483,7 @@ end, desc = "Return to normal mode" }
 -- `smartcase` pairing.
 iota.search.config.keep_highlight = true
 iota.search.config.smart_case = true
+iota.search.config.rest = resting_place
 
 -- `/` searches for text, so regex, case and whole-word matching are
 -- switched from inside the prompt: M-r, M-c and M-w, the cua package's

@@ -12,6 +12,10 @@
 //! over a sub-range reports matches in buffer coordinates. Searching a
 //! sub-range treats its edges as text boundaries (`\b`, `^`, `$` anchor at
 //! the slice edge) — acceptable v1 semantics, noted in `docs/search.org` §3.
+//! A [`by_line`](SearchSpec::by_line) query is the exception: its context is
+//! always whole lines, and the sub-range only says where a match may start.
+
+use std::ops::{ControlFlow, Range};
 
 use regex::{Regex, RegexBuilder};
 
@@ -39,6 +43,15 @@ pub struct SearchSpec {
     /// in the searched text; a match that itself spans lines counts for the
     /// line it starts on.
     pub first_per_line: bool,
+    /// Treat the text as a list of lines, the way vim's `:s` and sed do,
+    /// rather than as one string (`docs/search.org` §3). Each line's content
+    /// is matched on its own, so `\s+$` cannot consume a newline and join
+    /// two lines, and the empty text after a final newline is not a line. A
+    /// pattern that spells a newline (`\n`) is the one that can match one:
+    /// it then runs over the text from the line it starts on, `\n` matches
+    /// either line ending, and a replacement never removes the newline that
+    /// ends the buffer.
+    pub by_line: bool,
 }
 
 /// The result of enumerating matches: absolute, non-overlapping byte ranges
@@ -53,6 +66,17 @@ pub struct Matches {
     pub clipped: bool,
 }
 
+/// How a compiled query walks the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Walk {
+    /// The text as one string.
+    Whole,
+    /// Each line's content separately ([`SearchSpec::by_line`]).
+    Lines,
+    /// The text as one string, for a by-line pattern that spells a newline.
+    AcrossLines,
+}
+
 /// A compiled query. Compilation failures are user typos, not programmer
 /// errors: the Lua surface reports them as `nil, err` (DESIGN §9).
 #[derive(Debug)]
@@ -62,17 +86,99 @@ pub struct SearchQuery {
     /// (regex specs) or insert verbatim (literal specs).
     expand_replacement: bool,
     first_per_line: bool,
+    walk: Walk,
 }
 
-/// Whether a match starting at `start` shares its line with the previous
-/// kept match — the `first_per_line` filter. `prev_start` is that match's
-/// start; a newline anywhere between the two starts puts them on different
-/// lines.
-fn same_line_as(text: &str, prev_start: Option<usize>, start: usize) -> bool {
-    match prev_start {
-        Some(prev) => !text[prev..start].contains('\n'),
-        None => false,
+/// One match: `range` within `hay`, the string it was found in, which
+/// starts at `hay_at` in the searched text. The haystack rides along so a
+/// replacement can read the captures in the context the match was made in.
+struct Found<'t> {
+    hay: &'t str,
+    hay_at: usize,
+    range: Range<usize>,
+}
+
+impl Found<'_> {
+    fn absolute(&self) -> Range<usize> {
+        self.hay_at + self.range.start..self.hay_at + self.range.end
     }
+}
+
+/// The offset just past the newline that ends the line `at` is on, or `None`
+/// on the last line.
+fn next_line_start(text: &str, at: usize) -> Option<usize> {
+    text[at..].find('\n').map(|i| at + i + 1)
+}
+
+/// `line` without its line ending, `\n` or `\r\n`.
+fn strip_line_ending(line: &str) -> &str {
+    match line.strip_suffix('\n') {
+        Some(rest) => rest.strip_suffix('\r').unwrap_or(rest),
+        None => line,
+    }
+}
+
+/// `pattern` with every newline it spells (`\n`, or the character itself)
+/// outside a character class widened to match `\r\n` as well, or `None` when
+/// it spells none. A newline inside a class (`[,\n]`) counts as spelled but
+/// is left alone: a class matches one character.
+///
+/// Only a spelled newline crosses a line, so the constructs that would match
+/// one in passing are narrowed: `\s`, `\D`, `\W` and negated classes. Without
+/// that `b\s*\n` would run through every empty line below its own.
+fn widen_newlines(pattern: &str) -> Option<String> {
+    const NEWLINE: &str = r"(?:\r?\n)";
+    const NOT_NEWLINE: &str = r"\r\n";
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars().peekable();
+    let mut class_depth = 0usize;
+    let mut spelled = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let escaped = chars.next();
+                if escaped == Some('n') {
+                    spelled = true;
+                    if class_depth == 0 {
+                        out.push_str(NEWLINE);
+                        continue;
+                    }
+                }
+                if let Some(class @ ('s' | 'D' | 'W')) = escaped {
+                    out.push_str(&format!(r"[\{class}&&[^{NOT_NEWLINE}]]"));
+                    continue;
+                }
+                out.push(c);
+                out.extend(escaped);
+            }
+            '\n' => {
+                spelled = true;
+                if class_depth == 0 {
+                    out.push_str(NEWLINE);
+                } else {
+                    out.push(c);
+                }
+            }
+            '[' => {
+                class_depth += 1;
+                out.push(c);
+                // A `]` directly after the opening (or its `^`) is literal.
+                if chars.next_if_eq(&'^').is_some() {
+                    out.push('^');
+                    out.push_str(NOT_NEWLINE);
+                }
+                if chars.next_if_eq(&']').is_some() {
+                    out.push_str(r"\]");
+                }
+            }
+            ']' => {
+                class_depth = class_depth.saturating_sub(1);
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    spelled.then_some(out)
 }
 
 impl SearchQuery {
@@ -82,11 +188,26 @@ impl SearchQuery {
         } else {
             regex::escape(&spec.pattern)
         };
+        let mut walk = Walk::Whole;
+        if spec.by_line {
+            walk = Walk::Lines;
+            if let Some(widened) = widen_newlines(&pattern) {
+                pattern = widened;
+                walk = Walk::AcrossLines;
+            }
+        }
         if spec.whole_word {
             pattern = format!(r"\b(?:{pattern})\b");
         }
+        // Over text that holds several lines, `^` and `$` are line anchors.
+        // CRLF mode puts `$` before the `\r\n` of a buffer that keeps its
+        // CRLF endings, and keeps `.` off the `\r`. A lone line's content
+        // needs neither: its edges are the haystack's.
+        let several_lines = walk != Walk::Lines;
         let regex = RegexBuilder::new(&pattern)
             .case_insensitive(spec.case_insensitive)
+            .multi_line(several_lines)
+            .crlf(several_lines)
             .build()
             .map_err(|e| Error::InvalidPattern {
                 message: e.to_string(),
@@ -95,7 +216,139 @@ impl SearchQuery {
             regex,
             expand_replacement: spec.regex,
             first_per_line: spec.first_per_line,
+            walk,
         })
+    }
+
+    /// The slice of a `len`-byte text this query must see to search `range`
+    /// of it: the range itself, or for a by-line query the whole lines it
+    /// touches, on to the end of the text when a match may run across lines.
+    /// `line_start(at)` and `line_end(at)` bound the line holding `at`, the
+    /// latter past its newline.
+    pub(crate) fn context(
+        &self,
+        range: &ByteRange,
+        len: usize,
+        line_start: impl Fn(usize) -> Result<usize>,
+        line_end: impl Fn(usize) -> Result<usize>,
+    ) -> Result<ByteRange> {
+        match self.walk {
+            Walk::Whole => Ok(range.clone()),
+            Walk::Lines => {
+                let start = line_start(range.start)?;
+                let whole_lines = range.end > start && line_start(range.end)? == range.end;
+                let end = if whole_lines {
+                    range.end
+                } else {
+                    line_end(range.end)?
+                };
+                Ok(start..end)
+            }
+            Walk::AcrossLines => Ok(line_start(range.start)?..len),
+        }
+    }
+
+    /// Visit the matches starting in `within`, in ascending order and never
+    /// overlapping, until `visit` breaks.
+    fn scan<'t>(
+        &self,
+        text: &'t str,
+        within: Range<usize>,
+        mut visit: impl FnMut(Found<'t>) -> ControlFlow<()>,
+    ) {
+        match self.walk {
+            Walk::Lines => {
+                let mut at = 0;
+                loop {
+                    // An empty range still names one line: the one it is on.
+                    if at >= within.end && at > within.start {
+                        return;
+                    }
+                    let next = next_line_start(text, at);
+                    let line = strip_line_ending(&text[at..next.unwrap_or(text.len())]);
+                    let from = within.start.saturating_sub(at);
+                    if from <= line.len()
+                        && self
+                            .scan_from(line, from, |range| {
+                                if at + range.start > within.end {
+                                    return ControlFlow::Break(false);
+                                }
+                                let found = Found {
+                                    hay: line,
+                                    hay_at: at,
+                                    range,
+                                };
+                                match visit(found) {
+                                    ControlFlow::Break(()) => ControlFlow::Break(true),
+                                    ControlFlow::Continue(()) => ControlFlow::Continue(()),
+                                }
+                            })
+                            .is_some_and(|stopped| stopped)
+                    {
+                        return;
+                    }
+                    match next {
+                        Some(next) if next < text.len() => at = next,
+                        _ => return,
+                    }
+                }
+            }
+            Walk::Whole | Walk::AcrossLines => {
+                // The empty text after a by-line search's final newline is
+                // past the last line, so only an unterminated text can match
+                // at its very end.
+                let phantom = self.walk == Walk::AcrossLines && text.ends_with('\n');
+                self.scan_from(text, within.start, |range| {
+                    let past = range.start > within.end
+                        || (range.start == within.end
+                            && !within.is_empty()
+                            && (within.end < text.len() || phantom));
+                    if past {
+                        return ControlFlow::Break(());
+                    }
+                    visit(Found {
+                        hay: text,
+                        hay_at: 0,
+                        range,
+                    })
+                });
+            }
+        }
+    }
+
+    /// Visit the matches in `hay` at or after `from`, honoring
+    /// `first_per_line`; returns what `visit` broke with. After a kept match
+    /// that filter resumes the search on the next line, so a long line's
+    /// other matches are never even enumerated.
+    fn scan_from<B>(
+        &self,
+        hay: &str,
+        from: usize,
+        mut visit: impl FnMut(Range<usize>) -> ControlFlow<B>,
+    ) -> Option<B> {
+        let mut at = from;
+        let mut last_end = None;
+        while at <= hay.len() {
+            let m = self.regex.find_at(hay, at)?;
+            // The `find_iter` rule: an empty match directly after the match
+            // before it is the same place matched twice.
+            if m.is_empty() && last_end == Some(m.end()) {
+                at = m.end() + hay[m.end()..].chars().next().map_or(1, char::len_utf8);
+                continue;
+            }
+            if let ControlFlow::Break(value) = visit(m.range()) {
+                return Some(value);
+            }
+            at = m.end();
+            last_end = Some(m.end());
+            if self.first_per_line {
+                at = at.max(next_line_start(hay, m.start())?);
+                // The first match on a line stands even where the match
+                // before it ended.
+                last_end = None;
+            }
+        }
+        None
     }
 
     /// Enumerate up to `cap` matches in `text`, reporting ranges shifted by
@@ -105,8 +358,20 @@ impl SearchQuery {
     /// caller's degenerate case to filter (the search session treats an empty
     /// pattern as an idle session, `docs/search.org` §12).
     pub fn find_all(&self, text: &str, base: usize, cap: usize) -> Matches {
+        self.find_all_within(text, base, 0..text.len(), cap)
+    }
+
+    /// [`find_all`](Self::find_all) over the matches starting in `within`,
+    /// a range of `text`, the rest of which is only context.
+    pub(crate) fn find_all_within(
+        &self,
+        text: &str,
+        base: usize,
+        within: Range<usize>,
+        cap: usize,
+    ) -> Matches {
         // The uncancellable closure makes the None arm unreachable.
-        self.find_all_cancellable(text, base, cap, || false)
+        self.gather(text, base, within, cap, || false)
             .unwrap_or(Matches {
                 ranges: Vec::new(),
                 clipped: false,
@@ -124,26 +389,36 @@ impl SearchQuery {
         text: &str,
         base: usize,
         cap: usize,
+        cancelled: impl FnMut() -> bool,
+    ) -> Option<Matches> {
+        self.gather(text, base, 0..text.len(), cap, cancelled)
+    }
+
+    fn gather(
+        &self,
+        text: &str,
+        base: usize,
+        within: Range<usize>,
+        cap: usize,
         mut cancelled: impl FnMut() -> bool,
     ) -> Option<Matches> {
         let mut ranges = Vec::new();
         let mut clipped = false;
-        let mut last_kept = None;
-        for m in self.regex.find_iter(text) {
+        let mut aborted = false;
+        self.scan(text, within, |found| {
             if cancelled() {
-                return None;
-            }
-            if self.first_per_line && same_line_as(text, last_kept, m.start()) {
-                continue;
+                aborted = true;
+                return ControlFlow::Break(());
             }
             if ranges.len() == cap {
                 clipped = true;
-                break;
+                return ControlFlow::Break(());
             }
-            last_kept = Some(m.start());
-            ranges.push(base + m.start()..base + m.end());
-        }
-        Some(Matches { ranges, clipped })
+            let m = found.absolute();
+            ranges.push(base + m.start..base + m.end);
+            ControlFlow::Continue(())
+        });
+        (!aborted).then_some(Matches { ranges, clipped })
     }
 
     /// The first match at or after absolute offset `from`. Searching with
@@ -154,9 +429,13 @@ impl SearchQuery {
         if start > text.len() {
             return None;
         }
-        self.regex
-            .find_at(text, start)
-            .map(|m| base + m.start()..base + m.end())
+        let mut first = None;
+        self.scan(text, start..text.len(), |found| {
+            let m = found.absolute();
+            first = Some(base + m.start..base + m.end);
+            ControlFlow::Break(())
+        });
+        first
     }
 
     /// Build the replace-all batch: one delete + insert pair per match, in
@@ -174,8 +453,21 @@ impl SearchQuery {
         replacement: &str,
         cap: usize,
     ) -> Result<(Vec<EditOp>, usize)> {
+        self.replace_ops_within(text, base, 0..text.len(), replacement, cap)
+    }
+
+    /// [`replace_ops`](Self::replace_ops) over the matches starting in
+    /// `within`, as [`find_all_within`](Self::find_all_within) finds them.
+    pub(crate) fn replace_ops_within(
+        &self,
+        text: &str,
+        base: usize,
+        within: Range<usize>,
+        replacement: &str,
+        cap: usize,
+    ) -> Result<(Vec<EditOp>, usize)> {
         // The uncancellable closure makes the None arm unreachable.
-        self.replace_ops_cancellable(text, base, replacement, cap, || false)
+        self.gather_ops(text, base, within, replacement, cap, || false)
             .unwrap_or(Ok((Vec::new(), 0)))
     }
 
@@ -190,41 +482,68 @@ impl SearchQuery {
         base: usize,
         replacement: &str,
         cap: usize,
+        cancelled: impl FnMut() -> bool,
+    ) -> Option<Result<(Vec<EditOp>, usize)>> {
+        self.gather_ops(text, base, 0..text.len(), replacement, cap, cancelled)
+    }
+
+    fn gather_ops(
+        &self,
+        text: &str,
+        base: usize,
+        within: Range<usize>,
+        replacement: &str,
+        cap: usize,
         mut cancelled: impl FnMut() -> bool,
     ) -> Option<Result<(Vec<EditOp>, usize)>> {
         let mut ops = Vec::new();
         let mut count = 0usize;
-        let mut last_kept = None;
-        for caps in self.regex.captures_iter(text) {
+        let mut aborted = false;
+        let mut over_cap = false;
+        self.scan(text, within, |found| {
             if cancelled() {
-                return None;
-            }
-            // `get(0)` is the whole match and always present.
-            let Some(m) = caps.get(0) else { continue };
-            if self.first_per_line && same_line_as(text, last_kept, m.start()) {
-                continue;
+                aborted = true;
+                return ControlFlow::Break(());
             }
             if count == cap {
-                return Some(Err(Error::TooManyMatches { cap }));
+                over_cap = true;
+                return ControlFlow::Break(());
             }
-            last_kept = Some(m.start());
-            let new_text = if self.expand_replacement {
-                let mut dst = String::new();
-                caps.expand(replacement, &mut dst);
-                dst
-            } else {
-                replacement.to_owned()
-            };
+            let m = found.absolute();
+            let mut end = m.end;
+            if self.walk == Walk::AcrossLines && end == text.len() {
+                end = m.start + strip_line_ending(&text[m.clone()]).len();
+            }
             ops.push(EditOp::Delete {
-                range: base + m.start()..base + m.end(),
+                range: base + m.start..base + end,
             });
             ops.push(EditOp::Insert {
-                at: base + m.start(),
-                text: new_text,
+                at: base + m.start,
+                text: self.expand(&found, replacement),
             });
             count += 1;
+            ControlFlow::Continue(())
+        });
+        if aborted {
+            return None;
+        }
+        if over_cap {
+            return Some(Err(Error::TooManyMatches { cap }));
         }
         Some(Ok((ops, count)))
+    }
+
+    /// The text that replaces `found`.
+    fn expand(&self, found: &Found<'_>, replacement: &str) -> String {
+        if !self.expand_replacement || !replacement.contains('$') {
+            return replacement.to_owned();
+        }
+        let mut dst = String::new();
+        // A search from a match's own start finds that match again.
+        if let Some(caps) = self.regex.captures_at(found.hay, found.range.start) {
+            caps.expand(replacement, &mut dst);
+        }
+        dst
     }
 }
 
@@ -403,6 +722,106 @@ mod tests {
             .unwrap()
             .find_all(text, 0, 100);
         assert_eq!(all.ranges.len(), 5);
+    }
+
+    /// A kept match sends the scan to the next line, so its cost does not
+    /// depend on how many matches the rest of the line holds: the probe runs
+    /// once for each one looked at.
+    #[test]
+    fn first_per_line_looks_at_one_match_per_line() {
+        let s = SearchSpec {
+            first_per_line: true,
+            ..spec("a")
+        };
+        let text = format!("{0}\n{0}\n", "a".repeat(10_000));
+        let mut probes = 0;
+        let found = SearchQuery::compile(&s)
+            .unwrap()
+            .find_all_cancellable(&text, 0, MATCH_CAP, || {
+                probes += 1;
+                false
+            })
+            .unwrap();
+        assert_eq!(found.ranges, vec![0..1, 10_001..10_002]);
+        assert!(probes <= 5, "{probes} probes for two lines");
+    }
+
+    #[test]
+    fn anchors_match_at_every_line() {
+        assert_eq!(find(&regex_spec("^"), "a\nb"), vec![0..0, 2..2]);
+        assert_eq!(find(&regex_spec("a$"), "a\na\nab"), vec![0..1, 2..3]);
+        assert_eq!(find(&regex_spec("^b"), "ab\nb"), vec![3..4]);
+        let q = SearchQuery::compile(&regex_spec("^b")).unwrap();
+        assert_eq!(q.find_first("ab\nb", 0, 1), Some(3..4));
+    }
+
+    /// `$` stops before a `\r\n` and never between its two bytes.
+    #[test]
+    fn anchors_treat_crlf_as_one_line_ending() {
+        assert_eq!(find(&regex_spec("$"), "a\r\nb\r\n"), vec![1..1, 4..4, 6..6]);
+        assert_eq!(find(&regex_spec("a.*$"), "ab\r\nc"), vec![0..2]);
+    }
+
+    fn replaced(s: &SearchSpec, text: &str, with: &str) -> String {
+        let mut buf = crate::buffer::Buffer::from(text);
+        buf.replace_all(s, with, None).unwrap();
+        buf.text()
+    }
+
+    /// With `by_line` a line is its text without its ending, the empty tail
+    /// after a final newline is no line, and only a spelled newline crosses.
+    #[test]
+    fn by_line_keeps_to_the_text_of_each_line() {
+        let by_line = |pattern: &str| SearchSpec {
+            by_line: true,
+            ..regex_spec(pattern)
+        };
+        for (pattern, text, with, want) in [
+            ("$", "a\nb\n", "!", "a!\nb!\n"),
+            ("$", "a\r\nb\r\n", "!", "a!\r\nb!\r\n"),
+            ("^", "a\n\nb", "> ", "> a\n> \n> b"),
+            (r"\s+$", "a \n\n\nb\t\n", "", "a\n\n\nb\n"),
+            (r"[^a]+", "ab\ncd\n", "-", "a-\n-\n"),
+            (r"a\nb", "a\r\nb\n", "x", "x\n"),
+            (r"b\s*\n", "b \n\nc\n", "-", "-\nc\n"),
+            (r"[^x]*\n", "ab\ncd\n", "", "\n"),
+            (r"\n", "a\nb\n", ",", "a,b,\n"),
+            (r"[,\n]", "a,b\nc", ";", "a;b;c"),
+        ] {
+            assert_eq!(
+                replaced(&by_line(pattern), text, with),
+                want,
+                "{pattern:?} on {text:?}"
+            );
+        }
+        // Without it a class that includes the newline takes it.
+        assert_eq!(replaced(&regex_spec(r"\s+$"), "a \n\nb", ""), "a\nb");
+    }
+
+    #[test]
+    fn widened_patterns_leave_escapes_and_classes_as_they_mean() {
+        assert_eq!(
+            widen_newlines(r"a\\n[^\]x]"),
+            None,
+            "an escaped backslash, then n"
+        );
+        assert_eq!(widen_newlines(r"a\n").as_deref(), Some(r"a(?:\r?\n)"));
+        for pattern in [
+            r"[]a]\n",
+            r"[^]a]\n",
+            r"[\n\s]\n",
+            r"\W\D[^\s,]\n",
+            "[[:space:]]\n",
+        ] {
+            let widened = widen_newlines(pattern).unwrap();
+            assert!(
+                Regex::new(&widened).is_ok(),
+                "{pattern:?} became {widened:?}"
+            );
+        }
+        let not_bracket = Regex::new(&widen_newlines(r"^[^]a]\n").unwrap()).unwrap();
+        assert!(not_bracket.is_match("b\n"));
+        assert!(!not_bracket.is_match("]\n") && !not_bracket.is_match("a\n"));
     }
 
     #[test]

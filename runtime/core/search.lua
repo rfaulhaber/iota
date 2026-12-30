@@ -11,7 +11,10 @@ iota.search = iota.search or {}
 -- Package-tunable policy (docs/search.org §6): `keep_highlight` leaves the
 -- match overlay up after an accepted search (vim's hlsearch model;
 -- `search-clear` takes it down); `smart_case` resolves an unset case toggle
--- from the pattern (all-lowercase → insensitive).
+-- from the pattern (all-lowercase → insensitive); `rest(buf, pos)` says
+-- where a bare caret put at `pos` settles, for a package whose carets do not
+-- stay everywhere they are put (vim's never sits past a line's last
+-- character).
 iota.search.config = {
   keep_highlight = false,
   smart_case = false,
@@ -160,6 +163,18 @@ local function jump(ctx, range, select)
   ctx.view:set_selections(sels, primary)
 end
 
+-- The index of the first match a forward search from `pos` moves to. With a
+-- bare caret, a match whose resting place is `pos` is the one the caret is
+-- already on, though it begins further along: `$` matches past the character
+-- the caret settles on, and would otherwise be found again on every repeat.
+local function first_after(buf, matches, pos, select)
+  local rest = not select and iota.search.config.rest
+  for i, m in ipairs(matches) do
+    if m.from > pos and not (rest and rest(buf, m.from) <= pos) then return i end
+  end
+  return nil
+end
+
 -- The current match: nearest in the session's direction from where the
 -- search *began* — typing extends the pattern but never re-anchors, so a
 -- growing pattern refines the same landing spot (vim incsearch's rule). A
@@ -167,7 +182,7 @@ end
 -- begins exactly at the anchor (vim's `/`, which never lands on the match
 -- under the cursor); emacs's isearch and cua's Find keep the inclusive
 -- default.
-local function pick_current(session)
+local function pick_current(buf, session)
   local matches, from = session.matches, session.anchor
   if #matches == 0 then return nil end
   if session.direction == "backward" then
@@ -176,8 +191,9 @@ local function pick_current(session)
     end
     return #matches
   end
+  if session.skip_current then return first_after(buf, matches, from, session.select) or 1 end
   for i, m in ipairs(matches) do
-    if m.from > from or (m.from == from and not session.skip_current) then return i end
+    if m.from >= from then return i end
   end
   return 1
 end
@@ -243,7 +259,7 @@ local function refresh(ctx, session)
     ctx.view:search_scan_cancel()
   end
   session.matches, session.clipped = matches, matches.clipped
-  session.current = pick_current(session)
+  session.current = pick_current(ctx.buffer, session)
   paint(ctx.view, matches, session.current)
   if session.live then
     if session.current then
@@ -265,7 +281,7 @@ function iota.search.__install(view, matches)
   if not session or not session.pending then return end
   session.pending = nil
   session.matches, session.clipped = matches, matches.clipped
-  session.current = pick_current(session)
+  session.current = pick_current(view:buffer(), session)
   paint(view, matches, session.current)
   if session.live then
     local ctx = { view = view }
@@ -443,14 +459,12 @@ end, { desc = "Start an incremental search backward" })
 
 -- The n-th match stepping from `pos` (exclusive) in one direction, with
 -- wrap-around; returns the index and whether the step wrapped.
-local function nth_from(matches, pos, forward, n)
+local function nth_from(buf, matches, pos, forward, n, select)
   local count = #matches
   if count == 0 then return nil, false end
   local base, wrapped
   if forward then
-    for i, m in ipairs(matches) do
-      if m.from > pos then base = i break end
-    end
+    base = first_after(buf, matches, pos, select)
     wrapped = base == nil or base + n - 1 > count
     base = base or 1
     return ((base - 1 + (n - 1)) % count) + 1, wrapped
@@ -486,7 +500,7 @@ local function repeat_search(ctx, reverse)
   end
   local _, primary = primary_of(ctx.view:cursors())
   local pos = math.min(primary.anchor, primary.head)
-  local index, wrapped = nth_from(matches, pos, forward, ctx.count or 1)
+  local index, wrapped = nth_from(ctx.buffer, matches, pos, forward, ctx.count or 1, last.select ~= false)
   jump(ctx, matches[index], last.select ~= false)
   if session then
     session.matches, session.clipped = matches, matches.clipped
@@ -648,30 +662,88 @@ end
 
 local rp_leave  -- forward: rp_advance ends the session on exhaustion/error
 
--- Find the next candidate at or after `session.at`, refresh the overlay
--- (remaining matches, candidate painted current) and the prompt. Ends the
--- session when nothing remains.
-local function rp_advance(ctx, session)
-  local buf = ctx.buffer
-  local matches, err = buf:find_all({
+-- The spec of the session's pattern over `[from, to)`.
+local function rp_spec(session, from, to)
+  return {
     pattern = session.spec.pattern,
     regex = session.spec.regex,
     case_insensitive = session.spec.case_insensitive,
     whole_word = session.spec.whole_word,
-    in_range = { from = session.at, to = buf:len_bytes() },
-  })
-  if not matches then
-    rp_leave(ctx, "replace: " .. err.message)
-    return
+    first_per_line = session.spec.first_per_line,
+    by_line = session.spec.by_line,
+    in_range = { from = from, to = to },
+  }
+end
+
+-- Where the session's range ends in the text as it stands: a distance from
+-- the end of the buffer, which replacements inside the range leave alone.
+local function rp_end(session, buf)
+  return math.max(buf:len_bytes() - session.tail, session.at)
+end
+
+-- Gather the matches still to ask about, from `session.at` on. They are
+-- found once and then walked, not searched for again after each answer: what
+-- a replacement inserted must neither match nor become the place `^` or `\b`
+-- anchors to, so the answers `y y y` leave what replacing everything would.
+local function rp_gather(session, buf)
+  local to = rp_end(session, buf)
+  local matches, err = buf:find_all(rp_spec(session, session.at, to))
+  if not matches then return nil, err end
+  session.matches, session.index, session.shift = matches, 1, 0
+  session.version = buf:version()
+  return true
+end
+
+-- Put the next candidate to the user: refresh the overlay (remaining
+-- matches, candidate painted current) and the prompt. Ends the session when
+-- nothing remains. The matches are offsets into the text as gathered, so
+-- they are gathered again when it was clipped at the cap, or when something
+-- other than this session's own replacements edited the buffer.
+local function rp_advance(ctx, session)
+  local buf = ctx.buffer
+  local matches = session.matches
+  local spent = matches and session.index > #matches
+  if not session.done
+    and (not matches or buf:version() ~= session.version or (spent and matches.clipped)) then
+    local ok, err = rp_gather(session, buf)
+    if not ok then
+      rp_leave(ctx, "replace: " .. err.message)
+      return
+    end
+    matches = session.matches
   end
-  if #matches == 0 then
+  if session.index > #matches or buf:version() ~= session.version then
     rp_leave(ctx, session.replaced .. " replacement" .. (session.replaced == 1 and "" or "s"))
     return
   end
-  session.candidate = matches[1]
-  paint(ctx.view, matches, 1)
+  local left = {}
+  for i = session.index, #matches do
+    left[#left + 1] = { from = matches[i].from + session.shift, to = matches[i].to + session.shift }
+  end
+  session.candidate = left[1]
+  paint(ctx.view, left, 1)
   jump(ctx, session.candidate, true)
-  iota.status("replace? y/n/!/q  (" .. #matches .. (matches.clipped and "+" or "") .. " left)")
+  iota.status("replace? y/n/!/q  (" .. #left .. (matches.clipped and "+" or "") .. " left)")
+end
+
+-- Step past the current candidate, whose text now ends at `to`. `at` is
+-- where a fresh gather would resume: past a zero-width match by one scalar,
+-- not one cluster, since the next match may begin at the very next scalar
+-- (docs/text-units.org TU-6), and on the next line when each line gets one.
+local function rp_step(ctx, session, to, empty)
+  local buf = ctx.buffer
+  local at = to
+  if empty then at = buf:next_boundary(to, "char") or buf:len_bytes() + 1 end
+  if session.spec.first_per_line then
+    local next_line = buf:byte_to_line(session.candidate.from) + 1
+    at = next_line < buf:len_lines() and math.max(to, buf:line_to_byte(next_line)) or buf:len_bytes() + 1
+  end
+  session.index = session.index + 1
+  -- At the end there is nothing left to gather, only to walk: a match there
+  -- would have been part of this set.
+  session.done = at >= rp_end(session, buf)
+  session.at = math.min(at, buf:len_bytes())
+  rp_advance(ctx, session)
 end
 
 -- Leave the replace-pending state, clearing session, overlay, and echoing
@@ -688,53 +760,36 @@ end
 
 -- Replace the current candidate: one scoped replace_all over exactly the
 -- candidate's range — one apply, one undo node, capture expansion included.
--- The next search position skips the inserted text (its length recovered
--- from the buffer-length delta), stepping one boundary on a zero-width
--- insertion so the scan always advances.
+-- `first_per_line` holds it to the one match that begins there.
 local function rp_accept(ctx, session)
   local buf = ctx.buffer
   local cand = session.candidate
   local before = buf:len_bytes()
-  local count, err = buf:replace_all({
-    pattern = session.spec.pattern,
-    regex = session.spec.regex,
-    case_insensitive = session.spec.case_insensitive,
-    whole_word = session.spec.whole_word,
-    in_range = { from = cand.from, to = cand.to },
-  }, session.replacement)
+  local spec = rp_spec(session, cand.from, cand.to)
+  spec.first_per_line = true
+  local count, err = buf:replace_all(spec, session.replacement)
   if not count then
     rp_leave(ctx, "replace: " .. err.message)
     return
   end
   session.replaced = session.replaced + count
-  local inserted = (cand.to - cand.from) + (buf:len_bytes() - before)
-  session.at = cand.from + inserted
-  -- Past a zero-width match by one scalar, not one cluster: the next match
-  -- may begin at the very next scalar (docs/text-units.org TU-6).
-  if inserted == 0 then
-    session.at = buf:next_boundary(session.at, "char") or buf:len_bytes()
-  end
-  rp_advance(ctx, session)
+  local grown = buf:len_bytes() - before
+  session.shift = session.shift + grown
+  session.version = buf:version()
+  rp_step(ctx, session, cand.to + grown, cand.to + grown == cand.from)
 end
 
 local function rp_skip(ctx, session)
   local cand = session.candidate
-  session.at = cand.to > cand.from and cand.to
-    or (ctx.buffer:next_boundary(cand.from, "char") or ctx.buffer:len_bytes())
-  rp_advance(ctx, session)
+  rp_step(ctx, session, cand.to, cand.to == cand.from)
 end
 
--- Replace everything from the current candidate to the end as one batch —
--- one undo node for the tail, matching §8.1.
+-- Replace everything from the current candidate to the end of the range as
+-- one batch — one undo node for the tail, matching §8.1.
 local function rp_all(ctx, session)
   local buf = ctx.buffer
-  local count, err = buf:replace_all({
-    pattern = session.spec.pattern,
-    regex = session.spec.regex,
-    case_insensitive = session.spec.case_insensitive,
-    whole_word = session.spec.whole_word,
-    in_range = { from = session.candidate.from, to = buf:len_bytes() },
-  }, session.replacement)
+  local spec = rp_spec(session, session.candidate.from, rp_end(session, buf))
+  local count, err = buf:replace_all(spec, session.replacement)
   if not count then
     rp_leave(ctx, "replace: " .. err.message)
     return
@@ -776,9 +831,10 @@ iota.state.define("replace-pending", {
   },
 })
 
--- Begin interactive replace from the primary cursor (docs/search.org §8.3).
--- opts take the spec flags; the pattern defaults from the last search when
--- omitted (nil pattern + a last search → its pattern and flags).
+-- Begin interactive replace from the primary cursor (docs/search.org §8.3)
+-- to the end of the buffer. opts take the spec flags, `in_range` among them
+-- to run over `{ from, to }` instead; the pattern defaults from the last
+-- search when omitted (nil pattern + a last search → its pattern and flags).
 function iota.search.replace_interactive(ctx, pattern, replacement, opts)
   opts = opts or {}
   if (not pattern or #pattern == 0) and iota.search.last then
@@ -790,16 +846,20 @@ function iota.search.replace_interactive(ctx, pattern, replacement, opts)
     return
   end
   local _, primary = primary_of(ctx.view:cursors())
+  local range = opts.in_range
   rsessions[ctx.view:id()] = {
     spec = {
       pattern = pattern,
       regex = opts.regex or false,
       case_insensitive = opts.case_insensitive or false,
       whole_word = opts.whole_word or false,
+      first_per_line = opts.first_per_line or false,
+      by_line = opts.by_line or false,
     },
     replacement = replacement,
     resting = ctx.view:state(),
-    at = math.min(primary.anchor, primary.head),
+    at = range and range.from or math.min(primary.anchor, primary.head),
+    tail = range and ctx.buffer:len_bytes() - range.to or 0,
     replaced = 0,
   }
   ctx.view:set_state("replace-pending")

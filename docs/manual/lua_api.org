@@ -182,8 +182,7 @@ buffer resources: free one when done.
   telling its language server. Closing twice is a no-op.
 
 ** Search
-A search takes a spec: a Query (below) or a plain table with the same
-fields, ~{ pattern, regex, case_insensitive, whole_word, in_range }~.
+A search takes a spec: a Query (below) or a plain table with the same fields, ~{ pattern, regex, case_insensitive, whole_word, in_range, first_per_line, by_line }~. In a regex ~^~ and ~$~ match at every line's start and end, before a =\r\n= as before a =\n=. ~first_per_line~ keeps only the first match starting on each line. ~by_line~ matches each line on its own, without its line ending, so nothing but a =\n= spelled in the pattern matches or crosses a newline, and a replacement never removes the buffer's final one: the rule =sed= and vim's =:s= follow.
 - ~Buffer:find_all(spec)~ :: Every match as a list of ~{ from, to }~
   tables in buffer order, with a ~clipped~ field set when the list was
   cut at the match cap; ~nil, err~ when the pattern does not compile.
@@ -420,7 +419,10 @@ other key of a node is the next token of a longer sequence.
   base's binding), ~fallback(ctx)~ (called with the key no map bound:
   self-insert in an insert state, nothing in a modal one),
   ~on_enter(ctx)~ and ~on_exit(ctx)~ (hooks fired after the command
-  that switched state), ~commit(ctx)~ (receives committed text such as
+  that switched state), ~settle(ctx)~ (run after every command that
+  leaves the view in this state, once those hooks have fired: the one
+  place to hold what the state promises about the caret, as vim's
+  normal state keeps it on a character), ~commit(ctx)~ (receives committed text such as
   a paste in ~ctx.text~ instead of the buffer), ~timeout~ (false for
   prefixes that wait forever, a number of milliseconds to override the
   ambiguity timeout), ~count = "prefix"~ (leading digits are a
@@ -518,8 +520,8 @@ operator-pending pieces.
   ~linewise~ when it is lines) or nil. ~opts.desc~ describes it.
 - ~iota.textobject.describe(name)~ :: ~{ desc }~ or nil.
 - ~iota.operator.define(name, def)~ :: Register the operator ~name~.
-  ~def~: ~apply(region, ctx)~ returning the edits for one cursor's
-  region; ~after~, the state to rest in once applied (omit it to leave
+  ~def~: ~apply(region, ctx, regions)~ returning the edits for one
+  cursor's region, with every cursor's beside it; ~after~, the state to rest in once applied (omit it to leave
   the state alone); ~collect(ctx, regions, region_fn)~, run once on
   the pre-edit regions, where a yank reads text before a delete lands,
   with the region builder ~run~ was given so an operator that defers
@@ -531,6 +533,9 @@ operator-pending pieces.
   region with ~region_fn(buf, cursor)~ against the pre-edit text, run
   ~op.apply~ per cursor, apply the batch in one undo node, run
   ~op.collect~ and ~op.rest~, and switch to ~op.after~ when set.
+  Cursors whose regions coincide are one application, and deletes that
+  overlap remove their union. Carets rest at each region's start; for
+  whole lines, at the start of the first.
 - ~iota.op.enter(ctx, op_name)~ :: Make ~op_name~ pending on the view
   with the current count and register, and switch to the
   "operator-pending" state.
@@ -557,6 +562,8 @@ operator-pending pieces.
   object yields at ~cursor~.
 - ~iota.op.region_linewise(buf, cursor, count)~ :: ~count~ whole lines
   from the cursor's line, flagged ~linewise~.
+- ~iota.op.region_lines(buf, from_line, to_line)~ :: Those whole lines as a region, flagged ~linewise~ and naming them as ~from_line~ and ~to_line~. ~to_line~ is clamped to the last line. A region that ends with a last line lacking a final newline takes the newline before its first line instead, so that deleting it removes the lines: read the lines with ~iota.op.lines_of~, not from the offsets.
+- ~iota.op.lines_of(buf, region)~ :: The first and last line ~region~ touches, or nil when it is empty.
 - ~iota.op.move(ctx, motion)~ :: Plain movement: collapse every cursor
   to the motion's target.
 - ~iota.op.extend(ctx, motion)~ :: Selection-extending movement: move
@@ -672,6 +679,7 @@ space and word, punctuation counting as word).
   toggles.
 - =iota.search.last= :: The last accepted search as its spec, or nil:
   what =search-next= repeats.
+- ~iota.search.config.rest(buf, pos)~ :: Set by a package whose bare caret does not stay everywhere it is put: the place a caret put at ~pos~ settles. A forward search with ~select = false~ counts a match that rests at the caret as the one it is already on. The vim package sets it.
 - ~iota.search.replace_all(buffer, spec, replacement)~ :: Replace every
   match of ~spec~ as one undo node. Small buffers replace
   synchronously; over the threshold the edit batch is gathered on a
@@ -680,8 +688,9 @@ space and word, punctuation counting as word).
   times.
 - ~iota.search.replace_interactive(ctx, pattern, replacement, opts)~ ::
   Begin interactive replace from the primary cursor, asking at each
-  match. ~opts~ takes the spec flags; a nil ~pattern~ reuses the last
-  search's pattern and flags.
+  match. ~opts~ takes the spec flags, ~first_per_line~ and ~by_line~
+  included; with ~in_range~ it asks at the matches in that range
+  instead. A nil ~pattern~ reuses the last search's pattern and flags.
 - ~Workspace:search_async(spec)~ :: Start a streaming search over the
   workspace's files for ~spec~: a ProjectSearch handle, or ~nil, err~
   when the workspace has no root or the pattern does not compile.
@@ -1049,6 +1058,7 @@ Loaded by ~require("vim")~; these exist only then.
 - ~iota.vim.last_line(buf)~ :: The last line that holds text (the empty
   line after a trailing newline does not count), where =G= and the ex
   =$= stop.
+- ~iota.vim.line_ending(buf, line)~ :: The line break ~line~ ends in, or the one before it when it is the last: what text put there should break its lines with.
 - ~iota.vim.leave_visual(ctx)~ :: Leave whichever visual state the
   view is in, as its =<esc>= would — recording the selection for =gv=
   and ='<=/='>=, collapsing to one caret in normal — and return

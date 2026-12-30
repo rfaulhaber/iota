@@ -341,9 +341,9 @@ impl Buffer {
     pub fn find_all(&self, spec: &SearchSpec, range: Option<ByteRange>) -> Result<Matches> {
         let query = SearchQuery::compile(spec)?;
         let range = self.validate_search_range(range)?;
-        let base = range.start;
-        let text = self.store.slice(range);
-        Ok(query.find_all(&text, base, MATCH_CAP))
+        let (text, base) = self.search_context(&query, &range)?;
+        let within = range.start - base..range.end - base;
+        Ok(query.find_all_within(&text, base, within, MATCH_CAP))
     }
 
     /// The first match of `spec` at or after byte offset `from`. The whole
@@ -374,9 +374,9 @@ impl Buffer {
     ) -> Result<usize> {
         let query = SearchQuery::compile(spec)?;
         let range = self.validate_search_range(range)?;
-        let base = range.start;
-        let text = self.store.slice(range);
-        let (ops, count) = query.replace_ops(&text, base, replacement, MATCH_CAP)?;
+        let (text, base) = self.search_context(&query, &range)?;
+        let within = range.start - base..range.end - base;
+        let (ops, count) = query.replace_ops_within(&text, base, within, replacement, MATCH_CAP)?;
         let applied = self.apply(&ops)?;
         // Match ranges never overlap (find_iter semantics), so the
         // conservative drop rule is unreachable for a replace batch; a unit
@@ -388,6 +388,25 @@ impl Buffer {
             );
         }
         Ok(count)
+    }
+
+    /// The text `query` must see to search `range`, and its buffer offset.
+    fn search_context(&self, query: &SearchQuery, range: &ByteRange) -> Result<(String, usize)> {
+        let context = query.context(
+            range,
+            self.store.len_bytes(),
+            |at| self.line_to_byte(self.byte_to_line(at)?),
+            |at| {
+                let next = self.byte_to_line(at)? + 1;
+                if next < self.len_lines() {
+                    self.line_to_byte(next)
+                } else {
+                    Ok(self.store.len_bytes())
+                }
+            },
+        )?;
+        let base = context.start;
+        Ok((self.store.slice(context), base))
     }
 
     fn validate_search_range(&self, range: Option<ByteRange>) -> Result<ByteRange> {

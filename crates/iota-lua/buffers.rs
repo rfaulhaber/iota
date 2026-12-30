@@ -307,6 +307,34 @@ async fn kill_buffer_rehomes_windows_and_refuses_unsaved_changes() {
     assert_eq!(buffer_count(&rt), 1);
 }
 
+/// `:bd! name` closes the buffer it names whatever is unsaved in it, and
+/// `:bd!` alone the one in the window.
+#[tokio::test]
+async fn ex_bd_bang_closes_the_buffer_it_names() {
+    for command in ["bd!", "bdelete!"] {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let a = write(&dir, "a.txt", "alpha");
+        let b = write(&dir, "b.txt", "beta");
+        cmd(&mut r, &rt, &mut d, v, "edit", &[&a]);
+        drive_io(&rt, &mut d).await;
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "!").unwrap();
+        cmd(&mut r, &rt, &mut d, v, "edit", &[&b]);
+        drive_io(&rt, &mut d).await;
+        let (vb, _) = focused(&rt);
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, vb, "?").unwrap();
+        assert_eq!(buffer_count(&rt), 2);
+
+        cmd(&mut r, &rt, &mut d, vb, command, &["a.txt"]);
+        assert_eq!(buffer_count(&rt), 1, "{command} a.txt");
+        assert_eq!(view_text(&rt, vb), "?beta", "{command} a.txt");
+
+        cmd(&mut r, &rt, &mut d, vb, command, &[]);
+        let (vs, _) = focused(&rt);
+        assert_eq!(view_text(&rt, vs), "", "{command}");
+    }
+}
+
 /// `edit` in one of two windows on the same buffer switches only that window
 /// (the other keeps showing the old buffer) — the item-72 flip is gone.
 #[tokio::test]
