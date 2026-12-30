@@ -552,7 +552,7 @@ impl UserData for ViewHandle {
             Self::with_editor(lua, |editor| {
                 let view = editor.view(this.id).ok_or_else(view_closed)?;
                 let buffer = editor.buffer(view.buffer_id()).ok_or_else(view_closed)?;
-                let top_line = buffer.byte_to_line(view.scroll_top()).unwrap_or(0);
+                let top_line = buffer.byte_to_line(view.scroll_top(buffer)).unwrap_or(0);
                 let out = lua.create_table()?;
                 out.set("top_line", top_line)?;
                 out.set("height", view.viewport_height())?;
@@ -562,7 +562,8 @@ impl UserData for ViewHandle {
 
         // Move the primary caret one step in `direction`; `opts.unit` picks the
         // horizontal step and the boundary a vertical step floors to
-        // (docs/text-units.org TU-2, TU-3).
+        // (docs/text-units.org TU-2, TU-3). Returns whether the caret moved,
+        // which is what ends a counted loop at the edge of the text.
         methods.add_method(
             "move",
             |lua, this, (direction, opts): (String, Option<Table>)| {
@@ -574,14 +575,16 @@ impl UserData for ViewHandle {
                     // failed motion-break is ignored rather than propagated.
                     let _ = editor.undo_break_on_motion(this.id);
                     let Some(target) = target_offset(editor, this.id, motion, unit) else {
-                        return Ok(());
+                        return Ok(false);
                     };
-                    if let Some((view, buffer)) = editor.view_and_buffer_mut(this.id) {
-                        view.primary()
-                            .move_to(buffer, target)
-                            .map_err(mlua::Error::external)?;
-                    }
-                    Ok(())
+                    let Some((view, buffer)) = editor.view_and_buffer_mut(this.id) else {
+                        return Ok(false);
+                    };
+                    let moved = view.primary().head_offset(buffer) != Some(target);
+                    view.primary()
+                        .move_to(buffer, target)
+                        .map_err(mlua::Error::external)?;
+                    Ok(moved)
                 })
             },
         );

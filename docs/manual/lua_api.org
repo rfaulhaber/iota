@@ -137,6 +137,9 @@ staleness guard described above.
   at the end of the buffer. The step every motion is built from.
 - ~Buffer:prev_boundary(offset, unit)~ :: The previous position; nil at
   the start.
+- ~Buffer:snap_to_boundary(offset, unit)~ :: The nearest position at or before ~offset~, which is ~offset~ itself when it is one. Where a byte column taken from another line lands without splitting a character.
+- ~Buffer:row_spans(first, last, left, right, unit)~ :: The rows of a rectangle, for the lines ~first~ to ~last~: a list of ~{ from, to, stop }~, the offsets of byte columns ~left~ and ~right~ on that line, each snapped to a position and clamped to the line's content, and of the content's end. One call for the whole block.
+- ~Buffer:find_unmatched(open, close, offset, dir)~ :: The bracket that closes or opens the pair around ~offset~, counting nested pairs: with ~dir~ "forward" (the default) the first unmatched ~close~ after ~offset~, with "backward" the first unmatched ~open~ before it; nil when there is none. A bracket at ~offset~ itself is not counted. ~open~ and ~close~ are one character each, and different.
 
 ** Editing
 - ~Buffer:insert(offset, text)~ :: Insert ~text~ at ~offset~.
@@ -261,7 +264,8 @@ node.
 - ~View:move(direction, opts)~ :: Move the primary caret one step:
   "left", "right", "up", "down", "line_start" (or "home") or
   "line_end" (or "end"). ~opts.unit~ ("grapheme" or "char") picks the
-  horizontal step and the boundary a vertical step floors to.
+  horizontal step and the boundary a vertical step floors to. Returns
+  whether the caret moved; a loop over a count stops at the first false.
 
 ** Editing
 - ~View:insert(text, opts)~ :: Insert ~text~ at every caret as one
@@ -361,9 +365,10 @@ Multi-cursor creation idioms over the view primitives.
 - ~iota.cursors.block_selections(buf, a, b)~ :: Decompose the rectangle
   with corners ~a~ and ~b~ (each ~{ line, col }~, byte columns,
   half-open on the right) into one selection per row, top row first,
-  as a ~{ anchor, head }~ list ready for ~View:set_selections~. A row
-  shorter than the left column gets a zero-width selection at its end,
-  so every row keeps a caret.
+  as an ~{ anchor, head, stop }~ list ready for ~View:set_selections~,
+  ~stop~ being the end of the row's text. A row shorter than the left
+  column gets a zero-width selection at its end, so every row keeps a
+  caret.
 
 * Commands: =iota.command=, =iota.async=, =iota.clipboard=
 - ~iota.command.define(name, fn, opts)~ :: Register ~fn~ as the command
@@ -426,7 +431,8 @@ other key of a node is the next token of a longer sequence.
   a paste in ~ctx.text~ instead of the buffer), ~timeout~ (false for
   prefixes that wait forever, a number of milliseconds to override the
   ambiguity timeout), ~count = "prefix"~ (leading digits are a
-  count for the binding that follows, as in vim's normal state) and
+  count for the binding that follows, 99,999,999 at most, as in vim's
+  normal state) and
   ~cursor~ ("bar", "block" or "underline": the caret shape clients
   draw while a view is in the state, pushed on entry; a state without
   one leaves the shape as it was).

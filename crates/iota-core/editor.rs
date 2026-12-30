@@ -316,7 +316,11 @@ impl Editor {
         }
 
         let before = view.snapshot(buffer);
-        f(view, buffer)?;
+        view.forget_drawn_caret(buffer);
+        buffer.set_acting_anchor(Some(view.scroll_anchor()));
+        let outcome = f(view, buffer);
+        buffer.set_acting_anchor(None);
+        outcome?;
         let after = view.snapshot(buffer);
         buffer.merge_pending_undo_cursors(view_id, before, after);
         if coalesce.is_none() {
@@ -449,16 +453,16 @@ impl Editor {
     /// (DESIGN §7), which may differ from `view_id`; other views observing the
     /// buffer follow the text change through their marks.
     pub fn undo(&mut self, view_id: ViewId) -> Result<bool> {
-        let buffer_id = self
-            .views
-            .get(view_id)
-            .ok_or(Error::ViewNotFound)?
-            .buffer_id();
+        let view = self.views.get_mut(view_id).ok_or(Error::ViewNotFound)?;
         let buffer = self
             .buffers
-            .get_mut(buffer_id)
+            .get_mut(view.buffer_id())
             .ok_or(Error::BufferNotFound)?;
-        let Some(step) = buffer.undo() else {
+        view.forget_drawn_caret(buffer);
+        buffer.set_acting_anchor(Some(view.scroll_anchor()));
+        let step = buffer.undo();
+        buffer.set_acting_anchor(None);
+        let Some(step) = step else {
             return Ok(false);
         };
         if let Some(cursors) = step.cursors
@@ -472,16 +476,16 @@ impl Editor {
     /// Redo the next edit group on `view_id`'s buffer, restoring the acting
     /// view's post-edit cursors. Returns `false` if there was nothing to redo.
     pub fn redo(&mut self, view_id: ViewId) -> Result<bool> {
-        let buffer_id = self
-            .views
-            .get(view_id)
-            .ok_or(Error::ViewNotFound)?
-            .buffer_id();
+        let view = self.views.get_mut(view_id).ok_or(Error::ViewNotFound)?;
         let buffer = self
             .buffers
-            .get_mut(buffer_id)
+            .get_mut(view.buffer_id())
             .ok_or(Error::BufferNotFound)?;
-        let Some(step) = buffer.redo() else {
+        view.forget_drawn_caret(buffer);
+        buffer.set_acting_anchor(Some(view.scroll_anchor()));
+        let step = buffer.redo();
+        buffer.set_acting_anchor(None);
+        let Some(step) = step else {
             return Ok(false);
         };
         if let Some(cursors) = step.cursors

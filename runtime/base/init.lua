@@ -170,10 +170,14 @@ iota.keymap.base["<end>"]   = { run = function(ctx) ctx.view:move("line_end") en
 -- operator/motion framework to compose with, so there is nothing to gain
 -- from the closure-motion seam the vim package's C-f/C-b/C-d/C-u use.
 iota.keymap.base["<pagedown>"] = { run = function(ctx)
-  for _ = 1, ctx.view:viewport().height do ctx.view:move("down") end
+  for _ = 1, ctx.view:viewport().height do
+    if not ctx.view:move("down") then break end
+  end
 end, desc = "Move down a page" }
 iota.keymap.base["<pageup>"] = { run = function(ctx)
-  for _ = 1, ctx.view:viewport().height do ctx.view:move("up") end
+  for _ = 1, ctx.view:viewport().height do
+    if not ctx.view:move("up") then break end
+  end
 end, desc = "Move up a page" }
 iota.keymap.base["C-s"]     = { run = "save" }
 -- Help is reachable with no package loaded (docs/documentation_and_polish.org

@@ -35,6 +35,13 @@ pub enum TextUnit {
     Grapheme,
 }
 
+/// Which way a scan runs from its starting offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Forward,
+    Backward,
+}
+
 /// Half the first window handed to the cursor, in bytes; doubled on demand.
 const WINDOW: usize = 128;
 
@@ -96,12 +103,29 @@ pub fn is_boundary(store: &dyn TextStore, offset: usize, unit: TextUnit) -> bool
     }
     match unit {
         TextUnit::Char => true,
+        TextUnit::Grapheme if between_ascii(store, offset) => true,
         TextUnit::Grapheme => {
             let cursor = LineCursor::containing(store, offset);
             // A line start follows a control (or is the text's start).
             offset == cursor.line_start || cursor.at_boundary()
         }
     }
+}
+
+/// Whether two ASCII characters other than a CRLF meet at `offset`, which
+/// always breaks: nothing in ASCII extends a cluster. Read off the store's
+/// chunk, it spares most offsets of most text a segmentation. False when the
+/// two lie in different chunks, for the full rule to decide.
+fn between_ascii(store: &dyn TextStore, offset: usize) -> bool {
+    let (chunk, start) = store.chunk_at_byte(offset);
+    let chunk = chunk.as_bytes();
+    let at = offset - start;
+    let (Some(&before), Some(&after)) =
+        (at.checked_sub(1).and_then(|i| chunk.get(i)), chunk.get(at))
+    else {
+        return false;
+    };
+    before.is_ascii() && after.is_ascii() && (before, after) != (b'\r', b'\n')
 }
 
 /// The nearest boundary in `unit` at or before `offset` (0 when there is
@@ -112,6 +136,51 @@ pub fn snap_to_boundary(store: &dyn TextStore, offset: usize, unit: TextUnit) ->
         offset
     } else {
         prev_boundary(store, offset, unit).unwrap_or(0)
+    }
+}
+
+/// The first scalar strictly to one side of `from` that `wanted` accepts,
+/// nearest first, as its offset. Reads the store a chunk at a time, so a scan
+/// over a whole file costs a pass over its text.
+pub fn find_char(
+    store: &dyn TextStore,
+    from: usize,
+    direction: Direction,
+    mut wanted: impl FnMut(usize, char) -> bool,
+) -> Option<usize> {
+    let len = store.len_bytes();
+    let from = from.min(len);
+    match direction {
+        Direction::Forward => {
+            let mut at = ceil_char_boundary(store, (from + 1).min(len));
+            while at < len {
+                let (chunk, start) = store.chunk_at_byte(at);
+                let rest = chunk.get(at - start..).filter(|rest| !rest.is_empty())?;
+                for (i, c) in rest.char_indices() {
+                    if wanted(at + i, c) {
+                        return Some(at + i);
+                    }
+                }
+                at += rest.len();
+            }
+            None
+        }
+        Direction::Backward => {
+            // A scalar that starts before `from` counts even where `from`
+            // lies inside it.
+            let mut end = ceil_char_boundary(store, from);
+            while end > 0 {
+                let (chunk, start) = store.chunk_at_byte(end - 1);
+                let rest = chunk.get(..end - start)?;
+                for (i, c) in rest.char_indices().rev() {
+                    if wanted(start + i, c) {
+                        return Some(start + i);
+                    }
+                }
+                end = start;
+            }
+            None
+        }
     }
 }
 

@@ -8,18 +8,6 @@
 
 iota.cursors = iota.cursors or {}
 
--- Walk boundaries forward from `start` to the last one at or before `limit`,
--- so a byte column never yields a mid-codepoint offset.
-local function snap_to_boundary(buf, start, limit)
-  local pos = start
-  while pos < limit do
-    local nb = buf:next_boundary(pos)
-    if not nb or nb > limit then break end
-    pos = nb
-  end
-  return pos
-end
-
 -- Add a collapsed cursor `delta` lines from each current cursor, at the same
 -- byte column (clamped to the target line's content). v1 keeps a byte column
 -- (ASCII-exact), matching the core vertical-motion simplification, but snaps the
@@ -34,8 +22,7 @@ local function add_vertical(ctx, delta)
     if target >= 0 and target < buf:len_lines() then
       local start = buf:line_to_byte(target)
       local content = buf:line_content_len(target)
-      local limit = start + (col < content and col or content)
-      ctx.view:add_cursor(snap_to_boundary(buf, start, limit))
+      ctx.view:add_cursor(buf:snap_to_boundary(start + math.min(col, content)))
     end
   end
 end
@@ -79,17 +66,14 @@ end
 -- boundaries (the add_below v1 simplification; both upgrade to display columns
 -- together). A row shorter than the left column yields a zero-width selection
 -- at its line end rather than being skipped, so rows stay aligned with
--- register slots and a caret survives on every row.
+-- register slots and a caret survives on every row. Each row also carries
+-- `stop`, the end of its line's content, for a caller that extends the block.
 function iota.cursors.block_selections(buf, a, b)
   local top, bot = math.min(a.line, b.line), math.max(a.line, b.line)
   local left, right = math.min(a.col, b.col), math.max(a.col, b.col)
   local sels = {}
-  for line = top, bot do
-    local start = buf:line_to_byte(line)
-    local content = buf:line_content_len(line)
-    local from = snap_to_boundary(buf, start, start + math.min(left, content))
-    local to = snap_to_boundary(buf, from, start + math.min(right, content))
-    sels[#sels + 1] = { anchor = from, head = to }
+  for i, row in ipairs(buf:row_spans(top, bot, left, right)) do
+    sels[i] = { anchor = row.from, head = row.to, stop = row.stop }
   end
   return sels
 end

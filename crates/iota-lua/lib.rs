@@ -37,6 +37,9 @@ mod recovery;
 pub mod register;
 pub mod replace_jobs;
 pub mod runtime;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::print_stdout)]
+mod scans;
 pub mod scheduler;
 pub mod search_jobs;
 pub(crate) mod stale;

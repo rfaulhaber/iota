@@ -5,7 +5,7 @@ use iota_core::{
     error::Error as CoreError,
     mark::{Bias, MarkId},
     search::{SearchQuery, SearchSpec},
-    unit::TextUnit,
+    unit::{Direction, TextUnit},
 };
 use mlua::{IntoLuaMulti, Table, UserData};
 use slotmap::Key;
@@ -59,6 +59,18 @@ impl BufferHandle {
             .buffer_mut(self.id)
             .ok_or_else(|| mlua::Error::external("buffer closed"))?;
         f(buf)
+    }
+}
+
+/// One half of a pair as [`Buffer::find_unmatched`](iota_core::buffer::Buffer::find_unmatched)
+/// takes it: exactly one character.
+fn delimiter(text: &str) -> mlua::Result<char> {
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Ok(c),
+        _ => Err(mlua::Error::external(format!(
+            "find_unmatched: a delimiter is one character, not {text:?}"
+        ))),
     }
 }
 
@@ -246,6 +258,71 @@ impl UserData for BufferHandle {
                 this.with_buffer(lua, |buf| {
                     stale::check(lua, this.id, buf.version())?;
                     Ok(buf.prev_boundary(offset, unit))
+                })
+            },
+        );
+
+        methods.add_method(
+            "snap_to_boundary",
+            |lua, this, (offset, unit): (usize, Option<String>)| {
+                let unit = parse_unit(unit.as_deref())?;
+                this.with_buffer(lua, |buf| {
+                    stale::check(lua, this.id, buf.version())?;
+                    Ok(buf.snap_to_boundary(offset, unit))
+                })
+            },
+        );
+
+        // A rectangle's rows in one call: per line of `first..=last`, where
+        // the byte columns `left` and `right` fall and where the line ends.
+        // One crossing for the whole block, which a visual-block motion
+        // re-derives on every key.
+        methods.add_method(
+            "row_spans",
+            |lua, this, (first, last, left, right, unit): (usize, usize, usize, usize, Option<String>)| {
+                let unit = parse_unit(unit.as_deref())?;
+                this.with_buffer(lua, |buf| {
+                    stale::check(lua, this.id, buf.version())?;
+                    let spans = buf.row_spans(first..=last, left, right, unit).to_lua()?;
+                    let rows = lua.create_table_with_capacity(spans.len(), 0)?;
+                    for (i, span) in spans.iter().enumerate() {
+                        let row = lua.create_table_with_capacity(0, 3)?;
+                        row.raw_set("from", span.from)?;
+                        row.raw_set("to", span.to)?;
+                        row.raw_set("stop", span.end)?;
+                        rows.raw_set(i + 1, row)?;
+                    }
+                    Ok(rows)
+                })
+            },
+        );
+
+        // The bracket scan: the first `close` after `offset`, or with `dir`
+        // "backward" the first `open` before it, that no nested pair accounts
+        // for. A pass over the text here rather than a character at a time
+        // from Lua, since a bracket with no partner is looked for to the end
+        // of the buffer.
+        methods.add_method(
+            "find_unmatched",
+            |lua, this, (open, close, offset, dir): (String, String, usize, Option<String>)| {
+                let (open, close) = (delimiter(&open)?, delimiter(&close)?);
+                if open == close {
+                    return Err(mlua::Error::external(
+                        "find_unmatched: a pair with equal halves does not nest",
+                    ));
+                }
+                let direction = match dir.as_deref() {
+                    None | Some("forward") => Direction::Forward,
+                    Some("backward") => Direction::Backward,
+                    Some(other) => {
+                        return Err(mlua::Error::external(format!(
+                            "find_unmatched: unknown direction: {other}"
+                        )));
+                    }
+                };
+                this.with_buffer(lua, |buf| {
+                    stale::check(lua, this.id, buf.version())?;
+                    Ok(buf.find_unmatched(open, close, offset, direction, TextUnit::default()))
                 })
             },
         );

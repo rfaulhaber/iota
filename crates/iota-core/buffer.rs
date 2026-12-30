@@ -1,8 +1,10 @@
+use std::ops::RangeInclusive;
 use std::time::Instant;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use slotmap::new_key_type;
 
+use crate::anchor::{AnchorId, ScrollAnchors};
 use crate::cursor::CursorSnapshot;
 use crate::damage::Damage;
 use crate::edit::{AppliedEdits, ByteRange, Edit, EditOp};
@@ -14,12 +16,22 @@ use crate::search::{MATCH_CAP, Matches, SearchQuery, SearchSpec};
 use crate::syntax::{EditPoint, SyntaxDrain, SyntaxEdit, SyntaxLog};
 use crate::textstore::{RopeyStore, TextStore};
 use crate::undo::{UndoCursors, UndoStep, UndoTree};
-use crate::unit::{self, TextUnit};
+use crate::unit::{self, Direction, TextUnit};
 use crate::view::ViewId;
 
 new_key_type! {
     /// Stable identifier for a buffer within the editor.
     pub struct BufferId;
+}
+
+/// One line of a rectangle ([`Buffer::row_spans`]): byte offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowSpan {
+    /// The left and right columns on this line.
+    pub from: usize,
+    pub to: usize,
+    /// Where the line's content ends.
+    pub end: usize,
 }
 
 /// How the file at a buffer's path compares with what the buffer last read
@@ -49,9 +61,12 @@ pub struct Buffer {
     store: Box<dyn TextStore>,
     /// Monotonically increasing version, bumped once per applied batch (§2.3).
     version: u64,
-    /// Marks remapped on every applied batch; the foundation for cursors,
-    /// saved positions, and scroll anchors (§4.3).
+    /// Marks remapped on every applied batch; the foundation for cursors and
+    /// saved positions (§4.3).
     marks: MarkStore,
+    /// The top lines of the views on this buffer, stepped through every
+    /// change beside the marks.
+    scroll_anchors: ScrollAnchors,
     /// Tree-structured edit history (§7). [`apply`](Buffer::apply) records into
     /// its pending group; callers form undo steps via
     /// [`commit_undo`](Buffer::commit_undo) (the [`Editor`](crate::editor::Editor)
@@ -89,6 +104,7 @@ impl Default for Buffer {
             store: Box::new(RopeyStore::new()),
             version: 0,
             marks: MarkStore::new(),
+            scroll_anchors: ScrollAnchors::default(),
             undo: UndoTree::new(),
             undo_pending_at: None,
             damage: Damage::default(),
@@ -109,6 +125,7 @@ impl From<&str> for Buffer {
             store: Box::new(RopeyStore::from_text(text)),
             version: 0,
             marks: MarkStore::new(),
+            scroll_anchors: ScrollAnchors::default(),
             undo: UndoTree::new(),
             undo_pending_at: None,
             damage: Damage::default(),
@@ -207,15 +224,15 @@ impl Buffer {
         })
     }
 
-    /// Mutate the store by `changes` (in the given order), remap marks, and bump
-    /// the version once — without recording undo.
+    /// Mutate the store by `changes` (in the given order), remap marks and
+    /// scroll anchors, and bump the version once — without recording undo.
     ///
     /// Shared by [`apply`](Buffer::apply) (after normalization) and by
     /// [`undo`](Buffer::undo)/[`redo`](Buffer::redo), which replay recorded
     /// changes that must not themselves be recorded again. `changes` must be in
     /// application order (highest offset first) so lower offsets stay valid.
     fn commit_changes_to_store(&mut self, changes: &[Edit]) {
-        for change in changes {
+        for (i, change) in changes.iter().enumerate() {
             // The start's line and point come from before the mutation, the
             // only store the offset is guaranteed valid in.
             let line = self.store.byte_to_line(change.pos());
@@ -229,8 +246,19 @@ impl Buffer {
                 });
             }
             match change {
-                Edit::Insert { pos, text } => self.store.insert(*pos, text),
-                Edit::Delete { pos, text } => self.store.remove(*pos..*pos + text.len()),
+                Edit::Insert { pos, text } => {
+                    self.store.insert(*pos, text);
+                    let replacing = i.checked_sub(1).is_some_and(|before| {
+                        matches!(&changes[before], Edit::Delete { pos: cut, .. } if cut == pos)
+                    });
+                    self.scroll_anchors
+                        .after_insert(&*self.store, *pos, text.len(), replacing);
+                }
+                Edit::Delete { pos, text } => {
+                    self.scroll_anchors
+                        .before_delete(&*self.store, *pos, text.len());
+                    self.store.remove(*pos..*pos + text.len());
+                }
             }
             if self.store.len_lines() == lines_before {
                 // Joining or splitting a CRLF moves the start to a neighboring
@@ -688,6 +716,64 @@ impl Buffer {
         unit::snap_to_boundary(&*self.store, offset, unit)
     }
 
+    /// Where the byte columns `left` and `right` fall on each of the lines
+    /// `first..=last`, floored to a boundary in `unit` and clamped to the
+    /// line's content: the rows of a rectangle, in one call.
+    pub fn row_spans(
+        &self,
+        lines: RangeInclusive<usize>,
+        left: usize,
+        right: usize,
+        unit: TextUnit,
+    ) -> Result<Vec<RowSpan>> {
+        lines
+            .map(|line| {
+                let start = self.line_to_byte(line)?;
+                let len = self.line_content_len_bytes(line)?;
+                let at = |col: usize| self.snap_to_boundary(start + col.min(len), unit);
+                Ok(RowSpan {
+                    from: at(left),
+                    to: at(right),
+                    end: start + len,
+                })
+            })
+            .collect()
+    }
+
+    /// The delimiter left unmatched on one side of `from`, counting nested
+    /// `open`/`close` pairs: going [`Forward`](Direction::Forward) the first
+    /// such `close` after `from`, [`Backward`](Direction::Backward) the first
+    /// such `open` before it. A character at `from` itself is never counted.
+    /// Only a delimiter that begins a cluster in `unit` is one.
+    pub fn find_unmatched(
+        &self,
+        open: char,
+        close: char,
+        from: usize,
+        direction: Direction,
+        unit: TextUnit,
+    ) -> Option<usize> {
+        let (nests, wanted) = match direction {
+            Direction::Forward => (open, close),
+            Direction::Backward => (close, open),
+        };
+        let mut depth = 0usize;
+        unit::find_char(&*self.store, from, direction, |at, c| {
+            if (c != nests && c != wanted) || !self.is_boundary(at, unit) {
+                return false;
+            }
+            if c == nests {
+                depth += 1;
+                return false;
+            }
+            if depth == 0 {
+                return true;
+            }
+            depth -= 1;
+            false
+        })
+    }
+
     /// A cheap snapshot of the store for a background consumer (background
     /// parsing, `docs/async-loop.org` AL1-6). Edits applied to this buffer
     /// after the snapshot is taken are invisible to it; pair with
@@ -838,6 +924,41 @@ impl Buffer {
         self.marks.len()
     }
 
+    // ── Scroll anchors ───────────────────────────────────────────────
+
+    /// Create the anchor a view keeps its top line with. Like a mark it is
+    /// freed explicitly, by the view ([`View::release`](crate::view::View::release)).
+    pub fn create_scroll_anchor(&mut self) -> AnchorId {
+        self.scroll_anchors.insert(0)
+    }
+
+    /// The anchored offset, or `None` if the anchor was removed.
+    pub fn scroll_anchor(&self, id: AnchorId) -> Option<usize> {
+        self.scroll_anchors.offset(id)
+    }
+
+    /// Move an anchor to `offset`, clamped into the text.
+    pub fn set_scroll_anchor(&mut self, id: AnchorId, offset: usize) {
+        let offset = self.snap_to_boundary(offset, TextUnit::Char);
+        self.scroll_anchors.set_offset(id, offset);
+    }
+
+    pub fn remove_scroll_anchor(&mut self, id: AnchorId) {
+        self.scroll_anchors.remove(id);
+    }
+
+    /// Number of live scroll anchors: one per view on this buffer.
+    pub fn scroll_anchor_count(&self) -> usize {
+        self.scroll_anchors.len()
+    }
+
+    /// Name the view whose edits follow, by its anchor; `None` once they are
+    /// done. A line opened at the top of the acting view's window shows there,
+    /// where in any other window it goes above the top line.
+    pub(crate) fn set_acting_anchor(&mut self, id: Option<AnchorId>) {
+        self.scroll_anchors.set_acting(id);
+    }
+
     /// Validate that `offset` is a usable mark/position: in bounds and on a
     /// character boundary.
     fn validate_offset(&self, offset: usize) -> Result<()> {
@@ -942,6 +1063,7 @@ impl Buffer {
             store: Box::new(RopeyStore::from_text(text)),
             version: 0,
             marks: MarkStore::new(),
+            scroll_anchors: ScrollAnchors::default(),
             undo: UndoTree::new(),
             undo_pending_at: None,
             damage: Damage::default(),

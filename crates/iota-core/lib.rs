@@ -1,3 +1,4 @@
+pub mod anchor;
 pub mod buffer;
 pub mod completion;
 pub mod cursor;
