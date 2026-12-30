@@ -64,7 +64,9 @@ A plain table (Lua) / struct (Rust); the entire search feature keys off it:
 { pattern = "foo",          -- required
   regex = false,            -- false → literal (regex::escape'd)
   case_insensitive = false,
-  whole_word = false }      -- wraps compiled pattern as \b(?:P)\b
+  whole_word = false,       -- wraps compiled pattern as \b(?:P)\b
+  first_per_line = false,   -- keep only the first match starting on a line
+  by_line = false }         -- match each line on its own (§3, vim's :s)
 #+end_src
 
 Reserved-but-unimplemented fields (accepted, validated, not yet honored):
@@ -98,6 +100,12 @@ crate has no lookaround, but =\b= is Unicode-aware and covers the editor
 case); =case_insensitive= maps directly. Bad patterns return a
 =QueryError= — user typos are environmental failures, so the Lua surface
 returns =nil, err= (DESIGN §9 convention), never raises.
+
+*Line anchors.* A pattern is compiled with =multi_line= and =crlf= on, so =^= and =$= match at every line boundary and =$= falls before a =\r\n= rather than between its two bytes. A range that begins or ends inside a line is searched in the context of the whole lines around it, so its edges do not pass for line boundaries.
+
+*Line-by-line matching.* =by_line= is what sed and vim's =:s= mean by a line: the text without its line ending. Each line's content is matched separately, so =\s+$= stops at the line's end and =:%s/$/!/= does not find an extra match on the empty line after the final newline. A pattern that spells =\n= has to see across lines and runs over the text as a whole instead, with =\n= widened to match =\r\n= and the constructs that would match a newline in passing (=\s=, =\D=, =\W=, negated classes) narrowed so they do not. Its matches must start inside the range but may end past it, and replacing one never removes the buffer's final newline.
+
+*First match per line.* =first_per_line= jumps to the next line after keeping a match rather than filtering the full enumeration, so its cost is linear in the text however many matches a line holds.
 
 *Execution over the rope (S-1).* The regex crate wants contiguous input;
 ropey is chunked. v1 materializes the searched range via the existing
@@ -258,6 +266,8 @@ false; vim sets true and binds a clear command — its =:noh= analog).
 overlay and status — vim's =/=-cancel semantics, and the right neutral
 default since accept-at-match is the live-jump's job.
 
+A package whose bare caret does not stay everywhere it is put sets =iota.search.config.rest=, a function =rest(buf, pos)= that says where the caret settles. A forward search with =select = false= then counts a match whose resting place is the caret's position as the one it is already on, so vim's =n= steps past a match of =$= instead of finding it again from the line's last character.
+
 *Repeat outside the state.* =search_next= / =search_prev= are ordinary
 commands over the last session (falling back to history head): compute
 the next match from the primary cursor in the stored direction, wrap at
@@ -398,9 +408,9 @@ advance), =n= (skip), =!= (replace all remaining), =q=/=<esc>= (stop).
 Each accepted replacement is *its own transact → own undo node* — v1
 semantics; emacs-style "undo the whole session as one" is a logged
 alternative, deferrable because the undo /tree/ keeps every granularity
-reachable. After each replacement the next candidate is *re-found from
-the cursor* rather than remapping the stored set — offsets shift after
-every edit, and re-finding is correct by construction at negligible cost.
+reachable.
+
+The matches are found once, when the state opens, and walked with a running offset for the length each replacement added or removed. That makes the walk visit exactly what a plain replace over the same spec would change: a re-search from the cursor would find new matches in text it had just inserted, and lose the place of =first_per_line= and of empty matches. The set is gathered again from the cursor only when it was clipped at the match cap or something else edited the buffer. =in_range= bounds the walk at both ends, the end held as a distance from the end of the buffer so that it moves with the edits.
 
 * 9. Project-wide search
 The from-scratch half: no directory walking, no process spawning exists

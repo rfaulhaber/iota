@@ -184,7 +184,9 @@ instead of a mode's or base's binding; ~timeout = false~ means a
 prefix waits forever rather than for the ambiguity timeout; the
 ~fallback~ receives the key no map bound, as ~ctx.key~. The other
 fields: ~on_enter(ctx)~ and ~on_exit(ctx)~, fired after the command
-that switched state returns; ~commit(ctx)~, which receives committed
+that switched state returns; ~settle(ctx)~, run after every command
+that leaves the view in the state, for a promise about the caret the
+state keeps; ~commit(ctx)~, which receives committed
 text such as a paste in ~ctx.text~ instead of the buffer; and
 ~count = "prefix"~, which makes leading digits a count for the next
 binding, as vim's normal state has it.

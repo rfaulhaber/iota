@@ -71,17 +71,19 @@ end
 -- Resolve an address to a 0-based line in `ctx`'s buffer, or nil, err.
 local function resolve_address(ctx, addr)
   local buf = ctx.buffer
-  local last = buf:len_lines() - 1
+  local last = iota.vim.last_line(buf)
   local line
   if addr.kind == "line" then
     line = addr.line - 1
   elseif addr.kind == "last" then
-    line = iota.vim.last_line and iota.vim.last_line(buf) or last
+    line = last
   elseif addr.kind == "dot" then
     local cursors = ctx.view:cursors()
     local primary = cursors[1]
     for _, cur in ipairs(cursors) do if cur.primary then primary = cur end end
     line = buf:byte_to_line(primary.head)
+    -- The caret may be typing on the empty line after a final newline.
+    last = math.max(last, line)
   elseif addr.kind == "mark" then
     local at = iota.vim.mark_position and iota.vim.mark_position(ctx, addr.name)
     if not at then return nil, "E20: Mark not set" end
@@ -98,7 +100,7 @@ function iota.vim.ex.resolve_range(ctx, range)
     local line = resolve_address(ctx, { kind = "dot", offset = 0 })
     return line, line
   end
-  if range.whole then return 0, ctx.buffer:len_lines() - 1 end
+  if range.whole then return 0, iota.vim.last_line(ctx.buffer) end
   local from, err = resolve_address(ctx, range.from)
   if not from then return nil, nil, err end
   local to, err2 = resolve_address(ctx, range.to)
@@ -114,7 +116,8 @@ end
 -- of those is an error, since none accepts it in v1).
 
 function iota.vim.ex.parse(line)
-  local text = line:match("^%s*(.-)%s*$")
+  local whole = line:match("^%s*(.*)$")
+  local text = whole:match("^(.-)%s*$")
   if text == "" then return nil end
   local range, rest = iota.vim.ex.take_range(text)
   rest = rest:match("^%s*(.*)$")
@@ -133,7 +136,9 @@ function iota.vim.ex.parse(line)
   -- named `s-a-b-`.
   local head = name and name:match("^(%a+)")
   if head == "s" or head == "substitute" then
-    name, body = head, rest:sub(#head + 1)
+    -- The body keeps the line's trailing blanks, which are part of an
+    -- unclosed pattern or replacement (`:s/,/, `).
+    name, body = head, rest:sub(#head + 1) .. whole:sub(#text + 1)
   end
   if name == "s" or name == "substitute" or name == "&" then
     return "s", { range = range, body = body }
@@ -159,8 +164,10 @@ end, { desc = "Enter the ex command line" })
 -- ── Substitute ───────────────────────────────────────────────────────────────
 
 -- Split `/pat/rep/flags` on its (unescaped) delimiter — any non-alphanumeric,
--- non-blank character but `\`. A missing trailing delimiter is fine.
+-- non-blank character but `\`, blanks before it skipped. A missing trailing
+-- delimiter is fine.
 local function split_substitute(body)
+  body = body:match("^%s*(.*)$")
   local delim = body:sub(1, 1)
   if delim == "" then return nil, nil, "" end
   if delim == "\\" or delim:match("[%w%s]") then
@@ -191,8 +198,10 @@ end
 
 -- vim's replacement escapes onto the engine's `$`-expansion: `&` and `\0`
 -- are the whole match, `\1`–`\9` groups, `\&` a literal `&`, `\\` a
--- backslash, `\r` a newline; a literal `$` must double.
-local function convert_replacement(rep)
+-- backslash, `\t` a tab, `\r` a line break in the buffer's own line ending;
+-- a literal `$` must double. `\n` is a line break too: vim's meaning, a NUL
+-- byte, is never what someone typing it into a substitution wants.
+local function convert_replacement(rep, eol)
   local out, i = {}, 1
   while i <= #rep do
     local c = rep:sub(i, i)
@@ -200,7 +209,8 @@ local function convert_replacement(rep)
       local n = rep:sub(i + 1, i + 1)
       if n:match("%d") then out[#out + 1] = "${" .. n .. "}"
       elseif n == "&" then out[#out + 1] = "&"
-      elseif n == "r" then out[#out + 1] = "\n"
+      elseif n == "r" or n == "n" then out[#out + 1] = eol
+      elseif n == "t" then out[#out + 1] = "\t"
       elseif n == "\\" then out[#out + 1] = "\\"
       else out[#out + 1] = n end
       i = i + 2
@@ -260,22 +270,22 @@ local function substitute(ctx)
   end
 
   local buf = ctx.buffer
-  local range = {
-    from = buf:line_to_byte(from),
-    to = to + 1 < buf:len_lines() and buf:line_to_byte(to + 1) or buf:len_bytes(),
-  }
   local spec = {
     pattern = pattern,
     regex = opts.regex,
     case_insensitive = opts.case_insensitive,
     whole_word = opts.whole_word,
     first_per_line = not global,
-    in_range = range,
+    by_line = true,
+    in_range = {
+      from = buf:line_to_byte(from),
+      to = to + 1 < buf:len_lines() and buf:line_to_byte(to + 1) or buf:len_bytes(),
+    },
   }
   -- The substitute pattern becomes the last search, so `n` continues it.
   iota.search.last = { pattern = pattern, opts = {
     regex = opts.regex, case_insensitive = opts.case_insensitive, whole_word = opts.whole_word,
-  } }
+  }, select = false }
 
   if count_only then
     local matches, err = buf:find_all(spec)
@@ -291,18 +301,13 @@ local function substitute(ctx)
     return
   end
 
+  replacement = convert_replacement(replacement, iota.vim.line_ending(buf, from))
   if confirm then
-    -- The interactive state runs from the caret to the end of the buffer
-    -- (its emacs-shaped contract); the range's start is honoured, its end
-    -- is not — a v1 gap, stated in the design doc.
-    ctx.view:set_selections({ { anchor = range.from, head = range.from } })
-    iota.search.replace_interactive(ctx, pattern, convert_replacement(replacement), {
-      regex = opts.regex, case_insensitive = opts.case_insensitive, whole_word = opts.whole_word,
-    })
+    iota.search.replace_interactive(ctx, pattern, replacement, spec)
     return
   end
 
-  local count, err = iota.search.replace_all(buf, spec, convert_replacement(replacement))
+  local count, err = iota.search.replace_all(buf, spec, replacement)
   if not count then iota.message("E486: " .. err.message); return end
   if count == 0 then
     iota.message("E486: Pattern not found: " .. pattern)
@@ -376,8 +381,14 @@ iota.command.define("bn", function(ctx) iota.command.run(ctx, "buffer-next", {})
 iota.command.define("bp", function(ctx) iota.command.run(ctx, "buffer-prev", {}) end, { desc = "Show the previous buffer" })
 iota.command.define("bN", function(ctx) iota.command.run(ctx, "buffer-prev", {}) end, { desc = "Show the previous buffer" })
 iota.command.define("bd", function(ctx) iota.command.run(ctx, "kill-buffer", ctx.args) end, { desc = "Close a buffer by number or name" })
-iota.command.define("bd!", function(ctx) iota.command.run(ctx, "kill-buffer", { "!" }) end, { desc = "Close the buffer, discarding changes" })
+-- The bang follows the name it applies to; alone it means the focused buffer.
+local function kill_discarding(ctx)
+  local name = ctx.args and ctx.args[1]
+  iota.command.run(ctx, "kill-buffer", name and { name, "!" } or { "!" })
+end
+iota.command.define("bd!", kill_discarding, { desc = "Close a buffer by number or name, discarding changes" })
 iota.command.define("bdelete", function(ctx) iota.command.run(ctx, "kill-buffer", ctx.args) end, { desc = "Close a buffer by number or name" })
+iota.command.define("bdelete!", kill_discarding, { desc = "Close a buffer by number or name, discarding changes" })
 iota.command.define("ls", function(ctx) iota.command.run(ctx, "list-buffers", {}) end, { desc = "List the open buffers" })
 iota.command.define("buffers", function(ctx) iota.command.run(ctx, "list-buffers", {}) end, { desc = "List the open buffers" })
 iota.command.define("nohlsearch", function(ctx) iota.command.run(ctx, "search-clear", {}) end, { desc = "Clear the search highlight" })

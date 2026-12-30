@@ -491,6 +491,33 @@ async fn the_vim_recipe_runs() {
     );
 }
 
+/// The recipe over whole lines at the end of a buffer with no final newline,
+/// where the region begins on the newline before them; and over a pair that
+/// holds two cursors, which is changed once.
+#[tokio::test]
+async fn the_vim_recipe_wraps_a_last_paragraph_and_a_shared_pair() {
+    for (text, at, want) in [
+        ("one\n\ntwo\nthree", 5, "one\n\n(two\nthree)"),
+        ("one\n\ntwo\nthree\n", 5, "one\n\n(two\nthree)\n"),
+        ("one", 0, "(one)"),
+    ] {
+        let (rt, mut d, mut r, v) = setup(Package::Vim);
+        rt.exec(&recipe("recipe-vim")).unwrap();
+        seed(&rt, text, at);
+        keys(&mut r, &rt, &mut d, v, &["y", "s", "i", "p", "("]);
+        assert_eq!(view_text(&rt, v), want, "{text:?}");
+    }
+
+    let (rt, mut d, mut r, v) = setup(Package::Vim);
+    rt.exec(&recipe("recipe-vim")).unwrap();
+    seed(&rt, "x \"ab\" y", 3);
+    select(&rt, &[(3, 3), (4, 4)]);
+    keys(&mut r, &rt, &mut d, v, &["c", "s", "\"", "("]);
+    assert_eq!(view_text(&rt, v), "x (ab) y");
+    assert!(undo(&rt, v));
+    assert_eq!(view_text(&rt, v), "x \"ab\" y");
+}
+
 /// The tag pair through the vim recipe: `ysiwt` asks for the tag, and
 /// `.` reuses the answer rather than asking again.
 #[tokio::test]

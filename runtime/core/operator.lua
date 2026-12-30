@@ -40,8 +40,8 @@ function iota.textobject.describe(name) return describe_in(iota.textobject.__met
 iota.operator = iota.operator or {}
 iota.operator.__defs = iota.operator.__defs or {}
 iota.operator.__meta = iota.operator.__meta or {}
--- An operator is { apply = function(region, ctx) -> edits, after = state,
--- collect?, rest?, desc? }; `desc` is lifted out of the def into the meta.
+-- An operator is { apply = function(region, ctx, regions) -> edits, after =
+-- state, collect?, rest?, desc? }, `regions` being every cursor's; `desc` is lifted out of the def into the meta.
 function iota.operator.define(name, def)
   iota.operator.__defs[name] = def
   iota.operator.__meta[name] = { desc = def.desc }
@@ -68,15 +68,70 @@ end
 -- the start of `from_line` to the start of the line after `to_line`, or, when
 -- `to_line` is the buffer's last line, eats the newline *before* `from_line`
 -- instead (there being no following one to eat) so the line count still
--- drops by the right amount. Shared by `region_linewise` and `region_motion`.
-local function whole_lines(buf, from_line, to_line)
+-- drops by the right amount. `to_line` may run past the end: the region stops
+-- at the last line, and the empty line after a final newline is not one — so
+-- an over-long count takes the text and leaves that newline.
+--
+-- The region names its lines (`from_line`, `to_line`) beside its bytes,
+-- because the bytes alone cannot: `from` on a newline is either the eaten one
+-- or an empty first line of the region's own.
+function iota.op.region_lines(buf, from_line, to_line)
+  local last = buf:len_lines() - 1
+  if from_line < last and buf:line_content_len(last) == 0 then last = last - 1 end
+  to_line = math.min(to_line, last)
   local from = buf:line_to_byte(from_line)
-  local after = to_line + 1
-  if after < buf:len_lines() then
-    return { from = from, to = buf:line_to_byte(after), linewise = true }
+  local to
+  if to_line + 1 < buf:len_lines() then
+    to = buf:line_to_byte(to_line + 1)
+  else
+    -- One boundary, not one byte: the newline may be a CRLF.
+    if from > 0 then from = buf:prev_boundary(from) or 0 end
+    to = buf:len_bytes()
   end
-  if from > 0 then from = from - 1 end
-  return { from = from, to = buf:len_bytes(), linewise = true }
+  return { from = from, to = to, linewise = true, from_line = from_line, to_line = to_line }
+end
+
+-- The lines a region touches, first and last, or nil for a region that holds
+-- nothing. A linewise region answers with the lines it names; one built by
+-- hand from bytes alone reads a `from` that is not a line start as the eaten
+-- newline before its first line.
+function iota.op.lines_of(buf, region)
+  if region.from_line then return region.from_line, region.to_line end
+  if region.to <= region.from then return nil end
+  local from_line = buf:byte_to_line(region.from)
+  local to_line = buf:byte_to_line(buf:prev_boundary(region.to) or region.from)
+  if region.linewise and region.from ~= buf:line_to_byte(from_line) then
+    from_line = from_line + 1
+  end
+  return from_line, math.max(from_line, to_line)
+end
+
+-- Where a caret collapsed onto `region` rests: its start — for a linewise
+-- region the start of its first line, which `from` is not when it eats the
+-- newline before it.
+local function region_rest(buf, region)
+  local from_line = region.linewise and iota.op.lines_of(buf, region)
+  return from_line and buf:line_to_byte(from_line) or region.from
+end
+
+-- Overlapping deletes as their union; a batch that also inserts is returned
+-- as it came. The engine keeps one of two overlapping edits, which is right
+-- for replacements but would leave behind text a delete was asked to remove.
+local function union_deletes(edits)
+  for _, e in ipairs(edits) do
+    if e.op ~= "delete" then return edits end
+  end
+  table.sort(edits, function(a, b) return a.start < b.start end)
+  local out = {}
+  for _, e in ipairs(edits) do
+    local prev = out[#out]
+    if prev and e.start < prev["end"] then
+      prev["end"] = math.max(prev["end"], e["end"])
+    else
+      out[#out + 1] = { op = "delete", start = e.start, ["end"] = e["end"] }
+    end
+  end
+  return out
 end
 
 -- The shared per-cursor gather-then-apply core. `op` is an operator def
@@ -95,19 +150,30 @@ end
 -- only when set, so the neutral core imposes no paradigm's resting state — a
 -- modeless package omits it and the state is left unchanged.
 --
--- Carets rest at each region's start, remapped across the batch. An operator
--- whose caret rests elsewhere sets `rest(ctx, regions) -> targets`: run once
--- the batch has landed, it returns post-edit positions per cursor (vim's
--- `>>` rests on the first non-blank; a linewise region on the buffer's last
--- line starts on the preceding newline, which is the wrong line to rest on).
+-- Carets rest at each region's start (for whole lines, the start of the first
+-- one), remapped across the batch. An operator whose caret rests elsewhere
+-- sets `rest(ctx, regions) -> targets`: run once the batch has landed, it
+-- returns post-edit positions per cursor (vim's `>>` rests on the first
+-- non-blank).
+--
+-- Cursors whose regions coincide — two in one word, or inside one pair — are
+-- one application of the operator, not two: an `apply` that inserts would
+-- otherwise insert once per cursor at the same place. Deletes that overlap
+-- without coinciding remove everything any of them covers.
 function iota.op.run(ctx, op, region_fn)
-  local regions, edits, carets = {}, {}, {}
+  local regions, edits, carets, applied = {}, {}, {}, {}
   for i, cur in ipairs(ctx.view:cursors()) do
-    local region = region_fn(ctx.buffer, cur)
-    regions[i] = region
-    carets[i] = region.from
-    for _, e in ipairs(op.apply(region, ctx)) do edits[#edits + 1] = e end
+    regions[i] = region_fn(ctx.buffer, cur)
+    carets[i] = region_rest(ctx.buffer, regions[i])
   end
+  for _, region in ipairs(regions) do
+    local span = region.from .. ":" .. region.to
+    if not applied[span] then
+      applied[span] = true
+      for _, e in ipairs(op.apply(region, ctx, regions)) do edits[#edits + 1] = e end
+    end
+  end
+  edits = union_deletes(edits)
   if op.collect then op.collect(ctx, regions, region_fn) end
   ctx.view:apply_operator(edits, carets)
   if op.rest then ctx.view:apply_operator({}, op.rest(ctx, regions)) end
@@ -162,7 +228,7 @@ function iota.op.region_motion(buf, cur, motion, count)
   if linewise == "linewise" then
     local from_line = buf:byte_to_line(math.min(cur.head, to))
     local to_line = buf:byte_to_line(math.max(cur.head, to))
-    return whole_lines(buf, from_line, to_line)
+    return iota.op.region_lines(buf, from_line, to_line)
   end
   local lo, hi = math.min(cur.head, to), math.max(cur.head, to)
   if inclusive and hi < buf:len_bytes() then hi = buf:next_boundary(hi) or hi end
@@ -177,7 +243,7 @@ end
 -- `linewise` flag rides the region so `collect`/paste can treat it as lines.
 function iota.op.region_linewise(buf, cur, count)
   local line = buf:byte_to_line(cur.head)
-  return whole_lines(buf, line, line + count - 1)
+  return iota.op.region_lines(buf, line, line + count - 1)
 end
 
 function iota.op.complete_motion(ctx, motion)

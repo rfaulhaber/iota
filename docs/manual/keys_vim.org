@@ -653,16 +653,7 @@ before they surprise you.
   name here or does not exist: there is no =:map= (the keymap is Lua,
   on the [[file:configuration.org][Configuration]] page), no =:g=, no
   =:normal=, no =:!= and no folding.
-- *=:s= takes a Rust regular expression.* =:[range]s/pat/rep/[flags]=
-  with the ranges =%=, =N=, =N,M=, =.=, =$=, ='a= and ='<,'>= (the
-  last selection; =:= from a visual state types it in, as in vim), any
-  non-alphanumeric delimiter, and the flags =g=, =c=, =i=, =I= and
-  =n=; an empty pattern (=:s//x/=) reuses the last search. The pattern
-  is the engine's regex syntax, not vim's: groups are =(…)=, not
-  =\(…\)=, a word boundary is =\b=, and there is no =\v= or =\V=. In
-  the replacement =&=, =\0=, =\1=…=\9=, =\&=, =\\= and =\r= mean what
-  they mean in vim, and a literal =$= is written =$$=. The =c= flag
-  asks from the range's start to the end of the buffer.
+- *=:s= takes a Rust regular expression.* =:[range]s/pat/rep/[flags]= with the ranges =%=, =N=, =N,M=, =.=, =$=, ='a= and ='<,'>= (the last selection; =:= from a visual state types it in, as in vim), any non-alphanumeric delimiter, and the flags =g=, =c=, =i=, =I= and =n=; an empty pattern (=:s//x/=) reuses the last search. The pattern is the engine's regex syntax, not vim's: groups are =(…)=, not =\(…\)=, a word boundary is =\b=, and there is no =\v= or =\V=. As in vim it is matched line by line: =^= and =$= are each line's start and end, =\s= and =[^a]= never match a newline, and only a =\n= in the pattern crosses to the next line. The buffer's final newline is not removed. In the replacement =&=, =\0=, =\1=…=\9=, =\&=, =\\=, =\t= and =\r= mean what they mean in vim, =\n= is a line break like =\r= (vim writes a NUL byte), and =$= is an ordinary character. An empty match right after another one counts, so =:s/x*/-/g= also puts a =-= at the end of the line, where vim does not. The =c= flag asks at each match in the range, the same ones the plain form replaces and =n= counts. The caret stays where it was instead of moving to the last changed line.
 - *=/= and =?= search for text, not a pattern.* Incremental, with
   smart case (an uppercase letter makes the search case-sensitive),
   the matches kept highlighted until =:noh=; =n=, =N=, =*= and =#= as
@@ -678,11 +669,9 @@ before they surprise you.
   marks, an emoji sequence or a flag as one unit — Neovim's rule, not
   Vim's =delcombine=. A binding that wants code points passes
   =unit = "char"= ([[file:configuration.org][Configuration]]).
-- *Stated simplifications.* =cw= deletes the trailing space, with no
-  =ce= special case; =<bs>= in replace mode (=R=) moves left without
-  restoring the overwritten character; =3D= is =D=, since =$= ignores
-  its count; the jump list (=C-o=, =C-i=) deduplicates by position,
-  not by line.
+- *The caret keeps no column across lines.* =j= and =k= clamp to a shorter line and stay at the column they reached there, and count columns in bytes, so beside non-ASCII text they can land a character to the side of where vim would.
+- *Stated simplifications.* =cw= deletes the trailing space, with no =ce= special case; =<bs>= in replace mode (=R=) moves left without restoring the overwritten character; =3D= is =D=, since =$= ignores its count; a count on =p= or on a word or paragraph object (=2daw=) is ignored; =.= after a visual selection of several lines repeats its length in characters; a text object in visual replaces the selection rather than extending it; the jump list (=C-o=, =C-i=) deduplicates by position, not by line.
+- *A file's last line.* A normal-mode caret rests on a line's last character, never past it, as in vim. Below a final newline there is still an empty line the caret can be on after typing =<cr>= there; motions do not go to it.
 - *What is there.* Registers, marks, macros (=q=, =@=), the jump
   list, the four visual modes, =.= with counts, =>= =<= === =~= =gu=
   =gU= =J=, the text objects =iw aw iW aW ip ap=, the pairs and quotes,
