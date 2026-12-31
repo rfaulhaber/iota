@@ -520,6 +520,14 @@ impl InputRouter {
                 return Ok(fed);
             }
             fed += 1;
+            // No render comes between these keys, and the ones that page need to
+            // know where the last one left the windows.
+            if let Some(mut editor) = lua.app_data_mut::<Editor>()
+                && let Some((view, buffer)) = editor.view_and_buffer_mut(view)
+                && let Err(err) = view.settle(buffer)
+            {
+                log::warn!("cannot tell where a window is after a replayed key: {err}");
+            }
             let text = token_text(&token);
             if let Err(err) = self.resolve_key(lua, dispatcher, client, view, &token, text) {
                 log::warn!("macro replay aborted at key {fed} ({token}): {err}");
@@ -2889,7 +2897,7 @@ pub(crate) mod tests {
         let editor = rt.lua().app_data_ref::<Editor>().unwrap();
         let id = editor.view(results).unwrap().buffer_id();
         let held = editor.buffer(id).unwrap().mark_count();
-        assert_eq!(held, 2, "the caret holds the only marks left");
+        assert_eq!(held, 3, "the view holds the only marks left");
     }
 
     /// A batch is styled where it lands, below what the window holds already.
@@ -7613,7 +7621,7 @@ pub(crate) mod tests {
                 let (view, buffer) = editor.view_and_buffer_mut(view).unwrap();
                 buffer.insert(0, &text.join("\n")).unwrap();
                 let top = buffer.line_to_byte(top).unwrap();
-                view.set_visible(buffer, top, height);
+                view.set_visible(buffer, top, height, false);
             }
             Self {
                 rt,
@@ -7641,7 +7649,8 @@ pub(crate) mod tests {
                     _ => view.add_cursor(buffer, at).unwrap(),
                 }
             }
-            view.rendered(buffer);
+            let (top, height) = (view.scroll_top(buffer), view.viewport_height());
+            view.set_visible(buffer, top, height, false);
         }
 
         fn carets(&self) -> Vec<(usize, usize)> {
@@ -7756,6 +7765,10 @@ pub(crate) mod tests {
         for (keys, caret, left) in [
             ("d C-b", (12, 0), "row 9\nrow 12\n"),
             ("d C-b", (12, 4), "row 9\n12\n"),
+            // The caret is where that would go, so the line above is taken.
+            ("d C-b", (10, 0), "row 8\nrow 10\n"),
+            ("d C-u", (10, 0), "row 8\nrow 10\n"),
+            ("c C-b", (10, 0), "row 8\n\nrow 10\n"),
             ("d C-u", (12, 4), "row 9\n12\n"),
             ("c C-b", (12, 4), "row 9\n12\n"),
             ("d 2 C-b", (12, 4), "row 5\n12\n"),

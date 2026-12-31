@@ -2689,11 +2689,13 @@ fn show_viewport(runtime: &LuaRuntime, conn: &Connection, wire: WireViewId, core
     if let Some(mut editor) = runtime.lua().app_data_mut::<Editor>()
         && let Some((view, buffer)) = editor.view_and_buffer_mut(core)
     {
-        let (top, lines) = match conn.places.get(&wire) {
+        let place = conn.places.get(&wire);
+        let (top, lines) = match place {
             Some(place) => place.visible(buffer, rows, wraps),
             None => (view.scroll_top(buffer), rows),
         };
-        view.set_visible(buffer, top, lines as usize);
+        let follows = place.is_none_or(WindowPlace::following);
+        view.set_visible(buffer, top, lines as usize, follows);
     }
 }
 
@@ -6658,6 +6660,41 @@ mod tests {
             assert_eq!(self.models[client].message(), "", "{code}");
         }
 
+        /// Have the first client's keys be those of `package`.
+        fn load(&mut self, package: &str) {
+            let load = format!("require({package:?})");
+            self.serve.runtime.exec(&load).unwrap();
+            if package == "vim" {
+                self.send(0, down_key());
+                self.exec(r#"iota.buffers()[1]:views()[1]:set_state("normal")"#);
+            }
+        }
+
+        /// Have the first client press `keys`, each spelled as in a keymap.
+        fn press(&mut self, keys: &str) {
+            for token in keys.split(' ') {
+                let (held, name) = token.split_at(token.len() - 1);
+                let modifiers = Modifiers {
+                    ctrl: held == "C-",
+                    alt: held == "M-",
+                    ..Modifiers::NONE
+                };
+                let code = match name.chars().next().unwrap() {
+                    '>' if held == "<esc" => KeyCode::Escape,
+                    digit if held == "F" => KeyCode::Function(digit as u8 - b'0'),
+                    letter => KeyCode::Char(letter),
+                };
+                let key = KeyEvent::new(code, modifiers);
+                self.send(0, FromClient::Notification(ClientNotification::Key(key)));
+            }
+        }
+
+        fn text(&self) -> String {
+            let editor = self.serve.runtime.lua().app_data_ref::<Editor>().unwrap();
+            let text = editor.buffer(self.serve.shared_buffer).unwrap();
+            text.slice(0, text.len_bytes()).unwrap()
+        }
+
         /// The byte each line starts at.
         fn starts(&self) -> Vec<usize> {
             let editor = self.serve.runtime.lua().app_data_ref::<Editor>().unwrap();
@@ -6963,57 +7000,154 @@ mod tests {
     /// pages as the count takes them for.
     #[test]
     fn replayed_pages_go_on_from_each_other() {
-        let press = |stage: &mut Stage, keys: &str| {
-            for token in keys.split(' ') {
-                let (held, name) = token.split_at(token.len() - 1);
-                let modifiers = Modifiers {
-                    ctrl: held == "C-",
-                    alt: held == "M-",
-                    ..Modifiers::NONE
-                };
-                let code = match name.chars().next().unwrap() {
-                    digit if held == "F" => KeyCode::Function(digit as u8 - b'0'),
-                    letter => KeyCode::Char(letter),
-                };
-                let key = KeyEvent::new(code, modifiers);
-                stage.send(0, FromClient::Notification(ClientNotification::Key(key)));
-            }
-        };
         // How the package records and replays what is between the two, where
         // that is done, and what comes to the same or what is expected of it.
         let cases = [
             ("vim", "q a", "C-f C-f C-f", "q g g", "@ a", (9, 9)),
             ("vim", "q a", "C-f", "q g g", "4 @ a", (12, 12)),
             ("vim", "q a", "C-d C-d C-d", "q g g", "@ a", (6, 6)),
-            ("vim", "q a", "C-b C-b C-b", "q G", "@ a", (175, 184)),
+            ("vim", "q a", "C-b C-b C-b C-b", "q G", "@ a", (178, 187)),
             ("vim", "q a", "G C-b", "q g g", "@ a", (187, 196)),
             ("vim", "q a", "C-f 1 0 j C-f", "q g g", "@ a", (13, 13)),
             // The line that would come first is deleted.
             ("vim", "q a", "C-f d d C-f", "q g g", "@ a", (6, 6)),
             ("vim", "q a", "C-f x C-f", "q g g", "@ a", (6, 6)),
             ("emacs", "F3", "C-v C-v C-v", "F4 M-<", "F4", (9, 9)),
-            ("emacs", "F3", "M-v M-v M-v", "F4 M->", "F4", (176, 185)),
+            ("emacs", "F3", "M-v M-v M-v M-v", "F4 M->", "F4", (179, 188)),
         ];
         for (package, record, keys, stop, replay, expected) in cases {
             let mut stage = Stage::wrapped(&[10]);
-            let load = format!("require({package:?})");
-            stage.serve.runtime.exec(&load).unwrap();
-            if package == "vim" {
-                stage.send(0, down_key());
-                stage
-                    .serve
-                    .runtime
-                    .exec(r#"iota.buffers()[1]:views()[1]:set_state("normal")"#)
-                    .unwrap();
-            }
+            stage.load(package);
             let (window, top) = (stage.focused(0), stage.top(0));
             stage.lay_out(0, window, top, 4);
-            press(&mut stage, record);
-            press(&mut stage, keys);
-            press(&mut stage, stop);
-            press(&mut stage, replay);
+            for keys in [record, keys, stop, replay] {
+                stage.press(keys);
+            }
             let reached = (stage.top(0), stage.seen[0].caret);
             assert_eq!(reached, expected, "{package} {keys}, {replay}");
+        }
+    }
+
+    /// Whatever stands between the pages: with lines of one row the server knows
+    /// what each window will show, so keys that wait for a render and keys that
+    /// do not put the caret in the same places and edit the same lines. The window
+    /// may end up elsewhere: it follows the caret once and not after each key.
+    #[test]
+    fn replayed_keys_do_what_pressed_ones_do() {
+        let vim = [
+            "C-f",
+            "C-b",
+            "C-d",
+            "C-u",
+            "2 C-f",
+            "2 C-b",
+            "5 j",
+            "5 k",
+            "1 5 j",
+            "1 5 k",
+            "j",
+            "k",
+            "x",
+            "d d",
+            "O a <esc>",
+            "G",
+            "g g",
+            "u",
+            "d C-b",
+            "d C-d",
+        ];
+        let emacs = [
+            "C-v",
+            "M-v",
+            "C-u 2 C-v",
+            "C-u 2 M-v",
+            "C-u 5 C-n",
+            "C-u 5 C-p",
+            "C-n",
+            "C-p",
+            "C-u 1 5 C-n",
+            "C-u 1 5 C-p",
+            "C-d",
+            "C-k",
+            "a",
+            "M-<",
+            "M->",
+        ];
+        let middle = "buf:delete(0, buf:len_bytes()) buf:insert(0, text) \
+                      local at = buf:line_to_byte(99) \
+                      ctx.view:set_selections({ { anchor = at, head = at } }, 1) \
+                      ctx.view:show_from(95)";
+        for (package, steps) in [("vim", &vim[..]), ("emacs", &emacs[..])] {
+            let mut stages = [Stage::wrapped(&[10]), Stage::wrapped(&[10])];
+            stages.iter_mut().for_each(|stage| stage.load(package));
+            let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+            let mut below = |bound: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % bound as u64) as usize
+            };
+            for round in 0..100 {
+                // A mix of all, or of the first few and one more.
+                let few = below(2) == 0;
+                let keys: Vec<&str> = (0..2 + below(5))
+                    .map(|_| steps[below(if few { 10 } else { steps.len() })])
+                    .collect();
+                let keys = keys.join(" ");
+                let [pressed, replayed] = &mut stages;
+                pressed.run(0, middle);
+                pressed.press(&keys);
+                replayed.run(0, middle);
+                let tokens: Vec<String> = keys.split(' ').map(|key| format!("{key:?}")).collect();
+                let inject = format!("iota.keymap.inject(ctx.view, {{ {} }})", tokens.join(", "));
+                replayed.run(0, &inject);
+                let name = format!("{package}, round {round}: {keys}");
+                let carets = (replayed.seen[0].caret, pressed.seen[0].caret);
+                assert_eq!(carets.0, carets.1, "{name}");
+                assert_eq!(replayed.text(), pressed.text(), "{name}");
+            }
+        }
+    }
+
+    /// Nothing else that a command does before the render leaves it wrong about
+    /// the line the window will begin with.
+    #[test]
+    fn a_command_is_told_where_the_window_will_be() {
+        for wraps in [false, true] {
+            let mut stage = Stage::new(&[10]);
+            stage.set_wrap(wraps);
+            let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+            let mut below = |bound: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % bound
+            };
+            for round in 0..200 {
+                if below(3) == 0 {
+                    stage.wheel_to(0, below(190));
+                }
+                let mut code = String::new();
+                for _ in 0..1 + below(3) {
+                    let line = below(100);
+                    code += &match below(5) {
+                        0 => format!(
+                            "local at = buf:line_to_byte({line}) \
+                             ctx.view:set_selections({{ {{ anchor = at, head = at }} }}, 1) "
+                        ),
+                        1 => format!("ctx.view:show_from({line}) "),
+                        2 => format!("buf:insert(buf:line_to_byte({line}), 'one more\\n') "),
+                        3 => format!(
+                            "do local at = buf:line_to_byte({line}) buf:delete(at, at + 3) end "
+                        ),
+                        _ => "ctx.view:insert('typed\\n') ".to_owned(),
+                    };
+                }
+                code += "NEXT = ctx.view:viewport().next_top_line";
+                stage.run(0, &code);
+                let next: u64 = stage.serve.runtime.lua().globals().get("NEXT").unwrap();
+                assert_eq!(next, stage.top(0), "round {round}, wraps {wraps}: {code}");
+            }
         }
     }
 

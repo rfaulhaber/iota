@@ -196,7 +196,7 @@ mod tests {
         let (view, buffer) = ed.view_and_buffer_mut(view).unwrap();
         let offset = buffer.line_to_byte(line).unwrap();
         let rows = view.viewport_height();
-        view.set_visible(buffer, offset, rows);
+        view.set_visible(buffer, offset, rows, false);
     }
 
     /// The text of the view's top line, and its number.
@@ -437,10 +437,11 @@ mod tests {
     #[test]
     fn anchors_live_and_die_with_their_views() {
         let (mut ed, b, typing, watching) = two_windows(5);
-        // One for what is on screen, one for what a command asks to be.
-        assert_eq!(ed.buffer(b).unwrap().scroll_anchor_count(), 4);
+        // For what is on screen, for what a command asks to be there, and for
+        // what will be.
+        assert_eq!(ed.buffer(b).unwrap().scroll_anchor_count(), 6);
         ed.close_view(watching).unwrap();
-        assert_eq!(ed.buffer(b).unwrap().scroll_anchor_count(), 2);
+        assert_eq!(ed.buffer(b).unwrap().scroll_anchor_count(), 3);
         ed.close_view(typing).unwrap();
         assert_eq!(ed.buffer(b).unwrap().scroll_anchor_count(), 0);
     }

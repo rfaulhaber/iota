@@ -373,7 +373,8 @@ end
 -- Unlike other motions it scrolls the windows, unless an operator is pending:
 -- that takes the text up to where the caret would go and leaves the caret. Going
 -- up it takes the whole of the line that would be last on the page, so it stops
--- at the start of that and not at the end.
+-- at the start of that and not at the end, and a caret that is there already
+-- takes the line above.
 function iota.op.page_motion(ctx, down, opts)
   opts = opts or {}
   local view = ctx.view
@@ -406,8 +407,10 @@ function iota.op.page_motion(ctx, down, opts)
     local line, at, from = turn_page(first, height, lead_line, last, down, opts.lines, opts.lines and 1 or count)
     if scrolls then
       view:show_from(from)
-    elseif not down and at == "end" then
-      at = "start"
+    elseif not down then
+      if at == "end" then at = "start" end
+      -- From there itself it would take nothing.
+      if at == "start" and line > 0 and lead == buf:line_to_byte(line) then line = line - 1 end
     end
     return {
       lead = lead, line = line, at = at, by = line - lead_line, last = last,

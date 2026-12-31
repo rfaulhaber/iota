@@ -17,4 +17,5 @@ pub mod textstore;
 pub mod undo;
 pub mod unit;
 pub mod view;
+pub mod witness;
 pub mod workspace;

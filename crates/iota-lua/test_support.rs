@@ -54,7 +54,7 @@ pub(crate) fn setup_package(
     let view = editor.open_view(buffer).unwrap();
     if package == Package::Emacs {
         let (view, buffer) = editor.view_and_buffer_mut(view).unwrap();
-        view.set_visible(buffer, 0, 10);
+        view.set_visible(buffer, 0, 10, true);
     }
 
     let runtime = LuaRuntime::new(editor).unwrap();

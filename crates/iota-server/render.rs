@@ -366,13 +366,13 @@ fn follow_caret(
         place.caret(buffer, caret, view.own_edits());
     }
     place.requested(buffer, view.scroll_request(buffer));
-    view.rendered(buffer);
+    view.take_scroll_request();
     place.follow(buffer, rows);
     // The window commands are told about is still the one they were told about,
     // while another client's window of the view moves without their knowing.
     if is_described {
         let (top, lines) = place.visible(buffer, rows, wraps);
-        view.set_visible(buffer, top, lines as usize);
+        view.set_visible(buffer, top, lines as usize, place.following());
     }
 }
 
@@ -989,7 +989,7 @@ mod tests {
         {
             let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
             let (view, buffer) = editor.view_and_buffer_mut(core_view).unwrap();
-            view.set_visible(buffer, 0, ROWS as usize);
+            view.set_visible(buffer, 0, ROWS as usize, true);
         }
         (runtime, id, core_view)
     }
@@ -1477,7 +1477,7 @@ mod tests {
                     buffer.line_to_byte(caret).unwrap(),
                 );
                 view.primary().move_to(buffer, at + 2).unwrap();
-                view.set_visible(buffer, top, ROWS as usize);
+                view.set_visible(buffer, top, ROWS as usize, true);
                 watching
             };
             let mut place = window_on(runtime.lua(), view);

@@ -6,8 +6,8 @@
 use iota_core::anchor::AnchorId;
 use iota_core::buffer::{Buffer, BufferId};
 use iota_core::error::Result;
-use iota_core::mark::{Bias, MarkId};
 use iota_core::view::{ScrollRequest, ViewId as CoreViewId};
+use iota_core::witness::CaretWitness;
 use iota_protocol::Place;
 
 /// What a client says of its window: the fields of
@@ -41,16 +41,9 @@ pub(crate) struct WindowPlace {
     /// Kept on the first visible line. An anchor and not a mark, because it
     /// stays on that line through a replacement and comes back on an undo.
     top: AnchorId,
-    /// Where the caret was last seen, with a caret's own gravity: edits made
-    /// elsewhere carry the two alike, so a caret still on it was not moved.
-    /// Each window has its own, or the first of two mirrors to look would hide
-    /// the move from the second.
-    witness: MarkId,
-    /// The line and byte column the caret was last seen at.
-    caret: (usize, usize),
-    /// The view's count of its own edits when the caret was last seen, `None`
-    /// before the first time.
-    own_edits: Option<u64>,
+    /// Where the caret was last seen. Each window has its own, or the first of
+    /// two mirrors to look would hide a move from the second.
+    witness: CaretWitness,
     /// The number of the last request to scroll that was seen.
     request: u64,
     /// Counts the times the server moved the window.
@@ -76,17 +69,14 @@ impl WindowPlace {
         caret: usize,
         asked: u64,
     ) -> Result<Self> {
-        let caret_at = buffer.byte_to_line_col(caret)?;
         let top = buffer.line_to_byte(buffer.byte_to_line(top)?)?;
-        let witness = buffer.create_mark(caret, Bias::After)?;
+        let witness = CaretWitness::new(buffer, caret)?;
         let anchor = buffer.create_scroll_anchor(view);
         buffer.set_scroll_anchor(anchor, top);
         Ok(Self {
             buffer: id,
             top: anchor,
             witness,
-            caret: caret_at,
-            own_edits: None,
             request: asked,
             placement: 0,
             following: true,
@@ -99,7 +89,7 @@ impl WindowPlace {
     /// closed is dropped instead.
     pub fn release(self, buffer: &mut Buffer) {
         buffer.remove_scroll_anchor(self.top);
-        buffer.remove_mark(self.witness);
+        self.witness.release(buffer);
     }
 
     /// The buffer the place is in, which is the one to
@@ -126,25 +116,17 @@ impl WindowPlace {
         (buffer.scroll_anchor(self.top).unwrap_or(0), lines)
     }
 
+    /// Whether the window must show the caret.
+    pub fn following(&self) -> bool {
+        self.following
+    }
+
     /// Look at the caret, and follow it from here on if it moved. `own_edits`
-    /// is [`View::own_edits`](iota_core::view::View::own_edits): typing carries
-    /// the witness along with the caret, so after an edit of the view's own it
-    /// is the line and column that tell.
+    /// is [`View::own_edits`](iota_core::view::View::own_edits).
     pub fn caret(&mut self, buffer: &mut Buffer, caret: usize, own_edits: u64) {
-        let Ok(at) = buffer.byte_to_line_col(caret) else {
-            return;
-        };
-        let edited = self
-            .own_edits
-            .replace(own_edits)
-            .is_some_and(|seen| seen != own_edits);
-        let carried = buffer.mark_offset(self.witness) == Some(caret);
-        if !carried || (edited && at != self.caret) {
+        if self.witness.look(buffer, caret, own_edits) {
             self.following = true;
         }
-        self.caret = at;
-        // A caret is always where a mark can be.
-        let _ = buffer.set_mark(self.witness, caret);
     }
 
     /// Whether `request` is one the window has yet to carry out.
@@ -180,7 +162,7 @@ impl WindowPlace {
             return;
         }
         let top = self.top_line(buffer);
-        let caret = self.caret.0 as u64;
+        let caret = self.witness.line() as u64;
         let lowest = caret.saturating_sub(rows.saturating_sub(1));
         let line = top.max(lowest).min(caret);
         if line != top {
@@ -315,7 +297,7 @@ mod tests {
             for place in &mut self.places {
                 place.caret(buffer, caret, view.own_edits());
                 place.requested(buffer, view.scroll_request(buffer));
-                view.rendered(buffer);
+                view.take_scroll_request();
                 place.follow(buffer, rows);
             }
         }

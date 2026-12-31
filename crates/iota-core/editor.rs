@@ -595,7 +595,7 @@ mod tests {
         let mut ed = Editor::new();
         let b = ed.create_buffer_from_text("hello");
         let v = ed.open_view(b).unwrap();
-        assert_eq!(ed.buffer(b).unwrap().mark_count(), 2);
+        assert_eq!(ed.buffer(b).unwrap().mark_count(), 3);
         ed.close_view(v).unwrap();
         assert_eq!(ed.buffer(b).unwrap().mark_count(), 0);
         assert_eq!(ed.views_of(b).count(), 0);
