@@ -11503,6 +11503,51 @@ mod tests {
         handle.join().unwrap().unwrap();
     }
 
+    /// The window's close button asks as `quit` does, unless
+    /// `gui.confirm_close` is off.
+    #[test]
+    fn closing_the_window_asks_unless_the_setting_is_off() {
+        for confirm in [true, false] {
+            let (client, server) = in_process();
+            let handle = std::thread::spawn(move || {
+                let srv = Server::new().unwrap();
+                if !confirm {
+                    srv.load_config(r#"iota.settings.set("gui.confirm_close", false)"#)
+                        .unwrap();
+                }
+                srv.run(server)
+            });
+            hello(&client);
+            client.send(text_input("unsaved")).unwrap();
+            recv_render_containing(&client, "unsaved");
+            client.send(execute("client-close")).unwrap();
+            if confirm {
+                let (id, request) = recv_request(&client);
+                assert!(
+                    matches!(&request, ServerRequest::Prompt { message, .. }
+                        if message.starts_with("1 unsaved buffer will be lost")),
+                    "{request:?}"
+                );
+                client
+                    .send(FromClient::Response {
+                        id,
+                        response: ClientResponse::Prompt {
+                            answer: Some("y".to_owned()),
+                        },
+                    })
+                    .unwrap();
+            }
+            loop {
+                match client.recv().unwrap() {
+                    FromServer::Notification(ServerNotification::Shutdown) => break,
+                    FromServer::Request { request, .. } => panic!("asked {request:?}"),
+                    _ => {}
+                }
+            }
+            handle.join().unwrap().unwrap();
+        }
+    }
+
     /// A stop runs `before-quit`, asks nobody although unsaved text will be
     /// lost, and tells every client.
     #[test]

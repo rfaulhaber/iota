@@ -232,6 +232,7 @@ pub fn run(client: &mut Client, options: Options) -> Result<(), GuiError> {
         preedit: None,
         preedit_shaped: None,
         prompts: VecDeque::new(),
+        close_asked: None,
         ime_rect: None,
         last_message: String::new(),
         message_shown: None,
@@ -342,6 +343,9 @@ struct App<'a> {
     /// Intercepted `Prompt` requests awaiting the user: FIFO, and the front
     /// one receives keyboard and IME input while any are queued.
     prompts: VecDeque<PromptOverlay>,
+    /// When the window system's close request went to the server, until it asks
+    /// something or the user goes on typing.
+    close_asked: Option<Instant>,
     /// The IME cursor area last sent to the window system, deduplicated so
     /// animation frames don't spam the compositor.
     ime_rect: Option<(i32, i32, u32, u32)>,
@@ -1066,7 +1070,41 @@ fn press_panel(
     }))
 }
 
+/// How long the server has to answer a close request. A further request after
+/// that closes the window without it.
+const CLOSE_PATIENCE: Duration = Duration::from_secs(2);
+
+/// What a close request from the window system does.
+#[derive(Debug, PartialEq, Eq)]
+enum Close {
+    /// Hand it to the server, which leaves or asks about unsaved text first.
+    Ask,
+    /// Nothing: the server has just been asked, and this may be the second
+    /// half of a double click.
+    Wait,
+    /// Leave now, since the server does not answer.
+    Leave,
+}
+
+fn on_close(asked: Option<Instant>, now: Instant) -> Close {
+    match asked {
+        None => Close::Ask,
+        Some(asked) if now.duration_since(asked) < CLOSE_PATIENCE => Close::Wait,
+        Some(_) => Close::Leave,
+    }
+}
+
 impl App<'_> {
+    /// Cancel every open prompt, so that the commands awaiting them resolve
+    /// instead of being lost with the connection.
+    fn cancel_prompts(&mut self) {
+        while let Some(front) = self.prompts.pop_front() {
+            let _ = self
+                .client
+                .respond(front.id, ClientResponse::Prompt { answer: None });
+        }
+    }
+
     /// Record a fatal error and end the loop; `run` returns it.
     fn fail(&mut self, event_loop: &ActiveEventLoop, err: GuiError) {
         log::error!("gui: {err}");
@@ -1389,6 +1427,7 @@ impl App<'_> {
             request: ServerRequest::Prompt { message, default },
         } = message
         {
+            self.close_asked = None;
             self.prompts
                 .push_back(PromptOverlay::new(id, message, default.as_deref()));
             self.catch_up(event_loop);
@@ -2549,15 +2588,23 @@ impl ApplicationHandler<UserEvent> for App<'_> {
         }
         match event {
             WindowEvent::CloseRequested => {
-                // A live prompt answers "canceled" (best-effort) so the
-                // server's awaiting command resolves instead of being lost
-                // with the connection.
-                while let Some(front) = self.prompts.pop_front() {
-                    let _ = self
-                        .client
-                        .respond(front.id, ClientResponse::Prompt { answer: None });
+                let now = Instant::now();
+                match on_close(self.close_asked, now) {
+                    Close::Ask => {
+                        self.cancel_prompts();
+                        self.close_asked = Some(now);
+                        let result = self.client.execute_command("client-close", Vec::new());
+                        self.check_send(event_loop, result);
+                        self.push_access_tree();
+                        self.request_redraw();
+                    }
+                    Close::Wait => {}
+                    Close::Leave => {
+                        log::warn!("the server did not answer; closing the window without it");
+                        self.cancel_prompts();
+                        event_loop.exit();
+                    }
                 }
-                event_loop.exit()
             }
             WindowEvent::Resized(size) => {
                 if let Some(gfx) = self.gfx.as_mut() {
@@ -2638,6 +2685,7 @@ impl ApplicationHandler<UserEvent> for App<'_> {
                 if event.state == ElementState::Pressed
                     && let Some(protocol_key) = key::to_protocol(&event.logical_key, self.modifiers)
                 {
+                    self.close_asked = None;
                     // Modal routing: a live prompt takes the keyboard.
                     if self.prompts.is_empty() {
                         let result = self.client.send_key(protocol_key);
@@ -2664,6 +2712,7 @@ impl ApplicationHandler<UserEvent> for App<'_> {
                     // keyboard.
                     self.preedit = None;
                     self.preedit_shaped = None;
+                    self.close_asked = None;
                     match self.prompts.front_mut() {
                         Some(front) => {
                             front.input.insert(&text);
@@ -2860,6 +2909,15 @@ mod tests {
             }) => Some((view, serial, row, col)),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_close_request_is_asked_once_and_forced_only_when_unanswered() {
+        let asked = Instant::now();
+        let after = |ms| on_close(Some(asked), asked + Duration::from_millis(ms));
+        assert_eq!(on_close(None, asked), Close::Ask);
+        assert_eq!(after(200), Close::Wait, "a double click");
+        assert_eq!(after(2000), Close::Leave);
     }
 
     #[test]

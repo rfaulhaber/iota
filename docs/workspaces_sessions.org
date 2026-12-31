@@ -280,7 +280,7 @@ Since the journal keeps unsaved text, =quit= does not ask about it: the journals
 
 When some buffer's text would be lost, =quit= and =shutdown= ask =N unsaved buffers will be lost, not kept for recovery; quit anyway? (y/n)= (or =shut down anyway?=), and any answer that does not start with =y= or =Y= cancels. Text would be lost when journaling is off for the buffer, the buffer is over the cap, its path cannot be journaled, there is no state directory, or the write fails or does not finish within 5 seconds. The buffers are counted again after the answer, since other clients can edit while the question waits.
 
-=quit= asks only when it would stop the server, that is, for the last client of a process that is not a daemon. =quit!= and =shutdown!= skip the question. They do not delete the journals of text that can be kept, which is offered back as usual.
+=quit= asks only when it would stop the server, that is, for the last client of a process that is not a daemon. Closing the GUI window asks as =quit= does, unless =gui.confirm_close= is off (=docs/gui.org=). =quit!= and =shutdown!= skip the question. They do not delete the journals of text that can be kept, which is offered back as usual.
 
 ** Offers to recover
 
