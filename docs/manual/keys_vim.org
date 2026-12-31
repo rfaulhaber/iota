@@ -496,18 +496,18 @@ The keys after an operator (=d=, =c=, =y=, …), while it waits for its motion o
 |------------+----------------------------------------------------------+-------------------+---------------|
 | <bs>       | Delete the character before the caret                    |                   | state:replace |
 | <cr>       | Insert a newline                                         |                   | state:replace |
-| <del>      | Delete the character after the caret                     |                   | base          |
-| <down>     | Move down a line                                         |                   | base          |
-| <end>      | Move to the end of the line                              |                   | base          |
+| <del>      | Delete the character after the caret                     |                   | state:replace |
+| <down>     | Move down a line                                         |                   | state:replace |
+| <end>      | Move to the end of the line                              |                   | state:replace |
 | <esc>      | Return to normal mode                                    |                   | base          |
 | <f1>       | Open the help index, or search help for a word           | =help=            | base          |
-| <home>     | Move to the start of the line                            |                   | base          |
-| <left>     | Move left                                                |                   | base          |
+| <home>     | Move to the start of the line                            |                   | state:replace |
+| <left>     | Move left                                                |                   | state:replace |
 | <pagedown> | Move down a page                                         |                   | base          |
 | <pageup>   | Move up a page                                           |                   | base          |
-| <right>    | Move right                                               |                   | base          |
-| <tab>      | Insert a tab                                             |                   | base          |
-| <up>       | Move up a line                                           |                   | base          |
+| <right>    | Move right                                               |                   | state:replace |
+| <tab>      | Replace the character under the caret with a tab         |                   | state:replace |
+| <up>       | Move up a line                                           |                   | state:replace |
 | C-g        | Cancel the pending operator and every background command | =cancel=          | base          |
 | C-n        | Open the completion menu, or select the next item        | =completion-next= | base          |
 | C-p        | Open the completion menu, or select the previous item    | =completion-prev= | base          |

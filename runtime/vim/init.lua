@@ -1180,7 +1180,8 @@ end
 -- during the session can never capture pre-existing buffer bytes.
 
 local last = {}        -- view id -> { replay = fn }
-local insert_rec = {}  -- view id -> { prefix = fn|nil, text = "", dirty = bool }
+-- view id -> { prefix = fn|nil, text = "", deletes = { … }, dirty = bool, mode }
+local insert_rec = {}
 local replaying = {}   -- view id -> bool
 
 -- ── Keyboard macros (docs/keybinding_packages.org) ───────────────────────────
@@ -1282,13 +1283,22 @@ end
 -- of inserting (`finish_insert`).
 local function begin_insert(ctx, prefix, mode)
   local vid = ctx.view:id()
-  if not replaying[vid] then insert_rec[vid] = { prefix = prefix, text = "", dirty = false, mode = mode } end
+  if not replaying[vid] then
+    insert_rec[vid] = { prefix = prefix, text = "", deletes = {}, dirty = false, mode = mode }
+  end
 end
 
 -- Insert-session hooks (driven by the augmented insert state below).
 local function rec_type(ctx, s)
   local r = insert_rec[ctx.view:id()]
   if r and not replaying[ctx.view:id()] and s and #s > 0 then r.text = r.text .. s end
+end
+
+-- Drop the last `n` bytes of the record's text. A forward delete made after
+-- them keeps its place at the new end.
+local function rec_cut(r, n)
+  r.text = r.text:sub(1, #r.text - n)
+  for i, at in ipairs(r.deletes) do r.deletes[i] = math.min(at, #r.text) end
 end
 
 -- The record drops exactly as many bytes as the buffer's <bs> removed (the
@@ -1308,14 +1318,43 @@ end
 local function rec_backspace(ctx, removed)
   local r = insert_rec[ctx.view:id()]
   if not r or replaying[ctx.view:id()] then return end
-  if removed <= #r.text then r.text = r.text:sub(1, #r.text - removed) else r.dirty = true end
+  if removed <= #r.text then rec_cut(r, removed) else r.dirty = true end
 end
 
--- Caret motion / forward-delete mid-insert can't be replayed as a typed run;
--- mark the session non-repeatable rather than capture stale text.
+-- Caret motion mid-insert can't be replayed as a typed run; mark the session
+-- non-repeatable rather than capture stale text.
 local function rec_dirty(ctx)
   local r = insert_rec[ctx.view:id()]
   if r then r.dirty = true end
+end
+
+-- What a key does beneath the state's own map: a context with no state limits
+-- the walk to the buffer's modes (when a buffer is given) and base.
+local function beneath(key, view, buffer)
+  return iota.keymap.walk({ view = view, buffer = buffer }, { key }).run
+end
+
+-- Bind the keys insert and replace share. `<del>` deletes forward and records
+-- how much had been typed by then, so that a replay deletes at the same point.
+-- A caret motion starts a new undo point (vim ins-special-special): the forced
+-- boundary splits the session's held group at the motion.
+local function bind_typing_keys(keymaps)
+  keymaps["<del>"] = { run = function(ctx)
+    local length = ctx.buffer:len_bytes()
+    beneath("<del>", ctx.view)(ctx)
+    local r = insert_rec[ctx.view:id()]
+    if r and not replaying[ctx.view:id()] and ctx.buffer:len_bytes() < length then
+      r.deletes[#r.deletes + 1] = #r.text
+    end
+  end, desc = iota.keymap.base["<del>"].desc }
+  for _, key in ipairs({ "<left>", "<right>", "<up>", "<down>", "<home>", "<end>" }) do
+    local base = iota.keymap.base[key]
+    keymaps[key] = { run = function(ctx)
+      base.run(ctx)
+      ctx.view:undo_boundary()
+      rec_dirty(ctx)
+    end, desc = base.desc }
+  end
 end
 
 -- A completion accept replaces the typed prefix with the candidate without
@@ -1332,7 +1371,8 @@ iota.hook.add("completion-accepted", function(ev)
   if not r or replaying[vid] then return end
   local replaced = ev.replaced or ""
   if #replaced <= #r.text and r.text:sub(#r.text - #replaced + 1) == replaced then
-    r.text = r.text:sub(1, #r.text - #replaced) .. ev.text
+    rec_cut(r, #replaced)
+    r.text = r.text .. ev.text
   else
     r.dirty = true
   end
@@ -1375,18 +1415,27 @@ local function finish_insert(ctx)
   -- caret motion made the session non-repeatable for `.`.
   if #r.text > 0 then iota.register.set(".", { r.text }, false) end
   local text = (not r.dirty) and r.text or ""
+  local deletes = (not r.dirty) and r.deletes or {}
   local prefix = r.prefix
   local mode = r.mode
-  if not prefix and #text == 0 then return end
+  if not prefix and #text == 0 and #deletes == 0 then return end
   last[vid] = { replay = function(c)
     c.view:begin_undo_group()
     if prefix and prefix(c) == false then
       c.view:end_undo_group()
       return
     end
-    if #text > 0 then
-      if mode == "replace" then type_over(c, text) else c.view:insert(text) end
+    local function type_run(run)
+      if #run == 0 then return end
+      if mode == "replace" then type_over(c, run) else c.view:insert(run) end
     end
+    local typed = 0
+    for _, at in ipairs(deletes) do
+      type_run(text:sub(typed + 1, at))
+      beneath("<del>", c.view)(c)
+      typed = at
+    end
+    type_run(text:sub(typed + 1))
     c.view:end_undo_group()
     leave_insert(c)
   end }
@@ -2113,12 +2162,26 @@ end
 do
   local insert_def = iota.state.__defs.insert
   insert_def.keymaps = insert_def.keymaps or {}
-  local function wrap(key, after)
-    local base = iota.keymap.base[key]
-    insert_def.keymaps[key] = { run = function(ctx) base.run(ctx); after(ctx) end, desc = base.desc }
+  -- These two do what they do beneath this state. A language mode's own
+  -- binding is recorded as the text it put before the primary caret; the base
+  -- one as the key's character, so that a replayed `<cr>` reads the same.
+  local function type_key(key, char)
+    insert_def.keymaps[key] = { run = function(ctx)
+      local bound = beneath(key, ctx.view, ctx.buffer)
+      if bound == beneath(key, ctx.view) then
+        bound(ctx)
+        rec_type(ctx, char)
+        return
+      end
+      local start = ctx.buffer:create_mark(primary_head(ctx.view), "before")
+      bound(ctx)
+      local from, to = start:position(), primary_head(ctx.view)
+      start:free()
+      if to > from then rec_type(ctx, ctx.buffer:slice(from, to)) else rec_dirty(ctx) end
+    end, desc = iota.keymap.base[key].desc }
   end
-  wrap("<cr>", function(ctx) rec_type(ctx, "\n") end)
-  wrap("<tab>", function(ctx) rec_type(ctx, "\t") end)
+  type_key("<cr>", "\n")
+  type_key("<tab>", "\t")
   -- The recording wrap put <cr> in the *state* map, which outranks the
   -- completion layer. So with a popup row explicitly selected, this binding
   -- declines and the key falls through to completion-accept, as base's
@@ -2136,12 +2199,7 @@ do
       rec_backspace(ctx, before - primary_head(ctx.view))
     end, desc = base_bs.desc }
   end
-  wrap("<del>", rec_dirty)
-  -- Caret motion mid-insert starts a new undo point (vim ins-special-special):
-  -- the forced boundary splits the session's held group at the motion.
-  for _, k in ipairs({ "<left>", "<right>", "<up>", "<down>", "<home>", "<end>" }) do
-    wrap(k, function(ctx) ctx.view:undo_boundary(); rec_dirty(ctx) end)
-  end
+  bind_typing_keys(insert_def.keymaps)
 
   local base_fallback = insert_def.fallback
   insert_def.fallback = function(ctx) base_fallback(ctx); rec_type(ctx, ctx.text) end
@@ -2438,23 +2496,12 @@ local function rec_replace(ctx)
   begin_insert(ctx, nil, "replace")
 end
 
-iota.state.define("replace", {
-  cursor = "underline",
-  on_enter = function() iota.status("-- REPLACE --") end,
-  on_exit = function() iota.status("") end,
-  fallback = function(ctx)
-    if ctx.text and #ctx.text > 0 then type_over(ctx, ctx.text); rec_type(ctx, ctx.text) end
-  end,
-  -- `iota.keymap.commit_text` is wrapped once, globally, by the insert-state
-  -- augmentation above (`rec_type` after whatever the state's own `commit`
-  -- did), so this only performs the edit; recording it twice would double
-  -- the `.`-repeat text.
-  commit = function(ctx)
-    if ctx.text and #ctx.text > 0 then type_over(ctx, ctx.text) end
-  end,
-  keymaps = {
+do
+  local replace_keys = {
     ["<cr>"] = { run = function(ctx) ctx.view:insert("\n", { coalesce = true }); rec_type(ctx, "\n") end,
                  desc = "Insert a newline" },
+    ["<tab>"] = { run = function(ctx) type_over(ctx, "\t"); rec_type(ctx, "\t") end,
+                  desc = "Replace the character under the caret with a tab" },
     ["<bs>"] = { run = function(ctx)
       local buf = ctx.buffer
       local targets = {}
@@ -2465,8 +2512,26 @@ iota.state.define("replace", {
       ctx.view:apply_operator({}, targets)
       rec_backspace(ctx, before - primary_head(ctx.view))
     end, desc = "Delete the character before the caret" },
-  },
-})
+  }
+  bind_typing_keys(replace_keys)
+
+  iota.state.define("replace", {
+    cursor = "underline",
+    on_enter = function() iota.status("-- REPLACE --") end,
+    on_exit = function() iota.status("") end,
+    fallback = function(ctx)
+      if ctx.text and #ctx.text > 0 then type_over(ctx, ctx.text); rec_type(ctx, ctx.text) end
+    end,
+    -- `iota.keymap.commit_text` is wrapped once, globally, by the insert-state
+    -- augmentation above (`rec_type` after whatever the state's own `commit`
+    -- did), so this only performs the edit; recording it twice would double
+    -- the `.`-repeat text.
+    commit = function(ctx)
+      if ctx.text and #ctx.text > 0 then type_over(ctx, ctx.text) end
+    end,
+    keymaps = replace_keys,
+  })
+end
 
 -- ── Visual-line (`V`, docs/keybinding_packages.org) ─────────────────────────
 -- A visual-line session is a cursor set of one. As with visual-block's

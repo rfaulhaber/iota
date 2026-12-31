@@ -59,7 +59,7 @@ The emacs package's only state.
 | <pagedown> | Move down a page                                             |                             | base         |
 | <pageup>   | Move up a page                                               |                             | base         |
 | <right>    | Move right a character                                       | =right-char=                | state:insert |
-| <tab>      | Reindent the line                                            | =indent-line=               | state:insert |
+| <tab>      | Reindent the line (conditional)                              | =indent-line=               | state:insert |
 | <up>       | Move up a line                                               |                             | state:insert |
 | C-         | Set the mark at point                                        | =set-mark-command=          | state:insert |
 | C-/        | Undo                                                         | =undo=                      | state:insert |

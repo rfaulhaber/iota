@@ -116,9 +116,9 @@ Scans step by grapheme cluster (=docs/text-units.org=).
 
 The states are =normal= (the default), =insert=, =replace=, =visual=, =visual-line=, =visual-block=, =operator-pending= and =vim-replace-char=. The command line and search use the core states.
 
-- Every state except =replace= takes the keys the base map edits with (=<bs>=, =<del>=, =<cr>= and =<tab>=). Left unbound they would fall through to base, and =<bs>= in normal mode would erase text. =replace= binds only =<cr>= and =<bs>=, so =<tab>= inserts and =<del>= deletes there, and =.= does not repeat them.
+- Every state takes the keys the base map edits with (=<bs>=, =<del>=, =<cr>= and =<tab>=). Left unbound they would fall through to base, and =<bs>= in normal mode would erase text. In =insert= and =replace= they also record what they did for =.=.
 - A state map outranks mode maps, so the normal-state bindings for those keys, space, =C-h= and =q= carry a =when= that yields to an active UI mode binding the same key, such as the =<cr>= and =q= of a results window.
-- vim and emacs bind =<tab>= in their own states, so a language mode's =<tab>= binding applies only under cua, whose =<tab>= gives way to it, under base alone, and in =replace=.
+- A language mode's own =<tab>= applies in every package's typing state. cua's and emacs's =<tab>= give way to it. vim's =<tab>= and =<cr>= in =insert= run it and record the text it put before the caret. In =replace=, =<tab>= always types a tab.
 - A normal-mode caret rests on a character. The state's =settle= hook moves it back from the end of a line after each command, so no command has to.
 - =<esc>= ends the =.= record and the undo group, collapses a block insert to one caret, and enters normal. Leaving insert or replace steps the caret back one character unless it is at the start of a line.
 
@@ -157,7 +157,7 @@ As in vim, an exclusive motion that ends at the first column of a later line is 
 - =r{char}= replaces the count of characters, and does nothing when the line has fewer left. =r<cr>= splits the line.
 - =J= follows vim's spacing: one space, none before =)=, after a trailing blank or beside an empty line. The caret lands on the join.
 - =o= and =O= take the syntax tree's indent for the new line, and otherwise copy the line's.
-- =R= types over: each typed character replaces one, and =.= replays the session as type-over.
+- =R= types over: each typed character replaces one, a tab included, and =.= replays the session as type-over.
 - =gi= returns to where insert last stopped, kept as a mark per buffer. =gv= reselects the last visual selection, kept per view.
 - =p= and =P= rest on the first non-blank of a linewise paste and on the last character of a charwise one, or on its first when it spans lines.
 
@@ -181,7 +181,7 @@ With several cursors a register holds one slot per cursor (=docs/multiple-cursor
 
 =.= replays a record, kept per view, of the last change: an operator with its motion or text object (linewise, visual and block forms too), an edit such as =x=, =r=, =J= or =p=, or an insert session. A yank is not recorded. The record is a function that rebuilds the region at each cursor, and a replay is one undo step.
 
-An insert session records the typed text, never a range of the buffer. A caret motion or a forward delete cannot be expressed as typed text, so it marks the session, and =.= then replays the operator without the text. A plain =i= session with a caret motion leaves the earlier record in place. An operator and the text typed after it are one undo step, and an arrow key starts a new one.
+An insert or replace session records the typed text, never a range of the buffer, and the points in it where =<del>= deleted forward. A caret motion cannot be expressed as typed text, so it marks the session, and =.= then replays the operator without the text. A plain =i= session with a caret motion leaves the earlier record in place. An operator and the text typed after it are one undo step, and an arrow key starts a new one.
 
 Accepting a completion replaces the typed prefix without passing through the insert path, so the package listens to =completion-accepted=. It rewrites the record when the record ends in exactly the replaced text, and otherwise marks the session.
 

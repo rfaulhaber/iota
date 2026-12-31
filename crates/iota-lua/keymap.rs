@@ -7328,9 +7328,6 @@ pub(crate) mod tests {
         // setting, and binds `<tab>` to a soft-tab that reads that setting. It
         // also attaches the markdown grammar, so the test covers several
         // features of one mode.
-        // Under a modeless package: vim binds `<tab>` in every state
-        // (normal: `C-i`, insert: a recorded literal tab), so a mode's soft
-        // tab only reaches the walk where the package leaves the key alone.
         let (rt, mut d, mut r, v) = setup_cua();
         let dir = tempfile::tempdir().unwrap();
         let path = format!("{}/notes.md", dir.path().display());
@@ -7348,10 +7345,32 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(rt.eval::<String>("ACTIVE").unwrap(), "markdown");
         assert_eq!(rt.eval::<i64>("WIDTH").unwrap(), 2);
-        // The mode's `<tab>` reaches the walk (cua leaves it to base and
-        // modes) and inserts its `indent_width` in spaces.
+        // The mode's `<tab>` is reached and inserts its `indent_width` in spaces.
         key(&mut r, &rt, &mut d, v, "<tab>");
         assert_eq!(view_text(&rt, v), "  # title\n");
+    }
+
+    /// Every package gives way to a mode's `<tab>`, and only to that.
+    #[tokio::test]
+    async fn a_modes_soft_tab_works_under_every_package() {
+        let dir = tempfile::tempdir().unwrap();
+        for package in [Package::Cua, Package::Vim, Package::Emacs] {
+            let (rt, mut d, mut r, v) = setup_package(package, None);
+            let path = format!("{}/{}.md", dir.path().display(), package.name());
+            edit(&mut r, &rt, &mut d, v, &path, "- a\nb\n").await;
+            let v = focused(&rt, v);
+            if package == Package::Vim {
+                set_state(&rt, v, "normal");
+                key(&mut r, &rt, &mut d, v, "i");
+            }
+            place_carets(&rt, v, &[4]);
+            key(&mut r, &rt, &mut d, v, "<tab>");
+            assert_eq!(view_text(&rt, v), "- a\n  b\n", "{}", package.name());
+            if package == Package::Vim {
+                press(&mut r, &rt, &mut d, v, &["x", "<esc>", "k", "0", "."]);
+                assert_eq!(view_text(&rt, v), "  x- a\n  xb\n", "repeated");
+            }
+        }
     }
 
     // ── Mode/cursor mirror + clipboard registers + prompt ───────────────
@@ -11332,6 +11351,64 @@ pub(crate) mod tests {
         type_line(&mut r, &rt, &mut d, v, "a.b");
         ex(&mut r, &rt, &mut d, v, "%s//x/g");
         assert_eq!(view_text(&rt, v), "-\nx aXb x");
+    }
+
+    fn line_text(rt: &LuaRuntime, v: ViewId, n: usize) -> String {
+        view_text(rt, v).lines().nth(n).unwrap_or("").to_owned()
+    }
+
+    /// Run `R X <mid> Y <esc>` on the first of two equal lines, then `.` on
+    /// the second.
+    fn replace_then_dot(mid: &str) -> (String, String) {
+        let (rt, mut d, mut r, v) = vim_with("abcdefgh\nabcdefgh");
+        press(&mut r, &rt, &mut d, v, &["R", "X", mid, "Y", "<esc>"]);
+        let first = line_text(&rt, v, 0);
+        press(&mut r, &rt, &mut d, v, &["j", "0", "."]);
+        (first, line_text(&rt, v, 1))
+    }
+
+    /// vim's `<Tab>` in replace mode overwrites one character.
+    #[tokio::test]
+    async fn vim_replace_mode_tab_types_over_and_repeats() {
+        let (first, second) = replace_then_dot("<tab>");
+        assert_eq!(first, "X\tYdefgh");
+        assert_eq!(second, first);
+    }
+
+    #[tokio::test]
+    async fn vim_replace_mode_del_repeats() {
+        let (first, second) = replace_then_dot("<del>");
+        assert_eq!(first, "XYdefgh", "control: <del> removed `b`");
+        assert_eq!(second, first);
+    }
+
+    /// A caret key ends the repeatable run: `.` must not type both halves side
+    /// by side.
+    #[tokio::test]
+    async fn vim_replace_mode_arrow_ends_the_repeatable_run() {
+        let (first, second) = replace_then_dot("<right>");
+        assert_eq!(first, "XbYdefgh", "control: the caret moved");
+        assert_eq!(second, "abcdefgh");
+    }
+
+    /// A forward delete is replayed between the texts it was made between.
+    #[tokio::test]
+    async fn vim_dot_repeats_a_forward_delete_in_an_insert_session() {
+        let (rt, mut d, mut r, v) = vim_with("ab\ncd\nab\ncd");
+        press(
+            &mut r,
+            &rt,
+            &mut d,
+            v,
+            &["R", "X", "Y", "<del>", "Z", "<esc>"],
+        );
+        assert_eq!(view_text(&rt, v), "XYZd\nab\ncd");
+        press(&mut r, &rt, &mut d, v, &["j", "0", "."]);
+        assert_eq!(view_text(&rt, v), "XYZd\nXYZd");
+        let (rt, mut d, mut r, v) = vim_with("abcd\nabcd");
+        let session = ["i", "X", "Z", "<del>", "<bs>", "Y", "<esc>", "j", "0", "."];
+        press(&mut r, &rt, &mut d, v, &session);
+        assert_eq!(view_text(&rt, v), "XYbcd\nXYbcd");
     }
 
     /// The `n` flag counts without editing; a pattern with no match reports

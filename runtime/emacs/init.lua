@@ -791,7 +791,13 @@ local keymaps = {
   ["M-l"]       = cmd("downcase-word", case_word(iota.text.lower), { desc = "Downcase to the end of the word" }),
   ["M-c"]       = cmd("capitalize-word", case_word(capitalize), { desc = "Capitalize the word" }),
   ["M-^"]       = cmd("delete-indentation", delete_indentation, { desc = "Join this line to the previous one" }),
-  ["<tab>"]     = { run = "indent-line", desc = "Reindent the line" },
+  -- Declines when a mode binds the key, which the state map would outrank.
+  ["<tab>"]     = { run = "indent-line", desc = "Reindent the line", when = function(ctx)
+    local beneath = { view = ctx.view }
+    local plain = iota.keymap.walk(beneath, { "<tab>" }).run
+    beneath.buffer = ctx.buffer
+    return iota.keymap.walk(beneath, { "<tab>" }).run == plain
+  end },
   ["C-j"]       = { run = "newline-and-indent", desc = "Newline and indent" },
   -- Undo
   ["C-/"]       = cmd("undo", undo, { desc = "Undo" }),
