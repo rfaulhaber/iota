@@ -2354,8 +2354,34 @@ fn handle_notification(
                 *report = serial.max(*report);
             }
         }
-        // No panel row does anything when clicked; like any input, the click
-        // is still answered by a render.
+        // An unmodified left press is the only panel click with a meaning; the
+        // rest, like a click on a panel that has since changed, is answered by
+        // the after-input render alone. The command runs on the view the panel
+        // belongs to, which need not be the focused one.
+        ClientNotification::PanelClick {
+            view,
+            serial,
+            row,
+            col,
+            kind: MouseKind::Press(MouseButton::Left),
+            modifiers: Modifiers::NONE,
+        } => {
+            if let Some(&clicked_core_view) = conn.views.get(&view)
+                && let Some(target) =
+                    panel::click_target(runtime.lua(), clicked_core_view, serial, row)
+            {
+                execute_command(
+                    runtime,
+                    dispatcher,
+                    input,
+                    client,
+                    clicked_core_view,
+                    transport,
+                    "panel-click",
+                    &[target.producer, target.row.to_string(), col.to_string()],
+                )?;
+            }
+        }
         ClientNotification::PanelClick { .. } => {}
         ClientNotification::ExecuteCommand { command, args } => {
             execute_command(
@@ -7553,6 +7579,163 @@ mod tests {
             .iter()
             .map(|row| row.spans.iter().map(|span| span.text.as_str()).collect())
             .collect()
+    }
+
+    /// `clickable` opens a panel of three rows; a click writes its row and
+    /// column into the buffer, and one on the last row raises.
+    const CLICKABLE_PANEL: &str = r#"
+        iota.command.define("clickable", function(ctx)
+            iota.panel.show(ctx.view, {
+                producer = "test", anchor = "echo", rows = { "one", "two", "raises" },
+                on_click = function(cctx, row, col)
+                    if row == 2 then error("no such luck") end
+                    cctx.view:insert(string.format("<%d:%d>", row, col))
+                end,
+            })
+        end)
+    "#;
+
+    /// A client whose view shows the `clickable` panel, with the panel.
+    fn with_clickable_panel() -> (
+        iota_protocol::ClientTransport,
+        std::thread::JoinHandle<Result<(), Disconnected>>,
+        iota_protocol::Panel,
+    ) {
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            srv.load_config(CLICKABLE_PANEL).unwrap();
+            srv.run(server)
+        });
+        hello(&client);
+        client.send(execute("clickable")).unwrap();
+        let (panels, _) = recv_render_collecting_panels(&client);
+        match <[_; 1]>::try_from(panels) {
+            Ok([ServerNotification::PanelUpdate(panel)]) => (client, handle, panel),
+            other => panic!("expected one PanelUpdate, got {other:?}"),
+        }
+    }
+
+    fn panel_click(
+        panel: &iota_protocol::Panel,
+        row: u32,
+        kind: MouseKind,
+        modifiers: Modifiers,
+    ) -> FromClient {
+        FromClient::Notification(ClientNotification::PanelClick {
+            view: panel.view,
+            serial: panel.serial,
+            row,
+            col: 2,
+            kind,
+            modifiers,
+        })
+    }
+
+    /// Send `click`, then type `mark`, and return the text of every render up
+    /// to the one that shows the mark: one for the click, one for the typing.
+    fn click_then_type(
+        client: &iota_protocol::ClientTransport,
+        click: FromClient,
+        mark: &str,
+    ) -> Vec<String> {
+        client.send(click).unwrap();
+        client.send(text_input(mark)).unwrap();
+        let mut texts = Vec::new();
+        loop {
+            let (_, text, _) = render_parts(&recv_render(client)).unwrap();
+            let last = text.contains(mark);
+            texts.push(text);
+            if last {
+                return texts;
+            }
+        }
+    }
+
+    #[test]
+    fn a_right_click_or_a_modified_click_on_a_panel_does_nothing() {
+        let (client, handle, panel) = with_clickable_panel();
+        let left = MouseKind::Press(MouseButton::Left);
+        let held = |ctrl, alt, shift, meta| Modifiers {
+            ctrl,
+            alt,
+            shift,
+            meta,
+        };
+        let ignored = [
+            (MouseKind::Press(MouseButton::Right), Modifiers::NONE),
+            (MouseKind::Press(MouseButton::Middle), Modifiers::NONE),
+            (MouseKind::Release(MouseButton::Left), Modifiers::NONE),
+            (MouseKind::Drag(MouseButton::Left), Modifiers::NONE),
+            (MouseKind::ScrollDown, Modifiers::NONE),
+            (left, held(true, false, false, false)),
+            (left, held(false, true, false, false)),
+            (left, held(false, false, true, false)),
+            (left, held(false, false, false, true)),
+        ];
+        let mut typed = String::new();
+        for (n, (kind, modifiers)) in ignored.into_iter().enumerate() {
+            let mark = format!("[{n}]");
+            typed.push_str(&mark);
+            let texts = click_then_type(&client, panel_click(&panel, 1, kind, modifiers), &mark);
+            assert_eq!(texts.len(), 2, "{kind:?} {modifiers:?}: {texts:?}");
+            assert_eq!(texts[1], typed, "{kind:?} {modifiers:?}");
+        }
+
+        // The panel is still the one that was clicked: a plain click lands.
+        let texts = click_then_type(
+            &client,
+            panel_click(&panel, 1, left, Modifiers::NONE),
+            "end",
+        );
+        assert_eq!(texts[1], format!("{typed}<1:2>end"));
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_panel_click_is_answered_by_one_render() {
+        let (client, handle, panel) = with_clickable_panel();
+        let left = MouseKind::Press(MouseButton::Left);
+        let click = |row| panel_click(&panel, row, left, Modifiers::NONE);
+
+        let texts = click_then_type(&client, click(0), "a");
+        assert_eq!(texts, ["<0:2>", "<0:2>a"]);
+
+        // A row that is not there, and a handler that raises.
+        assert_eq!(click_then_type(&client, click(3), "b").len(), 2);
+        client.send(click(2)).unwrap();
+        let reported = loop {
+            match client.recv().unwrap() {
+                FromServer::Notification(ServerNotification::MessageArea { text }) => break text,
+                message => assert!(render_parts(&message).is_none(), "no error was reported"),
+            }
+        };
+        assert!(reported.contains("no such luck"), "{reported}");
+        recv_render(&client);
+        client.send(text_input("c")).unwrap();
+        assert_eq!(render_parts(&recv_render(&client)).unwrap().1, "<0:2>abc");
+
+        // The panel is shown again, so the one that was clicked is gone.
+        client.send(execute("clickable")).unwrap();
+        recv_render(&client);
+        let texts = click_then_type(&client, click(0), "d");
+        assert_eq!(texts.len(), 2);
+        assert_eq!(texts[1], "<0:2>abcd");
+
+        // A view this connection never had.
+        let mut elsewhere = panel.clone();
+        elsewhere.view = WireViewId(99);
+        let click = panel_click(&elsewhere, 0, left, Modifiers::NONE);
+        assert_eq!(click_then_type(&client, click, "e").len(), 2);
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
     }
 
     #[test]

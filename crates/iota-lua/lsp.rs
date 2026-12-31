@@ -6479,6 +6479,56 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn clicking_a_code_action_runs_that_one() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let view = open_view(&runtime, id, "v1");
+        let uri = file_uri(&root.join("src").join("main.rs"));
+        let actions = (0..12)
+            .map(|n| {
+                json!({"title": format!("fix {n}"), "edit": {"changes": {
+                    uri.as_str(): [{"range": {"start": {"line": 0, "character": 3},
+                                              "end": {"line": 0, "character": 7}},
+                                    "newText": format!("fixed_{n}")}],
+                }}})
+            })
+            .collect();
+        code_action_to_pick(
+            &runtime,
+            &mut dispatcher,
+            &mut peer,
+            view,
+            Value::Array(actions),
+        )
+        .await;
+        // Wrap to the last of 12: the page of ten shows the third onwards.
+        pick_key(&runtime, &mut dispatcher, view, "C-p");
+        let data = crate::panel::winner(runtime.lua(), view).unwrap();
+        assert_eq!(data.selected, Some(9));
+        assert_eq!(panel_texts(&data)[1], "fix 3");
+        let serial = crate::panel::epoch(runtime.lua(), view);
+        let target = crate::panel::click_target(runtime.lua(), view, serial, 1).unwrap();
+        let args = [target.producer, target.row.to_string(), "0".to_owned()];
+        assert!(
+            crate::keymap::InputRouter::new()
+                .feed_command(
+                    runtime.lua(),
+                    &mut dispatcher,
+                    1,
+                    view,
+                    "panel-click",
+                    &args
+                )
+                .unwrap()
+        );
+        resolve_parked(&runtime, &mut dispatcher).await;
+        assert_eq!(text_of(&runtime, id), "fn fixed_3() {}\n");
+        assert_eq!(staged_counts(&runtime), (0, 0));
+        assert!(crate::panel::winner(runtime.lua(), view).is_none());
+        assert_eq!(view_state(&runtime, view), "insert");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_pick_ignores_unbound_keys_and_pastes() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;

@@ -96,6 +96,13 @@ struct Session {
     styles: PanelStyles,
 }
 
+impl Session {
+    /// The candidate rows the panel's page holds.
+    fn page_rows(&self) -> usize {
+        self.max_height.min(self.store.ranked().len())
+    }
+}
+
 #[derive(Default)]
 struct CompletionState {
     sessions: HashMap<ViewId, Session>,
@@ -206,6 +213,14 @@ pub(crate) fn has_panel(lua: &Lua, view: ViewId) -> bool {
         .unwrap_or(false)
 }
 
+/// How many of [`panel`]'s rows are candidates, which the `(clipped)` footer
+/// that can follow them is not.
+pub(crate) fn page_rows(lua: &Lua, view: ViewId) -> usize {
+    lua.app_data_ref::<CompletionState>()
+        .and_then(|state| state.sessions.get(&view).map(Session::page_rows))
+        .unwrap_or(0)
+}
+
 /// Whether `view` has a live session — the Lua `when`-predicate backing.
 fn is_active(lua: &Lua, view: ViewId) -> bool {
     lua.app_data_ref::<CompletionState>()
@@ -305,7 +320,7 @@ pub fn panel(lua: &Lua, view: ViewId) -> Option<PanelData> {
 
     // Scroll the selection into the page window server-side (CP-1: the
     // client does placement only, never menu scrolling).
-    let height = session.max_height.min(total);
+    let height = session.page_rows();
     let page_start = match session.selected {
         Some(selected) if selected >= height => selected + 1 - height,
         _ => 0,
@@ -345,6 +360,7 @@ pub fn panel(lua: &Lua, view: ViewId) -> Option<PanelData> {
         selected: session
             .selected
             .map(|selected| (selected - page_start) as u32),
+        offset: page_start,
     })
 }
 
@@ -886,6 +902,22 @@ fn select(lua: &Lua, view_id: ViewId, delta: i64) -> bool {
     })
 }
 
+/// Select candidate `row` (0-based), wherever the selection was. `false`,
+/// with nothing moved, when there is no such candidate.
+fn select_row(lua: &Lua, view_id: ViewId, row: usize) -> bool {
+    with_state(lua, |state| {
+        let Some(session) = state.sessions.get_mut(&view_id) else {
+            return false;
+        };
+        if row >= session.store.ranked().len() {
+            return false;
+        }
+        session.selected = Some(row);
+        bump_epoch(state, view_id);
+        true
+    })
+}
+
 fn candidate_from_value(value: mlua::Value) -> mlua::Result<Option<Candidate>> {
     match value {
         mlua::Value::String(label) => Ok(Some(Candidate {
@@ -1183,6 +1215,15 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
             let view_id = view.view_id();
             drop(view);
             Ok(select(lua, view_id, delta))
+        })?,
+    )?;
+
+    completion.set(
+        "__select_row",
+        lua.create_function(|lua, (view, row): (UserDataRef<ViewHandle>, usize)| {
+            let view_id = view.view_id();
+            drop(view);
+            Ok(select_row(lua, view_id, row))
         })?,
     )?;
 
@@ -1800,6 +1841,78 @@ mod tests {
         // A full page plus the §9 footer.
         assert_eq!(labels.len(), 11);
         assert_eq!(labels.last().unwrap(), "(clipped)");
+    }
+
+    /// A session over 10 001 words, more than a page and more than the store
+    /// keeps, with the selection on the 12th: the page starts at the third.
+    fn flooded_session() -> (LuaRuntime, ViewId) {
+        let (runtime, _, view) = setup("zz ");
+        runtime
+            .exec(
+                r#"
+                view:apply_operator({}, { buf:len_bytes() })
+                iota.completion.register{
+                  name = "test-flood",
+                  complete = function(ctx)
+                    local t = {}
+                    for i = 1, 10001 do t[i] = string.format("w%05d", i) end
+                    return t
+                  end,
+                }
+                assert(iota.completion.trigger(view))
+                iota.completion.select(view, 12)
+                assert(iota.completion.selected(view) == 12)
+                "#,
+            )
+            .unwrap();
+        (runtime, view)
+    }
+
+    #[tokio::test]
+    async fn clicking_a_candidate_accepts_it() {
+        let (runtime, view) = flooded_session();
+        assert_eq!(panel_labels(runtime.lua(), view)[1], "w00004");
+        let serial = crate::panel::epoch(runtime.lua(), view);
+        let target = crate::panel::click_target(runtime.lua(), view, serial, 1).unwrap();
+        assert_eq!((target.producer.as_str(), target.row), ("completion", 3));
+        runtime
+            .exec(
+                r#"
+                iota.command.run({ view = view, buffer = buf }, "panel-click",
+                                 { "completion", "3", "0" })
+                assert(buf:text() == "zz w00004", buf:text())
+                assert(not iota.completion.active(view))
+                -- With the session gone there is nothing to click.
+                assert(not iota.completion.click(view, 0))
+                assert(buf:text() == "zz w00004", buf:text())
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn clicking_the_clipped_footer_does_nothing() {
+        let (runtime, view) = flooded_session();
+        assert_eq!(
+            panel_labels(runtime.lua(), view).last().unwrap(),
+            "(clipped)"
+        );
+        let serial = crate::panel::epoch(runtime.lua(), view);
+        let target = |row| crate::panel::click_target(runtime.lua(), view, serial, row);
+        assert_eq!(target(9).map(|target| target.row), Some(11));
+        // The 13th candidate exists, but the row after the page is the footer.
+        assert_eq!(target(10), None);
+        assert_eq!(target(11), None);
+        // A row past the candidates moves nothing.
+        runtime
+            .exec(
+                r#"
+                assert(not iota.completion.click(view, 1000000))
+                assert(iota.completion.selected(view) == 12)
+                assert(buf:text() == "zz ")
+                "#,
+            )
+            .unwrap();
     }
 
     #[tokio::test]

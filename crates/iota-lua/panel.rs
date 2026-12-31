@@ -22,14 +22,27 @@ use mlua::{Lua, Table, UserDataRef, Value};
 
 use crate::view::ViewHandle;
 
+/// One row of a panel: `(text, style id)` spans.
+type Row = Vec<(String, u32)>;
+
 /// One panel as the render pass consumes it: rows of `(text, style id)`
 /// spans plus a logical anchor. `iota-lua` does not depend on
 /// `iota-protocol`, so the server converts this to the wire `Panel`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanelData {
     pub anchor: PanelDataAnchor,
-    pub rows: Vec<Vec<(String, u32)>>,
+    pub rows: Vec<Row>,
     pub selected: Option<u32>,
+    /// The producer's index of the first of `rows`, which are one page of
+    /// what it passed.
+    pub offset: usize,
+}
+
+/// The row a click landed on, in its producer's own numbering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClickTarget {
+    pub producer: String,
+    pub row: usize,
 }
 
 /// The engine half of the wire `PanelAnchor` (CP-1/CP-10): a text
@@ -110,6 +123,15 @@ struct ViewPanels {
     epoch: u64,
 }
 
+impl ViewPanels {
+    /// The live producer with the highest priority, by name.
+    fn winner(&self) -> Option<(&String, &Producer)> {
+        self.producers
+            .iter()
+            .max_by_key(|(_, producer)| producer.priority)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct PanelState {
     views: HashMap<ViewId, ViewPanels>,
@@ -174,7 +196,7 @@ struct Spec {
     producer: String,
     priority: u8,
     anchor: SpecAnchor,
-    rows: Vec<Vec<(String, u32)>>,
+    rows: Vec<Row>,
     selected: Option<usize>,
     max_height: usize,
     sticky: bool,
@@ -289,15 +311,12 @@ fn parse_spec(lua: &Lua, spec: &Table) -> mlua::Result<Spec> {
 }
 
 /// Scroll the rows so the selected one is on the page, the way completion
-/// pages its candidates (CP-1: the client does placement only).
-fn page(
-    rows: Vec<Vec<(String, u32)>>,
-    selected: Option<usize>,
-    height: usize,
-) -> (Vec<Vec<(String, u32)>>, Option<u32>) {
+/// pages its candidates (CP-1: the client does placement only). The third
+/// value is the index of the page's first row.
+fn page(rows: Vec<Row>, selected: Option<usize>, height: usize) -> (Vec<Row>, Option<u32>, usize) {
     let total = rows.len();
     if total <= height {
-        return (rows, selected.filter(|&s| s < total).map(|s| s as u32));
+        return (rows, selected.filter(|&s| s < total).map(|s| s as u32), 0);
     }
     let start = match selected {
         Some(s) if s >= height => s + 1 - height,
@@ -308,7 +327,7 @@ fn page(
     let selected = selected
         .filter(|&s| s >= start && s < start + height)
         .map(|s| (s - start) as u32);
-    (rows, selected)
+    (rows, selected, start)
 }
 
 /// `iota.panel.__show`: validate, resolve styles (Lua), resolve the anchor
@@ -357,7 +376,7 @@ fn show(lua: &Lua, view_id: ViewId, raw: &Table) -> mlua::Result<bool> {
         };
         (anchor, watch)
     };
-    let (rows, selected) = page(spec.rows, spec.selected, spec.max_height);
+    let (rows, selected, offset) = page(spec.rows, spec.selected, spec.max_height);
     with_state(lua, |state| {
         let panels = state.views.entry(view_id).or_default();
         panels.producers.insert(
@@ -368,6 +387,7 @@ fn show(lua: &Lua, view_id: ViewId, raw: &Table) -> mlua::Result<bool> {
                     anchor,
                     rows,
                     selected,
+                    offset,
                 },
                 watch,
             },
@@ -400,11 +420,7 @@ fn active(lua: &Lua, view_id: ViewId) -> Option<String> {
     }
     let state = lua.app_data_ref::<PanelState>()?;
     let panels = state.views.get(&view_id)?;
-    panels
-        .producers
-        .iter()
-        .max_by_key(|(_, producer)| producer.priority)
-        .map(|(name, _)| name.clone())
+    panels.winner().map(|(name, _)| name.clone())
 }
 
 /// The panel `view` shows, if any: completion's while its session has
@@ -415,11 +431,30 @@ pub fn winner(lua: &Lua, view_id: ViewId) -> Option<PanelData> {
     }
     let state = lua.app_data_ref::<PanelState>()?;
     let panels = state.views.get(&view_id)?;
-    panels
-        .producers
-        .values()
-        .max_by_key(|producer| producer.priority)
-        .map(|producer| producer.data.clone())
+    panels.winner().map(|(_, producer)| producer.data.clone())
+}
+
+/// What a click on `row` of the panel `serial` names landed on (docs/display.org
+/// DV-12). `None` when that panel is no longer the one `view` shows, so a click
+/// never reaches a row that has since been replaced, and when no producer row is
+/// there: past the page, or on completion's `(clipped)` footer.
+pub fn click_target(lua: &Lua, view_id: ViewId, serial: u64, row: u32) -> Option<ClickTarget> {
+    if serial != epoch(lua, view_id) {
+        return None;
+    }
+    let row = row as usize;
+    if let Some(data) = crate::completion::panel(lua, view_id) {
+        return (row < crate::completion::page_rows(lua, view_id)).then(|| ClickTarget {
+            producer: "completion".to_owned(),
+            row: data.offset + row,
+        });
+    }
+    let state = lua.app_data_ref::<PanelState>()?;
+    let (producer, Producer { data, .. }) = state.views.get(&view_id)?.winner()?;
+    (row < data.rows.len()).then(|| ClickTarget {
+        producer: producer.clone(),
+        row: data.offset + row,
+    })
 }
 
 /// The merged panel epoch for `view`, compared by `RenderState`s to notice
@@ -923,6 +958,166 @@ mod tests {
         assert_eq!(data.selected, Some(1));
     }
 
+    /// Click `row` of the panel that `serial` names, the way the server does:
+    /// find the producer's row, then run `panel-click` with it. `false` when
+    /// the click names no row.
+    fn click(runtime: &LuaRuntime, view: ViewId, serial: u64, row: u32, col: u32) -> bool {
+        let Some(target) = click_target(runtime.lua(), view, serial, row) else {
+            return false;
+        };
+        runtime
+            .exec(&format!(
+                r#"iota.command.run({{ view = view, buffer = buf }}, "panel-click",
+                                    {{ {:?}, "{}", "{col}" }})"#,
+                target.producer, target.row
+            ))
+            .unwrap();
+        true
+    }
+
+    fn clicks(runtime: &LuaRuntime) -> String {
+        runtime
+            .lua()
+            .load("return table.concat(clicks, ' ')")
+            .eval()
+            .unwrap()
+    }
+
+    /// A panel of `rows` rows whose clicks land in the Lua list `clicks`.
+    fn show_clickable(runtime: &LuaRuntime, rows: usize, selected: usize) {
+        runtime
+            .exec(&format!(
+                r#"clicks = clicks or {{}}
+                   local rows = {{}}
+                   for i = 1, {rows} do rows[i] = "row " .. i end
+                   iota.panel.show(view, {{ producer = "pick", sticky = true, anchor = "echo",
+                     rows = rows, selected = {selected}, max_height = 10,
+                     on_click = function(ctx, row, col)
+                       assert(ctx.view:id() == view:id())
+                       clicks[#clicks + 1] = row .. ":" .. col
+                     end }})"#
+            ))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_click_counts_from_the_producers_rows() {
+        let (runtime, _, view) = setup("ab\n");
+        show_clickable(&runtime, 12, 11);
+        assert_eq!(winner(runtime.lua(), view).unwrap().offset, 2);
+        let serial = epoch(runtime.lua(), view);
+        assert!(click(&runtime, view, serial, 0, 4));
+        assert!(click(&runtime, view, serial, 9, 0));
+        assert_eq!(clicks(&runtime), "2:4 11:0");
+        // Ten rows are on screen; an eleventh is not there to be clicked.
+        assert_eq!(click_target(runtime.lua(), view, serial, 10), None);
+    }
+
+    #[tokio::test]
+    async fn a_replaced_panel_ignores_the_old_serial() {
+        let (runtime, _, view) = setup("ab\n");
+        assert_eq!(click_target(runtime.lua(), view, 0, 0), None, "no panel");
+        show_clickable(&runtime, 2, 0);
+        let old = epoch(runtime.lua(), view);
+        show_clickable(&runtime, 2, 0);
+        assert_eq!(click_target(runtime.lua(), view, old, 0), None);
+        assert_eq!(
+            click_target(runtime.lua(), view, epoch(runtime.lua(), view), 1),
+            Some(ClickTarget {
+                producer: "pick".to_owned(),
+                row: 1
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn show_without_on_click_forgets_the_previous_one() {
+        let (runtime, _, view) = setup("ab\n");
+        show_clickable(&runtime, 2, 0);
+        runtime
+            .exec(
+                r#"iota.panel.show(view, { producer = "pick", sticky = true,
+                     anchor = "echo", rows = { "other" } })"#,
+            )
+            .unwrap();
+        // The row is there; nobody asked to hear about it.
+        assert!(click(&runtime, view, epoch(runtime.lua(), view), 0, 0));
+        assert_eq!(clicks(&runtime), "");
+    }
+
+    #[tokio::test]
+    async fn a_click_handler_never_outlives_its_panel() {
+        let (runtime, id, view) = setup("ab\n");
+        let run_by_hand = r#"iota.command.run({ view = view, buffer = buf }, "panel-click",
+                                              { "pick", "0", "0" })"#;
+        let handler_kept = || {
+            runtime
+                .lua()
+                .load(
+                    "local of_view = iota.panel.__on_click[view:id()]
+                     return of_view ~= nil and of_view.pick ~= nil",
+                )
+                .eval::<bool>()
+                .unwrap()
+        };
+
+        // `clear` empties the store without a word to Lua, so the handler
+        // stays behind, but it answers to no one.
+        show_clickable(&runtime, 2, 0);
+        clear(runtime.lua());
+        runtime.exec(run_by_hand).unwrap();
+        assert_eq!(clicks(&runtime), "");
+
+        // So does the sweep of a panel whose buffer moved on, even while
+        // another producer's panel shows.
+        runtime
+            .exec(
+                r#"iota.panel.show(view, { producer = "pick", anchor = { line = 0, col = 0 },
+                     rows = { "p" }, on_click = function() clicks[#clicks + 1] = "swept" end })
+                   iota.panel.show(view, { producer = "which-key", anchor = "echo",
+                     rows = { "k" } })
+                   buf:insert(0, "x")"#,
+            )
+            .unwrap();
+        sweep(runtime.lua());
+        assert_eq!(active(&runtime).as_deref(), Some("which-key"));
+        runtime.exec(run_by_hand).unwrap();
+        assert!(click(&runtime, view, epoch(runtime.lua(), view), 0, 0));
+        assert_eq!(clicks(&runtime), "");
+
+        show_clickable(&runtime, 2, 0);
+        assert!(handler_kept());
+        runtime.exec(r#"iota.panel.close(view, "pick")"#).unwrap();
+        assert!(!handler_kept(), "close drops the handler");
+
+        show_clickable(&runtime, 2, 0);
+        forget_view(runtime.lua(), view);
+        crate::view::notify_view_closed(runtime.lua(), view);
+        assert!(!handler_kept(), "so does the view's end");
+
+        // A show the store refuses leaves the panel it did not replace, and
+        // that panel's handler, alone.
+        let view2 = {
+            let lua = runtime.lua();
+            let mut editor = lua.app_data_mut::<Editor>().unwrap();
+            editor.open_view(id).unwrap()
+        };
+        runtime
+            .lua()
+            .globals()
+            .set("view", ViewHandle::new(view2))
+            .unwrap();
+        show_clickable(&runtime, 2, 0);
+        runtime
+            .exec(
+                r#"assert(not pcall(iota.panel.show, view, { producer = "pick", anchor = "echo",
+                     rows = { "p" }, priority = "high" }))"#,
+            )
+            .unwrap();
+        assert!(click(&runtime, view2, epoch(runtime.lua(), view2), 1, 3));
+        assert_eq!(clicks(&runtime), "1:3");
+    }
+
     #[tokio::test]
     async fn settings_supply_the_default_geometry() {
         let (runtime, _, view) = setup("ab\n");
@@ -964,6 +1159,10 @@ mod tests {
             (
                 r#"{ producer = "x", anchor = "echo", rows = { "r" }, selected = -1 }"#,
                 "selected",
+            ),
+            (
+                r#"{ producer = "x", anchor = "echo", rows = { "r" }, on_click = "f" }"#,
+                "on_click",
             ),
         ] {
             let message = runtime

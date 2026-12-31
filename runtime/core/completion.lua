@@ -659,6 +659,13 @@ function iota.completion.accept(view)
   return true
 end
 
+-- Select candidate `row` (0-based) and accept it: a click on its panel row.
+-- Returns false when there is no such candidate. May park, as accept does.
+function iota.completion.click(view, row)
+  if not iota.completion.__select_row(view, row) then return false end
+  return iota.completion.accept(view)
+end
+
 -- ── Commands and the keymap layer ────────────────────────────────────
 
 iota.command.define("completion-trigger", function(ctx)

@@ -741,6 +741,10 @@ local function show_pick(view, pick)
   iota.panel.show(view, {
     producer = "pick", sticky = true, anchor = { offset = pick.head },
     rows = pick.titles, selected = pick.selected,
+    on_click = function(ctx, row)
+      pick.selected = row
+      iota.command.run(ctx, "lsp-code-action-apply")
+    end,
   })
 end
 

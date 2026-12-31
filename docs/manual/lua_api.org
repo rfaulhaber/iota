@@ -776,6 +776,7 @@ carries them across runs.
 - ~iota.completion.accept(view)~ :: Insert the selected candidate at
   every cursor as one batch and undo node, replacing each cursor's
   prefix. May park on a server's resolve step [yields].
+- ~iota.completion.click(view, row)~ :: Select candidate ~row~ (0-based) and accept it, as a click on it does [yields]. Returns false when there is no such candidate.
 - ~iota.completion.dismiss(view)~ :: Close the session.
 
 * Panels: =iota.panel=
@@ -789,8 +790,11 @@ go through it; completion has its own.
   row to mark; ~max_height~, ~max_width~; ~sticky = true~ to keep the
   panel when the caret leaves the anchor line or the text changes
   (otherwise it closes by itself); ~priority~ (default 50) decides
-  which producer's panel shows when several are live. Returns true, or
-  false when the view is gone.
+  which producer's panel shows when several are live;
+  ~on_click(ctx, row, col)~ runs as a command when a row is clicked with
+  the left button, ~row~ being the 0-based index into ~rows~ and ~col~
+  the 0-based character in the row's text, or the text's length for a
+  click past it. Returns true, or false when the view is gone.
 - ~iota.panel.close(view, producer)~ :: Close ~producer~'s panel.
   Returns whether there was one.
 - ~iota.panel.active(view)~ :: The producer whose panel ~view~ shows,
