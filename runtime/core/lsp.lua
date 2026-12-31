@@ -626,21 +626,6 @@ local function open_row(ctx, session, preview, line)
   iota.status(status)
 end
 
--- Whether some buffer holds the file at `path`: by its spelling, or, for a
--- file that exists, by the file itself, so a spelling through a symlinked
--- directory counts.
-local function held(path)
-  if iota.buffer.find(path) then return true end
-  local canonical = iota.io and iota.io.canonical
-  local want = canonical and canonical(path)
-  if not want then return false end
-  for _, buf in ipairs(iota.buffers()) do
-    local other = buf:file_path()
-    if other and canonical(other) == want then return true end
-  end
-  return false
-end
-
 -- The confirmation step between a staged edit and its apply. It lists
 -- the touched files as rows in the client's results window
 -- (`<path>  <n> edits  open|load`), then asks one y/n question. Returns true
@@ -681,7 +666,7 @@ local function confirm_edit(ctx, summary)
   local edits, unheld = 0, {}
   for _, file in ipairs(summary.files) do
     edits = edits + file.edits
-    if not file.open and not held(file.path) then
+    if not file.open and not iota.buffer.find(file.path) then
       unheld[#unheld + 1] = file.path
     end
   end
@@ -696,7 +681,7 @@ local function confirm_edit(ctx, summary)
   local refused
   if answer and answer:match("^%s*[yY]") then
     for _, path in ipairs(unheld) do
-      if held(path) then
+      if iota.buffer.find(path) then
         refused = { code = "stale", message = path .. " was opened while the edit waited — rerun" }
         break
       end

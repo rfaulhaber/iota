@@ -9669,6 +9669,125 @@ pub(crate) mod tests {
         );
     }
 
+    /// With `other`'s session saved by an earlier run, open its file from the
+    /// default workspace (by a relative path if `relative`), `workspace-open`
+    /// it and `session-restore`. Returns the text of the focused window.
+    async fn restore_beside_an_open_file(relative: bool) -> String {
+        let (rt, mut d, mut r, v) = setup_cua();
+        let (dir, _root) = session_fixture(&rt);
+        let base =
+            camino::Utf8PathBuf::from_path_buf(fs_err::canonicalize(dir.path()).unwrap()).unwrap();
+        let other = base.join("other");
+        fs_err::create_dir_all(other.join(".git")).unwrap();
+        let file = other.join("f.txt");
+        cmd(&mut r, &rt, &mut d, v, "workspace-open", &[other.as_str()]);
+        let (_c, on_other, _w) = last_layout(&rt);
+        edit(&mut r, &rt, &mut d, on_other, file.as_str(), "the file\n").await;
+        cmd(&mut r, &rt, &mut d, on_other, "session-save", &[]);
+        drive_io(&rt, &mut d).await;
+
+        let (rt, mut d, mut r, v) = setup_cua();
+        wire_session_dirs(&rt, &base);
+        let spelled = if relative {
+            let cwd = std::env::current_dir().unwrap();
+            let up = "../".repeat(cwd.components().count() - 1);
+            format!("{up}{}", file.as_str().trim_start_matches('/'))
+        } else {
+            file.to_string()
+        };
+        cmd(&mut r, &rt, &mut d, v, "edit", &[&spelled]);
+        drive_io(&rt, &mut d).await;
+        assert_eq!(view_text(&rt, v), "the file\n", "control: opened");
+        drain_layouts(&rt);
+        cmd(&mut r, &rt, &mut d, v, "workspace-open", &[other.as_str()]);
+        let (_c, scratch, _w) = last_layout(&rt);
+        cmd(&mut r, &rt, &mut d, scratch, "session-restore", &[]);
+        drive_io(&rt, &mut d).await;
+        let (seen, layout) = statuses_and_layout(&rt);
+        assert!(
+            seen.iter().any(|s| s == "restored 1 buffers (0 missing)"),
+            "control: {seen:?}"
+        );
+        view_text(&rt, layout.unwrap().1)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_restore_finds_a_buffer_open_under_a_relative_path() {
+        assert_eq!(restore_beside_an_open_file(true).await, "the file\n");
+    }
+
+    /// The window is on another project when iota quits, so the default
+    /// workspace's session records what it last showed.
+    #[tokio::test]
+    async fn quitting_from_another_workspace_keeps_the_defaults_own_layout() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        let (dir, root) = session_fixture(&rt);
+        let base = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let other = base.join("other");
+        fs_err::create_dir_all(other.join(".git")).unwrap();
+        let file = root.join("a.txt");
+        edit(&mut r, &rt, &mut d, v, file.as_str(), "a\n").await;
+        drain_layouts(&rt);
+        cmd(&mut r, &rt, &mut d, v, "workspace-open", &[other.as_str()]);
+        let (_c, on_other, _w) = last_layout(&rt);
+        key(&mut r, &rt, &mut d, on_other, "C-q");
+        drive_io(&rt, &mut d).await;
+        assert!(session_file(&rt).exists(), "control: quit saved");
+
+        let (rt, mut d, mut r, v) = setup_cua();
+        wire_session_dirs(&rt, &base);
+        cmd(&mut r, &rt, &mut d, v, "session-restore", &[]);
+        drive_io(&rt, &mut d).await;
+        let (seen, layout) = statuses_and_layout(&rt);
+        assert!(
+            seen.iter().any(|s| s == "restored 1 buffers (0 missing)"),
+            "control: {seen:?}"
+        );
+        assert_eq!(view_text(&rt, layout.unwrap().1), "a\n");
+    }
+
+    /// `edit` by another path of an open file, through a symlinked directory or
+    /// a symlink to the file, shows the buffer that has it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edit_through_a_symlink_switches_to_the_open_buffer() {
+        let (rt, mut d, mut r, v) = setup_cua();
+        crate::io_effects::install(rt.lua()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = fixture_root(&dir);
+        fs_err::create_dir(root.join("real")).unwrap();
+        fs_err::os::unix::fs::symlink("real", root.join("alias")).unwrap();
+        fs_err::os::unix::fs::symlink("x.txt", root.join("real/ln.txt")).unwrap();
+        fs_err::write(root.join("real/y.txt"), "y\n").unwrap();
+        edit(
+            &mut r,
+            &rt,
+            &mut d,
+            v,
+            root.join("real/x.txt").as_str(),
+            "x\n",
+        )
+        .await;
+        let count = "return #iota.buffers()";
+        let before: usize = rt.eval(count).unwrap();
+        for path in ["alias/x.txt", "real/ln.txt"] {
+            cmd(&mut r, &rt, &mut d, v, "edit", &[root.join(path).as_str()]);
+            drive_io(&rt, &mut d).await;
+            assert_eq!(rt.eval::<usize>(count).unwrap(), before, "{path}");
+        }
+        cmd(
+            &mut r,
+            &rt,
+            &mut d,
+            v,
+            "edit",
+            &[root.join("alias/y.txt").as_str()],
+        );
+        drive_io(&rt, &mut d).await;
+        assert_eq!(rt.eval::<usize>(count).unwrap(), before + 1, "another file");
+    }
+
     #[tokio::test]
     async fn session_end_save_writes_a_caret_only_change() {
         let (rt, mut d, mut r, v) = setup();

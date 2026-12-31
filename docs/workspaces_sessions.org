@@ -55,7 +55,7 @@ Detection runs at startup and on =workspace-open=, never when a file is opened: 
 
 ** Which workspace a buffer joins
 
-When a file is opened or loaded, its buffer goes to the workspace with the longest root that contains the path, compared by whole path components. A file under no root joins the acting workspace. A relative path is resolved against the server's directory for this, and the buffer keeps the spelling it was given. Opening a file that is already open switches to its buffer, whatever workspace that is in. A new empty buffer that a command makes, such as a results buffer, joins the acting workspace, and the one a window falls back to after =kill-buffer= joins the killed buffer's.
+When a file is opened or loaded, its buffer goes to the workspace with the longest root that contains the path, compared by whole path components. A file under no root joins the acting workspace. A relative path is resolved against the server's directory for this, and the buffer keeps the spelling it was given. Opening a file that is already open switches to its buffer, whatever workspace that is in, also when the new path leads there through a symlink. A new empty buffer that a command makes, such as a results buffer, joins the acting workspace, and the one a window falls back to after =kill-buffer= joins the killed buffer's.
 
 Placement happens only at that moment. Saving under another name, or taking another path with =reload <path>=, leaves the buffer where it is, and opening a workspace does not move buffers that are already open.
 
@@ -115,7 +115,7 @@ The content is a table written by ~iota.serialize~:
 
 A cursor is ~{ anchor, head, kind, primary }~, with byte offsets. Paths are absolute and normalized, without symlink resolution.
 
-The layout is that of the client that caused the save, or of the client laid out most recently when no client did. For a file shown in several windows, the entry in ~buffers~ takes the focused window's cursors if that window is one of them. Buffers without a file are not listed, and a window that showed one (including a results window) comes back with an empty buffer.
+The layout is that of the client that caused the save, or of the client laid out most recently when no client did. If none of its windows shows a buffer of the workspace being saved, the session records the last layout that did, so quitting while the window is on another project keeps the first project's windows. For a file shown in several windows, the entry in ~buffers~ takes the focused window's cursors if that window is one of them. Buffers without a file are not listed, and a window that showed one (including a results window) comes back with an empty buffer.
 
 A session does not hold scroll positions, the jump list, registers, marks, a window's editing state such as a vim mode, workspace names or settings, the set of open workspaces, or unsaved text. Crash recovery covers unsaved text.
 
