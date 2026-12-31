@@ -7,7 +7,7 @@ use iota_core::anchor::AnchorId;
 use iota_core::buffer::{Buffer, BufferId};
 use iota_core::error::Result;
 use iota_core::mark::{Bias, MarkId};
-use iota_core::view::ViewId as CoreViewId;
+use iota_core::view::{ScrollRequest, ViewId as CoreViewId};
 use iota_protocol::Place;
 
 /// What a client says of its window: the fields of
@@ -51,6 +51,8 @@ pub(crate) struct WindowPlace {
     /// The view's count of its own edits when the caret was last seen, `None`
     /// before the first time.
     own_edits: Option<u64>,
+    /// The number of the last request to scroll that was seen.
+    request: u64,
     /// Counts the times the server moved the window.
     placement: u64,
     /// Whether the window must show the caret.
@@ -64,13 +66,15 @@ pub(crate) struct WindowPlace {
 impl WindowPlace {
     /// A place for a window that shows `view` on `buffer`, whose id is `id`.
     /// The first line is the one the byte offset `top` is on, and the window
-    /// follows the caret, which is at the offset `caret`.
+    /// follows the caret, which is at the offset `caret`. It carries out the
+    /// [requests](iota_core::view::View::show_from) after number `asked`.
     pub fn new(
         view: CoreViewId,
         id: BufferId,
         buffer: &mut Buffer,
         top: usize,
         caret: usize,
+        asked: u64,
     ) -> Result<Self> {
         let caret_at = buffer.byte_to_line_col(caret)?;
         let top = buffer.line_to_byte(buffer.byte_to_line(top)?)?;
@@ -83,6 +87,7 @@ impl WindowPlace {
             witness,
             caret: caret_at,
             own_edits: None,
+            request: asked,
             placement: 0,
             following: true,
             report: 0,
@@ -140,6 +145,25 @@ impl WindowPlace {
         self.caret = at;
         // A caret is always where a mark can be.
         let _ = buffer.set_mark(self.witness, caret);
+    }
+
+    /// Whether `request` is one the window has yet to carry out.
+    pub fn awaits(&self, request: Option<ScrollRequest>) -> bool {
+        request.is_some_and(|last| last.number != self.request)
+    }
+
+    /// Begin at the line `request` asks for, unless that was seen before, and
+    /// follow the caret from there. `None` is a view no request was made of.
+    pub fn requested(&mut self, buffer: &mut Buffer, request: Option<ScrollRequest>) {
+        let Some(request) = request.filter(|_| self.awaits(request)) else {
+            return;
+        };
+        self.request = request.number;
+        // A deletion can have joined the line onto the one before.
+        let line = buffer.byte_to_line(request.top).unwrap_or(0);
+        self.following = true;
+        self.go_to(buffer, line as u64);
+        self.placement += 1;
     }
 
     /// Bring the line the caret was last seen on within `rows` lines of the
@@ -255,7 +279,7 @@ mod tests {
             let places = (0..count)
                 .map(|_| {
                     let text = editor.buffer_mut(buffer).unwrap();
-                    WindowPlace::new(view, buffer, text, 0, 0).unwrap()
+                    WindowPlace::new(view, buffer, text, 0, 0, 0).unwrap()
                 })
                 .collect();
             let mut windows = Self {
@@ -283,6 +307,8 @@ mod tests {
             let caret = view.primary().head_offset(buffer).unwrap();
             for place in &mut self.places {
                 place.caret(buffer, caret, view.own_edits());
+                place.requested(buffer, view.scroll_request(buffer));
+                view.take_scroll_request();
                 place.follow(buffer, rows);
             }
         }
@@ -296,6 +322,11 @@ mod tests {
             let (view, buffer) = self.editor.view_and_buffer_mut(self.view).unwrap();
             view.primary().move_to(buffer, offset).unwrap();
             self.render();
+        }
+
+        fn show_from(&mut self, line: usize) {
+            let (view, buffer) = self.editor.view_and_buffer_mut(self.view).unwrap();
+            view.show_from(buffer, line).unwrap();
         }
 
         fn insert(&mut self, through: CoreViewId, at: usize, text: &str) {
@@ -359,7 +390,7 @@ mod tests {
         let mut w = Windows::new(40, 1);
         let (top, caret) = (w.at_line(3) + 2, w.at_line(30));
         let (view, buffer) = (w.view, w.buffer);
-        let mut place = WindowPlace::new(view, buffer, w.text(), top, caret).unwrap();
+        let mut place = WindowPlace::new(view, buffer, w.text(), top, caret, 0).unwrap();
         assert_eq!(place.buffer(), buffer);
         let opened = Place {
             top_line: 3,
@@ -384,12 +415,12 @@ mod tests {
         let held = |w: &mut Windows| (w.text().mark_count(), w.text().scroll_anchor_count());
         let before = held(&mut w);
         let (view, buffer) = (w.view, w.buffer);
-        let place = WindowPlace::new(view, buffer, w.text(), 0, 0).unwrap();
+        let place = WindowPlace::new(view, buffer, w.text(), 0, 0, 0).unwrap();
         assert_ne!(held(&mut w), before);
         place.release(w.text());
         assert_eq!(held(&mut w), before);
-        assert!(WindowPlace::new(view, buffer, w.text(), 0, 100_000).is_err());
-        assert!(WindowPlace::new(view, buffer, w.text(), 100_000, 0).is_err());
+        assert!(WindowPlace::new(view, buffer, w.text(), 0, 100_000, 0).is_err());
+        assert!(WindowPlace::new(view, buffer, w.text(), 100_000, 0, 0).is_err());
         assert_eq!(held(&mut w), before);
     }
 
@@ -597,6 +628,73 @@ mod tests {
             report: 0,
         };
         assert_eq!(w.wire(0), expected);
+    }
+
+    #[test]
+    fn a_request_moves_every_window_of_the_view_once() {
+        let mut w = Windows::new(40, 2);
+        w.move_caret(9);
+        w.scroll(2);
+        w.show_from(5);
+        w.render();
+        for window in 0..2 {
+            let place = w.wire(window);
+            assert_eq!((place.top_line, place.following), (5, true));
+            assert_eq!(place.placement, 1);
+        }
+        w.scroll(20);
+        w.render();
+        assert_eq!((w.top(0).0, w.top(1).0), (20, 5));
+        // The same line again is another request.
+        w.show_from(5);
+        w.render();
+        assert_eq!((w.top(0).0, w.wire(1).placement), (5, 2));
+    }
+
+    #[test]
+    fn a_requested_window_shows_the_caret_wherever_it_is() {
+        for (caret, line, top) in [(20, 3, 11), (20, 0, 11), (20, 30, 20), (20, 99, 20)] {
+            let mut w = Windows::new(40, 1);
+            w.move_caret(caret);
+            w.show_from(line);
+            w.render();
+            assert_eq!(w.top(0).0, top, "from {line}");
+            assert!(w.wire(0).following);
+        }
+    }
+
+    #[test]
+    fn a_requested_line_is_the_same_after_an_edit() {
+        let mut w = Windows::new(40, 1);
+        w.move_caret(9);
+        w.show_from(5);
+        w.insert(w.elsewhere, 0, "one\ntwo\n");
+        assert_eq!(w.top(0), (7, "line 5".into()));
+        w.show_from(8);
+        w.delete_lines(w.elsewhere, 7, 10);
+        assert_eq!(w.top(0), (7, "line 8".into()));
+    }
+
+    /// It opens at the line it is given, which is where the window it joins is.
+    #[test]
+    fn a_window_opened_later_is_not_asked() {
+        let mut w = Windows::new(40, 1);
+        w.move_caret(9);
+        w.show_from(5);
+        w.render();
+        w.scroll(2);
+        for (asked, top) in [(false, 2), (true, 8)] {
+            let (view, id, start) = (w.view, w.buffer, w.at_line(2));
+            let (at, caret) = (w.at_line(9), start);
+            if asked {
+                w.show_from(8);
+            }
+            let seen = w.editor.view(view).unwrap().scroll_requests_taken();
+            let place = WindowPlace::new(view, id, w.text(), caret, at, seen).unwrap();
+            w.places.push(place);
+            w.render();
+            assert_eq!(w.top(w.places.len() - 1).0, top, "asked {asked}");
+        }
     }
 
     #[test]

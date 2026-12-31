@@ -7586,6 +7586,218 @@ pub(crate) mod tests {
         assert_eq!(caret_line(&rt, v), 0);
     }
 
+    /// A view of a hundred lines, `row 0` to `row 99`, in a window that shows
+    /// `height` of them from line `top` on.
+    struct Paged {
+        rt: LuaRuntime,
+        dispatcher: Dispatcher,
+        router: InputRouter,
+        view: ViewId,
+    }
+
+    impl Paged {
+        fn new(package: &str, top: usize, height: usize) -> Self {
+            let (rt, dispatcher, router, view) = match package {
+                "emacs" => setup_emacs(),
+                "cua" => setup_cua(),
+                _ => setup(),
+            };
+            if package == "vim" {
+                set_state(&rt, view, "normal");
+            }
+            rt.exec(r#"iota.settings.set("display.wrap", true)"#)
+                .unwrap();
+            let text: Vec<String> = (0..100).map(|line| format!("row {line}")).collect();
+            {
+                let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+                let (view, buffer) = editor.view_and_buffer_mut(view).unwrap();
+                buffer.insert(0, &text.join("\n")).unwrap();
+                let top = buffer.line_to_byte(top).unwrap();
+                view.set_visible(buffer, top, height);
+            }
+            Self {
+                rt,
+                dispatcher,
+                router,
+                view,
+            }
+        }
+
+        fn press(&mut self, keys: &str) {
+            for token in keys.split(' ') {
+                let (router, rt) = (&mut self.router, &self.rt);
+                key(router, rt, &mut self.dispatcher, self.view, token);
+            }
+        }
+
+        /// Put a caret at each `(line, column)`, the first one primary.
+        fn put(&mut self, carets: &[(usize, usize)]) {
+            let mut editor = self.rt.lua().app_data_mut::<Editor>().unwrap();
+            let (view, buffer) = editor.view_and_buffer_mut(self.view).unwrap();
+            for (i, &(line, column)) in carets.iter().enumerate() {
+                let at = buffer.line_col_to_byte(line, column).unwrap();
+                match i {
+                    0 => view.primary().move_to(buffer, at).unwrap(),
+                    _ => view.add_cursor(buffer, at).unwrap(),
+                }
+            }
+        }
+
+        fn carets(&self) -> Vec<(usize, usize)> {
+            let editor = self.rt.lua().app_data_ref::<Editor>().unwrap();
+            let view = editor.view(self.view).unwrap();
+            let buffer = editor.buffer(view.buffer_id()).unwrap();
+            let at = |head| buffer.byte_to_line_col(head).unwrap();
+            let heads = view.cursors().iter();
+            heads.map(|c| at(c.head_offset(buffer).unwrap())).collect()
+        }
+
+        /// The line the windows were asked to begin at.
+        fn asked(&self) -> Option<usize> {
+            let editor = self.rt.lua().app_data_ref::<Editor>().unwrap();
+            let view = editor.view(self.view).unwrap();
+            let buffer = editor.buffer(view.buffer_id()).unwrap();
+            let request = view.scroll_request(buffer)?;
+            Some(buffer.byte_to_line(request.top).unwrap())
+        }
+    }
+
+    /// Down, the last line shown comes first. Up, the first one comes last: the
+    /// caret goes to its end, and from line 0 a window goes just far enough down
+    /// to show that.
+    #[tokio::test]
+    async fn a_page_in_a_wrapped_view_begins_with_a_line_that_was_shown() {
+        // The package and keys, the first line and how many are shown, and the
+        // caret. Then where that is after and the line asked for.
+        type Case = (
+            &'static str,
+            &'static str,
+            (usize, usize),
+            (usize, usize),
+            (usize, usize),
+            usize,
+        );
+        let cases: &[Case] = &[
+            ("", "<pagedown>", (10, 5), (12, 3), (14, 0), 14),
+            ("vim", "C-f", (10, 5), (12, 3), (14, 0), 14),
+            ("emacs", "C-v", (10, 5), (12, 3), (14, 0), 14),
+            ("cua", "<pagedown>", (10, 5), (12, 3), (14, 0), 14),
+            // One line that fills the window, and a caret out of sight.
+            ("vim", "C-f", (10, 1), (10, 3), (11, 0), 11),
+            ("vim", "C-f", (50, 5), (12, 3), (54, 0), 54),
+            // The last line is shown, whole or not.
+            ("", "<pagedown>", (96, 4), (97, 3), (99, 6), 96),
+            ("vim", "C-f", (96, 4), (97, 3), (99, 5), 96),
+            ("vim", "3 C-f", (10, 5), (12, 3), (22, 0), 22),
+            ("vim", "9 C-f", (90, 5), (92, 3), (99, 5), 98),
+            ("emacs", "C-u 3 C-v", (10, 5), (12, 3), (22, 0), 22),
+            ("", "<pageup>", (10, 5), (12, 3), (10, 6), 0),
+            ("vim", "C-b", (10, 5), (12, 3), (10, 5), 0),
+            ("emacs", "M-v", (10, 5), (12, 3), (10, 6), 0),
+            ("cua", "<pageup>", (10, 5), (12, 3), (10, 6), 0),
+            ("vim", "C-b", (10, 1), (10, 3), (9, 4), 0),
+            ("vim", "C-b", (50, 5), (12, 3), (50, 5), 0),
+            ("vim", "C-b", (0, 5), (3, 3), (0, 0), 0),
+            ("vim", "3 C-b", (10, 5), (12, 3), (2, 4), 0),
+            // Half of the six lines shown.
+            ("vim", "C-d", (10, 6), (11, 3), (14, 3), 13),
+            ("vim", "C-d", (10, 6), (10, 3), (13, 0), 13),
+            ("vim", "C-d", (10, 6), (15, 3), (15, 3), 13),
+            ("vim", "2 0 C-d", (10, 6), (11, 3), (15, 0), 15),
+            ("vim", "C-d", (94, 6), (95, 3), (98, 3), 94),
+            ("vim", "C-u", (10, 6), (14, 3), (11, 3), 7),
+            ("vim", "C-u", (10, 6), (12, 3), (10, 5), 7),
+            ("vim", "2 0 C-u", (30, 6), (32, 3), (30, 5), 10),
+            ("vim", "C-u", (0, 6), (5, 3), (2, 3), 0),
+        ];
+        for &(package, keys, (top, height), caret, to, from) in cases {
+            let mut paged = Paged::new(package, top, height);
+            paged.put(&[caret]);
+            paged.press(keys);
+            let name = format!("{package} {keys} at {caret:?} in {height} from {top}");
+            assert_eq!(paged.carets(), [to], "{name}");
+            assert_eq!(paged.asked(), Some(from), "{name}");
+        }
+    }
+
+    /// An operator takes the text up to where the caret would go. The caret is
+    /// not on that page, so the window is not asked to turn it.
+    #[tokio::test]
+    async fn a_page_as_an_operators_motion_scrolls_no_wrapped_window() {
+        let mut paged = Paged::new("vim", 10, 5);
+        paged.put(&[(12, 0)]);
+        paged.press("y C-f");
+        assert_eq!((paged.carets(), paged.asked()), (vec![(12, 0)], None));
+        paged.press("d C-f");
+        assert_eq!((paged.carets(), paged.asked()), (vec![(12, 0)], None));
+        let text = view_text(&paged.rt, paged.view);
+        assert!(text.contains("row 11\nrow 14\n"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_page_extends_a_selection_in_a_wrapped_view() {
+        for (package, keys) in [("vim", "v C-f"), ("emacs", "C-@ C-v")] {
+            let mut paged = Paged::new(package, 10, 5);
+            paged.put(&[(12, 3)]);
+            paged.press(keys);
+            let (anchor, head) = primary_selection(&paged.rt, paged.view);
+            let text = view_text(&paged.rt, paged.view);
+            assert!(text[anchor..].starts_with(" 12\n"), "{package}");
+            // Vim's selection holds the character its caret is on.
+            let head = if package == "vim" { head - 1 } else { head };
+            assert!(text[head..].starts_with("row 14\n"), "{package}");
+            assert_eq!(paged.asked(), Some(14), "{package}");
+        }
+    }
+
+    /// The head of a selection of whole lines is on the line before its caret,
+    /// which is all else there is on screen here.
+    #[tokio::test]
+    async fn a_page_up_with_whole_lines_selected_goes_past_a_line_that_fills_the_window() {
+        let mut paged = Paged::new("vim", 20, 2);
+        paged.put(&[(15, 0)]);
+        paged.press("V 5 j");
+        assert_eq!(paged.carets(), [(21, 0)]);
+        paged.press("C-b");
+        assert_eq!((paged.carets(), paged.asked()), (vec![(20, 0)], Some(0)));
+    }
+
+    #[tokio::test]
+    async fn every_caret_moves_as_far_as_the_one_that_turns_a_wrapped_page() {
+        let mut paged = Paged::new("vim", 10, 5);
+        paged.put(&[(12, 3), (20, 5), (98, 1)]);
+        paged.press("C-f");
+        assert_eq!(paged.carets(), [(14, 0), (22, 5), (99, 1)]);
+        assert_eq!(paged.asked(), Some(14));
+    }
+
+    #[tokio::test]
+    async fn show_from_takes_any_number_for_a_line() {
+        let paged = Paged::new("vim", 10, 5);
+        for (line, asked) in [(-3, 0), (0, 0), (42, 42), (99, 99), (1_000, 99)] {
+            paged
+                .rt
+                .exec(&format!("iota.buffers()[1]:views()[1]:show_from({line})"))
+                .unwrap();
+            assert_eq!(paged.asked(), Some(asked));
+        }
+    }
+
+    #[tokio::test]
+    async fn viewport_says_whether_lines_wrap() {
+        let paged = Paged::new("vim", 10, 5);
+        let wraps = || -> bool {
+            let ask = "return iota.buffers()[1]:views()[1]:viewport().wraps";
+            paged.rt.eval(ask).unwrap()
+        };
+        assert!(wraps());
+        paged
+            .rt
+            .exec("iota.buffers()[1]:set_cell_grid(true)")
+            .unwrap();
+        assert!(!wraps(), "a cell grid does not");
+    }
+
     // ── The cua package (Slice G-2) ───────────────────────────────────
 
     /// The primary cursor's `(anchor, head)` byte offsets, read from the editor

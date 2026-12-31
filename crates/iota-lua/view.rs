@@ -545,9 +545,15 @@ impl UserData for ViewHandle {
         // What is on screen (docs/display.org DV-16), in the window of the
         // client whose input is running: its 0-based first line and how many
         // lines it shows. Page motions and any package's paging policy are
-        // built from this. No setter — a window scrolls to follow the caret a
-        // motion moved, or because its client scrolled it.
+        // built from this. `wraps` says whether a line can take several rows,
+        // so that the last line shown can be cut off.
         methods.add_method("viewport", |lua, this, ()| {
+            let buffer = Self::with_editor(lua, |editor| {
+                let view = editor.view(this.id).ok_or_else(view_closed)?;
+                Ok(view.buffer_id())
+            })?;
+            // This can run Lua, so it comes before the editor is borrowed.
+            let wraps = crate::display::hints(lua, buffer).wrap;
             Self::with_editor(lua, |editor| {
                 let view = editor.view(this.id).ok_or_else(view_closed)?;
                 let buffer = editor.buffer(view.buffer_id()).ok_or_else(view_closed)?;
@@ -555,7 +561,23 @@ impl UserData for ViewHandle {
                 let out = lua.create_table()?;
                 out.set("top_line", top_line)?;
                 out.set("height", view.viewport_height())?;
+                out.set("wraps", wraps)?;
                 Ok(out)
+            })
+        });
+
+        // Ask every window on the view to begin at `line`, 0-based and clamped
+        // to the lines there are, when it is next drawn. The caret has to be in
+        // sight, so from there a window goes on by the least distance that shows
+        // it: line 0 with a caret further down puts the caret at the bottom,
+        // whatever the window's height (docs/display.org DV-13).
+        methods.add_method("show_from", |lua, this, line: i64| {
+            Self::with_editor_mut(lua, |editor| {
+                let (view, buffer) = editor
+                    .view_and_buffer_mut(this.id)
+                    .ok_or_else(view_closed)?;
+                let line = usize::try_from(line).unwrap_or(0);
+                view.show_from(buffer, line).map_err(mlua::Error::external)
             })
         });
 

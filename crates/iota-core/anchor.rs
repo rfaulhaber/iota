@@ -437,9 +437,10 @@ mod tests {
     #[test]
     fn anchors_live_and_die_with_their_views() {
         let (mut ed, b, typing, watching) = two_windows(5);
-        assert_eq!(ed.buffer(b).unwrap().scroll_anchor_count(), 2);
+        // One for what is on screen, one for what a command asks to be.
+        assert_eq!(ed.buffer(b).unwrap().scroll_anchor_count(), 4);
         ed.close_view(watching).unwrap();
-        assert_eq!(ed.buffer(b).unwrap().scroll_anchor_count(), 1);
+        assert_eq!(ed.buffer(b).unwrap().scroll_anchor_count(), 2);
         ed.close_view(typing).unwrap();
         assert_eq!(ed.buffer(b).unwrap().scroll_anchor_count(), 0);
     }

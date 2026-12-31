@@ -46,6 +46,15 @@ pub struct Overlay {
     pub spans: Vec<(ByteRange, u32)>,
 }
 
+/// What was last asked of a view's windows ([`View::show_from`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollRequest {
+    /// Which request of the view's it is, counted from 1.
+    pub number: u64,
+    /// Where the line to begin at starts.
+    pub top: usize,
+}
+
 /// A viewport into a buffer with an independent cursor set.
 #[derive(Debug)]
 pub struct View {
@@ -58,6 +67,13 @@ pub struct View {
     scroll_top: AnchorId,
     /// How many lines that window shows.
     viewport_height: usize,
+    /// The line the windows were last asked to begin at. Anchored as well: a
+    /// command can edit between its request and the render that carries it out.
+    show_from: AnchorId,
+    /// How many requests there were.
+    requests: u64,
+    /// How many there were when a window last carried one out.
+    requests_taken: u64,
     /// Counts the edits made through this view.
     own_edits: u64,
     /// The editing state this view is in (`"insert"`, `"normal"`, …). Core
@@ -104,6 +120,9 @@ impl View {
             primary: 0,
             scroll_top: buffer.create_scroll_anchor(id),
             viewport_height: DEFAULT_VIEWPORT_HEIGHT,
+            show_from: buffer.create_scroll_anchor(id),
+            requests: 0,
+            requests_taken: 0,
             own_edits: 0,
             state: DEFAULT_STATE.to_owned(),
             overlays: HashMap::new(),
@@ -302,10 +321,11 @@ impl View {
             .unwrap_or(self.cursors.len() - 1);
     }
 
-    /// Free the marks of every cursor and the scroll anchor — call before
+    /// Free the marks of every cursor and the scroll anchors — call before
     /// dropping the view so they don't linger in the buffer.
     pub fn release(&mut self, buffer: &mut Buffer) {
         buffer.remove_scroll_anchor(self.scroll_top);
+        buffer.remove_scroll_anchor(self.show_from);
         for cursor in &self.cursors {
             free_marks(buffer, cursor);
         }
@@ -383,6 +403,36 @@ impl View {
     /// Visible lines, 24 until a window says otherwise.
     pub fn viewport_height(&self) -> usize {
         self.viewport_height
+    }
+
+    /// Ask every window on this view to begin at `line`, or at the last line when
+    /// there is no such line. Each does when it is next rendered, and from there
+    /// goes the least distance that shows the caret (docs/display.org DV-13).
+    pub fn show_from(&mut self, buffer: &mut Buffer, line: usize) -> Result<()> {
+        let line = line.min(buffer.len_lines().saturating_sub(1));
+        let top = buffer.line_to_byte(line)?;
+        buffer.set_scroll_anchor(self.show_from, top);
+        self.requests += 1;
+        Ok(())
+    }
+
+    /// The last request made by [`show_from`](View::show_from), if any was.
+    pub fn scroll_request(&self, buffer: &Buffer) -> Option<ScrollRequest> {
+        (self.requests > 0).then(|| ScrollRequest {
+            number: self.requests,
+            top: buffer.scroll_anchor(self.show_from).unwrap_or(0),
+        })
+    }
+
+    /// The number of the last request a window has carried out, `0` before the
+    /// first. A window opened after that was not there to be asked.
+    pub fn scroll_requests_taken(&self) -> u64 {
+        self.requests_taken
+    }
+
+    /// Say that a window has carried out the last request.
+    pub fn take_scroll_request(&mut self) {
+        self.requests_taken = self.requests;
     }
 
     /// How many edits were made through this view, undo and redo included.

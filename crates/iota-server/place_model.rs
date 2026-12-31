@@ -87,13 +87,15 @@ impl Rng {
     }
 }
 
-/// What a client sends. A key and an edit are drawn from their number once
-/// they are handled, when it is known what text they meet.
+/// What a client sends. A key, an edit and a page are drawn from their number
+/// once they are handled, when it is known what text they meet.
 #[derive(Debug, Clone, Copy)]
 enum Input {
     Resize(u64),
     Key(u64),
     Edit(u64),
+    /// A command that asks for a first line, and may move the caret as well.
+    Page(u64),
     Report(ViewportMoved),
 }
 
@@ -382,7 +384,7 @@ impl Model {
         self.windows.push(Window {
             view,
             rows: 24,
-            place: WindowPlace::new(view, self.buffer, buffer, 0, 0).unwrap(),
+            place: WindowPlace::new(view, self.buffer, buffer, 0, 0, 0).unwrap(),
             sent: None,
         });
         let reveals = self.fault != Fault::NoReveal;
@@ -417,6 +419,7 @@ impl Model {
             Input::Resize(rows) => self.windows[client].rows = rows,
             Input::Key(key) => self.move_caret(view, &mut Rng::new(key)),
             Input::Edit(edit) => self.edit(Some(view), &mut Rng::new(edit)),
+            Input::Page(page) => self.page(view, &mut Rng::new(page)),
             Input::Report(report) => self.report(client, report),
         }
         self.render(client, true);
@@ -467,6 +470,21 @@ impl Model {
         let col = col.min(buffer.line_content_len_bytes(line).unwrap());
         let offset = buffer.line_col_to_byte(line, col).unwrap();
         view.primary().move_to(buffer, offset).unwrap();
+    }
+
+    fn page(&mut self, view: CoreViewId, rng: &mut Rng) {
+        if rng.below(2) == 0 {
+            self.move_caret(view, rng);
+        }
+        let (view, buffer) = self.editor.view_and_buffer_mut(view).unwrap();
+        let caret = view.primary().head_offset(buffer).unwrap();
+        let line = buffer.byte_to_line(caret).unwrap();
+        let line = match rng.below(4) {
+            0 => 0,
+            1 => rng.below(buffer.len_lines()),
+            _ => (line + rng.below(30)).saturating_sub(20),
+        };
+        view.show_from(buffer, line).unwrap();
     }
 
     /// A program puts the caret at the start of `line`.
@@ -547,6 +565,8 @@ impl Model {
         let (view, buffer) = self.editor.view_and_buffer_mut(window.view).unwrap();
         let caret = view.primary().head_offset(buffer).unwrap();
         window.place.caret(buffer, caret, view.own_edits());
+        window.place.requested(buffer, view.scroll_request(buffer));
+        view.take_scroll_request();
         window.place.follow(buffer, window.rows);
         let place = window.place.wire(buffer);
         let now = Some((place, buffer.version(), window.rows, caret));
@@ -601,7 +621,7 @@ impl Model {
             return;
         }
         let number = self.rng.next() >> 1;
-        match self.rng.below(8) {
+        match self.rng.below(9) {
             0..3 => self.clients[client].to_server.push_back(Input::Key(number)),
             3..5 => {
                 let input = Input::Edit(number);
@@ -612,6 +632,9 @@ impl Model {
                 self.render(client, false);
                 self.render_the_others(client);
             }
+            7 => self.clients[client]
+                .to_server
+                .push_back(Input::Page(number)),
             _ => {
                 self.resize(client);
             }
@@ -879,6 +902,41 @@ impl Model {
         Ok(())
     }
 
+    /// A page puts the line it asks for first in every window of the view. One
+    /// that already begins with that line stays, and one that does not show the
+    /// caret from there has the caret's row last or its line first.
+    fn page_from_rest(&mut self) -> Check {
+        let client = self.rng.below(self.clients.len());
+        let messages = self.messages;
+        let before: Vec<RowRef> = self.clients.iter().map(|c| c.layout.first()).collect();
+        let page = Input::Page(self.rng.next() >> 1);
+        self.clients[client].to_server.push_back(page);
+        self.settle(1, messages)?;
+        let view = self.windows[client].view;
+        let asked = self.editor.view(view).unwrap().scroll_request(self.text());
+        let line = self.text().byte_to_line(asked.unwrap().top).unwrap() as u64;
+        for (i, client) in self.clients.iter().enumerate() {
+            if self.windows[i].view != view {
+                continue;
+            }
+            let (first, place) = (
+                client.layout.first(),
+                self.windows[i].place.wire(self.text()),
+            );
+            ensure!(place.following, "client {i} does not follow: {place:?}");
+            let visible = client.lay_out(|layout, g| layout.visible(g));
+            let caret = client.caret_row();
+            let at_an_edge = caret.is_some_and(|caret| caret.line == first.line)
+                || caret == visible.last().copied();
+            let stays = before[i].line == line && first == before[i];
+            ensure!(
+                first == RowRef { line, row: 0 } || stays || at_an_edge,
+                "client {i}: {first:?} on top instead of line {line}, the caret at {caret:?}"
+            );
+        }
+        Ok(())
+    }
+
     fn run(&mut self) -> Check {
         self.settle(self.clients.len(), 0)?;
         for _ in 0..8 {
@@ -893,6 +951,9 @@ impl Model {
             self.edit_above()?;
             if self.wheel_every > 0 && self.rng.below(3) == 0 {
                 self.wheel_from_rest()?;
+            }
+            if self.rng.below(3) == 0 {
+                self.page_from_rest()?;
             }
         }
         Ok(())

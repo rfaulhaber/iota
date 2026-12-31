@@ -2597,13 +2597,14 @@ fn place_of<'a>(
             let id = view.buffer_id();
             let top = view.scroll_top(buffer);
             let caret = view.primary().head_offset(buffer).unwrap_or(0);
+            let asked = view.scroll_requests_taken();
             // A client waits for its render, so a place that cannot be made
             // where it should be is made at the start of the text, which every
             // buffer has. The render then takes it to the caret.
-            let place = WindowPlace::new(core, id, buffer, top, caret)
+            let place = WindowPlace::new(core, id, buffer, top, caret, asked)
                 .or_else(|err| {
                     log::error!("cannot place a window at byte {top}: {err}");
-                    WindowPlace::new(core, id, buffer, 0, 0)
+                    WindowPlace::new(core, id, buffer, 0, 0, asked)
                 })
                 .ok()?;
             Some(entry.insert(place))
@@ -2808,8 +2809,8 @@ fn render_connection(
 /// with no version bump); was never rendered or its buffer advanced (P4-10, the
 /// acting delta drained the damage so this re-syncs with a snapshot); was
 /// restyled without an edit; is called or laid out differently (DV-21); was
-/// scrolled, here or in another window on the view, or owes its client the
-/// acknowledgment of a report; or its height changed (a split or a resize,
+/// scrolled, here or in another window on the view or by a command, or owes its
+/// client the acknowledgment of a report; or its height changed (a split or a resize,
 /// G3-3). The snapshot-vs-delta decision itself stays inside `render`.
 fn needs_resync(
     conn: &Connection,
@@ -2841,8 +2842,30 @@ fn needs_resync(
     if last.is_some_and(|state| view_info_changed(runtime, core, state)) {
         return true;
     }
+    if awaits_scroll(runtime, conn, wire, core) {
+        return true;
+    }
     last.map(|state| (Some(state.place), state.rows))
         != Some((window_place(runtime, conn, wire), conn.rows_of(wire)))
+}
+
+/// Whether the window `wire` on `core` has yet to go where a command asked for.
+fn awaits_scroll(
+    runtime: &LuaRuntime,
+    conn: &Connection,
+    wire: WireViewId,
+    core: CoreViewId,
+) -> bool {
+    let editor = runtime.lua().app_data_ref::<Editor>();
+    let Some((editor, place)) = editor.as_ref().zip(conn.places.get(&wire)) else {
+        return false;
+    };
+    let view = editor.view(core);
+    let request = view.and_then(|view| {
+        let buffer = editor.buffer(view.buffer_id())?;
+        view.scroll_request(buffer)
+    });
+    place.awaits(request)
 }
 
 /// The [`highlight::epoch`](iota_lua::highlight::epoch) of `core`'s buffer.
@@ -6210,6 +6233,96 @@ mod tests {
         assert_eq!((stage.seen[0].caret, stage.top(0)), (60, 51));
     }
 
+    /// What a page key does in a view that does not wrap, down to the bytes of
+    /// the messages that answer it: the caret's line, the window's first, and
+    /// how many bytes were sent, with a checksum over them.
+    #[test]
+    fn paging_an_unwrapped_view_is_unchanged() {
+        let key = |code, modifiers| {
+            FromClient::Notification(ClientNotification::Key(KeyEvent::new(code, modifiers)))
+        };
+        let ctrl = |letter| {
+            let held = Modifiers {
+                ctrl: true,
+                ..Modifiers::NONE
+            };
+            key(KeyCode::Char(letter), held)
+        };
+        let plain = |code| key(code, Modifiers::NONE);
+        let paged = |package: &str, keys: &[FromClient]| -> Vec<(u64, u64, usize, u32)> {
+            let mut stage = Stage::new(&[10]);
+            if !package.is_empty() {
+                let load = format!("require({package:?})");
+                stage.serve.runtime.exec(&load).unwrap();
+            }
+            stage.send(0, down_key());
+            stage.send(0, plain(KeyCode::Escape));
+            let mut paged = Vec::new();
+            for key in keys {
+                stage.send(0, key.clone());
+                let mut bytes = Vec::new();
+                for message in &stage.seen[0].sent {
+                    bytes.extend(iota_protocol::codec::encode(message).unwrap());
+                }
+                let sum = bytes.iter().fold(0x811c_9dc5_u32, |sum, &byte| {
+                    (sum ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+                });
+                paged.push((stage.seen[0].caret, stage.top(0), bytes.len(), sum));
+            }
+            paged
+        };
+        let (down, up) = (plain(KeyCode::PageDown), plain(KeyCode::PageUp));
+        let base = paged("", &[down.clone(), down.clone(), up.clone(), up]);
+        let vim = [
+            ctrl('f'),
+            ctrl('d'),
+            ctrl('u'),
+            ctrl('b'),
+            plain(KeyCode::Char('3')),
+            ctrl('f'),
+            plain(KeyCode::Char('v')),
+            ctrl('f'),
+        ];
+        let vim = paged("vim", &vim);
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        };
+        let meta = key(KeyCode::Char('v'), alt);
+        let emacs = paged("emacs", &[ctrl('v'), ctrl('v'), meta, down]);
+        assert_eq!(
+            base,
+            [
+                (11, 2, 160, 437781301),
+                (21, 12, 168, 3049436360),
+                (11, 11, 168, 3494336529),
+                (1, 1, 159, 4171904461),
+            ]
+        );
+        assert_eq!(
+            vim,
+            [
+                (11, 2, 160, 437781301),
+                (16, 7, 165, 1247251128),
+                (11, 7, 26, 346704455),
+                (1, 1, 159, 4171010702),
+                (1, 1, 26, 2269630934),
+                (31, 22, 168, 1987947270),
+                (31, 22, 272, 3732512738),
+                (41, 32, 171, 353631929),
+            ]
+        );
+        assert_eq!(
+            emacs,
+            [
+                (1, 0, 26, 1187760522),
+                (9, 0, 26, 3187710562),
+                (1, 0, 26, 1187760522),
+                (11, 2, 160, 437781301),
+            ]
+        );
+    }
+
     /// A command sees the window it scrolls without waiting for the render,
     /// and where the client scrolled it to.
     #[test]
@@ -6712,18 +6825,21 @@ mod tests {
             stage.send(0, page_down_key());
             stage.seen[0].caret - before
         };
-        assert_eq!(page(&mut stage), 10, "before any report");
+        // To the last line there was, which is the first then.
+        assert_eq!(page(&mut stage), 9, "before any report");
         let (window, top) = (stage.focused(0), stage.top(0));
+        assert_eq!(top, 9);
         stage.lay_out(0, window, top, 4);
-        assert_eq!(page(&mut stage), 4);
-        assert_eq!(page(&mut stage), 4);
+        assert_eq!(page(&mut stage), 3);
+        assert_eq!(page(&mut stage), 3);
+        assert_eq!(stage.top(0), 15);
         // The count is of the window as it was. A smaller one cannot show more
         // lines than it has rows.
         stage.send(0, resize_to(3));
-        assert_eq!(page(&mut stage), 3);
+        assert_eq!(page(&mut stage), 2);
         // Nor does it say anything of a window that does not wrap.
         stage.send(0, resize_to(8));
-        assert_eq!(page(&mut stage), 4);
+        assert_eq!(page(&mut stage), 3);
         stage.set_wrap(false);
         assert_eq!(page(&mut stage), 8);
     }
@@ -6761,6 +6877,59 @@ mod tests {
             caret,
             reports: true,
         })
+    }
+
+    /// The client that turned the page and its mirror, each by its own height.
+    #[test]
+    fn a_page_takes_the_mirrors_of_a_wrapped_window_along() {
+        let mut stage = Stage::wrapped(&[10, 6]);
+        stage.attach(1);
+        for client in 0..2 {
+            let (window, top) = (stage.focused(client), stage.top(client));
+            stage.lay_out(client, window, top, 4);
+        }
+        stage.send(0, page_down_key());
+        assert_eq!((stage.seen[0].caret, stage.top(0), stage.top(1)), (3, 3, 3));
+        stage.send(1, page_down_key());
+        assert_eq!((stage.seen[0].caret, stage.top(0), stage.top(1)), (6, 6, 6));
+        // Up, each has the caret on its last row.
+        stage.wheel_to(0, 60);
+        let up = KeyEvent::new(KeyCode::PageUp, Modifiers::NONE);
+        stage.send(0, FromClient::Notification(ClientNotification::Key(up)));
+        assert_eq!(
+            (stage.seen[0].caret, stage.top(0), stage.top(1)),
+            (60, 51, 55)
+        );
+    }
+
+    /// It opens where the others are, wherever they were asked to be before.
+    #[test]
+    fn a_window_that_joins_carries_out_no_earlier_request() {
+        let mut stage = Stage::new(&[10, 10]);
+        stage.exec(
+            "local buf = iota.buffers()[1] local view = buf:views()[1] \
+             local at = buf:line_to_byte(105) \
+             view:set_selections({ { anchor = at, head = at } }, 1) view:show_from(100)",
+        );
+        assert_eq!(stage.top(0), 100);
+        stage.wheel_to(0, 98);
+        stage.attach(1);
+        assert_eq!((stage.top(0), stage.top(1)), (98, 98));
+    }
+
+    /// What asks can be a command that was resumed, for no client in particular.
+    #[test]
+    fn a_request_from_the_background_is_carried_out_once() {
+        let mut stage = Stage::mirrors(&[10, 40]);
+        let held = stage.held();
+        stage.wheel_to(0, 60);
+        stage.exec("iota.buffers()[1]:views()[1]:show_from(0)");
+        assert_eq!((stage.top(0), stage.top(1)), (0, 0));
+        assert_eq!((stage.seen[0].renders, stage.seen[1].renders), (1, 1));
+        assert!(stage.seen[0].place.unwrap().following);
+        stage.exec("");
+        assert_eq!((stage.seen[0].renders, stage.seen[1].renders), (0, 0));
+        assert_eq!(stage.held(), held);
     }
 
     /// Two mirrors that break the lines at different places come to rest after

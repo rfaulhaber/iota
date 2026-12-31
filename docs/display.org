@@ -180,6 +180,7 @@ Ryan decided the approach, that both clients are supported equally, the timing b
   2. When the caret moves, every window showing that view follows it. An edit made elsewhere that only shifts the caret's line number is not a caret move, even if it pushes a caret that was in sight out of a window the user scrolled. A window's first render follows.
   3. While a window follows, each render checks that the caret's line is within the window's own height of its place. If it is not, the place moves the least distance that puts it there, and the placement number goes up.
   4. A user's scroll moves the window's place and stops the following. Every other window showing the view goes to the same line, stops following, and has its placement number raised.
+  5. A command can ask for the first line, with =view:show_from(line)=. The view counts the requests and holds the last one's line with an anchor of its own, because the command can still edit before the next render. At that render every window showing the view goes to the line, follows the caret again, and has its placement number raised, once per request. Rule 3 then applies, so a window that would not show the caret from there goes on by the least distance. Asking for a line far above the caret therefore puts the caret's row at the bottom, whatever the height of the window and of the lines, which the server does not know. A window opened after a request ignores it.
 
   /Rationale:/ A bare line number cannot say whether it changed because someone scrolled or because text was inserted above, and a client that guesses makes the text jump. Rule 3 also covers a window that shrinks and wrapping that is turned on, which today's caret-moved test misses. A window's own height replaces the height mirrors share today.
 
@@ -200,7 +201,16 @@ Ryan decided the approach, that both clients are supported equally, the timing b
 
   /Known limit:/ a wheel turn that crosses an edit on its way to the server is applied by line number, so it can land off by the number of lines that edit added or removed.
 
-- DV-16 :: *=view:viewport()= describes what is on screen.* It answers for the client whose input is running, and otherwise for the one that reported last. In a wrapped view =height= is the reported line count. Page motions and vim's =H=, =M= and =L= read it and need no change.
+- DV-16 :: *=view:viewport()= describes what is on screen.* It answers for the client whose input is running, and otherwise for the one that reported last. In a wrapped view =height= is the reported line count, which includes lines that are cut off, and =wraps= is true. Vim's =H=, =M= and =L= read it and need no change, and neither do page motions in an unwrapped view.
+
+  *In a wrapped view a page motion says which line is first or last.* Lines are of different heights there, so moving only the caret, by as many lines as were shown, would pass over rows nobody has seen. =iota.op.page_motion= has the rules for all packages. With /a/ the first line shown and /b/ the last:
+  - Page down :: /b/ becomes the first line and the caret goes to its start. A caret further into the line could be too many rows down for the line to begin the window. When /b/ was the only line on screen, the line after it takes its part. When /b/ is the last line of the text, the caret goes to its end.
+  - Page up :: /a/ goes to the bottom with its last row, and the caret goes to its end. Its first row there would show no line twice, but the server does not know how many rows of /a/ are cut off, and those between its first row and the first one shown would be passed over. When /a/ was the only line on screen, the line above takes its part. When /a/ is the first line of the text, the caret goes to its start.
+  - Half a page of /n/ lines :: down, the first line becomes /a/ + /n/, but not past /b/; up, the window begins at /a/ - /n/, or as far below as it takes to show the caret. The caret moves /n/ lines, but not past /b/ or /a/. It keeps its column, except on the line that was /b/ or /a/ when the window turns on it, where it goes to the start or the end as above.
+
+  A caret that is out of sight first counts as being on the nearest line shown. A count repeats the motion, and every page after the first is taken to have as many lines as the one on screen, so only a single page is sure to pass nothing over. With several cursors the primary one turns the page and the others move by as many lines. For a pending operator the target is the same and no window scrolls.
+
+  /Known limits:/ a window that begins with a line taller than itself shows only that line's first rows, so a page passes over the others. A key that arrives before the client has reported its last layout goes by the lines of the one before.
 
 ** The Lua surface
 - DV-17 :: *Buffers carry their own styling.* A decoration belongs to the buffer, moves with its text and survives edits, unlike a view overlay.

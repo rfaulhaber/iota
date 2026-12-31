@@ -342,7 +342,7 @@ pub(crate) fn style_updates(defs: Vec<(u32, StyleDef)>) -> StyleTableUpdate {
 }
 
 /// Look for the view's caret on behalf of the window at `place`, and move the
-/// window to it if it follows.
+/// window to where a command asked for, and to the caret if it follows.
 fn follow_caret(
     view: &mut View,
     buffer: &mut Buffer,
@@ -355,6 +355,8 @@ fn follow_caret(
     if let Some(caret) = view.primary().head_offset(buffer) {
         place.caret(buffer, caret, view.own_edits());
     }
+    place.requested(buffer, view.scroll_request(buffer));
+    view.take_scroll_request();
     place.follow(buffer, rows);
     // The window commands are told about is still the one they were told about,
     // while another client's window of the view moves without their knowing.
@@ -970,7 +972,7 @@ mod tests {
         let (view_ref, buffer) = editor.view_and_buffer_mut(view).unwrap();
         let top = view_ref.scroll_top(buffer);
         let caret = view_ref.primary().head_offset(buffer).unwrap();
-        WindowPlace::new(view, view_ref.buffer_id(), buffer, top, caret).unwrap()
+        WindowPlace::new(view, view_ref.buffer_id(), buffer, top, caret, 0).unwrap()
     }
 
     /// Resolving a buffer's settings runs the user's Lua, which may do

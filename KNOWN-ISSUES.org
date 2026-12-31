@@ -124,9 +124,9 @@ bump, gated on a dogfood complaint about a line over 100 KB
 
 The GUI shapes a line whole each time it changes, whether the line wraps or not (=crates/iota-gui/paint.rs=, =shape_line=). That takes about 1.5 µs a byte: 15 ms for a line of 10 KB, 0.15 s for 100 KB and 1.5 s for 1 MB (measured 2026-12-31, =measure_wrapped_long_line=). An ordinary paragraph is far below a frame. Scrolling and moving the caret do not shape a line again, but growing or shrinking a selection within it does, because the selection is part of its styles. The fix is the column-clipped line of the entry above (=docs/documentation_and_polish.org= DP-16): a client that is sent only the part of a line near its window has only that much to shape.
 
-* TODO Paging through wrapped paragraphs skips rows
+* TODO A page skips the end of a paragraph taller than the window
 
-With =display.wrap= on, a page motion moves the caret by as many lines as the window shows any part of, and the window then scrolls just far enough to show the caret (=docs/display.org= DV-14 and DV-16). Lines are of different heights, so the window can move by more rows than it has, and the rows between two pages are never on screen: with paragraphs of three rows in a window of ten, two rows are skipped on nearly every page, and with short and long paragraphs mixed it can be a few windows' worth. The wheel moves by rows and skips nothing. The fix is a page motion that scrolls the window by what it showed and takes the caret along, which needs a decision on what a page is in a wrapped window.
+With =display.wrap= on, a page begins or ends with a line that was on the page before, so no text is passed over (=docs/display.org= DV-16). A paragraph that takes more rows than the window has is the exception: a page down shows its first rows, the next one begins with the line after it, and a page up shows its last rows. The rows between are reached with the wheel, or by moving the caret into them. The same goes for a page up while the selection grows upward in vim's visual-line state, where the caret stays at the start of its line. The fix is a page counted in rows, which only the client knows.
 
 * TODO A wrapped line can break inside an emoji in the GUI
 

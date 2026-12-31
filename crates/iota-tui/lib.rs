@@ -1574,7 +1574,10 @@ mod tests {
         }
 
         fn press(&mut self, code: KeyCode) {
-            let key = KeyEvent::new(code, Modifiers::NONE);
+            self.key(KeyEvent::new(code, Modifiers::NONE));
+        }
+
+        fn key(&mut self, key: KeyEvent) {
             self.client.send_key(key).unwrap();
             catch_up(&mut self.client).unwrap();
             self.paint();
@@ -1627,6 +1630,65 @@ mod tests {
             let held = |row: &&RowRef| state.lines.contains_key(&row.line);
             let (first, last) = (rows[0].line, rows.iter().rfind(held).unwrap().line);
             (first, last - first + 1)
+        }
+
+        /// Go where `pager` has its keys, which vim does not while it types.
+        fn leave_insert(&mut self, pager: Pager) {
+            if pager.config.contains("vim") {
+                self.press(KeyCode::Escape);
+            }
+        }
+
+        /// How many rows `line` takes, which has to be near the window.
+        fn height(&self, line: u64) -> u32 {
+            let view = self.client.primary_view().unwrap().0;
+            let count = lay_out(&self.client, &self.display, view, |g| (g.row_count)(line));
+            count.flatten().unwrap_or(1)
+        }
+
+        /// Press the key of `pager` and compare the screen with the one before.
+        fn turn_page(&mut self, pager: Pager, down: bool, name: &str) {
+            let caret = |live: &Live| live.client.primary_view().unwrap().1.primary_cursor();
+            let (was, caret_was) = (self.rows(), caret(self));
+            let tall = |live: &Live, line| live.height(line) > was.len() as u32;
+            let (first, last) = (was[0], was[was.len() - 1]);
+            // The rows on either side of what was shown. Those that a line
+            // taller than the window has there may be left out.
+            let below = last.row + 1 < self.height(last.line);
+            let next = if below && !tall(self, last.line) {
+                (last.line, last.row + 1)
+            } else {
+                (last.line + 1, 0)
+            };
+            let above = if first.row > 0 && !tall(self, first.line) {
+                (first.line, first.row - 1)
+            } else if first.line > 0 {
+                (first.line - 1, self.height(first.line - 1) - 1)
+            } else {
+                (0, 0)
+            };
+            let [above, next] = [above, next].map(|(line, row)| RowRef { line, row });
+            // Vim's caret goes back from the empty line at the end.
+            let held = |live: &Live, line| {
+                let state = live.client.primary_view().unwrap().1;
+                state.lines.contains_key(&line)
+            };
+            let at_end = !held(self, first.line + 1);
+            self.key(if down { pager.down } else { pager.up });
+            self.caret();
+            let is = self.rows();
+            let at = format!("{name}, down {down}: {was:?} became {is:?}");
+            if down {
+                assert!(is[0] <= next && (is[0] >= first || at_end), "{at}");
+            } else {
+                assert!(is[is.len() - 1] >= above, "{at}");
+                assert!(is[0] <= first, "{at}");
+            }
+            let edge = match down {
+                true => !held(self, is[is.len() - 1].line + 2),
+                false => is[0] == RowRef::default(),
+            };
+            assert!(edge || is != was || caret(self) != caret_was, "{at}");
         }
 
         fn end(self) {
@@ -1741,28 +1803,220 @@ mod tests {
         live.end();
     }
 
-    #[test]
-    fn a_page_in_a_wrapped_window_is_as_many_lines_as_it_shows() {
-        let mut live = Live::new(WRAP, PARAGRAPHS, (40, 10));
-        let line = |live: &Live| {
-            let (_, state) = live.client.primary_view().unwrap();
-            state.primary_cursor().unwrap().line
+    /// Two keys that page through a text, and the package that binds them.
+    #[derive(Clone, Copy)]
+    struct Pager {
+        config: &'static str,
+        down: KeyEvent,
+        up: KeyEvent,
+    }
+
+    fn pagers() -> [Pager; 4] {
+        let plain = |code| KeyEvent::new(code, Modifiers::NONE);
+        let ctrl = |key| {
+            let held = Modifiers {
+                ctrl: true,
+                ..Modifiers::NONE
+            };
+            KeyEvent::new(KeyCode::Char(key), held)
         };
-        let mut pages = std::collections::HashSet::new();
-        for size in [(40, 10), (24, 10), (80, 10), (80, 4)] {
-            live.resize(size.0, size.1);
-            for _ in 0..3 {
-                let (before, shown) = (line(&live), live.lines_in_sight());
-                assert_eq!(live.viewport(), shown, "{size:?}");
-                live.press(KeyCode::PageDown);
-                assert_eq!(line(&live) - before, shown.1, "{size:?}");
-                live.caret();
-                pages.insert(shown.1);
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        };
+        let pager = |config, down, up| Pager { config, down, up };
+        [
+            pager("", plain(KeyCode::PageDown), plain(KeyCode::PageUp)),
+            pager(r#"require("vim")"#, ctrl('f'), ctrl('b')),
+            pager(r#"require("vim")"#, ctrl('d'), ctrl('u')),
+            pager(
+                r#"require("emacs")"#,
+                ctrl('v'),
+                KeyEvent::new(KeyCode::Char('v'), alt),
+            ),
+        ]
+    }
+
+    /// Paragraphs of so many words, seven of which fill a row of a window 40
+    /// columns wide, with or without a break after the last.
+    fn prose(words: &[usize], last_break: bool) -> String {
+        let lines: Vec<String> = words
+            .iter()
+            .map(|words| format!(r#"("word "):rep({words})"#))
+            .collect();
+        let end = if last_break { r#" .. "\n""# } else { "" };
+        format!(r#"table.concat({{ {} }}, "\n"){end}"#, lines.join(", "))
+    }
+
+    /// Numbers below the bound asked for, the same ones for the same `seed`.
+    fn random(seed: u64) -> impl FnMut(u64) -> usize {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        move |bound| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound) as usize
+        }
+    }
+
+    /// Texts to page through: paragraphs all of three rows, four or five, short
+    /// and long ones mixed, and one of 25 rows among short ones.
+    fn texts() -> Vec<(String, Vec<usize>)> {
+        let mut texts: Vec<(String, Vec<usize>)> = [3, 4, 5, 10]
+            .map(|rows| (format!("{rows} rows each"), vec![rows * 7; 24]))
+            .into();
+        for seed in 1..=4_u64 {
+            let mut below = random(seed);
+            let words = (0..40).map(|_| match below(3) {
+                0 => below(8),
+                1 => below(30),
+                _ => below(70),
+            });
+            texts.push((format!("mixed, seed {seed}"), words.collect()));
+        }
+        let mut tall = vec![5; 30];
+        tall[14] = 25 * 7;
+        texts.push(("a tall one".into(), tall));
+        texts
+    }
+
+    /// What was on screen while a key was pressed over and over.
+    #[derive(Default)]
+    struct Read {
+        rows: std::collections::BTreeSet<RowRef>,
+        /// How many rows each line takes.
+        heights: std::collections::BTreeMap<u64, u32>,
+    }
+
+    impl Read {
+        fn look(&mut self, live: &Live) {
+            let (view, state) = live.client.primary_view().unwrap();
+            let shown = live.rows();
+            for row in shown
+                .iter()
+                .filter(|row| state.lines.contains_key(&row.line))
+            {
+                let count = lay_out(&live.client, &live.display, view, |g| {
+                    (g.row_count)(row.line)
+                });
+                self.heights.insert(row.line, count.flatten().unwrap());
+                self.rows.insert(*row);
             }
         }
-        // A paragraph has two rows of these to nine.
-        assert!(pages.len() > 2, "{pages:?}");
-        live.end();
+
+        /// The rows of the first `lines` lines that were never on screen, but
+        /// for those of a line taller than a window of `rows`.
+        fn missed(&self, lines: u64, rows: u32) -> Vec<RowRef> {
+            (0..lines)
+                .flat_map(|line| {
+                    let height = self.heights.get(&line).copied().unwrap_or(1);
+                    let all = if height > rows { 0 } else { height };
+                    (0..all).map(move |row| RowRef { line, row })
+                })
+                .filter(|row| !self.rows.contains(row))
+                .collect()
+        }
+    }
+
+    /// Press `key` until that changes nothing, and look at every screen.
+    fn read(live: &mut Live, key: KeyEvent, name: &str) -> Read {
+        let mut read = Read::default();
+        read.look(live);
+        let at = |live: &Live| {
+            let caret = live.client.primary_view().unwrap().1.primary_cursor();
+            (live.rows(), caret)
+        };
+        for _ in 0..400 {
+            let before = at(live);
+            live.key(key);
+            live.caret();
+            read.look(live);
+            if at(live) == before {
+                return read;
+            }
+        }
+        panic!("{name}: no end");
+    }
+
+    /// Page through every text both ways with every pager, and give `check`
+    /// the way down or up, when it is at its end.
+    fn page_through(down: bool, check: impl Fn(&Live, &Read, u64, &str)) {
+        for (index, pager) in pagers().into_iter().enumerate() {
+            for (text, words) in texts() {
+                for (columns, rows) in [(40, 10), (40, 4)] {
+                    let name = format!("pager {index}, {text}, {rows} rows");
+                    let config = format!("{WRAP}\n{}", pager.config);
+                    let text = prose(&words, index % 2 == 0);
+                    let mut live = Live::new(&config, &text, (columns, rows));
+                    live.leave_insert(pager);
+                    let mut seen = read(&mut live, pager.down, &name);
+                    if !down {
+                        seen = read(&mut live, pager.up, &name);
+                    }
+                    // Vim has no caret on an empty line that ends the text.
+                    let last = words.iter().rposition(|&words| words > 0).unwrap();
+                    check(&live, &seen, last as u64 + 1, &name);
+                    live.end();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paging_down_shows_every_row() {
+        page_through(true, |live, seen, lines, name| {
+            let rows = live.rows().len() as u32;
+            assert_eq!(seen.missed(lines, rows), [], "{name}");
+            let row = seen.heights[&(lines - 1)] - 1;
+            let last = RowRef {
+                line: lines - 1,
+                row,
+            };
+            // Or an empty line after it.
+            let end = *live.rows().last().unwrap() >= last;
+            assert!(end, "{name}: {last:?} is the end");
+        });
+    }
+
+    #[test]
+    fn paging_up_shows_every_row() {
+        page_through(false, |live, seen, lines, name| {
+            let rows = live.rows().len() as u32;
+            assert_eq!(seen.missed(lines, rows), [], "{name}");
+            assert_eq!(live.rows()[0], RowRef::default(), "{name}");
+        });
+    }
+
+    /// A page goes on from what is on screen, however that came to be there: it
+    /// leaves out no row, unless of a line taller than the window, and gets
+    /// somewhere.
+    #[test]
+    fn a_page_from_anywhere_goes_on_from_what_was_shown() {
+        let pagers = pagers();
+        for seed in 1..=20_u64 {
+            let mut below = random(seed);
+            let words: Vec<usize> = (0..30).map(|_| [3, 25, 80][below(3)]).collect();
+            let words: Vec<usize> = words.iter().map(|&most| below(most as u64)).collect();
+            let pager = pagers[below(4)];
+            let config = format!("{WRAP}\n{}", pager.config);
+            let rows = 2 + below(12) as u16;
+            let mut live = Live::new(&config, &prose(&words, true), (40, rows));
+            live.leave_insert(pager);
+            if pager.config.contains("vim") && below(3) == 0 {
+                live.press(KeyCode::Char('v'));
+            }
+            for step in 0..60 {
+                let name = format!("seed {seed}, step {step}");
+                match below(8) {
+                    0 => (0..below(20)).for_each(|_| live.wheel(MouseEventKind::ScrollDown)),
+                    1 => (0..below(20)).for_each(|_| live.wheel(MouseEventKind::ScrollUp)),
+                    2 => live.press([KeyCode::Up, KeyCode::Down][below(2)]),
+                    3 => live.press([KeyCode::Home, KeyCode::End][below(2)]),
+                    turn => live.turn_page(pager, turn > 5, &name),
+                }
+            }
+            live.end();
+        }
     }
 
     #[test]

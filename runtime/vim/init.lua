@@ -916,10 +916,17 @@ iota.motion.define("-", function(buf, head, count)
   return iota.text.first_non_blank(buf, buf:byte_to_line(pos)), false, "linewise"
 end, { desc = "Up a line, onto its first non-blank (linewise)" })
 
+-- The motion for a view whose lines wrap, where a page is not a number of
+-- them, or nil: a whole page, or `lines` of it.
+local function wrapped_page(ctx, down, lines)
+  return iota.op.page_motion(ctx, down, { lines = lines, last = iota.vim.last_line, on_char = true })
+end
+
 -- A page-motion closure for `C-f`/`C-b`: a full page scaled by `count` (vim:
 -- count = number of pages, e.g. `3 C-f`).
-local function page_motion(view, down)
-  return function(buf, head, count)
+local function page_motion(ctx, down)
+  local view = ctx.view
+  return wrapped_page(ctx, down) or function(buf, head, count)
     return vertical_n(buf, head, view:viewport().height * count, down), false
   end
 end
@@ -958,7 +965,8 @@ local function half_page(ctx, down)
   local vid = ctx.view:id()
   if ctx.count then scroll_size[vid] = ctx.count end
   local lines = scroll_size[vid] or math.max(ctx.view:viewport().height // 2, 1)
-  return function(buf, head, _count) return vertical_n(buf, head, lines, down), false end
+  return wrapped_page(ctx, down, lines)
+    or function(buf, head, _count) return vertical_n(buf, head, lines, down), false end
 end
 
 -- The line break `line` ends in, or the one before it when it is the last:
@@ -2987,9 +2995,9 @@ iota.state.define("normal", {
       ["d"] = { run = "lsp-prev-diagnostic", desc = "Go to the previous diagnostic" },
     },
     -- Page motions (G1-3): full page / half page, up/down.
-    ["C-f"] = { run = function(ctx) iota.op.move(ctx, page_motion(ctx.view, true)) end,
+    ["C-f"] = { run = function(ctx) iota.op.move(ctx, page_motion(ctx, true)) end,
       desc = "Scroll down a page" },
-    ["C-b"] = { run = function(ctx) iota.op.move(ctx, page_motion(ctx.view, false)) end,
+    ["C-b"] = { run = function(ctx) iota.op.move(ctx, page_motion(ctx, false)) end,
       desc = "Scroll up a page" },
     ["C-d"] = { run = function(ctx) iota.op.move(ctx, half_page(ctx, true)) end,
       desc = "Scroll down half a page (a count sets the size)" },
@@ -3147,9 +3155,9 @@ iota.state.define("visual", {
     ["["] = { ["f"] = { run = function(ctx) visual_move(ctx, "[f") end,
       desc = "Extend the selection to the previous function start" } },
     -- Page motions (G1-3): grow the selection a full/half page up/down.
-    ["C-f"] = { run = function(ctx) visual_move(ctx, page_motion(ctx.view, true)) end,
+    ["C-f"] = { run = function(ctx) visual_move(ctx, page_motion(ctx, true)) end,
       desc = "Extend the selection down a page" },
-    ["C-b"] = { run = function(ctx) visual_move(ctx, page_motion(ctx.view, false)) end,
+    ["C-b"] = { run = function(ctx) visual_move(ctx, page_motion(ctx, false)) end,
       desc = "Extend the selection up a page" },
     ["C-d"] = { run = function(ctx) visual_move(ctx, half_page(ctx, true)) end,
       desc = "Extend the selection down half a page (a count sets the size)" },
@@ -3214,9 +3222,9 @@ iota.state.define("visual-line", {
       desc = "Move the head to the middle of the window" },
     ["L"] = { run = function(ctx) vline_move(ctx, viewport_motion(ctx.view, "L")) end,
       desc = "Move the head to the bottom of the window" },
-    ["C-f"] = { run = function(ctx) vline_move(ctx, page_motion(ctx.view, true)) end,
+    ["C-f"] = { run = function(ctx) vline_move(ctx, page_motion(ctx, true)) end,
       desc = "Move the head down a page" },
-    ["C-b"] = { run = function(ctx) vline_move(ctx, page_motion(ctx.view, false)) end,
+    ["C-b"] = { run = function(ctx) vline_move(ctx, page_motion(ctx, false)) end,
       desc = "Move the head up a page" },
     ["C-d"] = { run = function(ctx) vline_move(ctx, half_page(ctx, true)) end,
       desc = "Move the head down half a page (a count sets the size)" },
@@ -3347,9 +3355,9 @@ iota.state.define("operator-pending", {
       desc = "Move to the previous function start" } },
     -- Page motions (G1-3): fall out of the same motion seam, so `d C-f` etc.
     -- compose for free — no page-specific operator plumbing.
-    ["C-f"] = { run = function(ctx) rec_motion(ctx, page_motion(ctx.view, true)) end,
+    ["C-f"] = { run = function(ctx) rec_motion(ctx, page_motion(ctx, true)) end,
       desc = "Scroll down a page" },
-    ["C-b"] = { run = function(ctx) rec_motion(ctx, page_motion(ctx.view, false)) end,
+    ["C-b"] = { run = function(ctx) rec_motion(ctx, page_motion(ctx, false)) end,
       desc = "Scroll up a page" },
     ["C-d"] = { run = function(ctx) rec_motion(ctx, half_page(ctx, true)) end,
       desc = "Scroll down half a page (a count sets the size)" },
