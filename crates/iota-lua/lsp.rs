@@ -5582,8 +5582,11 @@ mod tests {
     /// Pump until the apply is behind us and the command has parked again:
     /// the save tail. `__apply_edit` consumes the staging, so an empty
     /// staging under a still-parked command can only be a save's io park.
-    /// Call after [`pump_until_gathering`], whose postcondition is the
-    /// opposite pair.
+    ///
+    /// The save stays open until the caller pumps again, since each
+    /// `pump_blocking` resumes one segment and the check follows it. That
+    /// holds only from short of the apply: after [`pump_until_gathering`],
+    /// or with the command's question resolved and not yet pumped.
     async fn pump_until_save_tail(runtime: &LuaRuntime, dispatcher: &mut Dispatcher) {
         for _ in 0..400 {
             drain(runtime.lua());
@@ -7453,7 +7456,10 @@ mod tests {
         fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
         open_view(&runtime, id, "v1");
         rename_through_the_command(&runtime, &mut dispatcher, &mut peer, &root, &[&lib]).await;
-        answer_prompt(&runtime, &mut dispatcher, "y").await;
+        // Not `answer_prompt`: its pump resumes whatever has finished, which
+        // under load includes the save.
+        let (cid, _) = next_prompt(&runtime, &mut dispatcher).await;
+        dispatcher.resolve(cid, Some("y".to_owned()));
         pump_until_save_tail(&runtime, &mut dispatcher).await;
 
         let results = caret_on_row(&runtime, &lib);
