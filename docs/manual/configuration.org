@@ -260,4 +260,4 @@ Because of the journal, quitting with unsaved changes is safe and normally does 
 | =-d=, =--debug=               | The line-oriented debug client, a protocol REPL for bug reports and scripts                       |
 | =--gui=                       | The experimental GUI client; =--font=, =--font-size= and =--no-animate= go with it                |
 
-To use one editor from several terminals, run =iota --mode daemon= in one and =iota --mode connect= in each of the others. Each client has its own windows over the same buffers; add =--mirror= to have two terminals show the same view. =quit= closes one client and =shutdown= stops the server.
+To use one editor from several terminals, run =iota --mode daemon= in one and =iota --mode connect= in each of the others. Each client has its own windows over the same buffers; add =--mirror= to have two terminals show the same view. =quit= closes one client and =shutdown= stops the server. So does =SIGTERM=, which is how a service manager stops it: the session is saved and unsaved changes are kept for recovery, without a question.

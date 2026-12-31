@@ -153,8 +153,8 @@ fn run_in_process(ui: Ui, file: Option<Utf8PathBuf>, config: Option<Utf8PathBuf>
     server.join().unwrap_or(false) && client_ok
 }
 
-/// `--mode daemon`: bind the socket and serve every client until `shutdown`. A
-/// clean exit leaves no stale socket path.
+/// `--mode daemon`: bind the socket and serve every client until `shutdown` or
+/// a signal. A clean exit leaves no stale socket path.
 fn run_daemon(config: Option<Utf8PathBuf>) -> bool {
     let socket = socket_path();
     // `listen` secures the containing directory (per-user, 0o700, owner-verified).
@@ -168,6 +168,9 @@ fn run_daemon(config: Option<Utf8PathBuf>) -> bool {
     let Some(server) = build_server(config) else {
         return false;
     };
+    if let Err(err) = iota_server::signal::stop_on_termination(server.stopper()) {
+        log::warn!("a signal will end the daemon without saving: {err}");
+    }
     log::info!("iota daemon listening on {socket}");
     // Serve every client until an explicit shutdown: a persistent daemon idles
     // on `recv` rather than exiting when the session set empties.

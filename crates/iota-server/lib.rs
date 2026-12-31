@@ -20,6 +20,7 @@
 
 mod place;
 mod render;
+pub mod signal;
 pub mod stats;
 
 use std::collections::{HashMap, HashSet};
@@ -145,6 +146,26 @@ pub struct Server {
     /// [`Scheduler`]'s handle stays valid; demoted commands run their effects on
     /// it. Unused directly, hence the leading underscore.
     _background: tokio::runtime::Runtime,
+    /// The merged channel the serve loop drains. It exists before the loop does
+    /// so that a [`Stopper`] can be handed out first.
+    events: (
+        crossbeam_channel::Sender<ServerEvent>,
+        crossbeam_channel::Receiver<ServerEvent>,
+    ),
+}
+
+/// Stops a running server from another thread, as the `shutdown!` command does
+/// from inside it: `before-quit` runs, so the session is saved, and unsaved text
+/// goes to the crash-recovery journal. Nobody is asked anything.
+#[derive(Clone)]
+pub struct Stopper(crossbeam_channel::Sender<ServerEvent>);
+
+impl Stopper {
+    /// Ask the server to stop. One that has not begun to serve stops as soon as
+    /// it does; one that has already stopped ignores this.
+    pub fn stop(&self) {
+        let _ = self.0.send(ServerEvent::Stop);
+    }
 }
 
 impl Server {
@@ -210,7 +231,13 @@ impl Server {
             dispatcher,
             input: InputRouter::new(),
             _background: background,
+            events: crossbeam_channel::unbounded(),
         })
+    }
+
+    /// A handle that stops this server once it serves.
+    pub fn stopper(&self) -> Stopper {
+        Stopper(self.events.0.clone())
     }
 
     /// Tell Lua where the config and state directories are (`iota.paths`). The
@@ -371,8 +398,8 @@ impl Server {
             dispatcher,
             input,
             _background,
+            events: (events_tx, events_rx),
         } = self;
-        let (events_tx, events_rx) = crossbeam_channel::unbounded::<ServerEvent>();
 
         // Background completions wake the loop through the merged channel.
         // This doorbell makes demoted commands and finished parses wake
@@ -423,6 +450,7 @@ impl Server {
             pending_requests: HashMap::new(),
             command_owners: HashMap::new(),
             detaching: HashSet::new(),
+            stop_by: None,
         };
         Some((serve, events_rx))
     }
@@ -430,6 +458,11 @@ impl Server {
 
 /// How long the accept loop waits after a failed accept before trying again.
 const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// How long the `before-quit` handlers have to finish once a [`Stopper`] has
+/// asked the server to stop. Whatever sent the request is waiting, and ends the
+/// process by force if it waits too long.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Turn each new connection into an [`ServerEvent::Accepted`] until the serve
 /// loop is gone. A failed accept (the descriptor limit, a peer that hung up in
@@ -483,6 +516,8 @@ enum ServerEvent {
     /// thread. Payload-free: values travel on their own channels; this only
     /// wakes the loop. Spurious wakes are harmless; N completions coalesce.
     Wake,
+    /// A [`Stopper`] asked the server to stop.
+    Stop,
 }
 
 enum ClientEvent {
@@ -533,6 +568,9 @@ struct ServeLoop {
     /// effects may address the departing session itself, whose dead transport
     /// fails the send and routes back into [`Self::remove_session`].
     detaching: HashSet<ConnId>,
+    /// When the server stops whether or not the `before-quit` handlers have
+    /// finished, once a [`Stopper`] has asked it to.
+    stop_by: Option<Instant>,
 }
 
 impl ServeLoop {
@@ -580,7 +618,13 @@ impl ServeLoop {
         }
 
         loop {
-            let event = match self.input.next_deadline(self.runtime.lua()) {
+            if self.stop_by.is_some_and(|by| by <= Instant::now()) {
+                log::warn!("stopping before the before-quit handlers finished");
+                self.shutdown_all();
+                return Ok(());
+            }
+            let key_deadline = self.input.next_deadline(self.runtime.lua());
+            let event = match key_deadline.into_iter().chain(self.stop_by).min() {
                 Some(deadline) => match events_rx.recv_deadline(deadline) {
                     Ok(event) => Some(event),
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
@@ -627,6 +671,12 @@ impl ServeLoop {
                         return Ok(());
                     }
                 }
+                Some(ServerEvent::Stop) => {
+                    if self.begin_stop() {
+                        self.shutdown_all();
+                        return Ok(());
+                    }
+                }
             }
 
             if self.finish_event() {
@@ -640,6 +690,33 @@ impl ServeLoop {
                 return Ok(());
             }
         }
+    }
+
+    /// Run `iota.shutdown` for a [`Stopper`], with no client to ask. Returns
+    /// whether the server stops now; a `before-quit` handler that parks makes
+    /// it stop when the command resumes, or at [`STOP_GRACE`].
+    fn begin_stop(&mut self) -> bool {
+        if self.stop_by.is_some() {
+            return false;
+        }
+        self.stop_by = Some(Instant::now() + STOP_GRACE);
+        let begun = {
+            let Self {
+                runtime,
+                dispatcher,
+                ..
+            } = &mut *self;
+            let lua = runtime.lua();
+            lua.load("iota.shutdown(nil, { force = true })")
+                .set_name("=stop")
+                .into_function()
+                .and_then(|run| dispatcher.dispatch_function(lua, run, mlua::Value::Nil))
+        };
+        if let Err(err) = begun {
+            log::warn!("stopping without the before-quit handlers: {err}");
+            return true;
+        }
+        self.after_segment(None).shutdown
     }
 
     /// Fire every due pending keychord sequence, one attributed segment per
@@ -11423,6 +11500,64 @@ mod tests {
                 .unwrap();
         }
         assert!(recv_until_shutdown(&client));
+        handle.join().unwrap().unwrap();
+    }
+
+    /// A stop runs `before-quit`, asks nobody although unsaved text will be
+    /// lost, and tells every client.
+    #[test]
+    fn a_stopper_runs_the_handlers_and_asks_nobody() {
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let srv = Server::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log").to_str().unwrap().to_owned();
+        srv.load_config(&format!(
+            r#"iota.hook.add("before-quit", function(ev)
+                 iota.async.sleep(20)
+                 iota.fs.write([==[{log}]==], ev.kind .. " " .. tostring(ev.client))
+               end)"#
+        ))
+        .unwrap();
+        let stopper = srv.stopper();
+        let handle = std::thread::spawn(move || srv.serve(None, vec![server_a, server_b]));
+        hello(&client_a);
+        hello(&client_b);
+        client_a.send(text_input("unsaved")).unwrap();
+        recv_render_containing(&client_a, "unsaved");
+        stopper.stop();
+        for client in [&client_a, &client_b] {
+            loop {
+                match client.recv().unwrap() {
+                    FromServer::Notification(ServerNotification::Shutdown) => break,
+                    FromServer::Request { request, .. } => panic!("asked {request:?}"),
+                    _ => {}
+                }
+            }
+        }
+        handle.join().unwrap().unwrap();
+        assert_eq!(fs_err::read_to_string(&log).unwrap(), "shutdown nil");
+    }
+
+    /// A `before-quit` handler that never finishes delays a stop, and a later
+    /// request does not extend the delay.
+    #[test]
+    fn a_stuck_handler_does_not_hold_up_a_stop_for_good() {
+        let (client, server) = in_process();
+        let srv = Server::new().unwrap();
+        srv.load_config(r#"iota.hook.add("before-quit", function() iota.async.sleep(600000) end)"#)
+            .unwrap();
+        let stopper = srv.stopper();
+        let handle = std::thread::spawn(move || srv.run(server));
+        hello(&client);
+        let began = Instant::now();
+        stopper.stop();
+        std::thread::park_timeout(STOP_GRACE / 2);
+        stopper.stop();
+        assert!(recv_until_shutdown(&client));
+        let took = began.elapsed();
+        assert!(took >= STOP_GRACE, "{took:?}");
+        assert!(took < STOP_GRACE + STOP_GRACE / 2, "{took:?}");
         handle.join().unwrap().unwrap();
     }
 

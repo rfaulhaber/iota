@@ -164,10 +164,18 @@ local function acting_workspace(ctx)
   return ctx and ctx.workspace or iota.workspace.current()
 end
 
+-- The layout of the client that left last. A daemon goes on saving with nobody
+-- attached, and without this its session would lose the windows.
+local departed_layout
+
+local function layout_of(client)
+  return iota.window.save({ client = client }, { cursors = true })
+end
+
 -- The table a save writes.
 local function build(ctx, ws)
   local client = iota.window.layout_client(ctx and ctx.client)
-  local layout = client and iota.window.save({ client = client }, { cursors = true })
+  local layout = client and layout_of(client) or departed_layout
 
   -- The cursors of buffers a window shows come from the window (the focused
   -- one when several show the file); the layout's paths are written resolved.
@@ -591,6 +599,7 @@ iota.hook.add("client-detach", function(ev)
   local client = ev and ev.client
   if client == nil then return end
   local file, text, body = stage_final({ client = client })
+  if iota.window.layout_client(client) == client then departed_layout = layout_of(client) end
   iota.window.__forget_client(client)
   if file then iota.command.spawn(function() publish(file, text, body) end) end
 end, { id = "session.client-detach" })

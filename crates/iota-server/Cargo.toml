@@ -27,9 +27,9 @@ mlua = { version = "0.11", features = ["lua54", "vendored"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
-# The resident-set probe behind `IOTA_STATS` (docs/releasing.org): Linux reads
-# /proc, the other two platforms need a system call.
-[target.'cfg(target_os = "macos")'.dependencies]
+# Catching the signals that stop a daemon, and on macOS the resident-set probe
+# behind `IOTA_STATS` (docs/releasing.org).
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]

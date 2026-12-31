@@ -16,7 +16,7 @@ Three rules keep the two halves apart:
 =--mode= chooses which halves a process runs. The client is the terminal client, the GUI with =--gui=, or with =--debug= a line-oriented client for scripting the server and timing round trips.
 
 - =in-process= (the default) :: the server runs on its own thread and the client on the main thread, joined by channels. The server stops when its last client leaves.
-- =daemon= :: the server alone, listening on a socket. It keeps running with no clients, until a client runs =shutdown=. It ignores a file argument. It removes its socket file after a =shutdown=.
+- =daemon= :: the server alone, listening on a socket. It keeps running with no clients, until a client runs =shutdown= or a signal stops it (=docs/workspaces_sessions.org=). It ignores a file argument. It removes its socket file when it stops.
 - =connect= :: a client alone, attached to a running daemon. With =--mirror= it shows the same view as another client instead of opening its own.
 
 After the handshake, the bundled binary asks the server to restore the session and open the file argument (=session-restore=). A mirroring client restores nothing and only opens the file, if one was given.
