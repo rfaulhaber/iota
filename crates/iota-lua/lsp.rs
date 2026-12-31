@@ -4892,7 +4892,7 @@ mod tests {
             .lua()
             .load(
                 r#"for _, b in ipairs(iota.buffers()) do
-                     if b:text():find("^line 1\nline 2") then return true end
+                     if b:text():find("^line 1\nline 2") then return b:name() == "Hover" end
                    end
                    return false"#,
             )
@@ -6987,6 +6987,16 @@ mod tests {
                 format!("{main}  1 edit  open")
             ]
         );
+        let named: bool = runtime
+            .lua()
+            .load(
+                r#"for _, b in ipairs(iota.buffers()) do
+                     if iota.buffer.is_transient(b) then return b:name() == "Edit preview" end
+                   end"#,
+            )
+            .eval()
+            .unwrap();
+        assert!(named, "the preview window is called what it is");
         assert_eq!(
             text_of(&runtime, id),
             "fn main() {}\n",

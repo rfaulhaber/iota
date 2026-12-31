@@ -2778,6 +2778,262 @@ pub(crate) mod tests {
         }
     }
 
+    /// The decorated text of `view`'s buffer, in order: `(line, text, style)`.
+    fn decorated(rt: &LuaRuntime, view: ViewId) -> Vec<(usize, String, u32)> {
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let id = editor.view(view).unwrap().buffer_id();
+        let buffer = editor.buffer(id).unwrap();
+        let lines: Vec<usize> = (0..buffer.len_lines()).collect();
+        let spans =
+            crate::decorations::merge_spans(rt.lua(), buffer, id, None, &lines).unwrap_or_default();
+        let mut out = Vec::new();
+        for line in lines {
+            let text = buffer.line(line).unwrap();
+            for span in spans.get(&line).into_iter().flatten() {
+                out.push((line, text[span.start..span.end].to_owned(), span.style));
+            }
+        }
+        out
+    }
+
+    /// What [`decorated`] gives for results of which the rows from `first` on
+    /// are at `places`, each `(path, line:col)`.
+    fn styled_places(
+        rt: &LuaRuntime,
+        first: usize,
+        places: &[(&str, &str)],
+    ) -> Vec<(usize, String, u32)> {
+        let style = |group| {
+            crate::highlight::style_for_group(rt.lua(), group)
+                .unwrap()
+                .unwrap()
+        };
+        let (path_style, place_style) = (style("function"), style("number"));
+        places
+            .iter()
+            .enumerate()
+            .flat_map(|(row, (path, place))| {
+                [
+                    (first + row, (*path).to_owned(), path_style),
+                    (first + row, (*place).to_owned(), place_style),
+                ]
+            })
+            .collect()
+    }
+
+    /// What `view`'s buffer is called, and whether it shows line numbers.
+    fn name_and_numbers(rt: &LuaRuntime, view: ViewId) -> (Option<String>, bool) {
+        let (id, name) = {
+            let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+            let id = editor.view(view).unwrap().buffer_id();
+            let name = editor.buffer(id).unwrap().display_name();
+            (id, name.map(str::to_owned))
+        };
+        (name, crate::display::hints(rt.lua(), id).line_numbers)
+    }
+
+    #[tokio::test]
+    async fn results_are_styled_and_a_reused_window_starts_clean() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let root = fixture_root(&dir);
+        fs_err::write(root.join("a.txt"), "no match\ncat food\ncat 7:8: cat").unwrap();
+        fs_err::write(root.join("béta.txt"), "another cat\none dog").unwrap();
+        install_project_search(&rt, v, &root);
+
+        cmd(&mut r, &rt, &mut d, v, "project-search", &["cat"]);
+        drive_io(&rt, &mut d).await;
+        let (_, results, _) = last_layout(&rt);
+        let named = (Some("Search results".to_owned()), false);
+        assert_eq!(name_and_numbers(&rt, results), named);
+        let mut rows = decorated(&rt, results);
+        // The walk visits the files in no fixed order.
+        if view_text(&rt, results).starts_with('b') {
+            rows = rows
+                .into_iter()
+                .map(|(row, text, style)| ((row + 2) % 3, text, style))
+                .collect();
+            rows.sort_by_key(|&(row, ..)| row);
+        }
+        assert_eq!(
+            rows,
+            styled_places(
+                &rt,
+                0,
+                &[("a.txt", "2:1"), ("a.txt", "3:1"), ("béta.txt", "1:9")]
+            )
+        );
+
+        cmd(&mut r, &rt, &mut d, v, "project-search", &["dog"]);
+        drive_io(&rt, &mut d).await;
+        assert_eq!(view_text(&rt, results), "béta.txt:2:5: one dog\n");
+        assert_eq!(name_and_numbers(&rt, results), named);
+        assert_eq!(
+            decorated(&rt, results),
+            styled_places(&rt, 0, &[("béta.txt", "2:5")])
+        );
+
+        cmd(&mut r, &rt, &mut d, v, "project-search", &["no such text"]);
+        drive_io(&rt, &mut d).await;
+        assert_eq!(decorated(&rt, results), []);
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let id = editor.view(results).unwrap().buffer_id();
+        let held = editor.buffer(id).unwrap().mark_count();
+        assert_eq!(held, 2, "the caret holds the only marks left");
+    }
+
+    /// A batch is styled where it lands, below what the window holds already.
+    #[tokio::test]
+    async fn a_later_batch_of_results_is_styled_where_it_lands() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let root = fixture_root(&dir);
+        fs_err::write(root.join("a.txt"), "cat").unwrap();
+        install_project_search(&rt, v, &root);
+        cmd(&mut r, &rt, &mut d, v, "project-search", &["cat"]);
+        assert_eq!(d.parked_count(), 1, "the walk has not reported yet");
+        let (_, results, _) = last_layout(&rt);
+        rt.exec("local b = iota.buffers()[#iota.buffers()]; b:sync(); b:insert(0, 'a note\\n')")
+            .unwrap();
+
+        drive_io(&rt, &mut d).await;
+
+        assert_eq!(view_text(&rt, results), "a note\na.txt:1:1: cat\n");
+        assert_eq!(
+            decorated(&rt, results),
+            styled_places(&rt, 1, &[("a.txt", "1:1")])
+        );
+    }
+
+    /// The window is called after what fills it, and one fill leaves nothing
+    /// of its look to the next: rows that are no locations are plain.
+    #[tokio::test]
+    async fn each_fill_of_the_results_window_has_its_own_name_and_look() {
+        let (rt, mut d, mut r, v) = setup();
+        let ctx = format!(
+            "local v = iota.buffers()[1]:views()[1]
+             local ctx = {{ view = v, buffer = v:buffer(), client = {TEST_CLIENT} }}"
+        );
+        rt.exec(&format!(
+            "{ctx} iota.project.results_fill(ctx,
+               {{ 'a b.rs:3:14: error: x\\nsecond line', '1:2: no path', 'c.rs:5:6: y' }},
+               {{ name = 'Diagnostics' }})"
+        ))
+        .unwrap();
+        let (_, results, _) = last_layout(&rt);
+        assert_eq!(
+            name_and_numbers(&rt, results),
+            (Some("Diagnostics".to_owned()), false)
+        );
+        let mut places = styled_places(&rt, 0, &[("a b.rs", "3:14")]);
+        places.extend(styled_places(&rt, 3, &[("c.rs", "5:6")]));
+        assert_eq!(decorated(&rt, results), places);
+
+        for (command, args, name) in [
+            ("list-commands", vec![], "Commands"),
+            ("list-settings", vec![], "Settings"),
+            ("describe-key", vec!["i"], "Key: i"),
+            ("help", vec![], "Help"),
+            ("help", vec!["window"], "Help: window"),
+            ("describe-command", vec!["split"], "Command: split"),
+            (
+                "describe-mode",
+                vec!["search-results"],
+                "Mode: search-results",
+            ),
+            ("list-modes", vec![], "Modes"),
+            ("list-hooks", vec![], "Hooks"),
+            ("list-bindings", vec![], "Bindings"),
+            ("list-buffers", vec![], "Buffers"),
+            ("workspace-list", vec![], "Workspaces"),
+        ] {
+            cmd(&mut r, &rt, &mut d, v, command, &args);
+            assert_eq!(
+                name_and_numbers(&rt, results),
+                (Some(name.to_owned()), false),
+                "{command}"
+            );
+            assert_eq!(decorated(&rt, results), [], "{command}");
+        }
+
+        // A fill that gives no name does not keep the one before it.
+        rt.exec(&format!("{ctx} iota.project.results_fill(ctx, {{ 'x' }})"))
+            .unwrap();
+        assert_eq!(
+            name_and_numbers(&rt, results),
+            (Some("Results".to_owned()), false)
+        );
+    }
+
+    /// The rows a language server fills in are locations, styled like a
+    /// search's, under the name of what was asked for.
+    #[tokio::test]
+    async fn the_lists_of_a_language_server_are_named_and_styled() {
+        let (rt, mut d, mut r, v) = setup();
+        rt.exec(
+            "local place = { path = 'a.rs', line = 1, col = 2, text = 'x' }
+             local found = function() return { locations = { place, place } } end
+             iota.lsp.definition, iota.lsp.references, iota.lsp.symbols = found, found, found
+             iota.lsp.__diagnostics = function()
+               local row = { path = 'a.rs', line = 1, col = 2, severity = 'error', message = 'x' }
+               return { row, row }
+             end",
+        )
+        .unwrap();
+        cmd(&mut r, &rt, &mut d, v, "lsp-definition", &[]);
+        let (_, results, _) = last_layout(&rt);
+        for (command, args, name) in [
+            ("lsp-definition", vec![], "Definitions"),
+            ("lsp-references", vec![], "References"),
+            ("lsp-symbols", vec!["x"], "Symbols"),
+            ("lsp-diagnostics", vec![], "Diagnostics"),
+        ] {
+            cmd(&mut r, &rt, &mut d, v, command, &args);
+            assert_eq!(
+                name_and_numbers(&rt, results),
+                (Some(name.to_owned()), false),
+                "{command}"
+            );
+            assert_eq!(
+                decorated(&rt, results),
+                styled_places(&rt, 0, &[("a.rs", "1:2"), ("a.rs", "1:2")]),
+                "{command}"
+            );
+        }
+    }
+
+    /// Results saved to a file look like that file from then on, and line
+    /// numbers a user turned on in the window outlast the next fill.
+    #[tokio::test]
+    async fn results_that_became_a_file_lose_the_look_of_results() {
+        let (rt, _d, _r, _v) = setup();
+        let fill = "local v = iota.buffers()[1]:views()[1]
+                    iota.project.results_fill({ view = v, buffer = v:buffer(), client = 1 },
+                      { 'a.rs:1:2: x' }, { name = 'Definitions' })";
+        rt.exec(fill).unwrap();
+        let (_, results, _) = last_layout(&rt);
+        rt.exec(
+            "B = iota.buffers()[#iota.buffers()]
+             iota.settings.set('display.line_numbers', true, { buffer = B })",
+        )
+        .unwrap();
+        rt.exec(fill).unwrap();
+        assert_eq!(
+            name_and_numbers(&rt, results),
+            (Some("Definitions".to_owned()), true)
+        );
+
+        rt.exec(
+            "iota.settings.set('display.line_numbers', false, { buffer = B })
+             B:set_file_path('/tmp/kept.txt')
+             iota.hook.run('buffer-save', { buffer = B, path = B:file_path() })",
+        )
+        .unwrap();
+        assert_eq!(name_and_numbers(&rt, results), (None, true));
+        assert_eq!(decorated(&rt, results), []);
+        assert_eq!(view_text(&rt, results), "a.rs:1:2: x\n");
+    }
+
     #[tokio::test]
     async fn results_buffer_enter_jumps_to_the_match() {
         let (rt, mut d, mut r, v) = setup();

@@ -91,14 +91,18 @@ local function nothing_to_select()
   iota.message("nothing to open on this line")
 end
 
--- Fill the shared results window with `lines`, caret at the top.
-local function show(ctx, lines, on_select)
-  return iota.project.results_fill(ctx, lines, { on_select = on_select or nothing_to_select })
+-- Fill the shared results window, called `name`, with `lines`, caret at the
+-- top.
+local function show(ctx, name, lines, on_select)
+  return iota.project.results_fill(ctx, lines, {
+    name = name,
+    on_select = on_select or nothing_to_select,
+  })
 end
 
 local function report(ctx, t)
   iota.status(summary(t))
-  show(ctx, { iota.introspect.render(t) })
+  show(ctx, "Key: " .. joined(t.tokens), { iota.introspect.render(t) })
 end
 
 -- ── describe-key ─────────────────────────────────────────────────────
@@ -222,7 +226,7 @@ iota.command.define("list-commands", function(ctx, filter)
     iota.message("no commands match " .. tostring(filter))
     return
   end
-  show(ctx, lines, run_command_row)
+  show(ctx, "Commands", lines, run_command_row)
   iota.status(#lines .. (#lines == 1 and " command" or " commands"))
 end, { desc = "Browse the command registry", params = { { "filter", optional = true } } })
 
@@ -253,7 +257,7 @@ iota.command.define("list-settings", function(ctx, filter)
     iota.message("no settings match " .. tostring(filter))
     return
   end
-  show(ctx, lines, set_setting_row)
+  show(ctx, "Settings", lines, set_setting_row)
   iota.status(#lines .. (#lines == 1 and " setting" or " settings"))
 end, { desc = "Browse the settings registry", params = { { "filter", optional = true } } })
 

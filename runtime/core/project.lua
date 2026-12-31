@@ -13,6 +13,29 @@ iota.project = iota.project or {}
 
 local sessions = {}  -- client id → results session
 
+-- The decorations of a results buffer, all of them in one namespace.
+local NAMESPACE = "results"
+
+-- The start of a row that `<cr>` jumps to: path, line and column.
+local LOCATION = "^(.-):(%d+):(%d+): "
+
+-- Style the locations in `text`, which was inserted at byte `base` of `buf`.
+-- A row is a line of the buffer, so an entry whose text holds a newline has
+-- rows of its own.
+local function style_locations(buf, base, text)
+  local items = {}
+  for start, row in text:gmatch("()([^\n]*)\n") do
+    local path, line, col = row:match(LOCATION)
+    if path then
+      local from = base + start - 1
+      local colon = from + #path
+      items[#items + 1] = { from = from, to = colon, group = "function" }
+      items[#items + 1] = { from = colon + 1, to = colon + 1 + #line + 1 + #col, group = "number" }
+    end
+  end
+  buf:add_decorations(NAMESPACE, items)
+end
+
 -- Drop a session: its walk stops, and whatever still holds it finds its
 -- generation moved on.
 local function retire(client, session)
@@ -83,12 +106,14 @@ end
 -- a fresh view onto a new scratch buffer. The `search-results` mode activates by
 -- hand: scratch buffers never fire `buffer-open`, so the detection diff never
 -- sees them.
+-- `opts.name` (optional) is what the window is called while this fill is in it.
 -- `opts.on_select` (optional) replaces the `<cr>` action for this fill: the
 -- command and settings browsers select a row rather than jump to a
 -- location. It is reset on every fill, so a reused window never keeps a
 -- stale handler.
 local function begin_session(ctx, opts)
   local on_select = opts and opts.on_select or nil
+  local name = opts and opts.name or "Results"
   local previous = sessions[ctx.client]
   if previous then
     if owns_buffer(previous) and iota.window.focus_view(ctx, previous.view:id()) then
@@ -96,7 +121,10 @@ local function begin_session(ctx, opts)
       if previous.handle then previous.handle:cancel() end
       local buf = previous.buffer
       buf:sync()
+      -- Before the text: each range costs the delete that empties it.
+      buf:clear_decorations(NAMESPACE)
       if buf:len_bytes() > 0 then buf:delete(0, buf:len_bytes()) end
+      buf:set_name(name)
       previous.origin_view = ctx.view
       previous.origin_buffer = ctx.buffer
       previous.handle = nil
@@ -106,6 +134,9 @@ local function begin_session(ctx, opts)
     retire(ctx.client, previous)
   end
   local buf = iota.create_buffer("", { workspace = ctx.workspace })
+  buf:set_name(name)
+  -- Only here: a user who turns them on in the window keeps them.
+  iota.settings.set("display.line_numbers", false, { buffer = buf })
   local view = iota.window.split(ctx, "h", buf)
   -- The split inherits the invoking window's state, but a state keymap
   -- outranks the mode keymap — vim's insert state binds <cr> and would
@@ -132,20 +163,23 @@ end
 -- reuses the same per-client session, split window, and `search-results`
 -- mode — one results window per client, whichever command filled it last.
 -- `opts.on_select(ctx, session, line)` makes `<cr>` a row selection instead
--- of the location jump (docs/keybinding_packages.org §3.3).
+-- of the location jump (docs/keybinding_packages.org §3.3), and `opts.name`
+-- names the window.
 function iota.project.results_session(ctx, opts)
   return begin_session(ctx, opts)
 end
 
 -- Fill this client's results window with `lines` (docs/documentation_and_
--- polish.org DP-10): the session above with `opts` (its `on_select` row
--- handler), the text replaced, the caret at the top. Every browser and
--- help page fills through here. Returns the session.
+-- polish.org DP-10): the session above with `opts`, the text replaced, the
+-- caret at the top, and the locations styled when `<cr>` jumps to them. Every
+-- browser and help page fills through here. Returns the session.
 function iota.project.results_fill(ctx, lines, opts)
   local session = begin_session(ctx, opts)
   local buf = session.buffer
   buf:sync()
-  buf:insert(0, table.concat(lines, "\n") .. "\n")
+  local text = table.concat(lines, "\n") .. "\n"
+  buf:insert(0, text)
+  if not session.on_select then style_locations(buf, 0, text) end
   session.view:set_selections({ { anchor = 0, head = 0 } })
   return session
 end
@@ -171,7 +205,7 @@ end
 local function jump(ctx)
   local session = session_for_buffer(ctx.buffer:id())
   local text = current_line(ctx)
-  local path, line, col = text:match("^(.-):(%d+):(%d+): ")
+  local path, line, col = text:match(LOCATION)
   if not path then
     iota.message("no search result on this line")
     return
@@ -232,8 +266,12 @@ iota.mode.define("search-results", {
   hooks = {
     -- The buffer has become something else, a file most likely.
     exit = function(ev)
-      local session = session_for_buffer(ev.buffer:id())
+      local buf = ev.buffer
+      local session = session_for_buffer(buf:id())
       if session then retire(session.client, session) end
+      buf:clear_decorations(NAMESPACE)
+      buf:set_name(nil)
+      iota.settings.set("display.line_numbers", nil, { buffer = buf })
     end,
   },
 })
@@ -271,7 +309,7 @@ iota.command.define("project-search", function(ctx, pattern)
     iota.message("project-search: " .. err.message)
     return
   end
-  local session = begin_session(ctx)
+  local session = begin_session(ctx, { name = "Search results" })
   session.handle = handle
   local generation = session.generation
   iota.status("searching: " .. pattern)
@@ -300,9 +338,11 @@ iota.command.define("project-search", function(ctx, pattern)
       -- sync() before the positional append: a user edit in the results
       -- buffer between batches must not strand the stream on E_STALE.
       buf:sync()
-      local was_empty = buf:len_bytes() == 0
-      buf:insert(buf:len_bytes(), table.concat(chunk, "\n") .. "\n")
-      if was_empty then
+      local base = buf:len_bytes()
+      local text = table.concat(chunk, "\n") .. "\n"
+      buf:insert(base, text)
+      style_locations(buf, base, text)
+      if base == 0 then
         -- The first append lands *at* the cursor, whose right gravity would
         -- otherwise carry it (and the follow-caret viewport) to the end of
         -- every batch; pin it on the first result instead.

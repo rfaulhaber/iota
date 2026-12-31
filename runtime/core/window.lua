@@ -1143,7 +1143,7 @@ iota.command.define("list-buffers", function(ctx)
     local name = e.name:gsub("%c", " ")
     lines[#lines + 1] = string.format("%3d %s %s", e.index, e.modified and "+" or " ", name)
   end
-  iota.project.results_fill(ctx, lines, { on_select = function(sctx, s, line)
+  iota.project.results_fill(ctx, lines, { name = "Buffers", on_select = function(sctx, s, line)
     local index = tonumber(line:match("^%s*(%d+)"))
     local buf = index and iota.buffer.list()[index] and iota.buffer.list()[index].buffer
     if not buf then iota.message("no buffer on this line"); return end

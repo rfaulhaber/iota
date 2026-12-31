@@ -732,11 +732,14 @@ space and word, punctuation counting as word).
 - ~iota.project.results_session(ctx, opts)~ :: This client's results
   window and its session, created on first use: one =search-results=
   window per client, shared by project search, the diagnostics list
-  and the help browsers. ~opts.on_select(ctx, session, line)~ makes
-  Enter a row selection instead of a location jump.
+  and the help browsers. It shows no line numbers. ~opts.name~ is what
+  it is called while this fill is in it (default =Results=), and
+  ~opts.on_select(ctx, session, line)~ makes Enter a row selection
+  instead of a location jump.
 - ~iota.project.results_fill(ctx, lines, opts)~ :: Fill the results
   window with ~lines~, caret at the top, under ~opts~ as above.
-  Returns the session.
+  Without an ~on_select~ handler, the =path:line:col:= at the start of
+  a line is styled, as the place Enter jumps to. Returns the session.
 
 * History: =iota.history=
 Bounded rings of accepted inputs with a walk cursor, one per name; the

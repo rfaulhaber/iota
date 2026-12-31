@@ -151,7 +151,7 @@ iota.command.define("lsp-diagnostics", function(ctx)
     lines[#lines + 1] = string.format("%s:%d:%d: %s", path, row.line, row.col,
       headline(row.severity, row.message))
   end
-  iota.project.results_fill(ctx, lines)
+  iota.project.results_fill(ctx, lines, { name = "Diagnostics" })
   iota.status(#rows .. (#rows == 1 and " diagnostic" or " diagnostics"))
 end, { desc = "List all diagnostics in the shared results window" })
 
@@ -347,14 +347,15 @@ end
 
 -- Location rows into the shared results window — `path:line:col: text`,
 -- the SR-6 grammar, so the existing jump parser and `search-results`
--- mode work unchanged.
-local function fill_locations(ctx, locations, what)
+-- mode work unchanged. `what` counts them in the status, `name` is what the
+-- window is called.
+local function fill_locations(ctx, locations, what, name)
   local lines = {}
   for _, loc in ipairs(locations) do
     lines[#lines + 1] = string.format("%s:%d:%d: %s",
       display_path(ctx, loc.path), loc.line, loc.col, loc.text)
   end
-  iota.project.results_fill(ctx, lines)
+  iota.project.results_fill(ctx, lines, { name = name })
   iota.status(#locations .. " " .. what)
 end
 
@@ -406,7 +407,7 @@ iota.command.define("lsp-hover-doc", function(ctx)
     iota.message("no hover to show")
     return
   end
-  iota.project.results_fill(ctx, { last_hover })
+  iota.project.results_fill(ctx, { last_hover }, { name = "Hover" })
 end, { desc = "Show the full text of the last hover" })
 
 iota.command.define("lsp-definition", function(ctx)
@@ -417,7 +418,7 @@ iota.command.define("lsp-definition", function(ctx)
     jump_to_location(ctx, result.locations[1], result.utf16)
   else
     -- Multiple targets fall through to the list (§7).
-    fill_locations(ctx, result.locations, "definitions")
+    fill_locations(ctx, result.locations, "definitions", "Definitions")
   end
 end, { desc = "Jump to the definition under the cursor" })
 
@@ -426,7 +427,7 @@ iota.command.define("lsp-references", function(ctx)
   if err then iota.message("lsp: " .. err.message); return end
   if not result then iota.message("no references"); return end
   fill_locations(ctx, result.locations,
-    #result.locations == 1 and "reference" or "references")
+    #result.locations == 1 and "reference" or "references", "References")
 end, { desc = "List references to the symbol under the cursor" })
 
 -- Workspace symbols: the query is read in the command line, rows into the
@@ -438,7 +439,7 @@ iota.command.define("lsp-symbols", function(ctx, query)
   if err then iota.message("lsp: " .. err.message); return end
   if not result then iota.message("no symbols found"); return end
   fill_locations(ctx, result.locations,
-    #result.locations == 1 and "symbol" or "symbols")
+    #result.locations == 1 and "symbol" or "symbols", "Symbols")
 end, {
   desc = "Search workspace symbols",
   params = { { "query", prompt = "Symbol: " } },
@@ -647,6 +648,7 @@ local function confirm_edit(ctx, summary)
     end
     local shown = { rows = rows, settled = false }
     local ok, session = pcall(iota.project.results_session, ctx, {
+      name = "Edit preview",
       on_select = function(sctx, s, line) open_row(sctx, s, shown, line) end,
     })
     if ok then
