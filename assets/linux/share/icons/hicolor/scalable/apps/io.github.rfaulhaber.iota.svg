@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>iota</title>
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="#2e3440"/>
+  <path d="M46 36V78Q46 92 60 92H64" fill="none" stroke="#eceff4" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="78" y="30" width="14" height="68" rx="2" fill="#88c0d0"/>
+</svg>

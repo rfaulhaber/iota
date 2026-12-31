@@ -107,6 +107,8 @@ file or a pid check is the vim answer, and a later slice if it bites; a
 second client attached to one daemon shares a server and has no such
 race.
 
+Starting the GUI from an application launcher makes this easy to reach: each launch is its own server, and all of them usually root at the home directory.
+
 * TODO A damaged line reaches the client whole, however long
 
 =LineUpdate= carries the full logical line each time a keystroke damages

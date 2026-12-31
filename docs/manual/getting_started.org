@@ -25,6 +25,10 @@ and the experimental GUI client in one. Three ways to get it:
   runs it, =nix build= in a checkout builds it, and =nix develop= is
   the development shell.
 
+On Linux, the experimental GUI client can also be listed in your application launcher. Installing the flake's package into a profile or a system configuration adds the entry; =nix run= does not. With a release archive, copy its =share= directory into =~/.local/=; with Cargo, copy =assets/linux/share= from a checkout. The entry runs =iota=, so the binary has to be on the =PATH= of your desktop session, not only of your shell.
+
+Started from a launcher, the editor's working directory is usually your home directory, and that becomes the workspace: project search covers all of it, and every launch shares its session. =M-x workspace-open= switches to a project.
+
 * First launch
 #+begin_example
 iota                  # a scratch buffer
