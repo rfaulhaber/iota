@@ -5,9 +5,9 @@
 //! resize, or scroll, and a damaged-line [`ViewDelta`] otherwise (DESIGN
 //! §6.3). The delta covers the buffer's accumulated damage — merged with
 //! highlight damage, since a reparse can recolor lines no edit touched
-//! (docs/treesitter.org §6) — clamped to the viewport, and carries a
-//! `truncate` count when a structural edit may have shrunk the buffer.
-//! Scrolling re-snapshots.
+//! (docs/treesitter.org §6) — clamped to the lines the client holds
+//! ([`sent_range`]), and carries a `truncate` count when a structural edit may
+//! have shrunk the buffer. Scrolling re-snapshots.
 //!
 //! Everything here takes `&Lua` rather than `&mut Editor`: the highlight
 //! layer keeps its own app-data state beside the editor's, so borrows are
@@ -101,11 +101,11 @@ pub(crate) enum Render {
 }
 
 /// Render `core_view` against what was last sent for it: a [`ViewSnapshot`]
-/// on first render or when the viewport changed (resize, scroll), a
-/// damaged-line [`ViewDelta`] otherwise. Consumes the buffer's accumulated
-/// damage either way (a snapshot supersedes it). `place` is where the window
-/// is, which is `rows` rows of text high: if it follows its caret and the caret
-/// left it, it moves first (docs/display.org DV-13).
+/// on first render or when the lines it is to hold changed (resize, scroll,
+/// wrapping), a damaged-line [`ViewDelta`] otherwise. Consumes the buffer's
+/// accumulated damage either way (a snapshot supersedes it). `place` is where
+/// the window is, which is `rows` rows of text high: if it follows its caret and
+/// the caret left it, it moves first (docs/display.org DV-13).
 pub(crate) fn render(
     lua: &Lua,
     core_view: CoreViewId,
@@ -160,14 +160,15 @@ pub(crate) fn render(
         panel_epoch: panel::epoch(lua, core_view),
         selection_sig,
     };
-    // Snapshot on a viewport change (resize / scroll), on — the multi-client
-    // observer case (P4-10) — a buffer that advanced while a sibling view
-    // already drained the damage, on an overlay change (set/clear/stale
-    // drop), which damages no lines but restyles any it covered, or on a
-    // selection change, which restyles lines the same way (K-10).
-    let viewport_changed = last
-        .as_ref()
-        .is_none_or(|l| l.place.top_line != place.top_line || l.rows != rows);
+    // Snapshot on a viewport change (resize / scroll / wrapping, each of which
+    // moves the `sent_range`), on — the multi-client observer case (P4-10) — a
+    // buffer that advanced while a sibling view already drained the damage, on
+    // an overlay change (set/clear/stale drop), which damages no lines but
+    // restyles any it covered, or on a selection change, which restyles lines
+    // the same way (K-10).
+    let viewport_changed = last.as_ref().is_none_or(|l| {
+        l.place.top_line != place.top_line || l.rows != rows || l.hints.wrap != hints.wrap
+    });
     let stale_without_damage =
         damage.is_empty() && last.as_ref().is_some_and(|l| l.version != version);
     let overlay_changed = last
@@ -192,7 +193,9 @@ pub(crate) fn render(
         || selection_changed
     {
         return Some((
-            Render::Snapshot(snapshot(lua, core_view, wire_view, place, rows)?),
+            Render::Snapshot(snapshot(
+                lua, core_view, wire_view, place, rows, hints.wrap,
+            )?),
             state,
         ));
     }
@@ -201,9 +204,10 @@ pub(crate) fn render(
         let editor = lua.app_data_ref::<Editor>()?;
         let buffer = editor.buffer(buffer_id)?;
         let total = buffer.len_lines();
-        let indices: Vec<usize> = shown_lines(place, rows, total)
-            .filter(|&index| damage.contains(index))
-            .collect();
+        let indices: Vec<usize> =
+            sent_range(place.top_line as usize, rows as usize, hints.wrap, total)
+                .filter(|&index| damage.contains(index))
+                .collect();
         (total, indices)
     };
     let spans = highlight::line_spans(lua, buffer_id, &indices);
@@ -246,11 +250,14 @@ pub(crate) fn render(
 /// The wire's form of what a buffer's settings say about drawing it. Line
 /// numbers are the wire's default, so it is their absence that is named.
 pub(crate) fn view_hints(hints: Hints) -> Vec<ViewHint> {
-    if hints.line_numbers {
-        Vec::new()
-    } else {
-        vec![ViewHint::NoLineNumbers]
+    let mut named = Vec::new();
+    if !hints.line_numbers {
+        named.push(ViewHint::NoLineNumbers);
     }
+    if hints.wrap {
+        named.push(ViewHint::Wrap);
+    }
+    named
 }
 
 /// Build `core_view`'s wire panel from the engine's winning producer
@@ -357,10 +364,19 @@ fn follow_caret(
     }
 }
 
-/// The lines a window at `place` shows, of a buffer with `total`.
-fn shown_lines(place: Place, rows: u64, total: usize) -> std::ops::Range<usize> {
-    let top = (place.top_line as usize).min(total);
-    top..top.saturating_add(rows as usize).min(total)
+/// The lines a client holds for a window of `rows` rows from line `top` on, of
+/// a buffer with `total`. One that wraps is laid out by the client, which looks
+/// for the caret and turns the wheel among them, up to a window's height either
+/// way before it is answered (docs/display.org DV-14). So it has as many lines
+/// above the window, and twice as many from its top on.
+fn sent_range(top: usize, rows: usize, wrap: bool, total: usize) -> std::ops::Range<usize> {
+    let (above, below) = if wrap {
+        (rows, rows.saturating_mul(2))
+    } else {
+        (0, rows)
+    };
+    let top = top.min(total);
+    top.saturating_sub(above)..top.saturating_add(below).min(total)
 }
 
 /// Build a full snapshot of a window on `core_view`, addressed by its wire id.
@@ -371,13 +387,16 @@ pub(crate) fn snapshot(
     wire_view: WireViewId,
     place: Place,
     rows: u64,
+    wraps: bool,
 ) -> Option<ViewSnapshot> {
     let (buffer_id, indices, version, selection_sig) = {
         let editor = lua.app_data_ref::<Editor>()?;
         let view = editor.view(core_view)?;
         let buffer_id = view.buffer_id();
         let buffer = editor.buffer(buffer_id)?;
-        let indices: Vec<usize> = shown_lines(place, rows, buffer.len_lines()).collect();
+        let total = buffer.len_lines();
+        let indices: Vec<usize> =
+            sent_range(place.top_line as usize, rows as usize, wraps, total).collect();
         (
             buffer_id,
             indices,
@@ -649,6 +668,28 @@ mod tests {
             .iter()
             .map(|span| (span.text.clone(), span.style.0))
             .collect()
+    }
+
+    #[test]
+    fn a_window_is_sent_the_lines_it_shows_and_a_wrapped_one_those_around_it() {
+        // The first line, the rows, the lines there are; then what is sent
+        // unwrapped and wrapped.
+        let cases = [
+            ((0, 10, 100), 0..10, 0..20),
+            ((4, 10, 100), 4..14, 0..24),
+            ((50, 10, 100), 50..60, 40..70),
+            ((85, 10, 100), 85..95, 75..100),
+            ((99, 10, 100), 99..100, 89..100),
+            ((0, 10, 1), 0..1, 0..1),
+            // A line that is gone, and a window no buffer fills.
+            ((100, 10, 100), 100..100, 90..100),
+            ((120, 10, 100), 100..100, 90..100),
+            ((3, usize::MAX, 100), 3..100, 0..100),
+        ];
+        for ((top, rows, total), unwrapped, wrapped) in cases {
+            let sent = [false, true].map(|wrap| sent_range(top, rows, wrap, total));
+            assert_eq!(sent, [unwrapped, wrapped], "{rows} rows from {top}");
+        }
     }
 
     #[test]

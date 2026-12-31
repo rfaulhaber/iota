@@ -726,6 +726,18 @@ mod tests {
             [Some(1), Some(1), None, None]
         );
 
+        // A view whose lines wrap comes with more around the window, which a
+        // client that does not wrap them leaves aside.
+        let row_count = unwrapped_rows(&view(5, 1..13), 4);
+        assert!(
+            [0, 1, 8, 13, 500]
+                .map(row_count)
+                .iter()
+                .all(Option::is_some)
+        );
+        let row_count = unwrapped_rows(&view(5, 1..8), 4);
+        assert_eq!([0, 7, 8].map(row_count), [Some(1), Some(1), None]);
+
         let row_count = unwrapped_rows(&view(5, 0..0), 4);
         let mut layout = resting(at(5, 0), false);
         layout.wheel(3, &window(4, &row_count, None));

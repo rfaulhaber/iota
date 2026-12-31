@@ -111,10 +111,11 @@ impl WindowPlace {
 
     /// The byte offset the first line starts at, and how many lines the window
     /// shows: its `rows`, unless a line that `wraps` can take several of them.
-    /// Then it is for the client to say, once it has laid them out.
+    /// Then it is for the client to say, once it has laid them out. Until it has
+    /// done so again after the window shrank, no more than fit.
     pub fn visible(&self, buffer: &Buffer, rows: u64, wraps: bool) -> (usize, u64) {
         let lines = match self.line_count() {
-            count if wraps && count > 0 => count,
+            count if wraps && count > 0 => count.min(rows),
             _ => rows,
         };
         (buffer.scroll_anchor(self.top).unwrap_or(0), lines)

@@ -102,8 +102,10 @@ pub struct ViewState {
     pub version: u64,
     /// Where the server says this window is, as of the last render.
     pub place: Place,
-    /// Visible lines by logical index (a sparse map; deltas patch individual
-    /// entries, snapshots replace the set).
+    /// The lines held, by logical index (a sparse map; deltas patch individual
+    /// entries, snapshots replace the set). In a view that wraps they reach
+    /// beyond the window on both sides, so what is on screen is counted from
+    /// the window's first line and not from the first one here.
     pub lines: BTreeMap<u64, Vec<StyledSpan>>,
     /// The hints of the lines that have any, by logical index.
     pub line_hints: BTreeMap<u64, Vec<LineHint>>,

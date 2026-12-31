@@ -14,13 +14,14 @@
 
 use std::cell::RefCell;
 use std::io::{self, BufRead, Write};
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use iota_client::{Client, ViewState, printable, printable_line};
 use iota_protocol::{
     CursorShape, KeyCode, KeyEvent, LineHint, Modifiers, PanelAnchor, Style, StyledSpan,
-    UnderlineKind, ViewHint,
+    UnderlineKind, ViewHint, ViewId,
 };
 
 /// Run the REPL until the user quits, the input ends, or the server shuts down.
@@ -534,7 +535,7 @@ fn render<W: Write>(client: &Client, output: &mut W) -> io::Result<()> {
         if view.lines.is_empty() {
             writeln!(output, "(empty buffer)")?;
         }
-        for (&line, spans) in &view.lines {
+        for (&line, spans) in view.lines.range(window_lines(client, view_id, view)) {
             let text = ansi_line(client, spans);
             let marker = if cursor.is_some_and(|c| c.line == line) {
                 '>'
@@ -593,6 +594,21 @@ fn render<W: Write>(client: &Client, output: &mut W) -> io::Result<()> {
         writeln!(output, "message: {}", printable_line(client.message()))?;
     }
     Ok(())
+}
+
+/// The lines `view` shows, one a row. A view that wraps comes with more on
+/// either side, for a client that lays out its rows.
+fn window_lines(client: &Client, view_id: ViewId, view: &ViewState) -> Range<u64> {
+    let windows = client.layout().map_or(&[][..], |layout| &layout.windows);
+    // The windows of a split each have a status row.
+    let status = u32::from(windows.len() >= 2);
+    let named = windows.iter().filter(|window| window.view == view_id);
+    let named = named.map(|window| window.height.saturating_sub(status).max(1));
+    // A view the layout does not name has the whole area to itself.
+    let area = windows.iter().map(|window| window.y + window.height).max();
+    let rows = named.min().or(area).map_or(u64::MAX, u64::from);
+    let top = view.place.top_line;
+    top..top.saturating_add(rows)
 }
 
 /// A line's hints as plain markers for the end of its text, or nothing.
@@ -1112,6 +1128,89 @@ mod tests {
                 "message: failed twice",
             ]
         );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_wrapped_view_prints_the_lines_of_its_window() {
+        use iota_client::Client;
+        use iota_protocol::{
+            CursorMarker, FromServer, HelloResult, Layout, LineUpdate, PROTOCOL_VERSION, Place,
+            RequestId, ServerNotification, ServerResponse, StyleId, ViewSnapshot, Window, WindowId,
+            in_process,
+        };
+
+        let window = |view, y, height| Window {
+            id: WindowId(u64::from(y)),
+            view: ViewId(view),
+            x: 0,
+            y,
+            width: 80,
+            height,
+        };
+        let layouts = [
+            (vec![window(1, 0, 3)], 6..9),
+            // Half of a split, of which one row is its status.
+            (vec![window(2, 0, 3), window(1, 3, 3)], 6..8),
+            // A view the client went back to since.
+            (vec![window(2, 0, 3)], 6..9),
+            (vec![], 6..12),
+        ];
+        for (windows, shown) in layouts {
+            let (client_t, server_t) = in_process();
+            server_t
+                .send(FromServer::Response {
+                    id: RequestId(0),
+                    result: Ok(ServerResponse::Hello(HelloResult {
+                        server_name: "test".to_owned(),
+                        version: PROTOCOL_VERSION,
+                    })),
+                })
+                .unwrap();
+            let line = |line| LineUpdate {
+                line,
+                spans: vec![StyledSpan {
+                    text: format!("text {line}"),
+                    style: StyleId(0),
+                }],
+                hints: vec![],
+            };
+            for notification in [
+                ServerNotification::LayoutUpdate(Layout {
+                    windows,
+                    focused: ViewId(1),
+                }),
+                ServerNotification::ViewSnapshot(ViewSnapshot {
+                    view: ViewId(1),
+                    version: 1,
+                    place: Place {
+                        top_line: 6,
+                        ..Place::default()
+                    },
+                    lines: (3..12).map(line).collect(),
+                    cursors: vec![CursorMarker {
+                        line: 7,
+                        column: 0,
+                        primary: true,
+                    }],
+                }),
+            ] {
+                server_t
+                    .send(FromServer::Notification(notification))
+                    .unwrap();
+            }
+
+            let client = Client::connect(client_t, "test").unwrap();
+            let mut out = Vec::new();
+            render(&client, &mut out).unwrap();
+            let printed = String::from_utf8(out).unwrap();
+            let lines: Vec<&str> = printed.lines().filter(|line| line.contains('│')).collect();
+            let expected = shown.map(|line| {
+                let marker = if line == 7 { '>' } else { ' ' };
+                format!("{marker}{line:>3} │ text {line}")
+            });
+            assert_eq!(lines, Vec::from_iter(expected));
+        }
     }
 
     #[test]

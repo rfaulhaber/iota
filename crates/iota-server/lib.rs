@@ -5908,6 +5908,8 @@ mod tests {
         clients: Vec<iota_protocol::ClientTransport>,
         /// What each client last saw of its focused window.
         seen: Vec<Seen>,
+        /// What the client library makes of the messages to each client.
+        models: Vec<iota_client::Client>,
     }
 
     #[derive(Debug, Clone, Default)]
@@ -5915,6 +5917,30 @@ mod tests {
         place: Option<Place>,
         caret: u64,
         renders: usize,
+        /// All the last look found, of every window.
+        sent: Vec<ServerNotification>,
+    }
+
+    /// A client that takes in what it is given. Connecting waits for a render,
+    /// so it has been given an empty one.
+    fn model_client() -> iota_client::Client {
+        let (client, server) = in_process();
+        let hello = iota_protocol::HelloResult {
+            server_name: "test".to_owned(),
+            version: PROTOCOL_VERSION,
+        };
+        let id = RequestId(0);
+        let result = Ok(ServerResponse::Hello(hello));
+        server.send(FromServer::Response { id, result }).unwrap();
+        let empty = ServerNotification::ViewSnapshot(iota_protocol::ViewSnapshot {
+            view: WireViewId(0),
+            version: 0,
+            place: Place::default(),
+            lines: vec![],
+            cursors: vec![],
+        });
+        server.send(FromServer::Notification(empty)).unwrap();
+        iota_client::Client::connect(client, "test").unwrap()
     }
 
     fn resize_to(height: u32) -> FromClient {
@@ -5944,6 +5970,7 @@ mod tests {
                 events,
                 clients: Vec::new(),
                 seen: Vec::new(),
+                models: Vec::new(),
             };
             for &height in heights {
                 let client = stage.join();
@@ -5966,6 +5993,7 @@ mod tests {
             self.serve.register_session(server);
             self.clients.push(client);
             self.seen.push(Seen::default());
+            self.models.push(model_client());
             let hello = ClientRequest::Hello {
                 client_name: "test".to_owned(),
                 version: PROTOCOL_VERSION,
@@ -5998,7 +6026,12 @@ mod tests {
             for (id, client) in self.clients.iter().enumerate() {
                 let seen = &mut self.seen[id];
                 seen.renders = 0;
+                seen.sent.clear();
                 while let Ok(Some(message)) = client.try_recv() {
+                    if let FromServer::Notification(notification) = &message {
+                        seen.sent.push(notification.clone());
+                        self.models[id].apply_message(message.clone()).unwrap();
+                    }
                     if render_parts(&message).is_none() {
                         continue;
                     }
@@ -6397,6 +6430,379 @@ mod tests {
     }
 
     // ── Slice G-3: splits & windows ───────────────────────────────────────
+
+    // ── Lines around a wrapped window (docs/display.org DV-14) ────────────
+
+    /// Tests on what each client holds of the text.
+    impl Stage {
+        /// [`Stage::new`], in windows that wrap.
+        fn wrapped(heights: &[u32]) -> Self {
+            let mut stage = Self::new(heights);
+            stage.set_wrap(true);
+            stage
+        }
+
+        fn set_wrap(&mut self, on: bool) {
+            self.exec(&format!(r#"iota.settings.set("display.wrap", {on})"#));
+        }
+
+        /// Run `code` for no client in particular, as what waited in the
+        /// background does.
+        fn exec(&mut self, code: &str) {
+            self.serve.runtime.exec(code).unwrap();
+            self.serve.broadcast_to_observers(None, None);
+            self.look();
+        }
+
+        /// Run `code`, Lua that has `ctx` and the buffer of its view as `buf`,
+        /// as a command of `client`.
+        fn run(&mut self, client: usize, code: &str) {
+            self.serve
+                .runtime
+                .exec(&format!(
+                    r#"iota.command.define("run", function(ctx)
+                         local buf = ctx.view:buffer()
+                         {code}
+                       end)"#
+                ))
+                .unwrap();
+            self.send(client, execute("run"));
+            assert_eq!(self.models[client].message(), "", "{code}");
+        }
+
+        /// The byte each line starts at.
+        fn starts(&self) -> Vec<usize> {
+            let editor = self.serve.runtime.lua().app_data_ref::<Editor>().unwrap();
+            let text = editor.buffer(self.serve.shared_buffer).unwrap();
+            let lines = 0..text.len_lines();
+            lines.map(|line| text.line_to_byte(line).unwrap()).collect()
+        }
+
+        fn start_of(&self, line: usize) -> usize {
+            self.starts()[line]
+        }
+
+        /// What `client` says after it laid out the window `view`.
+        fn lay_out(&mut self, client: usize, view: WireViewId, first_line: u64, line_count: u64) {
+            let state = self.models[client].view(view).unwrap();
+            let moved = ClientNotification::ViewportMoved {
+                view,
+                serial: state.place.report + 1,
+                version: state.version,
+                placement: state.place.placement,
+                first_line,
+                line_count,
+                by_user: false,
+            };
+            self.send(client, FromClient::Notification(moved));
+        }
+
+        /// The last message to `client` brought these lines and no others.
+        fn assert_brought(&self, client: usize, lines: impl IntoIterator<Item = u64>) {
+            let brought = match self.seen[client].sent.last().unwrap() {
+                ServerNotification::ViewDelta(delta) => &delta.lines,
+                ServerNotification::ViewSnapshot(snapshot) => &snapshot.lines,
+                other => panic!("no render: {other:?}"),
+            };
+            let brought: Vec<u64> = brought.iter().map(|line| line.line).collect();
+            assert_eq!(brought, Vec::from_iter(lines));
+        }
+
+        /// The clients hold the lines of each of their windows as the text has
+        /// them: one window from the place on, or that, one more, and one above
+        /// if it wraps.
+        fn check_held(&self) {
+            let lua = self.serve.runtime.lua();
+            // Every view here is on the one buffer.
+            let id = self.serve.shared_buffer;
+            let wraps = iota_lua::display::hints(lua, id).wrap;
+            let editor = lua.app_data_ref::<Editor>().unwrap();
+            let buffer = editor.buffer(id).unwrap();
+            for (client, model) in self.models.iter().enumerate() {
+                let conn = self.conn(client);
+                for (wire, _) in visible_views(conn) {
+                    let view = model.view(wire).unwrap();
+                    assert_eq!(view.hints.contains(&ViewHint::Wrap), wraps);
+                    let place = conn.places[&wire].wire(buffer);
+                    assert_eq!((view.version, view.place), (buffer.version(), place));
+
+                    let top = place.top_line as usize;
+                    let rows = conn.rows_of(wire) as usize;
+                    let sent = if wraps {
+                        top.saturating_sub(rows)..top + 2 * rows
+                    } else {
+                        top..top + rows
+                    };
+                    let expected: Vec<(u64, String)> = (sent.start
+                        ..sent.end.min(buffer.len_lines()))
+                        .map(|line| {
+                            let text = buffer.line(line).unwrap();
+                            (line as u64, text.trim_end_matches(['\n', '\r']).to_owned())
+                        })
+                        .collect();
+                    let held = view.lines.keys().map(|&line| (line, view.line_text(line)));
+                    let held: Vec<(u64, String)> = held.collect();
+                    assert_eq!(held, expected, "client {client}, {wire:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unwrapped_view_sends_what_it_did() {
+        let mut stage = Stage::new(&[10]);
+        stage.wheel_to(0, 60);
+        stage.send(0, down_key());
+        stage.send(0, char_key('x'));
+        let place = Place {
+            top_line: 1,
+            placement: 1,
+            following: true,
+            report: 1,
+        };
+        let delta = |version, truncate, lines: Vec<(u64, String)>, cursor| {
+            let line = |(line, text)| LineUpdate {
+                line,
+                spans: vec![iota_protocol::StyledSpan {
+                    text,
+                    style: iota_protocol::StyleId(0),
+                }],
+                hints: vec![],
+            };
+            let (line_at, column) = cursor;
+            ServerNotification::ViewDelta(iota_protocol::ViewDelta {
+                view: WireViewId(0),
+                version,
+                place,
+                truncate,
+                lines: lines.into_iter().map(line).collect(),
+                cursors: vec![iota_protocol::CursorMarker {
+                    line: line_at,
+                    column,
+                    primary: true,
+                }],
+            })
+        };
+        let bytes = |messages: &[ServerNotification]| -> Vec<Vec<u8>> {
+            let message = |sent: &ServerNotification| FromServer::Notification(sent.clone());
+            let encode = |sent| iota_protocol::encode(&message(sent)).unwrap();
+            messages.iter().map(encode).collect()
+        };
+        let typed = delta(2, None, vec![(1, "xline 1".to_owned())], (1, 1));
+        assert_eq!(bytes(&stage.seen[0].sent), bytes(&[typed]));
+
+        // A line split in two renumbers those below it, as far as the window
+        // goes.
+        stage.send(0, cr_key());
+        let below = (3..11).map(|line| (line, format!("line {}", line - 1)));
+        let lines = [(1, "x".to_owned()), (2, "line 1".to_owned())];
+        let lines = lines.into_iter().chain(below).collect();
+        let split = delta(3, Some(202), lines, (2, 0));
+        assert_eq!(bytes(&stage.seen[0].sent), bytes(&[split]));
+    }
+
+    #[test]
+    fn a_wrapped_delta_carries_damage_in_the_margin() {
+        let mut stage = Stage::wrapped(&[10]);
+        stage.wheel_to(0, 60);
+        stage.assert_brought(0, 50..80);
+
+        let is_delta = |stage: &Stage| {
+            let sent = &stage.seen[0].sent[..];
+            matches!(sent, [ServerNotification::ViewDelta(_)])
+        };
+        // The outermost lines the client holds, and those next to them.
+        for (line, held) in [(49, false), (50, true), (65, true), (79, true), (80, false)] {
+            let at = stage.start_of(line);
+            stage.run(0, &format!(r#"buf:insert({at}, "x")"#));
+            assert!(is_delta(&stage), "line {line}: {:?}", stage.seen[0].sent);
+            stage.assert_brought(0, held.then_some(line as u64));
+            stage.check_held();
+        }
+        // More lines below the first one keep it where it is.
+        for line in [60, 65, 79, 80, 200] {
+            let at = stage.start_of(line) + 1;
+            stage.run(0, &format!(r#"buf:insert({at}, "a\nb\n")"#));
+            assert!(is_delta(&stage), "line {line}: {:?}", stage.seen[0].sent);
+            stage.assert_brought(0, line as u64..80);
+            stage.check_held();
+        }
+    }
+
+    /// The window goes along with the text, and so do the lines around it.
+    #[test]
+    fn lines_put_in_or_above_the_margin_of_a_wrapped_window_renumber_it() {
+        for line in [20, 50, 55, 59] {
+            let mut stage = Stage::wrapped(&[10]);
+            stage.wheel_to(0, 60);
+            let at = stage.start_of(line);
+            stage.run(0, &format!(r#"buf:insert({at}, "a\nb\n")"#));
+            assert_eq!(stage.top(0), 62, "line {line}");
+            stage.check_held();
+            let end = stage.start_of(line + 5);
+            stage.run(0, &format!("buf:delete({at}, {end})"));
+            assert_eq!(stage.top(0), 57.max(line as u64), "line {line}");
+            stage.check_held();
+        }
+    }
+
+    #[test]
+    fn a_layout_report_of_a_wrapped_window_brings_the_lines_around_it() {
+        let mut stage = Stage::wrapped(&[10, 6]);
+        stage.attach(1);
+        stage.wheel_to(0, 60);
+        let window = stage.focused(0);
+        for (line, lines) in [(64, 54..84), (3, 0..23), (199, 189..201)] {
+            stage.lay_out(0, window, line, 4);
+            stage.assert_brought(0, lines);
+            assert_eq!(stage.top(1), 60, "the other mirror stays");
+            stage.check_held();
+        }
+        // As many lines from the same place are news to the server alone.
+        stage.lay_out(0, window, 199, 2);
+        stage.assert_brought(0, []);
+        stage.check_held();
+
+        // A window without the focus is answered with its lines too.
+        stage.send(0, execute("split"));
+        assert_ne!(stage.focused(0), window);
+        stage.lay_out(0, window, 100, 4);
+        let rows = stage.conn(0).rows_of(window);
+        stage.assert_brought(0, 100 - rows..100 + 2 * rows);
+        stage.check_held();
+    }
+
+    #[test]
+    fn a_wrapped_window_pages_by_the_lines_its_client_reported() {
+        let mut stage = Stage::wrapped(&[10]);
+        let page = |stage: &mut Stage| {
+            let before = stage.seen[0].caret;
+            stage.send(0, page_down_key());
+            stage.seen[0].caret - before
+        };
+        assert_eq!(page(&mut stage), 10, "before any report");
+        let (window, top) = (stage.focused(0), stage.top(0));
+        stage.lay_out(0, window, top, 4);
+        assert_eq!(page(&mut stage), 4);
+        assert_eq!(page(&mut stage), 4);
+        // The count is of the window as it was. A smaller one cannot show more
+        // lines than it has rows.
+        stage.send(0, resize_to(3));
+        assert_eq!(page(&mut stage), 3);
+        stage.set_wrap(false);
+        stage.send(0, resize_to(8));
+        assert_eq!(page(&mut stage), 8);
+    }
+
+    #[test]
+    fn wrap_is_not_sent_for_a_cell_grid_buffer() {
+        let grid = "buf:set_cell_grid(true)";
+        let wrap = r#"iota.settings.set("display.wrap", true, { buffer = buf })"#;
+        for window in EVERY_WINDOW {
+            let sent = sent_about(window, grid, wrap);
+            let drawn =
+                |message: &ServerNotification| !matches!(message, ServerNotification::ViewDelta(_));
+            assert!(!sent.iter().any(drawn), "{window:?}: {sent:?}");
+            let sent = sent_about(window, wrap, grid);
+            assert_eq!(info_and_snapshots(&sent), [Some(&[][..]), None]);
+        }
+        let mut stage = Stage::wrapped(&[10]);
+        stage.wheel_to(0, 60);
+        stage.exec("iota.buffers()[1]:set_cell_grid(true)");
+        stage.assert_brought(0, 60..70);
+        stage.check_held();
+    }
+
+    /// The hints of each `ViewInfo` in `sent`, and `None` for each snapshot.
+    fn info_and_snapshots(sent: &[ServerNotification]) -> Vec<Option<&[ViewHint]>> {
+        let each = sent.iter().filter_map(|message| match message {
+            ServerNotification::ViewInfo(info) => Some(Some(&info.hints[..])),
+            ServerNotification::ViewSnapshot(_) => Some(None),
+            _ => None,
+        });
+        each.collect()
+    }
+
+    #[test]
+    fn turning_wrap_on_sends_a_snapshot() {
+        let set =
+            |to: &str| format!(r#"iota.settings.set("display.wrap", {to}, {{ buffer = buf }})"#);
+        for window in EVERY_WINDOW {
+            for wait in ["", "iota.async.sleep(1) "] {
+                let (on, off) = (set("true"), set("nil"));
+                let sent = sent_about(window, "", &format!("{wait}{on}"));
+                let expected = [Some(&[ViewHint::Wrap][..]), None];
+                assert_eq!(info_and_snapshots(&sent), expected, "{window:?}: {wait}");
+                let sent = sent_about(window, &on, &format!("{wait}{off}"));
+                let expected = [Some(&[][..]), None];
+                assert_eq!(info_and_snapshots(&sent), expected, "{window:?}: {wait}");
+            }
+        }
+    }
+
+    /// Whatever happens to the text and the windows, every client holds the
+    /// lines it is to have, wrapped or not.
+    #[test]
+    fn clients_hold_the_text_around_wrapped_windows_after_random_edits() {
+        for seed in 1..=4u64 {
+            let held = std::panic::catch_unwind(|| random_edits(seed));
+            if held.is_err() {
+                panic!("seed {seed}");
+            }
+        }
+    }
+
+    fn random_edits(seed: u64) {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut below = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        // Two mirrors, and a client with a split of its own.
+        let mut stage = Stage::new(&[10, 6, 21]);
+        stage.attach(1);
+        stage.send(2, execute("split"));
+        for step in 0..150 {
+            let client = below(3);
+            let starts = stage.starts();
+            // Near the top of a window as often as not.
+            let near = stage.top(below(3)) as usize + below(50);
+            let line = if below(2) == 0 {
+                near.saturating_sub(25).min(starts.len() - 1)
+            } else {
+                below(starts.len())
+            };
+            let len = starts[starts.len() - 1];
+            let from = (starts[line] + below(3)).min(len);
+            let edit = match below(4) {
+                0 => format!("buf:delete({from}, {})", (from + below(60)).min(len)),
+                1 => format!(r#"buf:insert({from}, "{step}")"#),
+                2 => format!(r#"buf:insert({from}, "{step}\n")"#),
+                _ => format!(r#"buf:insert({from}, ("{step}\n"):rep({}))"#, below(30)),
+            };
+            let windows = visible_views(stage.conn(client));
+            match below(12) {
+                0..4 => stage.run(client, &edit),
+                4 => stage.exec(&format!("local buf = iota.buffers()[1] {edit}")),
+                5 => stage.run(client, "ctx.view:undo()"),
+                6 => stage.send(client, down_key()),
+                7 => stage.send(client, page_down_key()),
+                8 => stage.wheel_to(client, line as u64),
+                9 => {
+                    let (window, _) = windows[below(windows.len())];
+                    stage.lay_out(client, window, line as u64, below(7) as u64);
+                }
+                10 => stage.send(client, resize_to(3 + below(20) as u32)),
+                _ => {
+                    let on = below(3) > 0;
+                    stage.set_wrap(on);
+                }
+            }
+            stage.check_held();
+        }
+    }
 
     /// A `TextInput` notification carrying `text`.
     fn text_input(text: &str) -> FromClient {
@@ -9025,7 +9431,8 @@ mod tests {
     fn setting_the_same_value_sends_other_windows_nothing() {
         let same = r#"buf:set_name("notes")
             buf:set_file_path("/tmp/notes.txt")
-            iota.settings.set("display.line_numbers", false, { buffer = buf })"#;
+            iota.settings.set("display.line_numbers", false, { buffer = buf })
+            iota.settings.set("display.wrap", true, { buffer = buf })"#;
         for window in [Onlooker::SecondWindow, Onlooker::OtherClient] {
             assert_eq!(sent_about(window, same, same), [], "{window:?}");
         }

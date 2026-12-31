@@ -143,7 +143,7 @@ pub struct Place {
 
 /// Incremental update to a view's rendered content (DESIGN §6.3).
 ///
-/// Scoped to the client's declared viewport. Cursors ride in the same message
+/// Scoped to the lines of a [`ViewSnapshot`]. Cursors ride in the same message
 /// as the content they refer to, so content and caret never tear.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewDelta {
@@ -163,7 +163,9 @@ pub struct ViewDelta {
 }
 
 /// A full-viewport snapshot for attach, resize, or recovery after a client
-/// reports a damage gap (DESIGN §6.3).
+/// reports a damage gap (DESIGN §6.3). `lines` are the window's, from
+/// [`Place::top_line`] on. With [`ViewHint::Wrap`] there are as many again above
+/// it and below it, for the client to lay out (docs/display.org DV-14).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewSnapshot {
     pub view: ViewId,

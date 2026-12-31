@@ -21,7 +21,8 @@ use crate::buffer::BufferHandle;
 pub struct Hints {
     /// Whether the gutter shows line numbers.
     pub line_numbers: bool,
-    /// Whether a line wider than the window goes on in another row.
+    /// Whether a line wider than the window goes on in another row. Never on
+    /// a cell grid, whatever the setting says.
     pub wrap: bool,
     /// Whether every character sits at the cell its column gives it.
     pub cell_grid: bool,
@@ -104,6 +105,7 @@ pub fn hints(lua: &Lua, id: BufferId) -> Hints {
         .and_then(|editor| editor.buffer(id).map(Buffer::cell_grid))
         .unwrap_or_default();
     Hints {
+        wrap: settled.wrap && !cell_grid,
         cell_grid,
         ..settled
     }
@@ -339,6 +341,17 @@ mod tests {
         assert!(!hints(rt.lua(), id).cell_grid);
     }
 
+    #[tokio::test]
+    async fn a_cell_grid_does_not_wrap() {
+        let (rt, id) = runtime();
+        set_both(&rt, "{}");
+        assert_eq!(drawn(&rt, id), BOTH);
+        rt.exec("BUF:set_cell_grid(true)").unwrap();
+        assert_eq!(drawn(&rt, id), (false, false));
+        rt.exec("BUF:set_cell_grid(false)").unwrap();
+        assert_eq!(drawn(&rt, id), BOTH);
+    }
+
     /// Replace `iota.settings.get` with one that counts its calls.
     fn count_lookups(rt: &LuaRuntime) {
         rt.exec(
@@ -375,8 +388,8 @@ mod tests {
     async fn a_resolver_that_raises_gives_the_defaults() {
         let (rt, id) = runtime();
         set_both(&rt, "{}");
-        rt.exec("BUF:set_cell_grid(true)").unwrap();
         assert_eq!(drawn(&rt, id), BOTH);
+        rt.exec("BUF:set_cell_grid(true)").unwrap();
         rt.exec(
             r#"iota.mode.define("broken", {
                  activate = { extensions = { "broken" } },
@@ -388,6 +401,7 @@ mod tests {
         detect_modes(&rt, "a.broken");
         assert_eq!(drawn(&rt, id), DEFAULT);
         assert!(hints(rt.lua(), id).cell_grid, "which no setting decides");
+        rt.exec("BUF:set_cell_grid(false)").unwrap();
         let first = lookups(&rt);
         assert_eq!(drawn(&rt, id), DEFAULT);
         assert_eq!(lookups(&rt), first, "a failure is not tried again");
