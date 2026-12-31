@@ -12,11 +12,12 @@
 //! Each [`Buffer`](crate::buffer::Buffer) owns one `ScrollAnchors` and steps
 //! it through every change on its single mutation path; a
 //! [`View`](crate::view::View) holds the id of its own and frees it when it
-//! closes.
+//! closes, and so does each window that shows the view at a place of its own.
 
 use slotmap::{SlotMap, new_key_type};
 
 use crate::textstore::TextStore;
+use crate::view::ViewId;
 
 new_key_type! {
     /// Stable identifier for an anchor within a buffer's [`ScrollAnchors`].
@@ -37,6 +38,8 @@ struct Cut {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Anchor {
+    /// The view whose top line this is.
+    view: ViewId,
     /// A line start, except where a deletion joined the anchored line onto
     /// the one before it: there it stays at the join, which is where an undo
     /// splits the two again.
@@ -48,13 +51,18 @@ struct Anchor {
 #[derive(Debug, Default)]
 pub struct ScrollAnchors {
     anchors: SlotMap<AnchorId, Anchor>,
-    /// The anchor of the view making the current edit, if a view is.
-    acting: Option<AnchorId>,
+    /// The view making the current edit, if a view is. All its anchors count
+    /// as acting: windows that mirror a view are typed in alike.
+    acting: Option<ViewId>,
 }
 
 impl ScrollAnchors {
-    pub fn insert(&mut self, offset: usize) -> AnchorId {
-        self.anchors.insert(Anchor { offset, cut: None })
+    pub fn insert(&mut self, view: ViewId, offset: usize) -> AnchorId {
+        self.anchors.insert(Anchor {
+            view,
+            offset,
+            cut: None,
+        })
     }
 
     pub fn remove(&mut self, id: AnchorId) {
@@ -67,12 +75,13 @@ impl ScrollAnchors {
 
     pub fn set_offset(&mut self, id: AnchorId, offset: usize) {
         if let Some(anchor) = self.anchors.get_mut(id) {
-            *anchor = Anchor { offset, cut: None };
+            anchor.offset = offset;
+            anchor.cut = None;
         }
     }
 
-    pub fn set_acting(&mut self, id: Option<AnchorId>) {
-        self.acting = id;
+    pub fn set_acting(&mut self, view: Option<ViewId>) {
+        self.acting = view;
     }
 
     pub fn len(&self) -> usize {
@@ -112,7 +121,7 @@ impl ScrollAnchors {
     /// deletion at `pos`: the two are one replacement.
     pub fn after_insert(&mut self, store: &dyn TextStore, pos: usize, len: usize, replacing: bool) {
         let end = pos + len;
-        for (id, anchor) in &mut self.anchors {
+        for anchor in self.anchors.values_mut() {
             if anchor.offset < pos {
                 continue;
             }
@@ -131,10 +140,11 @@ impl ScrollAnchors {
             // Text put above the top line, which starts wherever its own text
             // went: by another window, or as the replacement of what ended
             // there. The exceptions are the window doing the typing, whose top
-            // line stays where it is, and the end of the buffer, where the top
-            // line has no text to keep and what arrives is what it was empty
-            // for.
-            let above = replacing || (self.acting != Some(id) && end < store.len_bytes());
+            // line stays where it is, and the two ends of the buffer: at its
+            // end the top line has no text to keep and what arrives is what it
+            // was empty for, and a window at the very top shows the top.
+            let inside = pos > 0 && end < store.len_bytes();
+            let above = replacing || (self.acting != Some(anchor.view) && inside);
             if above {
                 let at_start = store.line_to_byte(first) == pos;
                 anchor.offset = if at_start {
@@ -318,6 +328,36 @@ mod tests {
         let v = ed.open_view(b).unwrap();
         ed.buffer_mut(b).unwrap().insert(0, "head\nrow\n").unwrap();
         assert_eq!(top(&ed, v), ("head".into(), 0));
+    }
+
+    #[test]
+    fn text_put_at_the_very_top_shows() {
+        let (mut ed, _, typing, watching) = two_windows(0);
+        ed.edit(typing, &[insert(0, "head\n")]).unwrap();
+        assert_eq!(top(&ed, watching), ("head".into(), 0));
+
+        // Replacing the lines above the top one still leaves it on top.
+        let (mut ed, b, typing, watching) = two_windows(5);
+        let end = at_line(&ed, b, 5);
+        ed.edit(typing, &[delete(0, end), insert(0, "head\n")])
+            .unwrap();
+        assert_eq!(top(&ed, watching), ("line 5".into(), 1));
+    }
+
+    #[test]
+    fn every_anchor_of_the_typing_view_stays() {
+        let (mut ed, b, typing, watching) = two_windows(5);
+        let start = at_line(&ed, b, 5);
+        let buffer = ed.buffer_mut(b).unwrap();
+        let [mirror, other] = [typing, watching].map(|view| {
+            let anchor = buffer.create_scroll_anchor(view);
+            buffer.set_scroll_anchor(anchor, start);
+            anchor
+        });
+        ed.edit(typing, &[insert(start, "new\n")]).unwrap();
+        let buffer = ed.buffer(b).unwrap();
+        assert_eq!(buffer.scroll_anchor(mirror), Some(start));
+        assert_eq!(buffer.scroll_anchor(other), Some(start + 4));
     }
 
     #[test]

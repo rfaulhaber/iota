@@ -187,14 +187,16 @@ Ryan decided the approach, that both clients are supported equally, the timing b
 
   =iota-client= gains one pure module, used by the GUI and the TUI, that knows nothing about fonts. It keeps, per window, the first visible line, how many of that line's rows are scrolled off, and the last serial sent. An unwrapped line has one row. On each render:
   1. If =place.report= is not the last serial sent, keep the position and paint the new text. An answer is on its way.
-  2. Otherwise take =top_line= as the first line. Scrolled-off rows are kept, unless the placement number changed and the line is a different one, which starts at its first row.
+  2. Otherwise take =top_line= as the first line. Scrolled-off rows are kept, unless the placement number changed and the line is a different one, which starts at its first row. If the version changed too, an equal line number does not make it the same line, except in the answer to a wheel turn, which the server carries out by number. A render that answers a layout report with another version or placement than the report had means that the server ignored it (DV-15). The client then first goes back to the position it had before that layout, so that rows scrolled off to show the caret are not carried over to a line nobody scrolled.
   3. If =following=, scroll the least distance that shows the caret's row.
 
-  The wheel scrolls by rows and stops at the edge of the lines held until more arrive. A resize lays out again and applies step 3.
+  The wheel scrolls by rows. In a wrapped view it stops at the edge of the lines held until more arrive. In an unwrapped view, where every line is one row, it goes on to lines the client has not been sent. A resize lays out again and applies step 3.
 
 - DV-15 :: *The client reports where it is, and the server knows when a report is out of date.* A wheel turn is always reported, with =by_user= set, even when the first line is the same, because it ends the following. In a wrapped view the client also reports after a layout, when no report is unanswered and the first line or the line count differs from the last one known to both sides.
 
   The server accepts a layout report only if its version and placement number are both current. It then moves that window's place without raising the placement number, and no other window moves. It acknowledges every report, including one it ignores. Two mirrors of different widths therefore cannot push each other back and forth.
+
+  The serial of the last report and the line count it gave belong to the window. When the window shows another buffer its new place takes them over, with the placement number raised.
 
   Like every handled input, a report is answered by one render of the focused view, which the TUI's blocking =tick= relies on.
 
@@ -284,7 +286,8 @@ DV-4 and DV-9. No feature uses them yet, so the display gallery is what exercise
   - after a scroll, all mirrors are on the same line;
   - an edit above a scrolled window leaves the same row at its top;
   - no row is blank for want of a line, and from rest the wheel can move one full window;
-  - one event is followed by a bounded number of messages and then silence.
+  - one event is followed by a bounded number of messages and then silence;
+  - a window that follows, and that no user scrolled, hides rows of its first line only if that once took to show the caret and the line has been on top since.
 
   Clients in the test paint after every message in half the runs, and after a batch of them in the other half, because batching hides mirrors that push each other back and forth.
 

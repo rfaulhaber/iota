@@ -660,13 +660,14 @@ impl Client {
             ServerNotification::ViewSnapshot(snapshot) => {
                 let view = snapshot.view;
                 self.infer_focus(view);
-                self.layout_mut(view).on_render(&snapshot.place);
+                self.layout_mut(view)
+                    .on_render(snapshot.version, &snapshot.place);
                 self.view_state_mut(view).apply_snapshot(snapshot);
             }
             ServerNotification::ViewDelta(delta) => {
                 let view = delta.view;
                 self.infer_focus(view);
-                self.layout_mut(view).on_render(&delta.place);
+                self.layout_mut(view).on_render(delta.version, &delta.place);
                 self.view_state_mut(view).apply_delta(delta);
             }
             ServerNotification::StatusUpdate { text } => self.status = text,

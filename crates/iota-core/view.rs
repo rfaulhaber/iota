@@ -57,6 +57,8 @@ pub struct View {
     /// else. `None` until the first draw, and from an edit made through this
     /// view until the next.
     drawn_caret: Option<MarkId>,
+    /// Counts the edits made through this view.
+    own_edits: u64,
     /// Visible text rows (G1-2). View-scoped because scroll is view-scoped:
     /// mirrors at different terminal sizes share one viewport, so the last
     /// reported size wins — the same rule scroll already follows. Written from
@@ -89,15 +91,24 @@ impl View {
     /// Create a view on `buffer_id`, with a single collapsed cursor at offset 0.
     ///
     /// `buffer` must be the buffer identified by `buffer_id` (it owns the
-    /// cursor's marks).
+    /// cursor's marks). The view belongs to no editor, so no edit counts as its
+    /// own; [`Editor::open_view`](crate::editor::Editor::open_view) makes one
+    /// that does.
     pub fn new(buffer_id: BufferId, buffer: &mut Buffer) -> Result<Self> {
+        Self::with_id(ViewId::default(), buffer_id, buffer)
+    }
+
+    /// [`new`](View::new) for the view an editor is about to hold as `id`,
+    /// under which its scroll anchor is kept.
+    pub(crate) fn with_id(id: ViewId, buffer_id: BufferId, buffer: &mut Buffer) -> Result<Self> {
         let cursor = Cursor::new(buffer, 0, CursorKind::CharWise)?;
         Ok(Self {
             buffer: buffer_id,
             cursors: vec![cursor],
             primary: 0,
-            scroll_top: buffer.create_scroll_anchor(),
+            scroll_top: buffer.create_scroll_anchor(id),
             drawn_caret: None,
+            own_edits: 0,
             viewport_height: DEFAULT_VIEWPORT_HEIGHT,
             state: DEFAULT_STATE.to_owned(),
             overlays: HashMap::new(),
@@ -368,11 +379,6 @@ impl View {
         buffer.set_scroll_anchor(self.scroll_top, offset);
     }
 
-    /// The anchor behind [`scroll_top`](View::scroll_top).
-    pub(crate) fn scroll_anchor(&self) -> AnchorId {
-        self.scroll_top
-    }
-
     /// Record the primary caret as drawn where it is.
     pub fn set_drawn_caret(&mut self, buffer: &mut Buffer) {
         let Some(head) = self.primary().head_offset(buffer) else {
@@ -393,6 +399,17 @@ impl View {
         self.drawn_caret
             .and_then(|mark| buffer.mark_offset(mark))
             .is_some_and(|drawn| self.primary().head_offset(buffer) == Some(drawn))
+    }
+
+    /// How many edits were made through this view, undo and redo included.
+    /// Typing carries every mark at the caret along with it, so a caret still
+    /// on its mark can have moved all the same if this went up.
+    pub fn own_edits(&self) -> u64 {
+        self.own_edits
+    }
+
+    pub(crate) fn count_own_edit(&mut self) {
+        self.own_edits += 1;
     }
 
     /// This view edited its buffer: where its caret goes is its own doing.

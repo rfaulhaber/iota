@@ -31,7 +31,8 @@ pub struct Geometry<'a> {
 }
 
 impl Geometry<'_> {
-    /// How many rows `line` takes, if it is held. An empty line takes one.
+    /// How many rows `line` takes, if [`row_count`](Geometry::row_count) has an
+    /// answer for it. An empty line takes one.
     fn rows_of(&self, line: u64) -> Option<u32> {
         (self.row_count)(line).map(|rows| rows.max(1))
     }
@@ -72,7 +73,11 @@ pub struct WindowLayout {
     /// Whether the last render had seen every report. Until it has, what the
     /// server says of the window is out of date.
     acked: bool,
-    /// The placement the position was last taken from.
+    /// The position to go back to if the server ignores the last report. `None`
+    /// for a turn of the wheel, which it never does.
+    fallback: Option<RowRef>,
+    /// The buffer version and the placement the position was last taken from.
+    version: u64,
     placement: u64,
     /// Whether the window must show the caret.
     following: bool,
@@ -83,17 +88,33 @@ pub struct WindowLayout {
 
 impl WindowLayout {
     /// Take the server's word for where the window is, unless a report is
-    /// still on its way there: its answer is what counts.
-    pub fn on_render(&mut self, place: &Place) {
+    /// still on its way there: its answer is what counts. `version` is that of
+    /// the text the render shows.
+    pub fn on_render(&mut self, version: u64, place: &Place) {
+        let answers = !self.acked;
         self.acked = place.report == self.serial;
         if !self.acked {
             return;
         }
+        let (moved, edited) = (place.placement != self.placement, version != self.version);
+        let fallback = self.fallback.take();
+        // Whether equal numbers are of the same line: while the text is, and
+        // after a turn of the wheel, which the server carries out by number.
+        let comparable = !edited || (answers && fallback.is_none());
+        // The server ignored the report, so its line is the one from before it,
+        // even if that has the number of the reported one by now.
+        if let Some(fallback) = fallback
+            && (moved || edited)
+        {
+            self.first = fallback;
+        }
         // Under the same placement it is the text that moved, and the window
-        // moves with it. Another placement is a scroll to that line's start.
-        if place.placement != self.placement && place.top_line != self.first.line {
+        // moves with it. Another placement is a scroll to that line's start,
+        // unless it is the line already on top.
+        if moved && !(comparable && place.top_line == self.first.line) {
             self.first.row = 0;
         }
+        self.version = version;
         self.first.line = place.top_line;
         self.placement = place.placement;
         self.following = place.following;
@@ -105,12 +126,21 @@ impl WindowLayout {
     /// Fit the position to the lines as they are laid out, and show the caret
     /// if the window follows it. Returns the report to send, if one is due.
     pub fn settle(&mut self, g: &Geometry) -> Option<Report> {
+        let mut from = self.first;
         self.fit(g);
         if !g.reports || !self.acked {
             return None;
         }
         let shown = (self.first.line, self.line_count(g));
-        (self.known != Some(shown)).then(|| self.report(shown, false))
+        if self.known == Some(shown) {
+            return None;
+        }
+        if self.first.line == from.line {
+            from = self.first;
+        }
+        let report = self.report(shown, false);
+        self.fallback = Some(from);
+        Some(report)
     }
 
     /// Scroll by `rows`, towards the end of the text when positive, as far as
@@ -156,6 +186,7 @@ impl WindowLayout {
     pub(crate) fn next_serial(&mut self) -> u64 {
         self.serial += 1;
         self.acked = false;
+        self.fallback = None;
         self.serial
     }
 
@@ -292,10 +323,13 @@ mod tests {
     /// A layout that rests at `first`, with every report answered.
     fn resting(first: RowRef, following: bool) -> WindowLayout {
         let mut layout = WindowLayout::default();
-        layout.on_render(&Place {
-            following,
-            ..place(first.line, 0, 0)
-        });
+        layout.on_render(
+            0,
+            &Place {
+                following,
+                ..place(first.line, 0, 0)
+            },
+        );
         layout.first.row = first.row;
         layout
     }
@@ -303,23 +337,75 @@ mod tests {
     #[test]
     fn an_edit_above_keeps_the_rows_scrolled_off() {
         let mut layout = resting(at(5, 2), false);
-        layout.on_render(&place(8, 0, 0));
+        layout.on_render(0, &place(8, 0, 0));
         assert_eq!(layout.first(), at(8, 2));
     }
 
     #[test]
     fn another_clients_scroll_starts_at_the_lines_first_row() {
         let mut layout = resting(at(5, 2), false);
-        layout.on_render(&place(8, 1, 0));
+        layout.on_render(0, &place(8, 1, 0));
         assert_eq!(layout.first(), at(8, 0));
 
         // To the line that is already first, it changes nothing.
         let mut layout = resting(at(5, 2), false);
-        layout.on_render(&place(5, 1, 0));
+        layout.on_render(0, &place(5, 1, 0));
         assert_eq!(layout.first(), at(5, 2));
         // That placement is known from then on, so this is an edit above.
-        layout.on_render(&place(8, 1, 0));
+        layout.on_render(0, &place(8, 1, 0));
         assert_eq!(layout.first(), at(8, 2));
+    }
+
+    #[test]
+    fn a_line_number_means_nothing_across_an_edit() {
+        // Line 5 of the edited text is another one than line 5 was.
+        let mut layout = resting(at(5, 2), false);
+        layout.on_render(1, &place(5, 1, 0));
+        assert_eq!(layout.first(), at(5, 0));
+    }
+
+    #[test]
+    fn an_ignored_report_leaves_the_rows_of_the_line_before_it() {
+        let row_count = held(&[1, 1, 3, 6, 1, 1, 1]);
+        let g = window(4, &row_count, Some((4, 0)));
+        // The version, placement and line of the answer.
+        let cases = [
+            ((0, 0, 3), at(3, 3), "it counted"),
+            ((1, 0, 2), at(2, 1), "the text changed below"),
+            ((1, 0, 6), at(6, 1), "lines were added above"),
+            ((1, 0, 3), at(3, 1), "as many as lead to the same number"),
+            ((0, 1, 5), at(5, 0), "the server moved the window"),
+            ((0, 1, 3), at(3, 0), "and to the start of the same line"),
+        ];
+        for ((version, placement, line), expected, why) in cases {
+            let mut layout = resting(at(2, 1), true);
+            let report = layout.settle(&g).unwrap();
+            assert_eq!((report.first_line, layout.first()), (3, at(3, 3)));
+            layout.on_render(version, &place(line, placement, 1));
+            assert_eq!(layout.first(), expected, "{why}");
+        }
+    }
+
+    #[test]
+    fn a_turn_of_the_wheel_keeps_its_row_across_an_edit() {
+        let row_count = held(&[3; 9]);
+        let g = window(4, &row_count, Some((1, 0)));
+        let mut layout = resting(at(0, 0), true);
+        layout.wheel(8, &g);
+        assert_eq!(layout.first(), at(2, 2));
+        // The server had typed a line and followed the caret before the turn
+        // got there.
+        layout.on_render(1, &place(2, 1, 1));
+        assert_eq!(layout.first(), at(2, 2));
+    }
+
+    #[test]
+    fn an_ignored_line_count_costs_no_rows() {
+        let row_count = held(&[1, 1, 3, 1, 1, 1]);
+        let mut layout = resting(at(2, 2), false);
+        layout.settle(&window(3, &row_count, None)).unwrap();
+        layout.on_render(1, &place(4, 0, 1));
+        assert_eq!(layout.first(), at(4, 2));
     }
 
     #[test]
@@ -335,17 +421,20 @@ mod tests {
         assert_eq!(layout.first(), at(2, 2));
 
         for report in [0, 1] {
-            layout.on_render(&Place {
-                following: true,
-                ..place(9, 7, report)
-            });
+            layout.on_render(
+                0,
+                &Place {
+                    following: true,
+                    ..place(9, 7, report)
+                },
+            );
             assert_eq!(layout.settle(&g), None);
             assert_eq!(layout.first(), at(2, 2), "acknowledged {report}");
         }
 
         // The placement that passed by unanswered was never taken, so it still
         // counts as another one when the answer brings it.
-        layout.on_render(&place(9, 7, 2));
+        layout.on_render(0, &place(9, 7, 2));
         assert_eq!(layout.first(), at(9, 0));
     }
 
@@ -442,7 +531,7 @@ mod tests {
         };
         assert_eq!(layout.wheel(-3, &g), report(1));
         // It ended the following, so a caret that leaves is not followed.
-        layout.on_render(&place(0, 0, 1));
+        layout.on_render(0, &place(0, 0, 1));
         let g = window(4, &row_count, Some((9, 0)));
         assert_eq!(layout.wheel(-3, &g), report(2));
         assert_eq!(layout.first(), at(0, 0));
@@ -457,10 +546,13 @@ mod tests {
         assert_eq!(layout.first(), at(7, 0));
         assert_eq!((report.serial, report.first_line), (1, 7));
         // Following ends with the turn, before the server has heard of it.
-        layout.on_render(&Place {
-            following: true,
-            ..place(0, 0, 0)
-        });
+        layout.on_render(
+            0,
+            &Place {
+                following: true,
+                ..place(0, 0, 0)
+            },
+        );
         layout.settle(&g);
         assert_eq!(layout.first(), at(7, 0));
     }
@@ -501,11 +593,11 @@ mod tests {
         };
         assert_eq!(layout.settle(&g), Some(first));
         assert_eq!(layout.settle(&g), None, "unanswered");
-        layout.on_render(&place(1, 0, 1));
+        layout.on_render(0, &place(1, 0, 1));
         assert_eq!(layout.settle(&g), None, "answered");
 
         // An edit above moves the line on both sides alike.
-        layout.on_render(&place(2, 0, 1));
+        layout.on_render(0, &place(2, 0, 1));
         let row_count = held(&[1, 1, 3, 2, 1, 1, 1]);
         assert_eq!(layout.settle(&window(4, &row_count, None)), None);
         // A taller window shows more lines of the same place.
@@ -528,7 +620,7 @@ mod tests {
         assert!(layout.settle(&window(4, &row_count, None)).is_some());
         let shorter = window(3, &row_count, None);
         assert_eq!(layout.settle(&shorter), None);
-        layout.on_render(&place(0, 0, 1));
+        layout.on_render(0, &place(0, 0, 1));
         let report = layout.settle(&shorter).unwrap();
         assert_eq!((report.serial, report.line_count), (2, 3));
     }
@@ -546,10 +638,13 @@ mod tests {
         let shorter = window(4, &row_count, Some((8, 0)));
         assert_eq!(layout.settle(&shorter), None);
         assert_eq!(layout.first(), at(0, 0));
-        layout.on_render(&Place {
-            following: true,
-            ..place(0, 0, 1)
-        });
+        layout.on_render(
+            0,
+            &Place {
+                following: true,
+                ..place(0, 0, 1)
+            },
+        );
         assert!(layout.settle(&shorter).is_some());
         assert_eq!(layout.first(), at(5, 0));
     }
@@ -562,16 +657,22 @@ mod tests {
         layout.settle(&g);
         assert_eq!(layout.first(), at(8, 0));
         // The server moved the window to where this client has it.
-        layout.on_render(&Place {
-            following: true,
-            ..place(8, 1, 1)
-        });
+        layout.on_render(
+            0,
+            &Place {
+                following: true,
+                ..place(8, 1, 1)
+            },
+        );
         assert_eq!(layout.settle(&g), None);
         // It moved the window to where the caret is not in sight.
-        layout.on_render(&Place {
-            following: true,
-            ..place(3, 2, 1)
-        });
+        layout.on_render(
+            0,
+            &Place {
+                following: true,
+                ..place(3, 2, 1)
+            },
+        );
         let report = layout.settle(&g).unwrap();
         assert_eq!((report.first_line, report.placement), (8, 2));
     }

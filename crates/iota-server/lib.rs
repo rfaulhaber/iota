@@ -18,6 +18,11 @@
 //! ([`iota_protocol::ViewId`]) to `iota-core` slotmap keys; clients never see a
 //! core type (Protocol Discipline Rule 1).
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "renders use the scroll position of the view")
+)]
+mod place;
 mod render;
 pub mod stats;
 

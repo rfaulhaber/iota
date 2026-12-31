@@ -985,10 +985,12 @@ impl Buffer {
 
     // ── Scroll anchors ───────────────────────────────────────────────
 
-    /// Create the anchor a view keeps its top line with. Like a mark it is
-    /// freed explicitly, by the view ([`View::release`](crate::view::View::release)).
-    pub fn create_scroll_anchor(&mut self) -> AnchorId {
-        self.scroll_anchors.insert(0)
+    /// Create an anchor for a top line of `view`, at the start of the text.
+    /// Like a mark it is freed explicitly: the view's own by the view
+    /// ([`View::release`](crate::view::View::release)), any other by whoever
+    /// created it.
+    pub fn create_scroll_anchor(&mut self, view: ViewId) -> AnchorId {
+        self.scroll_anchors.insert(view, 0)
     }
 
     /// The anchored offset, or `None` if the anchor was removed.
@@ -1006,16 +1008,16 @@ impl Buffer {
         self.scroll_anchors.remove(id);
     }
 
-    /// Number of live scroll anchors: one per view on this buffer.
+    /// Number of live scroll anchors.
     pub fn scroll_anchor_count(&self) -> usize {
         self.scroll_anchors.len()
     }
 
-    /// Name the view whose edits follow, by its anchor; `None` once they are
-    /// done. A line opened at the top of the acting view's window shows there,
-    /// where in any other window it goes above the top line.
-    pub(crate) fn set_acting_anchor(&mut self, id: Option<AnchorId>) {
-        self.scroll_anchors.set_acting(id);
+    /// Name the view whose edits follow; `None` once they are done. A line
+    /// opened at the top of a window of the acting view shows there, where in
+    /// any other window it goes above the top line.
+    pub(crate) fn set_acting_view(&mut self, view: Option<ViewId>) {
+        self.scroll_anchors.set_acting(view);
     }
 
     // ── Line anchors ─────────────────────────────────────────────────
