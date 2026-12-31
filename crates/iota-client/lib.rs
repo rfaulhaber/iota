@@ -28,7 +28,7 @@ use iota_protocol::{
     StyledSpan, ViewDelta, ViewHint, ViewId, ViewInfo, ViewSnapshot,
 };
 
-use crate::layout::{Geometry, Report, WindowLayout};
+use crate::layout::{Geometry, Report, RowRef, WindowLayout, wraps};
 
 /// Answers a [`ServerRequest::Prompt`]: the question and an optional default,
 /// returning the user's answer (`None` = cancelled). See P4-23.
@@ -788,6 +788,19 @@ impl Client {
         }
     }
 
+    /// The first row to paint of `view`. A view that wraps is painted where it
+    /// was last scrolled to, answered or not, because it holds lines beyond its
+    /// window; any other one from the start of [`top_line`](Self::top_line).
+    pub fn top_row(&self, view: ViewId) -> RowRef {
+        match (self.views.get(&view), self.layout_of(view)) {
+            (Some(state), Some(layout)) if wraps(state) => layout.first(),
+            _ => RowRef {
+                line: self.top_line(view),
+                row: 0,
+            },
+        }
+    }
+
     /// The palette entry for `id`, defaulting for ids the server never
     /// announced (renders unstyled rather than failing).
     pub fn style(&self, id: StyleId) -> Style {
@@ -835,7 +848,7 @@ impl Client {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::layout::{RowRef, unwrapped};
+    use crate::layout::unwrapped;
     use iota_protocol::{CursorShape, HelloResult, ServerTransport, Window, WindowId, in_process};
 
     #[test]
@@ -1427,6 +1440,21 @@ mod tests {
                 unreachable!("expected ViewportMoved");
             };
             self.render(first_line.min(Self::LINES - 1), serial);
+        }
+    }
+
+    /// A view that wraps has lines to show at once; any other waits for them.
+    #[test]
+    fn only_a_wrapped_view_is_painted_where_an_unanswered_wheel_left_it() {
+        let top = |line| RowRef { line, row: 0 };
+        for (hints, shown) in [(vec![], 50), (vec![ViewHint::Wrap], 53)] {
+            let mut file = UnwrappedFile::open(24, 50);
+            file.client.views.get_mut(&ViewId(1)).unwrap().hints = hints;
+            assert_eq!(file.client.top_row(ViewId(1)), top(50));
+            file.wheel(3);
+            assert_eq!(file.client.top_row(ViewId(1)), top(shown));
+            file.answer();
+            assert_eq!(file.client.top_row(ViewId(1)), top(53));
         }
     }
 

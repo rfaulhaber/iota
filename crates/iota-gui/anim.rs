@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use iota_client::ViewState;
+use iota_client::layout::RowRef;
 use iota_protocol::{LineHint, StyledSpan, ViewSnapshot};
 
 /// Exponential-decay time constant for the scroll offset. ~150 ms to settle
@@ -24,9 +25,9 @@ const BLINK_INTERVAL: Duration = Duration::from_millis(500);
 /// instead of teleporting it (GU-8's clamped dt).
 pub(crate) const MAX_FRAME_DT: Duration = Duration::from_millis(50);
 
-/// Smooth scrolling (GU-2): a pixel offset layered over the line-quantized
+/// Smooth scrolling (GU-2): a pixel offset layered over the row-quantized
 /// viewport, decaying to zero. The offset is where the *old* content sits
-/// relative to the new `top_line` — paint adds it to every line's y — so a
+/// relative to the new first row — paint adds it to every line's y — so a
 /// scroll starts with the screen unmoved and slides it to rest.
 pub(crate) struct ScrollAnim {
     offset_px: f32,
@@ -45,18 +46,27 @@ impl ScrollAnim {
     }
 
     /// Take over the lines of `view` that `snapshot`, about to be applied to
-    /// it, leaves out and an animation can still show in a window of `rows`:
-    /// the offset is at most one window either way. `carried` is by how many
-    /// lines an edit moved the window along with its text, and so the kept ones.
+    /// it, leaves out and an animation can still show in a window of `reach`
+    /// rows: the offset is at most one window either way. `carried` is by how
+    /// many lines an edit moved the window along with its text, and so the kept
+    /// ones. The snapshot covers `sent` rows, which are fewer than `reach` when
+    /// two windows of different heights show the view.
     ///
     /// An edit leaves kept lines as they were: they are on their way out, and
     /// old text is less of a disturbance than a blank row or a jump. Within the
     /// window it is the snapshot that says which lines there are.
-    pub fn keep(&mut self, view: &ViewState, snapshot: &ViewSnapshot, carried: i64, rows: u64) {
+    pub fn keep(
+        &mut self,
+        view: &ViewState,
+        snapshot: &ViewSnapshot,
+        carried: i64,
+        sent: u64,
+        reach: u64,
+    ) {
         let top = snapshot.place.top_line;
-        let bottom = top.saturating_add(rows);
-        let near = top.saturating_sub(rows)..=bottom.saturating_add(rows);
-        let slides_out = |line: u64| near.contains(&line) && !(top..bottom).contains(&line);
+        let covered = top..top.saturating_add(sent);
+        let near = top.saturating_sub(reach)..=top.saturating_add(reach.saturating_mul(2));
+        let slides_out = |line: u64| near.contains(&line) && !covered.contains(&line);
         let renumbered = |line: u64| {
             line.checked_add_signed(carried)
                 .filter(|&to| slides_out(to))
@@ -78,7 +88,7 @@ impl ScrollAnim {
         self.kept.clear();
     }
 
-    /// The viewport moved by `delta` lines (positive = toward the end of the
+    /// The viewport moved by `delta` rows (positive = toward the end of the
     /// buffer). Small moves add their pixel distance to the offset —
     /// retargeting is additive, so wheel ticks compose — clamped to one
     /// viewport height. A move past a full screen snaps instead: the swept
@@ -126,6 +136,29 @@ impl ScrollAnim {
     pub fn active(&self) -> bool {
         self.offset_px != 0.0
     }
+}
+
+/// How many rows `to` is below `from`, negative when it is above. Only as far as
+/// an animation reaches: more than `most` rows, or a line on the way that
+/// `row_count` has no answer for, is `most` and one.
+pub(crate) fn rows_between(
+    from: RowRef,
+    to: RowRef,
+    most: u64,
+    row_count: impl Fn(u64) -> Option<u32>,
+) -> i64 {
+    if to < from {
+        return -rows_between(to, from, most, row_count);
+    }
+    let most = i64::try_from(most).unwrap_or(i64::MAX - 1);
+    let mut rows = i64::from(to.row) - i64::from(from.row);
+    for line in from.line..to.line {
+        match row_count(line) {
+            Some(count) if rows <= most => rows += i64::from(count),
+            _ => return most + 1,
+        }
+    }
+    rows.clamp(0, most + 1)
 }
 
 /// The lines a frame paints for a view: those it holds, and beside them the
@@ -267,6 +300,55 @@ mod tests {
         anim.scrolled(0, LINE_H, ROWS);
         assert!(!anim.active());
         assert_eq!(anim.offset(), 0.0);
+    }
+
+    /// Two windows of one view can be of different heights: the snapshot covers
+    /// the lower one, and lines slide as far as the higher one shows.
+    #[test]
+    fn lines_are_kept_past_what_was_sent_and_as_far_as_the_window() {
+        let view = ViewState {
+            lines: (0..100).map(|line| (line, Vec::new())).collect(),
+            ..ViewState::default()
+        };
+        let snapshot = ViewSnapshot {
+            view: iota_protocol::ViewId(1),
+            version: 1,
+            place: iota_protocol::Place {
+                top_line: 46,
+                ..iota_protocol::Place::default()
+            },
+            lines: Vec::new(),
+            cursors: Vec::new(),
+        };
+        let mut anim = ScrollAnim::new();
+        anim.keep(&view, &snapshot, 0, 7, 19);
+        let kept: Vec<u64> = anim.kept.keys().copied().collect();
+        let expected: Vec<u64> = (27..46).chain(53..=84).collect();
+        assert_eq!(kept, expected);
+        // Moved by an edit, they have the numbers of where they are.
+        anim.keep(&ViewState::default(), &snapshot, 5, 7, 19);
+        let kept: Vec<u64> = anim.kept.keys().copied().collect();
+        let expected: Vec<u64> = (32..46).chain(58..=84).collect();
+        assert_eq!(kept, expected);
+    }
+
+    #[test]
+    fn a_wrapped_scroll_is_as_long_as_the_rows_it_passes() {
+        let at = |line, row| RowRef { line, row };
+        // Lines of one row, two and three, again and again, up to line 30.
+        let count = |line: u64| (line < 30).then_some(line as u32 % 3 + 1);
+        let between = |from, to| rows_between(from, to, 12, count);
+        assert_eq!(between(at(1, 0), at(1, 0)), 0);
+        assert_eq!(between(at(2, 0), at(2, 2)), 2);
+        assert_eq!(between(at(0, 0), at(3, 0)), 6);
+        assert_eq!(between(at(1, 1), at(5, 2)), 9);
+        assert_eq!(between(at(5, 2), at(1, 1)), -9);
+        // A whole window is as far as it goes, and an unknown line further.
+        assert_eq!(between(at(0, 0), at(6, 0)), 12);
+        assert_eq!(between(at(0, 0), at(6, 1)), 13);
+        assert_eq!(between(at(0, 0), at(u64::MAX, 0)), 13);
+        assert_eq!(between(at(29, 0), at(31, 0)), 13);
+        assert_eq!(between(at(31, 0), at(29, 0)), -13);
     }
 
     #[test]

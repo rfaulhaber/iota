@@ -19,7 +19,7 @@ pub const VIEW: ViewId = ViewId(1);
 pub const SIZE: (u32, u32) = (80, 12);
 
 /// What the window is called, a slash and a line break included. The gallery
-/// has no line numbers.
+/// has no line numbers, and in a window narrower than this one its lines wrap.
 const NAME: &str = "Display gallery: a/b\nc";
 
 const PLAIN: StyleId = StyleId(0);
@@ -164,7 +164,7 @@ pub fn messages() -> Vec<ServerNotification> {
             view: VIEW,
             path: None,
             name: Some(NAME.to_owned()),
-            hints: vec![ViewHint::NoLineNumbers],
+            hints: vec![ViewHint::NoLineNumbers, ViewHint::Wrap],
         }),
         ServerNotification::ViewSnapshot(ViewSnapshot {
             view: VIEW,
@@ -205,7 +205,7 @@ pub fn messages() -> Vec<ServerNotification> {
     ]
 }
 
-/// The same with line numbers beside the text, as in a file.
+/// The same with line numbers beside the text and no wrapping, as in a file.
 pub fn numbered_messages() -> Vec<ServerNotification> {
     let mut messages = messages();
     messages.push(ServerNotification::ViewInfo(ViewInfo {

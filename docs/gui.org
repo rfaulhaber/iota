@@ -350,6 +350,14 @@ text and not the window: its new =top_line= is not a scroll but renumbers the
 kept lines, and an animation on its way goes on. A kept line shows the text
 from before the edit until it is out of sight./
 
+*Lines that wrap* (=docs/display.org= DV-8 and DV-14, slice DS-6). A view with the =Wrap= hint and without =CellGrid= is shaped at the width of its text, and a line takes as many rows as cosmic-text breaks it into. Everything that turns a line into a y goes through one walk, =lines_in_sight=: it starts at the row =iota_client::layout::WindowLayout= holds for the window and gives each line a =LineBox=, the y of its first row and its number of rows. Text, fills, spans, carets, the IME rectangle and the accessibility tree are placed by that box; numbers and signs stand on its first row. A click and a panel's anchor go the other way, by =rows_at_rest=, the same rows without the animation's offset.
+
+- A scroll is as long as the rows it passes (=anim::rows_between=), so the interpolator does not know whether lines wrap. The lines it keeps are walked like the others, and a wrapped window slides without a blank row.
+- The wheel moves a wrapped window at once, over the lines it holds beyond its edges, and tells the server. An unwrapped window waits for the answer, which brings the lines.
+- The gutter's width decides where lines break, and which lines are in sight decides how wide the gutter is. The gutter therefore fits as many lines as the window has rows, counted from the first one and wherever they break, and =settle= goes to the caret with the gutter of the place it leads to.
+- A row breaks at a blank, which has no glyph on either row. A caret on it stands behind the word before it; behind a full row it is held inside the window, a bar on its right edge and a block over its last cell.
+- The composition is spliced into its line before the line is wrapped, and the window settles on the caret behind it.
+
 *Caret blink* (GU-11) is deadline-driven, not frame-driven: a
 blinking caret costs two repaints per second, not a frame stream. The
 phase epoch resets whenever the primary cursor /position/ changes in
@@ -657,7 +665,9 @@ on demand into the same =LineCache=, so the work is shared with the
 next paint, not duplicated. Bounds are settled-grid positions —
 animation offsets are presentation and never reach the AT — and
 node ids are pure functions of (window, line, chunk), so identity
-is stable across scrolls and full-tree pushes.
+is stable across scrolls and full-tree pushes. A line that wraps has a
+chunk for every row, with the row's own bounds, and only the rows in the
+window are in the tree.
 
 *Actions: read-only v1 (GU-13).* The no-op handler is
 contract-sanctioned ("if the requested action is not supported, this
@@ -881,7 +891,9 @@ Corrections to the §4 sketch, discovered by building it:
   clears the shaped cache iff an update /redefines/ one.
 - *Lines never wrap* (=set_size= width =None=; paint bounds clip),
   which also makes resizes invalidation-free: only scale/font changes
-  clear the cache.
+  clear the cache. /Superseded 2026-12-31 for a view with the =Wrap= hint:
+  its lines are shaped at the width of its text, and the cache keeps them by
+  that width too. The others are shaped as before./
 - *The block caret paints under the glyphs, with the covered cluster
   repainted in the background color on top* — the terminal's
   reverse-video cursor, done with paint (§4 said "caret after text";

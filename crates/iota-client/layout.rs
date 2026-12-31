@@ -3,7 +3,7 @@
 //! client keeps the exact row and tells the server the line. One set of rules
 //! for every client; what a row looks like is the client's own affair.
 
-use iota_protocol::Place;
+use iota_protocol::{Place, ViewHint};
 
 use crate::ViewState;
 
@@ -36,6 +36,12 @@ impl Geometry<'_> {
     fn rows_of(&self, line: u64) -> Option<u32> {
         (self.row_count)(line).map(|rows| rows.max(1))
     }
+}
+
+/// Whether the lines of `view` are broken into rows where they are wider than
+/// the window. Not in a cell grid, whose cells have their places.
+pub fn wraps(view: &ViewState) -> bool {
+    view.hints.contains(&ViewHint::Wrap) && !view.hints.contains(&ViewHint::CellGrid)
 }
 
 /// The [`Geometry::row_count`] of an unwrapped `view` in a window of `rows`
@@ -103,7 +109,7 @@ impl WindowLayout {
     /// the text the render shows.
     pub fn on_render(&mut self, version: u64, place: &Place) {
         let answers = !self.acked;
-        self.acked = place.report == self.serial;
+        self.acked = self.answered_by(place);
         if !self.acked {
             return;
         }
@@ -132,6 +138,11 @@ impl WindowLayout {
         if let Some((line, _)) = &mut self.known {
             *line = place.top_line;
         }
+    }
+
+    /// Whether a render of `place` has seen every report.
+    pub fn answered_by(&self, place: &Place) -> bool {
+        place.report == self.serial
     }
 
     /// Fit the position to the lines as they are laid out, and show the caret
@@ -707,6 +718,19 @@ mod tests {
         layout.settle(&g);
         assert_eq!(layout.first(), at(1, 2));
         assert_eq!(layout.visible(&g), [at(1, 2), at(2, 0)]);
+    }
+
+    #[test]
+    fn a_cell_grid_does_not_wrap() {
+        let wrapped = |hints: &[ViewHint]| {
+            wraps(&ViewState {
+                hints: hints.to_vec(),
+                ..ViewState::default()
+            })
+        };
+        assert!(!wrapped(&[]));
+        assert!(wrapped(&[ViewHint::NoLineNumbers, ViewHint::Wrap]));
+        assert!(!wrapped(&[ViewHint::Wrap, ViewHint::CellGrid]));
     }
 
     #[test]

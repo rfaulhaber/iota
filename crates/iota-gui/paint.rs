@@ -4,10 +4,13 @@
 //! because they all read the same shaped line).
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
+use glyphon::cosmic_text::{LayoutGlyph, LayoutLine};
 use iota_client::ViewState;
 use iota_client::gutter::{fill_of, gutter_cells, sign_of};
+use iota_client::layout::{RowRef, wraps};
 use iota_client::panel::{PanelSpot, place_panel};
 use iota_protocol::{
     CursorShape, Layout, LineHint, Panel, PanelAnchor, PanelRow, Rgb, Style as ProtoStyle, StyleId,
@@ -20,9 +23,11 @@ use crate::gfx::{DEFAULT_FG, Quad, base_attrs, lin};
 use crate::metrics::CellMetrics;
 use crate::{PROMPT_BG, PROMPT_BORDER};
 
-/// Shaped-layout cache: one entry per (view, absolute buffer line), keyed by
-/// the span vector that produced it. Staleness is a key comparison at lookup time —
-/// measured adequate at GC-0 (warm-cache prep ~330 µs for a full screen,
+/// Shaped-layout cache: one entry per (view, wrap width, absolute buffer line),
+/// keyed by the span vector that produced it. The width is in whole px, `None`
+/// where lines are not broken, and tells two windows of one view apart that
+/// break its lines at different places. Staleness is a key comparison at lookup
+/// time — measured adequate at GC-0 (warm-cache prep ~330 µs for a full screen,
 /// comparisons included) and simpler to keep correct than delta-driven
 /// eviction: presence never has to be trusted. Callers `clear` on anything
 /// that changes shaping globally (font size, scale, style-table redefinition)
@@ -31,7 +36,7 @@ use crate::{PROMPT_BG, PROMPT_BORDER};
 /// Generic over the cached value so invalidation is unit-testable without a
 /// font system (`T = ()` in tests, a shaped `glyphon::Buffer` in production).
 pub(crate) struct LineCache<T> {
-    entries: HashMap<(ViewId, u64), Entry<T>>,
+    entries: HashMap<(ViewId, Option<u32>, u64), Entry<T>>,
 }
 
 struct Entry<T> {
@@ -50,15 +55,29 @@ impl<T> LineCache<T> {
     /// exactly `spans` — a changed span vector (text or style ids) is a miss.
     /// The view is part of the key (GC-4): two split windows over different
     /// buffers reuse line numbers freely.
-    pub fn get(&self, view: ViewId, line: u64, spans: &[StyledSpan]) -> Option<&T> {
+    pub fn get(
+        &self,
+        view: ViewId,
+        wrap: Option<u32>,
+        line: u64,
+        spans: &[StyledSpan],
+    ) -> Option<&T> {
         self.entries
-            .get(&(view, line))
+            .get(&(view, wrap, line))
             .filter(|entry| entry.key.as_slice() == spans)
             .map(|entry| &entry.value)
     }
 
-    pub fn insert(&mut self, view: ViewId, line: u64, key: Vec<StyledSpan>, value: T) {
-        self.entries.insert((view, line), Entry { key, value });
+    pub fn insert(
+        &mut self,
+        view: ViewId,
+        wrap: Option<u32>,
+        line: u64,
+        key: Vec<StyledSpan>,
+        value: T,
+    ) {
+        self.entries
+            .insert((view, wrap, line), Entry { key, value });
     }
 
     pub fn clear(&mut self) {
@@ -67,20 +86,21 @@ impl<T> LineCache<T> {
 
     /// Bound the cache to the painted viewports' neighborhoods once it
     /// outgrows a multiple of the visible row count: entries far from every
-    /// anchor — and entries for views no anchor names (their window closed) —
-    /// are dropped. Purely a memory bound — `ViewState` owns the data, so an
-    /// evicted line reshapes on its next visit (~37 µs, the GC-0 number).
-    /// `anchors` is each painted window's `(view, top_line)`.
-    pub fn evict_distant(&mut self, anchors: &[(ViewId, u64)], rows: u64) {
+    /// anchor — and entries for views no anchor names (their window closed), or
+    /// for a width it no longer has — are dropped. Purely a memory bound —
+    /// `ViewState` owns the data, so an evicted line reshapes on its next visit
+    /// (~37 µs, the GC-0 number). `anchors` is each painted window's view, wrap
+    /// width and first line.
+    pub fn evict_distant(&mut self, anchors: &[(ViewId, Option<u32>, u64)], rows: u64) {
         let cap = (rows.saturating_mul(8)).max(256) as usize * anchors.len().max(1);
         if self.entries.len() <= cap {
             return;
         }
-        self.entries.retain(|(view, line), _| {
-            anchors.iter().any(|(anchor_view, top)| {
+        self.entries.retain(|(view, wrap, line), _| {
+            anchors.iter().any(|(anchor_view, anchor_wrap, top)| {
                 let low = top.saturating_sub(rows.saturating_mul(3));
                 let high = top.saturating_add(rows.saturating_mul(4));
-                anchor_view == view && (low..high).contains(line)
+                (anchor_view, anchor_wrap) == (view, wrap) && (low..high).contains(line)
             })
         });
     }
@@ -114,22 +134,29 @@ fn one_row(text: &str) -> Cow<'_, str> {
 /// Shape one logical line: a single shaping run over the concatenated span
 /// texts (GU-7 — span boundaries color glyphs, never split the shaping
 /// input, so ligatures survive a highlighter's span cuts), colored per span
-/// at shape time. Width is unbounded (`set_size` width `None`): lines never
-/// wrap, the paint bounds clip instead — which also keeps resizes from
-/// invalidating shaped lines. Tabs shape to the next stop of `tab_width`
-/// (DP-15): the tab glyph's advance is the distance to its stop, so every
-/// reader of the layout — caret, click, accessibility — sees it.
+/// at shape time. Without a `wrap_width` the line is one row however long, and
+/// the paint bounds clip it, which also keeps resizes from invalidating it. With
+/// one it breaks where it would be wider: at a space, or inside a word that no
+/// row can hold (docs/display.org DV-8). Tabs shape to the next stop of
+/// `tab_width` (DP-15), counted from the start of the line on every row: the tab
+/// glyph's advance is the distance to its stop, so every reader of the layout —
+/// caret, click, accessibility — sees it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn shape_line(
     font_system: &mut glyphon::FontSystem,
     family: Option<&str>,
     font_size: f32,
     line_h: f32,
     tab_width: u16,
+    wrap_width: Option<f32>,
     spans: &[StyledSpan],
     style_of: impl Fn(StyleId) -> ProtoStyle,
 ) -> glyphon::Buffer {
     let mut buffer = glyphon::Buffer::new(font_system, glyphon::Metrics::new(font_size, line_h));
-    buffer.set_size(None, Some(line_h));
+    // A height would leave the rows below it unshaped.
+    let height = wrap_width.is_none().then_some(line_h);
+    buffer.set_size(wrap_width, height);
+    buffer.set_wrap(glyphon::Wrap::WordOrGlyph);
     buffer.set_tab_width(tab_width);
     let texts: Vec<Cow<'_, str>> = spans.iter().map(|span| one_row(&span.text)).collect();
     let rich: Vec<(&str, glyphon::Attrs)> = spans
@@ -258,7 +285,7 @@ impl SplicedLine {
     /// secondary caret sitting after the primary on the same line).
     pub fn map_byte(&self, byte: usize) -> usize {
         if byte >= self.preedit_start {
-            byte + self.preedit_len
+            byte.saturating_add(self.preedit_len)
         } else {
             byte
         }
@@ -362,93 +389,166 @@ fn char_column_of_byte(text: &str, byte: usize) -> u64 {
     text[..byte.min(text.len())].chars().count() as u64
 }
 
-/// The caret x position for `byte`: the left edge of the glyph cluster
-/// covering it, or the line's advance width past the last glyph. A column
-/// inside a multi-char cluster (a ligature) sits at the cluster's left edge —
-/// the cluster is one glyph; there is no interior position to point at.
-pub(crate) fn x_of_byte(buffer: &glyphon::Buffer, byte: usize) -> f32 {
-    let mut end_x = 0.0f32;
-    for run in buffer.layout_runs() {
-        for glyph in run.glyphs.iter() {
-            if byte >= glyph.start && byte < glyph.end {
-                return glyph.x;
-            }
-            end_x = end_x.max(glyph.x + glyph.w);
-        }
+/// The rows a line was shaped into. A blank that a row breaks at has no glyph
+/// on either one.
+fn rows(buffer: &glyphon::Buffer) -> &[LayoutLine] {
+    let line = buffer.lines.first();
+    line.and_then(|line| line.layout_opt())
+        .map_or(&[], Vec::as_slice)
+}
+
+/// The first byte of a row, whatever the direction of its text.
+fn row_start(row: &LayoutLine) -> usize {
+    row.glyphs.iter().map(|g| g.start).min().unwrap_or(0)
+}
+
+/// Where a row's text ends.
+fn row_end_x(row: &LayoutLine) -> f32 {
+    row.glyphs.iter().map(|g| g.x + g.w).fold(0.0, f32::max)
+}
+
+/// The row `byte` is on. The first byte after a break is on the new row, and a
+/// blank the line broke at on the one it follows; past the end of the line it is
+/// the last row.
+pub(crate) fn row_of_byte(buffer: &glyphon::Buffer, byte: usize) -> usize {
+    match rows(buffer) {
+        [] | [_] => 0,
+        rows => rows
+            .partition_point(|row| row_start(row) <= byte)
+            .saturating_sub(1),
     }
-    end_x
+}
+
+/// The glyph cluster covering `byte`.
+fn glyph_at_byte(buffer: &glyphon::Buffer, byte: usize) -> Option<&LayoutGlyph> {
+    let row = rows(buffer).get(row_of_byte(buffer, byte))?;
+    row.glyphs.iter().find(|g| (g.start..g.end).contains(&byte))
+}
+
+/// The caret position for `byte`: its row and the left edge of the glyph
+/// cluster covering it, or the row's advance width past the last glyph. A
+/// column inside a multi-char cluster (a ligature) sits at the cluster's left
+/// edge — the cluster is one glyph; there is no interior position to point at.
+pub(crate) fn x_of_byte(buffer: &glyphon::Buffer, byte: usize) -> (usize, f32) {
+    let row = row_of_byte(buffer, byte);
+    let end_x = || rows(buffer).get(row).map_or(0.0, row_end_x);
+    let x = glyph_at_byte(buffer, byte).map_or_else(end_x, |glyph| glyph.x);
+    (row, x)
+}
+
+/// The advance width of a line shaped into one row.
+pub(crate) fn line_width(buffer: &glyphon::Buffer) -> f32 {
+    x_of_byte(buffer, usize::MAX).1
 }
 
 /// The advance width of the glyph cluster covering `byte` — the block caret's
 /// width, so the block spans the whole glyph on a double-width char. `None`
-/// past the end of the line.
+/// past the end of the line and on a blank it broke at.
 pub(crate) fn advance_at_byte(buffer: &glyphon::Buffer, byte: usize) -> Option<f32> {
-    for run in buffer.layout_runs() {
-        for glyph in run.glyphs.iter() {
-            if byte >= glyph.start && byte < glyph.end {
-                return Some(glyph.w);
-            }
-        }
-    }
-    None
+    glyph_at_byte(buffer, byte).map(|glyph| glyph.w)
 }
 
-/// The byte range of the glyph cluster covering `byte`, or `None` past the
-/// end of the line — the text a block caret covers, for repainting it in the
-/// background color over the caret (a terminal's reverse-video cursor, done
-/// with paint).
-pub(crate) fn cluster_at_byte(buffer: &glyphon::Buffer, byte: usize) -> Option<(usize, usize)> {
-    for run in buffer.layout_runs() {
-        for glyph in run.glyphs.iter() {
-            if byte >= glyph.start && byte < glyph.end {
-                return Some((glyph.start, glyph.end));
-            }
-        }
-    }
-    None
+/// The byte range and the x of the glyph cluster a block caret for `byte` covers
+/// when it is painted at `x`: the text to repaint in the background color over
+/// the caret (a terminal's reverse-video cursor, done with paint). That is the
+/// one at `byte`, or the last of the row for a caret held inside the window
+/// ([`caret_extent`]). `None` where there is no glyph.
+pub(crate) fn cluster_under_caret(
+    buffer: &glyphon::Buffer,
+    byte: usize,
+    x: f32,
+) -> Option<(usize, usize, f32)> {
+    let (row, own_x) = x_of_byte(buffer, byte);
+    let glyph = if own_x - x < 0.5 {
+        glyph_at_byte(buffer, byte)?
+    } else {
+        glyph_at_x(rows(buffer).get(row)?, x + 0.5)?
+    };
+    Some((glyph.start, glyph.end, glyph.x))
 }
 
-/// The inverse: the char column whose glyph's pixel span contains `x` — the
-/// TUI's containment convention (G4-2/G4-6: clicking either half of a wide
+/// The glyph cluster of `row` whose pixel span contains `x`.
+fn glyph_at_x(row: &LayoutLine, x: f32) -> Option<&LayoutGlyph> {
+    row.glyphs.iter().find(|g| x >= g.x && x < g.x + g.w)
+}
+
+/// The inverse: the char column whose glyph's pixel span on `row` contains `x` —
+/// the TUI's containment convention (G4-2/G4-6: clicking either half of a wide
 /// glyph targets that char), resolved through the shaped layout instead of
-/// cell division. Past the last glyph, the end-of-line column.
-pub(crate) fn char_column_at_x(buffer: &glyphon::Buffer, text: &str, x: f32) -> u64 {
-    for run in buffer.layout_runs() {
-        for glyph in run.glyphs.iter() {
-            if x >= glyph.x && x < glyph.x + glyph.w {
-                return char_column_of_byte(text, glyph.start);
-            }
-        }
+/// cell division. Past the last glyph, the end-of-line column, or on a row that
+/// goes on below the last column that is still on it.
+pub(crate) fn char_column_at_x(buffer: &glyphon::Buffer, text: &str, row: usize, x: f32) -> u64 {
+    let rows = rows(buffer);
+    if let Some(glyph) = rows.get(row).and_then(|row| glyph_at_x(row, x)) {
+        return char_column_of_byte(text, glyph.start);
     }
-    text.chars().count() as u64
+    match rows.get(row + 1) {
+        Some(next) => char_column_of_byte(text, row_start(next)).saturating_sub(1),
+        None => text.chars().count() as u64,
+    }
 }
 
-/// The pixel extent `[x0, x1)` of the span starting at byte `start` with byte
-/// length `len` — for background and decoration quads over exactly the glyphs
-/// the span colored.
-pub(crate) fn span_extent(buffer: &glyphon::Buffer, start: usize, len: usize) -> (f32, f32) {
-    (x_of_byte(buffer, start), x_of_byte(buffer, start + len))
+/// The pixel extent `[x0, x1)` on `row` of the span starting at byte `start`
+/// with byte length `len` — for background and decoration quads over exactly
+/// the glyphs the span colored. A span that goes on above or below reaches to
+/// that end of the row's text.
+pub(crate) fn span_extent(
+    buffer: &glyphon::Buffer,
+    row: usize,
+    start: usize,
+    len: usize,
+) -> (f32, f32) {
+    let edge = |byte| {
+        let (at, x) = x_of_byte(buffer, byte);
+        match at.cmp(&row) {
+            Ordering::Less => 0.0,
+            Ordering::Equal => x,
+            Ordering::Greater => rows(buffer).get(row).map_or(0.0, row_end_x),
+        }
+    };
+    (edge(start), edge(start + len))
 }
 
-/// Per-character (x, advance) for the accessibility tree (GC-5): one walk
+/// The pieces of a span, each a row and the span's extent there. A row on which
+/// it colors no glyph has none.
+pub(crate) fn span_extents(
+    buffer: &glyphon::Buffer,
+    start: usize,
+    len: usize,
+) -> Vec<(usize, f32, f32)> {
+    (row_of_byte(buffer, start)..=row_of_byte(buffer, start + len))
+        .map(|row| {
+            let (x0, x1) = span_extent(buffer, row, start, len);
+            (row, x0, x1)
+        })
+        .filter(|(_, x0, x1)| x1 > x0)
+        .collect()
+}
+
+/// Per-character (row, x, advance) for the accessibility tree (GC-5): one walk
 /// over the shaped layout, distributing each glyph cluster's extent evenly
 /// across the characters it covers — a ligature's chars split it, a wide
-/// glyph's one char takes it all. Positions are line-origin-relative,
+/// glyph's one char takes it all. A blank the line broke at has no width, at the
+/// end of the row it follows. Positions are line-origin-relative,
 /// `x_of_byte`'s frame. Complex clusters shaped as several glyphs over one
 /// byte range keep the last glyph's share (approximate, accepted); RTL runs
 /// break the LTR monotonicity the AT assumes (value and caret stay correct,
 /// geometry is approximate — recorded in the GC-5 shape).
-pub(crate) fn char_geometry(buffer: &glyphon::Buffer, text: &str) -> Vec<(f32, f32)> {
+pub(crate) fn char_geometry(buffer: &glyphon::Buffer, text: &str) -> Vec<(usize, f32, f32)> {
     let bytes: Vec<usize> = text.char_indices().map(|(byte, _)| byte).collect();
-    let mut out = vec![(0.0f32, 0.0f32); bytes.len()];
-    for run in buffer.layout_runs() {
-        for glyph in run.glyphs.iter() {
+    let mut out = vec![(0, 0.0f32, 0.0f32); bytes.len()];
+    let rows = rows(buffer);
+    for (r, row) in rows.iter().enumerate() {
+        let char_at = |row| bytes.partition_point(|&byte| byte < row_start(row));
+        let end = rows.get(r + 1).map_or(bytes.len(), char_at);
+        out[char_at(row)..end].fill((r, row_end_x(row), 0.0));
+        for glyph in &row.glyphs {
             let lo = bytes.partition_point(|&byte| byte < glyph.start);
             let hi = bytes.partition_point(|&byte| byte < glyph.end);
             if hi > lo {
                 let each = glyph.w / (hi - lo) as f32;
                 for (k, slot) in out[lo..hi].iter_mut().enumerate() {
-                    *slot = (glyph.x + each * k as f32, each);
+                    *slot = (r, glyph.x + each * k as f32, each);
                 }
             }
         }
@@ -534,8 +634,8 @@ pub(crate) struct WinRect {
     /// The layout window's id; `None` for the pre-layout fallback window.
     pub id: Option<u64>,
     pub view: ViewId,
-    /// The first line of the text.
-    pub top_line: u64,
+    /// The first row of the text.
+    pub first: RowRef,
     pub x: f32,
     pub y: f32,
     pub w: f32,
@@ -546,6 +646,8 @@ pub(crate) struct WinRect {
     /// Width of the gutter at the window's left edge, whose last cell is the
     /// signs'.
     pub gutter_w: f32,
+    /// The px the window's text wraps at, `None` where it does not wrap.
+    pub wrap: Option<u32>,
     /// Where the window's backgrounds end. That is `x + w`, a whole number of
     /// cells, except in the rightmost windows: they go on to the edge of the
     /// surface, which may be part of a cell further.
@@ -554,17 +656,22 @@ pub(crate) struct WinRect {
 }
 
 impl WinRect {
-    /// This window over `view` from its line `top_line` on, with the gutter that
-    /// needs, in the TUI's cells.
-    fn showing(self, view: Option<(&ViewState, u64)>, m: CellMetrics) -> Self {
-        let Some((view, top_line)) = view else {
+    /// This window over `view` from its row `first` on, with the gutter that
+    /// needs, in the TUI's cells. In a view that wraps the gutter fits as many
+    /// lines as the window has rows, so its width depends on the first line and
+    /// not on where the lines break, which depends on it in turn.
+    pub fn showing(self, view: Option<(&ViewState, RowRef)>, m: CellMetrics) -> Self {
+        let Some((view, first)) = view else {
             return self;
         };
         let (columns, rows) = text_cells(&self, m);
-        let cells = gutter_cells(view, top_line, rows, columns);
+        let cells = gutter_cells(view, first.line, rows, columns);
+        // The advances of a row's glyphs add up to its cells only roughly.
+        let text_w = f32::from(columns - cells) * m.cell_w;
         WinRect {
-            top_line,
+            first,
             gutter_w: f32::from(cells) * m.cell_w,
+            wrap: wraps(view).then(|| text_w as u32 + 1),
             ..self
         }
     }
@@ -607,21 +714,21 @@ impl WinRect {
         clip_quad_rect(quad, self.x, self.y, self.text_x(), bottom)
     }
 
-    /// The glyph clip for a row at `y` between `left` and `right`. Its left
-    /// edge rounds as a quad's does, so glyphs scrolled past it stop where the
+    /// The glyph clip for `h` px of rows at `y` between `left` and `right`. Its
+    /// left edge rounds as a quad's does, so glyphs scrolled past it stop where the
     /// backgrounds under them do.
-    pub fn row_bounds(&self, left: f32, right: f32, y: f32, line_h: f32) -> glyphon::TextBounds {
+    pub fn row_bounds(&self, left: f32, right: f32, y: f32, h: f32) -> glyphon::TextBounds {
         glyphon::TextBounds {
             left: left.round() as i32,
             top: y.max(self.y) as i32,
             right: right as i32,
-            bottom: (y + line_h).min(self.y + self.text_h) as i32,
+            bottom: (y + h).min(self.y + self.text_h) as i32,
         }
     }
 
     /// [`row_bounds`](Self::row_bounds) of the text.
-    pub fn text_bounds(&self, y: f32, line_h: f32) -> glyphon::TextBounds {
-        self.row_bounds(self.text_x(), self.x + self.w, y, line_h)
+    pub fn text_bounds(&self, y: f32, h: f32) -> glyphon::TextBounds {
+        self.row_bounds(self.text_x(), self.x + self.w, y, h)
     }
 }
 
@@ -635,28 +742,29 @@ impl WinRect {
 /// exist only in a real split (`windows.len() >= 2`): a never-split
 /// connection's viewport is stamped at full drawable height, so a solo
 /// status row would cover the last text line the server renders. `view_of` is
-/// asked for each window's view and its first line, whose numbers size the
-/// gutter.
+/// asked for each window's view and its first row; the numbers from there on
+/// size the gutter.
 pub(crate) fn layout_win_rects<'a>(
     layout: Option<&Layout>,
     fallback: Option<ViewId>,
     m: CellMetrics,
     width: f32,
     layout_h: f32,
-    view_of: impl Fn(ViewId) -> Option<(&'a ViewState, u64)>,
+    view_of: impl Fn(ViewId) -> Option<(&'a ViewState, RowRef)>,
 ) -> Vec<WinRect> {
     let Some(layout) = layout.filter(|layout| !layout.windows.is_empty()) else {
         return fallback.map_or_else(Vec::new, |view| {
             let win = WinRect {
                 id: None,
                 view,
-                top_line: 0,
+                first: RowRef::default(),
                 x: 0.0,
                 y: 0.0,
                 w: width,
                 h: layout_h,
                 text_h: layout_h,
                 gutter_w: 0.0,
+                wrap: None,
                 edge: width,
                 focused: true,
             };
@@ -681,13 +789,14 @@ pub(crate) fn layout_win_rects<'a>(
             let win = WinRect {
                 id: Some(window.id.0),
                 view: window.view,
-                top_line: 0,
+                first: RowRef::default(),
                 x,
                 y,
                 w,
                 h,
                 text_h,
                 gutter_w: 0.0,
+                wrap: None,
                 edge: if rightmost == Some(right(window)) {
                     width
                 } else {
@@ -704,7 +813,32 @@ pub(crate) fn layout_win_rects<'a>(
 /// show it, because they have one position. `None` when none does.
 pub(crate) fn rows_of(wins: &[WinRect], view: ViewId, m: CellMetrics) -> Option<u32> {
     let shown = wins.iter().filter(|win| win.view == view);
-    shown.map(|win| u32::from(text_cells(win, m).1)).min()
+    shown.map(|win| text_rows(win, m)).min()
+}
+
+/// The rows of text in `win`.
+pub(crate) fn text_rows(win: &WinRect, m: CellMetrics) -> u32 {
+    u32::from(text_cells(win, m).1)
+}
+
+/// A line of the text where a window paints it. All of its rows count, those
+/// outside the window too.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LineBox {
+    pub line: u64,
+    /// The y of its first row.
+    pub y: f32,
+    pub rows: u32,
+}
+
+impl LineBox {
+    pub fn row_y(&self, row: usize, line_h: f32) -> f32 {
+        self.y + row as f32 * line_h
+    }
+
+    pub fn height(&self, line_h: f32) -> f32 {
+        self.row_y(self.rows as usize, line_h) - self.y
+    }
 }
 
 /// The window whose rect contains pixel `(px, py)`, or `None` outside every
@@ -739,24 +873,22 @@ pub(crate) struct PaintedPanel {
 }
 
 impl PaintedPanel {
-    /// Lay `panel` out in `win`: `anchor_x` maps the anchor's line and column
-    /// to px from the text's left edge, `shape` shapes one row. `None` when the
+    /// Lay `panel` out in `win`: `anchor_at` maps the anchor's line and column
+    /// to the window's row and px from the text's left edge, `shape` shapes one
+    /// row. `None` when the
     /// anchor is off screen or there is no room for a row.
     pub fn lay_out(
         panel: &Panel,
         win: &WinRect,
         m: CellMetrics,
-        anchor_x: impl FnOnce(u64, u64) -> f32,
+        anchor_at: impl FnOnce(u64, u64) -> Option<(usize, f32)>,
         shape: impl FnMut(&[StyledSpan]) -> glyphon::Buffer,
     ) -> Option<Self> {
-        let spot = panel_spot(panel.anchor, win, m, anchor_x)?;
+        let spot = panel_spot(panel.anchor, win, m, anchor_at)?;
         let mut rows = panel.rows.clone();
         let spans = rows.iter().map(|row| row.spans.as_slice());
         let mut buffers: Vec<glyphon::Buffer> = spans.map(shape).collect();
-        let width = buffers
-            .iter()
-            .map(|buffer| x_of_byte(buffer, usize::MAX))
-            .fold(0.0, f32::max);
+        let width = buffers.iter().map(line_width).fold(0.0, f32::max);
         let mut rect = panel_rect(win, m, spot, width, rows.len())?;
         if spot == PanelSpot::Echo {
             // In line with the status text below it, which is not on a cell.
@@ -797,7 +929,7 @@ impl PaintedPanel {
             .collect();
         // The padding before the text belongs to its first character.
         let x = (px - self.text_x).max(0.0);
-        Some((row, char_column_at_x(self.buffers.get(row)?, &text, x)))
+        Some((row, char_column_at_x(self.buffers.get(row)?, &text, 0, x)))
     }
 
     /// The px extent of every span, row by row, from the box's left edge.
@@ -813,7 +945,7 @@ impl PaintedPanel {
                     .map(|span| {
                         let start = byte;
                         byte += span.text.len();
-                        let (x0, x1) = span_extent(buffer, start, span.text.len());
+                        let (x0, x1) = span_extent(buffer, 0, start, span.text.len());
                         (x0 + inset, x1 + inset)
                     })
                     .collect()
@@ -831,8 +963,14 @@ pub(crate) fn panel_at(panels: &[PaintedPanel], px: f32, py: f32) -> Option<&Pai
 }
 
 /// Whether `panel` has a place in `win`, for a reader that needs no geometry.
-pub(crate) fn panel_shows(panel: &Panel, win: &WinRect, m: CellMetrics) -> bool {
-    panel_spot(panel.anchor, win, m, |_, _| 0.0)
+/// `anchor_at` is that of [`PaintedPanel::lay_out`].
+pub(crate) fn panel_shows(
+    panel: &Panel,
+    win: &WinRect,
+    m: CellMetrics,
+    anchor_at: impl FnOnce(u64, u64) -> Option<(usize, f32)>,
+) -> bool {
+    panel_spot(panel.anchor, win, m, anchor_at)
         .and_then(|spot| panel_rect(win, m, spot, 0.0, panel.rows.len()))
         .is_some()
 }
@@ -845,28 +983,25 @@ fn text_cells(win: &WinRect, m: CellMetrics) -> (u16, u16) {
     (cells(win.w, m.cell_w), cells(win.text_h, m.line_h))
 }
 
-/// The cell of `win` a panel is placed next to, or `None` when its anchor
-/// line is not on screen. An anchor scrolled out sideways holds to the text's
+/// The cell of `win` a panel is placed next to, or `None` when its anchor is on
+/// no row of the window. An anchor scrolled out sideways holds to the text's
 /// edge.
 fn panel_spot(
     anchor: PanelAnchor,
     win: &WinRect,
     m: CellMetrics,
-    anchor_x: impl FnOnce(u64, u64) -> f32,
+    anchor_at: impl FnOnce(u64, u64) -> Option<(usize, f32)>,
 ) -> Option<PanelSpot> {
     let PanelAnchor::Text { line, col } = anchor else {
         return Some(PanelSpot::Echo);
     };
-    let (columns, rows) = text_cells(win, m);
-    let row = u16::try_from(line.checked_sub(win.top_line)?).ok()?;
-    if row >= rows {
-        return None;
-    }
+    let (columns, _) = text_cells(win, m);
+    let (row, x) = anchor_at(line, col)?;
     let gutter = (win.gutter_w / m.cell_w).round() as u16;
-    let col = (anchor_x(line, col) / m.cell_w).round() as u16;
+    let col = (x / m.cell_w).round() as u16;
     Some(PanelSpot::Cell {
         col: gutter.saturating_add(col).min(columns.saturating_sub(1)),
-        row,
+        row: u16::try_from(row).ok()?,
     })
 }
 
@@ -962,6 +1097,11 @@ fn rule_thickness(line_h: f32) -> f32 {
     (line_h * 0.08).clamp(1.0, 3.0)
 }
 
+/// How thick a bar or underline caret is.
+fn bar_thickness(line_h: f32) -> f32 {
+    rule_thickness(line_h).max(2.0)
+}
+
 /// An opaque quad from an sRGB color (linearized — see `gfx::BG`).
 pub(crate) fn solid(x: f32, y: f32, w: f32, h: f32, color: Rgb) -> Quad {
     Quad {
@@ -972,20 +1112,21 @@ pub(crate) fn solid(x: f32, y: f32, w: f32, h: f32, color: Rgb) -> Quad {
 }
 
 /// The quads under a window's text to start from: a line's fill in one
-/// rectangle from the gutter to the window's right edge (docs/display.org
-/// DV-5), for each of `rows`, a y and its line's hints, cut to the window.
-/// What spans paint is added after, so it lies on the fill.
+/// rectangle over all its rows, from the gutter to the window's right edge
+/// (docs/display.org DV-5), for each of `lines` and its hints, cut to the
+/// window. What spans paint is added after, so it lies on the fill.
 pub(crate) fn fill_quads<'a>(
     win: &WinRect,
-    rows: impl IntoIterator<Item = (f32, &'a [LineHint])>,
+    lines: impl IntoIterator<Item = (LineBox, &'a [LineHint])>,
     style_of: impl Fn(StyleId) -> ProtoStyle,
     line_h: f32,
 ) -> Vec<Quad> {
-    rows.into_iter()
-        .filter_map(|(y, hints)| {
+    lines
+        .into_iter()
+        .filter_map(|(at, hints)| {
             let bg = style_of(fill_of(hints)?).bg?;
             let x = win.text_x();
-            win.clip_to_fill(solid(x, y, win.edge - x, line_h, bg))
+            win.clip_to_fill(solid(x, at.y, win.edge - x, at.height(line_h), bg))
         })
         .collect()
 }
@@ -1028,20 +1169,33 @@ pub(crate) fn sign_quads(
     decoration_quads(style, x, win.text_x(), y, m.line_h, over);
 }
 
-/// The px x and advance of a caret in `win`, its text scrolled `left` px: at a
-/// byte of its shaped line, or by `column` alone when the line is not at hand.
+/// Where a caret of `shape` stands in `win`, its text scrolled `left` px: the
+/// row of its line, and its px x and advance there. At a byte of its shaped line,
+/// or by `column` alone when the line is not at hand. Where lines wrap, a caret
+/// on or after a blank that hangs past the edge is held inside the window.
 pub(crate) fn caret_extent(
     win: &WinRect,
     left: f32,
+    shape: CursorShape,
     line: Option<(&glyphon::Buffer, usize)>,
     column: u64,
-    cell_w: f32,
-) -> (f32, f32) {
-    let (x, advance) = match line {
+    m: CellMetrics,
+) -> (usize, f32, f32) {
+    let ((row, x), advance) = match line {
         Some((buffer, byte)) => (x_of_byte(buffer, byte), advance_at_byte(buffer, byte)),
-        None => (column as f32 * cell_w, None),
+        None => ((0, column as f32 * m.cell_w), None),
     };
-    (win.origin_x(left) + x, advance.unwrap_or(cell_w))
+    let (x, advance) = (win.origin_x(left) + x, advance.unwrap_or(m.cell_w));
+    if win.wrap.is_none() {
+        return (row, x, advance);
+    }
+    let least = match shape {
+        CursorShape::Bar => bar_thickness(m.line_h),
+        CursorShape::Block | CursorShape::Underline => m.cell_w,
+    };
+    let right = win.text_x() + win.text_w();
+    let x = x.min(right - least);
+    (row, x, advance.min(right - x))
 }
 
 /// The rect an input method keeps clear for a caret at `x`, `y`, in the window
@@ -1100,7 +1254,7 @@ pub(crate) fn caret_quad(
     alpha: f32,
 ) -> Quad {
     let fg = [lin(0xD8), lin(0xDE), lin(0xE9), alpha];
-    let th = rule_thickness(line_h).max(2.0);
+    let th = bar_thickness(line_h);
     match shape {
         CursorShape::Block => Quad {
             pos: [x, y],
@@ -1125,7 +1279,7 @@ pub(crate) fn caret_quad(
 mod tests {
     use super::*;
     use iota_client::gallery;
-    use iota_protocol::ServerNotification;
+    use iota_protocol::{ServerNotification, ViewHint};
 
     fn span(text: &str, style: u32) -> StyledSpan {
         StyledSpan {
@@ -1152,9 +1306,16 @@ mod tests {
         if fonts.db().is_empty() {
             return; // no fonts to shape with on this host
         }
-        let shaped = shape_line(&mut fonts, None, 14.0, 18.0, 8, &[span(text, 0)], |_| {
-            ProtoStyle::default()
-        });
+        let shaped = shape_line(
+            &mut fonts,
+            None,
+            14.0,
+            18.0,
+            8,
+            None,
+            &[span(text, 0)],
+            |_| ProtoStyle::default(),
+        );
         assert_eq!(shaped.lines.len(), 1);
         assert_eq!(shaped.lines[0].text().len(), text.len());
     }
@@ -1167,18 +1328,25 @@ mod tests {
         if fonts.db().is_empty() {
             return; // no fonts to shape with on this host
         }
-        let shaped = shape_line(&mut fonts, None, 14.0, 18.0, 8, &[span(text, 0)], |_| {
-            ProtoStyle::default()
-        });
+        let shaped = shape_line(
+            &mut fonts,
+            None,
+            14.0,
+            18.0,
+            8,
+            None,
+            &[span(text, 0)],
+            |_| ProtoStyle::default(),
+        );
         assert_eq!(shaped.lines.len(), 1);
         assert_eq!(shaped.layout_runs().count(), 1);
-        assert_eq!(char_column_at_x(&shaped, text, f32::MAX), 12);
+        assert_eq!(char_column_at_x(&shaped, text, 0, f32::MAX), 12);
 
         // A status, a label and a prompt's question are one row too.
         let color = glyphon::Color::rgb(0, 0, 0);
         let shaped = shape_plain(&mut fonts, None, 14.0, 18.0, 8, text, color);
         assert_eq!(shaped.lines.len(), 1);
-        assert_eq!(char_column_at_x(&shaped, text, f32::MAX), 12);
+        assert_eq!(char_column_at_x(&shaped, text, 0, f32::MAX), 12);
     }
 
     // ── LineCache invalidation (§6: the wrong-line-invalidation bug class) ──
@@ -1189,75 +1357,96 @@ mod tests {
     #[test]
     fn cache_hits_only_on_an_identical_span_vector() {
         let mut cache: LineCache<u32> = LineCache::new();
-        cache.insert(V1, 5, vec![span("hello", 0)], 42);
-        assert_eq!(cache.get(V1, 5, &[span("hello", 0)]), Some(&42));
+        cache.insert(V1, None, 5, vec![span("hello", 0)], 42);
+        assert_eq!(cache.get(V1, None, 5, &[span("hello", 0)]), Some(&42));
         // Same text, different style id: a highlight change must reshape.
-        assert_eq!(cache.get(V1, 5, &[span("hello", 1)]), None);
+        assert_eq!(cache.get(V1, None, 5, &[span("hello", 1)]), None);
         // Different text on the same line.
-        assert_eq!(cache.get(V1, 5, &[span("hellp", 0)]), None);
+        assert_eq!(cache.get(V1, None, 5, &[span("hellp", 0)]), None);
         // Same content on a different line.
-        assert_eq!(cache.get(V1, 6, &[span("hello", 0)]), None);
+        assert_eq!(cache.get(V1, None, 6, &[span("hello", 0)]), None);
         // Same line number in a different view (GC-4: split windows over
         // different buffers reuse line numbers).
-        assert_eq!(cache.get(V2, 5, &[span("hello", 0)]), None);
+        assert_eq!(cache.get(V2, None, 5, &[span("hello", 0)]), None);
     }
 
     #[test]
     fn cache_keys_views_independently() {
         let mut cache: LineCache<u32> = LineCache::new();
-        cache.insert(V1, 0, vec![span("one", 0)], 1);
-        cache.insert(V2, 0, vec![span("two", 0)], 2);
-        assert_eq!(cache.get(V1, 0, &[span("one", 0)]), Some(&1));
-        assert_eq!(cache.get(V2, 0, &[span("two", 0)]), Some(&2));
+        cache.insert(V1, None, 0, vec![span("one", 0)], 1);
+        cache.insert(V2, None, 0, vec![span("two", 0)], 2);
+        assert_eq!(cache.get(V1, None, 0, &[span("one", 0)]), Some(&1));
+        assert_eq!(cache.get(V2, None, 0, &[span("two", 0)]), Some(&2));
+    }
+
+    /// Two windows of one view can be of different widths.
+    #[test]
+    fn cache_keeps_a_wrapped_line_for_each_width() {
+        let mut cache: LineCache<u32> = LineCache::new();
+        let line = [span("x", 0)];
+        for wrap in [None, Some(300), Some(400)] {
+            cache.insert(V1, wrap, 0, line.to_vec(), wrap.unwrap_or(0));
+        }
+        assert_eq!(cache.get(V1, None, 0, &line), Some(&0));
+        assert_eq!(cache.get(V1, Some(300), 0, &line), Some(&300));
+        assert_eq!(cache.get(V1, Some(400), 0, &line), Some(&400));
+        assert_eq!(cache.get(V1, Some(401), 0, &line), None);
+        // Those of a width the window no longer has go first.
+        for line in 1..600 {
+            cache.insert(V1, Some(300), line, Vec::new(), 0);
+        }
+        cache.evict_distant(&[(V1, Some(400), 0)], 12);
+        assert_eq!(cache.get(V1, Some(300), 0, &line), None);
+        assert_eq!(cache.get(V1, Some(400), 0, &line), Some(&400));
     }
 
     #[test]
     fn cache_survives_scroll_and_clear_empties_it() {
         let mut cache: LineCache<u32> = LineCache::new();
-        cache.insert(V1, 100, vec![span("x", 0)], 1);
+        cache.insert(V1, None, 100, vec![span("x", 0)], 1);
         // A scroll changes which lines are *read*, never entry validity.
-        assert_eq!(cache.get(V1, 100, &[span("x", 0)]), Some(&1));
+        assert_eq!(cache.get(V1, None, 100, &[span("x", 0)]), Some(&1));
         cache.clear();
-        assert_eq!(cache.get(V1, 100, &[span("x", 0)]), None);
+        assert_eq!(cache.get(V1, None, 100, &[span("x", 0)]), None);
     }
 
     #[test]
     fn eviction_keeps_the_viewport_neighborhood() {
         let mut cache: LineCache<u32> = LineCache::new();
         for line in 0..2000 {
-            cache.insert(V1, line, vec![span("x", 0)], 0);
+            cache.insert(V1, None, line, vec![span("x", 0)], 0);
         }
         // 40 visible rows: the cap ((rows*8).max(256)) is exceeded, so only
         // the neighborhood [top - 3*rows, top + 4*rows) survives.
-        cache.evict_distant(&[(V1, 1000)], 40);
-        assert_eq!(cache.get(V1, 1000, &[span("x", 0)]), Some(&0));
-        assert_eq!(cache.get(V1, 880, &[span("x", 0)]), Some(&0));
-        assert_eq!(cache.get(V1, 500, &[span("x", 0)]), None);
-        assert_eq!(cache.get(V1, 1500, &[span("x", 0)]), None);
+        cache.evict_distant(&[(V1, None, 1000)], 40);
+        assert_eq!(cache.get(V1, None, 1000, &[span("x", 0)]), Some(&0));
+        assert_eq!(cache.get(V1, None, 880, &[span("x", 0)]), Some(&0));
+        assert_eq!(cache.get(V1, None, 500, &[span("x", 0)]), None);
+        assert_eq!(cache.get(V1, None, 1500, &[span("x", 0)]), None);
     }
 
     #[test]
     fn eviction_drops_views_no_anchor_names() {
         let mut cache: LineCache<u32> = LineCache::new();
         for line in 0..600 {
-            cache.insert(V1, line, vec![span("x", 0)], 0);
-            cache.insert(V2, line, vec![span("x", 0)], 0);
+            cache.insert(V1, None, line, vec![span("x", 0)], 0);
+            cache.insert(V2, None, line, vec![span("x", 0)], 0);
         }
         // Only V1 is still on screen: V2's entries (its window closed) age
         // out entirely once the cap trips.
-        cache.evict_distant(&[(V1, 0)], 40);
-        assert_eq!(cache.get(V1, 0, &[span("x", 0)]), Some(&0));
-        assert_eq!(cache.get(V2, 0, &[span("x", 0)]), None);
+        cache.evict_distant(&[(V1, None, 0)], 40);
+        assert_eq!(cache.get(V1, None, 0, &[span("x", 0)]), Some(&0));
+        assert_eq!(cache.get(V2, None, 0, &[span("x", 0)]), None);
     }
 
     #[test]
     fn eviction_below_cap_is_a_no_op() {
         let mut cache: LineCache<u32> = LineCache::new();
         for line in 0..100 {
-            cache.insert(V1, line, vec![span("x", 0)], 0);
+            cache.insert(V1, None, line, vec![span("x", 0)], 0);
         }
-        cache.evict_distant(&[(V1, 5000)], 10);
-        assert_eq!(cache.get(V1, 0, &[span("x", 0)]), Some(&0));
+        cache.evict_distant(&[(V1, None, 5000)], 10);
+        assert_eq!(cache.get(V1, None, 0, &[span("x", 0)]), Some(&0));
     }
 
     // ── animation-frame geometry (GC-2) ─────────────────────────────────
@@ -1366,7 +1555,7 @@ mod tests {
     }
 
     /// Windows whose views have not been sent yet.
-    fn unsent(_: ViewId) -> Option<(&'static ViewState, u64)> {
+    fn unsent(_: ViewId) -> Option<(&'static ViewState, RowRef)> {
         None
     }
 
@@ -1478,11 +1667,15 @@ mod tests {
         }
     }
 
+    /// `view` and its first row, at the start of a line.
+    fn at_top(view: &ViewState) -> Option<(&ViewState, RowRef)> {
+        let line = view.place.top_line;
+        Some((view, RowRef { line, row: 0 }))
+    }
+
     /// The only window of a client `width` px wide and 12 rows high.
     fn solo(view: &ViewState, width: f32) -> WinRect {
-        layout_win_rects(None, Some(V1), M, width, 240.0, |_| {
-            Some((view, view.place.top_line))
-        })[0]
+        layout_win_rects(None, Some(V1), M, width, 240.0, |_| at_top(view))[0]
     }
 
     #[test]
@@ -1517,10 +1710,7 @@ mod tests {
         );
         // Eleven rows, above the status row.
         let (short, long) = (end_of(9, 11), end_of(10_000, 11));
-        let view_of = |view| {
-            let state = if view == V1 { &short } else { &long };
-            Some((state, state.place.top_line))
-        };
+        let view_of = |view| at_top(if view == V1 { &short } else { &long });
         let wins = layout_win_rects(Some(&l), None, M, 1000.0, 240.0, view_of);
         assert_eq!((wins[0].text_x(), wins[0].text_w()), (40.0, 460.0));
         assert_eq!((wins[1].text_x(), wins[1].text_w()), (560.0, 440.0));
@@ -1550,6 +1740,14 @@ mod tests {
         assert_eq!(win.text_bounds(230.0, 20.0).bottom, 240);
     }
 
+    fn one_row_at(y: f32) -> LineBox {
+        LineBox {
+            line: 0,
+            y,
+            rows: 1,
+        }
+    }
+
     #[test]
     fn a_fill_is_one_rectangle_from_the_gutter_to_the_right_edge() {
         let win = solo(&end_of(9, 12), 800.0);
@@ -1562,11 +1760,11 @@ mod tests {
         let only_a_sign = [LineHint::Sign(span("+", 1))];
         // A style with no background fills nothing.
         let colorless = [LineHint::Fill(StyleId(2))];
-        let rows: [(f32, &[LineHint]); 4] = [
-            (0.0, &[]),
-            (20.0, &filled),
-            (40.0, &only_a_sign),
-            (60.0, &colorless),
+        let rows: [(LineBox, &[LineHint]); 4] = [
+            (one_row_at(0.0), &[]),
+            (one_row_at(20.0), &filled),
+            (one_row_at(40.0), &only_a_sign),
+            (one_row_at(60.0), &colorless),
         ];
         let quads = fill_quads(&win, rows, style_of, M.line_h);
         let expected = solid(40.0, 20.0, 760.0, 20.0, bg);
@@ -1583,9 +1781,9 @@ mod tests {
             vec![window(1, V1, 0, 0, 50, 12), window(2, V2, 50, 0, 50, 12)],
             V1,
         );
-        let view = end_of(9, 11);
+        let view = end_of(11, 11);
         // 100 cells and 7 px, and 10 rows of the next window's height.
-        let wins = layout_win_rects(Some(&l), None, M, 1007.0, 240.0, |_| Some((&view, 0)));
+        let wins = layout_win_rects(Some(&l), None, M, 1007.0, 240.0, |_| at_top(&view));
         assert_eq!((wins[0].edge, wins[1].edge), (500.0, 1007.0));
         // The text keeps to its cells.
         assert_eq!((wins[1].w, wins[1].text_w()), (500.0, 460.0));
@@ -1598,7 +1796,7 @@ mod tests {
         };
         let filled = [LineHint::Fill(StyleId(1))];
         // At rest, and half scrolled out above and below.
-        let rows = [(20.0, &filled[..]), (-10.0, &filled), (210.0, &filled)];
+        let rows = [20.0, -10.0, 210.0].map(|y| (one_row_at(y), &filled[..]));
         let quads = |win| -> Vec<_> {
             let quads = fill_quads(win, rows, style_of, M.line_h);
             quads.iter().map(|quad| (quad.pos, quad.size)).collect()
@@ -1673,24 +1871,331 @@ mod tests {
     #[test]
     fn the_caret_and_the_ime_rectangle_start_after_the_gutter() {
         let win = solo(&end_of(10_000, 12), 800.0);
-        let (x, advance) = caret_extent(&win, 0.0, None, 0, M.cell_w);
-        assert_eq!((x, advance), (60.0, 10.0));
+        let block = |left, at, column| caret_extent(&win, left, CursorShape::Block, at, column, M);
+        let (row, x, advance) = block(0.0, None, 0);
+        assert_eq!((row, x, advance), (0, 60.0, 10.0));
         assert_eq!(ime_area(x, 40.0, advance, M.line_h), (60, 40, 10, 20));
         // Scrolled so that column 30 is the first one shown.
-        assert_eq!(caret_extent(&win, 300.0, None, 30, M.cell_w).0, 60.0);
+        assert_eq!(block(300.0, None, 30).1, 60.0);
 
         let mut fonts = crate::gfx::load_font_system();
         if fonts.db().is_empty() {
             return; // no fonts to shape with on this host
         }
-        let shaped = shape_line(&mut fonts, None, 14.0, 18.0, 8, &[span("ab", 0)], |_| {
-            ProtoStyle::default()
-        });
-        let at = |byte| caret_extent(&win, 0.0, Some((&shaped, byte)), 0, M.cell_w);
-        assert_eq!(at(0).0, 60.0);
-        assert_eq!(at(1).0, 60.0 + at(0).1);
+        let shaped = shape_line(
+            &mut fonts,
+            None,
+            14.0,
+            18.0,
+            8,
+            None,
+            &[span("ab", 0)],
+            |_| ProtoStyle::default(),
+        );
+        let at = |byte| block(0.0, Some((&shaped, byte)), 0);
+        assert_eq!(at(0).1, 60.0);
+        assert_eq!(at(1).1, 60.0 + at(0).2);
         // Past the text there is no glyph to be as wide as.
-        assert_eq!(at(2).1, M.cell_w);
+        assert_eq!(at(2).2, M.cell_w);
+    }
+
+    // ── Lines that wrap (docs/display.org DV-13) ────────────────────────
+
+    /// Shapes lines in cells `cell` px wide.
+    struct Wrapper {
+        fonts: glyphon::FontSystem,
+        cell: f32,
+    }
+
+    impl Wrapper {
+        /// `None` where there are no fonts to shape with.
+        fn new() -> Option<Self> {
+            let mut fonts = crate::gfx::load_font_system();
+            if fonts.db().is_empty() {
+                return None;
+            }
+            let plain = |_| ProtoStyle::default();
+            let x = shape_line(
+                &mut fonts,
+                None,
+                14.0,
+                20.0,
+                8,
+                None,
+                &[span("x", 0)],
+                plain,
+            );
+            let cell = line_width(&x);
+            Some(Wrapper { fonts, cell })
+        }
+
+        /// `text` in a window of `columns`, or in one row.
+        fn shape(&mut self, text: &str, columns: impl Into<Option<u16>>) -> glyphon::Buffer {
+            let width = columns.into();
+            let width = width.map(|columns| (f32::from(columns) * self.cell).floor() + 1.0);
+            let plain = |_| ProtoStyle::default();
+            let spans = [span(text, 0)];
+            shape_line(&mut self.fonts, None, 14.0, 20.0, 8, width, &spans, plain)
+        }
+
+        /// A row and extent in px, as a row and cells.
+        fn cells(&self, (row, x0, x1): (usize, f32, f32)) -> (usize, i32, i32) {
+            let cells = |px: f32| (px / self.cell).round() as i32;
+            (row, cells(x0), cells(x1))
+        }
+    }
+
+    /// Three rows, a word on each, in a window of six columns.
+    const WRAPPED: &str = "aaaa bbbb cccc";
+
+    #[test]
+    fn a_wrapped_line_has_a_row_for_every_byte() {
+        let Some(mut w) = Wrapper::new() else { return };
+        let shaped = w.shape(WRAPPED, 6);
+        let rows: Vec<usize> = (0..=WRAPPED.len())
+            .map(|byte| row_of_byte(&shaped, byte))
+            .collect();
+        // A blank is on the row it ends, and the end of the text on the last.
+        assert_eq!(rows, [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2]);
+        assert_eq!(row_of_byte(&shaped, usize::MAX), 2);
+        for text in ["", "aaaa", "aaaa "] {
+            assert_eq!(row_of_byte(&w.shape(text, 6), usize::MAX), 0, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_caret_at_a_wrapped_rows_first_character_is_at_its_start() {
+        let Some(mut w) = Wrapper::new() else { return };
+        let shaped = w.shape(WRAPPED, 6);
+        assert_eq!(x_of_byte(&shaped, 5), (1, 0.0));
+        assert_eq!(x_of_byte(&shaped, 10), (2, 0.0));
+        // On the blank before it, it is still behind the last word.
+        let (row, x) = x_of_byte(&shaped, 4);
+        assert_eq!(w.cells((row, x, x)), (0, 4, 4));
+        let (row, x) = x_of_byte(&shaped, WRAPPED.len());
+        assert_eq!(w.cells((row, x, x)), (2, 4, 4));
+    }
+
+    #[test]
+    fn a_span_across_a_break_has_a_piece_on_each_wrapped_row() {
+        let Some(mut w) = Wrapper::new() else { return };
+        let shaped = w.shape(WRAPPED, 6);
+        let pieces = |start: usize, len: usize| -> Vec<(usize, i32, i32)> {
+            let pieces = span_extents(&shaped, start, len);
+            pieces.into_iter().map(|piece| w.cells(piece)).collect()
+        };
+        assert_eq!(pieces(2, 5), [(0, 2, 4), (1, 0, 2)]);
+        assert_eq!(pieces(2, 10), [(0, 2, 4), (1, 0, 4), (2, 0, 2)]);
+        assert_eq!(pieces(0, 5), [(0, 0, 4)], "up to the break");
+        assert_eq!(pieces(5, 2), [(1, 0, 2)]);
+        assert_eq!(pieces(4, 1), [], "only the blank it breaks at");
+        assert_eq!(pieces(0, WRAPPED.len()).len(), 3);
+    }
+
+    #[test]
+    fn a_click_on_a_wrapped_row_is_the_character_there() {
+        let Some(mut w) = Wrapper::new() else { return };
+        let shaped = w.shape(WRAPPED, 6);
+        let column = |row, cells: f32| char_column_at_x(&shaped, WRAPPED, row, cells * w.cell);
+        assert_eq!(column(0, 1.5), 1);
+        assert_eq!(column(1, 0.5), 5);
+        assert_eq!(column(2, 3.5), 13);
+        // Right of a row that goes on, its last column and not the next row's
+        // first; right of the last one, the end of the line.
+        assert_eq!(column(0, 5.5), 4);
+        assert_eq!(column(1, 5.5), 9);
+        assert_eq!(column(2, 5.5), 14);
+        for (byte, _) in WRAPPED.char_indices().filter(|(_, c)| *c != ' ') {
+            let (row, x) = x_of_byte(&shaped, byte);
+            assert_eq!(
+                char_column_at_x(&shaped, WRAPPED, row, x + 1.0),
+                byte as u64
+            );
+        }
+    }
+
+    #[test]
+    fn a_reader_gets_each_wrapped_characters_row() {
+        let Some(mut w) = Wrapper::new() else { return };
+        let text = "aaaa 漢字 bbbb";
+        let shaped = w.shape(text, 6);
+        let chars: Vec<(usize, i32, i32)> = char_geometry(&shaped, text)
+            .into_iter()
+            .map(|(row, x, advance)| w.cells((row, x, advance)))
+            .collect();
+        assert_eq!(chars[3], (0, 3, 1));
+        assert_eq!(chars[4], (0, 4, 0), "the blank it breaks at");
+        assert_eq!((chars[5].0, chars[5].1), (1, 0));
+        assert_eq!(chars[6].0, 1);
+        assert_eq!(chars[8..], [(2, 0, 1), (2, 1, 1), (2, 2, 1), (2, 3, 1)]);
+    }
+
+    /// A window whose text is `columns` cells of `wrapper` wide, beside the cell
+    /// for the signs.
+    fn wrapping(wrapper: &Wrapper, columns: u16) -> (WinRect, CellMetrics) {
+        let m = CellMetrics {
+            cell_w: wrapper.cell,
+            line_h: 20.0,
+        };
+        let view = ViewState {
+            hints: vec![ViewHint::NoLineNumbers, ViewHint::Wrap],
+            ..end_of(9, 9)
+        };
+        let width = f32::from(columns + 1) * m.cell_w;
+        let wins = layout_win_rects(None, Some(V1), m, width, 240.0, |_| at_top(&view));
+        assert_eq!(wins[0].gutter_w, m.cell_w);
+        (wins[0], m)
+    }
+
+    /// A blank can hang past the right edge without a row of its own.
+    #[test]
+    fn a_caret_behind_a_full_wrapped_row_is_in_the_window() {
+        let Some(mut w) = Wrapper::new() else { return };
+        let (win, m) = wrapping(&w, 4);
+        let shaped = w.shape("aaaa bbbb ", 4);
+        let right = win.x + win.w;
+        for shape in [CursorShape::Block, CursorShape::Bar, CursorShape::Underline] {
+            for (byte, on) in [(4, 0), (5, 1), (9, 1), (10, 1)] {
+                let at = Some((&shaped, byte));
+                let (row, x, advance) = caret_extent(&win, 0.0, shape, at, 0, m);
+                assert_eq!(row, on, "{shape:?} at {byte}");
+                let quad = caret_quad(shape, x, 0.0, advance, m.line_h, 1.0);
+                assert!(quad.pos[0] >= win.text_x(), "{shape:?} at {byte}");
+                assert!(
+                    quad.pos[0] + quad.size[0] <= right + 0.01,
+                    "{shape:?} at {byte}"
+                );
+                assert!(quad.size[0] >= 1.0, "{shape:?} at {byte}");
+            }
+        }
+        // The block covers the last letter, which is painted again over it.
+        let (_, x, _) = caret_extent(&win, 0.0, CursorShape::Block, Some((&shaped, 4)), 0, m);
+        let (start, end, _) = cluster_under_caret(&shaped, 4, x - win.text_x()).unwrap();
+        assert_eq!((start, end), (3, 4));
+        // Where there is room it stands behind the text and covers nothing.
+        let shaped = w.shape("aa bbbb", 4);
+        let (_, x, _) = caret_extent(&win, 0.0, CursorShape::Block, Some((&shaped, 2)), 0, m);
+        assert_eq!(((x - win.text_x()) / m.cell_w).round(), 2.0);
+        assert_eq!(cluster_under_caret(&shaped, 2, x - win.text_x()), None);
+    }
+
+    #[test]
+    fn wide_characters_wrap_in_a_window_one_cell_wide() {
+        let Some(mut w) = Wrapper::new() else { return };
+        let (win, m) = wrapping(&w, 1);
+        let shaped = w.shape("漢字x", 1);
+        for (byte, on) in [(0, 0), (3, 1), (6, 2), (7, 2)] {
+            let at = Some((&shaped, byte));
+            let (row, x, advance) = caret_extent(&win, 0.0, CursorShape::Block, at, 0, m);
+            assert_eq!(row, on, "byte {byte}");
+            assert!(
+                x >= win.text_x() && x + advance <= win.w + 0.01,
+                "byte {byte}"
+            );
+        }
+        assert_eq!(row_of_byte(&shaped, usize::MAX), 2);
+    }
+
+    /// Text exactly as wide as the window keeps to one row, whatever its glyphs'
+    /// advances add up to.
+    #[test]
+    fn a_line_as_wide_as_the_window_does_not_wrap() {
+        let Some(mut w) = Wrapper::new() else { return };
+        for columns in [1, 7, 80, 237] {
+            let (win, m) = wrapping(&w, columns);
+            let width = win.wrap.map(|width| width as f32);
+            let plain = |_| ProtoStyle::default();
+            let mut last_row = |cells: u16| {
+                let spans = [span(&"x".repeat(usize::from(cells)), 0)];
+                let line = shape_line(&mut w.fonts, None, 14.0, m.line_h, 8, width, &spans, plain);
+                row_of_byte(&line, usize::MAX)
+            };
+            assert_eq!(last_row(columns), 0, "{columns} columns");
+            assert_eq!(last_row(columns + 1), 1, "{columns} columns");
+        }
+    }
+
+    #[test]
+    fn a_wrapped_lines_fill_covers_all_its_rows_in_the_window() {
+        let win = solo(&end_of(9, 12), 807.0);
+        let bg = Rgb { r: 9, g: 0, b: 0 };
+        let style_of = |_| ProtoStyle {
+            bg: Some(bg),
+            ..ProtoStyle::default()
+        };
+        let filled = [LineHint::Fill(StyleId(1))];
+        let of = |y, rows| {
+            let line = LineBox { line: 0, y, rows };
+            let quads = fill_quads(&win, [(line, &filled[..])], style_of, M.line_h);
+            (quads[0].pos, quads[0].size)
+        };
+        assert_eq!(of(20.0, 3), ([40.0, 20.0], [767.0, 60.0]));
+        // Its first rows are above the window, or its last ones below.
+        assert_eq!(of(-40.0, 3), ([40.0, 0.0], [767.0, 20.0]));
+        assert_eq!(of(200.0, 5), ([40.0, 200.0], [767.0, 40.0]));
+        assert_eq!(of(-400.0, 200), ([40.0, 0.0], [767.0, 240.0]));
+    }
+
+    /// Fewer lines fit where they wrap, which would make the gutter narrower,
+    /// more of them fit, and so on.
+    #[test]
+    fn a_wrapped_views_gutter_does_not_depend_on_its_rows() {
+        for top in [985, 987, 988, 989, 995, 999] {
+            let view = ViewState {
+                place: Place {
+                    top_line: top,
+                    ..Place::default()
+                },
+                lines: (top - 12..top + 24).map(|line| (line, vec![])).collect(),
+                hints: vec![ViewHint::Wrap],
+                ..ViewState::default()
+            };
+            let win = solo(&view, 800.0);
+            let cells = if top + 12 >= 1_000 { 5.0 } else { 4.0 };
+            assert_eq!(win.gutter_w, cells * M.cell_w, "from line {top}");
+            assert_eq!(win.wrap, Some(801 - win.gutter_w as u32));
+            let plain = ViewState {
+                hints: Vec::new(),
+                ..view
+            };
+            assert_eq!(solo(&plain, 800.0).wrap, None);
+            assert_eq!(solo(&plain, 800.0).gutter_w, win.gutter_w);
+        }
+    }
+
+    /// What a file of one long line costs: the line is shaped whole for every
+    /// character typed into it (docs/display.org DV-16). Run with
+    /// `cargo test --release -p iota-gui -- --ignored --nocapture measure_wrapped`.
+    #[test]
+    #[ignore]
+    #[allow(clippy::print_stdout)]
+    fn measure_wrapped_long_line() {
+        let Some(mut w) = Wrapper::new() else { return };
+        println!("   bytes    rows   shape ms  typing p50 ms");
+        for bytes in [10_000, 100_000, 1_000_000] {
+            for columns in [None, Some(100)] {
+                let mut text = "lorem ipsum dolor sit amet ".repeat(bytes / 27);
+                let start = std::time::Instant::now();
+                let rows = rows(&w.shape(&text, columns)).len();
+                let first = start.elapsed();
+                let mut typed: Vec<_> = (0..10)
+                    .map(|_| {
+                        text.push('x');
+                        let start = std::time::Instant::now();
+                        let shaped = w.shape(&text, columns);
+                        assert!(x_of_byte(&shaped, text.len()).1 > 0.0);
+                        start.elapsed()
+                    })
+                    .collect();
+                typed.sort();
+                let ms = |time: std::time::Duration| time.as_secs_f64() * 1e3;
+                println!(
+                    "{bytes:>8}  {rows:>6}  {:>9.1}  {:>13.1}",
+                    ms(first),
+                    ms(typed[5])
+                );
+            }
+        }
     }
 
     // ── Panels (docs/display.org DV-11) ─────────────────────────────────
@@ -1731,16 +2236,19 @@ mod tests {
         let (width, height) = (columns as f32 * M.cell_w, rows as f32 * M.line_h);
         // No line of the gallery has a number too wide for the least gutter.
         let view = ViewState::default();
-        let wins = layout_win_rects(layout.as_ref(), None, M, width, height, |_| {
-            Some((&view, 0))
-        });
+        let wins = layout_win_rects(layout.as_ref(), None, M, width, height, |_| at_top(&view));
         (panel.unwrap(), wins[0])
+    }
+
+    /// Every line at one row and every column in one cell, from line 0 on.
+    fn in_cells(line: u64, col: u64) -> Option<(usize, f32)> {
+        Some((line as usize, col as f32 * M.cell_w))
     }
 
     #[test]
     fn the_gallery_panel_sits_where_the_tui_puts_it() {
         let (panel, win) = gallery_panel();
-        let spot = panel_spot(panel.anchor, &win, M, |_, col| col as f32 * M.cell_w).unwrap();
+        let spot = panel_spot(panel.anchor, &win, M, in_cells).unwrap();
         let width = panel
             .rows
             .iter()
@@ -1765,7 +2273,7 @@ mod tests {
         panel.anchor = PanelAnchor::EchoArea;
         let unshaped =
             |_: &[StyledSpan]| glyphon::Buffer::new_empty(glyphon::Metrics::new(16.0, M.line_h));
-        let painted = PaintedPanel::lay_out(&panel, &win, M, |_, _| 0.0, unshaped).unwrap();
+        let painted = PaintedPanel::lay_out(&panel, &win, M, |_, _| None, unshaped).unwrap();
         assert_eq!(painted.text_x, 5.0);
         assert_eq!(painted.rect, [0.0, 140.0, 25.0, 80.0]);
     }
@@ -1775,7 +2283,7 @@ mod tests {
         let (mut panel, win) = gallery_panel();
         let unshaped =
             |_: &[StyledSpan]| glyphon::Buffer::new_empty(glyphon::Metrics::new(16.0, M.line_h));
-        let at = |x| move |_, _| x;
+        let at = |x| move |line, _| Some((line as usize, x));
         let inside = PaintedPanel::lay_out(&panel, &win, M, at(250.0), unshaped).unwrap();
         let [x, y, w, h] = inside.rect;
         assert_eq!(inside.frame, [x - 1.0, y - 1.0, w + 2.0, h + 2.0]);
@@ -1791,18 +2299,23 @@ mod tests {
         let win = WinRect {
             id: Some(2),
             view: V2,
-            top_line: 10,
+            first: RowRef { line: 10, row: 0 },
             x: 200.0,
             y: 100.0,
             w: 200.0,
             h: 120.0,
             text_h: 100.0,
             gutter_w: 40.0,
+            wrap: None,
             edge: 400.0,
             focused: false,
         };
         let text = |line| PanelAnchor::Text { line, col: 9 };
-        let spot = |line, x: f32| panel_spot(text(line), &win, M, |_, _| x);
+        let spot = |line, x: f32| {
+            let row = |line: u64| line.checked_sub(10).filter(|&row| row < 5);
+            let at = |line, _| Some((row(line)? as usize, x));
+            panel_spot(text(line), &win, M, at)
+        };
         assert_eq!(spot(11, 50.0), Some(PanelSpot::Cell { col: 9, row: 1 }));
         // Left of the scrolled text and past the right edge.
         assert_eq!(spot(11, -30.0), Some(PanelSpot::Cell { col: 4, row: 1 }));
@@ -1827,13 +2340,14 @@ mod tests {
         let win = WinRect {
             id: None,
             view: V1,
-            top_line: 0,
+            first: RowRef::default(),
             x: 200.0,
             y: 0.0,
             w: 100.0,
             h: 100.0,
             text_h: 100.0,
             gutter_w: 0.0,
+            wrap: None,
             edge: 300.0,
             focused: true,
         };

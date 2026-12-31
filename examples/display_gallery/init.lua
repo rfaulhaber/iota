@@ -5,6 +5,8 @@
 --   IOTA_CONFIG=examples/display_gallery iota        then :gallery
 --   IOTA_CONFIG=examples/display_gallery iota --gui
 --
+-- Its lines wrap, which shows in a window narrower than they are.
+--
 -- crates/iota-client/gallery.rs holds the same content as protocol messages
 -- for the clients' tests. Keep the two in the same order, so that they can be
 -- compared side by side.
@@ -77,6 +79,7 @@ iota.command.define("gallery", function(ctx)
   local buf = iota.create_buffer(table.concat(LINES, "\n"), { workspace = ctx.workspace })
   buf:set_name(NAME)
   iota.settings.set("display.line_numbers", false, { buffer = buf })
+  iota.settings.set("display.wrap", true, { buffer = buf })
   buf:set_decorations("gallery", decorations(buf))
   local view = iota.buffer.show(ctx, buf)
   local col = LINES[PANEL_LINE + 1]:find(PANEL_WORD, 1, true) - 1

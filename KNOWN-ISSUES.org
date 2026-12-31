@@ -120,6 +120,10 @@ window and a windowed line message, two additive arms at a (2, 2)
 bump, gated on a dogfood complaint about a line over 100 KB
 (=docs/documentation_and_polish.org= DP-16).
 
+* TODO Typing in a line over 60 KB is slow in the GUI
+
+The GUI shapes a line whole each time it changes, whether the line wraps or not (=crates/iota-gui/paint.rs=, =shape_line=). That takes about 1.5 µs a byte: 15 ms for a line of 10 KB, 0.15 s for 100 KB and 1.5 s for 1 MB (measured 2026-12-31, =measure_wrapped_long_line=). An ordinary paragraph is far below a frame, and moving the caret or scrolling does not shape a line again. The fix is the column-clipped line of the entry above (=docs/documentation_and_polish.org= DP-16): a client that is sent only the part of a line near its window has only that much to shape.
+
 * TODO An indenting newline waits for the parse in a badly broken file
 
 Coloring no longer waits for a slow parse, but a command that edits by structure does: a wrong tree would make a wrong edit, so =<cr>= with a language attached, the syntax motions and the text objects parse to completion first (=docs/treesitter.org= §6.6). Tree-sitter's error recovery can take seconds on one shape of file: an unclosed quote near the top of a generated table of several hundred KB. Closing the quote ends it. Ordinary source files are well inside a frame.
