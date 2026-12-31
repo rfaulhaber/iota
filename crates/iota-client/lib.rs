@@ -11,9 +11,11 @@
 #[cfg(feature = "test-support")]
 pub mod gallery;
 pub mod gutter;
+pub mod layout;
 pub mod panel;
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 
 use crossbeam_channel::Receiver;
@@ -24,6 +26,8 @@ use iota_protocol::{
     ProtocolVersion, RequestId, ServerNotification, ServerRequest, ServerResponse, Style, StyleId,
     StyledSpan, ViewDelta, ViewHint, ViewId, ViewInfo, ViewSnapshot,
 };
+
+use crate::layout::{Geometry, Report, WindowLayout};
 
 /// Answers a [`ServerRequest::Prompt`]: the question and an optional default,
 /// returning the user's answer (`None` = cancelled). See P4-23.
@@ -193,7 +197,7 @@ pub struct Client {
     message: String,
     running: bool,
     /// Advances with everything that may have changed the read model.
-    revision: u64,
+    revision: Cell<u64>,
     /// Per-view mode string, read model over `ModeChanged` (P4-24).
     modes: HashMap<ViewId, String>,
     /// Per-view caret appearance, read model over `CursorStyle` (P4-25).
@@ -203,9 +207,9 @@ pub struct Client {
     panels: HashMap<ViewId, Panel>,
     /// The last `LayoutUpdate`, read model (P4-26).
     layout: Option<Layout>,
-    /// The serial of the last scroll reported per view; the server
-    /// acknowledges it in [`Place::report`].
-    scroll_serials: HashMap<ViewId, u64>,
+    /// Where each view's window is scrolled to. In cells, because what lays a
+    /// window out reads this client's lines while the position moves.
+    layouts: HashMap<ViewId, Cell<WindowLayout>>,
     on_prompt: Option<PromptHandler>,
     on_clipboard_read: Option<ClipboardReadHandler>,
     on_clipboard_write: Option<ClipboardWriteHandler>,
@@ -228,11 +232,11 @@ impl std::fmt::Debug for Client {
             .field("status", &self.status)
             .field("message", &self.message)
             .field("running", &self.running)
-            .field("revision", &self.revision)
+            .field("revision", &self.revision.get())
             .field("modes", &self.modes)
             .field("cursor_styles", &self.cursor_styles)
             .field("layout", &self.layout)
-            .field("scroll_serials", &self.scroll_serials)
+            .field("layouts", &self.layouts)
             .field("on_prompt", &self.on_prompt.is_some())
             .field("on_clipboard_read", &self.on_clipboard_read.is_some())
             .field("on_clipboard_write", &self.on_clipboard_write.is_some())
@@ -259,12 +263,12 @@ impl Client {
             status: String::new(),
             message: String::new(),
             running: true,
-            revision: 0,
+            revision: Cell::new(0),
             modes: HashMap::new(),
             cursor_styles: HashMap::new(),
             panels: HashMap::new(),
             layout: None,
-            scroll_serials: HashMap::new(),
+            layouts: HashMap::new(),
             on_prompt: None,
             on_clipboard_read: None,
             on_clipboard_write: None,
@@ -352,9 +356,7 @@ impl Client {
             .views
             .get(&view)
             .map_or((0, 0), |state| (state.version, state.place.placement));
-        let serial = self.scroll_serials.entry(view).or_default();
-        *serial += 1;
-        let serial = *serial;
+        let serial = self.layout_mut(view).next_serial();
         self.notify(ClientNotification::ViewportMoved {
             view,
             serial,
@@ -364,6 +366,56 @@ impl Client {
             line_count,
             by_user: true,
         })
+    }
+
+    /// Fit `view`'s position to its lines as they are laid out, and report it
+    /// to the server if that is due (docs/display.org DV-14, DV-15). To be
+    /// called before painting. True when a report went out: one render will
+    /// answer it, after which the view is to be settled again.
+    pub fn settle(&self, view: ViewId, g: &Geometry) -> Result<bool, ClientError> {
+        let report = self.move_layout(view, |layout| layout.settle(g)).flatten();
+        self.send_report(view, report)
+    }
+
+    /// Scroll `view` by `rows`, down when positive, and report it. The caret
+    /// stays where it is, and out of sight until it moves. True when a report
+    /// went out, which is always for a view the server has rendered.
+    pub fn wheel(&self, view: ViewId, rows: i64, g: &Geometry) -> Result<bool, ClientError> {
+        let report = self.move_layout(view, |layout| layout.wheel(rows, g));
+        self.send_report(view, report)
+    }
+
+    /// Let `change` move `view`'s position; `None` if it has none.
+    fn move_layout<R>(
+        &self,
+        view: ViewId,
+        change: impl FnOnce(&mut WindowLayout) -> R,
+    ) -> Option<R> {
+        let cell = self.layouts.get(&view)?;
+        let mut layout = cell.get();
+        let before = layout.first();
+        let result = change(&mut layout);
+        cell.set(layout);
+        if layout.first() != before {
+            self.revise();
+        }
+        Some(result)
+    }
+
+    fn send_report(&self, view: ViewId, report: Option<Report>) -> Result<bool, ClientError> {
+        let Some(report) = report else {
+            return Ok(false);
+        };
+        self.notify(ClientNotification::ViewportMoved {
+            view,
+            serial: report.serial,
+            version: self.views.get(&view).map_or(0, |state| state.version),
+            placement: report.placement,
+            first_line: report.first_line,
+            line_count: report.line_count,
+            by_user: report.by_user,
+        })?;
+        Ok(true)
     }
 
     /// Click-to-caret (G4-4): report a left mouse press at `(line, col)` in
@@ -450,7 +502,7 @@ impl Client {
         // The first view ever announced is this connection's own (from
         // Hello); subsequent views (e.g. a mirrored one) were appended after.
         self.focused = self.view_order.first().copied();
-        self.revision += 1;
+        self.revise();
         Ok(())
     }
 
@@ -574,7 +626,7 @@ impl Client {
     }
 
     fn process(&mut self, message: FromServer) -> Result<(), ClientError> {
-        self.revision += 1;
+        self.revise();
         match message {
             FromServer::Notification(notification) => self.apply(notification),
             FromServer::Request { id, request } => self.answer(id, request)?,
@@ -606,11 +658,13 @@ impl Client {
             ServerNotification::ViewSnapshot(snapshot) => {
                 let view = snapshot.view;
                 self.infer_focus(view);
+                self.layout_mut(view).on_render(&snapshot.place);
                 self.view_state_mut(view).apply_snapshot(snapshot);
             }
             ServerNotification::ViewDelta(delta) => {
                 let view = delta.view;
                 self.infer_focus(view);
+                self.layout_mut(view).on_render(&delta.place);
                 self.view_state_mut(view).apply_delta(delta);
             }
             ServerNotification::StatusUpdate { text } => self.status = text,
@@ -695,6 +749,10 @@ impl Client {
         self.views.entry(view).or_default()
     }
 
+    fn layout_mut(&mut self, view: ViewId) -> &mut WindowLayout {
+        self.layouts.entry(view).or_default().get_mut()
+    }
+
     // ── Read model ───────────────────────────────────────────────────
 
     pub fn server_name(&self) -> &str {
@@ -718,13 +776,17 @@ impl Client {
     /// this regardless, so there is nothing to reconcile with the server.
     pub fn clear_message(&mut self) {
         self.message.clear();
-        self.revision += 1;
+        self.revise();
     }
 
     /// A count that advances whenever the read model may have changed, so a
     /// client can tell whether what it last painted is still current.
     pub fn revision(&self) -> u64 {
-        self.revision
+        self.revision.get()
+    }
+
+    fn revise(&self) {
+        self.revision.set(self.revision.get() + 1);
     }
 
     /// Whether the server is still up (cleared by a `Shutdown` notification).
@@ -734,6 +796,11 @@ impl Client {
 
     pub fn view(&self, view: ViewId) -> Option<&ViewState> {
         self.views.get(&view)
+    }
+
+    /// Where `view`'s window is scrolled to; `None` until its first render.
+    pub fn layout_of(&self, view: ViewId) -> Option<WindowLayout> {
+        self.layouts.get(&view).map(Cell::get)
     }
 
     /// The palette entry for `id`, defaulting for ids the server never
@@ -783,7 +850,8 @@ impl Client {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use iota_protocol::{CursorShape, HelloResult, Window, WindowId, in_process};
+    use crate::layout::RowRef;
+    use iota_protocol::{CursorShape, HelloResult, ServerTransport, Window, WindowId, in_process};
 
     #[test]
     fn printable_spells_out_control_characters() {
@@ -1158,6 +1226,178 @@ mod tests {
         client.scroll_to(ViewId(2), 0, 23).unwrap();
 
         fake_server.join().unwrap();
+    }
+
+    /// A client whose view 1 was rendered with `lines` at version 3, the caret
+    /// at the start of line `caret` and the window following it from line 0.
+    fn connect_following(lines: &[&str], caret: u64) -> (Client, ServerTransport) {
+        let (client_t, server_t) = in_process();
+        server_t
+            .send(FromServer::Response {
+                id: RequestId(0),
+                result: Ok(ServerResponse::Hello(HelloResult {
+                    server_name: "test".to_owned(),
+                    version: PROTOCOL_VERSION,
+                })),
+            })
+            .unwrap();
+        let lines = (0..).zip(lines).map(|(line, text)| LineUpdate {
+            line,
+            spans: vec![StyledSpan {
+                text: (*text).to_owned(),
+                style: StyleId(0),
+            }],
+            hints: vec![],
+        });
+        server_t
+            .send(FromServer::Notification(ServerNotification::ViewSnapshot(
+                ViewSnapshot {
+                    view: ViewId(1),
+                    version: 3,
+                    place: Place {
+                        top_line: 0,
+                        placement: 1,
+                        following: true,
+                        report: 0,
+                    },
+                    lines: lines.collect(),
+                    cursors: vec![CursorMarker {
+                        line: caret,
+                        column: 0,
+                        primary: true,
+                    }],
+                },
+            )))
+            .unwrap();
+        let client = Client::connect(client_t, "test").unwrap();
+        assert!(matches!(
+            server_t.recv().unwrap(),
+            FromClient::Request { .. }
+        ));
+        (client, server_t)
+    }
+
+    /// The answer to report `report`: view 1 at `top_line`, no longer following.
+    fn answer_at(top_line: u64, report: u64) -> FromServer {
+        FromServer::Notification(ServerNotification::ViewDelta(ViewDelta {
+            view: ViewId(1),
+            version: 3,
+            place: Place {
+                top_line,
+                placement: 1,
+                following: false,
+                report,
+            },
+            truncate: None,
+            lines: vec![],
+            cursors: vec![],
+        }))
+    }
+
+    #[test]
+    fn a_window_is_laid_out_from_the_clients_own_lines() {
+        // At four cells a row: 1, 3, 2 and 1 rows.
+        let (mut client, server_t) = connect_following(&["a", "abcdefghij", "abcdef", "b"], 3);
+        let view = ViewId(1);
+        // The rows and the caret are read from the client that is being moved.
+        let on = |client: &Client, act: &dyn Fn(&Geometry) -> bool| {
+            let row_count = |line| {
+                let state = client.view(view)?;
+                state.lines.get(&line)?;
+                let cells = state.line_text(line).chars().count() as u32;
+                Some(cells.div_ceil(4).max(1))
+            };
+            let caret = client.view(view).and_then(ViewState::primary_cursor);
+            act(&Geometry {
+                rows: 4,
+                row_count: &row_count,
+                caret: caret.map(|caret| (caret.line, 0)),
+                reports: true,
+            })
+        };
+        let first = |client: &Client| client.layout_of(view).unwrap().first();
+        let at = |line, row| RowRef { line, row };
+        let moved = |serial, first_line, line_count, by_user| {
+            FromClient::Notification(ClientNotification::ViewportMoved {
+                view,
+                serial,
+                version: 3,
+                placement: 1,
+                first_line,
+                line_count,
+                by_user,
+            })
+        };
+
+        let painted = client.revision();
+        assert!(on(&client, &|g| client.settle(view, g).unwrap()));
+        assert_eq!(first(&client), at(1, 2));
+        assert_ne!(client.revision(), painted, "the position moved");
+        assert_eq!(server_t.recv().unwrap(), moved(1, 1, 3, false));
+
+        let painted = client.revision();
+        assert!(!on(&client, &|g| client.settle(view, g).unwrap()));
+        assert_eq!(client.revision(), painted, "nothing moved");
+
+        assert!(on(&client, &|g| client.wheel(view, -2, g).unwrap()));
+        assert_eq!(first(&client), at(1, 0));
+        assert_ne!(client.revision(), painted);
+        assert_eq!(server_t.recv().unwrap(), moved(2, 1, 2, true));
+
+        // A turn at the top is reported, though there is nothing to repaint.
+        assert!(on(&client, &|g| client.wheel(view, -9, g).unwrap()));
+        assert_eq!(server_t.recv().unwrap(), moved(3, 0, 2, true));
+        let painted = client.revision();
+        assert!(on(&client, &|g| client.wheel(view, -9, g).unwrap()));
+        assert_eq!(server_t.recv().unwrap(), moved(4, 0, 2, true));
+        assert_eq!(client.revision(), painted);
+
+        server_t.send(answer_at(1, 2)).unwrap();
+        client.tick().unwrap();
+        assert_eq!(first(&client), at(0, 0), "a later turn is unanswered");
+        server_t.send(answer_at(1, 4)).unwrap();
+        client.tick().unwrap();
+        assert_eq!(first(&client), at(1, 0));
+    }
+
+    #[test]
+    fn every_report_of_a_view_counts_up_from_the_last() {
+        let (mut client, server_t) = connect_following(&["a", "b", "c"], 0);
+        let g = Geometry {
+            rows: 2,
+            row_count: &|line| (line < 3).then_some(1),
+            caret: Some((0, 0)),
+            reports: true,
+        };
+        let serial = || match server_t.recv().unwrap() {
+            FromClient::Notification(ClientNotification::ViewportMoved { serial, .. }) => serial,
+            other => unreachable!("expected ViewportMoved, got {other:?}"),
+        };
+        client.settle(ViewId(1), &g).unwrap();
+        assert_eq!(serial(), 1);
+        client.scroll_to(ViewId(1), 2, 2).unwrap();
+        assert_eq!(serial(), 2);
+        client.wheel(ViewId(1), 1, &g).unwrap();
+        assert_eq!(serial(), 3);
+        // An answer does not start the count over.
+        server_t.send(answer_at(1, 3)).unwrap();
+        client.tick().unwrap();
+        client.wheel(ViewId(1), 1, &g).unwrap();
+        assert_eq!(serial(), 4);
+    }
+
+    #[test]
+    fn a_view_never_rendered_has_no_position() {
+        let (client, _server_t) = connect_following(&["a"], 0);
+        let g = Geometry {
+            rows: 2,
+            row_count: &|_| Some(1),
+            caret: None,
+            reports: true,
+        };
+        assert!(client.layout_of(ViewId(9)).is_none());
+        assert!(!client.settle(ViewId(9), &g).unwrap());
+        assert!(!client.wheel(ViewId(9), 3, &g).unwrap());
     }
 
     /// Handshakes a fake server that then issues one `ServerRequest::Prompt`
