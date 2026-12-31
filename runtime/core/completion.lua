@@ -863,8 +863,7 @@ iota.completion.register({
 -- ── The buffer source ────────────────────────────────────────────────────
 
 -- Open-buffer names for the command line's buffer commands (item 79):
--- serves the second token of `b`, `buffer`, `bd`, `bdelete`, `kill-buffer`.
-local BUFFER_COMMANDS = { b = true, buffer = true, bd = true, bdelete = true, ["kill-buffer"] = true }
+-- serves what follows a command whose first parameter is a buffer.
 iota.completion.register({
   name = "buffer",
   priority = 6,
@@ -872,7 +871,7 @@ iota.completion.register({
   complete = function(ctx)
     if ctx.param then return nil end
     local first = (ctx.text or ""):match("^%s*(%S+)%s+")
-    if not (first and BUFFER_COMMANDS[first]) then return nil end
+    if not (first and iota.command.__takes_buffer(first)) then return nil end
     local out = {}
     for _, e in ipairs(iota.buffer.list()) do
       out[#out + 1] = e.name

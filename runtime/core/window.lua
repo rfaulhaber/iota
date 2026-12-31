@@ -928,26 +928,58 @@ function iota.buffer.list()
   return out
 end
 
--- Resolve `what` — a 1-based index, an exact name, or a unique substring of
--- a name — to an open buffer; `nil, message` otherwise.
+-- The buffers in `entries` that `test(name, path)` accepts, each tried with
+-- both of what it may be called.
+local function called(entries, test)
+  local hits = {}
+  for _, e in ipairs(entries) do
+    local path = e.buffer:file_path()
+    if test(e.name) or (path and test(path)) then hits[#hits + 1] = e.buffer end
+  end
+  return hits
+end
+
+local function trimmed(text) return text:match("^%s*(.-)%s*$") end
+
+-- The buffers whose whole name or path is `text`. Blanks around either do not
+-- tell two apart, since a command line drops the ones typed.
+local function named(entries, text)
+  local want = trimmed(text)
+  return called(entries, function(name) return trimmed(name) == want end)
+end
+
+local function ambiguous(what)
+  return nil, "more than one buffer matches " .. tostring(what)
+end
+
+-- Resolve `what` to an open buffer; `nil, message` otherwise. A buffer handle
+-- or a number is that buffer. Text is a 1-based index, a name or a path, and
+-- only when no buffer is called that, a part of one buffer's name or path.
+-- Text that fits several buffers is refused rather than guessed at.
 function iota.buffer.resolve(what)
+  if type(what) == "userdata" then
+    if is_open(what) then return what end
+    return nil, "the buffer was closed"
+  end
   local entries = iota.buffer.list()
-  local n = tonumber(what)
-  if n then
-    local e = entries[n]
+  if type(what) == "number" then
+    local e = entries[what]
     if e then return e.buffer end
     return nil, "no buffer " .. tostring(what)
   end
-  for _, e in ipairs(entries) do
-    if e.name == what then return e.buffer end
+  local index = tonumber(what:match("^%d+$") or "")
+  local hits = named(entries, what)
+  local indexed = index and entries[index]
+  if indexed and not (#hits == 1 and hits[1]:id() == indexed.buffer:id()) then
+    hits[#hits + 1] = indexed.buffer
   end
-  local hits = {}
-  for _, e in ipairs(entries) do
-    if e.name:find(what, 1, true) then hits[#hits + 1] = e end
+  if #hits == 0 and index then return nil, "no buffer " .. what end
+  if #hits == 0 then
+    hits = called(entries, function(name) return name:find(what, 1, true) ~= nil end)
   end
-  if #hits == 1 then return hits[1].buffer end
-  if #hits == 0 then return nil, "no buffer matches " .. tostring(what) end
-  return nil, "more than one buffer matches " .. tostring(what)
+  if #hits == 0 then return nil, "no buffer matches " .. what end
+  if #hits > 1 then return ambiguous(what) end
+  return hits[1]
 end
 
 -- The buffer after/before `buf` in editor order, wrapping.
@@ -1043,7 +1075,7 @@ end, {
     { "name", type = "buffer", prompt = "Buffer: ",
       default = function(ctx)
         local alt = iota.buffer.alternate_of(ctx)
-        return alt and iota.buffer.name(alt) or nil
+        if alt then return iota.buffer.name(alt), alt end
       end },
   },
 })
@@ -1067,15 +1099,19 @@ iota.command.define("buffer-prev", function(ctx)
   if prev_buf then iota.buffer.show(ctx, prev_buf); iota.status(iota.buffer.name(prev_buf)) end
 end, { desc = "Show the previous buffer" })
 
--- `kill-buffer [name] [!]`: both parameters are declared for the signature
--- only — nothing is prompted, the focused buffer being what closes when no
--- name is given, and vim's `:bd!` passes `!` in the name's place.
+-- `kill-buffer [name] [!]`: nothing is prompted, the focused buffer being what
+-- closes when no name is given, and vim's `:bd!` passes `!` in the name's
+-- place.
 iota.command.define("kill-buffer", function(ctx, what, bang)
   local buf, err
   if what == nil or what == "!" then
     buf = tree_for(ctx).focus.view:buffer()
   else
     buf, err = iota.buffer.resolve(what)
+    -- `git !` is also what a buffer of that name is called.
+    if buf and bang == "!" and #named(iota.buffer.list(), what .. " !") > 0 then
+      buf, err = ambiguous(what)
+    end
     if not buf then iota.message(err); return end
   end
   local force = what == "!" or bang == "!"
@@ -1087,7 +1123,7 @@ end, {
   desc = "Close a buffer, its windows showing another",
   params = {
     { "name", type = "buffer", optional = true },
-    { "force", optional = true },
+    { "force", type = "choice", choices = { "!" }, optional = true },
   },
 })
 

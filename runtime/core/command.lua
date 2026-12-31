@@ -105,12 +105,15 @@ function iota.command.__optional(param, ctx)
   return param.optional == true
 end
 
+-- A default may stand for a value its text does not single out, like one of
+-- two buffers with the same name: the function returns that value second, and
+-- an empty answer gives it to the body as it is.
 function iota.command.__default(param, ctx, sofar)
   if type(param.default) == "function" then
-    local ok, value = pcall(param.default, ctx, sofar)
-    if not ok then return nil, tostring(value) end
-    if value ~= nil then value = tostring(value) end
-    return value
+    local ok, text, value = pcall(param.default, ctx, sofar)
+    if not ok then return nil, tostring(text) end
+    if text ~= nil then text = tostring(text) end
+    return text, nil, value
   end
   return param.default
 end
@@ -204,25 +207,55 @@ function iota.command.__finish(read)
   return call_body(read.command, ctx, read.values, #read.params)
 end
 
--- Split the text after `name` on a typed command line into its argument
--- strings: at whitespace, except that a command whose last declared
--- parameter is a path gives it the rest of the text as typed, since file
--- names contain spaces. `opts.unescape` reads `\ ` in that path as a space,
--- for a grammar whose users escape it.
-function iota.command.split_args(name, text, opts)
+-- The parameters `name` declares, an alias those of its target.
+local function params_of(name)
   local meta = iota.command.__meta[name]
   if meta and meta.alias then meta = iota.command.__meta[meta.alias] end
-  local params = meta and meta.params or {}
-  local last = params[#params]
-  local whole = last and last.type == "path" and #params or nil
+  return meta and meta.params or {}
+end
+
+-- The position of the parameter that takes the rest of a typed line, spaces
+-- included, or nil: a last one that names a file or a buffer, or a buffer with
+-- only a choice after it (`kill-buffer`'s `!`).
+local function rest_position(params)
+  local n = #params
+  local last, before = params[n], params[n - 1]
+  if last == nil then return nil end
+  if last.type == "path" or last.type == "buffer" then return n end
+  if last.type == "choice" and before and before.type == "buffer" then return n - 1 end
+  return nil
+end
+
+-- Whether what follows `name` on a typed line is a buffer's name, to its end.
+function iota.command.__takes_buffer(name)
+  local params = params_of(name)
+  return rest_position(params) == 1 and params[1].type == "buffer"
+end
+
+-- Split the text after `name` on a typed command line into its argument
+-- strings: at whitespace, except that the names of files and buffers contain
+-- spaces, so a parameter that takes one has the rest of the text as typed
+-- (`rest_position`). A choice declared after it is split off the end when the
+-- last word is one. `opts.unescape` reads `\ ` in a path as a space, for a
+-- grammar whose users escape it; a buffer's name is taken literally.
+function iota.command.split_args(name, text, opts)
+  local params = params_of(name)
+  local whole = rest_position(params)
   local args, at = {}, 1
   while true do
     local from, to = text:find("%S+", at)
     if from == nil then return args end
     if #args + 1 == whole then
-      local path = text:sub(from):match("^(.-)%s*$")
-      if opts and opts.unescape then path = path:gsub("\\ ", " ") end
-      args[whole] = path
+      local rest = text:sub(from):match("^(.-)%s*$")
+      if params[whole].type == "path" and opts and opts.unescape then
+        rest = rest:gsub("\\ ", " ")
+      end
+      args[whole] = rest
+      local after = params[whole + 1]
+      local head, word = rest:match("^(.-)%s+(%S+)$")
+      for _, choice in ipairs(after and head and after.choices or {}) do
+        if choice == word then args[whole], args[whole + 1] = head, word end
+      end
       return args
     end
     args[#args + 1] = text:sub(from, to)

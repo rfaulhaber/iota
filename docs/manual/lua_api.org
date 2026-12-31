@@ -351,9 +351,7 @@ commands do it.
   refused unless ~force~. Returns true, or ~nil, message~.
 - ~iota.buffer.find(path)~ :: The open buffer whose file is ~path~
   (compared absolute and normalized), or nil.
-- ~iota.buffer.resolve(what)~ :: The open buffer ~what~ names: a
-  1-based index, an exact name, or a unique substring of a name;
-  ~nil, message~ otherwise.
+- ~iota.buffer.resolve(what)~ :: The open buffer ~what~ names, or ~nil, message~. Text is a 1-based index, a name or a path; only when no buffer is called that, it may be a part of one buffer's name or path. Text that fits several buffers is refused. A number is always an index, and a buffer is itself while it is open.
 - ~iota.buffer.list()~ :: Every open buffer in editor order as
   ~{ index, buffer, name, modified }~ rows.
 - ~iota.buffer.name(buf)~ :: What to call the buffer: the name given with ~Buffer:set_name~, else the path, else =[No Name]=. To read or write its file use ~Buffer:file_path~.
@@ -411,7 +409,7 @@ Multi-cursor creation idioms over the view primitives.
 - ~iota.command.signature(name)~ :: The one-line signature the browsers
   render: the name, then each parameter as ~<name>~ or, when optional,
   ~[name]~.
-- ~iota.command.split_args(name, text, opts)~ :: The argument strings in ~text~, what was typed after ~name~ on a command line: split at whitespace, except that a command whose last parameter is a ~path~ gives it the rest of the text, spaces included. ~opts.unescape~ also reads ~\ ~ in that path as a space. For a package's own ~parse~.
+- ~iota.command.split_args(name, text, opts)~ :: The argument strings in ~text~, what was typed after ~name~ on a command line: split at whitespace, except that a parameter naming a file or a buffer takes the rest of the text, spaces included: a last one of type ~path~ or ~buffer~, or a ~buffer~ followed only by a ~choice~, which is split off the end when the last word is one. ~opts.unescape~ also reads ~\ ~ in a path as a space. For a package's own ~parse~.
 - ~iota.command.spawn(fn)~ :: Queue ~fn~ to run as its own command
   once the current one returns: a fresh coroutine with full yield
   rights, for synchronous code that must hand off work that parks. A

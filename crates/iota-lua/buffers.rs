@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use crate::client_request::ClientRequestEffect;
 use crate::command::Dispatcher;
+use crate::keymap::InputRouter;
 use crate::runtime::LuaRuntime;
 use crate::test_support::{
     TEST_CLIENT, client_requests, cmd, key, set_state, setup, setup_emacs, ui_effects, view_text,
@@ -425,18 +426,296 @@ async fn a_buffers_name_is_the_given_one_then_its_path() {
     );
 }
 
-/// `buffer` finds a buffer by its given name.
+// ── Buffer names on a typed command line ─────────────────────────────
+
+/// Type `line` at the command line of whichever package is loaded, without
+/// submitting it.
+fn type_command(rt: &LuaRuntime, d: &mut Dispatcher, r: &mut InputRouter, v: ViewId, line: &str) {
+    if rt
+        .eval::<bool>("return iota.state.__defs.normal ~= nil")
+        .unwrap()
+    {
+        set_state(rt, v, "normal");
+        key(r, rt, d, v, ":");
+    } else {
+        key(r, rt, d, v, "M-x");
+    }
+    r.feed_text(rt.lua(), d, TEST_CLIENT, v, line).unwrap();
+}
+
+/// Type `line` and submit it: the messages that brought, and the view the
+/// window shows if it changed.
+fn run_typed(
+    rt: &LuaRuntime,
+    d: &mut Dispatcher,
+    r: &mut InputRouter,
+    v: ViewId,
+    line: &str,
+) -> (Vec<String>, Option<ViewId>) {
+    type_command(rt, d, r, v, line);
+    ui_effects(rt);
+    key(r, rt, d, v, "<cr>");
+    let (mut messages, mut shown) = (Vec::new(), None);
+    for effect in ui_effects(rt) {
+        match effect {
+            ui::UiEffect::Message(message) => messages.push(message),
+            ui::UiEffect::Layout { focused, .. } => shown = Some(focused),
+            _ => {}
+        }
+    }
+    (messages, shown)
+}
+
+/// Open a buffer called each of `names`, with unsaved text that says which it
+/// is: its name and its place in the list.
+fn open_named(rt: &LuaRuntime, names: &[&str]) {
+    for (i, name) in names.iter().enumerate() {
+        rt.lua().globals().set("NAME", *name).unwrap();
+        rt.exec(&format!(
+            r##"local buf = iota.create_buffer("")
+               buf:insert(0, NAME .. "#{i}")
+               buf:set_name(NAME)"##
+        ))
+        .unwrap();
+    }
+}
+
+/// The text of every open buffer but the startup one, which is empty.
+fn open_texts(rt: &LuaRuntime) -> Vec<String> {
+    rt.eval(
+        r#"local out = {}
+           for _, buf in ipairs(iota.buffers()) do
+             if buf:len_bytes() > 0 then out[#out + 1] = buf:text() end
+           end
+           table.sort(out)
+           return out"#,
+    )
+    .unwrap()
+}
+
+const NOTHING_SAID: [&str; 0] = [];
+
+const VIM: fn() -> (LuaRuntime, Dispatcher, InputRouter, ViewId) = setup;
+const EMACS: fn() -> (LuaRuntime, Dispatcher, InputRouter, ViewId) = setup_emacs;
+
 #[tokio::test]
-async fn a_named_buffer_is_found_by_its_name() {
-    let (rt, mut d, mut r, v) = setup();
+async fn a_typed_buffer_name_keeps_its_spaces() {
+    for (package, command) in [
+        (VIM, "b"),
+        (VIM, "buffer"),
+        (EMACS, "buffer"),
+        (EMACS, "switch-to-buffer"),
+    ] {
+        let (rt, mut d, mut r, v) = package();
+        open_named(&rt, &["git: iota", "git: dotfiles", "git: iota-old"]);
+        let line = format!("{command} git: iota ");
+        let (messages, shown) = run_typed(&rt, &mut d, &mut r, v, &line);
+        assert_eq!(messages, NOTHING_SAID, "{line}");
+        assert_eq!(view_text(&rt, shown.unwrap()), "git: iota#0", "{line}");
+    }
+}
+
+/// Which typed words a name takes: all of them, but for a choice declared
+/// after it. A command that declares anything else after the buffer keeps the
+/// plain split, and no grammar's escapes apply.
+#[tokio::test]
+async fn a_buffer_parameter_takes_the_rest_of_the_line() {
+    let (rt, _d, _r, _v) = setup();
     rt.exec(
-        r#"NAMED = iota.create_buffer("named")
-           NAMED:set_name("git: iota")"#,
+        r#"local buffer = { "name", type = "buffer" }
+           iota.command.define("tag", function() end, { params = { buffer, { "tag" } } })
+           local function split(name, text)
+             return table.concat(iota.command.split_args(name, text, { unescape = true }), "|")
+           end
+           local function same(got, want) assert(got == want, got) end
+           same(split("kill-buffer", " git: iota  !  "), "git: iota|!")
+           same(split("kill-buffer", " git: iota!"), "git: iota!")
+           same(split("kill-buffer", " !"), "!")
+           same(split("kill-buffer", ""), "")
+           same(split("buffer", " git: iota !"), "git: iota !")
+           same(split("buffer", [[ a\ b]]), [[a\ b]])
+           same(split("tag", " one two"), "one|two")"#,
     )
     .unwrap();
-    cmd(&mut r, &rt, &mut d, v, "buffer", &["git: iota"]);
-    let (shown, _) = focused(&rt);
-    assert_eq!(view_text(&rt, shown), "named");
+}
+
+/// Every spelling that closes a buffer closes the one named, and once that is
+/// gone, no other.
+#[tokio::test]
+async fn a_typed_kill_closes_only_the_buffer_it_names() {
+    for (package, line) in [
+        (VIM, "kill-buffer git: iota !"),
+        (VIM, "bd git: iota !"),
+        (VIM, "bdelete git: iota !"),
+        (VIM, "bd! git: iota"),
+        (VIM, "bdelete! git: iota"),
+        (EMACS, "kill-buffer git: iota !"),
+    ] {
+        let (rt, mut d, mut r, v) = package();
+        open_named(&rt, &["git: iota", "git: dotfiles"]);
+        let (messages, _) = run_typed(&rt, &mut d, &mut r, v, line);
+        assert_eq!(messages, NOTHING_SAID, "{line}");
+        assert_eq!(open_texts(&rt), ["git: dotfiles#1"], "{line}");
+
+        let (messages, _) = run_typed(&rt, &mut d, &mut r, v, line);
+        assert_eq!(messages, ["no buffer matches git: iota"], "{line}");
+        assert_eq!(open_texts(&rt), ["git: dotfiles#1"], "{line}");
+    }
+}
+
+#[tokio::test]
+async fn a_typed_kill_without_a_bang_refuses_unsaved_changes() {
+    for line in ["kill-buffer git: iota", "bd git: iota", "bdelete git: iota"] {
+        let (rt, mut d, mut r, v) = setup();
+        open_named(&rt, &["git: iota", "git: dotfiles"]);
+        let (messages, _) = run_typed(&rt, &mut d, &mut r, v, line);
+        assert_eq!(
+            messages,
+            ["E89: No write since last change for buffer git: iota"],
+            "{line}"
+        );
+        assert_eq!(open_texts(&rt).len(), 2, "{line}");
+    }
+}
+
+/// Nothing in a name says which of the buffers that share it is meant.
+#[tokio::test]
+async fn a_shared_name_is_ambiguous() {
+    for line in [
+        "kill-buffer notes !",
+        "bd! notes",
+        "buffer notes",
+        "b notes",
+    ] {
+        let (rt, mut d, mut r, v) = setup();
+        open_named(&rt, &["notes", "notes"]);
+        let (messages, _) = run_typed(&rt, &mut d, &mut r, v, line);
+        assert_eq!(messages, ["more than one buffer matches notes"], "{line}");
+        assert_eq!(open_texts(&rt), ["notes#0", "notes#1"], "{line}");
+        assert_eq!(view_text(&rt, v), "", "{line}");
+    }
+}
+
+/// A number is a buffer's place in the list, unless another is called that.
+#[tokio::test]
+async fn a_number_that_is_also_a_name_is_ambiguous() {
+    let (rt, mut d, mut r, v) = setup();
+    open_named(&rt, &["first", "2", "7"]);
+    let index_two = rt
+        .eval::<String>("return iota.buffer.list()[2].name")
+        .unwrap();
+    assert_eq!(index_two, "first");
+    let (messages, _) = run_typed(&rt, &mut d, &mut r, v, "kill-buffer 2 !");
+    assert_eq!(messages, ["more than one buffer matches 2"]);
+    assert_eq!(open_texts(&rt).len(), 3);
+    let (messages, _) = run_typed(&rt, &mut d, &mut r, v, "kill-buffer 7 !");
+    assert_eq!(messages, NOTHING_SAID);
+    assert_eq!(open_texts(&rt), ["2#1", "first#0"]);
+    let (messages, _) = run_typed(&rt, &mut d, &mut r, v, "kill-buffer 7 !");
+    assert_eq!(messages, ["no buffer 7"]);
+}
+
+/// What a command line cannot tell apart is not guessed: a name that ends in
+/// the bang, and names that differ in the blanks around them.
+#[tokio::test]
+async fn a_kill_that_reads_two_ways_closes_nothing() {
+    for names in [["git", "git !"], ["git", "git "]] {
+        let (rt, mut d, mut r, v) = setup();
+        open_named(&rt, &names);
+        let (messages, _) = run_typed(&rt, &mut d, &mut r, v, "kill-buffer git !");
+        assert_eq!(messages, ["more than one buffer matches git"], "{names:?}");
+        assert_eq!(open_texts(&rt).len(), 2, "{names:?}");
+    }
+}
+
+/// A file keeps being found by its path, whole or in part, once it has a name.
+#[tokio::test]
+async fn a_named_file_is_found_by_its_path_too() {
+    for (line, found) in [
+        ("b /tmp/dir/my file.txt", true),
+        ("b my file", true),
+        ("b my notes", true),
+        ("b other", false),
+    ] {
+        let (rt, mut d, mut r, v) = setup();
+        open_named(&rt, &["my notes", "scratch"]);
+        rt.exec(
+            r#"for _, buf in ipairs(iota.buffers()) do
+                 if buf:name() == "my notes" then buf:set_file_path("/tmp/dir/my file.txt") end
+               end"#,
+        )
+        .unwrap();
+        let (messages, shown) = run_typed(&rt, &mut d, &mut r, v, line);
+        if found {
+            assert_eq!(messages, NOTHING_SAID, "{line}");
+            assert_eq!(view_text(&rt, shown.unwrap()), "my notes#0", "{line}");
+        } else {
+            assert_eq!(messages, ["no buffer matches other"]);
+        }
+    }
+}
+
+/// An empty answer to `buffer` is the alternate itself, whatever other buffer
+/// has its name.
+#[tokio::test]
+async fn the_default_buffer_is_the_alternate_not_its_name() {
+    let (rt, mut d, mut r, v) = setup();
+    open_named(&rt, &["notes", "notes"]);
+    let first = run_typed(&rt, &mut d, &mut r, v, "b 3").1.unwrap();
+    assert_eq!(view_text(&rt, first), "notes#1");
+    let second = run_typed(&rt, &mut d, &mut r, first, "b 2").1.unwrap();
+    assert_eq!(view_text(&rt, second), "notes#0");
+
+    run_typed(&rt, &mut d, &mut r, second, "b");
+    key(&mut r, &rt, &mut d, second, "<cr>");
+    let (back, _) = focused(&rt);
+    assert_eq!(view_text(&rt, back), "notes#1");
+}
+
+/// The default may close while its prompt waits.
+#[tokio::test]
+async fn a_default_that_closed_meanwhile_is_not_replaced_by_another() {
+    let (rt, mut d, mut r, v) = setup();
+    open_named(&rt, &["notes", "notes-old"]);
+    let first = run_typed(&rt, &mut d, &mut r, v, "b 2").1.unwrap();
+    let second = run_typed(&rt, &mut d, &mut r, first, "b 1").1.unwrap();
+    run_typed(&rt, &mut d, &mut r, second, "b");
+    rt.exec("iota.buffers()[2]:close()").unwrap();
+    ui_effects(&rt);
+    key(&mut r, &rt, &mut d, second, "<cr>");
+    assert!(ui_effects(&rt).contains(&ui::UiEffect::Message("the buffer was closed".to_owned())),);
+    assert_eq!(view_text(&rt, second), "");
+}
+
+/// Completing a name that is partly typed replaces all of it.
+#[tokio::test]
+async fn completing_a_buffer_name_replaces_what_was_typed_of_it() {
+    for (package, command) in [
+        (VIM, "b"),
+        (VIM, "bd!"),
+        (VIM, "kill-buffer"),
+        (EMACS, "switch-to-buffer"),
+    ] {
+        for (typed, name) in [
+            ("git: io", "git: iota"),
+            ("git: ", "git: iota"),
+            ("/tmp/a.t", "/tmp/a.txt"),
+        ] {
+            let (rt, mut d, mut r, v) = package();
+            open_named(&rt, &[name]);
+            type_command(&rt, &mut d, &mut r, v, &format!("{command} {typed}"));
+            // Open the panel, select its first row, accept it.
+            for token in ["<tab>", "<tab>", "<cr>"] {
+                key(&mut r, &rt, &mut d, v, token);
+            }
+            let line = rt
+                .eval::<Option<String>>(
+                    "return iota.commandline.line(iota.buffers()[1]:views()[1])",
+                )
+                .unwrap();
+            assert_eq!(line, Some(format!("{command} {name}")), "{command} {typed}");
+        }
+    }
 }
 
 /// A name may hold a newline, and `list-buffers` still gives each buffer one

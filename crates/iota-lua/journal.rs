@@ -528,10 +528,16 @@ pub fn report_unkept(lua: &Lua) -> usize {
             (None, None) => continue,
         };
         unkept += 1;
-        let name = buffer.file_path().map_or("[No Name]", Utf8Path::as_str);
+        let name = label(buffer);
         log::error!("journal: the unsaved changes to {name} were not kept: {why}");
     }
     unkept
+}
+
+/// What a report calls the buffer, as `iota.buffer.name` does.
+fn label(buffer: &Buffer) -> &str {
+    let path = buffer.file_path().map(Utf8Path::as_str);
+    buffer.display_name().or(path).unwrap_or("[No Name]")
 }
 
 /// Settle finished jobs: a write that landed retires the journal it replaces;
@@ -830,7 +836,7 @@ fn spawn_writes(
         if buffer.len_bytes() > state.cap {
             if !entry.cap_reported {
                 entry.cap_reported = true;
-                let name = buffer.file_path().map_or("[No Name]", Utf8Path::as_str);
+                let name = label(buffer);
                 reports.push(UiEffect::BufferMessage {
                     buffer: id,
                     text: format!(
@@ -2321,6 +2327,34 @@ mod tests {
         assert!(drain(f.rt.lua()));
         assert!(ui_effects(&f.rt).is_empty(), "reported once");
         assert!(f.journals().is_empty());
+    }
+
+    #[test]
+    fn a_report_calls_a_buffer_what_iota_does() {
+        let mut buffer = iota_core::buffer::Buffer::new();
+        assert_eq!(label(&buffer), "[No Name]");
+        buffer.set_file_path(Some(Utf8PathBuf::from("/tmp/a.txt")));
+        assert_eq!(label(&buffer), "/tmp/a.txt");
+        buffer.set_display_name(Some("notes".to_owned()));
+        assert_eq!(label(&buffer), "notes");
+    }
+
+    #[tokio::test]
+    async fn the_cap_report_uses_the_buffers_name() {
+        let mut f = fixture();
+        f.open("a.txt", "one\n").await;
+        set_cap(f.rt.lua(), 8);
+        f.rt.exec(r#"BUF:set_name("git: iota")"#).unwrap();
+        ui_effects(&f.rt);
+        f.type_text("a long line ");
+        assert!(drain(f.rt.lua()));
+        assert_eq!(
+            ui_effects(&f.rt),
+            vec![UiEffect::BufferMessage {
+                buffer: f.buffer_id(),
+                text: "git: iota is over the 8-byte journal cap; not journaled".to_owned(),
+            }]
+        );
     }
 
     #[test]

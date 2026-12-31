@@ -122,8 +122,10 @@ pub(crate) fn render(
     last: Option<RenderState>,
     report: u64,
 ) -> Option<(Render, RenderState)> {
+    // Before anything is read or taken: this can run the user's Lua.
+    let buffer_id = lua.app_data_ref::<Editor>()?.view(core_view)?.buffer_id();
+    let hints = display::hints(lua, buffer_id);
     let (
-        buffer_id,
         mut top_line,
         height,
         version,
@@ -137,7 +139,6 @@ pub(crate) fn render(
     ) = {
         let mut editor = lua.app_data_mut::<Editor>()?;
         let view = editor.view(core_view)?;
-        let buffer_id = view.buffer_id();
         // G1-2/G1-5: the view carries its own height (last focuser/resizer
         // wins), read here in place of the per-connection height.
         let height = view.viewport_height() as u64;
@@ -163,7 +164,6 @@ pub(crate) fn render(
             view.overlay_epoch()
         };
         (
-            buffer_id,
             top_line,
             height,
             version,
@@ -228,7 +228,7 @@ pub(crate) fn render(
         caret,
         path,
         name,
-        hints: display::hints(lua, buffer_id),
+        hints,
         overlay_epoch,
         diag_epoch,
         syntax_epoch,
@@ -1000,6 +1000,38 @@ mod tests {
         dispatcher.install(runtime.lua()).unwrap();
         iota_lua::keymap::install(runtime.lua()).unwrap();
         (runtime, id, core_view)
+    }
+
+    /// Resolving a buffer's settings runs the user's Lua, which may do
+    /// anything a command may. It comes before a render reads the buffer, so
+    /// the render is of one state.
+    #[tokio::test]
+    async fn an_edit_made_while_settings_resolve_is_in_the_same_render() {
+        let (runtime, id, core_view) = runtime_with_view("one\ntwo\n").await;
+        let wire = WireViewId(1);
+        let (_, first) = render(runtime.lua(), core_view, wire, None, 0).unwrap();
+        runtime
+            .exec(
+                r#"local get = iota.settings.get
+                   iota.settings.get = function(...)
+                     iota.settings.get = get
+                     iota.buffers()[1]:insert(0, "x")
+                     return get(...)
+                   end
+                   iota.settings.set("tab_width", 4)"#,
+            )
+            .unwrap();
+        let (message, state) = render(runtime.lua(), core_view, wire, Some(first), 0).unwrap();
+        let version = {
+            let editor = runtime.lua().app_data_ref::<Editor>().unwrap();
+            editor.buffer(id).unwrap().version()
+        };
+        assert_eq!(state.version, version);
+        let Render::Delta(delta) = message else {
+            panic!("an edit on one line is a delta");
+        };
+        assert_eq!(delta.version, version);
+        assert_eq!(delta.lines[0].spans[0].text, "xone");
     }
 
     /// The selection is the last paint: it wins over the overlay it covers,

@@ -377,19 +377,26 @@ iota.command.define("noh", function(ctx) iota.command.run(ctx, "search-clear", {
 -- Buffers (item 79): the neutral switcher under vim's spellings.
 iota.command.define("e!", function(ctx, path) iota.command.run(ctx, "reload!", { path }) end,
   { desc = "Reload the file, discarding changes", params = file_param })
-iota.command.define("b", function(ctx) iota.command.run(ctx, "buffer", ctx.args) end, { desc = "Show a buffer by number or name" })
+local buffer_param = { "name", type = "buffer", optional = true }
+local kill_params = { buffer_param, { "force", type = "choice", choices = { "!" }, optional = true } }
+iota.command.define("b", function(ctx) iota.command.run(ctx, "buffer", ctx.args) end,
+  { desc = "Show a buffer by number or name", params = { buffer_param } })
 iota.command.define("bn", function(ctx) iota.command.run(ctx, "buffer-next", {}) end, { desc = "Show the next buffer" })
 iota.command.define("bp", function(ctx) iota.command.run(ctx, "buffer-prev", {}) end, { desc = "Show the previous buffer" })
 iota.command.define("bN", function(ctx) iota.command.run(ctx, "buffer-prev", {}) end, { desc = "Show the previous buffer" })
-iota.command.define("bd", function(ctx) iota.command.run(ctx, "kill-buffer", ctx.args) end, { desc = "Close a buffer by number or name" })
+iota.command.define("bd", function(ctx) iota.command.run(ctx, "kill-buffer", ctx.args) end,
+  { desc = "Close a buffer by number or name", params = kill_params })
 -- The bang follows the name it applies to; alone it means the focused buffer.
 local function kill_discarding(ctx)
   local name = ctx.args and ctx.args[1]
   iota.command.run(ctx, "kill-buffer", name and { name, "!" } or { "!" })
 end
-iota.command.define("bd!", kill_discarding, { desc = "Close a buffer by number or name, discarding changes" })
-iota.command.define("bdelete", function(ctx) iota.command.run(ctx, "kill-buffer", ctx.args) end, { desc = "Close a buffer by number or name" })
-iota.command.define("bdelete!", kill_discarding, { desc = "Close a buffer by number or name, discarding changes" })
+iota.command.define("bd!", kill_discarding,
+  { desc = "Close a buffer by number or name, discarding changes", params = { buffer_param } })
+iota.command.define("bdelete", function(ctx) iota.command.run(ctx, "kill-buffer", ctx.args) end,
+  { desc = "Close a buffer by number or name", params = kill_params })
+iota.command.define("bdelete!", kill_discarding,
+  { desc = "Close a buffer by number or name, discarding changes", params = { buffer_param } })
 iota.command.define("ls", function(ctx) iota.command.run(ctx, "list-buffers", {}) end, { desc = "List the open buffers" })
 iota.command.define("buffers", function(ctx) iota.command.run(ctx, "list-buffers", {}) end, { desc = "List the open buffers" })
 iota.command.define("nohlsearch", function(ctx) iota.command.run(ctx, "search-clear", {}) end, { desc = "Clear the search highlight" })
