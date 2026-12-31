@@ -38,7 +38,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use iota_client::gutter::{fill_of, has_line_numbers, view_label};
+use iota_client::gutter::{fill_of, has_line_numbers, sign_cell, view_label};
 use iota_client::layout::{Geometry, RowRef, is_cell_grid, unwrapped};
 use iota_client::{Client, ClientError, ViewState};
 use iota_protocol::{
@@ -1668,7 +1668,7 @@ impl App<'_> {
                     if has_line_numbers(lines.view) {
                         ensure_number(numbers, gfx, win, at.line);
                     }
-                    if let Some(sign) = paint::sign_cell(lines.hints(at.line)) {
+                    if let Some(sign) = sign_cell(lines.hints(at.line)) {
                         ensure_shaped(signs, gfx, client, win, at.line, &[sign], None);
                     }
                 }
@@ -2072,7 +2072,7 @@ impl App<'_> {
             let mut g_over: Vec<gfx::Quad> = Vec::new();
             if win.gutter_w > 0.0 {
                 for at in &visible[wi] {
-                    if let Some(sign) = paint::sign_cell(lines.hints(at.line)) {
+                    if let Some(sign) = sign_cell(lines.hints(at.line)) {
                         let style = client.style(sign.style);
                         paint::sign_quads(win, at.y, m, &style, &mut g_under, &mut g_over);
                     }
@@ -2210,7 +2210,7 @@ impl App<'_> {
                         custom_glyphs: &[],
                     });
                 }
-                let sign = paint::sign_cell(lines.hints(line));
+                let sign = sign_cell(lines.hints(line));
                 if let Some(sign) =
                     sign.and_then(|sign| signs.get(win.view, win.wrap, line, &[sign]))
                 {

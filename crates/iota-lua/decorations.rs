@@ -24,7 +24,7 @@ use iota_core::damage::Damage;
 use iota_core::editor::Editor;
 use iota_core::line_anchor::LineAnchorId;
 use iota_core::mark::{Bias, MarkId};
-use mlua::{ErrorContext, Lua, Table};
+use mlua::{ErrorContext, FromLua, Lua, Table, Value};
 use slotmap::SparseSecondaryMap;
 
 use crate::error::LuaResultExt;
@@ -246,6 +246,24 @@ impl NewItems {
     }
 }
 
+/// An offset or a line of an item. mlua's own conversion drops a fraction.
+struct Whole(usize);
+
+impl FromLua for Whole {
+    fn from_lua(value: Value, lua: &Lua) -> mlua::Result<Self> {
+        if !value.is_integer()
+            && let Some(number) = lua.coerce_number(value.clone())?
+            && number.fract() != 0.0
+        {
+            // Lua's words for it.
+            return Err(mlua::Error::external(
+                "number has no integer representation",
+            ));
+        }
+        usize::from_lua(value, lua).map(Self)
+    }
+}
+
 /// Read `items`. This calls Lua to resolve theme groups, so no app data may
 /// be borrowed.
 fn parse(lua: &Lua, items: &Table) -> mlua::Result<NewItems> {
@@ -267,18 +285,19 @@ fn parse(lua: &Lua, items: &Table) -> mlua::Result<NewItems> {
         lines: Vec::new(),
     };
     let mut parse_one = |item: Table, seq: u64| -> mlua::Result<()> {
-        let from: Option<usize> = item.raw_get(&from_key)?;
-        if let Some(from) = from {
+        if let Some(Whole(from)) = item.raw_get(&from_key)? {
+            let Whole(to) = item.raw_get(&to_key)?;
             new.ranges.push(NewRange {
                 from,
-                to: item.raw_get(&to_key)?,
+                to,
                 style: style_of(item.raw_get(&group_key)?)?,
                 seq,
             });
             return Ok(());
         }
-        let line: Option<usize> = item.raw_get(&line_key)?;
-        let line = line.ok_or_else(|| mlua::Error::external("neither a range nor a line item"))?;
+        let line: Option<Whole> = item.raw_get(&line_key)?;
+        let Whole(line) =
+            line.ok_or_else(|| mlua::Error::external("neither a range nor a line item"))?;
         let fill: Option<String> = item.raw_get(&fill_key)?;
         let sign: Option<Table> = item.raw_get(&sign_key)?;
         let mark = match (fill, sign) {
@@ -1103,6 +1122,10 @@ mod tests {
             "{ from = 0, to = 7, group = '1' }",
             "{ from = 0, to = 99, group = 'no such group' }",
             "{ from = -1, to = 2, group = '1' }",
+            "{ from = 0.5, to = 2, group = '1' }",
+            "{ from = 0, to = 2.5, group = '1' }",
+            "{ from = 0, to = '2.5', group = '1' }",
+            "{ line = 0.5, fill = '1' }",
             "{ line = 3, fill = '1' }",
             "{ line = 3, fill = 'no such group' }",
             "{ line = 0 }",

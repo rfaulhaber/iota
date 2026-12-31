@@ -1535,6 +1535,7 @@ dependencies = [
  "crossbeam-channel",
  "iota-protocol",
  "thiserror 2.0.21",
+ "unicode-segmentation",
  "unicode-width 0.2.0",
 ]
 
@@ -1581,7 +1582,6 @@ dependencies = [
  "sys-locale",
  "thiserror 2.0.21",
  "unicode-segmentation",
- "unicode-width 0.2.0",
  "wgpu",
  "winit",
 ]

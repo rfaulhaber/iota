@@ -810,13 +810,13 @@ go through it; completion has its own.
   "panel.selected" beneath the backgrounds its spans have;
   ~max_height~, ~max_width~; ~sticky = true~ to keep the panel
   when the caret leaves the anchor line or the text changes
-  (otherwise it closes by itself); ~priority~ (default 50) decides
-  which producer's panel shows when several are live;
+  (otherwise it closes by itself); ~priority~ (0 to 255, default 50)
+  decides which producer's panel shows when several are live;
   ~on_click(ctx, row, col)~ runs as a command when a row is clicked with
   the left button, ~row~ being the 0-based index into ~rows~ and ~col~
   the 0-based character in the row's text, or the text's length for a
-  click past it. All these numbers count from 0, and a negative one in
-  ~anchor~ or ~selected~ raises instead of counting from the end.
+  click past it. All these positions count from 0. A negative or
+  fractional number in the spec raises.
   Returns true, or false when the view is gone.
 - ~iota.panel.close(view, producer)~ :: Close ~producer~'s panel.
   Returns whether there was one.

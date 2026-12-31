@@ -25,7 +25,6 @@ bytemuck.workspace = true
 log.workspace = true
 thiserror.workspace = true
 unicode-segmentation.workspace = true
-unicode-width.workspace = true
 
 [dev-dependencies]
 iota-client = { path = "../iota-client", features = ["test-support"] }

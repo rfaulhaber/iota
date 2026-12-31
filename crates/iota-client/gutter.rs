@@ -6,8 +6,10 @@
 use std::borrow::Cow;
 
 use iota_protocol::{LineHint, StyleId, StyledSpan, ViewHint};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::layout::is_cell_grid;
+use crate::width::{cluster_width, painted};
 use crate::{ViewState, printable_line};
 
 /// The gutter's width in a window of `rows` rows from line `first_line`, each
@@ -58,11 +60,23 @@ fn digit_count(mut n: u64) -> u16 {
     digits
 }
 
-/// The text for the gutter's last cell. If the line has two, the last wins.
-pub fn sign_of(hints: &[LineHint]) -> Option<&StyledSpan> {
-    hints.iter().rev().find_map(|hint| match hint {
+/// What the gutter's last cell shows beside a line with these `hints`: always
+/// one cell of text, and `None` only without a sign. Of two signs the last wins.
+/// A longer one is cut to its first cell, a control character spelled out as a
+/// terminal is given it. One that begins with anything but a cell of text is a
+/// blank in its style: a wider character would cover the text beside it.
+pub fn sign_cell(hints: &[LineHint]) -> Option<StyledSpan> {
+    let sign = hints.iter().rev().find_map(|hint| match hint {
         LineHint::Sign(sign) => Some(sign),
         LineHint::Fill(_) => None,
+    })?;
+    let first = sign.text.graphemes(true).next().unwrap_or_default();
+    let first = painted(first, 1);
+    let cell = first.graphemes(true).next();
+    let cell = cell.filter(|cluster| cluster_width(cluster, 0, 1) == 1);
+    Some(StyledSpan {
+        text: cell.unwrap_or(" ").to_owned(),
+        style: sign.style,
     })
 }
 
@@ -152,10 +166,6 @@ mod tests {
 
     #[test]
     fn the_last_of_two_hints_wins() {
-        let sign = |text: &str| StyledSpan {
-            text: text.to_owned(),
-            style: StyleId(1),
-        };
         let hints = [
             LineHint::Fill(StyleId(2)),
             LineHint::Sign(sign("a")),
@@ -163,8 +173,45 @@ mod tests {
             LineHint::Sign(sign("b")),
         ];
         assert_eq!(fill_of(&hints), Some(StyleId(3)));
-        assert_eq!(sign_of(&hints), Some(&sign("b")));
+        assert_eq!(sign_cell(&hints), Some(sign("b")));
         assert_eq!(fill_of(&hints[1..2]), None);
-        assert_eq!(sign_of(&hints[..1]), None);
+        assert_eq!(sign_cell(&hints[..1]), None);
+    }
+
+    fn sign(text: &str) -> StyledSpan {
+        StyledSpan {
+            text: text.to_owned(),
+            style: StyleId(1),
+        }
+    }
+
+    #[test]
+    fn a_sign_is_one_cell() {
+        for (text, shown) in [
+            ("+", "+"),
+            ("~>", "~"),
+            ("e\u{301}x", "e\u{301}"),
+            // Spelled out, and cut there.
+            ("\u{1b}[", "^"),
+            ("\u{9b}", "<"),
+            // A blank, of whatever kind.
+            ("", " "),
+            (" ", " "),
+            ("\t", " "),
+            ("\n", " "),
+            ("\r\n", " "),
+            ("\u{200b}", " "),
+            ("\u{301}", " "),
+            // Wider than the cell there is for it.
+            ("漢", " "),
+            ("\u{1f44d}\u{1f3fb}", " "),
+        ] {
+            assert_eq!(
+                sign_cell(&[LineHint::Sign(sign(text))]),
+                Some(sign(shown)),
+                "{text:?}"
+            );
+        }
+        assert_eq!(sign_cell(&[]), None);
     }
 }

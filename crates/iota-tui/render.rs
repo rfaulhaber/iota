@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use iota_client::gutter::{fill_of, gutter_cells, has_line_numbers, sign_of, view_label};
+use iota_client::gutter::{fill_of, gutter_cells, has_line_numbers, sign_cell, view_label};
 use iota_client::layout::{Geometry, RowRef, unwrapped, wraps};
 use iota_client::panel::{PanelSpot, place_panel};
 use iota_client::{Client, ViewState};
@@ -620,8 +620,8 @@ fn render_text(
                 if has_line_numbers(view) {
                     spans.push(gutter_span(index, present.is_some(), gutter - 1));
                 }
-                spans.push(match sign_of(hints) {
-                    Some(sign) => sign_span(sign, &style_of, tab_width),
+                spans.push(match sign_cell(hints) {
+                    Some(sign) => Span::styled(sign.text, to_ratatui(style_of(sign.style))),
                     None => Span::styled(" ", GUTTER),
                 });
             }
@@ -747,22 +747,6 @@ fn gutter_span(index: u64, present: bool, width: u16) -> Span<'static> {
         format!("{:<pad$}", "~")
     };
     Span::styled(text, GUTTER)
-}
-
-/// `sign` cut to its first cell. A character wider than one leaves the cell
-/// blank: painted whole it would cover the text beside it.
-fn sign_span(
-    sign: &StyledSpan,
-    style_of: impl Fn(StyleId) -> ProtoStyle,
-    tab_width: u16,
-) -> Span<'static> {
-    let painted = width::painted_line(&sign.text, tab_width);
-    let first = painted
-        .graphemes(true)
-        .next()
-        .filter(|cluster| width::cluster_width(cluster, 0, tab_width) == 1)
-        .unwrap_or(" ");
-    Span::styled(first.to_owned(), to_ratatui(style_of(sign.style)))
 }
 
 /// Paint `panel` over `text_area` (CP-1) and return the screen cells it

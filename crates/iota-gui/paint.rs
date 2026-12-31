@@ -8,15 +8,13 @@ use std::collections::HashMap;
 
 use glyphon::cosmic_text::{LayoutGlyph, LayoutLine};
 use iota_client::ViewState;
-use iota_client::gutter::{fill_of, gutter_cells, sign_of};
+use iota_client::gutter::{fill_of, gutter_cells};
 use iota_client::layout::{RowRef, wraps};
 use iota_client::panel::{PanelSpot, place_panel};
 use iota_protocol::{
     CursorShape, Layout, LineHint, Panel, PanelAnchor, PanelRow, Rgb, Style as ProtoStyle, StyleId,
     StyledSpan, ViewId,
 };
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 use crate::gfx::{BG_SRGB, DEFAULT_FG, Quad, base_attrs, lin};
 use crate::grid::{Laid, grid_geometry};
@@ -1358,18 +1356,6 @@ pub(crate) fn number_x(win: &WinRect, m: CellMetrics, width: f32) -> Option<f32>
     (x > win.x - 0.5).then_some(x)
 }
 
-/// The sign beside a line with these `hints`, cut to its first grapheme
-/// cluster. A cluster that is not one cell wide leaves the cell blank, as in
-/// the TUI: half of it says nothing.
-pub(crate) fn sign_cell(hints: &[LineHint]) -> Option<StyledSpan> {
-    let sign = sign_of(hints)?;
-    let first = sign.text.graphemes(true).next()?;
-    (first.width() == 1).then(|| StyledSpan {
-        text: first.to_owned(),
-        style: sign.style,
-    })
-}
-
 /// The background and decorations of a sign over its whole cell.
 pub(crate) fn sign_quads(
     win: &WinRect,
@@ -2076,26 +2062,6 @@ pub(crate) mod tests {
         assert_eq!((over[0].pos[0], over[0].size[0]), (30.0, 10.0));
         assert!(win.clip_to_gutter(under[0]).is_some());
         assert!(win.clip_to_text(under[0]).is_none());
-    }
-
-    #[test]
-    fn a_sign_is_cut_to_its_first_cluster() {
-        for (text, shown) in [
-            ("~>", Some("~")),
-            ("e\u{301}x", Some("e\u{301}")),
-            ("\u{1b}[", Some("\u{1b}")),
-            ("", None),
-            // Wider than the cell there is for it.
-            ("漢", None),
-            ("\u{1f44d}\u{1f3fb}", None),
-        ] {
-            assert_eq!(
-                sign_cell(&[LineHint::Sign(span(text, 1))]),
-                shown.map(|text| span(text, 1)),
-                "{text:?}"
-            );
-        }
-        assert_eq!(sign_cell(&[]), None);
     }
 
     #[test]

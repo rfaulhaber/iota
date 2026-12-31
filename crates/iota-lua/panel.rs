@@ -231,14 +231,25 @@ fn style_of(lua: &Lua, cache: &mut HashMap<String, u32>, group: &str) -> u32 {
     id
 }
 
+/// `spec[field]`, a count or an index.
+fn whole(spec: &Table, field: &str) -> mlua::Result<Option<usize>> {
+    match spec.get::<Value>(field)? {
+        Value::Nil => Ok(None),
+        Value::Integer(i) if i >= 0 => Ok(Some(i as usize)),
+        _ => Err(bad(format!("spec.{field} must be a non-negative integer"))),
+    }
+}
+
 fn parse_spec(lua: &Lua, spec: &Table) -> mlua::Result<Spec> {
     let producer: String = spec
         .get::<Option<String>>("producer")?
         .filter(|name| !name.is_empty())
         .ok_or_else(|| bad("spec.producer must be a non-empty string"))?;
-    let priority = spec
-        .get::<Option<u8>>("priority")?
-        .unwrap_or_else(|| default_priority(&producer));
+    let priority = match spec.get::<Value>("priority")? {
+        Value::Nil => default_priority(&producer),
+        Value::Integer(i @ 0..=255) => i as u8,
+        _ => return Err(bad("spec.priority must be an integer from 0 to 255")),
+    };
     let anchor = match spec.get::<Value>("anchor")? {
         Value::String(s) if s.to_string_lossy() == "echo" => SpecAnchor::EchoArea,
         Value::Table(anchor) => {
@@ -260,11 +271,8 @@ fn parse_spec(lua: &Lua, spec: &Table) -> mlua::Result<Spec> {
             ));
         }
     };
-    let max_width = spec.get::<Option<usize>>("max_width")?.unwrap_or(60).max(1);
-    let max_height = spec
-        .get::<Option<usize>>("max_height")?
-        .unwrap_or(10)
-        .max(1);
+    let max_width = whole(spec, "max_width")?.unwrap_or(60).max(1);
+    let max_height = whole(spec, "max_height")?.unwrap_or(10).max(1);
     let raw_rows: Table = spec
         .get::<Option<Table>>("rows")?
         .ok_or_else(|| bad("spec.rows must be a list"))?;
@@ -296,11 +304,7 @@ fn parse_spec(lua: &Lua, spec: &Table) -> mlua::Result<Spec> {
         }
         rows.push(spans);
     }
-    let selected = match spec.get::<Value>("selected")? {
-        Value::Nil => None,
-        Value::Integer(i) if i >= 0 => Some(i as usize),
-        _ => return Err(bad("spec.selected must be a non-negative integer")),
-    };
+    let selected = whole(spec, "selected")?;
     Ok(Spec {
         producer,
         priority,
@@ -313,7 +317,7 @@ fn parse_spec(lua: &Lua, spec: &Table) -> mlua::Result<Spec> {
         },
         max_height,
         sticky: spec.get::<Option<bool>>("sticky")?.unwrap_or(false),
-        version: spec.get::<Option<u64>>("version")?,
+        version: whole(spec, "version")?.map(|version| version as u64),
     })
 }
 
@@ -1181,6 +1185,34 @@ mod tests {
             (
                 r#"{ producer = "x", anchor = "echo", rows = { "r" }, on_click = "f" }"#,
                 "on_click",
+            ),
+            (
+                r#"{ producer = "x", anchor = "echo", rows = { "r" }, max_height = -1 }"#,
+                "spec.max_height must be a non-negative integer",
+            ),
+            (
+                r#"{ producer = "x", anchor = "echo", rows = { "r" }, max_height = 2.5 }"#,
+                "spec.max_height must be a non-negative integer",
+            ),
+            (
+                r#"{ producer = "x", anchor = "echo", rows = { "r" }, max_width = 2.5 }"#,
+                "spec.max_width must be a non-negative integer",
+            ),
+            (
+                r#"{ producer = "x", anchor = "echo", rows = { "r" }, version = -1 }"#,
+                "spec.version must be a non-negative integer",
+            ),
+            (
+                r#"{ producer = "x", anchor = "echo", rows = { "r" }, priority = -1 }"#,
+                "spec.priority must be an integer from 0 to 255",
+            ),
+            (
+                r#"{ producer = "x", anchor = "echo", rows = { "r" }, priority = 50.5 }"#,
+                "spec.priority must be an integer from 0 to 255",
+            ),
+            (
+                r#"{ producer = "x", anchor = "echo", rows = { "r" }, priority = 256 }"#,
+                "spec.priority must be an integer from 0 to 255",
             ),
         ] {
             let message = runtime
