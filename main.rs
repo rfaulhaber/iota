@@ -196,7 +196,7 @@ fn run_daemon(config: Option<Utf8PathBuf>) -> bool {
     // The accept thread owns the `SocketListener` and is blocked in `accept()`
     // when shutdown arrives, so its Drop (which normally removes the socket
     // file) never runs; remove it here instead.
-    let _ = fs_err::remove_file(&socket);
+    iota_protocol::remove_socket_file(&socket);
     served.is_ok()
 }
 

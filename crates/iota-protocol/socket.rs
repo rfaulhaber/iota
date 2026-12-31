@@ -474,7 +474,16 @@ impl SocketListener {
 
 impl Drop for SocketListener {
     fn drop(&mut self) {
-        let _ = fs_err::remove_file(&self.path);
+        remove_socket_file(&self.path);
+    }
+}
+
+/// Delete the socket file at `path`, for a daemon that is stopping. Only on Unix
+/// is there one: a Windows pipe is not a file, and a file at `path` is someone
+/// else's.
+pub fn remove_socket_file(path: &str) {
+    if cfg!(unix) {
+        let _ = fs_err::remove_file(path);
     }
 }
 
