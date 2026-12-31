@@ -450,6 +450,7 @@ impl Server {
             pending_requests: HashMap::new(),
             command_owners: HashMap::new(),
             detaching: HashSet::new(),
+            announcements: Vec::new(),
             stop_by: None,
         };
         Some((serve, events_rx))
@@ -568,6 +569,8 @@ struct ServeLoop {
     /// effects may address the departing session itself, whose dead transport
     /// fails the send and routes back into [`Self::remove_session`].
     detaching: HashSet<ConnId>,
+    /// Announcements that nobody was attached to hear, for the next client.
+    announcements: Vec<String>,
     /// When the server stops whether or not the `before-quit` handlers have
     /// finished, once a [`Stopper`] has asked it to.
     stop_by: Option<Instant>,
@@ -1220,7 +1223,7 @@ impl ServeLoop {
         self.close_left_split(id);
         let AfterInput { gone, shutdown } = match routed {
             Routed::Handled { gone } => AfterInput {
-                gone,
+                gone: gone || self.deliver_held(id),
                 shutdown: false,
             },
             Routed::Gone => AfterInput {
@@ -1318,7 +1321,8 @@ impl ServeLoop {
     /// Status/message effects go to the segment's owner only. `None` (the
     /// owner already left) drops them; the buffer-addressed forms
     /// ([`UiEffect::BufferStatus`], [`UiEffect::BufferMessage`]) go to
-    /// every session with a visible window on the buffer, owner or not. A
+    /// every session with a visible window on the buffer, owner or not. An
+    /// [`UiEffect::Announcement`] goes to every session, or waits for one. A
     /// [`UiEffect::CursorStyle`] goes to every session focused on the tagged
     /// view — mirrors included, since a shared caret shares its shape —
     /// translated to each session's own wire id. `quit` / `shutdown` verbs are
@@ -1376,6 +1380,11 @@ impl ServeLoop {
                     acting_gone |= owner_gone;
                     failed.extend(others);
                 }
+                UiEffect::Announcement(text) => {
+                    let (owner_gone, others) = self.announce(text, owner);
+                    acting_gone |= owner_gone;
+                    failed.extend(others);
+                }
                 UiEffect::Quit => outcome.quit = true,
                 UiEffect::Shutdown => outcome.shutdown = true,
                 UiEffect::CancelPending => outcome.cancel_pending = true,
@@ -1430,6 +1439,55 @@ impl ServeLoop {
             self.remove_session(sid);
         }
         (outcome, acting_gone)
+    }
+
+    /// Send `text` to the message area of every connected client, or hold it for
+    /// the next one when there is none. A session on its way out does not
+    /// count, since it will not show it. Returns whether the send to `owner`
+    /// failed, and the other sessions it failed for.
+    fn announce(&mut self, text: String, owner: Option<ConnId>) -> (bool, Vec<ConnId>) {
+        let (mut heard, mut owner_gone, mut failed) = (false, false, Vec::new());
+        for (&id, session) in &self.sessions {
+            if session.conn.negotiated.is_none() || self.detaching.contains(&id) {
+                continue;
+            }
+            let message = ServerNotification::MessageArea { text: text.clone() };
+            if session
+                .transport
+                .send(FromServer::Notification(message))
+                .is_ok()
+            {
+                heard = true;
+            } else if Some(id) == owner {
+                owner_gone = true;
+            } else {
+                failed.push(id);
+            }
+        }
+        if !heard && !self.announcements.contains(&text) {
+            self.announcements.push(text);
+        }
+        (owner_gone, failed)
+    }
+
+    /// Send the held announcements to `id` once it has connected. Returns whether
+    /// a send failed.
+    fn deliver_held(&mut self, id: ConnId) -> bool {
+        let Some(session) = self.sessions.get(&id) else {
+            return false;
+        };
+        if session.conn.negotiated.is_none() {
+            return false;
+        }
+        std::mem::take(&mut self.announcements)
+            .into_iter()
+            .any(|text| {
+                let message = ServerNotification::MessageArea { text };
+                session
+                    .transport
+                    .send(FromServer::Notification(message))
+                    .is_err()
+            })
     }
 
     /// Send `notification` once to every session with a visible window
@@ -11638,6 +11696,116 @@ mod tests {
     }
 
     // ── The file watcher and buffer-addressed reports ────────────────────
+
+    /// A server whose session writes all fail, because a file sits where the
+    /// `sessions` directory belongs. Failed automatic saves go to `tx`.
+    fn unsaveable_server(
+        dir: &camino::Utf8Path,
+        idle: Duration,
+        tx: crossbeam_channel::Sender<String>,
+    ) -> Server {
+        fs_err::create_dir_all(dir.join("state")).unwrap();
+        fs_err::write(dir.join("state/sessions"), "in the way").unwrap();
+        let srv = journaling_server(dir, idle, tx);
+        srv.load_config(
+            r#"local announce = iota.__announce
+               iota.__announce = function(t) record("said " .. t); return announce(t) end"#,
+        )
+        .unwrap();
+        srv
+    }
+
+    fn not_saved(message: &FromServer) -> bool {
+        matches!(message, FromServer::Notification(ServerNotification::MessageArea { text })
+            if text.starts_with("session: not saved"))
+    }
+
+    fn await_said(log: &crossbeam_channel::Receiver<String>) {
+        while !log
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .starts_with("said session: not saved")
+        {}
+    }
+
+    /// A temporary directory holding `a.txt`, and that file's path.
+    fn one_file() -> (tempfile::TempDir, camino::Utf8PathBuf, String) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = camino::Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+        let path = dir.join("a.txt").into_string();
+        fs_err::write(&path, "one\n").unwrap();
+        (temp, dir, path)
+    }
+
+    /// The timer's save has no owner, and its failure still reaches the client
+    /// without further input. It stops the timer, but quitting tries again,
+    /// which succeeds once the directory can be written.
+    #[test]
+    fn a_failed_timer_save_is_shown_and_quit_tries_again() {
+        for repaired in [false, true] {
+            let (_temp, dir, path) = one_file();
+            let (client, server) = in_process();
+            let (tx, _log) = crossbeam_channel::unbounded::<String>();
+            let handle = std::thread::spawn({
+                let dir = dir.clone();
+                move || unsaveable_server(&dir, Duration::from_millis(50), tx).run(server)
+            });
+            hello(&client);
+            client.send(execute_with("edit", &[&path])).unwrap();
+            let rx = client.receiver_clone();
+            assert!(wait_for(&rx, Duration::from_secs(5), &not_saved));
+            if repaired {
+                fs_err::remove_file(dir.join("state/sessions")).unwrap();
+            }
+            client.send(execute("quit")).unwrap();
+            let mut said_again = false;
+            while let Ok(m) = rx.recv_timeout(Duration::from_secs(5)) {
+                said_again |= not_saved(&m);
+                if matches!(m, FromServer::Notification(ServerNotification::Shutdown)) {
+                    break;
+                }
+            }
+            handle.join().unwrap().unwrap();
+            assert_eq!(said_again, !repaired);
+            assert_eq!(dir.join("state/sessions").is_dir(), repaired);
+        }
+    }
+
+    /// The save made as a client leaves is reported to the clients that stay,
+    /// or, when none is connected yet, to the next one to connect.
+    #[test]
+    fn a_failed_disconnect_save_is_shown_to_whoever_is_left_or_comes_next() {
+        for connected in [true, false] {
+            let (_temp, dir, path) = one_file();
+            let (client_a, server_a) = in_process();
+            let (client_b, server_b) = in_process();
+            let (tx, log) = crossbeam_channel::unbounded::<String>();
+            let handle = std::thread::spawn(move || {
+                unsaveable_server(&dir, Duration::from_secs(600), tx)
+                    .serve(None, vec![server_a, server_b])
+            });
+            hello(&client_a);
+            if connected {
+                hello(&client_b);
+            }
+            client_a.send(execute_with("edit", &[&path])).unwrap();
+            recv_render_containing(&client_a, "one");
+            client_a
+                .send(FromClient::Notification(ClientNotification::Goodbye))
+                .unwrap();
+            await_said(&log);
+            if !connected {
+                hello(&client_b);
+            }
+            let rx = client_b.receiver_clone();
+            let shown = wait_for(&rx, Duration::from_secs(5), &not_saved);
+            client_b
+                .send(FromClient::Notification(ClientNotification::Goodbye))
+                .unwrap();
+            handle.join().unwrap().unwrap();
+            assert!(shown, "connected before the failure: {connected}");
+        }
+    }
 
     /// Whether a message satisfying `wanted` arrives on `rx` within
     /// `timeout`; what precedes it is consumed.

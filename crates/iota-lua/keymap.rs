@@ -9462,6 +9462,81 @@ pub(crate) mod tests {
         .unwrap();
     }
 
+    /// Type `name` at cua's command line and submit it.
+    async fn mx(r: &mut InputRouter, rt: &LuaRuntime, d: &mut Dispatcher, v: ViewId, name: &str) {
+        key(r, rt, d, v, "M-x");
+        for c in name.chars() {
+            key(r, rt, d, v, &c.to_string());
+        }
+        key(r, rt, d, v, "<cr>");
+        drive_io(rt, d).await;
+    }
+
+    /// Open a file in the default workspace, switch to another project, save
+    /// that one's session if `save_other`, let the journal timer fire if
+    /// `tick`, and quit with C-q. Returns whether the default workspace's
+    /// session file was written at all.
+    async fn quit_after_visiting_another_workspace(save_other: bool, tick: bool) -> bool {
+        let (rt, mut d, mut r, v) = setup_cua();
+        let (dir, root) = session_fixture(&rt);
+        let base = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let other = base.join("other");
+        fs_err::create_dir_all(other.join(".git")).unwrap();
+        let file = root.join("a.txt");
+        edit(&mut r, &rt, &mut d, v, file.as_str(), "a\n").await;
+        drain_layouts(&rt);
+        cmd(&mut r, &rt, &mut d, v, "workspace-open", &[other.as_str()]);
+        let (_c, on_other, _w) = last_layout(&rt);
+        if save_other {
+            mx(&mut r, &rt, &mut d, on_other, "session-save").await;
+            // Positive control: the other workspace's file was written.
+            let other_file: String = rt
+                .eval("return iota.session.file(iota.workspace.list()[2])")
+                .unwrap();
+            assert!(camino::Utf8Path::new(&other_file).exists(), "{other_file}");
+        }
+        assert!(!session_file(&rt).exists(), "nothing saved the default yet");
+        if tick {
+            rt.exec(r#"iota.hook.run("journal-tick", {})"#).unwrap();
+            d.drain_spawns(rt.lua());
+            drive_io(&rt, &mut d).await;
+        }
+        key(&mut r, &rt, &mut d, on_other, "C-q");
+        drive_io(&rt, &mut d).await;
+        assert!(
+            ui_effects(&rt)
+                .iter()
+                .any(|e| matches!(e, ui::UiEffect::Quit)),
+            "C-q did quit"
+        );
+        session_file(&rt).exists()
+    }
+
+    #[tokio::test]
+    async fn quit_saves_the_default_session_after_another_was_saved() {
+        assert!(
+            quit_after_visiting_another_workspace(false, false).await,
+            "control: without the other save, quit writes the default session"
+        );
+        assert!(
+            quit_after_visiting_another_workspace(true, false).await,
+            "quit after session-save in another workspace wrote no default session"
+        );
+    }
+
+    /// The journal timer firing after the other save does not rescue it.
+    #[tokio::test]
+    async fn the_timer_saves_the_default_session_after_another_was_saved() {
+        assert!(
+            quit_after_visiting_another_workspace(false, true).await,
+            "control: the tick writes the default session"
+        );
+        assert!(
+            quit_after_visiting_another_workspace(true, true).await,
+            "neither the tick nor quit wrote the default session"
+        );
+    }
+
     #[tokio::test]
     async fn session_end_save_writes_a_caret_only_change() {
         let (rt, mut d, mut r, v) = setup();

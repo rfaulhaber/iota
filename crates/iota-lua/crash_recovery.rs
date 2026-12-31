@@ -59,6 +59,7 @@ fn install_recorders(rt: &LuaRuntime) {
         end
         iota.status = record("status")
         iota.message = record("message")
+        iota.__announce = record("announcement")
         iota.command.define("caret_at", function(ctx)
           local at = tonumber(ctx.args[1])
           ctx.view:set_selections({ { anchor = at, head = at } })
@@ -1584,7 +1585,7 @@ async fn the_tick_stops_after_a_failed_write() {
     let first = said(&fx.rt);
     assert_eq!(first.len(), 1, "{first:?}");
     assert!(
-        first[0].starts_with("message: session: not saved: "),
+        first[0].starts_with("announcement: session: not saved: "),
         "{first:?}"
     );
 

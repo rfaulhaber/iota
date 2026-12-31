@@ -27,12 +27,14 @@ iota.settings.define{
 local VERSION = 1
 local POSITION_CAP = 500
 
--- Whether anything a session records has changed since the last save.
--- The journal tick saves only when it is set; a session-end save does not
--- consult it, since a caret move never sets it.
+-- Whether anything a session records has changed since the default workspace's
+-- last save. That is the one session saved automatically: the journal tick
+-- saves only when this is set, and a session-end save does not consult it once
+-- the file has been written, since a caret move never sets it.
 local dirty = false
--- Set by a failed write to the state directory: automatic saves stop for the
--- process rather than report the same failure each time.
+-- Set by a failed write to the state directory, cleared by one that succeeds.
+-- The timer stops saving meanwhile rather than report the same failure every
+-- few seconds; the save at a session's end is still tried.
 local write_failed = false
 -- session file -> the body last written to it: the serialized session without
 -- its `saved` stamp, which changes on every save and so cannot show whether
@@ -240,7 +242,7 @@ local function prepare(ctx)
     return iota.serialize(data), body
   end)
   if not ok then return nil, { code = "serialize", message = tostring(text) } end
-  dirty = false
+  if ws == iota.workspace.current() then dirty = false end
   return file, text, body
 end
 
@@ -254,6 +256,7 @@ local function write(file, text, body)
   end
   last_body[file] = body
   refused[file] = nil
+  write_failed = false
   return true
 end
 
@@ -267,19 +270,25 @@ function iota.session.save(ctx)
   return write(file, text, body)
 end
 
--- The save made at a session's end (from a hook), attempted only until a
--- write has failed. Nothing saves after it, so it is prepared even when only a
--- caret moved, which `dirty` does not see. The write is skipped when the state
--- is what the file last received. Before this process has written the file, an
--- untouched session is skipped instead, so that one that was never restored or
--- edited does not replace the saved one. Returns the prepared
--- `file, text, body`, or nil.
+-- Report an automatic save that failed. No client asked for it, and the one
+-- that is quitting will not see it, so it goes to the log and to everyone.
+local function report_unsaved(why)
+  local text = "session: not saved: " .. why
+  if iota.log then iota.log("warn", text) end
+  iota.__announce(text)
+end
+
+-- The save made at a session's end (from a hook). Nothing saves after it, so
+-- it is prepared even when only a caret moved, which `dirty` does not see. The
+-- write is skipped when the state is what the file last received. Before this
+-- process has written the file, an untouched session is skipped instead, so
+-- that one that was never restored or edited does not replace the saved one.
+-- Returns the prepared `file, text, body`, or nil.
 local function stage_final(ctx)
-  if write_failed then return nil end
   local touched = dirty
   local file, text, body = prepare(ctx)
   if not file then
-    if text.code ~= "unavailable" then iota.message("session: not saved: " .. text.message) end
+    if text.code ~= "unavailable" then report_unsaved(text.message) end
     return nil
   end
   local last = last_body[file]
@@ -297,7 +306,7 @@ local function publish(file, text, body, retried)
   else
     write_failed = true
   end
-  iota.message("session: not saved: " .. err.message)
+  report_unsaved(err.message)
 end
 
 -- The save the journal's tick makes [yields]. `write` marks the session
@@ -305,7 +314,7 @@ end
 local function tick_save()
   local file, text, body = prepare(nil)
   if not file then
-    if text.code ~= "unavailable" then iota.message("session: not saved: " .. text.message) end
+    if text.code ~= "unavailable" then report_unsaved(text.message) end
     return
   end
   publish(file, text, body, true)
@@ -621,7 +630,6 @@ iota.command.define("session-save", function(ctx)
     iota.message("session-save: " .. err.message)
     return
   end
-  write_failed = false
   iota.status("saved " .. iota.session.file(acting_workspace(ctx)))
 end, { desc = "Write this workspace's session file now" })
 
