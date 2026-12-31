@@ -276,7 +276,7 @@ A journal is foreign to every process except the one that wrote it, or one that 
 
 ** Quitting with unsaved changes
 
-Since the journal keeps unsaved text, =quit= does not ask about it: the journals are written first and the message =N unsaved buffers kept for recovery= is shown.
+Since the journal keeps unsaved text, =quit= does not ask about it: the journals are written first and the message =N unsaved buffers kept for recovery= is shown. The terminal client prints it once the shell is back. The GUI closes without showing it.
 
 When some buffer's text would be lost, =quit= and =shutdown= ask =N unsaved buffers will be lost, not kept for recovery; quit anyway? (y/n)= (or =shut down anyway?=), and any answer that does not start with =y= or =Y= cancels. Text would be lost when journaling is off for the buffer, the buffer is over the cap, its path cannot be journaled, there is no state directory, or the write fails or does not finish within 5 seconds. The buffers are counted again after the answer, since other clients can edit while the question waits.
 

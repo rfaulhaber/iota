@@ -26,6 +26,7 @@ use crossterm::event::{
     Event, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
+use crossterm::style::Print;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
@@ -84,8 +85,12 @@ pub fn run(client: &mut Client, options: Options) -> io::Result<()> {
     let _caught = signal::catch_termination()?;
     let mut terminal = setup()?;
     let mut display = Display::new(options.tab_width);
-    let outcome = event_loop(&mut terminal, client, &mut display);
+    let mut last_message = String::new();
+    let outcome = event_loop(&mut terminal, client, &mut display, &mut last_message);
     let restored = restore(&mut terminal);
+    if let Some(text) = farewell(client, &last_message, options.tab_width) {
+        let _ = writeln!(io::stderr(), "{text}");
+    }
     // Best-effort: lets the server reclaim this session immediately instead
     // of waiting on socket EOF to notice the process exited.
     let _ = client.goodbye();
@@ -93,7 +98,13 @@ pub fn run(client: &mut Client, options: Options) -> io::Result<()> {
     outcome.and(restored)
 }
 
-fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -> io::Result<()> {
+/// `last_message` is left holding the message the screen last showed.
+fn event_loop(
+    terminal: &mut Term,
+    client: &mut Client,
+    display: &mut Display,
+    last_message: &mut String,
+) -> io::Result<()> {
     // Set once per run: the handlers are `'static` closures stored inside
     // `client`, not something threaded through the loop by value.
     let overlay_dirty = Rc::new(Cell::new(false));
@@ -127,6 +138,7 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
             break;
         }
         paint(terminal, client, display, &mut painted)?;
+        client.message().clone_into(last_message);
 
         let wait = if std::mem::take(&mut settling) {
             SETTLE
@@ -289,6 +301,15 @@ fn ended(client: &Client) -> io::Result<()> {
     Ok(())
 }
 
+/// What the server said as it ended the session, such as how much unsaved text it
+/// kept, for the terminal the user is back in: the screen was gone before it
+/// could be painted. `shown` is the message that was painted last.
+fn farewell(client: &Client, shown: &str, tab_width: u16) -> Option<String> {
+    let text = client.message();
+    let unseen = !client.is_running() && !text.is_empty() && text != shown;
+    unseen.then(|| width::painted_line(text, tab_width))
+}
+
 /// Forward the client's drawable area and block for the resulting render.
 /// `height` drops one row for the status line, which is client chrome that
 /// the server never lays buffer text into. Guarded at `height >= 2` so a
@@ -436,7 +457,8 @@ fn setup() -> io::Result<Term> {
         stdout,
         EnterAlternateScreen,
         EnableMouseCapture,
-        EnableBracketedPaste
+        EnableBracketedPaste,
+        Print(key::ALT_SENDS_ESCAPE)
     )?;
 
     let default_hook = std::panic::take_hook();
@@ -445,6 +467,7 @@ fn setup() -> io::Result<Term> {
         let _ = execute!(
             io::stdout(),
             SetCursorStyle::DefaultUserShape,
+            Print(key::RESTORE_ALT),
             DisableBracketedPaste,
             DisableMouseCapture,
             LeaveAlternateScreen,
@@ -465,6 +488,7 @@ fn restore(terminal: &mut Term) -> io::Result<()> {
     execute!(
         terminal.backend_mut(),
         SetCursorStyle::DefaultUserShape,
+        Print(key::RESTORE_ALT),
         DisableBracketedPaste,
         DisableMouseCapture,
         LeaveAlternateScreen
@@ -2177,6 +2201,48 @@ mod tests {
         // The hang-up behind the goodbye is not an error.
         assert!(client.drain().is_err());
         assert!(ended(&client).is_ok());
+    }
+
+    #[test]
+    fn a_message_that_comes_with_the_shutdown_is_left_for_the_shell() {
+        let (mut client, server) = connected();
+        let say = |text: &str| {
+            let text = text.to_owned();
+            server
+                .send(FromServer::Notification(ServerNotification::MessageArea {
+                    text,
+                }))
+                .unwrap();
+        };
+        say("saved");
+        client.drain().unwrap();
+        assert_eq!(farewell(&client, "", 8), None, "the session goes on");
+
+        let shown = client.message().to_owned();
+        say("1 unsaved \x1b buffer");
+        server
+            .send(FromServer::Notification(ServerNotification::Shutdown))
+            .unwrap();
+        client.drain().unwrap();
+        assert_eq!(
+            farewell(&client, &shown, 8).as_deref(),
+            Some("1 unsaved ^[ buffer")
+        );
+    }
+
+    #[test]
+    fn a_message_that_was_on_screen_is_not_repeated_after_the_shutdown() {
+        let (mut client, server) = connected();
+        server
+            .send(FromServer::Notification(ServerNotification::MessageArea {
+                text: "saved".to_owned(),
+            }))
+            .unwrap();
+        server
+            .send(FromServer::Notification(ServerNotification::Shutdown))
+            .unwrap();
+        client.drain().unwrap();
+        assert_eq!(farewell(&client, "saved", 8), None);
     }
 
     #[test]

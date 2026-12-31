@@ -5,6 +5,20 @@
 use crossterm::event::{KeyCode as CtCode, KeyEvent as CtKey, KeyEventKind, KeyModifiers};
 use iota_protocol::{KeyCode, KeyEvent, Modifiers};
 
+/// Asks the terminal to send Alt as an Escape before the key, which is how
+/// crossterm reads it. xterm sends the character with its high bit set instead
+/// unless its `metaSendsEscape` mode (1036) is on, so Alt with `x` would type
+/// `ø`. The mode is saved first for [`RESTORE_ALT`]. Terminals without it ignore
+/// both. A Windows console reports keys as events and needs neither.
+pub(crate) const ALT_SENDS_ESCAPE: &str = if cfg!(windows) {
+    ""
+} else {
+    "\x1b[?1036s\x1b[?1036h"
+};
+
+/// Puts back what [`ALT_SENDS_ESCAPE`] changed.
+pub(crate) const RESTORE_ALT: &str = if cfg!(windows) { "" } else { "\x1b[?1036r" };
+
 /// Convert a crossterm key event into a protocol [`KeyEvent`], or `None` for a
 /// key with no protocol form or a `Release` event (which some platforms report
 /// and which would otherwise double every keystroke).
