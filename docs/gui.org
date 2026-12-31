@@ -350,11 +350,22 @@ text and not the window: its new =top_line= is not a scroll but renumbers the
 kept lines, and an animation on its way goes on. A kept line shows the text
 from before the edit until it is out of sight./
 
+*Sliding after the caret* (added 2026-12-31). A window that follows its caret scrolls by the shortest way, so it comes to rest with the caret on its first or last row, and while it slides there the caret is beyond the edge. With additive offsets a held =j= kept it there until the key was let go. Such a window therefore goes by =ScrollAnim::followed=:
+
+- A step, up to a quarter of the window's rows and at least three (=anim::longest_step=), is not animated. The caret is in its row in the first frame that has it, whether a held =j= moves it, Enter adds a line at the bottom, or a wrapped line takes three rows.
+- A longer way, a page or half of one or a search match within reach, slides over its own length. What is left of earlier slides is dropped, so a page key that is held never lags by more than one page.
+- Past one window it is a cut, as for any scroll.
+
+A turn of the wheel ends the following and slides as before, with offsets that add up.
+
+*Settling once for all messages* (added 2026-12-31). A server message is applied when it arrives, and the windows are fitted to their text when all that have arrived are applied (=App::catch_up=, from =about_to_wait= and before any window event). To settle a window its caret's line has to be shaped, which takes 30 ms for one of 20 KB, so doing it for every message spent the time of whole frames on text that was never painted. What a slide needs to know, where each window was before and the lines the snapshots dropped, is kept from the first message on and carried along with every edit after it (=before_message=).
+
 *Lines that wrap* (=docs/display.org= DV-8 and DV-14, slice DS-6). A view with the =Wrap= hint and without =CellGrid= is shaped at the width of its text, and a line takes as many rows as cosmic-text breaks it into. Everything that turns a line into a y goes through one walk, =lines_in_sight=: it starts at the row =iota_client::layout::WindowLayout= holds for the window and gives each line a =LineBox=, the y of its first row and its number of rows. Text, fills, spans, carets, the IME rectangle and the accessibility tree are placed by that box; numbers and signs stand on its first row. A click and a panel's anchor go the other way, by =rows_at_rest=, the same rows without the animation's offset.
 
 - A scroll is as long as the rows it passes (=anim::rows_between=), so the interpolator does not know whether lines wrap. The lines it keeps are walked like the others, and a wrapped window slides without a blank row.
 - The wheel moves a wrapped window at once, over the lines it holds beyond its edges, and tells the server. An unwrapped window waits for the answer, which brings the lines.
 - The gutter's width decides where lines break, and which lines are in sight decides how wide the gutter is. The gutter therefore fits as many lines as the window has rows, counted from the first one and wherever they break, and =settle= goes to the caret with the gutter of the place it leads to.
+- A row's place in the text is that of its glyphs, not of its number: where text reads from the right, cosmic-text can put the end of a line on a row above its start, or leave a row empty.
 - A row breaks at a blank, which has no glyph on either row. A caret on it stands behind the word before it; behind a full row it is held inside the window, a bar on its right edge and a block over its last cell.
 - The composition is spliced into its line before the line is wrapped, and the window settles on the caret behind it.
 
@@ -654,7 +665,7 @@ text is state).
 
 *Update discipline.* Apply-driven, not paint-driven: one push site
 after every applied server message (where redraw, title, and blink
-already hang), plus the prompt edges, resize/scale, and the
+already hang; since 2026-12-31 after all that arrived together), plus the prompt edges, resize/scale, and the
 adapter's initial-tree request. Everything funnels through
 =update_if_active(|| build(...))=, so a session with no AT pays one
 never-invoked closure per message. Building from apply rather than

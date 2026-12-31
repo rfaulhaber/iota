@@ -228,6 +228,7 @@ pub fn run(client: &mut Client, options: Options) -> Result<(), GuiError> {
         last_message: String::new(),
         message_shown: None,
         last_title: String::from("iota"),
+        unsettled: None,
         scroll_anims: HashMap::new(),
         hscroll: HashMap::new(),
         panels: Vec::new(),
@@ -340,6 +341,10 @@ struct App<'a> {
     /// The OS window title last set (GC-4, G5-3): the focused view's
     /// label — deduplicated, `set_title` is the expensive call.
     last_title: String,
+    /// Where the windows were before the messages applied since they last
+    /// settled, `None` when they have. Without animation it is empty, because
+    /// nothing asks how far a window went.
+    unsettled: Option<HashMap<ViewId, WindowBefore>>,
     /// Smooth-scroll interpolators (GC-2), per view since GC-4; fed by
     /// movement of the first row observed across applied server messages and
     /// turns of the wheel, ticked once per painted frame. Keyed by view, not
@@ -562,51 +567,51 @@ fn settle(
 
 /// A window as it was before something moved it, to tell how far.
 struct WindowBefore {
-    /// The first row. An edit the message brings may move the window along with
-    /// its text; this is the row under its new number then.
+    /// The first row. An edit may move the window along with its text; this is
+    /// the row under its new number then.
     first: RowRef,
-    /// The view's window height, the larger one's when two show it: how far an
-    /// animation reaches.
-    rows: u64,
-    /// The smaller one's, which is what the server sends lines for.
-    sent: u64,
-    /// Whether the message brings such an edit.
+    /// Whether there was such an edit.
     carried: bool,
 }
 
 /// The windows of `wins` as they are, by view.
-fn windows_now(
-    client: &Client,
-    wins: &[paint::WinRect],
-    line_h: f32,
-) -> HashMap<ViewId, WindowBefore> {
-    let mut now: HashMap<ViewId, WindowBefore> = HashMap::new();
-    for win in wins {
-        if client.view(win.view).is_some() {
-            let rows = (win.text_h / line_h) as u64;
-            let entry = now.entry(win.view).or_insert(WindowBefore {
-                first: win.first,
-                rows,
-                sent: rows,
-                carried: false,
-            });
-            entry.rows = entry.rows.max(rows);
-            entry.sent = entry.sent.min(rows);
-        }
-    }
-    now
+fn windows_now(client: &Client, wins: &[paint::WinRect]) -> HashMap<ViewId, WindowBefore> {
+    let shown = wins.iter().filter(|win| client.view(win.view).is_some());
+    let now = shown.map(|win| {
+        let before = WindowBefore {
+            first: win.first,
+            carried: false,
+        };
+        (win.view, before)
+    });
+    now.collect()
 }
 
-/// The windows of `wins` ahead of `message`, by view. The lines a snapshot drops
-/// go to the animation of their view, which may start with this message.
-fn windows_before(
+/// How many rows high the windows of `wins` showing `view` are: the smaller one,
+/// which is what the server sends lines for, and the larger one, which is how far
+/// an animation reaches.
+fn heights(wins: &[paint::WinRect], view: ViewId, line_h: f32) -> (u64, u64) {
+    let shown = wins.iter().filter(|win| win.view == view);
+    let rows = shown.map(|win| (win.text_h / line_h) as u64);
+    let ends = rows.fold(None, |ends: Option<(u64, u64)>, rows| {
+        let (low, high) = ends.unwrap_or((rows, rows));
+        Some((low.min(rows), high.max(rows)))
+    });
+    ends.unwrap_or_default()
+}
+
+/// Bring `before` up to `message`, which is about to be applied and may be one of
+/// several since: number the first row of a window anew that an edit moves along
+/// with its text. The lines a snapshot drops go to the animation of their view,
+/// which may start when the windows have settled.
+fn before_message(
     client: &Client,
     anims: &mut HashMap<ViewId, ScrollAnim>,
+    before: &mut HashMap<ViewId, WindowBefore>,
     wins: &[paint::WinRect],
     line_h: f32,
     message: &FromServer,
-) -> HashMap<ViewId, WindowBefore> {
-    let mut before = windows_now(client, wins, line_h);
+) {
     let (view_id, version, place) = match message {
         FromServer::Notification(ServerNotification::ViewSnapshot(snapshot)) => {
             (snapshot.view, snapshot.version, snapshot.place)
@@ -614,10 +619,10 @@ fn windows_before(
         FromServer::Notification(ServerNotification::ViewDelta(delta)) => {
             (delta.view, delta.version, delta.place)
         }
-        _ => return before,
+        _ => return,
     };
     let (Some(view), Some(window)) = (client.view(view_id), before.get_mut(&view_id)) else {
-        return before;
+        return;
     };
     let mut carried = 0;
     if version != view.version && place.placement == view.place.placement {
@@ -626,22 +631,17 @@ fn windows_before(
         // so is the server once it has seen them.
         let layout = client.layout_of(view_id);
         let from = match layout.filter(|layout| layout.answered_by(&place)) {
-            Some(_) => window.first.line,
+            Some(_) => client.top_row(view_id).line,
             None => view.place.top_line,
         };
         carried = lines_between(from, place.top_line);
         window.first.line = window.first.line.saturating_add_signed(carried);
     }
     if let FromServer::Notification(ServerNotification::ViewSnapshot(snapshot)) = message {
-        anims.entry(view_id).or_insert_with(ScrollAnim::new).keep(
-            view,
-            snapshot,
-            carried,
-            window.sent,
-            window.rows,
-        );
+        let (sent, reach) = heights(wins, view_id, line_h);
+        let anim = anims.entry(view_id).or_insert_with(ScrollAnim::new);
+        anim.keep(view, snapshot, carried, sent, reach);
     }
-    before
 }
 
 /// How far down line `to` is from line `from`.
@@ -655,6 +655,9 @@ fn lines_between(from: u64, to: u64) -> i64 {
 /// with it: the first line has another number and is the same line, so a slide
 /// on its way goes on as it was. A turn of the wheel answered by the same
 /// render cannot be told from the edit, and is not animated either.
+///
+/// A window that follows its caret goes by [`ScrollAnim::followed`], so that the
+/// caret does not trail behind the edge for as long as a key is held.
 fn slide_windows(
     client: &Client,
     anims: &mut HashMap<ViewId, ScrollAnim>,
@@ -677,12 +680,19 @@ fn slide_windows(
                     None => Some(1),
                 }
             };
-            let delta = anim::rows_between(window.first, win.first, window.rows, count);
-            let above = anim::rows_between(RowRef::default(), win.first, window.rows, count);
-            if window.carried {
+            let (sent, reach) = heights(wins, *view_id, line_h);
+            let rows_to_first = |from| anim::rows_between(from, win.first, reach, count);
+            let delta = rows_to_first(window.first);
+            let above = window.carried.then(|| rows_to_first(RowRef::default()));
+            let layout = client.layout_of(*view_id);
+            if layout.is_some_and(|layout| layout.follows()) {
+                anim.followed(delta, line_h, sent, reach);
+            } else {
+                anim.scrolled(delta, line_h, reach);
+            }
+            if let Some(above) = above {
                 anim.limit(above as f32 * line_h);
             }
-            anim.scrolled(delta, line_h, window.rows);
         }
         if !anim.active() {
             anim.forget();
@@ -1046,6 +1056,18 @@ impl App<'_> {
         }))
     }
 
+    /// Settle the windows after the messages applied since they last were, once
+    /// for all of them: fitting text to a window is most of the work of a
+    /// message, and only what the next frame shows is worth it. Whatever reads
+    /// where a window is scrolled to comes after this.
+    fn catch_up(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(before) = self.unsettled.take() {
+            self.settle_windows(event_loop);
+            self.slide(&before);
+            self.push_access_tree();
+        }
+    }
+
     /// Fit every window to the text it is about to show (docs/display.org
     /// DV-14), before anything reads where it is scrolled to. Never waits for
     /// the server: the window is painted with what is here.
@@ -1220,10 +1242,7 @@ impl App<'_> {
         let whole = self.scroll_accum.trunc();
         if whole != 0.0 {
             self.scroll_accum -= whole;
-            let (top, before) = (
-                self.client.top_row(target),
-                windows_now(self.client, &wins, line_h),
-            );
+            let (top, before) = (self.client.top_row(target), windows_now(self.client, &wins));
             let sent = self.with_rows(|client, wins, m, row_at| {
                 lay_out(client, wins, target, m, row_at, |g| {
                     client.wheel(target, whole as i64, g)
@@ -1278,6 +1297,7 @@ impl App<'_> {
         {
             self.prompts
                 .push_back(PromptOverlay::new(id, message, default.as_deref()));
+            self.catch_up(event_loop);
             self.push_access_tree();
             self.request_redraw();
             return;
@@ -1296,16 +1316,19 @@ impl App<'_> {
         }
 
         // Scroll interpolation (GC-2, per view since GC-4): note where every
-        // window is before applying, diff after — any scroll (delta scroll,
-        // snapshot re-sync, a mirror's scroll, in any window) feeds that
-        // view's interpolator through this one observation point.
-        let mut before = HashMap::new();
-        if self.options.animate
-            && let Some(gfx) = self.gfx.as_ref()
-        {
-            let line_h = gfx.metrics.line_h;
-            let wins = self.win_rects();
-            before = windows_before(self.client, &mut self.scroll_anims, &wins, line_h, &message);
+        // window is before applying, diff when they settle — any scroll (delta
+        // scroll, snapshot re-sync, a mirror's scroll, in any window) feeds
+        // that view's interpolator through this one observation point.
+        let wins = if self.options.animate {
+            self.win_rects()
+        } else {
+            Vec::new()
+        };
+        let now = || windows_now(self.client, &wins);
+        let before = self.unsettled.get_or_insert_with(now);
+        if let Some(line_h) = self.gfx.as_ref().map(|gfx| gfx.metrics.line_h) {
+            let anims = &mut self.scroll_anims;
+            before_message(self.client, anims, before, &wins, line_h, &message);
         }
 
         if let Err(err) = self.client.apply_message(message) {
@@ -1319,8 +1342,6 @@ impl App<'_> {
         // Applied state may have moved the caret line or its spans out from
         // under a live composition, which is spliced in again.
         self.preedit_shaped = None;
-        self.settle_windows(event_loop);
-        self.slide(&before);
 
         // Window title (GC-4, G5-3): the focused view's label, deduped —
         // `set_title` is the expensive call, the derivation is a compare.
@@ -1351,7 +1372,6 @@ impl App<'_> {
             self.message_shown = (!message_text.is_empty()).then(Instant::now);
         }
 
-        self.push_access_tree();
         self.request_redraw();
     }
 
@@ -2426,6 +2446,7 @@ impl ApplicationHandler<UserEvent> for App<'_> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        self.catch_up(event_loop);
         // The AccessKit adapter must see every window event before the app
         // handles it (its documented contract; it tracks focus and window
         // geometry for the AT-SPI side from these).
@@ -2605,6 +2626,7 @@ impl ApplicationHandler<UserEvent> for App<'_> {
             UserEvent::Access(event) => match event.window_event {
                 accesskit_winit::WindowEvent::InitialTreeRequested => {
                     log::debug!("access: initial tree requested");
+                    self.catch_up(event_loop);
                     self.push_access_tree();
                 }
                 accesskit_winit::WindowEvent::ActionRequested(request) => {
@@ -2620,6 +2642,8 @@ impl ApplicationHandler<UserEvent> for App<'_> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.catch_up(event_loop);
+
         // The discrete-deadline half of GU-8: message timeout (G4-8) and
         // blink flips merge into one `WaitUntil` — the loop sleeps to the
         // nearest deadline, or forever when nothing is timed. An expired
@@ -2847,6 +2871,8 @@ mod tests {
         /// How many lines the server sends: fewer than the window has room for
         /// at the end of the text.
         lines: u64,
+        /// The caret's line, at its last row, once the window follows it.
+        caret: Option<u64>,
     }
 
     /// [`gallery_client`] with wrapping on.
@@ -2904,6 +2930,7 @@ mod tests {
                 server,
                 anims: HashMap::new(),
                 lines: 12,
+                caret: None,
             }
         }
 
@@ -2923,6 +2950,28 @@ mod tests {
         /// A snapshot of `version` at `place`, applied as the window applies
         /// one.
         fn render(&mut self, version: u64, place: Place) {
+            self.arrive(&[(version, place)]);
+        }
+
+        /// Snapshots likewise that are all there before the next frame.
+        fn arrive(&mut self, snapshots: &[(u64, Place)]) {
+            let wins = [gallery_win(&self.client)];
+            let mut before = windows_now(&self.client, &wins);
+            for &(version, place) in snapshots {
+                let message = self.snapshot(version, place);
+                let wins = [gallery_win(&self.client)];
+                let (client, anims) = (&mut self.client, &mut self.anims);
+                before_message(client, anims, &mut before, &wins, M.line_h, &message);
+                client.apply_message(message).unwrap();
+            }
+            let (client, anims) = (&self.client, &mut self.anims);
+            let wins = [gallery_win(client)];
+            settle(client, &wins, gallery::VIEW, M, &up_to_three).unwrap();
+            let wins = [gallery_win(client)];
+            slide_windows(client, anims, &before, &wins, M.line_h, &up_to_three);
+        }
+
+        fn snapshot(&self, version: u64, place: Place) -> FromServer {
             let top = place.top_line;
             let line = |line: u64| iota_protocol::LineUpdate {
                 line,
@@ -2932,27 +2981,23 @@ mod tests {
                 }],
                 hints: vec![iota_protocol::LineHint::Fill(StyleId(1))],
             };
-            let win = gallery_win(&self.client);
-            let lines = match win.wrap {
+            let lines = match gallery_win(&self.client).wrap {
                 Some(_) => top.saturating_sub(self.lines)..top + 2 * self.lines,
                 None => top..top + self.lines,
             };
+            let caret = self.caret.map(|line| iota_protocol::CursorMarker {
+                line,
+                column: 2,
+                primary: true,
+            });
             let snapshot = iota_protocol::ViewSnapshot {
                 view: gallery::VIEW,
                 version,
                 place,
                 lines: lines.map(line).collect(),
-                cursors: Vec::new(),
+                cursors: caret.into_iter().collect(),
             };
-            let message = FromServer::Notification(ServerNotification::ViewSnapshot(snapshot));
-            let wins = [gallery_win(&self.client)];
-            let (client, anims) = (&mut self.client, &mut self.anims);
-            let before = windows_before(client, anims, &wins, M.line_h, &message);
-            client.apply_message(message).unwrap();
-            let wins = [gallery_win(client)];
-            settle(client, &wins, gallery::VIEW, M, &up_to_three).unwrap();
-            let wins = [gallery_win(client)];
-            slide_windows(client, anims, &before, &wins, M.line_h, &up_to_three);
+            FromServer::Notification(ServerNotification::ViewSnapshot(snapshot))
         }
 
         fn lines(&self) -> PaintedLines<'_> {
@@ -2983,19 +3028,33 @@ mod tests {
         /// A turn of the wheel by `rows`, as the window handles one.
         fn wheel(&mut self, rows: i64) {
             let wins = [gallery_win(&self.client)];
-            let before = windows_now(&self.client, &wins, M.line_h);
+            let before = windows_now(&self.client, &wins);
             self.turn(rows);
             let (client, anims) = (&self.client, &mut self.anims);
             let wins = [gallery_win(client)];
             slide_windows(client, anims, &before, &wins, M.line_h, &up_to_three);
         }
 
-        /// A render of `version` that moved the window to `top` for the caret.
-        fn follow(&mut self, version: u64, top: u64) {
+        /// A render of `version` with the caret on `line`, for which the server
+        /// moves the window by the shortest way.
+        fn follow(&mut self, version: u64, line: u64) {
+            self.caret = Some(line);
             let mut place = self.place();
-            place.top_line = top;
-            place.placement += 1;
+            place.following = true;
+            let top = place.top_line.clamp(line.saturating_sub(11), line);
+            if top != place.top_line {
+                (place.top_line, place.placement) = (top, place.placement + 1);
+            }
             self.render(version, place);
+        }
+
+        /// Where the next frame has the caret's row: from the window's top, if
+        /// it is in the window.
+        fn caret_y(&self) -> Option<f32> {
+            let caret = self.caret.unwrap();
+            let at = self.boxes().into_iter().find(|at| at.line == caret)?;
+            let y = at.row_y(at.rows as usize - 1, M.line_h);
+            (0.0..=220.0).contains(&y).then_some(y)
         }
 
         /// A turn of the wheel by `rows`, which the server has yet to answer.
@@ -3157,28 +3216,141 @@ mod tests {
         assert_eq!(slide.at_rest(), 0);
     }
 
-    /// A window that has to show the caret slides after it, whether the caret
-    /// moved over the text or a new line pushed it out of the window.
+    /// A key is held that moves the caret over the edge row by row, or adds a
+    /// line there each time. In a wrapped view a line is up to three rows.
     #[test]
-    fn a_window_that_follows_its_own_edits_slides() {
-        for pause in [5, 33, 80] {
-            let mut slide = Slide::new();
-            for enter in 1..=10 {
-                let was = slide.rows()[0];
-                slide.follow(5 + enter, 40 + enter);
-                let is = slide.rows()[0];
-                assert!(
-                    was.0 == is.0 && (was.1 - is.1).abs() < 0.01,
-                    "{was:?}, {is:?}"
-                );
-                assert!(slide.anims[&gallery::VIEW].offset() >= M.line_h);
-                slide.painted();
-                slide.tick(pause);
-                slide.painted();
+    fn a_caret_that_steps_over_the_edge_is_in_sight_at_once() {
+        for mut slide in [Slide::new(), Slide::wrapped()] {
+            for (from, step) in [(51, 1), (62, -1)] {
+                slide.follow(5, from);
+                slide.answer_reports();
+                slide.tick(5_000);
+                for press in 1..=30_i64 {
+                    let line = from.saturating_add_signed(press * step);
+                    slide.follow(5 + press as u64 % 2, line);
+                    assert!(slide.caret_y().is_some(), "{press} by {step}");
+                    slide.painted();
+                    slide.answer_reports();
+                    assert!(slide.caret_y().is_some(), "{press} by {step}");
+                    slide.painted();
+                    slide.tick(33);
+                }
             }
-            slide.tick(5_000);
-            assert_eq!(slide.at_rest(), 50);
         }
+    }
+
+    /// The wheel ends the following before the server has heard of it.
+    #[test]
+    fn a_turn_of_the_wheel_slides_a_window_that_followed_its_caret() {
+        let mut slide = Slide::wrapped();
+        slide.follow(5, 60);
+        slide.answer_reports();
+        slide.tick(5_000);
+        for turn in 1..=3 {
+            slide.wheel(1);
+            let offset = slide.anims[&gallery::VIEW].offset();
+            assert_eq!(offset, turn as f32 * M.line_h);
+        }
+    }
+
+    /// Half a page at a time, faster than it slides.
+    #[test]
+    fn a_window_slides_a_page_after_its_caret_and_no_further() {
+        for mut slide in [Slide::new(), Slide::wrapped()] {
+            let wrapped = gallery_win(&slide.client).wrap.is_some();
+            let offset = |slide: &Slide| slide.anims[&gallery::VIEW].offset();
+            for (from, step) in [(51, 6), (111, -6)] {
+                slide.follow(5, from);
+                slide.answer_reports();
+                slide.tick(5_000);
+                for press in 1..=8_i64 {
+                    let was = slide.client.top_row(gallery::VIEW);
+                    let line = from.saturating_add_signed(press * step);
+                    slide.follow(5, line);
+                    let is = slide.client.top_row(gallery::VIEW);
+                    let rows = match wrapped {
+                        true => rows_above(is) - rows_above(was),
+                        false => is.line as i64 - was.line as i64,
+                    };
+                    let row = |rows: i64| rows as f32 * M.line_h;
+                    match rows.unsigned_abs() {
+                        4..=12 => assert_eq!(offset(&slide), row(rows), "{press} by {step}"),
+                        _ => assert_eq!(offset(&slide), 0.0, "{press} by {step}"),
+                    }
+                    slide.painted();
+                    slide.answer_reports();
+                    slide.painted();
+                    let begun = offset(&slide);
+                    slide.tick(33);
+                    slide.painted();
+                    let left = offset(&slide);
+                    assert!(left * begun >= 0.0 && left.abs() <= begun.abs());
+                }
+                slide.tick(5_000);
+                assert!(slide.caret_y().is_some());
+            }
+        }
+    }
+
+    /// Where windows end up does not depend on how many messages a frame shows.
+    #[test]
+    fn messages_that_arrive_together_slide_a_window_like_one_by_one() {
+        // The versions and first lines of renders that say nothing of why.
+        let cases: [&[(u64, u64)]; 7] = [
+            &[(5, 43), (5, 46)],
+            &[(5, 46), (5, 43), (5, 37)],
+            &[(5, 46), (6, 49)],
+            &[(6, 43), (6, 46), (7, 44)],
+            &[(6, 38), (7, 41), (7, 46), (8, 45)],
+            &[(5, 50), (6, 4)],
+            &[(5, 48), (6, 2), (6, 6)],
+        ];
+        for case in cases {
+            for sliding in [0, 4] {
+                let start = || {
+                    let mut slide = Slide::new();
+                    slide.show(5, 40 - sliding);
+                    slide.anims.clear();
+                    slide.show(5, 40);
+                    slide
+                };
+                let (mut together, mut one_by_one) = (start(), start());
+                let mut place = one_by_one.place();
+                let snapshots: Vec<(u64, Place)> = case
+                    .iter()
+                    .map(|&(version, top)| {
+                        place.placement += u64::from(version == 5);
+                        place.top_line = top;
+                        (version, place)
+                    })
+                    .collect();
+                for &(version, place) in &snapshots {
+                    one_by_one.render(version, place);
+                }
+                together.arrive(&snapshots);
+                assert_eq!(together.boxes(), one_by_one.boxes(), "{case:?}, {sliding}");
+                together.painted();
+            }
+        }
+    }
+
+    /// The text of a wrapped window that was scrolled stays where it is when the
+    /// answer and an edit above it arrive together.
+    #[test]
+    fn an_answer_and_an_edit_that_arrive_together_do_not_shift_a_wrapped_window() {
+        let mut slide = Slide::wrapped();
+        slide.wheel(5);
+        let was = slide.boxes();
+        let (report, top) = reported(&slide.server).unwrap();
+        let mut place = slide.place();
+        (place.report, place.top_line) = (report, top);
+        let mut edited = place;
+        edited.top_line += 3;
+        slide.arrive(&[(5, place), (6, edited)]);
+        for (was, is) in was.iter().zip(slide.boxes()) {
+            assert_eq!((was.line + 3, was.y), (is.line, is.y));
+        }
+        slide.painted();
     }
 
     /// The rows before `at` in the text of a [`Slide`] that wraps.
@@ -3224,26 +3396,15 @@ mod tests {
         }
     }
 
+    /// It pushes the text and the window down together.
     #[test]
-    fn a_wrapped_window_slides_after_its_caret() {
+    fn an_edit_above_a_wrapped_window_does_not_slide_it() {
         let mut slide = Slide::wrapped();
-        for down in 1..=8 {
-            let was = slide.boxes()[0];
-            slide.follow(5, 40 + down);
-            let is = slide.boxes()[0];
-            assert!(was.line == is.line && (was.y - is.y).abs() < 0.01);
-            slide.painted();
-            slide.answer_reports();
-            slide.tick(16);
-            slide.painted();
-        }
-        // An edit above pushes the text and the window down together.
-        slide.tick(5_000);
         let was = slide.boxes();
-        slide.show(6, 51);
+        slide.show(6, 43);
         slide.answer_reports();
         assert!(!slide.anims[&gallery::VIEW].active());
-        assert_eq!((was[0].line, slide.boxes()[0].line), (48, 51));
+        assert_eq!((was[0].line, slide.boxes()[0].line), (40, 43));
         slide.painted();
     }
 
@@ -3503,9 +3664,7 @@ mod tests {
             )))
             .unwrap();
         let wins = client_win_rects(&client, M, 800.0, 560.0);
-        let now = windows_now(&client, &wins, M.line_h);
-        let window = &now[&gallery::VIEW];
-        assert_eq!((window.sent, window.rows), (7, 19));
+        assert_eq!(heights(&wins, gallery::VIEW, M.line_h), (7, 19));
         // One position, laid out for the lower and the narrower of them.
         let rows = lay_out(&client, &wins, gallery::VIEW, M, &one_row, |g| g.rows);
         assert_eq!(rows, Some(7));
@@ -3667,10 +3826,10 @@ mod tests {
     fn a_line_the_view_holds_wins_over_a_kept_one() {
         let mut slide = Slide::new();
         slide.show(5, 46);
-        slide.follow(6, 43);
+        slide.follow(6, 41);
         let text = |line| slide.lines().spans(line).unwrap()[0].text.clone();
-        assert_eq!(text(43), "line 43 of 6");
-        assert_eq!(text(42), "line 42 of 5");
+        assert_eq!(text(41), "line 41 of 6");
+        assert_eq!(text(40), "line 40 of 5");
     }
 
     /// Lines deleted from the end of the text are gone from the window, which a

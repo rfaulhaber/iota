@@ -145,6 +145,12 @@ impl WindowLayout {
         place.report == self.serial
     }
 
+    /// Whether the window has to show the caret. A turn of the wheel ends that
+    /// at once, before the server has seen it.
+    pub fn follows(&self) -> bool {
+        self.following
+    }
+
     /// Fit the position to the lines as they are laid out, and show the caret
     /// if the window follows it. Returns the report to send, if one is due.
     pub fn settle(&mut self, g: &Geometry) -> Option<Report> {

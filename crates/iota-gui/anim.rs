@@ -25,6 +25,15 @@ const BLINK_INTERVAL: Duration = Duration::from_millis(500);
 /// instead of teleporting it (GU-8's clamped dt).
 pub(crate) const MAX_FRAME_DT: Duration = Duration::from_millis(50);
 
+/// How many rows at most a window of `rows` follows its caret by without sliding.
+/// Such a step is what a held key makes many times a second, each leaving the
+/// caret at the edge: a slide from every one of them would add up to a caret that
+/// stays behind it. A page or half of one is more, and too far to follow by eye
+/// without a slide.
+fn longest_step(rows: u64) -> u64 {
+    (rows / 4).max(3)
+}
+
 /// Smooth scrolling (GU-2): a pixel offset layered over the row-quantized
 /// viewport, decaying to zero. The offset is where the *old* content sits
 /// relative to the new first row — paint adds it to every line's y — so a
@@ -104,6 +113,21 @@ impl ScrollAnim {
         }
         let max = rows as f32 * line_h;
         self.offset_px = (self.offset_px + delta as f32 * line_h).clamp(-max, max);
+    }
+
+    /// The viewport moved by `delta` rows to keep the caret in sight, which is
+    /// therefore at the edge it moved towards. A step ([`longest_step`]) puts it
+    /// there at once. A longer way slides, over its own length only: what is left
+    /// of the slides before would keep the caret out of sight for longer. `sent`
+    /// is the height the server goes by, `reach` the one an animation covers.
+    pub fn followed(&mut self, delta: i64, line_h: f32, sent: u64, reach: u64) {
+        if delta == 0 {
+            return;
+        }
+        self.offset_px = 0.0;
+        if delta.unsigned_abs() > longest_step(sent) {
+            self.scrolled(delta, line_h, reach);
+        }
     }
 
     /// Slide over no more than the `above` px of text there are before the
@@ -292,6 +316,36 @@ mod tests {
         // Exactly one screen still animates (the C-v page case).
         anim.scrolled(ROWS as i64, LINE_H, ROWS);
         assert_eq!(anim.offset(), ROWS as f32 * LINE_H);
+    }
+
+    /// A quarter of the window is a step; more is a slide of its own length,
+    /// whatever is left of the ones before.
+    #[test]
+    fn a_window_follows_its_caret_by_steps_and_slides() {
+        for sign in [1, -1] {
+            let mut anim = ScrollAnim::new();
+            let mut follow = |delta: i64| {
+                anim.followed(sign * delta, LINE_H, ROWS, ROWS);
+                let offset = anim.offset();
+                anim.tick(ms(33));
+                offset * sign as f32 / LINE_H
+            };
+            assert_eq!([follow(1), follow(10), follow(11)], [0.0, 0.0, 11.0]);
+            assert_eq!([follow(20), follow(20)], [20.0, 20.0]);
+            // Until the window moves again a slide goes on.
+            assert!((0.0..20.0).contains(&follow(0).abs()) && follow(0) != 0.0);
+            assert_eq!(follow(1), 0.0);
+            assert_eq!([follow(40), follow(41)], [40.0, 0.0]);
+        }
+        // However low the window is, it takes more than three rows.
+        let mut anim = ScrollAnim::new();
+        anim.followed(3, LINE_H, 5, 5);
+        assert!(!anim.active());
+        anim.followed(4, LINE_H, 5, 5);
+        assert_eq!(anim.offset(), 80.0);
+        // The lower of two windows on a view says what a step is.
+        anim.followed(6, LINE_H, 12, 40);
+        assert_eq!(anim.offset(), 120.0);
     }
 
     #[test]

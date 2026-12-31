@@ -4,7 +4,6 @@
 //! because they all read the same shaped line).
 
 use std::borrow::Cow;
-use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use glyphon::cosmic_text::{LayoutGlyph, LayoutLine};
@@ -136,11 +135,12 @@ fn one_row(text: &str) -> Cow<'_, str> {
 /// input, so ligatures survive a highlighter's span cuts), colored per span
 /// at shape time. Without a `wrap_width` the line is one row however long, and
 /// the paint bounds clip it, which also keeps resizes from invalidating it. With
-/// one it breaks where it would be wider: at a space, or inside a word that no
-/// row can hold (docs/display.org DV-8). Tabs shape to the next stop of
-/// `tab_width` (DP-15), counted from the start of the line on every row: the tab
-/// glyph's advance is the distance to its stop, so every reader of the layout —
-/// caret, click, accessibility — sees it.
+/// one it breaks where it would be wider: at a space, behind a `-` or `/`, or
+/// inside a word that no row can hold. Where exactly is for the shaper to say, and
+/// another client can break elsewhere (docs/display.org DV-8). Tabs shape to the
+/// next stop of `tab_width` (DP-15), counted from the start of the line on every
+/// row: the tab glyph's advance is the distance to its stop, so every reader of
+/// the layout — caret, click, accessibility — sees it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn shape_line(
     font_system: &mut glyphon::FontSystem,
@@ -397,9 +397,12 @@ fn rows(buffer: &glyphon::Buffer) -> &[LayoutLine] {
         .map_or(&[], Vec::as_slice)
 }
 
-/// The first byte of a row, whatever the direction of its text.
-fn row_start(row: &LayoutLine) -> usize {
-    row.glyphs.iter().map(|g| g.start).min().unwrap_or(0)
+/// Whether every row has text, and after that of the row above it. A line with
+/// text that reads from the right can be broken with its end above its start, or
+/// with a row that is empty.
+fn in_order(buffer: &glyphon::Buffer) -> bool {
+    let shaped = buffer.lines.first().and_then(|line| line.shape_opt());
+    shaped.is_none_or(|shaped| shaped.spans.iter().all(|run| !run.level.is_rtl()))
 }
 
 /// Where a row's text ends.
@@ -407,16 +410,33 @@ fn row_end_x(row: &LayoutLine) -> f32 {
     row.glyphs.iter().map(|g| g.x + g.w).fold(0.0, f32::max)
 }
 
-/// The row `byte` is on. The first byte after a break is on the new row, and a
-/// blank the line broke at on the one it follows; past the end of the line it is
-/// the last row.
+/// The row `byte` is on: that of the glyph covering it, or for a blank the line
+/// broke at, that of the glyph before. Past the end of the line it is the last
+/// row, and for a cluster the line broke in the middle of, its first one.
 pub(crate) fn row_of_byte(buffer: &glyphon::Buffer, byte: usize) -> usize {
-    match rows(buffer) {
-        [] | [_] => 0,
-        rows => rows
-            .partition_point(|row| row_start(row) <= byte)
-            .saturating_sub(1),
+    let rows = rows(buffer);
+    let len = buffer.lines.first().map_or(0, |line| line.text().len());
+    if rows.len() < 2 || byte >= len {
+        return rows.len().saturating_sub(1);
     }
+    if in_order(buffer) {
+        let begun = rows.partition_point(|row| row.glyphs.first().is_none_or(|g| g.start <= byte));
+        let starts = rows[begun.saturating_sub(1)].glyphs.iter().map(|g| g.start);
+        let start = starts
+            .take_while(|&start| start <= byte)
+            .last()
+            .unwrap_or(0);
+        return rows.partition_point(|row| row.glyphs.last().is_none_or(|g| g.start < start));
+    }
+    let mut found = (0, None);
+    for (at, row) in rows.iter().enumerate() {
+        for glyph in row.glyphs.iter().filter(|glyph| glyph.start <= byte) {
+            if found.1.is_none_or(|start| glyph.start > start) {
+                found = (at, Some(glyph.start));
+            }
+        }
+    }
+    found.0
 }
 
 /// The glyph cluster covering `byte`.
@@ -482,44 +502,47 @@ pub(crate) fn char_column_at_x(buffer: &glyphon::Buffer, text: &str, row: usize,
     if let Some(glyph) = rows.get(row).and_then(|row| glyph_at_x(row, x)) {
         return char_column_of_byte(text, glyph.start);
     }
-    match rows.get(row + 1) {
-        Some(next) => char_column_of_byte(text, row_start(next)).saturating_sub(1),
-        None => text.chars().count() as u64,
+    if row + 1 >= rows.len() {
+        return text.chars().count() as u64;
     }
-}
-
-/// The pixel extent `[x0, x1)` on `row` of the span starting at byte `start`
-/// with byte length `len` — for background and decoration quads over exactly
-/// the glyphs the span colored. A span that goes on above or below reaches to
-/// that end of the row's text.
-pub(crate) fn span_extent(
-    buffer: &glyphon::Buffer,
-    row: usize,
-    start: usize,
-    len: usize,
-) -> (f32, f32) {
-    let edge = |byte| {
-        let (at, x) = x_of_byte(buffer, byte);
-        match at.cmp(&row) {
-            Ordering::Less => 0.0,
-            Ordering::Equal => x,
-            Ordering::Greater => rows(buffer).get(row).map_or(0.0, row_end_x),
-        }
+    // A row with no character of its own ends where the text above it does.
+    let own_end = |at: usize| {
+        let own = |glyph: &&LayoutGlyph| row_of_byte(buffer, glyph.start) == at;
+        rows[at].glyphs.iter().filter(own).map(|g| g.end).max()
     };
-    (edge(start), edge(start + len))
+    let end = (0..=row).rev().find_map(own_end).unwrap_or(0);
+    let starts = rows.iter().flat_map(|row| &row.glyphs).map(|g| g.start);
+    let next = starts.filter(|&start| start >= end).min();
+    char_column_of_byte(text, next.unwrap_or(text.len())).saturating_sub(1)
 }
 
-/// The pieces of a span, each a row and the span's extent there. A row on which
-/// it colors no glyph has none.
+/// The pieces of the span starting at byte `start` with byte length `len`, each a
+/// row and the pixel extent `[x0, x1)` on it: for background and decoration quads
+/// over exactly the glyphs the span colored. A row can have several where text
+/// runs both ways, and has none where the span colors no glyph.
 pub(crate) fn span_extents(
     buffer: &glyphon::Buffer,
     start: usize,
     len: usize,
 ) -> Vec<(usize, f32, f32)> {
-    (row_of_byte(buffer, start)..=row_of_byte(buffer, start + len))
-        .map(|row| {
-            let (x0, x1) = span_extent(buffer, row, start, len);
-            (row, x0, x1)
+    let end = start + len;
+    // A cluster cut by a span belongs to the one that has its end.
+    let inside = |glyph: &LayoutGlyph| glyph.end > start && glyph.end <= end;
+    let within = if in_order(buffer) {
+        row_of_byte(buffer, start)..=row_of_byte(buffer, end)
+    } else {
+        0..=rows(buffer).len().saturating_sub(1)
+    };
+    let rows = rows(buffer).iter().enumerate();
+    rows.take(within.end() + 1)
+        .skip(*within.start())
+        .flat_map(|(at, row)| {
+            let runs = row.glyphs.chunk_by(move |a, b| inside(a) == inside(b));
+            let colored = runs.filter(move |run| run.first().is_some_and(inside));
+            colored.map(move |run| {
+                let x0 = run.iter().map(|g| g.x).fold(f32::INFINITY, f32::min);
+                (at, x0, run.iter().map(|g| g.x + g.w).fold(0.0, f32::max))
+            })
         })
         .filter(|(_, x0, x1)| x1 > x0)
         .collect()
@@ -536,24 +559,29 @@ pub(crate) fn span_extents(
 /// geometry is approximate — recorded in the GC-5 shape).
 pub(crate) fn char_geometry(buffer: &glyphon::Buffer, text: &str) -> Vec<(usize, f32, f32)> {
     let bytes: Vec<usize> = text.char_indices().map(|(byte, _)| byte).collect();
-    let mut out = vec![(0, 0.0f32, 0.0f32); bytes.len()];
+    let mut placed: Vec<Option<(usize, f32, f32)>> = vec![None; bytes.len()];
     let rows = rows(buffer);
     for (r, row) in rows.iter().enumerate() {
-        let char_at = |row| bytes.partition_point(|&byte| byte < row_start(row));
-        let end = rows.get(r + 1).map_or(bytes.len(), char_at);
-        out[char_at(row)..end].fill((r, row_end_x(row), 0.0));
         for glyph in &row.glyphs {
             let lo = bytes.partition_point(|&byte| byte < glyph.start);
             let hi = bytes.partition_point(|&byte| byte < glyph.end);
-            if hi > lo {
-                let each = glyph.w / (hi - lo) as f32;
-                for (k, slot) in out[lo..hi].iter_mut().enumerate() {
-                    *slot = (r, glyph.x + each * k as f32, each);
+            let each = glyph.w / hi.saturating_sub(lo).max(1) as f32;
+            for (k, slot) in placed[lo..hi].iter_mut().enumerate() {
+                if slot.is_none_or(|(on, ..)| on == r) {
+                    *slot = Some((r, glyph.x + each * k as f32, each));
                 }
             }
         }
     }
-    out
+    let ends: Vec<f32> = rows.iter().map(row_end_x).collect();
+    let mut on = 0;
+    let blank = |on: usize| (on, ends.get(on).copied().unwrap_or(0.0), 0.0);
+    let chars = placed.into_iter().map(|at| {
+        let at = at.unwrap_or_else(|| blank(on));
+        on = at.0;
+        at
+    });
+    chars.collect()
 }
 
 // ── Horizontal scroll (DP-16) ───────────────────────────────────────────
@@ -945,8 +973,8 @@ impl PaintedPanel {
                     .map(|span| {
                         let start = byte;
                         byte += span.text.len();
-                        let (x0, x1) = span_extent(buffer, 0, start, span.text.len());
-                        (x0 + inset, x1 + inset)
+                        let x = |byte| x_of_byte(buffer, byte).1 + inset;
+                        (x(start), x(byte))
                     })
                     .collect()
             })
@@ -1931,11 +1959,22 @@ mod tests {
 
         /// `text` in a window of `columns`, or in one row.
         fn shape(&mut self, text: &str, columns: impl Into<Option<u16>>) -> glyphon::Buffer {
+            self.shape_spans(&[span(text, 0)], columns)
+        }
+
+        /// `spans` likewise, those of style 1 bold.
+        fn shape_spans(
+            &mut self,
+            spans: &[StyledSpan],
+            columns: impl Into<Option<u16>>,
+        ) -> glyphon::Buffer {
             let width = columns.into();
             let width = width.map(|columns| (f32::from(columns) * self.cell).floor() + 1.0);
-            let plain = |_| ProtoStyle::default();
-            let spans = [span(text, 0)];
-            shape_line(&mut self.fonts, None, 14.0, 20.0, 8, width, &spans, plain)
+            let bold = |id: StyleId| ProtoStyle {
+                bold: id == StyleId(1),
+                ..ProtoStyle::default()
+            };
+            shape_line(&mut self.fonts, None, 14.0, 20.0, 8, width, spans, bold)
         }
 
         /// A row and extent in px, as a row and cells.
@@ -1990,6 +2029,10 @@ mod tests {
         assert_eq!(pieces(5, 2), [(1, 0, 2)]);
         assert_eq!(pieces(4, 1), [], "only the blank it breaks at");
         assert_eq!(pieces(0, WRAPPED.len()).len(), 3);
+        // A character of two parts has the background of the second.
+        let shaped = w.shape("e\u{301}x", 6);
+        assert_eq!(span_extents(&shaped, 0, 1), []);
+        assert_eq!(w.cells(span_extents(&shaped, 1, 2)[0]), (0, 0, 1));
     }
 
     #[test]
@@ -2028,6 +2071,114 @@ mod tests {
         assert_eq!((chars[5].0, chars[5].1), (1, 0));
         assert_eq!(chars[6].0, 1);
         assert_eq!(chars[8..], [(2, 0, 1), (2, 1, 1), (2, 2, 1), (2, 3, 1)]);
+    }
+
+    /// What has to hold for every line however it was broken: each character is
+    /// on one row, the same for the caret and for a reader, and a click on the
+    /// caret is the character it is at.
+    fn assert_rows_agree(shaped: &glyphon::Buffer, text: &str, context: &str) {
+        let rows = rows(shaped);
+        let read = char_geometry(shaped, text);
+        assert_eq!(read.len(), text.chars().count(), "{context}");
+        for (column, (byte, _)) in text.char_indices().enumerate() {
+            let context = format!("{context}, column {column}");
+            let (row, x) = x_of_byte(shaped, byte);
+            assert_eq!(read[column].0, row, "{context}");
+            let covers = |row: &LayoutLine| {
+                let mut glyphs = row.glyphs.iter();
+                glyphs.any(|glyph| (glyph.start..glyph.end).contains(&byte))
+            };
+            let first = rows.iter().position(covers);
+            assert!(first.is_none_or(|first| first == row), "{context}");
+            let clicked = char_column_at_x(shaped, text, row, x + 0.5);
+            let clicked = byte_of_char_column(text, clicked);
+            assert_eq!(row_of_byte(shaped, clicked), row, "{context}");
+            let behind = char_column_at_x(shaped, text, row, f32::MAX);
+            let behind = byte_of_char_column(text, behind);
+            assert_eq!(row_of_byte(shaped, behind), row, "{context}: behind");
+            // A blank the line broke at has no glyph to click on.
+            if first.is_some() {
+                assert_eq!(x_of_byte(shaped, clicked), (row, x), "{context}");
+            }
+        }
+        assert_eq!(row_of_byte(shaped, text.len()), rows.len().max(1) - 1);
+    }
+
+    /// Text that reads from the right and changes style is broken with its end
+    /// above its start, and a character that no row can hold can leave one empty.
+    #[test]
+    fn a_wrapped_lines_rows_can_be_in_any_order() {
+        let Some(mut w) = Wrapper::new() else { return };
+        let mut rows_of = |spans: &[StyledSpan], columns: u16| -> Vec<usize> {
+            let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+            let shaped = w.shape_spans(spans, columns);
+            assert_rows_agree(&shaped, &text, &text);
+            let bytes = text.char_indices().map(|(byte, _)| byte);
+            bytes.map(|byte| row_of_byte(&shaped, byte)).collect()
+        };
+        let one = [span("שלוםעולם", 0)];
+        assert_eq!(rows_of(&one, 4), [0, 0, 0, 0, 1, 1, 1, 1]);
+        let two = [span("שלום", 0), span("עולם", 1)];
+        assert_eq!(rows_of(&two, 4), [1, 1, 1, 1, 0, 0, 0, 0]);
+        assert_eq!(rows_of(&[span("ש漢字", 0)], 1), [0, 1, 3]);
+        // The parts of a letter with marks can be on two rows. It is on the first.
+        let marked = [span("ש", 1), span("שָׁa", 0)];
+        assert_eq!(rows_of(&marked, 2), [1, 0, 0, 0, 2]);
+
+        // A background covers a row's part of its span, wherever the row is.
+        let shaped = w.shape_spans(&two, 4);
+        let pieces = |start, len| -> Vec<(usize, i32, i32)> {
+            let pieces = span_extents(&shaped, start, len);
+            pieces.into_iter().map(|piece| w.cells(piece)).collect()
+        };
+        assert_eq!(pieces(0, 16), [(0, 0, 4), (1, 0, 4)]);
+        assert_eq!(pieces(0, 8), [(1, 0, 4)]);
+        assert_eq!(pieces(8, 4), [(0, 2, 4)]);
+    }
+
+    #[test]
+    fn wrapped_rows_agree_whatever_the_text() {
+        fn xorshift(state: &mut u64) -> u64 {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            *state
+        }
+        const PIECES: [&str; 17] = [
+            "ש",
+            "לום",
+            "עולם",
+            "שָׁ",
+            "a",
+            "word",
+            "fi->",
+            "12",
+            " ",
+            "  ",
+            "-",
+            "(",
+            ":",
+            "]",
+            "🙂",
+            "👩‍👩‍👧",
+            "漢字",
+        ];
+        let Some(mut w) = Wrapper::new() else { return };
+        for seed in 1..=600_u64 {
+            let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut roll = |n: usize| (xorshift(&mut rng) % n as u64) as usize;
+            let spans: Vec<StyledSpan> = (0..=roll(4))
+                .map(|_| {
+                    let pieces = (0..=roll(6)).map(|_| PIECES[roll(PIECES.len())]);
+                    span(&pieces.collect::<String>(), roll(2) as u32)
+                })
+                .collect();
+            let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+            let columns = roll(30) as u16 + 1;
+            let shaped = w.shape_spans(&spans, columns);
+            let context = format!("seed {seed}: {text:?} in {columns} columns");
+            assert_rows_agree(&shaped, &text, &context);
+        }
     }
 
     /// A window whose text is `columns` cells of `wrapper` wide, beside the cell
