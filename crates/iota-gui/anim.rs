@@ -1,6 +1,6 @@
 //! Animation state machines (GC-2; `docs/gui.org` §4 "Animation & pacing"):
 //! the scroll interpolator and the caret-blink phase math. Both are pure over
-//! injected clocks — no `Instant::now()` here — so the §6 headless tests can
+//! injected clocks (no `Instant::now()` here), so the §6 headless tests can
 //! feed viewport states and ticks and assert offsets, clamp, and settle.
 
 use std::collections::BTreeMap;
@@ -22,7 +22,7 @@ const SETTLE_PX: f32 = 0.5;
 const BLINK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Upper bound on one frame's `dt`: a compositor stall slows the animation
-/// instead of teleporting it (GU-8's clamped dt).
+/// instead of making it jump (GU-8's clamped dt).
 pub(crate) const MAX_FRAME_DT: Duration = Duration::from_millis(50);
 
 /// How many rows at most a window of `rows` follows its caret by without sliding.
@@ -40,9 +40,9 @@ fn slide_time(px: f32) -> Duration {
 }
 
 /// Smooth scrolling (GU-2): a pixel offset layered over the row-quantized
-/// viewport, decaying to zero. The offset is where the *old* content sits
-/// relative to the new first row — paint adds it to every line's y — so a
-/// scroll starts with the screen unmoved and slides it to rest.
+/// viewport, decaying to zero. The offset is the position of the *old* content
+/// relative to the new first row. Paint adds it to every line's y, so a scroll
+/// starts with the screen unmoved and slides it to rest.
 pub(crate) struct ScrollAnim {
     offset_px: f32,
     /// When a slide after the caret comes to rest, or would have if the last
@@ -107,11 +107,11 @@ impl ScrollAnim {
     }
 
     /// The viewport moved by `delta` rows (positive = toward the end of the
-    /// buffer). Small moves add their pixel distance to the offset —
-    /// retargeting is additive, so wheel ticks compose — clamped to one
-    /// viewport height. A move past a full screen snaps instead: the swept
-    /// region was never in the client's line cache, and sliding blank rows
-    /// through the window is worse than a cut.
+    /// buffer). Small moves add their pixel distance to the offset, clamped to
+    /// one viewport height (retargeting is additive, so wheel ticks compose). A
+    /// move past a full screen snaps instead: the swept region was never in the
+    /// client's line cache, and sliding blank rows through the window is worse
+    /// than a cut.
     pub fn scrolled(&mut self, delta: i64, line_h: f32, rows: u64) {
         if delta == 0 {
             return;
@@ -242,8 +242,8 @@ pub(crate) fn blink_visible(elapsed: Duration) -> bool {
     blink_phase(elapsed).is_multiple_of(2)
 }
 
-/// Time until the next phase flip — the `WaitUntil` deadline for a blinking
-/// caret. Two wakes per second, not a frame stream.
+/// Time until the next phase flip, used as the `WaitUntil` deadline for a
+/// blinking caret. This gives two wakes per second, not a frame stream.
 pub(crate) fn blink_next_flip(elapsed: Duration) -> Duration {
     let period = BLINK_INTERVAL.as_millis();
     Duration::from_millis((period - elapsed.as_millis() % period) as u64)

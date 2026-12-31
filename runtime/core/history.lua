@@ -3,9 +3,9 @@
 -- One shared primitive for line-entry states: a bounded, in-memory ring of
 -- accepted inputs with a walk cursor. `prev`/`next` step older/newer from the
 -- most recent entry; pushing (or resetting) rewinds the walk. The search
--- state and the command line each own a named ring — the first two consumers
--- the codebase has wanted. The session file carries them across runs through
--- `entries`/`replace` (docs/workspaces_sessions.org WS-10).
+-- state and the command line each use a named ring. The session file saves
+-- them across runs through `entries`/`replace`
+-- (docs/workspaces_sessions.org WS-10).
 
 iota.history = iota.history or {}
 
@@ -34,8 +34,8 @@ function Ring:prev()
   return self.entries[#self.entries - self.walk + 1]
 end
 
--- The next-newer entry, or nil when the walk steps past the most recent —
--- the caller restores whatever draft the user had been typing.
+-- The next-newer entry, or nil when the walk steps past the most recent. The
+-- caller then restores whatever draft the user had been typing.
 function Ring:next()
   if self.walk <= 1 then
     self.walk = 0
@@ -73,8 +73,9 @@ function iota.history.entries(name)
 end
 
 -- Replace the named ring's entries with `entries` (oldest first), keeping the
--- newest `cap` of them and dropping anything that is not a non-empty string —
--- the contents come from a file a person may have edited. Rewinds the walk.
+-- newest `cap` of them and dropping anything that is not a non-empty string,
+-- because the contents come from a file a person may have edited. Rewinds the
+-- walk.
 function iota.history.replace(name, entries)
   local ring = iota.history.ring(name)
   ring.entries = {}

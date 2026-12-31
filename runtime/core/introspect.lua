@@ -2,8 +2,8 @@
 -- (docs/keybinding_packages.org §3, the Phase 10 opener).
 --
 -- Neutral tools over data every package already has: `describe-key` renders
--- the explain walk (`iota.keymap.explain`) for a key sequence — given as
--- arguments, or read live through a capture state — and the two browsers
+-- the explain walk (`iota.keymap.explain`) for a key sequence (given as
+-- arguments, or read live through a capture state), and the two browsers
 -- list the command and settings registries in the shared results window.
 -- Packages bind these to their help keys; nothing here presumes a paradigm.
 
@@ -108,10 +108,10 @@ end
 -- ── describe-key ─────────────────────────────────────────────────────
 
 -- Live capture: a state with no keymap of its own and no count/register
--- rules, `exclusive` so modes and base cannot claim keys out from under
--- it, `timeout = false` so a prefix waits. Every key lands in the fallback,
--- which explains the sequence so far against the *resting* state; a proper
--- prefix keeps reading, anything else reports and returns.
+-- rules, `exclusive` so modes and base cannot take keys from it, and
+-- `timeout = false` so a prefix waits. Every key goes to the fallback, which
+-- explains the sequence so far against the *resting* state. A proper prefix
+-- keeps reading, and anything else reports and returns.
 local capture = {}  -- view id → { resting, tokens }
 
 iota.hook.add("view-closed", function(ev)
@@ -160,10 +160,10 @@ local function begin_capture(ctx)
 end
 
 -- `describe-key [keys…]`: explain how a sequence resolves in the current
--- view — the router's candidate maps in order, each `when` verdict, the
--- winner, fallthrough, capture and the live pending state. Tokens use the
--- keymap notation (`d w`, `C-x C-s`, `<esc>`). With no arguments, read the
--- sequence live.
+-- view. The report covers the router's candidate maps in order, each `when`
+-- verdict, the winner, fallthrough, capture and the live pending state. Tokens
+-- use the keymap notation (`d w`, `C-x C-s`, `<esc>`). With no arguments,
+-- read the sequence live.
 iota.command.define("describe-key", function(ctx)
   local tokens = ctx.args
   if tokens == nil or #tokens == 0 then
@@ -207,7 +207,7 @@ end
 -- `list-commands [filter]`: every registered command with its signature
 -- (`name <required> [optional]`, docs/commands.org MX-1) and description,
 -- substring-filtered; an alias shows as `name — alias of <target>`. `<cr>`
--- runs the one under the caret with no arguments — a command with
+-- runs the one under the caret with no arguments, and a command with
 -- parameters then reads them.
 iota.command.define("list-commands", function(ctx, filter)
   local lines = {}
@@ -230,9 +230,9 @@ iota.command.define("list-commands", function(ctx, filter)
   iota.status(#lines .. (#lines == 1 and " command" or " commands"))
 end, { desc = "Browse the command registry", params = { { "filter", optional = true } } })
 
--- `<cr>` on a settings row runs `set-option <name>` in the origin window:
--- its front door reads the value there, the current one as the default
--- (docs/commands.org §7), so coercion and its messages are shared.
+-- `<cr>` on a settings row runs `set-option <name>` in the origin window.
+-- `set-option`'s front door reads the value there, with the current value as
+-- the default (docs/commands.org §7), so coercion and its messages are shared.
 local function set_setting_row(ctx, session, line)
   local name = row_name(line)
   if not name or not iota.settings.describe(name) then return end
@@ -266,8 +266,9 @@ end, { desc = "Browse the settings registry", params = { { "filter", optional = 
 -- key leaves a prefix pending, the router arms a second deadline beside the
 -- ambiguity timeout and, when it fires, calls `iota.keymap.__which_key` to
 -- paint the prefix's continuations on the echo-anchored panel. The router
--- owns every close: the next key, the ambiguity timeout, C-g. Lives here
--- rather than in keymap.lua because the settings registry loads after it.
+-- does all the closing: on the next key, the ambiguity timeout or C-g. This
+-- section is here rather than in keymap.lua because the settings registry
+-- loads after keymap.lua.
 
 -- `integer|boolean`: milliseconds, `0` paints at once, `false` never;
 -- `true` is the default delay.
@@ -281,14 +282,14 @@ local function display_width(s)
 end
 
 -- The rows which-key paints for `entries` (from `iota.keymap.continuations`),
--- packed into columns: `token  desc`, prefixes marked `+`, filled top to
--- bottom then left to right in as few columns as fit `max_height` — the
--- which-key convention — each column clipped to its share of `max_width`
--- with an ellipsis, so every continuation is on the panel even when the
--- descriptions are long. A binding that would not run now (its `when`
--- declined or raised) is left out unless the token also continues; a
--- prefix with no `desc` reads `+prefix`; a closure with no `desc` shows its
--- token alone.
+-- packed into columns. Each cell is `token  desc`, with prefixes marked `+`.
+-- Following the which-key convention, the cells fill top to bottom then left
+-- to right in as few columns as fit `max_height`. Each column is clipped to
+-- its share of `max_width` with an ellipsis, so every continuation is on the
+-- panel even when the descriptions are long. A binding that would not run now
+-- (its `when` declined or raised) is left out unless the token also
+-- continues. A prefix with no `desc` reads `+prefix`, and a closure with no
+-- `desc` shows its token alone.
 local function which_key_rows(entries, max_width, max_height)
   local cells = {}
   for _, e in ipairs(entries) do

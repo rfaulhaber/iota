@@ -2,20 +2,22 @@
 --
 -- A requirable package (`require("surround")`) and the manual's worked example
 -- of an extension (docs/manual/extending.org, docs/documentation_and_polish.org
--- DP-22). It is written against the public API alone — a test holds every
--- `iota.*` call in this file to an entry of the Lua API reference — and it
--- binds no keys: the guide gives each keybinding package its recipe, and a
--- user's `init.lua` binds what it likes. Neutral surface: three commands
--- (`surround-add`, `surround-change`, `surround-delete`), the functions they
--- wrap, text objects `i<key>` / `a<key>` for every registered pair, a registry
--- for user pairs, and a one-key reader a recipe spells the pair with.
+-- DP-22). It is written against the public API alone (a test checks that every
+-- `iota.*` call in this file has an entry in the Lua API reference) and it
+-- binds no keys: the guide gives a recipe for each keybinding package, and a
+-- user's `init.lua` binds what it likes. Its paradigm-neutral interface is
+-- three commands (`surround-add`, `surround-change`, `surround-delete`), the
+-- functions they wrap, text objects `i<key>` / `a<key>` for every registered
+-- pair, a registry for user pairs, and a one-key reader that a recipe uses to
+-- read the pair's name.
 
 iota.surround = iota.surround or {}
 
 -- ── The pair registry ───────────────────────────────────────────────────────
 -- key → { open, close, desc } or, for `t`, { tag = true, desc }. A pair is
 -- named by a key in a command argument or a recipe's keystroke; the built-in
--- brackets answer to either half and to vim's `b` / `B` aliases.
+-- brackets can be named by either half, and parentheses and braces also by
+-- vim's `b` / `B` aliases.
 
 local registry = {}
 
@@ -33,10 +35,10 @@ local function describe(spec)
 end
 
 -- ── Finding the enclosing pair ──────────────────────────────────────────────
--- Each finder answers with `{ from, to, open_len, close_len }` — the span of
--- the whole pair, closer included, and the width of each half — or nil.
--- Offsets are the buffer's (0-based); the scans run over Lua strings, whose
--- indices are 1-based, so every hit converts once.
+-- Each finder returns `{ from, to, open_len, close_len }` (the span of the
+-- whole pair, closer included, and the width of each half) or nil. Offsets
+-- are the buffer's (0-based); the scans run over Lua strings, whose indices
+-- are 1-based, so each hit is converted once.
 
 -- Every start of `needle` in `s`, 1-based, non-overlapping, as plain text.
 local function occurrences(s, needle)
@@ -49,11 +51,11 @@ local function occurrences(s, needle)
   end
 end
 
--- A pair whose halves read the same (quotes, backticks, `**`) cannot nest,
+-- A pair whose halves are identical (quotes, backticks, `**`) cannot nest,
 -- so it follows vim's quote rule: the current line only, its occurrences
 -- paired off left to right, a backslash escaping whatever follows it. The
--- span the caret is in wins (a caret on either half counts), else the first
--- span after the caret on the line.
+-- span the caret is in is chosen (a caret on either half counts), else the
+-- first span after the caret on the line.
 local function same_halves(buf, head, delim)
   local line = buf:byte_to_line(head)
   local start = buf:line_to_byte(line)
@@ -81,7 +83,7 @@ end
 
 -- A pair with distinct halves nests, so its occurrences over the whole
 -- buffer are paired off with a stack, and the innermost pair enclosing the
--- caret (a caret on either half counts) is the answer.
+-- caret (a caret on either half counts) is returned.
 local function distinct_halves(buf, head, open, close)
   local s = buf:text()
   local opens, closes = occurrences(s, open), occurrences(s, close)
@@ -104,8 +106,9 @@ local function distinct_halves(buf, head, open, close)
 end
 
 -- Tags: `<name …>` opens, `</name>` closes, paired per name over the whole
--- buffer, so `<a><b>x</b></a>` encloses `x` with `b` first. A self-closing
--- `<br/>` opens nothing. `want` restricts the answer to one tag name.
+-- buffer, so in `<a><b>x</b></a>` the innermost tag around `x` is `b`. A
+-- self-closing `<br/>` opens nothing. `want` restricts the result to one tag
+-- name.
 local TAG = "<(/?)([%w:_%-]+)[^>]*>"
 local function tag_halves(buf, head, want)
   local s = buf:text()
@@ -147,7 +150,7 @@ end
 
 -- The region builder the change and delete operators run over: the enclosing
 -- pair, or an empty region at the caret flagged `missing` so the batch
--- carries on for the cursors that have one (the `if`/`af` rule: an operator
+-- still runs for the cursors that have one (the `if`/`af` rule: an operator
 -- applied to nothing edits nothing).
 local function region_of(spec)
   return function(buf, cur)
@@ -213,10 +216,11 @@ function iota.surround.pairs()
 end
 
 -- ── Resolving a pair argument ───────────────────────────────────────────────
--- A pair is named by a registered key; by a tag written out (`<div class="x">`,
--- closed by `</div>`); by `t`, the enclosing tag when finding, or the tag
--- asked for at the prompt when adding; or by a spec table already resolved,
--- which a replay passes back so a prompt is not asked twice.
+-- A pair can be named by a registered key; by a tag written out
+-- (`<div class="x">`, closed by `</div>`); by `t`, which means the enclosing
+-- tag when finding and the tag asked for at the prompt when adding; or by a
+-- spec table already resolved. A replay passes that table back so that the
+-- user is not prompted twice.
 
 local function tag_name(literal)
   return literal:match("^<%s*([%w:_%-]+)")
@@ -252,9 +256,10 @@ end
 -- Each runs through `iota.op.run`: one region per cursor against the pre-edit
 -- text, one batch, one undo node. A delete and an insert at one offset are
 -- listed delete first, which is the order the batch keeps for edits starting
--- at the same place. Carets collapse to each region's start and ride the
--- edits, so they rest on the first character inside the pair in every case:
--- after the opener added or changed, where the opener was once deleted.
+-- at the same place. Carets collapse to each region's start and are moved by
+-- the edits, so they end up on the first character inside the pair in every
+-- case: after the opener when one is added or changed, and where the opener
+-- was when it is deleted.
 -- Failures are reported here, not by the commands, so a recipe calling the
 -- functions directly gets the same message a command gives.
 
@@ -290,7 +295,7 @@ end
 -- Surround each cursor's region — `region_fn(buf, cursor)`, default the
 -- selection or the word — with `pair`. Returns the resolved pair, which a
 -- replay passes back; `nil, err` for a pair that does not resolve, and nil
--- alone when a tag prompt was cancelled.
+-- alone when a tag prompt was canceled.
 function iota.surround.add(ctx, pair, region_fn)
   local spec, err = resolve(pair, true)
   if not spec then return failed(err) end
@@ -298,7 +303,7 @@ function iota.surround.add(ctx, pair, region_fn)
     apply = function(region)
       local from, to = region.from, region.to
       -- A linewise region ends after its last line's newline, or begins on
-      -- the newline before its first; the halves belong around the text.
+      -- the newline before its first; the halves go around the text itself.
       if region.linewise then
         local buf = ctx.buffer
         local from_line, to_line = iota.op.lines_of(buf, region)
@@ -365,11 +370,11 @@ function iota.surround.delete(ctx, pair)
 end
 
 -- ── Reading a pair as one key ───────────────────────────────────────────────
--- A recipe that spells the pair as a keystroke (`ds"`) needs the key after
+-- A recipe that takes the pair as a keystroke (`ds"`) needs the key after
 -- the binding, whatever it is: the `surround-pair` state takes exactly one,
--- restores the state it was entered from, and hands the key to the
--- continuation. Exclusive, so a mode's or base's binding cannot claim the
--- key; no timeout, so it waits.
+-- restores the state it was entered from, and passes the key to the
+-- continuation. The state is exclusive, so a mode's or base's binding cannot
+-- take the key, and it has no timeout, so it waits.
 
 local reading = {}  -- view id → { fn, resting }
 
@@ -401,7 +406,7 @@ iota.state.define("surround-pair", {
 
 -- Read the next key as a pair name and call `fn(ctx, key)` with it, back in
 -- the state the view is in now (or `opts.resting`); <esc> cancels and calls
--- nothing. What the vim recipe's `ds` and `cs` read their pairs with.
+-- nothing. The vim recipe's `ds` and `cs` read their pairs with this.
 function iota.surround.read(ctx, fn, opts)
   assert(type(fn) == "function", "surround.read: fn must be a function")
   reading[ctx.view:id()] = { fn = fn, resting = opts and opts.resting or iota.state.resting(ctx.view) }
@@ -410,7 +415,7 @@ end
 
 -- ── The commands ────────────────────────────────────────────────────────────
 -- Each takes its pairs as declared parameters, so a package that binds the
--- command name alone gets the prompts for free.
+-- command name alone gets the prompts with no extra code.
 
 iota.command.define("surround-add", function(ctx, pair)
   iota.surround.add(ctx, pair)

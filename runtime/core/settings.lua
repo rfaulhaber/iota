@@ -3,9 +3,10 @@
 --
 -- A neutral tool like `hook`/`mode`: it defines *how* a setting resolves over
 -- `global → workspace → mode → buffer-local`, imposing no concrete settings
--- (those live with their consumers, e.g. `indent_width` in syntax.lua, and in
--- bundled modes' `settings` tables). Settings are Lua-owned (CLAUDE.md); Rust
--- provides only scope identity (`buffer:id()`, `workspace:id()`).
+-- (those are defined with their consumers, e.g. `indent_width` in syntax.lua,
+-- and in bundled modes' `settings` tables). Settings are Lua-owned
+-- (CLAUDE.md); Rust provides only scope identity (`buffer:id()`,
+-- `workspace:id()`).
 
 iota.settings = iota.settings or {}
 iota.settings.__defs = iota.settings.__defs or {}       -- name → { type, default, doc, scope }
@@ -22,8 +23,8 @@ iota.hook.declare("setting-changed", {
 })
 
 -- The workspace an `opts` table names: `opts.workspace` (a handle), else the
--- buffer's, else the default — so a call that never mentions a workspace
--- keeps the meaning it had when there was only one.
+-- buffer's, else the default, so a call that never mentions a workspace
+-- behaves as it would if there were only one.
 local function workspace_for(opts)
   if opts.workspace then return opts.workspace end
   if opts.buffer and iota.workspace and iota.workspace.of then
@@ -34,7 +35,7 @@ local function workspace_for(opts)
 end
 
 -- Type predicates. Lua 5.4's `math.type` distinguishes an integer from a float,
--- which the byte-offset-heavy API cares about.
+-- which matters to an API full of byte offsets.
 local TYPE_CHECK = {
   number = function(v) return type(v) == "number" end,
   integer = function(v) return math.type(v) == "integer" end,
@@ -65,7 +66,7 @@ end
 -- Register a setting. `spec`: `{ name, type?, default?, doc?, scope? }`. `type`
 -- (when given) is one of `number`/`integer`/`boolean`/`string`, or a union of
 -- them joined with `|`; a value that fails it raises on `set` (§9: a type
--- error is a programmer error). `default` is optional — nil means "no
+-- error is a programmer error). `default` is optional: nil means "no
 -- opinion", letting a consumer layer its own fallback. `scope` is the finest
 -- scope the setting is meant for (stored for introspection; not enforced in
 -- v1).
@@ -95,10 +96,10 @@ end
 
 -- Set `name` at a scope. `opts`: `{ scope = "global"|"workspace"|"buffer",
 -- buffer = <handle>, workspace = <handle> }`. Scope is inferred when absent: a
--- `buffer` handle → buffer-local, else global. The workspace scope writes the
--- workspace `opts` names (WS-5): `opts.workspace`, else the buffer's, else the
--- default. Mode scope is deliberately not settable here — a mode's values
--- live in its def's `settings` table (S-2).
+-- `buffer` handle means buffer-local, else global. The workspace scope writes
+-- the workspace `opts` names (WS-5): `opts.workspace`, else the buffer's, else
+-- the default. Mode scope is not settable here, because a mode's values are in
+-- its def's `settings` table (S-2).
 function iota.settings.set(name, value, opts)
   opts = opts or {}
   local def = require_def(name)
@@ -179,8 +180,9 @@ end
 
 -- A value as one line of Lua for a browser row or a status line: scalars
 -- as they print, a table as its literal through `iota.serialize` with the
--- chunk wrapper and the line breaks folded — a display, never re-read, so
--- a newline inside a string folding to `\ ` is accepted.
+-- chunk wrapper and the line breaks folded. This is only for display and is
+-- never read back, so it is acceptable that a newline inside a string folds to
+-- `\ `.
 function iota.settings.literal(value)
   if type(value) ~= "table" then return tostring(value) end
   local text = iota.serialize(value):gsub("^return ", ""):gsub("\n%s*", " "):gsub("%s+$", "")
@@ -194,8 +196,8 @@ function iota.settings.definitions()
   return names
 end
 
--- Parse a command-line string as one scalar type: the value, or nil plus
--- why not.
+-- One parser per scalar type for a command-line string: each returns the
+-- value, or nil plus the reason it failed.
 local COERCE = {
   integer = function(raw)
     local n = tonumber(raw)
@@ -215,8 +217,8 @@ local COERCE = {
   string = function(raw) return raw end,
 }
 
--- Coerce a command-line string to the setting's type — for a union, the first
--- member that parses, in the order the type names them. Returns the value, or
+-- Coerce a command-line string to the setting's type (for a union, the first
+-- member that parses, in the order the type names them). Returns the value, or
 -- nil plus an error message when the string does not parse.
 local function coerce(def, raw)
   if raw == nil then return nil, "missing value" end
@@ -230,7 +232,7 @@ local function coerce(def, raw)
   return nil, err
 end
 
--- The public face of the same (docs/commands.org §6): a `setting` value
+-- The public version of `coerce` (docs/commands.org §6): a `setting` value
 -- parameter validates through it. Unknown names fail like a bad value.
 function iota.settings.coerce(name, raw)
   local def = iota.settings.__defs[name]
@@ -280,7 +282,7 @@ end, {
 })
 
 -- Report a setting's resolved value at the primary caret's buffer, plus its
--- definition — the settings layer's `describe-*` sibling.
+-- definition. This is the `describe-*` command of the settings layer.
 iota.command.define("describe-setting", function(ctx, name)
   local def = iota.settings.__defs[name]
   local value = iota.settings.get(name, { buffer = ctx.buffer })

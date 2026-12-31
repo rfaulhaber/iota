@@ -38,7 +38,7 @@ impl StateTransitions {
 /// (P4-24). Where [`StateTransitions`] drive `on_enter`/`on_exit` hooks and are
 /// consumed entirely inside the router, this queue survives for the *server* to
 /// relay `ModeChanged { view, mode }` to every session focused on the view
-/// (mirrors included — a mirror shares the caret, so it shares the mode
+/// (mirrors included: a mirror shares the caret, so it shares the mode
 /// context). Same pattern as [`crate::ui::UiEffects`].
 #[derive(Debug, Default)]
 pub struct ModeChanges {

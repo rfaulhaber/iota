@@ -1,14 +1,14 @@
 //! Frame statistics (GC-2's measurement hook): set `IOTA_GUI_STATS=1` and the
 //! GUI records per-frame prep time, surface-acquire wait, and frame-to-frame
 //! interval, split by whether an animation was live, then logs a percentile
-//! summary at exit. This is the §6.5-budget evidence for the pacing work —
-//! prep should hold GC-0's steady-state level, animating intervals should sit
-//! at the display's refresh period, and a quiescent editor should record no
+//! summary at exit. This is the §6.5-budget evidence for the pacing work:
+//! prep should stay at GC-0's steady-state level, animating intervals should
+//! match the display's refresh period, and a quiescent editor should record no
 //! frames at all.
 
 use std::time::{Duration, Instant};
 
-/// Recording stops here — a memory bound, not a sampling policy (~200k frames
+/// Recording stops here (a memory bound, not a sampling policy; ~200k frames
 /// is nearly an hour of continuous 60 Hz animation).
 const MAX_FRAMES: usize = 200_000;
 
@@ -66,8 +66,8 @@ impl FrameStats {
             let prep: Vec<u64> = bucket.iter().map(|f| f.prep_us).collect();
             let acquire: Vec<u64> = bucket.iter().map(|f| f.acquire_us).collect();
             // Intervals only between *consecutive recorded* frames in the same
-            // regime — a gap through the other regime or an idle period is not
-            // a cadence sample.
+            // regime. A gap through the other regime or an idle period is not a
+            // cadence sample.
             let intervals: Vec<u64> = self
                 .frames
                 .windows(2)

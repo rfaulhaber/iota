@@ -3,20 +3,20 @@
 //! A session is per-view state anchored by a mark at the prefix start (CP-3):
 //! the prefix is re-read as `anchor..primary-head` text on every post-segment
 //! sweep, so candidates gathered before an edit re-filter against the current
-//! prefix instead of going stale. Candidates live in the Rust-side
-//! [`CandidateStore`] (CP-4) and cross to Lua only at policy moments — the
-//! popup-open keystroke path never enters Lua.
+//! prefix instead of going stale. Candidates are held in the Rust-side
+//! [`CandidateStore`] (CP-4) and cross to Lua only at the points where policy
+//! runs. The popup-open keystroke path never enters Lua.
 //!
-//! CS-2 scope: the store-backed engine (fuzzy rank, match-position
-//! highlighting, kind/detail columns, the `(clipped)` footer), panel geometry
+//! The store-backed engine (CS-2) covers fuzzy ranking, match-position
+//! highlighting, kind/detail columns, the `(clipped)` footer, panel geometry
 //! from the `completion.max_*` settings snapshotted at open, the
-//! state-transition death condition, and the auto-trigger consult (CP-5) —
-//! gated on an engine-cached flag so an unconfigured editor's sweep stays one
-//! map check and one bool.
+//! state-transition death condition, and the auto-trigger consult (CP-5).
+//! The consult is gated on an engine-cached flag, so an unconfigured editor's
+//! sweep stays one map check and one bool.
 //!
-//! The panel epoch is the `diag_epoch` shape, view-scoped: bumped on every
-//! visible change — including close, so a connection's `RenderState` notices
-//! a panel it must erase.
+//! The panel epoch works like `diag_epoch`, scoped to a view. It is bumped on
+//! every visible change, including close, so that a connection's
+//! `RenderState` notices a panel it must erase.
 
 use std::collections::{HashMap, HashSet};
 
@@ -41,12 +41,12 @@ const DEFAULT_PANEL_WIDTH: usize = 60;
 
 /// Furthest `__prefix_start` scans back from the caret, in bytes (F1). A
 /// word-char run this long is a minified blob or a single giant token, not
-/// a completion prefix, and without a cap the scan cost rides on line
-/// length rather than on anything bounded.
+/// a completion prefix, and without a cap the scan's cost would grow with
+/// line length, with no bound.
 const PREFIX_SCAN_MAX: usize = 512;
 
-/// Interned style ids for the panel's paint groups, resolved once at open
-/// (the diagnostics-publish shape).
+/// Interned style ids for the panel's paint groups, resolved once at open,
+/// as diagnostics publishing does.
 struct PanelStyles {
     label: u32,
     selected: u32,
@@ -58,8 +58,8 @@ struct PanelStyles {
 /// Where a session completes (CP-10): a buffer position anchored by a
 /// mark and swept for liveness, or the per-view command line, whose
 /// prefix is pushed in by the commandline policy (`__update_query`)
-/// because every commandline keystroke already runs Lua — there is no
-/// hot path to keep the engine sweep on.
+/// because every commandline keystroke already runs Lua, so there is no
+/// hot path for an engine sweep to protect.
 enum SessionSite {
     Buffer {
         buffer: BufferId,
@@ -79,11 +79,11 @@ struct Session {
     selected: Option<usize>,
     last_prefix: String,
     /// The view's editing state at open: a transition kills the session
-    /// (CP-3 — leaving insert means the user stopped completing).
+    /// (CP-3: leaving insert means the user stopped completing).
     state_name: String,
     /// S-12 supersession (CP-2/CS-3): a parked source's batch installs only
-    /// while its generation matches — a batch gathered for a session that
-    /// died or was replaced is dropped at this seam.
+    /// while its generation matches, so a batch gathered for a session that
+    /// has since died or been replaced is dropped.
     generation: u64,
     /// Some source's last batch said `isIncomplete` (CP-9): a prefix change
     /// asks the Lua policy layer to re-query instead of trusting the local
@@ -106,8 +106,8 @@ impl Session {
 #[derive(Default)]
 struct CompletionState {
     sessions: HashMap<ViewId, Session>,
-    /// Session generation mint — never reused, so a stale install can never
-    /// collide with a successor session on the same view.
+    /// The source of session generations. None is reused, so a stale install
+    /// can never collide with a successor session on the same view.
     next_generation: u64,
     /// Per-view panel epoch. Survives its session so the close repaints.
     epochs: HashMap<ViewId, u64>,
@@ -140,11 +140,11 @@ fn bump_epoch(state: &mut CompletionState, view: ViewId) {
 }
 
 /// Tell the policy layer that `view`'s session is over, so it can drop the
-/// per-view gather bookkeeping it opened the session with. The engine owns
-/// a session's lifetime and most deaths are its own — the sweep's verdict,
-/// a supersession, the C-g clear — so without this seam Lua only ever hears
-/// about the deaths it caused itself and its table grows for the life of
-/// the process.
+/// per-view gather bookkeeping it opened the session with. The engine
+/// controls a session's lifetime and ends most sessions itself (a sweep
+/// decision, a supersession, the C-g clear). Without this call Lua would
+/// only hear about the closes it asked for, and its table would grow for
+/// the life of the process.
 ///
 /// Error-isolated like the auto consult (E-1), and never called under an
 /// `app_data` borrow: the callee is arbitrary Lua.
@@ -161,7 +161,7 @@ fn notify_session_end(lua: &Lua, view_id: ViewId) {
     }
 }
 
-/// Drop every trace of `view` — the session (through [`close`], so the
+/// Drop every trace of `view`: the session (through [`close`], so the
 /// policy layer hears about it), the panel epoch, and the auto-trigger
 /// bookkeeping. One leg of the server's `forget_view_state` seam, which
 /// fires the `view-closed` hook itself once every leg has run.
@@ -179,8 +179,8 @@ pub fn forget_view(lua: &Lua, view_id: ViewId) {
     });
 }
 
-/// Whether any per-view completion state survives for `view` — the
-/// leak assertion behind the view-destruction tests.
+/// Whether any per-view completion state survives for `view`, the leak
+/// check that the view-destruction tests use.
 #[cfg(test)]
 fn has_view_state(lua: &Lua, view_id: ViewId) -> bool {
     lua.app_data_ref::<CompletionState>().is_some_and(|state| {
@@ -192,16 +192,17 @@ fn has_view_state(lua: &Lua, view_id: ViewId) -> bool {
 }
 
 /// The view's panel epoch, compared by `RenderState`s to notice a panel
-/// change that produced no buffer damage (the `diagnostics::epoch` shape).
+/// change that produced no buffer damage, as `diagnostics::epoch` is.
 pub fn epoch(lua: &Lua, view: ViewId) -> u64 {
     lua.app_data_ref::<CompletionState>()
         .and_then(|state| state.epochs.get(&view).copied())
         .unwrap_or(0)
 }
 
-/// Whether [`panel`] would return rows for `view` — the generic panel
-/// store's priority check (docs/documentation_and_polish.org DP-12), kept
-/// row-free so a per-keystroke `when` predicate never pays for the page.
+/// Whether [`panel`] would return rows for `view`. The generic panel store
+/// uses this to check priority (docs/documentation_and_polish.org DP-12). It
+/// builds no rows, so a per-keystroke `when` predicate does not render the
+/// page.
 pub(crate) fn has_panel(lua: &Lua, view: ViewId) -> bool {
     lua.app_data_ref::<CompletionState>()
         .and_then(|state| {
@@ -231,8 +232,8 @@ fn is_active(lua: &Lua, view: ViewId) -> bool {
 
 /// One panel row: the label with matched characters styled apart (the bold
 /// run), then the kind and detail columns when the candidate carries them.
-/// A selected row is painted whole in the selection style — the baked
-/// highlight (CP-1), with `PanelData::selected` for clients that can do
+/// A selected row is painted whole in the selection style (the baked
+/// highlight, CP-1), and `PanelData::selected` lets a client draw something
 /// better.
 fn build_row(
     candidate: &Candidate,
@@ -350,8 +351,8 @@ pub fn panel(lua: &Lua, view: ViewId) -> Option<PanelData> {
         ));
     }
     if session.store.clipped() {
-        // §9 cap overflow: the footer says so — a silently partial menu
-        // would be a lie (the DIAGNOSTIC_CAP convention).
+        // §9 cap overflow: the footer says so, and a partial menu is not
+        // presented as complete (the DIAGNOSTIC_CAP convention).
         rows.push(vec![("(clipped)".to_owned(), session.styles.detail)]);
     }
     Some(PanelData {
@@ -394,10 +395,9 @@ enum ProbeSite {
 
 /// The session-liveness sweep (CP-3), run at the end of every attributed
 /// segment beside `lsp::note_edits`. `acting` is the view the segment's
-/// input went to, when the server knows one — the only view the CP-5 auto
-/// consult may fire for. With no session and auto off this is one map check
-/// and one bool — the entire keystroke cost of an unused completion
-/// framework.
+/// input went to, when the server knows one, and it is the only view the
+/// CP-5 auto consult may fire for. With no session and auto off, an unused
+/// completion framework costs one map check and one bool per keystroke.
 ///
 /// A session dies when its anchor mark vanished, the caret left the anchor's
 /// line or moved before the anchor, the view's editing state changed, or the
@@ -471,14 +471,14 @@ pub fn sweep(lua: &Lua, acting: Option<ViewId>) {
             }
             (requery, ended)
         });
-        // The sweep is where most sessions die (CP-3), and its verdict is
-        // the one death the policy layer cannot see coming.
+        // Most sessions die here in the sweep (CP-3), and these are the only
+        // deaths the policy layer cannot see coming, so tell it.
         for view_id in ended {
             notify_session_end(lua, view_id);
         }
-        // An isIncomplete source cannot be trusted to local re-filtering
-        // (CP-9): one bounded policy call per moved prefix asks Lua to
-        // re-consult it. Error-isolated like the auto consult (E-1).
+        // Local re-filtering is not enough for an isIncomplete source (CP-9):
+        // one bounded policy call per moved prefix asks Lua to re-consult it.
+        // Error-isolated like the auto consult (E-1).
         for view_id in requery {
             let func = lua
                 .globals()
@@ -560,13 +560,14 @@ fn session_verdict(editor: &Editor, probe: &SessionProbe) -> Verdict {
     let Some(view) = editor.view(probe.view) else {
         return Verdict::Close;
     };
-    // A state transition means the user left the editing posture the session
-    // opened in (CP-3) — modal packages exit insert, the session follows.
+    // A state transition means the user left the editing state the session
+    // opened in (CP-3). When a modal package exits insert, the session closes
+    // with it.
     if view.state() != probe.state_name {
         return Verdict::Close;
     }
     // A commandline session has nothing else the engine can check: its
-    // prefix moves through `__update_query`, its death through dismiss or
+    // prefix changes through `__update_query`, and it ends through dismiss or
     // the state check above (submit/cancel leave `command-line`).
     let ProbeSite::Buffer {
         buffer: buffer_id,
@@ -621,7 +622,7 @@ fn session_verdict(editor: &Editor, probe: &SessionProbe) -> Verdict {
 }
 
 /// Re-rank against the moved prefix (the engine loop, CP-4). Selection
-/// resets — the rows under it changed identity.
+/// resets because the rows under it have changed.
 fn refilter(session: &mut Session, prefix: &str) {
     session.store.set_query(prefix);
     session.selected = None;
@@ -678,24 +679,24 @@ struct Geometry {
     incomplete: bool,
 }
 
-/// What a batch lost before the store could ever see it — the other half of
-/// §9's footer, which the store alone cannot know.
+/// What a batch lost before the store could ever see it. §9's footer needs
+/// this too, and the store cannot know it on its own.
 #[derive(Default)]
 struct ClipReport {
     /// Sources serving less than they had (a scan that bounded itself).
     /// Named, so that source's own next `replace_batch` retracts the claim.
     sources: Vec<String>,
     /// The batch overran [`CANDIDATE_CAP`] on the way across the boundary.
-    /// Unattributable — an opening batch is already merged across sources —
-    /// and unretractable, which is the truth of it: nothing re-serves a
-    /// merged batch.
+    /// It cannot be attributed to a source, because an opening batch is
+    /// already merged across sources. It cannot be retracted either, and that
+    /// is accurate: nothing re-serves a merged batch.
     truncated: bool,
 }
 
 impl ClipReport {
-    /// Record the losses against `store`, after the batch that suffered them
-    /// went in: a replacing batch retracts its source's previous claim on
-    /// the way, and would otherwise retract this one too.
+    /// Record the losses against `store`, after the batch that had them went
+    /// in: a replacing batch retracts its source's previous claim on the way,
+    /// and would otherwise retract this one too.
     fn apply(&self, store: &mut CandidateStore) {
         for source in &self.sources {
             store.mark_clipped(Some(source));
@@ -706,11 +707,10 @@ impl ClipReport {
     }
 }
 
-/// Convert a Lua candidate list, refusing to cross more than
-/// [`CANDIDATE_CAP`] rows. Past that the store could not seat them under any
-/// admission rule — a batch larger than the cap wins at most the whole
-/// store — and the per-row crossing is the cost that must not scale with
-/// what a source chose to offer.
+/// Convert a Lua candidate list, taking at most [`CANDIDATE_CAP`] rows across
+/// the boundary. The store could not hold more under any admission rule (a
+/// batch larger than the cap gets at most the whole store), and the cost of
+/// crossing row by row must not scale with how much a source offers.
 fn candidates_from(items: &Table) -> mlua::Result<(Vec<Candidate>, bool)> {
     let mut candidates = Vec::new();
     for entry in items.sequence_values::<mlua::Value>() {
@@ -769,7 +769,7 @@ fn open(
         // The superseded session is dead before the successor exists: this
         // runs inside `__open`, so the policy layer clears the old view
         // entry here and writes the new one when `__open` returns. Reversing
-        // the order would have the notification eat the successor's own
+        // the order would have the notification erase the successor's own
         // bookkeeping.
         notify_session_end(lua, view_id);
     }
@@ -858,13 +858,13 @@ fn close(lua: &Lua, view_id: ViewId) -> bool {
 
 /// The C-g sweep's completion leg (CG1-4, CS-5): close every session. C-g
 /// is a CP-3 death condition, and the sweep runs after `cancel_all` has
-/// killed any parked gather trampolines — a surviving session would wait
+/// killed any parked gather trampolines. A surviving session would wait
 /// forever for installs that are no longer coming (an `allow_empty` one
 /// invisibly, holding its mark and the keymap `when` predicate, since only
 /// its last returning gather ever closes it). Anchors free and epochs bump
 /// through the ordinary close, so every client's panel erases on this
 /// segment's render; a batch racing past the sweep hits the missing
-/// session at `__install` and drops (S-12 — CG1-5's re-orphan rule).
+/// session at `__install` and drops (S-12, CG1-5's re-orphan rule).
 pub fn clear(lua: &Lua) {
     let views: Vec<ViewId> = lua
         .app_data_ref::<CompletionState>()
@@ -876,8 +876,8 @@ pub fn clear(lua: &Lua) {
 }
 
 /// Cycle the selection by `delta`, passing through "nothing selected" at
-/// either end (CP-6: `None` is a real position — it is how `<cr>` gets back
-/// to meaning newline).
+/// either end (CP-6: `None` is a real position, and it is how `<cr>` gets
+/// back to meaning newline).
 fn select(lua: &Lua, view_id: ViewId, delta: i64) -> bool {
     with_state(lua, |state| {
         let Some(session) = state.sessions.get_mut(&view_id) else {
@@ -955,14 +955,14 @@ fn candidate_from_value(value: mlua::Value) -> mlua::Result<Option<Candidate>> {
     }
 }
 
-/// Word length the buffer-word source offers from, when its options table
-/// does not say: two-character words are noise next to the prefix that
+/// Minimum length of a word the buffer-word source offers, when its options
+/// table does not say: two-character words are noise next to the prefix that
 /// selected them.
 const DEFAULT_WORD_MIN_LEN: usize = 3;
 
 /// Read a `__scan_words` / `__stage_words` options table. `limit` is clamped
-/// to [`WORD_CANDIDATE_LIMIT`]: the bound belongs to the engine, so no
-/// caller can ask a scan to cost more than the source is allowed to serve.
+/// to [`WORD_CANDIDATE_LIMIT`]: the engine sets the bound, so no caller can
+/// ask a scan to cost more than the source is allowed to serve.
 fn scan_options(opts: Option<&Table>) -> mlua::Result<(usize, Option<String>, usize)> {
     let Some(opts) = opts else {
         return Ok((DEFAULT_WORD_MIN_LEN, None, WORD_CANDIDATE_LIMIT));
@@ -1043,9 +1043,9 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                 drop(view);
                 let (candidates, truncated) = candidates_from(&items)?;
                 // `opts.clipped_sources` names sources whose synchronous
-                // batch is already short of what they had — a scan that
-                // bounded itself. The merged batch cannot say so for them:
-                // it arrives with every source's rows in it.
+                // batch is already short of what they had, because a scan
+                // bounded itself. The merged batch does not record this: it
+                // arrives with every source's rows in it.
                 let clipped = ClipReport {
                     sources: match &opts {
                         Some(opts) => opts
@@ -1075,7 +1075,7 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                 };
                 // Site two (CP-10): `opts.site = "commandline"` anchors to
                 // the echo area with the prefix passed by value; the buffer
-                // site reads `anchor_offset` as before.
+                // site reads `anchor_offset`.
                 let commandline = match &opts {
                     Some(opts) => {
                         opts.get::<Option<String>>("site")?.as_deref() == Some("commandline")
@@ -1108,10 +1108,10 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // A parked source's batch landing (CS-3): install into the session's
-    // store *if* `generation` still names the live session (S-12 — a batch
-    // for a dead or replaced session drops here), re-ranked against the
-    // current prefix by construction (the query is already set; this is
-    // the point of the mark-anchored design). Returns the store's total
+    // store *if* `generation` still names the live session (S-12: a batch
+    // for a dead or replaced session drops here). The query is already set,
+    // so the batch is ranked against the current prefix, which is the goal of
+    // the mark-anchored design. Returns the store's total
     // candidate count, or nil when superseded. `opts.replace` swaps the
     // source's previous batch (the isIncomplete re-query); `opts.incomplete`
     // arms the re-query-on-prefix-change consult (CP-9); `opts.clipped`
@@ -1150,19 +1150,20 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                     }
                     if clipped || truncated {
                         // The source lost candidates before the engine saw
-                        // them — a response truncated ahead of conversion, a
+                        // them: a response truncated ahead of conversion, a
                         // scan that bounded itself, or a batch too long to
-                        // cross. One source's batch, so the loss is its own.
-                        // Marked after the install, since a replace retracts
-                        // the source's previous claim on the way in.
+                        // cross. This is one source's batch, so the loss is
+                        // attributed to it. Marked after the install, since a
+                        // replace retracts the source's previous claim on the
+                        // way in.
                         session.store.mark_clipped(source.as_deref());
                     }
                     session.incomplete = incomplete;
                     let total = session.store.total();
                     if installed || replace {
-                        // The rows changed identity under any selection
-                        // (the refilter rule); an install that changed
-                        // nothing repaints nothing.
+                        // The rows under any selection have changed (the
+                        // refilter rule); an install that changed nothing
+                        // repaints nothing.
                         session.selected = None;
                         bump_epoch(state, view_id);
                     }
@@ -1186,9 +1187,9 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // The commandline site's prefix push (CP-10): the line handlers call
-    // this on every change instead of the engine sweeping — a commandline
-    // keystroke already runs Lua, so there is no hot path to protect.
-    // Buffer sessions refuse it: their prefix is the sweep's to derive.
+    // this on every change instead of the engine sweeping, because a
+    // commandline keystroke already runs Lua and there is no hot path to
+    // protect. Buffer sessions refuse it: the sweep derives their prefix.
     completion.set(
         "__update_query",
         lua.create_function(|lua, (view, prefix): (UserDataRef<ViewHandle>, String)| {
@@ -1247,8 +1248,8 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // The word-prefix boundary (CP-3's predicate, Unicode-correct): the byte
-    // offset where the prefix before the primary head starts. Replaces the
-    // CS-1 Lua byte-pattern scan, so the trigger anchors exactly where the
+    // offset where the prefix before the primary head starts. It uses the
+    // same predicate as the sweep, so the trigger anchors exactly where the
     // sweep's liveness check expects. Bounded to PREFIX_SCAN_MAX bytes (F1):
     // a run longer than the cap is not reported as a prefix at all, rather
     // than truncated to a partial, possibly-misleading one; a run of exactly
@@ -1327,7 +1328,7 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // Consume a landed word scan on the resumed segment. `words` is nil when
-    // the token names no completed scan — swept by C-g, or cancelled with
+    // the token names no completed scan — swept by C-g, or canceled with
     // the gather — which the source reports as a cancellation rather than an
     // empty batch.
     completion.set(
@@ -1359,9 +1360,9 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
     // The accept handoff (CP-7/CP-9): what to insert, the current prefix
     // (read through the anchor mark so it is current by construction), the
     // text either side of it the candidate's edit also covers (`before` and
-    // `after` — the engine form of the server textEdit range winning over
-    // the session's own span), the stripped-snippet caret, and the resolve
-    // back-reference. The edit itself is Lua policy
+    // `after`, which is how the engine expresses a server textEdit range that
+    // takes precedence over the session's own span), the stripped-snippet
+    // caret, and the resolve back-reference. The edit itself is Lua policy
     // (`iota.completion.accept`).
     completion.set(
         "__accept_info",
@@ -1434,8 +1435,8 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                     ("buffer", prefix, before, after)
                 }
                 // Commandline: the prefix is whatever the policy layer last
-                // pushed in (`__update_query`); the line surgery is its
-                // `ctx.replace` (CP-10), so no offsets cross here.
+                // pushed in (`__update_query`), and that layer edits the line
+                // with its `ctx.replace` (CP-10), so no offsets cross here.
                 None => ("commandline", last_prefix, String::new(), String::new()),
             };
             let info = lua.create_table()?;
@@ -1483,8 +1484,8 @@ mod tests {
     use crate::ui;
 
     /// A runtime with the full core policy layer, one buffer, and one view,
-    /// exposed to Lua as `buf` / `view` (the diagnostics-fixture shape plus
-    /// the view the session machinery keys on).
+    /// exposed to Lua as `buf` / `view` (like the diagnostics fixture, plus
+    /// the view that sessions are keyed on).
     fn setup(text: &str) -> (LuaRuntime, BufferId, ViewId) {
         let mut editor = Editor::new();
         let id = editor.create_buffer_from_text(text);
@@ -1580,8 +1581,8 @@ mod tests {
             .unwrap();
         assert_eq!(panel_labels(runtime.lua(), view), ["hello", "help"]);
 
-        // Typing narrows the prefix; the selection resets — the rows under it
-        // changed identity (CP-3).
+        // Typing narrows the prefix; the selection resets because the rows
+        // under it changed (CP-3).
         runtime.exec("view:insert('l')").unwrap();
         sweep(runtime.lua(), None);
         assert_eq!(panel_labels(runtime.lua(), view), ["hello", "help"]);
@@ -1615,7 +1616,7 @@ mod tests {
     #[tokio::test]
     async fn sweep_costs_one_map_check_without_a_session() {
         let (runtime, _, view) = setup("hello he");
-        // No session: the sweep must not conjure state or bump epochs.
+        // No session: the sweep must not create state or bump epochs.
         sweep(runtime.lua(), None);
         assert_eq!(epoch(runtime.lua(), view), 0);
     }
@@ -1946,8 +1947,8 @@ mod tests {
 
     #[tokio::test]
     async fn prefix_scan_is_bounded() {
-        // A run longer than PREFIX_SCAN_MAX (512) is rejected outright,
-        // not reported as a partial prefix.
+        // A run longer than PREFIX_SCAN_MAX (512) is rejected, not reported
+        // as a partial prefix.
         let (runtime, _, _view) = setup(&"a".repeat(600));
         runtime
             .exec("view:apply_operator({}, { buf:len_bytes() })")
@@ -1974,7 +1975,7 @@ mod tests {
     async fn prefix_scan_accepts_a_run_of_exactly_the_cap_length() {
         // A run of exactly PREFIX_SCAN_MAX (512) bytes is not longer than
         // the cap, so it must still be found whole: the scan has to tell
-        // "exactly at cap" from "over cap" apart, not conflate the two.
+        // "exactly at cap" apart from "over cap".
         let mut text = "#".repeat(200);
         text.push_str(&"a".repeat(512));
         let (runtime, _, _view) = setup(&text);
@@ -2011,12 +2012,12 @@ mod tests {
     async fn paste_of_an_over_cap_word_run_closes_the_session_without_a_re_slice() {
         // A bracketed paste lands as one TextInput (DESIGN §5), so a session
         // left open must handle the pasted run arriving whole, not char by
-        // char. Before session_verdict is bounded, an all-word run of any
-        // length re-slices anchor..head and passes `is_word_char` — the
-        // session stays open and the cost of the next sweep scales with the
-        // paste. Closing here (rather than refiltering, slowly, on a still
-        // valid word-char prefix) is the observable signature of the cap
-        // firing ahead of the slice.
+        // char. Without the bound in session_verdict, an all-word run of any
+        // length would be re-sliced from anchor..head and pass
+        // `is_word_char`: the session would stay open and the cost of the next
+        // sweep would scale with the paste. Closing here (rather than
+        // refiltering, slowly, on a still valid word-char prefix) shows that
+        // the cap fired ahead of the slice.
         let (runtime, _, view) = setup("hello help he");
         runtime
             .exec("view:apply_operator({}, { buf:len_bytes() })")
@@ -2105,7 +2106,7 @@ mod tests {
             .exec("assert(not iota.completion.active(view))")
             .unwrap();
 
-        // The suppression is one segment deep: typing afterwards auto-opens.
+        // The suppression lasts one segment: typing afterward auto-opens.
         runtime.exec("view:insert(' he')").unwrap();
         sweep(runtime.lua(), Some(view));
         runtime
@@ -2151,7 +2152,7 @@ mod tests {
         // No `iota.settings.set` anywhere in this test: a mode's own
         // `settings` table is the only place `completion.auto` is written.
         // The mode must also be active on the buffer for its `settings` to
-        // resolve at all (S-2) — drive that through `buffer-open`, the real
+        // resolve at all (S-2). Drive that through `buffer-open`, the real
         // M-4 detection/enter path, rather than poking `__active` directly.
         runtime
             .exec(
@@ -2215,8 +2216,8 @@ mod tests {
             .unwrap();
 
         // Redefining the same mode without the setting drops the cache back
-        // down — no other scope carries `completion.auto`. Close the session
-        // the earlier typing opened so the disarm shows up as "does not
+        // down, because no other scope carries `completion.auto`. Close the
+        // session the earlier typing opened so the disarm shows up as "does not
         // reopen" rather than "the old session is still sitting there".
         runtime
             .exec(r#"iota.mode.define("test-lang", {})"#)
@@ -2289,8 +2290,8 @@ mod tests {
 
     #[tokio::test]
     async fn accept_extends_left_of_the_anchor_when_the_candidate_says_so() {
-        // The dot-file shape: the anchor sits after the "." (not a word
-        // char), the candidate replaces through it (CP-9's textEdit form).
+        // The dot-file case: the anchor sits after the "." (not a word char),
+        // and the candidate replaces through it (CP-9's textEdit form).
         let (runtime, _, _view) = setup("x .gi");
         runtime
             .exec("view:apply_operator({}, { buf:len_bytes() })")
@@ -2661,8 +2662,8 @@ mod tests {
         dispatcher.drain_spawns(runtime.lua());
         assert_eq!(dispatcher.parked_count(), 1);
         // The C-g sweep, mid-park: the trampoline dies, the staged listing
-        // sweeps, a late stash is dropped (AL2-7) — and the session keeps
-        // its synchronous half only.
+        // is swept, a late stash is dropped (AL2-7), and the session keeps
+        // only its synchronous half.
         dispatcher.cancel_all();
         Dispatcher::clear_spawns(runtime.lua());
         crate::io_effects::clear(runtime.lua());
@@ -2698,7 +2699,7 @@ mod tests {
             .exec("view:apply_operator({}, { buf:len_bytes() })")
             .unwrap();
         // The bound is the source's own: the scan stops itself rather than
-        // building rows for the store to refuse after they have crossed.
+        // building rows for the store to drop after they have crossed.
         let (served, clipped): (usize, bool) = runtime
             .lua()
             .load(
@@ -2736,9 +2737,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_late_high_priority_source_lands_after_a_full_word_batch() {
-        // The review's repro end to end in Lua: a cheap local source fills
-        // the store in the trigger segment while the source the user is
-        // actually waiting for is still parked on a round trip.
+        // A regression case end to end in Lua: a cheap local source fills the
+        // store in the trigger segment while the source the user is waiting
+        // for is still parked on a round trip.
         let (runtime, _, view) = setup("zz wan");
         let mut dispatcher = Dispatcher::new(Arc::new(Scheduler::new(Handle::current())));
         runtime
@@ -2821,7 +2822,7 @@ mod tests {
         let (runtime, view, mut dispatcher) = word_fixture("alpha almond beta al", WORD_TINY);
         dispatcher.dispatch(runtime.lua(), "t-trig").unwrap();
         runtime.exec("assert(ok == true)").unwrap();
-        // buffer-word is the only source with anything to say and it parked,
+        // buffer-word is the only source with anything to offer and it parked,
         // so the trigger's own segment opens an empty session.
         assert!(panel_labels(runtime.lua(), view).is_empty());
 
@@ -2861,8 +2862,8 @@ mod tests {
         dispatcher.dispatch(runtime.lua(), "t-trig").unwrap();
         dispatcher.drain_spawns(runtime.lua());
         assert_eq!(dispatcher.parked_count(), 1);
-        // The C-g sweep, mid-scan: the gather dies, the staged snapshot
-        // sweeps, and a job that outran the sweep stashes into nothing.
+        // The C-g sweep, mid-scan: the gather dies, the staged snapshot is
+        // swept, and the stash of a job that outran the sweep is dropped.
         dispatcher.cancel_all();
         Dispatcher::clear_spawns(runtime.lua());
         crate::word_jobs::clear(runtime.lua());
@@ -2880,8 +2881,8 @@ mod tests {
         dispatcher.dispatch(runtime.lua(), "t-trig").unwrap();
         dispatcher.drain_spawns(runtime.lua());
         assert_eq!(dispatcher.parked_count(), 1);
-        // The session dies while the scan is out: its words belong to
-        // nothing by the time they land.
+        // The session dies while the scan is out: by the time its words
+        // arrive there is no session to take them.
         runtime.exec("iota.completion.dismiss(view)").unwrap();
         pump_all(&runtime, &mut dispatcher).await;
 
@@ -2933,7 +2934,7 @@ mod tests {
             .exec("assert(iota.completion.trigger(view))")
             .unwrap();
         assert_eq!(meta_count(&runtime), 1);
-        // The caret walks behind the anchor: a CP-3 death the policy layer
+        // The caret moves behind the anchor: a CP-3 death the policy layer
         // never asked for and cannot observe from Lua.
         runtime.exec("view:move('line_start')").unwrap();
         sweep(runtime.lua(), None);
@@ -2948,7 +2949,7 @@ mod tests {
             .exec("view:apply_operator({}, { buf:len_bytes() })")
             .unwrap();
         // The superseded session's notification fires inside `__open`, so
-        // it cannot eat the successor's entry.
+        // it cannot erase the successor's entry.
         runtime
             .exec(
                 r#"
@@ -2972,8 +2973,9 @@ mod tests {
             .unwrap();
         assert_eq!(meta_count(&runtime), 1);
         assert!(has_view_state(runtime.lua(), view));
-        // The server's teardown order: the core view goes under the editor
-        // borrow, the state hanging off it once the borrow has dropped.
+        // The server's teardown order: the core view is removed under the
+        // editor borrow, and the state attached to it is removed after the
+        // borrow has dropped.
         {
             let lua = runtime.lua();
             let mut editor = lua.app_data_mut::<Editor>().unwrap();
@@ -2983,7 +2985,7 @@ mod tests {
         assert_eq!(meta_count(&runtime), 0);
         assert!(!has_view_state(runtime.lua(), view));
         // The view released its own cursors; the session anchor is the one
-        // mark `close_view` knows nothing about, and it goes here.
+        // mark `close_view` does not know about, so it is freed here.
         assert_eq!(mark_count(&runtime, id), 0);
     }
 
@@ -3195,13 +3197,13 @@ mod tests {
 
     /// H3(b) of the P3 scaling harness (docs/completion.org §12):
     /// `__prefix_start` with the caret at the end of one unbroken word-char
-    /// run — the minified-line shape F1 bounds — versus the same characters
-    /// wrapped at 80 columns, where every line was always short enough that
-    /// the unbounded scan cost nothing extra. Both scans are bounded by the
+    /// run (the minified-line case F1 bounds) versus the same characters
+    /// wrapped at 80 columns, where every line is short enough that the
+    /// unbounded scan costs nothing extra. Both scans are bounded by the
     /// line start regardless of overall buffer size, so only line *length*
     /// moves this number. Nanosecond resolution: the bounded scan never
     /// reads more than `PREFIX_SCAN_MAX + 4` bytes, so on a short line its
-    /// p50 can land under a microsecond — truncating to microseconds would
+    /// p50 can land under a microsecond. Truncating to microseconds would
     /// make it read no faster (or, once rounding ties, slower) than the
     /// unbounded scan it exists to beat. Run:
     /// `cargo test -p iota-lua --release measure_long_line_prefix_scan -- --ignored --nocapture`
@@ -3251,7 +3253,7 @@ mod tests {
 
             // Both variants are timed as direct Rust calls against the same
             // buffer and head, `bounded_prefix_start` being the exact
-            // function `__prefix_start` calls — driving one side through
+            // function `__prefix_start` calls. Driving one side through
             // `LuaRuntime::exec` (which recompiles the chunk every
             // iteration) and the other through raw Rust would measure chunk
             // compilation, not the scan.

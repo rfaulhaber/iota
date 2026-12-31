@@ -1,9 +1,9 @@
 //! Input events sent client → server (DESIGN §6.2).
 //!
-//! The client reports *what was pressed*; it assigns no meaning. The server
-//! interprets these through the Lua keybinding layer — semantics live on the
-//! server (Protocol Discipline). That is why a [`KeyEvent`] is a raw code plus
-//! modifiers, not a resolved command.
+//! The client reports *what was pressed* and assigns no meaning to it. The
+//! server interprets these events through the Lua keybinding layer (Protocol
+//! Discipline), so a [`KeyEvent`] is a raw code plus modifiers, not a resolved
+//! command.
 
 use serde::{Deserialize, Serialize};
 

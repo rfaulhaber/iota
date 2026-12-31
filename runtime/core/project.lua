@@ -46,16 +46,16 @@ end
 
 -- Whether a session's buffer may be written to. A buffer that has a file, or
 -- that left the results mode some other way, holds the user's text from then
--- on, and a session that has not heard of it yet must not touch it.
+-- on, and a session that has not been told of it yet must not touch it.
 local function owns_buffer(session)
   return iota.buffer.is_transient(session.buffer)
 end
 
 -- A destroyed view retires the session it belonged to (the walker's parked
--- consumer wakes from the cancel and exits, `quit`'s own exit path) or, if
--- it was only the session's origin, leaves the session live but jump-less —
--- `jump` already falls back to the results window when it cannot focus the
--- origin, so a nil one just takes that path.
+-- consumer wakes from the cancel and exits, as it does after `quit`). If the
+-- view was only the session's origin, the session stays live without an
+-- origin: `jump` already falls back to the results window when it cannot
+-- focus the origin, and a nil origin takes the same path.
 iota.hook.add("view-closed", function(ev)
   if not (ev and ev.view) then return end
   local id = ev.view:id()
@@ -69,7 +69,7 @@ iota.hook.add("view-closed", function(ev)
   end
 end, { id = "project.view-closed" })
 
--- Whether a results session survives for `client` — test observability only.
+-- Whether a results session survives for `client`. For tests only.
 function iota.project.__has_session(client)
   return sessions[client] ~= nil
 end
@@ -102,8 +102,8 @@ local function next_batch(handle)
   end
 end
 
--- The session owning `buffer`, if any — mode keybindings dispatch with the
--- results view as ctx, so lookups key off the buffer they run in.
+-- The session owning `buffer`, if any. Mode keybindings dispatch with the
+-- results view as ctx, so lookups go by the buffer they run in.
 local function session_for_buffer(bufid)
   for _, session in pairs(sessions) do
     if session.buffer:id() == bufid then return session end
@@ -157,9 +157,9 @@ local function begin_session(ctx, opts)
   iota.settings.set("display.line_numbers", false, { buffer = buf })
   local view = iota.window.split(ctx, "h", buf)
   -- The split inherits the invoking window's state, but a state keymap
-  -- outranks the mode keymap — vim's insert state binds <cr> and would
-  -- shadow the jump. Rest the results window in `normal` when the paradigm
-  -- has one (the search state's leave() rule).
+  -- outranks the mode keymap, so vim's insert state, which binds <cr>, would
+  -- shadow the jump. Put the results window in `normal` when the paradigm has
+  -- one (the search state's leave() rule).
   if iota.state.__defs.normal then view:set_state("normal") end
   iota.mode.__set_active(buf:id(), { "search-results" })
   iota.mode.enter(view, buf, "search-results")
@@ -202,7 +202,8 @@ function iota.project.results_fill(ctx, lines, opts)
   return session
 end
 
--- The text of the line under the primary caret — what a row handler acts on.
+-- The text of the line under the primary caret, which is what a row handler
+-- acts on.
 local function current_line(ctx)
   local cursors = ctx.view:cursors()
   local primary = cursors[1]
@@ -215,11 +216,11 @@ end
 
 -- Jump to the entry under the cursor: parse its `path:line:col:` prefix,
 -- load the file into the origin window (falling back to the results window
--- when this client's tree no longer shows it — including another client
+-- when this client's tree no longer shows it, including another client
 -- pressing <cr> in a shared results buffer, whose tree never had it), and
--- land the cursor. `position_to_offset` clamps, so an entry pointing past an
--- edit that shrank the file still lands nearby — drift is tolerated, never
--- an error.
+-- place the cursor. `position_to_offset` clamps, so an entry pointing past an
+-- edit that shrank the file still lands nearby. Drift is tolerated and is
+-- never an error.
 local function jump(ctx)
   local session = session_for_buffer(ctx.buffer:id())
   local text = current_line(ctx)
@@ -233,7 +234,7 @@ local function jump(ctx)
     local root = ctx.workspace and ctx.workspace:root()
     if root then target = root .. "/" .. path end
   end
-  -- Land in the origin window when it is still on screen (else this one):
+  -- Jump in the origin window when it is still on screen (else in this one):
   -- the navigation contract (item 79) switches that window to the target
   -- buffer, opening it if needed, and the buffer it showed stays open.
   if session and session.origin_view then
@@ -255,7 +256,7 @@ local function jump(ctx)
 end
 
 -- Stop the walk and close the results window. The parked consumer wakes from
--- the cancel, sees its session cancelled, and exits without touching the
+-- the cancel, sees its session canceled, and exits without touching the
 -- buffer.
 local function quit(ctx)
   local session = session_for_buffer(ctx.buffer:id())
@@ -294,8 +295,9 @@ iota.mode.define("search-results", {
   },
 })
 
--- Results saved to a file are that file from then on: the buffer takes the
--- modes its name calls for, and leaves this one, with its keys and session.
+-- Once results are saved to a file, the buffer is that file: it takes the
+-- modes its name calls for and leaves `search-results`, along with that
+-- mode's keys and session.
 iota.hook.add("buffer-save", function(ev)
   if not (ev and ev.buffer and ev.path) then return end
   for _, name in ipairs(iota.mode.active(ev.buffer)) do
@@ -304,11 +306,11 @@ iota.hook.add("buffer-save", function(ev)
 end, { id = "project.buffer-save" })
 
 -- `project-search <pattern>`: stream matches across the workspace into the
--- results window. A prompted line is one pattern (docs/commands.org MX-4);
--- an invocation line typed with several tokens re-joins them on single
--- spaces (the command line tokenizes on whitespace, the §8.2 rule), so
--- `:project-search foo bar` still searches the phrase. The pattern is
--- literal — extensions pass full specs through `workspace:search_async`
+-- results window. A prompted line is one pattern (docs/commands.org MX-4).
+-- When the invocation line was typed with several tokens, they are re-joined
+-- with single spaces (the command line tokenizes on whitespace, the §8.2
+-- rule), so `:project-search foo bar` still searches the phrase. The pattern
+-- is literal; extensions that need full specs call `workspace:search_async`
 -- directly. Smart-case follows the incremental search's config switch (S-11).
 iota.command.define("project-search", function(ctx, pattern)
   if ctx.args and #ctx.args > 1 then

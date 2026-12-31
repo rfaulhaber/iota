@@ -5,15 +5,15 @@
 //!
 //! - It must not depend on `iota-core`, and no message may carry an `iota-core`
 //!   type. Identifiers here are connection-scoped epoch handles (see [`ids`]),
-//!   not slotmap keys; paths cross as `String`. The server keeps the
-//!   translation table. This is what makes the Phase 4 out-of-process split a
-//!   transport swap rather than a rewrite.
+//!   not slotmap keys; paths are sent as `String`. The server keeps the
+//!   translation table. Because of this, the Phase 4 out-of-process split only
+//!   changes the transport.
 //! - The transport may be an in-process channel or a Unix socket / named pipe;
 //!   these types are identical on both (DESIGN §6.1).
 //!
-//! The shape is a MessagePack-RPC-style hybrid (decision #15, DESIGN §6): both
-//! directions exchange correlated **requests** (carrying a [`RequestId`]) and
-//! fire-and-forget **notifications**. See [`message::FromClient`] and
+//! The protocol is a MessagePack-RPC-style hybrid (decision #15, DESIGN §6):
+//! both directions exchange correlated **requests** (carrying a [`RequestId`])
+//! and fire-and-forget **notifications**. See [`message::FromClient`] and
 //! [`message::FromServer`] for the envelopes. Until the end of Phase 5 the wire
 //! format is unstable and breaking changes are expected (DESIGN §6.4).
 

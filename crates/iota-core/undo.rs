@@ -5,9 +5,9 @@
 //!
 //! Beyond text, each committed node optionally carries [`UndoCursors`]: the
 //! acting view and a before/after snapshot of its cursor set (DESIGN §7). The
-//! tree only stores this metadata — applying inverse edits and restoring the
-//! snapshot onto a view is the [`Editor`](crate::editor::Editor)'s job, since
-//! cursors live in views, not buffers.
+//! tree only stores this metadata. Applying inverse edits and restoring the
+//! snapshot onto a view is the job of the [`Editor`](crate::editor::Editor),
+//! since cursors belong to views, not buffers.
 
 pub use crate::edit::Edit;
 
@@ -15,9 +15,10 @@ use crate::cursor::CursorSnapshot;
 use crate::encoding::Encoding;
 use crate::view::ViewId;
 
-/// How a buffer's text came from bytes, which decides whether and how it may
-/// go back to them. It belongs to the text a load installed and to whatever is
-/// edited from it, so an undo past a load returns to the earlier text's.
+/// How a buffer's text was decoded from bytes, which decides whether and how
+/// it may be encoded back to them. It belongs to the text a load installed and
+/// to whatever is edited from it, so undoing past a load brings back the
+/// earlier text's provenance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Provenance {
     pub encoding: Encoding,
@@ -99,7 +100,7 @@ struct UndoNode {
 /// Edits accumulate in a pending group via [`record`](UndoTree::record).
 /// Call [`commit`](UndoTree::commit) to finalize the pending group as a
 /// single undo step. The caller controls undo granularity by choosing when
-/// to commit — this keeps boundary policy out of the data structure.
+/// to commit, so boundary policy stays out of the data structure.
 ///
 /// [`undo`](UndoTree::undo) and [`redo`](UndoTree::redo) automatically
 /// commit any pending edits before navigating.
@@ -113,9 +114,9 @@ pub struct UndoTree {
     pending: Vec<Edit>,
     /// Cursor/view state for the pending group: `before` from the group's
     /// first transaction, `after` from its last. Stamped onto the node at
-    /// [`commit`](UndoTree::commit) — including the automatic commit inside
-    /// [`undo`](UndoTree::undo)/[`redo`](UndoTree::redo), which is what makes
-    /// undoing a still-open coalesced group restore the right cursors.
+    /// [`commit`](UndoTree::commit), including the automatic commit inside
+    /// [`undo`](UndoTree::undo)/[`redo`](UndoTree::redo), so undoing a
+    /// still-open coalesced group restores the right cursors.
     pending_cursors: Option<UndoCursors>,
     /// The provenance before the pending group's first load, if it holds one.
     pending_load: Option<Provenance>,
@@ -155,15 +156,15 @@ impl UndoTree {
 
     /// Record a single atomic edit into the pending group.
     ///
-    /// The edit is not yet an undo step — call [`commit`](UndoTree::commit)
+    /// The edit is not yet an undo step. Call [`commit`](UndoTree::commit)
     /// to finalize the current group.
     pub fn record(&mut self, edit: Edit) {
         self.pending.push(edit);
     }
 
-    /// Note that the pending group loads other bytes over text whose
-    /// provenance is `before`. A load whose text happens to equal what it
-    /// replaced records no edit, and still becomes a node.
+    /// Record that the pending group loads other bytes over text whose
+    /// provenance is `before`. A load whose text equals what it replaced
+    /// records no edit, and still becomes a node.
     pub(crate) fn record_load(&mut self, before: Provenance) {
         self.pending_load.get_or_insert(before);
     }
@@ -219,7 +220,7 @@ impl UndoTree {
     /// Merge one transaction's cursor/view state into the pending group.
     ///
     /// The first merge fixes the group's `view` and `before`; every merge
-    /// updates `after` — so a group spanning several coalesced transactions
+    /// updates `after`, so a group spanning several coalesced transactions
     /// restores like a single-command node. The caller (the
     /// [`Editor`](crate::editor::Editor)) is responsible for committing the
     /// group first when the acting view changes.
@@ -235,14 +236,14 @@ impl UndoTree {
         self.pending_cursors.as_ref().map(|c| c.view)
     }
 
-    /// Cursor/view state of the current node — what an [`undo`](UndoTree::undo)
-    /// of this node should restore (its `before` snapshot).
+    /// Cursor/view state of the current node. An [`undo`](UndoTree::undo) of
+    /// this node should restore its `before` snapshot.
     pub fn current_cursors(&self) -> Option<&UndoCursors> {
         self.nodes[self.current].cursors.as_ref()
     }
 
     /// Cursor/view state of the node a plain [`redo`](UndoTree::redo) would move
-    /// to — what that redo should restore (its `after` snapshot).
+    /// to. That redo should restore its `after` snapshot.
     pub fn redo_target_cursors(&self) -> Option<&UndoCursors> {
         self.redo_target()
             .and_then(|id| self.nodes[id].cursors.as_ref())
@@ -345,8 +346,7 @@ impl UndoTree {
     /// Whether redo is possible (current node has children).
     ///
     /// Note: if there are pending edits, they will be committed first on
-    /// a redo call, creating a new leaf — at which point redo will not be
-    /// possible.
+    /// a redo call, creating a new leaf, from which redo is not possible.
     pub fn can_redo(&self) -> bool {
         !self.nodes[self.current].children.is_empty()
     }
@@ -650,7 +650,7 @@ mod tests {
             pos: 0,
             text: "a".into(),
         });
-        // Don't commit explicitly — undo should do it.
+        // Don't commit explicitly. Undo should do it.
         let inverse = tree.undo();
         assert!(inverse.is_some());
         assert_eq!(tree.len(), 1); // node was committed
@@ -1245,7 +1245,7 @@ mod tests {
             text: "B".into(),
         });
         // Redo commits pending first (creating branch B as new leaf),
-        // then tries to redo from B, which has no children → None
+        // then tries to redo from B, which has no children, so it returns None
         let result = tree.redo();
         assert!(result.is_none());
         assert_eq!(tree.len(), 2); // A and B both exist

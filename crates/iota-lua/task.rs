@@ -3,13 +3,13 @@
 //! Each spawned Lua job runs as a tokio task owned by the scheduler. This
 //! module will house the helpers that wrap `tokio::task::JoinHandle` with
 //! cancellation and error routing; for now it exposes only the shared
-//! `JobError` type so the scheduler and its callers can agree on a vocabulary.
+//! `JobError` type so the scheduler and its callers share one set of errors.
 
 use tokio_util::sync::CancellationToken;
 
 /// Errors produced when a Lua job finishes abnormally.
 ///
-/// The scheduler never panics on a job failure — it converts every
+/// The scheduler never panics on a job failure: it converts every
 /// terminal outcome into one of these variants and hands it to the
 /// configured error reporter.
 #[derive(Debug, thiserror::Error)]
@@ -19,12 +19,12 @@ pub enum JobError {
     #[error("lua error: {0}")]
     Lua(#[from] mlua::Error),
 
-    /// The tokio task itself failed — typically an abort or a panic inside
+    /// The tokio task itself failed, typically an abort or a panic inside
     /// a Rust async primitive.
     #[error("task join error: {0}")]
     Join(#[from] tokio::task::JoinError),
 
-    /// The job was cancelled cooperatively via its [`CancellationToken`].
+    /// The job was canceled cooperatively via its [`CancellationToken`].
     #[error("job cancelled")]
     Cancelled,
 }
@@ -44,13 +44,13 @@ impl JobCancel {
         Self { token }
     }
 
-    /// Returns `true` once the job has been cancelled.
+    /// Returns `true` once the job has been canceled.
     pub fn is_cancelled(&self) -> bool {
         self.token.is_cancelled()
     }
 
-    /// Resolves when the job is cancelled. Use inside `tokio::select!`
-    /// to make Rust async primitives cancellable from Lua's perspective.
+    /// Resolves when the job is canceled. Use inside `tokio::select!`
+    /// to make Rust async primitives cancelable from Lua's perspective.
     pub async fn cancelled(&self) {
         self.token.cancelled().await;
     }

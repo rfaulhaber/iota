@@ -1,21 +1,17 @@
 #+TITLE: Configuration
 #+SUBTITLE: For iota 1.0.0
 
-iota is configured in Lua: an =init.lua= that runs at startup with the
-whole editor API available. There is no separate configuration format.
-The settings and hook tables on this page are generated from the
-editor's registries and are always current for the version named
-above.
+iota is configured in Lua, in an =init.lua= that runs at startup and can use the whole editor API. There is no other configuration format. The settings and hook tables on this page are generated from the editor's registries for the version named above.
 
 * =init.lua=
 The configuration directory is =$IOTA_CONFIG=, else
 =$XDG_CONFIG_HOME/iota=, else =~/.config/iota=, and =init.lua= in it
 runs once, after the editor's own Lua and before the first window
 opens. The directory is on the =require= path, so =init.lua= can be
-split into files it requires. =iota -c path/to/file.lua= runs that
-file instead, and its directory takes the place of the configuration
-directory; the quick way to try a configuration without installing
-it. =iota.paths.config= is the directory in use.
+split into files it requires. To try a configuration without installing
+it, run =iota -c path/to/file.lua=: it runs that file instead, and the
+file's directory takes the place of the configuration directory.
+=iota.paths.config= is the directory in use.
 
 An =init.lua= replaces the zero-configuration default rather than
 adding to it: without one the editor loads the default package, with
@@ -27,16 +23,9 @@ require("cua")     -- the default package: modeless, the familiar control keys
 -- or require("vim"), or require("emacs")
 #+end_src
 
-A file that requires none runs on the core and base layers alone —
-arrows, =C-s=, =C-z=, =<f1>= and little else — which is the right
-starting point only for a package of your own.
+A file that requires no package gets only the core and base layers: arrows, =C-s=, =C-z=, =<f1>= and little else. Start there only if you are writing a package of your own.
 
-When =init.lua= raises, the message area says so and names the line,
-the default package loads instead so the editor still opens, and the
-full error is in the log (=RUST_LOG=, on the
-[[file:getting_started.org][Getting started]] page). A command, mode or
-binding defined in =init.lua= reports the file as its source in
-=describe-command= and the help pages.
+When =init.lua= raises an error, the message area says so and names the line. The default package loads instead, so the editor still opens, and the full error is in the log (=RUST_LOG=, on the [[file:getting_started.org][Getting started]] page). =describe-command= and the help pages name =init.lua= as the source of a command, mode or binding defined there.
 
 * Settings
 A setting is read through =iota.settings.get(name, { buffer = buf })=
@@ -89,11 +78,11 @@ globally. A /Default/ in braces is a Lua table literal.
 * Keybindings
 A binding is a node in a keymap: =iota.keymap.base["C-s"] = { run =
 "save", desc = "…" }=, with =when= for a predicate and nested tables
-for prefixes. =iota.keymap.base= holds in every state;
-=iota.state.keymap("normal")= is a package state's own map, for a key
-that belongs to that state alone. The package pages list every
-shipped binding, and [[file:extending.org][Extending iota]] walks the
-node shape with examples.
+for prefixes. Bindings in =iota.keymap.base= apply in every state.
+=iota.state.keymap("normal")= is one state's own map, for a key that
+should work in that state only. The package pages list every
+shipped binding, and [[file:extending.org][Extending iota]] explains
+the parts of a binding with examples.
 
 #+begin_src lua
 iota.keymap.base["<f5>"] = { run = "lsp-format", desc = "Format the buffer" }
@@ -111,52 +100,39 @@ itself, =C-=, =M-= and =S-= are the modifiers, special keys are
 bracketed (=<cr>=, =<esc>=, =<tab>=, =<f1>=, =<left>=), and a sequence
 is a nested table per key. =run= is a command name or a function of
 the command context; =desc= is what help, which-key and the manual
-show, so give every binding one. A =when(ctx)= predicate lets the key
-fall through to the next map when it declines. The maps a key walks
-are the state's own, then the keymaps of the modes active on the
-buffer, then base; =describe-key= shows the walk for any sequence.
+show, so give every binding one. When a =when(ctx)= predicate returns
+false, the key falls through to the next map. The editor looks a key up
+in the state's own map, then in the keymaps of the modes active on the
+buffer, then in base; =describe-key= shows that lookup for any sequence.
 
-A modal package's insert state falls through to base too, so a
-printable key bound in base shadows typing it under vim's insert
-state: bind such keys in the state they belong to. The states a
-package defines are the section headings of its keys page — vim's
-=normal=, =insert=, =visual=, =visual-line=, =visual-block=,
-=operator-pending= and =replace=; emacs's and the default package's
-single =insert= — plus the core's =command-line=, =search=,
-=replace-pending=, =pick= and =describe-key=.
+The insert state of a modal package falls through to base too, so if you bind a printable key in base you can no longer type it in vim's insert state. Bind such keys in the state where you want them.
+
+The states a package defines are section headings on its keys page. vim defines =normal=, =insert=, =visual=, =visual-line=, =visual-block=, =operator-pending= and =replace=. emacs and the default package each have only =insert=. The core adds =command-line=, =search=, =replace-pending=, =pick= and =describe-key=.
 
 * Packages
-A package is Lua that =require= loads over the core: =vim=, =emacs=,
-=cua= and =surround= ship, and a file of your own in the configuration
-directory is loaded the same way. The packages define no settings of
-their own; what they expose is their states to bind into (above),
-their commands, and under vim the =iota.vim= functions the
-[[file:lua_api.org][reference]] lists. The engine settings a package
-user reaches for first:
+A package is Lua that =require= loads over the core. =vim=, =emacs=,
+=cua= and =surround= ship with the editor, and a file of your own in the
+configuration directory is loaded the same way. The packages define no
+settings of their own. They give you states to bind into (above),
+commands, and under vim the =iota.vim= functions that the
+[[file:lua_api.org][reference]] lists. These are the settings you are
+most likely to want first:
 
-- =which_key.delay= — the milliseconds a prefix (=C-x=, =C-w=, =g=)
-  waits before showing what can follow; =false= never, =0= at once.
-- =completion.auto= and =completion.auto_min_chars= — the completion
-  menu opens by itself while typing, or only on =C-n= / =C-p=.
-- =tab_width=, =indent_width= and =indent.use_tabs= — how the buffer
-  is indented and how wide a tab is written for; a client's own
-  =--tab-width= is how a tab displays, and the two need not agree.
-- =lsp.confirm_edits= — when a rename or code action asks before it
-  applies.
+- =which_key.delay= is how many milliseconds a prefix (=C-x=, =C-w=, =g=) waits before showing what can follow. =0= shows it at once and =false= never.
+- =completion.auto= and =completion.auto_min_chars= control whether the completion menu opens by itself while you type or only on =C-n= / =C-p=.
+- =tab_width=, =indent_width= and =indent.use_tabs= set how the buffer is indented and how wide a tab is written for. How wide a tab is displayed is up to the client's =--tab-width=, and the two do not have to match.
+- =lsp.confirm_edits= sets when a rename or code action asks before it applies.
 
-The editing unit under every package is the grapheme cluster: one
-step, one delete, one on-screen character. A binding of your own that
-wants to move or delete by code point passes =unit = "char"= to the
-view's =move=, =delete_backward= and =delete_forward=.
+Under every package, one step or one delete covers one grapheme cluster, which is one character on screen. To move or delete by code point in a binding of your own, pass =unit = "char"= to the view's =move=, =delete_backward= and =delete_forward=.
 
 * Modes
 A mode bundles a keymap, settings and hooks that apply while it is
 active on a buffer. The bundled language modes activate by file
-extension and attach the grammar; =list-modes= shows them and
-=describe-mode= what is active on the current buffer. Defining one is
-on the [[file:extending.org][extending]] page; from =init.lua= the
-common want is a setting for a file type, which is a mode's
-=settings=:
+extension and attach the grammar. =list-modes= shows them, and
+=describe-mode= shows what is active on the current buffer. The
+[[file:extending.org][extending]] page explains how to define one. In
+=init.lua= the most common use is a setting for one file type, which
+goes in a mode's =settings=:
 
 #+begin_src lua
 iota.mode.define("markdown", {
@@ -191,9 +167,7 @@ iota.hook.add("buffer-save", function(ev)
 end, { id = "my.saved" })
 #+end_src
 
-A handler that raises is reported and the others still run; the =id=
-is what =iota.hook.remove= takes and what =after= and =before= order
-against.
+If a handler raises an error, the editor reports it and still runs the others. Pass the =id= to =iota.hook.remove= to remove a handler, or name it in another handler's =after= or =before= to order the two.
 
 # begin generated: hooks
 | Event                 | Payload                                 | Doc                                                                                           |
@@ -214,10 +188,7 @@ against.
 # end generated
 
 * Language servers
-A language server is registered in =init.lua= and started when the
-first buffer in one of its languages opens; nothing runs for a
-language with no server, and nothing is bundled, so the server binary
-must be on your =PATH=.
+Register a language server in =init.lua= and the editor starts it when the first buffer in one of its languages opens. Nothing runs for a language with no server. No servers are bundled, so the server binary must be on your =PATH=.
 
 #+begin_src lua
 iota.lsp.register({
@@ -234,19 +205,9 @@ iota.lsp.register({
 })
 #+end_src
 
-=languages= names the grammar a buffer carries (=rust=, =lua=, =toml=,
-=json=, =markdown=); =root_markers= are walked up from the file's
-directory to find the server's project root, the workspace root when
-none hits, and one instance runs per root; =args= and =settings= (the
-server's initialization options) are optional. Diagnostics paint as
-soon as the server publishes them. The commands are =lsp-hover=,
-=lsp-definition=, =lsp-references=, =lsp-symbols=, =lsp-signature=,
-=lsp-rename=, =lsp-format=, =lsp-code-action=, =lsp-diagnostics=,
-=lsp-next-diagnostic= and =lsp-prev-diagnostic=; vim binds =K=, =gd=,
-=gr= and =]d= / =[d=, the other packages leave them to =M-x=. =lsp-status= lists the running instances and
-=lsp-restart= restarts the current buffer's. A rename or code action
-that reaches another file is previewed and confirmed first
-(=lsp.confirm_edits=).
+=languages= lists the grammars whose buffers the server handles (=rust=, =lua=, =toml=, =json=, =markdown=). To find the server's project root, the editor walks up from the file's directory looking for one of the =root_markers=, and uses the workspace root if it finds none. One instance runs per root. =args= and =settings= (the server's initialization options) are optional.
+
+Diagnostics appear as soon as the server publishes them. The commands are =lsp-hover=, =lsp-definition=, =lsp-references=, =lsp-symbols=, =lsp-signature=, =lsp-rename=, =lsp-format=, =lsp-code-action=, =lsp-diagnostics=, =lsp-next-diagnostic= and =lsp-prev-diagnostic=. vim binds =K=, =gd=, =gr= and =]d= / =[d=; under the other packages, run them with =M-x=. =lsp-status= lists the running instances and =lsp-restart= restarts the current buffer's. A rename or code action that reaches another file shows a preview and asks first (=lsp.confirm_edits=).
 
 * Workspaces and sessions
 A workspace is a project root: it scopes settings (=set-workspace-option=)
@@ -266,30 +227,18 @@ iota.settings.set("workspace.markers", { ".git", "Cargo.toml", "flake.nix" })
 Each workspace has a session in the state directory
 (=$IOTA_STATE=, on the [[file:getting_started.org][Getting started]]
 page): the windows and their layout, the open files, every file's
-last caret positions, and the command and search history. It is
-written when the editor quits and, while it runs, a few seconds after
-anything in it changes, and restored at the next launch in that
-workspace — the
-=session.restore= setting says whether that happens unasked
-(=auto=), after a question (=prompt=) or never. =session-save= writes
-it now; =session-restore= restores it by hand.
+last caret positions, and the command and search history. The editor
+writes it on quit and, while running, a few seconds after anything in it
+changes. The next launch in that workspace restores it. The
+=session.restore= setting makes that automatic (=auto=), a question
+(=prompt=) or off (=never=). =session-save= writes the session now;
+=session-restore= restores it by hand.
 
-Two more things keep work safe. A file changed by another program
-while open is reloaded when the buffer has no unsaved changes
-(=file.autoread=), and otherwise reported, with =reload= and =reload!=
-to take the disk's version; a file removed from disk is reported, and
-saving a buffer over a changed file, or over one you have no write
-permission for, asks first. And every buffer's
-unsaved changes are journaled to the state directory (=recovery.journal=),
-so after a crash the next launch offers them back when the file or
-the workspace opens; =recover-list= lists the journals left behind,
-with =<cr>= recovering one, and =recover-discard= deletes a file's.
-Nothing is recovered unasked. Quitting with unsaved changes is
-therefore safe and does not ask, unless a buffer's changes would not be
-kept — journaling is off for it, it is too large to journal, or the
-state directory cannot be written. Then the last client's =quit=, and
-any =shutdown=, asks before it loses them; =quit!= and =shutdown!= do
-not.
+When another program changes a file you have open, the editor reloads it if the buffer has no unsaved changes (=file.autoread=). Otherwise it tells you, and =reload= or =reload!= takes the version on disk. It also tells you when a file is removed from disk. Saving a buffer over a changed file, or over one you have no write permission for, asks first.
+
+Every buffer's unsaved changes are journaled to the state directory (=recovery.journal=). After a crash, the editor offers to recover them when you next open the file or the workspace, and never recovers them without asking. =recover-list= lists the journals left behind, with =<cr>= recovering one, and =recover-discard= deletes a file's journal.
+
+Because of the journal, quitting with unsaved changes is safe and normally does not ask. It asks when a buffer's changes would not be kept: when journaling is off for the buffer, the buffer is too large to journal, or the state directory cannot be written. In those cases the last client's =quit=, and any =shutdown=, asks before losing the changes; =quit!= and =shutdown!= do not.
 
 * Environment variables and flags
 | Variable        | Moves                                        | Default                                           |
@@ -311,8 +260,4 @@ not.
 | =-d=, =--debug=               | The line-oriented debug client, a protocol REPL for bug reports and scripts                       |
 | =--gui=                       | The experimental GUI client; =--font=, =--font-size= and =--no-animate= go with it                |
 
-The daemon arrangement is how one editor serves several terminals:
-=iota --mode daemon= in one, =iota --mode connect= in each of the
-others, each with its own windows over the same buffers, or
-=--mirror= for two terminals showing exactly the same view. =quit=
-closes one client; =shutdown= stops the server.
+To use one editor from several terminals, run =iota --mode daemon= in one and =iota --mode connect= in each of the others. Each client has its own windows over the same buffers; add =--mirror= to have two terminals show the same view. =quit= closes one client and =shutdown= stops the server.

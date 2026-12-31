@@ -3,7 +3,7 @@
 //! A [`Mark`](MarkId) is a stable handle whose byte offset the [`MarkStore`]
 //! remaps on every applied edit batch (DESIGN §4.3). Marks are the foundation
 //! for cursors, saved positions, demoted-coroutine captures, and view scroll
-//! anchors — anything that must survive edits made elsewhere in the buffer.
+//! anchors: anything that must survive edits made elsewhere in the buffer.
 //!
 //! Each [`Buffer`](crate::buffer::Buffer) owns one `MarkStore`; remapping is
 //! driven from the recorded changes of [`Buffer::apply`](crate::buffer::Buffer::apply).
@@ -25,7 +25,7 @@ pub enum Bias {
     #[default]
     Before,
     /// Right gravity: the mark moves to *after* text inserted at its position
-    /// (it rides along with the insertion).
+    /// (it moves with the insertion).
     After,
 }
 
@@ -97,22 +97,22 @@ impl MarkStore {
     /// Remap every mark across a batch of recorded changes.
     ///
     /// `changes` are folded in the order given, each one's offset valid in the
-    /// coordinate space the marks are in when it is processed — the contract
-    /// [`Buffer::apply`](crate::buffer::Buffer::apply) meets with a
-    /// reverse-positional, non-overlapping batch and undo/redo meet by
-    /// replaying recorded changes in application order. Both paths below
-    /// produce exactly the fold of [`remap_offset`] over the batch; they
-    /// differ only in cost.
+    /// coordinate space the marks are in when it is processed.
+    /// [`Buffer::apply`](crate::buffer::Buffer::apply) meets this contract
+    /// with a reverse-positional, non-overlapping batch, and undo/redo meet
+    /// it by replaying recorded changes in application order. Both paths below
+    /// produce exactly the fold of [`remap_offset`] over the batch and differ
+    /// only in cost.
     ///
     /// A small batch, or a small store, walks every mark per change. A large
-    /// batch over many marks — a `replace_all` at `MATCH_CAP` under a full
-    /// diagnostic set, and its undo — goes through the sorted index, which is
-    /// O((marks + changes) · log² marks) rather than O(marks × changes) as
-    /// long as each mark collapses at most once — what a reverse-positional
-    /// disjoint batch and an undo replay both guarantee, since a collapsed
-    /// mark sits on the cut point and every later deletion is disjoint from
-    /// it. At 10 000 marks × 10 000 changes the walk costs 60–80 ms in
-    /// isolation (~180 ms inside a `:replace` with its undo records), the
+    /// batch over many marks (a `replace_all` at `MATCH_CAP` under a full
+    /// diagnostic set, and its undo) goes through the sorted index. That is
+    /// O((marks + changes) · log² marks) rather than O(marks × changes),
+    /// provided each mark collapses at most once. A reverse-positional
+    /// disjoint batch and an undo replay both guarantee this, because a
+    /// collapsed mark is at the cut point and every later deletion is disjoint
+    /// from it. At 10 000 marks × 10 000 changes the walk costs 60–80 ms in
+    /// isolation (~180 ms inside a `:replace` with its undo records) and the
     /// index 2–3 ms (DESIGN §4.3).
     pub fn remap(&mut self, changes: &[Edit]) {
         if changes.is_empty() || self.marks.is_empty() {
@@ -152,10 +152,11 @@ impl MarkStore {
     /// start and shifts the rest — so marks sorted by offset stay sorted by
     /// offset through the batch, and each change finds the marks it touches
     /// by binary search over *current* offsets: a base offset plus the lazy
-    /// shifts a Fenwick tree accumulates per index. Marks sharing an offset
-    /// are the one place offset order says nothing: an insertion there moves
-    /// only the `After`-biased ones, so that run is partitioned by bias before
-    /// the suffix shift so the moved marks are exactly the suffix.
+    /// shifts a Fenwick tree accumulates per index. Marks that share an offset
+    /// are the one case offset order cannot separate. An insertion there
+    /// moves only the `After`-biased ones, so that run is partitioned by bias
+    /// before the suffix shift, which makes the moved marks exactly the
+    /// suffix.
     fn remap_indexed(&mut self, changes: &[Edit]) {
         let mut slots: Vec<Slot> = self
             .marks
@@ -180,8 +181,9 @@ impl MarkStore {
                         let run = &mut slots[lo..hi];
                         run.sort_by_key(|slot| slot.bias == Bias::After);
                         split = lo + run.partition_point(|slot| slot.bias == Bias::Before);
-                        // The lazy shift belongs to the index, so a slot that
-                        // moved within the run re-bases against its new one.
+                        // The lazy shift is attached to the index position, so
+                        // a slot that moved within the run re-bases against
+                        // its new position.
                         for (k, slot) in slots.iter_mut().enumerate().take(hi).skip(lo) {
                             slot.base = pos - shifts.prefix(k);
                         }
@@ -204,8 +206,9 @@ impl MarkStore {
         for (k, slot) in slots.iter().enumerate() {
             let shifted = slot.base + shifts.prefix(k);
             // A deletion only moves marks at or beyond its end, by its own
-            // length, so no fold can drive an offset negative; the clamp is
-            // belt and braces for release, the assertion the loud form.
+            // length, so no fold can drive an offset negative. The clamp is a
+            // safeguard for release builds, and the assertion reports the
+            // failure in debug builds.
             debug_assert!(shifted >= 0, "mark remapped below zero: {shifted}");
             if let Some(mark) = self.marks.get_mut(slot.id) {
                 mark.offset = shifted.max(0) as usize;
@@ -223,8 +226,9 @@ struct Slot {
     base: i64,
 }
 
-/// The first index whose current offset fails `below` — the boundary of a
-/// suffix, given that current offsets are sorted.
+/// The first index whose current offset fails `below`.
+///
+/// Given that current offsets are sorted, this is the boundary of a suffix.
 fn partition(slots: &[Slot], shifts: &Fenwick, below: impl Fn(i64) -> bool) -> usize {
     let (mut lo, mut hi) = (0, slots.len());
     while lo < hi {
@@ -289,7 +293,7 @@ fn remap_offset(p: usize, bias: Bias, change: &Edit) -> usize {
     match change {
         Edit::Insert { pos, text } => {
             let len = text.len();
-            // Equal-position behaviour is the only place bias matters.
+            // Equal-position behavior is the only place bias matters.
             if p > *pos || (p == *pos && bias == Bias::After) {
                 p + len
             } else {
@@ -304,7 +308,8 @@ fn remap_offset(p: usize, bias: Bias, change: &Edit) -> usize {
             } else if p >= end {
                 p - len
             } else {
-                // The deletion swallowed the mark; clamp it to the cut point.
+                // The mark was inside the deleted range; clamp it to the cut
+                // point.
                 *pos
             }
         }
@@ -369,7 +374,7 @@ mod tests {
         before.remap(std::slice::from_ref(&edit));
         after.remap(std::slice::from_ref(&edit));
         assert_eq!(before.offset(b), Some(5)); // left gravity: stays
-        assert_eq!(after.offset(a), Some(7)); // right gravity: rides along
+        assert_eq!(after.offset(a), Some(7)); // right gravity: moves with it
     }
 
     #[test]
@@ -442,7 +447,7 @@ mod tests {
         assert_eq!(s.offset(id), Some(5));
     }
 
-    /// A deterministic generator (an LCG): the differential test wants
+    /// A deterministic generator (an LCG): the differential test needs
     /// thousands of batches, not a shrinking framework.
     struct Lcg(u64);
 
@@ -462,8 +467,8 @@ mod tests {
 
     /// Three batch shapes: what `Buffer::apply` records (reverse-positional,
     /// disjoint, with the ties the drop rule keeps), what undo replays (the
-    /// inverses of such a batch, reversed), and arbitrary sequences — the
-    /// fold is defined over any sequence, so the index must match it on any.
+    /// inverses of such a batch, reversed), and arbitrary sequences. The fold
+    /// is defined over any sequence, so the index must match it on any.
     fn random_batch(rng: &mut Lcg, len: usize) -> Vec<Edit> {
         let shape = rng.below(3);
         let count = 1 + rng.below(24) as usize;
@@ -559,8 +564,8 @@ mod tests {
     fn indexed_path_partitions_a_shared_offset_by_bias() {
         // Two marks meet at 5 in After-then-Before order (the second one
         // collapsed there by the deletion), so the insertion at 5 must move
-        // only the After-biased one — the case offset order alone cannot
-        // resolve.
+        // only the After-biased one. Offset order alone cannot resolve this
+        // case.
         let mut store = MarkStore::new();
         let after = store.insert(5, Bias::After);
         let before = store.insert(8, Bias::Before);
@@ -614,7 +619,7 @@ mod tests {
     }
 
     // ---------------------------------------------------------------
-    // RR-6 adversarial verification (uncommitted scratch tests)
+    // RR-6 adversarial tests of the index against the walk
     // ---------------------------------------------------------------
 
     /// A generator independent of `Lcg`: xorshift64*.
@@ -663,7 +668,8 @@ mod tests {
     }
 
     /// Every (offset, bias) in a small span, three copies of each, so the
-    /// index has real depth and every tie group is populated in both biases.
+    /// index has nontrivial depth and every tie group is populated in both
+    /// biases.
     fn dense_population(span: usize, copies: usize) -> Vec<(usize, Bias)> {
         let mut out = Vec::new();
         for _ in 0..copies {
@@ -721,7 +727,7 @@ mod tests {
 
     /// Randomized differential. `adaptive` draws each change's position from
     /// a *live* mark offset (tracked through the fold), so changes land
-    /// exactly on marks — including marks a previous deletion collapsed.
+    /// exactly on marks, including marks a previous deletion collapsed.
     fn differential(
         cases: usize,
         marks: usize,
@@ -951,7 +957,7 @@ mod tests {
     /// The two premises the index rests on, checked step by step against the
     /// reference `remap_offset` alone:
     ///
-    /// 1. each single change is a *weakly* monotone map on current offsets —
+    /// 1. each single change is a *weakly* monotone map on current offsets:
     ///    if two marks are strictly ordered before a change they are ordered
     ///    or equal after it, so an array sorted by current offset stays
     ///    sorted;

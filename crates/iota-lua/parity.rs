@@ -1,16 +1,16 @@
 //! Slice KS-7's parity table (docs/keybinding_packages.org K-13, §6): one
 //! scenario table of editing ideas, each row run under every package that
-//! expresses it — vim, emacs, cua — asserting the resulting text and,
-//! where the packages land in the same place, the caret. A `None` column
-//! is a documented non-goal for that package, not a failure. This table is
-//! the phase's exit test and the regression net for every later keymap
-//! change; rows accrete as later slices add more of the packages' surface.
+//! supports it (vim, emacs, cua), asserting the resulting text and, where the
+//! packages land in the same place, the caret. A `None` column is a
+//! documented non-goal for that package, not a failure. This table is the
+//! phase's exit test and guards every later keymap change against regressions;
+//! later slices add rows as the packages gain features.
 //!
-//! Phase 11 (docs/workspaces_sessions.org §10) added rows that need more
-//! than the startup scratch buffer: a file on disk for `reload`, and a
-//! rust project under a scripted language server for a rename. A row names
-//! its [`Stage`]; the runner builds it and settles whatever the keys park
-//! on — prompts, reads and writes, the server's one request.
+//! Some rows (Phase 11, docs/workspaces_sessions.org §10) need more than the
+//! startup scratch buffer: a file on disk for `reload`, and a rust project
+//! under a scripted language server for a rename. A row names its [`Stage`];
+//! the runner builds it and settles whatever the keys park on: prompts, reads
+//! and writes, the server's one request.
 
 use std::time::Duration;
 
@@ -44,7 +44,7 @@ enum Stage {
     /// A rust project under a scripted language server: `src/main.rs`
     /// ([`MAIN_BEFORE`]) open in the window, `src/lib.rs` ([`LIB_BEFORE`])
     /// not open. The peer answers the one rename it is asked with an edit
-    /// in each file; `lib` is what `lib.rs` must hold on disk afterwards.
+    /// in each file; `lib` is what `lib.rs` must hold on disk afterward.
     Rename { lib: &'static str },
 }
 
@@ -61,17 +61,17 @@ struct Row {
     cua: Option<&'static [&'static str]>,
     expect_text: &'static str,
     expect_caret: Option<usize>,
-    /// Where vim's caret rules differ by design (`<esc>` steps back one,
-    /// a paste lands on the pasted text), the vim column of the same row;
+    /// The caret vim's run ends at, for rows where vim's caret rules differ by
+    /// design (`<esc>` steps back one, a paste lands on the pasted text);
     /// `None` means vim shares `expect_caret`.
     vim_caret: Option<usize>,
     /// Answers for the prompts a package's keys raise (emacs's `M-%` asks
     /// for the pattern and the replacement through client requests, not
     /// typed keys), consumed in order by whichever run prompts.
     answers: &'static [&'static str],
-    /// A status or message the run must have shown — what pins a row whose
-    /// text is meant to come out unchanged (a declined prompt) to the prompt
-    /// having been asked at all.
+    /// A status or message the run must have shown. For a row whose text is
+    /// meant to come out unchanged (a declined prompt), this checks that the
+    /// prompt was asked at all.
     expect_message: Option<&'static str>,
 }
 
@@ -84,8 +84,9 @@ const ROWS: &[Row] = &[
         vim: Some(&["d", "i", "w"]),
         emacs: Some(&["M-d"]),
         // cua's word-forward motion consumes the trailing space to land on
-        // the next word's start, so a select+delete pair would eat " " too
-        // and leave "bar", not vim/emacs's "foo"-only " bar".
+        // the next word's start, so a select+delete pair would delete the " "
+        // too and leave "bar", where vim and emacs delete only "foo" and leave
+        // " bar".
         cua: None,
         expect_text: " bar",
         expect_caret: Some(0),
@@ -209,8 +210,8 @@ const ROWS: &[Row] = &[
         // All three land on the same (first) match, but disagree on what
         // "the caret" means there: vim's `/` reports the match start (0),
         // while emacs isearch and cua's find both report the match end (3).
-        // None doesn't skip the match under the starting caret for any of
-        // them, so the second "foo" at 8 is never reached.
+        // None of them skips the match under the starting caret, so the second
+        // "foo" at 8 is never reached.
         expect_text: "foo bar foo",
         expect_caret: None,
         vim_caret: None,
@@ -404,8 +405,8 @@ const ROWS: &[Row] = &[
         ]),
         cua: None,
         expect_text: "fn new_name() {}\n",
-        // Where a caret inside the replaced name lands is mark gravity, not
-        // package policy.
+        // Mark gravity decides where a caret inside the replaced name lands;
+        // package policy does not.
         expect_caret: None,
         vim_caret: None,
         answers: &["y"],
@@ -426,7 +427,7 @@ struct Run {
 }
 
 /// The primary caret's byte offset, read from the editor directly so the
-/// assertion doesn't route through the seam under test.
+/// assertion doesn't route through the code under test.
 fn caret_offset(rt: &LuaRuntime, v: ViewId) -> usize {
     let editor = rt.lua().app_data_ref::<Editor>().unwrap();
     let view = editor.view(v).unwrap();
@@ -539,10 +540,10 @@ async fn start(row: &Row, package: Package) -> Run {
     run
 }
 
-/// The opening dance from the server's side: answer `initialize` as a
-/// rename-capable server, then crank the client until it has sent
-/// `initialized` and the `didOpen` for the file — requests are refused
-/// until the instance is ready.
+/// The server's side of the opening handshake: answer `initialize` as a
+/// rename-capable server, then pump the client until it has sent
+/// `initialized` and the `didOpen` for the file. Requests are refused until
+/// the instance is ready.
 async fn handshake(rt: &LuaRuntime, peer: &mut ScriptedPeer) {
     let Message::Request { id, method, .. } = recv(peer).await else {
         panic!("expected the initialize request");
@@ -763,7 +764,7 @@ enum HelpExpect {
 }
 
 /// Slice RS-3's table (docs/documentation_and_polish.org §3): the help
-/// surface reached from each package's own keys. `keys` open the command
+/// commands, reached from each package's own keys. `keys` open the command
 /// line (or are the whole row when `line` is `None`); `line` is typed into
 /// it and submitted.
 struct HelpRow {

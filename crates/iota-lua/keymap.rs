@@ -5,26 +5,26 @@
 //! priority resolution with `when`/fallthrough, count prefixes, and the
 //! ambiguity timeout. The split is the design's §6 hybrid:
 //!
-//! - **Rust owns the cross-keystroke machine** ([`InputRouter`]): the per-view
-//!   pending token sequence, the accumulated count, and the timeout deadline.
-//!   These outlive a single key, so they live here beside the [`Dispatcher`] —
-//!   in the VM's app data ([`RouterState`]), where the read-only
-//!   `iota.keymap.pending` accessor can see them (docs/keybinding_packages.org
-//!   K-4).
-//! - **Lua owns the trie walk** (`iota.keymap.walk`): given the candidate maps
+//! - **Rust holds the cross-keystroke state machine** ([`InputRouter`]): the
+//!   per-view pending token sequence, the accumulated count, and the timeout
+//!   deadline. These outlive a single key, so they are kept here beside the
+//!   [`Dispatcher`], in the VM's app data ([`RouterState`]), where the
+//!   read-only `iota.keymap.pending` accessor can see them
+//!   (docs/keybinding_packages.org K-4).
+//! - **Lua does the trie walk** (`iota.keymap.walk`): given the candidate maps
 //!   (the active state's keymap, then the base map) and the pending tokens, it
-//!   reports *facts* — is there a complete binding here (`run`), is there a
-//!   longer one (`more`), and what is the state's fallback. The router turns
-//!   those facts into policy: dispatch now, wait for more keys, or flush.
+//!   reports *facts*, namely whether there is a complete binding here (`run`),
+//!   whether there is a longer one (`more`), and what the state's fallback is.
+//!   The router then decides to dispatch now, wait for more keys, or flush.
 //!
 //! The ambiguity timeout (§7) is a deadline, not a background timer: an armed
 //! pending sequence records `Instant + timeout`, the server blocks with
 //! `recv_deadline`, and on expiry the router re-walks the sequence and dispatches
 //! the shorter complete binding (or flushes to the fallback). Re-walking from the
 //! authoritative pending state removes the staleness problem a fire-and-forget
-//! timer would have — there are no stray signals to invalidate.
+//! timer would have, because there are no stray signals to invalidate.
 //!
-//! Register selection (`"a`, §6) rides the pending state like the count: a
+//! Register selection (`"a`, §6) is kept in the pending state like the count: a
 //! state with `register = "prefix"` lets `"` await a single-character register
 //! name, delivered to the next command as `ctx.register`.
 //!
@@ -32,10 +32,11 @@
 //! the same entry: armed whenever the entry waits for a key, folded into the
 //! same `next_deadline` minimum, and fired through `iota.keymap.__which_key`,
 //! which paints the prefix's continuations on the panel. The panel closes
-//! wherever the entry changes or ends, so the router is its one close path.
-//! A hint up for a prefix with no binding of its own cancels that prefix's
-//! ambiguity timeout — there is nothing left to disambiguate, so the hint
-//! waits for its key rather than being dropped mid-read.
+//! wherever the entry changes or ends, so the router is the only place that
+//! closes it. When the hint is showing for a prefix with no binding of its
+//! own, that prefix's ambiguity timeout is canceled. There is nothing left to
+//! disambiguate, so the hint waits for its key and is not dropped while the
+//! user is reading it.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -58,7 +59,7 @@ const MAX_HOOK_DRAIN: usize = 32;
 
 /// Install the neutral keymap surface: the `iota.state`/`iota.keymap` registries
 /// and trie walk, the operator/motion/text-object framework, and the minimal
-/// modeless baseline (CLAUDE.md goal 5). **No paradigm is imposed** — `normal`
+/// modeless baseline (CLAUDE.md goal 5). **No paradigm is imposed**: `normal`
 /// mode, operators, etc. come from an opt-in package (see [`install_vim`]).
 ///
 /// Requires `iota`, `iota.command` (from
@@ -74,8 +75,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // which the server and tests run before this); the install is order-safe.
     crate::client_request::install(lua)?;
     // The file-IO staging map backing `iota.io.save`/`iota.io.edit` (the `save`/
-    // `edit` commands' async effect path, async-loop.org §8). Beside the other
-    // per-runtime queues so the server and tests get it from one bootstrap.
+    // `edit` commands' async effect path, async-loop.org §8). Installed with
+    // the other per-runtime queues, so the server and tests get it from one
+    // bootstrap.
     crate::io_effects::install(lua)?;
     // `iota.paths` (docs/workspaces_sessions.org WS-14): the key hash is
     // always there; the two directories arrive from the binary, if at all.
@@ -93,8 +95,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     crate::panel::install(lua)?;
     // The parked buffer-word scan's staging map, and the byte threshold the
     // source reads to pick its tier (docs/completion.org §6). Like the
-    // engine bindings it needs no scheduler of its own — the dispatcher's
-    // `word_scan` arm owns the job — so it too installs unconditionally.
+    // engine bindings it needs no scheduler of its own, because the
+    // dispatcher's `word_scan` arm runs the job, so it too installs
+    // unconditionally.
     crate::word_jobs::install(lua)?;
     load_runtime_file(lua, "core/keymap.lua", CORE_KEYMAP)?;
     // The per-view pending map and its read-only Lua accessor (K-4): after
@@ -171,9 +174,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // key rows open.
     load_runtime_file(lua, "core/help.lua", CORE_HELP)?;
     load_runtime_file(lua, "core/syntax.lua", CORE_SYNTAX)?;
-    // The generic panel's Lua face (DP-12): validation and the geometry
+    // The Lua layer of the generic panel (DP-12): validation and the geometry
     // settings over the engine store installed above. Before CORE_COMPLETION
-    // and CORE_LSP, whose producers show through it.
+    // and CORE_LSP, whose producers display through it.
     load_runtime_file(lua, "core/panel.lua", CORE_PANEL)?;
     // Completion policy (docs/completion.org): the source registry, session
     // verbs, the completion-category keymap layer, and the buffer-word
@@ -184,16 +187,17 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // LSP policy (docs/lsp.org LS-2): needs the hook bus (buffer-open /
     // buffer-save tails) and `iota.command`. Its engine layer
     // (`iota.lsp.__*`) is installed separately by the server via
-    // `lsp::install`; without it these wrappers soft-fail inert.
+    // `lsp::install`; without it these wrappers are inert and fail softly.
     load_runtime_file(lua, "core/lsp.lua", CORE_LSP)?;
     load_runtime_file(lua, "base/init.lua", BASE)?;
     // The bundled `rust`/`lua` language modes: after BASE (they call
     // `iota.mode.define` from CORE_MODE) and after CORE_SYNTAX (their `enter`
-    // attaches a grammar). Highlighting/indent then ride the existing machinery.
+    // attaches a grammar). Highlighting and indent then use the existing
+    // machinery.
     load_runtime_file(lua, "base/modes.lua", BASE_MODES)?;
     // The core is loaded: from here `iota.hook.add` on an undeclared event
     // logs (DP-2). The sweep reports any core module that subscribed to an
-    // event no module declared — load order never has to put a declaration
+    // event no module declared, so load order never has to put a declaration
     // ahead of its first subscriber.
     lua.load("iota.hook.__finish_bootstrap()")
         .set_name("=keymap::install")
@@ -201,9 +205,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
-/// Run one embedded runtime file with `iota.__loading` set to `source` — the
+/// Run one embedded runtime file with `iota.__loading` set to `source`, the
 /// label `iota.command.define` stamps on every command the chunk defines
-/// (docs/documentation_and_polish.org DP-2) — and the chunk named after it,
+/// (docs/documentation_and_polish.org DP-2). The chunk is also named after it,
 /// so a load error reads `core/keymap.lua:12:` rather than `[string "..."]`.
 pub(crate) fn load_runtime_file(lua: &Lua, source: &str, code: &str) -> mlua::Result<()> {
     let iota: Table = lua.globals().get("iota")?;
@@ -215,8 +219,8 @@ pub(crate) fn load_runtime_file(lua: &Lua, source: &str, code: &str) -> mlua::Re
 
 /// Load a keybinding package: each chunk with `iota.__loading` set to the
 /// package name, so a command the package defines reports the package as its
-/// source (DP-2), and the name appended to `iota.__packages` — the load-order
-/// record the help index reads for the active package.
+/// source (DP-2), and the name appended to `iota.__packages`, which is the
+/// load-order record the help index reads for the active package.
 fn load_package(lua: &Lua, package: &str, chunks: &[(&str, &str)]) -> mlua::Result<()> {
     let iota: Table = lua.globals().get("iota")?;
     iota.set("__loading", package)?;
@@ -241,7 +245,7 @@ fn load_package(lua: &Lua, package: &str, chunks: &[(&str, &str)]) -> mlua::Resu
 }
 
 /// Load the opt-in vim package: the `normal`/`operator-pending` states, WORD
-/// motions, text objects, `d`/`c` operators, and bindings — all over the neutral
+/// motions, text objects, `d`/`c` operators, and bindings, all over the neutral
 /// core. A sibling emacs/kakoune package would be loaded the same way instead.
 pub fn install_vim(lua: &Lua) -> mlua::Result<()> {
     // The ex module after the states it serves (docs/keybinding_packages.org
@@ -251,24 +255,25 @@ pub fn install_vim(lua: &Lua) -> mlua::Result<()> {
 
 /// Load the opt-in cua package: the release-default modeless CUA/nano/vscode
 /// model (decision #33, G-2). Like [`install_vim`] it redefines the `insert`
-/// state — but selection-replacing — and carries a shift-arrow/clipboard chord
-/// set entirely in that state's keymap. A sibling package, loaded the same way.
+/// state, here as a selection-replacing one, and keeps a shift-arrow/clipboard
+/// chord set entirely in that state's keymap. A sibling package, loaded the
+/// same way.
 pub fn install_cua(lua: &Lua) -> mlua::Result<()> {
     load_package(lua, "cua", &[("cua/init.lua", CUA)])
 }
 
 /// Load the opt-in emacs package (docs/keybinding_packages.org §5): a second
-/// modeless package on the cua template — one `insert` state whose prefixes
-/// wait forever, the universal argument, the mark and kill ring, all in that
-/// state's keymap. A sibling package, loaded the same way.
+/// modeless package on the cua template, with one `insert` state whose
+/// prefixes wait forever, the universal argument, the mark and kill ring, all
+/// in that state's keymap. A sibling package, loaded the same way.
 pub fn install_emacs(lua: &Lua) -> mlua::Result<()> {
     load_package(lua, "emacs", &[("emacs/init.lua", EMACS)])
 }
 
 /// Load the surround package (docs/documentation_and_polish.org DP-22): the
 /// commands, text objects and pair registry over whichever keybinding package
-/// is in. It binds nothing, so it is not a keybinding package: it is kept out
-/// of `iota.__packages`, whose last entry is the package the help index
+/// is loaded. It binds nothing, so it is not a keybinding package: it is kept
+/// out of `iota.__packages`, whose last entry is the package the help index
 /// describes, and loaded with `iota.__loading` set so its commands report it
 /// as their source.
 pub fn install_surround(lua: &Lua) -> mlua::Result<()> {
@@ -326,7 +331,7 @@ struct Pending {
     /// The pending prefix has no complete binding of its own (`more` without
     /// `run`): the timeout could only drop it. Once which-key has painted
     /// such a prefix there is nothing to disambiguate, so the timeout is
-    /// cancelled and the hint waits for its key; an ambiguous node (`d`
+    /// canceled and the hint waits for its key; an ambiguous node (`d`
     /// against `dd`) keeps its timeout and the hint closes when it fires.
     pure_prefix: bool,
     /// The connection that armed this sequence (G3-2). Recorded alongside the
@@ -350,8 +355,8 @@ impl Pending {
 
 /// Every view's pending input, kept in the Lua VM's app data (K-4) so the
 /// read-only `iota.keymap.pending` accessor can see the same map the router
-/// writes. The router borrows it only in short scopes that call no Lua — never
-/// across the trie walk, a dispatch, or a state hook — because app data is a
+/// writes. The router borrows it only in short scopes that call no Lua (never
+/// across the trie walk, a dispatch, or a state hook), because app data is a
 /// per-type `RefCell`: a Lua function reading the map while the router held a
 /// mutable borrow would panic. Every method below reads what it needs under
 /// one borrow, drops it, then calls Lua.
@@ -411,8 +416,8 @@ fn close_which_key(lua: &Lua, view: ViewId) {
     crate::panel::close(lua, view, WHICH_KEY);
 }
 
-/// Drop `view`'s pending entry and the which-key panel it may have opened —
-/// the one close path for a sequence that ended (DP-7: the panel lives
+/// Drop `view`'s pending entry and the which-key panel it may have opened. This
+/// is the one close path for a sequence that ended (DP-7: the panel lasts
 /// exactly as long as the entry).
 fn forget_pending(lua: &Lua, view: ViewId) -> mlua::Result<()> {
     router_state(lua)?.pending.remove(&view);
@@ -420,12 +425,12 @@ fn forget_pending(lua: &Lua, view: ViewId) -> mlua::Result<()> {
     Ok(())
 }
 
-/// The largest count a prefix can spell; digits past it change nothing. vim's
+/// The largest count a prefix can express; digits past it change nothing. vim's
 /// own limit: high enough to name any line of any file (`{count}G`), and low
 /// enough that a package can multiply one by another, or by a window's
 /// height, in Lua's integers. It does not bound what a command does with the
-/// count. That is each counted loop's own part: it stops at the first step
-/// that moves nothing, so its cost is the text's and not the number's.
+/// count. Each counted loop handles that itself: it stops at the first step
+/// that moves nothing, so its cost depends on the text and not on the count.
 const MAX_COUNT: u32 = 99_999_999;
 
 /// Multiply the counts on either side of a register prefix (§9.4). Absent
@@ -471,10 +476,10 @@ impl InputRouter {
     /// (the character for an unmodified `Char` key), or `None`.
     ///
     /// A view armed by `iota.keymap.record` gets the token appended to its
-    /// recording once the key has been handled — whatever the key did, a
-    /// raise included — but only when the view was armed before the key too:
-    /// so the key that starts a recording and the key that stops it are left
-    /// out, and packages need no trimming (docs/keybinding_packages.org §7).
+    /// recording once the key has been handled, whatever the key did (a raise
+    /// included), but only when the view was also armed before the key. So the
+    /// key that starts a recording and the key that stops it are left out, and
+    /// packages need no trimming (docs/keybinding_packages.org §7).
     pub fn feed_key(
         &mut self,
         lua: &Lua,
@@ -497,7 +502,7 @@ impl InputRouter {
 
     /// Replay the injection queue as ordinary input (§7): each token goes
     /// through [`resolve_key`](Self::resolve_key) under `client`, with full
-    /// demotion rights and no recording — a macro replayed while recording
+    /// demotion rights and no recording. A macro replayed while recording
     /// records the keys that invoked it, not its expansion. Feeds at most
     /// [`MACRO_LIMIT`] tokens, then drops the rest (a recursive macro ends
     /// here); a token whose command raises drops the rest too, as vim aborts
@@ -537,8 +542,9 @@ impl InputRouter {
         }
     }
 
-    /// Drop every queued injected token (the C-g sweep's leg, beside
-    /// `Dispatcher::clear_spawns`): queued-but-unfed input is pending work.
+    /// Drop every queued injected token. This is part of the C-g sweep, beside
+    /// `Dispatcher::clear_spawns`: input that is queued but not yet fed counts
+    /// as pending work.
     pub fn clear_injection(lua: &Lua) {
         if let Ok(mut router) = router_state(lua) {
             router.injection.clear();
@@ -562,7 +568,7 @@ impl InputRouter {
         // for the next key as an opaque argument. Deliver it as `ctx.arg` and
         // dispatch that binding, carrying any accumulated count (`3rx`). A
         // special multi-char token (`<esc>`, …) aborts. Checked first, so the
-        // argument key is taken literally — even `"` or a digit.
+        // argument key is taken literally, even if it is `"` or a digit.
         let captured = {
             let mut router = router_state(lua)?;
             let taken = router.pending.get_mut(&view).and_then(|pending| {
@@ -590,7 +596,7 @@ impl InputRouter {
 
         // Register prefix (§6): with the state's register rule set, `"` awaits
         // a single-character register name, delivered to the next command as
-        // `ctx.register`. Checked before count digits — digits are legal
+        // `ctx.register`. Checked before count digits, because digits are legal
         // register names (`"2p`). A special key while awaiting aborts the whole
         // pending state (vim's `"<esc>`).
         if register_rule_is_prefix(lua, &state)? {
@@ -664,8 +670,8 @@ impl InputRouter {
         let outcome = match walk(lua, &ctx, &tokens) {
             Ok(outcome) => outcome,
             Err(err) => {
-                // The raise is visible once, under the keys it happened for
-                // (DP-11); the full error reaches the log with the key.
+                // The error is shown once, under the keys it happened for
+                // (DP-11); the full error goes to the log with the key.
                 crate::ui::message(
                     lua,
                     format!(
@@ -681,10 +687,10 @@ impl InputRouter {
 
         if outcome.more {
             // Incomplete prefix: keep waiting. Arm the timeout so a complete
-            // binding at this node (or the fallback) fires if no key follows —
-            // unless the active state opts out (`timeout = false`), the
-            // emacs-style "prefix keys wait forever" behaviour (§13). Stamp the
-            // acting client (G3-2) so the timeout dispatch carries it. The
+            // binding at this node (or the fallback) fires if no key follows,
+            // unless the active state opts out (`timeout = false`), which gives
+            // the emacs-style "prefix keys wait forever" behavior (§13). Stamp
+            // the acting client (G3-2) so the timeout dispatch carries it. The
             // which-key panel for the shorter prefix, if it was showing, is
             // stale now: close it and arm afresh for this one (DP-7).
             let deadline =
@@ -759,8 +765,8 @@ impl InputRouter {
     }
 
     /// Paint which-key for `view` now and, when a hint is up for a pure
-    /// prefix, cancel the ambiguity timeout that would only have dropped
-    /// the prefix out from under it (`Pending::pure_prefix`).
+    /// prefix, cancel the ambiguity timeout, which could only have dropped
+    /// the prefix while its hint was showing (`Pending::pure_prefix`).
     fn paint_which_key(&mut self, lua: &Lua, view: ViewId) -> mlua::Result<()> {
         if !self.show_which_key(lua, view)? {
             return Ok(());
@@ -811,7 +817,7 @@ impl InputRouter {
     }
 
     /// Fire every which-key deadline due as of `now`, each exactly once.
-    /// Returns whether any fired — a panel changed and the server should
+    /// Returns whether any fired, meaning a panel changed and the server should
     /// render. A view whose paint fails is logged and skipped; its deadline
     /// is already taken, so nothing re-fires.
     pub fn fire_which_key_due(&mut self, lua: &Lua, now: Instant) -> mlua::Result<bool> {
@@ -843,11 +849,12 @@ impl InputRouter {
             .and_then(|router| router.pending.values().filter_map(|p| p.deadline).min())
     }
 
-    /// Drop every router entry for a destroyed view — its pending input, its
-    /// recording and its queued replay — the `forget_view_state` seam. A
-    /// pending entry that outlived its view would keep an armed deadline the
-    /// loop wakes for and the timeout can never resolve (the context build
-    /// fails on a closed view), so this is what keeps the loop from spinning.
+    /// Drop every router entry for a destroyed view (its pending input, its
+    /// recording and its queued replay); called from the server's
+    /// `forget_view_state`. A pending entry that outlived its view would keep
+    /// an armed deadline the loop wakes for and the timeout can never resolve
+    /// (the context build fails on a closed view), so this is what keeps the
+    /// loop from spinning.
     pub fn forget_view(lua: &Lua, view: ViewId) {
         if let Ok(mut router) = router_state(lua) {
             router.pending.remove(&view);
@@ -895,9 +902,9 @@ impl InputRouter {
 
     /// Dispatch `function` with `ctx`, then fire any state-entry/exit hooks the
     /// command's `set_state` calls triggered (§4.1), then the resting state's
-    /// `settle`. Every command reaches Lua through this seam, so hooks fire in
-    /// the same input cycle as their cause. A body that raises may have
-    /// switched state first, so its error waits until they have run.
+    /// `settle`. Every command reaches Lua through this function, so hooks fire
+    /// in the same input cycle as their cause. A body that raises may have
+    /// switched state first, so its error is returned after they have run.
     fn dispatch_and_fire(
         &mut self,
         lua: &Lua,
@@ -940,8 +947,8 @@ impl InputRouter {
     }
 
     /// Drain the recorded state transitions and dispatch each state's `on_exit`
-    /// then `on_enter` as its *own* coroutine — so a hook demotes on yield like
-    /// any command (§4.2), rather than running re-entrantly inside `set_state`.
+    /// then `on_enter` as its *own* coroutine, so a hook demotes on yield like
+    /// any command (§4.2) instead of running re-entrantly inside `set_state`.
     /// A hook may transition again, so this loops until the queue drains, bounded
     /// by [`MAX_HOOK_DRAIN`] so a ping-ponging pair of hooks cannot hang input.
     fn fire_state_hooks(
@@ -960,7 +967,7 @@ impl InputRouter {
             }
             for transition in transitions {
                 // A transition recorded by a resumed segment may be drained by
-                // a later dispatch — after the view it names has closed (a
+                // a later dispatch, after the view it names has closed (a
                 // window that switched buffers, then had that buffer killed).
                 // A closed view has no state to enter or leave: skip it.
                 let alive = lua
@@ -981,11 +988,11 @@ impl InputRouter {
                     dispatcher.dispatch_function(lua, hook, Value::Table(ctx))?;
                 }
                 // The destination's declared caret shape (`cursor = "bar" |
-                // "block" | "underline"`, docs/keymap-state-mode.org §4) rides
-                // as a CursorStyle effect, so a package declares the shape on
-                // the state instead of pushing it from every hook. Queued
-                // before `on_enter`, so a hook that asks for another shape has
-                // the last word; a state with no `cursor` leaves it as it was.
+                // "block" | "underline"`, docs/keymap-state-mode.org §4) is
+                // sent as a CursorStyle effect, so a package declares the shape
+                // on the state instead of pushing it from every hook. Queued
+                // before `on_enter`, so a hook that asks for another shape
+                // overrides it; a state with no `cursor` leaves it as it was.
                 if let Some(shape) = state_cursor(lua, &transition.to)? {
                     crate::ui::push(
                         lua,
@@ -1008,11 +1015,11 @@ impl InputRouter {
     }
 
     /// Fire the state hooks a *resumed* segment recorded (§4.1): a demoted
-    /// command that switches state on resume — an `edit` that swaps its
-    /// window's view — queues its transitions like any command, but only a
+    /// command that switches state on resume (an `edit` that swaps its
+    /// window's view) queues its transitions like any command, but only a
     /// dispatch drains them. The server calls this after each resumed segment
-    /// so the hooks and the mode mirror land in that segment, not the next
-    /// keystroke's. `client` is the segment's owner.
+    /// so the hooks run and the mode mirror is updated in that segment, not the
+    /// next keystroke's. `client` is the segment's owner.
     pub fn fire_pending_hooks(
         &mut self,
         lua: &Lua,
@@ -1022,9 +1029,10 @@ impl InputRouter {
         self.fire_state_hooks(lua, dispatcher, client)
     }
 
-    /// The earliest armed deadline across all views — ambiguity timeouts and
-    /// which-key alike — if any. The server passes this to `recv_deadline` so
-    /// the loop wakes to service it, then fires whichever kind is due.
+    /// The earliest armed deadline across all views, whether an ambiguity
+    /// timeout or a which-key deadline, if any. The server passes this to
+    /// `recv_deadline` so the loop wakes to service it, then fires whichever
+    /// kind is due.
     pub fn next_deadline(&self, lua: &Lua) -> Option<Instant> {
         lua.app_data_ref::<RouterState>().and_then(|router| {
             router
@@ -1072,7 +1080,7 @@ impl InputRouter {
 
     /// On timeout, re-walk the pending sequence as final: dispatch the complete
     /// binding at the current node if any, else flush to the fallback. The
-    /// `more` fact is irrelevant now — no further key is coming.
+    /// `more` fact is irrelevant here, because no further key is coming.
     fn resolve_on_timeout(
         &mut self,
         lua: &Lua,
@@ -1099,7 +1107,7 @@ impl InputRouter {
         // Drop the entry however the context build, the re-walk and the
         // dispatch end: a raise here would otherwise leave a past-due
         // deadline armed, and the loop would wake to re-fire it until the
-        // next C-g — or forever, for a view that closed under the entry.
+        // next C-g, or forever for a view that closed under the entry.
         let result = build_context(
             lua,
             client,
@@ -1168,7 +1176,7 @@ impl InputRouter {
 // ── Introspection ─────────────────────────────────────────────────
 
 /// Whether `view` has a non-empty pending sequence, count, register, or
-/// capture — the test hook, beside its `word_jobs`/`search_jobs` siblings.
+/// capture. A test hook, like its `word_jobs`/`search_jobs` counterparts.
 #[cfg(test)]
 pub(crate) fn has_pending(lua: &Lua, view: ViewId) -> bool {
     lua.app_data_ref::<RouterState>()
@@ -1255,8 +1263,8 @@ fn install_router_state(lua: &Lua) -> mlua::Result<()> {
     )?;
     // `iota.keymap.inject(view, tokens)` (§7): queue `tokens` for the drain
     // that ends this segment. Refuses the whole batch — `nil, err` — when it
-    // would carry the queue past MACRO_LIMIT, so a `1000000@a` cannot hoard
-    // memory before it is cut off by the drain's budget anyway.
+    // would push the queue past MACRO_LIMIT, so a `1000000@a` cannot use up
+    // memory before the drain's budget cuts it off anyway.
     keymap.set(
         "__inject",
         lua.create_function(
@@ -1621,11 +1629,11 @@ pub(crate) mod tests {
         );
     }
 
-    /// G5-1: vim claims the engine's default view state after defining its
-    /// own states, so a session's *first* view — with no prior split to
-    /// inherit from (the G-3 split fix only copies state between an existing
-    /// view and its new sibling) — starts in `normal`, not the core `insert`
-    /// baseline. The view opens only after the runtime (incl. vim) is fully
+    /// G5-1: vim sets the engine's default view state after defining its own
+    /// states, so a session's *first* view starts in `normal`, not the core
+    /// `insert` baseline. That view has no prior split to inherit from (the G-3
+    /// split fix only copies state between an existing view and its new
+    /// sibling). The view opens only after the runtime (incl. vim) is fully
     /// installed, mirroring the real startup order: config loads before any
     /// client's `Hello` opens a view.
     #[tokio::test]
@@ -2141,7 +2149,7 @@ pub(crate) mod tests {
             let buffer = editor.view(v1).unwrap().buffer_id();
             editor.open_view(buffer).unwrap()
         };
-        // A state with a genuine multi-token trie prefix (`g` → `gg`).
+        // A state with a multi-token trie prefix (`g` → `gg`).
         runtime_define(
             &rt,
             r#"iota.state.define("nav", {
@@ -2215,7 +2223,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn selection_first_delete_via_public_api() {
         // Object→verb (kakoune/helix) is buildable with only core primitives:
-        // set a selection, then a verb consumes it — no vim, no Rust patch.
+        // set a selection, then a verb consumes it, with no vim package and no
+        // Rust patch.
         let (rt, mut d, mut r, v) = setup();
         r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foobar")
             .unwrap();
@@ -2431,8 +2440,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn set_overlay_skips_unknown_groups() {
         let (rt, _d, _r, _v) = setup();
-        // An unthemed group degrades to unpainted (like an unmapped
-        // capture): the call succeeds and stores nothing for that span.
+        // An unthemed group is left unpainted (like an unmapped capture): the
+        // call succeeds and stores nothing for that span.
         rt.exec(
             r#"
             local buf = iota.create_buffer("abc")
@@ -2630,12 +2639,12 @@ pub(crate) mod tests {
             key(&mut r, &rt, &mut d, v, token);
         }
         // The anchor window covers only the first 'cat': one match painted
-        // (match + current spans), count echoed as a window's worth.
+        // (match + current spans), and the echoed count covers only the window.
         assert_eq!(overlay_span_count(&rt, v), 2);
         assert_eq!(last_status(&rt).as_deref(), Some("/cat  1/1+?"));
 
-        // Each keystroke superseded the previous scan; exactly one result —
-        // the "cat" scan's — survives the generation gate and lands.
+        // Each keystroke superseded the previous scan, so exactly one result,
+        // that of the "cat" scan, passes the generation gate and is installed.
         drain_until_scan_installs(&rt).await;
         assert_eq!(overlay_span_count(&rt, v), 3, "both matches painted");
         // The current match is the second: vim's `/` steps past the one
@@ -2680,7 +2689,7 @@ pub(crate) mod tests {
         key(&mut r, &rt, &mut d, v, "<esc>");
         assert!(!crate::search_jobs::has_pending(rt.lua(), v));
         assert_eq!(state_of(&rt, v), "normal");
-        // The orphaned result — if the job outran the cancel — never lands.
+        // The orphaned result never lands, even if the job outran the cancel.
         for _ in 0..50 {
             assert!(crate::search_jobs::install_next(rt.lua()).is_none());
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -2691,8 +2700,8 @@ pub(crate) mod tests {
 
     // ── Project search (docs/search.org §9, Slice SR-6) ──────────────────
 
-    /// The canonicalized tempdir as a fixture root, shedding Windows'
-    /// `\\?\` verbatim prefix: Win32 performs no separator normalization on
+    /// The canonicalized tempdir as a fixture root, with Windows' `\\?\`
+    /// verbatim prefix removed: Win32 performs no separator normalization on
     /// verbatim paths, so the jump's Lua-side `root .. "/" .. rel` join
     /// would produce an unopenable path.
     fn fixture_root(dir: &tempfile::TempDir) -> camino::Utf8PathBuf {
@@ -2706,7 +2715,7 @@ pub(crate) mod tests {
 
     /// Install the Rust-side project-search machinery (`iota.project`'s Lua
     /// half is already loaded by `install`/`setup`) and point the default
-    /// workspace at `root` — the two things `setup()` does not do for us.
+    /// workspace at `root`. `setup()` does neither of these.
     fn install_project_search(rt: &LuaRuntime, v: ViewId, root: &camino::Utf8Path) {
         crate::project_search::install(rt.lua(), Arc::new(Scheduler::new(Handle::current())));
         // Quote the root as a Lua literal: on Windows the canonicalized
@@ -2719,7 +2728,7 @@ pub(crate) mod tests {
         rt.exec(&format!("iota.workspace.current():set_root({root_lit})"))
             .unwrap();
         // `<cr>`/`q` on the results view fall through the active *state*'s
-        // keymap before the `search-results` *mode* gets a look (§8.1's
+        // keymap before the `search-results` *mode* is consulted (§8.1's
         // state > mode priority): the results view inherits whatever state
         // the splitting view was in. `insert` binds `<cr>` itself (vim's
         // dot-repeat wrapper), which would shadow the mode's jump binding, so
@@ -2762,8 +2771,8 @@ pub(crate) mod tests {
     }
 
     /// A search whose results buffer becomes a file's before the walk is done
-    /// stops there, whether a save said so or a script bound the path: what it
-    /// finds later does not go into the file's buffer.
+    /// stops there, whether through a save or a script binding the path: what
+    /// it finds later does not go into the file's buffer.
     #[tokio::test]
     async fn a_late_walk_batch_leaves_results_that_became_a_file_alone() {
         for saved in [true, false] {
@@ -3440,8 +3449,9 @@ pub(crate) mod tests {
                 .unwrap()
         );
 
-        // The server's teardown order: the core view goes under the editor
-        // borrow, the state hanging off it once the borrow has dropped.
+        // The server's teardown order: the core view is removed under the
+        // editor borrow, and the state attached to it is removed once the
+        // borrow has dropped.
         {
             let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
             editor.close_view(v2).unwrap();
@@ -3587,9 +3597,9 @@ pub(crate) mod tests {
         );
         assert_eq!(d.parked_count(), 1);
 
-        // Mutate behind the parked command's back: its staged snapshot is
-        // now behind the buffer's live version, so the first commit goes
-        // stale and the loop re-gathers from the post-edit text.
+        // Mutate the buffer while the command is parked: its staged snapshot is
+        // now behind the buffer's live version, so the first commit is stale
+        // and the loop re-gathers from the post-edit text.
         {
             let mut ed = rt.lua().app_data_mut::<Editor>().unwrap();
             let id = ed.view(v).unwrap().buffer_id();
@@ -3623,7 +3633,7 @@ pub(crate) mod tests {
 
         // Edit again between every resumption: each of the 3 rounds the loop
         // allows goes stale in turn, so it never gets a clean commit.
-        // `pump_blocking` resumes exactly one segment per call — a plain
+        // `pump_blocking` resumes exactly one segment per call. A plain
         // `drive_io` would run the whole retry loop to completion in one
         // shot, defeating the one-round-per-edit interleaving this test
         // needs (hence the multi-thread runtime: the blocking recv needs a
@@ -3692,8 +3702,8 @@ pub(crate) mod tests {
                 .unwrap()
         );
         // The pattern is compiled inside `stage_replace`, on the main
-        // thread, before the first yield: a typo'd pattern reports without
-        // ever parking.
+        // thread, before the first yield, so a mistyped pattern is reported
+        // without ever parking.
         assert_eq!(d.parked_count(), 0);
         assert_eq!(rt.eval::<String>("return BAD").unwrap(), "bad_pattern");
     }
@@ -3728,7 +3738,7 @@ pub(crate) mod tests {
     async fn range_scoped_replace_stays_synchronous() {
         let (rt, mut d, mut r, v) = setup();
         install_tiny_scan_threshold(&rt);
-        // 11 bytes, over the 8-byte threshold — without `in_range` this
+        // 11 bytes, over the 8-byte threshold, so without `in_range` this
         // would demote; the range scope must force the sync branch anyway.
         r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cat cat cat")
             .unwrap();
@@ -3773,8 +3783,8 @@ pub(crate) mod tests {
     }
 
     /// Every core command is reachable from the ex line by name
-    /// (docs/keybinding_packages.org §4.1), hyphens included — `:set-option`,
-    /// `:lsp-rename`, `:workspace-close!`. Digits still end the name, so
+    /// (docs/keybinding_packages.org §4.1), hyphens included (`:set-option`,
+    /// `:lsp-rename`, `:workspace-close!`). Digits still end the name, so
     /// `:b2` is `:b 2`, and `:s` with `-` as its delimiter is still a
     /// substitute.
     #[tokio::test]
@@ -3854,7 +3864,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn set_selections_rejects_a_bad_offset_without_corrupting_the_view() {
         // An out-of-bounds offset from Lua must raise and leave the view intact
-        // (atomic restore) — not empty it and panic the next op.
+        // (atomic restore), not empty it and panic the next op.
         let (rt, mut d, mut r, v) = setup();
         r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "hi").unwrap();
         runtime_define(
@@ -4061,7 +4071,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn dot_repeat_ignores_caret_motion_during_insert() {
         // `i <right> <esc>` typed nothing; `.` must not re-insert pre-existing
-        // buffer text (the slice-capture defect the review caught).
+        // buffer text (the slice-capture defect found in review).
         let (rt, mut d, mut r, v) = setup();
         r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "hello")
             .unwrap();
@@ -4166,8 +4176,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn named_delete_cuts_into_the_register_across_operator_pending() {
-        // `"adw`: the register arrives with `d`, the region with `w` — the
-        // pending-operator record must carry the selection across.
+        // `"adw`: the register arrives with `d`, the region with `w`, so the
+        // pending-operator record must keep the selection until then.
         let (rt, mut d, mut r, v) = setup();
         r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "alpha beta")
             .unwrap();
@@ -4222,7 +4232,8 @@ pub(crate) mod tests {
         key(&mut r, &rt, &mut d, v, "\"");
         r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
             .unwrap();
-        // The whole pending state died with the abort: bare `x`, not `3x`.
+        // The abort cleared the whole pending state, so this is a bare `x`, not
+        // `3x`.
         key(&mut r, &rt, &mut d, v, "x");
         assert_eq!(view_text(&rt, v), "bcd");
     }
@@ -5075,7 +5086,7 @@ pub(crate) mod tests {
         r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "fn main() { let x = 1; }")
             .unwrap();
         set_state(&rt, v, "normal");
-        // Caret to offset 0 (`fn` — a keyword capture).
+        // Caret to offset 0 (`fn`, a keyword capture).
         key(&mut r, &rt, &mut d, v, "0");
         assert!(
             r.feed_command(
@@ -5393,8 +5404,8 @@ pub(crate) mod tests {
     async fn reindent_line_replaces_tabs_with_spaces_when_use_tabs_is_off() {
         let (rt, mut d, mut r, v) = setup();
         // Tab-indented at the wrong depths, with one mixed run: the whole
-        // leading run is replaced from the tree's level, so what was there
-        // never matters.
+        // leading run is replaced from the tree's level, so the existing
+        // indentation has no effect.
         r.feed_text(
             rt.lua(),
             &mut d,
@@ -5513,7 +5524,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn count_multiplies_around_the_register_prefix() {
         // `3"a2dd` = 6 lines into register a (vim multiplies the counts on
-        // either side of the prefix; §9.4). The engine fix lives in the router.
+        // either side of the prefix; §9.4). The router implements this.
         let (rt, mut d, mut r, v) = setup();
         r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "a\nb\nc\nd\ne\nf\ng")
             .unwrap();
@@ -5726,8 +5737,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn marks_remap_across_edits() {
-        // The whole point of building marks on the core MarkStore: an edit
-        // before a mark shifts it, and the jump still lands on the same text.
+        // This is why marks are built on the core MarkStore: an edit before a
+        // mark shifts it, and the jump still lands on the same text.
         let (rt, mut d, mut r, v) = setup();
         r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "hello")
             .unwrap();
@@ -5782,7 +5793,7 @@ pub(crate) mod tests {
         r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
             .unwrap(); // abort
         assert!(!has_pending(rt.lua(), v));
-        key(&mut r, &rt, &mut d, v, "x"); // a plain command, not swallowed by `m`
+        key(&mut r, &rt, &mut d, v, "x"); // a plain command, not consumed by `m`
         assert_eq!(view_text(&rt, v), "bc");
     }
 
@@ -5909,7 +5920,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn change_find_failure_stays_in_normal() {
-        // vim: `cfz` with no `z` does nothing — crucially, it must not fall into
+        // vim: `cfz` with no `z` does nothing. In particular, it must not enter
         // insert on the empty region a miss would otherwise produce.
         let (rt, mut d, mut r, v) = setup();
         to_start(&rt, &mut d, &mut r, v, "abcabc");
@@ -5935,8 +5946,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn semicolon_after_t_advances_past_the_resting_match() {
-        // The classic vim fix: `;` after `t{c}` must clear the match it is already
-        // sitting against, not stall on it.
+        // As in vim, `;` after `t{c}` must get past the match it already sits
+        // next to and not stall on it.
         let (rt, mut d, mut r, v) = setup();
         to_start(&rt, &mut d, &mut r, v, "a-b-c");
         key(&mut r, &rt, &mut d, v, "t");
@@ -6022,7 +6033,7 @@ pub(crate) mod tests {
         );
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, ":");
-        // `rec a b` — space keys separate the args.
+        // `rec a b`: space keys separate the args.
         for ch in ["r", "e", "c", " ", "a", " ", "b"] {
             key(&mut r, &rt, &mut d, v, ch);
         }
@@ -6240,8 +6251,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn vim_insert_mode_indicator_shows_and_clears() {
-        // The first user-facing use: entering insert shows `-- INSERT --`,
-        // exiting clears it — via the insert state's on_enter/on_exit.
+        // Entering insert shows `-- INSERT --` and exiting clears it, through
+        // the insert state's on_enter/on_exit.
         let (rt, mut d, mut r, v) = setup();
         r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "x").unwrap();
         set_state(&rt, v, "normal");
@@ -6329,7 +6340,7 @@ pub(crate) mod tests {
     }
 
     /// `save` on a buffer that never had a path (C-s in the startup scratch
-    /// buffer) prompts for a target instead of dead-ending on the `no_path`
+    /// buffer) prompts for a target instead of stopping at the `no_path`
     /// refusal. The refusal precedes any yield, so the command parks exactly
     /// once at the prompt, then again on the write it stages with the answer.
     #[tokio::test]
@@ -6341,7 +6352,7 @@ pub(crate) mod tests {
             .unwrap();
 
         // The `path` parameter is read in the command line (docs/commands.org
-        // §7): no client modal, the prompt is the state's echo.
+        // §7), so there is no client modal and the prompt is the state's echo.
         r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "save", &[])
             .unwrap();
         assert!(client_requests(&rt).is_empty(), "no modal prompt");
@@ -6363,7 +6374,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// Cancelling the save-as read aborts cleanly and silently (MX-9):
+    /// Canceling the save-as read aborts cleanly and silently (MX-9):
     /// nothing is written, nothing parks, the buffer stays pathless, the
     /// view is back in its resting state.
     #[tokio::test]
@@ -6432,7 +6443,7 @@ pub(crate) mod tests {
     }
 
     /// `save` on a file another program rewrote asks before overwriting; `y`
-    /// retries forced and the buffer's content lands.
+    /// retries forced and the buffer's content is written.
     #[tokio::test]
     async fn save_prompts_to_overwrite_a_file_changed_on_disk_and_forces_on_yes() {
         let (rt, mut d, mut r, v) = setup_cua();
@@ -6470,9 +6481,9 @@ pub(crate) mod tests {
         assert!(!editor.buffer(bid).unwrap().is_modified());
     }
 
-    /// The yes is about the file the question was about: one that changed
-    /// again while it was open is asked about again, and only the version the
-    /// last yes saw is replaced.
+    /// A yes applies to the file as it was when the question was asked. A file
+    /// that changed again while the question was open is asked about again, and
+    /// only the version the last yes saw is replaced.
     #[tokio::test]
     async fn a_file_that_changes_while_the_overwrite_prompt_is_open_is_asked_about_again() {
         let (rt, mut d, mut r, v) = setup_cua();
@@ -6498,7 +6509,7 @@ pub(crate) mod tests {
         assert_eq!(fs_err::read_to_string(&path).unwrap(), "Xoriginal");
     }
 
-    /// Agreeing to replace a read-only file is no answer about a change to it.
+    /// Agreeing to replace a read-only file does not cover a change to it.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_read_only_file_that_changes_while_asked_is_asked_about_again() {
@@ -6537,8 +6548,9 @@ pub(crate) mod tests {
     }
 
     /// `..` after a symlinked directory leaves the directory it points to,
-    /// as it does for every other program: a save there is a save to another
-    /// file, which is asked about, and the buffer's own stays as it is.
+    /// as it does for every other program. A save there is therefore a save to
+    /// another file, which is asked about, and the buffer's own file stays as
+    /// it is.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_save_through_a_symlinked_directorys_parent_names_the_other_file() {
@@ -6657,7 +6669,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// vim's `:w!` is the answer spelled as a command: no prompt, the file
+    /// vim's `:w!` gives the answer as part of the command: no prompt, the file
     /// is overwritten.
     #[tokio::test]
     async fn vim_w_bang_overwrites_a_changed_file_without_asking() {
@@ -6717,7 +6729,7 @@ pub(crate) mod tests {
     }
 
     /// G5-2: `:e` on a path with nothing there yet opens an empty buffer bound
-    /// to the path, instead of erroring — vim/emacs `:e newfile` semantics.
+    /// to the path, as `:e newfile` does in vim and emacs, instead of erroring.
     #[tokio::test]
     async fn edit_missing_path_opens_a_new_empty_buffer() {
         let (rt, mut d, mut r, v) = setup();
@@ -6948,8 +6960,8 @@ pub(crate) mod tests {
     "#;
 
     /// Drive any command demoted on a file-IO effect (AL-2) to completion.
-    /// `save`/`edit` now run background jobs, so the loop lets the runtime make
-    /// progress between pumps — it works on the default current-thread test
+    /// `save`/`edit` run background jobs, so the loop lets the runtime make
+    /// progress between pumps. This works on the default current-thread test
     /// runtime, where `pump_blocking` would deadlock.
     async fn drive_io(rt: &LuaRuntime, d: &mut Dispatcher) {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -7013,8 +7025,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn opening_a_rust_file_attaches_the_grammar() {
-        // The visible Phase 3 payoff: `.rs` → rust mode → tree-sitter attached,
-        // with no `:set-language`.
+        // The Phase 3 behavior: opening a `.rs` file selects rust mode, which
+        // attaches tree-sitter, with no `:set-language`.
         let (rt, mut d, mut r, v) = setup();
         let dir = tempfile::tempdir().unwrap();
         let path = format!("{}/main.rs", dir.path().display());
@@ -7051,7 +7063,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn switching_file_type_swaps_modes() {
         // Reloading a different type in place exits the old mode (detaching
-        // its grammar) and enters the new one — the M-4 activation diff.
+        // its grammar) and enters the new one (the M-4 activation diff).
         let (rt, mut d, mut r, v) = setup();
         let dir = tempfile::tempdir().unwrap();
         let rs = format!("{}/a.rs", dir.path().display());
@@ -7241,8 +7253,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn set_option_overrides_the_language_indent_width() {
-        // The visible payoff on a real language: a rust buffer indents 4 spaces
-        // by default, and `set-option indent_width 2` (buffer-local, coerced to
+        // Checked on a real language: a rust buffer indents 4 spaces by
+        // default, and `set-option indent_width 2` (buffer-local, coerced to
         // an integer) drops it to 2 through `iota.syntax.indent_unit` (S-5).
         let (rt, mut d, mut r, v) = setup();
         let dir = tempfile::tempdir().unwrap();
@@ -7279,9 +7291,9 @@ pub(crate) mod tests {
     async fn markdown_mode_carries_settings_and_a_keybinding() {
         // The Phase 3 milestone mode: markdown activates on `.md`,
         // contributes a buffer-local setting, and binds `<tab>` to a
-        // soft-tab that reads that setting (since TS-6 it also attaches
-        // the markdown grammar — the multi-feature payload is the point).
-        // Under a modeless package: vim claims `<tab>` in every state
+        // soft-tab that reads that setting. It also attaches the markdown
+        // grammar (TS-6), so the test covers several features of one mode.
+        // Under a modeless package: vim binds `<tab>` in every state
         // (normal: `C-i`, insert: a recorded literal tab), so a mode's soft
         // tab only reaches the walk where the package leaves the key alone.
         let (rt, mut d, mut r, v) = setup_cua();
@@ -7448,7 +7460,8 @@ pub(crate) mod tests {
                 text: "abc\n".to_owned(),
             }]
         );
-        // The unnamed-register mirror still landed: a plain `p` pastes locally.
+        // The unnamed-register mirror was still written: a plain `p` pastes
+        // locally.
         key(&mut r, &rt, &mut d, v, "p");
         assert_eq!(d.parked_count(), 0);
         assert_eq!(view_text(&rt, v), "abc\nabc");
@@ -7482,7 +7495,7 @@ pub(crate) mod tests {
 
     // ── Viewport & scrolling (Slice G-1) ──────────────────────────────
 
-    /// "l1\nl2\n...\nl100" — 100 lines, no trailing newline.
+    /// "l1\nl2\n...\nl100": 100 lines, no trailing newline.
     fn hundred_lines() -> String {
         (1..=100)
             .map(|n| format!("l{n}"))
@@ -7492,7 +7505,7 @@ pub(crate) mod tests {
 
     /// Collapse the primary (only) cursor to byte offset 0, bypassing the
     /// keymap so tests start from a known caret position without depending
-    /// on a `gg`-equivalent motion this slice doesn't add.
+    /// on a `gg`-equivalent motion.
     fn move_to_start(rt: &LuaRuntime, v: ViewId) {
         let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
         let (view, buffer) = editor.view_and_buffer_mut(v).unwrap();
@@ -7565,8 +7578,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn vim_d_ctrl_f_deletes_a_full_pages_span() {
         // Page motions are plain motion closures over the view (G1-3), so an
-        // operator composes with them for free through the existing
-        // operator-pending seam — no page-specific plumbing.
+        // operator composes with them through the existing operator-pending
+        // path, with nothing page-specific.
         let (rt, mut d, mut r, v) = setup();
         r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, &hundred_lines())
             .unwrap();
@@ -7913,7 +7926,7 @@ pub(crate) mod tests {
     // ── The cua package (Slice G-2) ───────────────────────────────────
 
     /// The primary cursor's `(anchor, head)` byte offsets, read from the editor
-    /// directly so the assertion doesn't route through the seam under test.
+    /// directly so the assertion doesn't route through the code under test.
     fn primary_selection(rt: &LuaRuntime, v: ViewId) -> (usize, usize) {
         let editor = rt.lua().app_data_ref::<Editor>().unwrap();
         let view = editor.view(v).unwrap();
@@ -8086,7 +8099,7 @@ pub(crate) mod tests {
             .unwrap();
         move_to_start(&rt, v); // caret on line 0, no selection
         key(&mut r, &rt, &mut d, v, "C-c");
-        // The whole line, linewise: the clipboard carries the trailing-"\n"
+        // The whole line, linewise: the clipboard text gets the trailing-"\n"
         // sentinel (G2-4 vscode "copy line" affordance).
         assert_eq!(
             client_requests(&rt),
@@ -8185,7 +8198,7 @@ pub(crate) mod tests {
         assert_eq!(view_text(&rt, v), "a  c\n");
     }
 
-    /// With nothing selected the keys are whatever lies beneath the state's
+    /// With nothing selected the keys resolve to whatever is below the state's
     /// map: the open completion menu's accept, else base.
     #[tokio::test]
     async fn cua_enter_and_tab_without_a_selection_reach_modes_and_base() {
@@ -8340,13 +8353,13 @@ pub(crate) mod tests {
         );
         let (_c, focused, windows) = last_layout(&rt);
         assert_eq!(windows.len(), 1);
-        // The closed (focused) view is gone from the layout; the neighbour remains
-        // and is focused. View *closing* is the server's job (G3-4) — assert only
-        // the layout.
+        // The closed (focused) view is gone from the layout; the neighbor
+        // remains and is focused. View *closing* is the server's job (G3-4),
+        // so assert only the layout.
         assert_eq!(windows[0].view, v);
         assert_eq!(focused, v);
         assert!(!windows.iter().any(|w| w.view == new_view));
-        // A lone window declines to close: a no-op that emits no layout.
+        // Closing a lone window is a no-op that emits no layout.
         rt.lua().app_data_ref::<ui::UiEffects>().unwrap().drain();
         assert!(
             r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "close-window", &[])
@@ -8394,8 +8407,8 @@ pub(crate) mod tests {
         );
         let (_c, _f, c0) = last_layout(&rt);
         assert_eq!(c0.len(), 3);
-        // Client 7 has no tree: its first split seeds fresh from ctx.view for two
-        // windows, independent of client 0.
+        // Client 7 has no tree: its first split starts a new two-window tree
+        // from ctx.view, independent of client 0.
         assert!(
             r.feed_command(rt.lua(), &mut d, 7, v, "split", &[])
                 .unwrap()
@@ -8463,7 +8476,7 @@ pub(crate) mod tests {
         // Sole window: nothing divides either axis.
         cmd(&mut r, &rt, &mut d, v, "resize-window", &["height", "0.1"]);
         assert!(drain_layouts(&rt).is_empty(), "a no-op must not emit");
-        // A stacked split divides height only; width resize still no-ops.
+        // A stacked split divides height only; a width resize is still a no-op.
         cmd(&mut r, &rt, &mut d, v, "split", &[]);
         drain_layouts(&rt);
         cmd(&mut r, &rt, &mut d, v, "resize-window", &["width", "0.1"]);
@@ -8513,7 +8526,7 @@ pub(crate) mod tests {
         let (rt, mut d, mut r, v) = setup();
         // Stacked split, then a side-by-side split nested in the top half:
         // a height resize from the nested window must move the *outer*
-        // stacked split's slot — the whole subtree grows (W1-3).
+        // stacked split's slot, so the whole subtree grows (W1-3).
         cmd(&mut r, &rt, &mut d, v, "split", &[]);
         cmd(&mut r, &rt, &mut d, v, "vsplit", &[]);
         drain_layouts(&rt);
@@ -8562,8 +8575,8 @@ pub(crate) mod tests {
         cmd(&mut r, &rt, &mut d, v, "layout_save", &[]);
         assert_eq!(rt.eval::<String>("return SAVED.dir").unwrap(), "h");
         assert_eq!(rt.eval::<usize>("return #SAVED.children").unwrap(), 2);
-        // Both leaves carry the path, the focused (new, first) one the flag,
-        // and no userdata leaks into the snapshot.
+        // Both leaves record the path, the focused (new, first) one also has
+        // the flag, and no userdata leaks into the snapshot.
         assert_eq!(
             rt.eval::<String>("return SAVED.children[1].path").unwrap(),
             "/w1/a.txt"
@@ -8614,7 +8627,7 @@ pub(crate) mod tests {
         assert_eq!(windows.len(), 2);
         assert_eq!(rt.eval::<usize>("return #UNRESOLVED").unwrap(), 0);
         // Shares survive the round trip; every window resolved to the pathed
-        // buffer; focus landed on the flagged (0.6) leaf.
+        // buffer; focus is on the flagged (0.6) leaf.
         for w in &windows {
             let expect = if w.view == focused { 0.6 } else { 0.4 };
             assert!((w.fh - expect).abs() < 1e-9, "share {}", w.fh);
@@ -8646,7 +8659,7 @@ pub(crate) mod tests {
             vec!["/nope/missing.txt".to_owned()]
         );
         for w in &windows {
-            // The unresolved leaf's placeholder is a pathless scratch — no
+            // The unresolved leaf's placeholder is a pathless scratch, with no
             // stamped path that a first save would truncate onto disk (W1-4).
             assert_eq!(buffer_path(&rt, w.view), None);
             let expect = if w.view == focused { 0.75 } else { 0.25 };
@@ -8857,7 +8870,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn session_restore_skips_when_a_pathed_buffer_is_already_open() {
         // A live daemon or a second client: the workspace has a file open, so
-        // the saved layout is not put over it and only the argument opens.
+        // the saved layout is not applied over it and only the argument opens.
         let (rt, mut d, mut r, v) = setup();
         let (_dir, root) = session_fixture(&rt);
         let open = root.join("open.txt");
@@ -8894,7 +8907,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn session_restore_without_a_session_file_falls_through_to_edit() {
         // The first run: no session file yet. The command still opens the
-        // file, and a missing session is not worth a message.
+        // file, and a missing session produces no message.
         let (rt, mut d, mut r, v) = setup();
         let (_dir, root) = session_fixture(&rt);
         let file = root.join("first.txt");
@@ -8978,8 +8991,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// A session with nothing left to open still hands over its positions
-    /// and history, so the next save does not drop them.
+    /// A session with nothing left to open still loads its positions and
+    /// history, so the next save does not drop them.
     #[tokio::test]
     async fn a_restore_with_every_file_missing_keeps_positions_and_history() {
         let (rt, mut d, mut r, v) = setup();
@@ -9188,7 +9201,7 @@ pub(crate) mod tests {
         assert_eq!(buffer_path(&rt, on_b).as_deref(), Some(b.as_str()));
         assert_eq!(cursor_set(&rt, on_b), (vec![(0, 0)], 0));
 
-        // Switching back lands on the whole set the window left.
+        // Switching back restores the whole set the window left.
         cmd(&mut r, &rt, &mut d, on_b, "buffer", &["1"]);
         let (_c, on_a, _w) = last_layout(&rt);
         assert_eq!(buffer_path(&rt, on_a).as_deref(), Some(a.as_str()));
@@ -9754,7 +9767,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn cancel_after_the_first_load_lets_a_later_restore_succeed() {
-        // Cancelled while parked on the first file's read, and on the second's
+        // Canceled while parked on the first file's read, and on the second's
         // with the first already loaded and unshown.
         for parked_load in [1, 2] {
             let (rt, mut d, mut r, v) = setup();
@@ -9846,9 +9859,9 @@ pub(crate) mod tests {
     async fn ctrl_g_mid_chord_aborts_the_chord_only_then_cancels() {
         // CG1-1's progressive quit, pinned at the router: a C-g arriving while
         // `C-w` waits for its continuation is consumed as the failed
-        // continuation — the chord dies, no global sweep fires. The next C-g
-        // resolves through the base fallthrough to the `cancel` command and
-        // enqueues the sweep effect.
+        // continuation, so the chord is dropped and no global sweep fires. The
+        // next C-g resolves through the base fallthrough to the `cancel`
+        // command and enqueues the sweep effect.
         let (rt, mut d, mut r, v) = setup();
         set_state(&rt, v, "normal");
 
@@ -9991,7 +10004,7 @@ pub(crate) mod tests {
         );
         let (_c, new_focus, _w) = last_layout(&rt); // split focuses the new window
         assert_ne!(new_focus, v);
-        // Click in the other window — the original, now unfocused.
+        // Click in the other window (the original, now unfocused).
         assert!(
             r.feed_command(
                 rt.lua(),
@@ -10126,7 +10139,8 @@ pub(crate) mod tests {
                 .unwrap(),
             3
         );
-        // No binding for `C-w <esc>`: the sequence flushes and the view idles.
+        // No binding for `C-w <esc>`: the sequence flushes and the view goes
+        // idle.
         key(&mut r, &rt, &mut d, v, "<esc>");
         assert!(
             rt.eval::<bool>("return iota.keymap.pending(pv) == nil")
@@ -10289,7 +10303,7 @@ pub(crate) mod tests {
         let (rt, mut d, mut r, v) = setup();
         set_state(&rt, v, "normal");
         cmd(&mut r, &rt, &mut d, v, "describe-key", &["C-w", "s"]);
-        // One drain carries both the summary status and the results layout.
+        // One drain returns both the summary status and the results layout.
         let effects = ui_effects(&rt);
         let summary = effects.iter().find_map(|e| match e {
             crate::ui::UiEffect::Status(s) if s.starts_with("C-w s →") => Some(s.clone()),
@@ -10321,7 +10335,7 @@ pub(crate) mod tests {
 
     /// K-5, interactive form: with no arguments the view enters the
     /// `describe-key` capture state, keeps reading while the sequence is a
-    /// proper prefix, then reports and returns to the resting state — the
+    /// proper prefix, then reports and returns to the resting state. The
     /// sequence is explained, not executed.
     #[tokio::test]
     async fn describe_key_interactive_reads_a_sequence_and_returns_to_the_resting_state() {
@@ -10377,7 +10391,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// §3.3: `list-commands` rows carry the K-3 descriptions, the filter is a
+    /// §3.3: `list-commands` rows show the K-3 descriptions, the filter is a
     /// substring, and `<cr>` on a row runs that command in the origin view's
     /// context rather than on the results buffer.
     #[tokio::test]
@@ -10404,7 +10418,7 @@ pub(crate) mod tests {
             "the row ran, and in the origin view"
         );
 
-        // The unfiltered list carries the core backfill.
+        // The unfiltered list includes the core backfill.
         cmd(&mut r, &rt, &mut d, v, "list-commands", &[]);
         // The reused results window emits no new layout (same tree), so read
         // the buffer directly.
@@ -10448,9 +10462,10 @@ pub(crate) mod tests {
         assert_eq!(rt.eval::<i64>("return got").unwrap(), 7);
     }
 
-    /// K-3: descriptions live beside the registry — `__defs` values stay bare
-    /// callables (vim's ex aliases still copy them), `describe`/`names` expose
-    /// the metadata, and redefining a command drops a stale description.
+    /// K-3: descriptions are stored beside the registry. `__defs` values stay
+    /// bare callables (vim's ex aliases still copy them), `describe`/`names`
+    /// expose the metadata, and redefining a command drops a stale
+    /// description.
     #[tokio::test]
     async fn command_desc_lives_beside_the_registry_and_follows_redefinition() {
         let (rt, _d, _r, _v) = setup();
@@ -10469,8 +10484,8 @@ pub(crate) mod tests {
         .unwrap();
         assert!(rt.eval::<bool>("return callable").unwrap());
         assert_eq!(rt.eval::<String>("return first").unwrap(), "First");
-        // DP-2: a defined command always describes (its source at least);
-        // the stale description is what is gone.
+        // DP-2: `describe` returns a table for every defined command, holding
+        // its source at least; only the stale description is gone.
         assert!(
             rt.eval::<bool>("return second ~= nil and second.desc == nil")
                 .unwrap()
@@ -10485,9 +10500,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// A `when` predicate that raises must not wedge the view: the sequence is
-    /// dropped (the next key resolves normally) and, on the timeout re-walk, so
-    /// is the armed deadline — otherwise the loop would re-fire it forever.
+    /// A `when` predicate that raises must not leave the view stuck: the
+    /// sequence is dropped (the next key resolves normally) and, on the timeout
+    /// re-walk, so is the armed deadline. Otherwise the loop would re-fire it
+    /// forever.
     #[tokio::test]
     async fn a_raising_when_predicate_does_not_leave_the_sequence_pending() {
         let (rt, mut d, mut r, v) = setup();
@@ -10597,7 +10613,7 @@ pub(crate) mod tests {
             "alpha\nalphalphaa",
             "`.` replays the accepted text, not the typed prefix"
         );
-        // The `".` register holds the session's real text too.
+        // The `".` register holds the session's text with the accept in it too.
         assert_eq!(
             rt.eval::<String>(r#"local s = iota.register.get("."); return s[1]"#)
                 .unwrap(),
@@ -10671,7 +10687,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    /// `b` from the start of a word steps back to the previous run's start —
+    /// `b` from the start of a word steps back to the previous run's start:
     /// first the punctuation, then the word before it.
     async fn vim_b_steps_back_through_punctuation_and_words() {
         let (rt, mut d, mut r, v) = setup();
@@ -10688,7 +10704,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    /// `w` treats an empty line as a stop in its own right, even mid whitespace-skip.
+    /// `w` treats an empty line as a stop in its own right, even in the middle
+    /// of skipping whitespace.
     async fn vim_w_stops_on_an_empty_line() {
         let (rt, mut d, mut r, v) = setup();
         r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo\n\nbar")
@@ -11008,7 +11025,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     /// `*` uses the K-8 word scanner: on "bar" in `foo.bar`, it searches for
-    /// "bar", not letting the neighbouring punctuation into the pattern.
+    /// "bar", not letting the neighboring punctuation into the pattern.
     async fn vim_star_uses_the_word_class_scanner_with_punctuation_neighbours() {
         let (rt, mut d, mut r, v) = setup();
         r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo.bar baz bar")
@@ -11022,8 +11039,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    /// `.` repeats a text-object change (`diw`) through the same recorder
-    /// seam motions use — no special-casing needed for the new K-8 objects.
+    /// `.` repeats a text-object change (`diw`) through the same recorder that
+    /// motions use, so the K-8 objects need no special casing.
     async fn vim_dot_repeats_diw() {
         let (rt, mut d, mut r, v) = setup();
         r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo bar baz")
@@ -11313,9 +11330,9 @@ pub(crate) mod tests {
         assert_eq!(focused, third);
     }
 
-    /// Directional focus picks the neighbour beyond the focused rect's edge
+    /// Directional focus picks the neighbor beyond the focused rect's edge
     /// (a vsplit puts the new window on the left, so `right` reaches the
-    /// original); a direction with no neighbour is a no-op.
+    /// original); a direction with no neighbor is a no-op.
     #[tokio::test]
     async fn focus_direction_reaches_the_neighbour_and_ignores_empty_directions() {
         let (rt, mut d, mut r, v) = setup();
@@ -11632,9 +11649,9 @@ pub(crate) mod tests {
         .await;
     }
 
-    /// The same commands under several carets: every caret's edit lands, one
-    /// undo takes them all back, and carets that share a line or a word are one
-    /// application.
+    /// The same commands under several carets: every caret's edit is applied,
+    /// one undo takes them all back, and the command applies once for carets
+    /// that share a line or a word.
     #[tokio::test]
     async fn vim_line_and_character_edits_hold_for_every_caret() {
         type Row<'a> = (&'a str, &'a str, &'a [usize], &'a str, &'a [usize]);
@@ -11895,7 +11912,7 @@ pub(crate) mod tests {
         view.primary().head_offset(buffer).unwrap()
     }
 
-    /// The package stays a package: base is untouched, no `normal` state,
+    /// The emacs package leaves base untouched and defines no `normal` state,
     /// and its prefixes wait forever.
     #[tokio::test]
     async fn emacs_leaves_base_neutral_and_prefixes_wait() {
@@ -12124,7 +12141,7 @@ pub(crate) mod tests {
 
     /// The argument counts from point, as emacs's does: `M-2 C-k` leaves what
     /// precedes point, `M-0 C-k` kills back to the line start and prepends,
-    /// and the prefix keys between two kills do not part them.
+    /// and the prefix keys between two kills do not separate them.
     #[tokio::test]
     async fn emacs_kill_line_argument_is_point_relative() {
         let text = "one\ntwo\nthree\n";
@@ -12153,8 +12170,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Carets whose kills overlap take their union once, as one slot the
-    /// merged caret yanks back.
+    /// Carets whose kills overlap have the union of their kills taken once, as
+    /// a single slot that the merged caret yanks back.
     #[tokio::test]
     async fn emacs_overlapping_kills_take_the_text_once() {
         for (keys, text, left) in [
@@ -12201,7 +12218,7 @@ pub(crate) mod tests {
     }
 
     /// The case commands take accented letters as part of the word and map
-    /// case by Unicode, point ending past the word whatever its new length.
+    /// case by Unicode; point ends past the word whatever its new length.
     #[tokio::test]
     async fn emacs_case_commands_map_unicode_words() {
         for (chord, text, word) in [
@@ -12326,8 +12343,9 @@ pub(crate) mod tests {
     }
 
     // The three search toggles are commands each package binds inside the
-    // search state (docs/search.org §6): cua's find bar and vim's prompt take
-    // the Alt chords VS Code's find widget shows, emacs isearch its own.
+    // search state (docs/search.org §6): cua's find bar and vim's prompt use
+    // the Alt chords that VS Code's find widget shows, and emacs isearch uses
+    // its own.
 
     #[tokio::test]
     async fn cua_find_toggles_regex_on_alt_r() {
@@ -12418,8 +12436,8 @@ pub(crate) mod tests {
     }
 
     /// `%` from a closer jumps back to its opener; `ci(` with the caret on
-    /// the closer changes that pair; on the inner closer of nested pairs the
-    /// inner pair is the one.
+    /// the closer changes that pair; on the inner closer of nested pairs it
+    /// changes the inner pair.
     #[tokio::test]
     async fn vim_percent_and_pairs_from_a_closer() {
         let (rt, mut d, mut r, v) = setup();
@@ -12467,7 +12485,7 @@ pub(crate) mod tests {
     }
 
     /// With a trailing newline, `L`, `99G` and `dL` stop on the last line
-    /// that holds text — never the rope's empty line after the newline.
+    /// that holds text, never on the rope's empty line after the newline.
     #[tokio::test]
     async fn vim_screen_and_goto_motions_stop_on_the_last_text_line() {
         let (rt, mut d, mut r, v) = setup();
@@ -13131,7 +13149,7 @@ pub(crate) mod tests {
     }
 
     /// `D` deletes from the caret to the end of the line, filling the
-    /// register like `d$`, and never eats the newline.
+    /// register like `d$`, and never consumes the newline.
     #[tokio::test]
     async fn vim_capital_d_deletes_to_the_end_of_the_line() {
         let (rt, mut d, mut r, v) = setup();
@@ -13315,9 +13333,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// Two cursors: `o` opens a line under each and the typed text lands on
-    /// each fresh line; `p` rests every caret on its own pasted text, after
-    /// the shift earlier cursors' inserts caused.
+    /// Two cursors: `o` opens a line under each and the typed text goes into
+    /// each new line; `p` leaves every caret on its own pasted text, allowing
+    /// for the shift that earlier cursors' inserts caused.
     #[tokio::test]
     async fn vim_o_and_p_place_every_cursor_after_earlier_inserts() {
         let (rt, mut d, mut r, v) = setup();
@@ -13519,8 +13537,8 @@ pub(crate) mod tests {
     }
 
     /// vim's normal mode never types: the keys the base map edits with move
-    /// instead — `<bs>` and space wrap across lines (vim's `whichwrap`),
-    /// `<cr>` is `+`, `<del>` is `x`, `<tab>` is `C-i` — while insert mode
+    /// instead (`<bs>` and space wrap across lines, as with vim's `whichwrap`;
+    /// `<cr>` is `+`, `<del>` is `x`, `<tab>` is `C-i`), while insert mode
     /// keeps them as editing keys.
     #[tokio::test]
     async fn vim_normal_mode_editing_keys_move_instead_of_editing() {
@@ -13619,8 +13637,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// A UI mode's own `<cr>` (a results window) still wins over vim's
-    /// normal-mode `<cr>`.
+    /// A UI mode's own `<cr>` (a results window) still takes precedence over
+    /// vim's normal-mode `<cr>`.
     #[tokio::test]
     async fn vim_normal_enter_yields_to_a_ui_mode_binding() {
         let (rt, mut d, mut r, v) = setup();
@@ -13770,8 +13788,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn fs_and_io_shims_refuse_a_context_that_cannot_park() {
         // Staging before a yield that never reaches the dispatcher would leak
-        // the path's in-flight marker for the process lifetime; the shims
-        // refuse first. Top-level config code is the common such context.
+        // the path's in-flight marker for the process lifetime, so the shims
+        // refuse before they stage anything. Top-level config code is the
+        // usual such context.
         let (rt, _d, _r, _v) = setup();
         rt.exec(
             r#"
@@ -13802,8 +13821,8 @@ pub(crate) mod tests {
     }
 
     // A buffer switch re-enters the view's state, and vim echoes `-- INSERT
-    // --` after the command's own status; the command's line is found among
-    // the segment's effects rather than taken as the last.
+    // --` after the command's own status, so the command's line is looked up
+    // among the segment's effects and not taken to be the last one.
     // One drain serves both readbacks: the helpers share the effects queue,
     // so a status read followed by a layout read would find the layout gone.
     type LayoutRecord = (u64, ViewId, Vec<ui::LayoutWindow>);
@@ -13998,7 +14017,7 @@ pub(crate) mod tests {
         rt.exec("assert(iota.workspace.of(iota.buffers()[1]) == WS)")
             .unwrap();
         // A second file outside every root joins the acting workspace as a
-        // loose file — the window's buffer is in WS, so WS it is.
+        // loose file, because the window's buffer is in WS.
         edit(&mut r, &rt, &mut d, v, &format!("{root}/loose.txt"), "l\n").await;
         rt.exec(
             r#"
@@ -14074,14 +14093,14 @@ pub(crate) mod tests {
             "#,
         )
         .unwrap();
-        // The window fell back to a scratch, which lives in the default
+        // The window fell back to a scratch, which belongs to the default
         // workspace now that its own is closed.
         let (_c, focused, windows) = layout.unwrap();
         assert_eq!(windows.len(), 1);
         assert_eq!(buffer_path(&rt, focused), None);
         rt.exec("assert(iota.workspace.of(iota.buffers()[#iota.buffers()]) == iota.workspace.current())")
             .unwrap();
-        // The default workspace refuses.
+        // Closing the default workspace is refused.
         cmd(&mut r, &rt, &mut d, focused, "workspace-close!", &[]);
         assert_eq!(
             last_message(&rt).as_deref(),
@@ -14135,9 +14154,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn workspace_close_when_it_holds_every_buffer() {
-        // The startup scratch was loaded in place, so the closing workspace
-        // owns the only buffer; the kill's fallback scratch lands there too
-        // and must not block the close.
+        // The startup scratch was loaded in place, so the only buffer belongs
+        // to the closing workspace; the kill's fallback scratch is created
+        // there too and must not block the close.
         let (rt, mut d, mut r, v) = setup();
         let (_dir, root) = tmp_root();
         fs_err::create_dir_all(format!("{root}/proj/.git")).unwrap();
@@ -14168,8 +14187,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn workspace_close_ignores_a_results_buffer() {
-        // A results surface is a modified scratch by construction; it must
-        // not block closing the workspace it was opened in.
+        // A results surface is always a modified scratch; it must not block
+        // closing the workspace it was opened in.
         let (rt, mut d, mut r, v) = setup();
         runtime_define(
             &rt,
@@ -14353,8 +14372,9 @@ pub(crate) mod tests {
                 "b|rs2_named|From the command|false|true|state:rs2",
                 "c|<function>|Base c|false|true|base",
                 "m|<function>|Mode m|false|true|mode:rs2_mode (service)",
-                // The state only continues `p`; base completes it — `more`
-                // merges across maps, the run comes from the first that has one.
+                // The state only continues `p`, and base completes it: `more`
+                // merges across maps, and the run comes from the first that has
+                // one.
                 "p|<function>|Base p|true|true|base",
             ]
         );
@@ -14478,7 +14498,7 @@ pub(crate) mod tests {
                 .unwrap()
         );
 
-        // The next key completes the sequence; the hint goes with the entry.
+        // The next key completes the sequence; the hint closes with the entry.
         key(&mut r, &rt, &mut d, v, "u");
         assert!(!has_pending(rt.lua(), v));
         assert!(!which_key_active(&rt, v));
@@ -14543,7 +14563,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_painted_pure_prefix_waits_for_its_key() {
         // vim's `C-w` has no binding of its own: once the hint is up the
-        // timeout that would only have dropped the prefix is cancelled.
+        // timeout that would only have dropped the prefix is canceled.
         let (rt, mut d, mut r, v) = setup();
         runtime_define(&rt, r#"iota.settings.set("which_key.delay", 100)"#);
         set_state(&rt, v, "normal");
@@ -14702,9 +14722,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_timeout_on_a_closed_view_drops_the_entry() {
-        // Belt to forget_view's braces: even if a pending entry outlived its
-        // view, the timeout must consume it rather than leave a past-due
-        // deadline the loop would spin on.
+        // A second safeguard besides forget_view: even if a pending entry
+        // outlived its view, the timeout must consume it and not leave a
+        // past-due deadline the loop would spin on.
         let (rt, mut d, mut r, v) = setup();
         set_state(&rt, v, "normal");
         key(&mut r, &rt, &mut d, v, "g");
@@ -14903,7 +14923,7 @@ pub(crate) mod tests {
             "normal",
             "the state never changed"
         );
-        // `ctx.args` still carries the raw strings for a body that reads it.
+        // `ctx.args` still holds the raw strings for a body that reads it.
         assert_eq!(
             rt.eval::<(String, String)>("return CALLS[1].args1, CALLS[1].args2")
                 .unwrap(),
@@ -15135,7 +15155,7 @@ pub(crate) mod tests {
             "command names must not appear in a buffer prompt: {rows:?}"
         );
         // A second <tab> selects the first row; <cr> then accepts it into the
-        // line (the CP-6 convention the state re-makes) and the entry stays
+        // line (the state reimplements the CP-6 convention) and the entry stays
         // open; the next <cr> submits the completed name.
         r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<tab>", None)
             .unwrap();
@@ -15347,7 +15367,8 @@ pub(crate) mod tests {
             rows.iter().all(|row| !row.contains("forward-char")),
             "no command names in a buffer prompt: {rows:?}"
         );
-        // <esc> closes the popup, a second one the read; nothing ran.
+        // <esc> closes the popup and a second one cancels the read; nothing
+        // ran.
         r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
             .unwrap();
         r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<esc>", None)
@@ -15398,8 +15419,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// The §7 declarations render signatures, and no description carries
-    /// usage text any more (§11) — under vim and under emacs.
+    /// The §7 declarations render signatures, and no description contains
+    /// usage text (§11), under vim and under emacs.
     #[tokio::test]
     async fn migrated_commands_declare_parameters_and_descriptions_drop_usage_text() {
         for emacs in [false, true] {
@@ -15563,7 +15584,7 @@ pub(crate) mod tests {
     }
 
     /// `workspace-close` completes workspace names; `set-language` reads
-    /// a name and an empty answer detaches (the bare form of old).
+    /// a name and an empty answer detaches.
     #[tokio::test]
     async fn workspace_close_completes_names_and_set_language_reads_one() {
         let (rt, mut d, mut r, v) = setup();
@@ -16227,7 +16248,7 @@ pub(crate) mod tests {
         assert!(!row.contains("table: 0x"), "{row}");
     }
 
-    // ── Prompts own the keyboard ─────────────────────────────────────
+    // ── Keys while a prompt is open ──────────────────────────────────
 
     #[tokio::test]
     async fn a_prompt_reopened_from_itself_still_returns_to_the_resting_state() {

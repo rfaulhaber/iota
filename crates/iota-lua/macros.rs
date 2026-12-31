@@ -1,7 +1,8 @@
 //! Keyboard macros (docs/keybinding_packages.org §7, Slice KS-9): the router
 //! records the keys a view is fed while armed, and an injection queue replays
 //! tokens as ordinary input when the server drains it after the segment. The
-//! neutral mechanism first, then vim's `q`/`@` and emacs's `F3`/`F4` over it.
+//! tests cover the neutral mechanism first, then vim's `q`/`@` and emacs's
+//! `F3`/`F4` built on it.
 
 use iota_core::view::ViewId;
 
@@ -115,7 +116,8 @@ async fn a_key_whose_command_raises_is_still_recorded() {
         .unwrap();
     rt.exec("iota.keymap.record(TEST_VIEW, true)").unwrap();
     key(&mut r, &rt, &mut d, v, "x");
-    // A raise is the key's outcome, not a reason to forget the key was typed.
+    // A key whose command raises was still typed, so it stays in the
+    // recording.
     assert!(
         r.feed_key(rt.lua(), &mut d, TEST_CLIENT, v, "<f6>", None)
             .is_err()
@@ -275,8 +277,8 @@ async fn the_cancel_sweep_drops_queued_injection() {
 
 #[tokio::test]
 async fn a_capture_predicate_decides_per_keystroke() {
-    // The engine addition vim's `q` needs: `capture` may be a predicate, so
-    // one binding can take a register name when idle and act at once when
+    // vim's `q` needs `capture` to be allowed as a predicate, so that one
+    // binding can take a register name when idle and act at once when
     // recording. The explain trace evaluates it the same way.
     let (rt, mut d, mut r, v) = setup_cua();
     rt.exec(
@@ -417,7 +419,7 @@ async fn vim_replaying_an_empty_register_says_so() {
 async fn vim_recursive_macro_terminates() {
     let (rt, mut d, mut r, v) = setup();
     set_state(&rt, v, "normal");
-    // While recording into `a`, `@a` replays the (empty) old `a`; afterwards
+    // While recording into `a`, `@a` replays the (empty) old `a`; afterward
     // `a` holds `@ a` and calls itself until the budget runs out.
     keys(&mut r, &rt, &mut d, v, &["q", "a", "@", "a", "q"]);
     drain(&mut r, &rt, &mut d);
@@ -472,9 +474,9 @@ async fn emacs_replay_with_no_macro_says_so() {
 
 #[tokio::test]
 async fn emacs_the_closing_chord_is_not_part_of_the_macro() {
-    // Live finding: `C-x )` stopped the recording, but its `C-x` had been fed
-    // while armed and stayed in the macro; the replay then left `C-x`
-    // pending and the next key (`C-u`) vanished into that prefix, so the
+    // A bug found in live use: `C-x )` stopped the recording, but its `C-x`
+    // had been fed while armed and stayed in the macro. The replay then left
+    // `C-x` pending, so that prefix consumed the next key (`C-u`) and the
     // digit after it self-inserted.
     let (rt, mut d, mut r, v) = setup_emacs();
     keys(&mut r, &rt, &mut d, v, &["C-x", "(", "y", "C-x", ")"]);

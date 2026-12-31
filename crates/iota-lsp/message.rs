@@ -1,7 +1,7 @@
 //! The JSON-RPC 2.0 message model for the language-server wire (L-1).
 //!
-//! Params and results stay [`serde_json::Value`] at this layer — typed
-//! interpretation belongs to the feature shims that know which method
+//! Params and results stay [`serde_json::Value`] at this layer. Typed
+//! interpretation belongs to the feature shims, which know which method
 //! they asked for. Parsing is deliberately lenient about a *response's*
 //! internals: a response we can classify but not fully read still
 //! resolves its pending request (as an error), because the alternative
@@ -12,7 +12,7 @@ use thiserror::Error;
 
 /// A request id. iota mints integers ([`crate::ServerInstance`] owns the
 /// counter); servers may use strings for their own requests, so both
-/// shapes survive a round trip.
+/// kinds survive a round trip.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RequestId {
     Number(i64),
@@ -156,8 +156,9 @@ impl Message {
 }
 
 /// Read a response body leniently: a malformed `error` member gets
-/// default code/message; neither `result` nor `error` synthesizes an
-/// error. Either way the pending request resolves instead of hanging.
+/// default code/message, and a body with neither `result` nor `error`
+/// becomes a synthesized error. Either way the pending request resolves
+/// instead of hanging.
 fn response_result(mut obj: Map<String, Value>) -> Result<Value, ResponseError> {
     if let Some(error) = obj.remove("error") {
         let code = error

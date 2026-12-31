@@ -110,7 +110,7 @@ async fn a_count_past_the_history_undoes_what_there_is() {
 }
 
 /// The emacs argument gathers its own digits, so it has its own limit, and the
-/// package's loops their own ends.
+/// package's loops have their own ends.
 #[tokio::test]
 async fn an_emacs_argument_past_the_text_stops_at_its_edge() {
     let text = "one two three\n\nfour (five) six\n".repeat(4);
@@ -152,8 +152,8 @@ async fn an_emacs_argument_does_not_insert_text_without_end() {
     }
 }
 
-/// A register holding no keys queues nothing, which the injection queue's cap
-/// would never end.
+/// A register holding no keys queues nothing, so the injection queue's cap
+/// would never stop a counted replay of it.
 #[tokio::test]
 async fn a_counted_replay_of_a_blank_register_ends() {
     let (rt, mut d, mut r, v) = vim_on("abc", 0);
@@ -209,8 +209,8 @@ async fn move_says_whether_the_caret_moved() {
     assert!(!moved("up"));
 }
 
-/// The scans as a walk in Lua, one cluster and two calls at a time: what the
-/// bulk calls have to agree with.
+/// The scans written as a walk in Lua, one cluster and two calls at a time.
+/// The bulk calls have to agree with this.
 const STEPWISE: &str = r#"
 STEP = {}
 function STEP.snap(buf, start, limit)
@@ -349,7 +349,7 @@ function COMPARE_BLOCK(a_line, a_col, b_line, b_col)
 end
 "#;
 
-/// Xorshift, so a failure names its seed and comes back.
+/// Xorshift, so a failure reports its seed and can be reproduced.
 struct Random(u64);
 
 impl Random {
@@ -360,8 +360,8 @@ impl Random {
         (self.0 % bound as u64) as usize
     }
 
-    /// Delimiters among what makes byte, scalar and cluster steps differ: a
-    /// combining mark, a prepended mark that takes the next character into
+    /// Delimiters mixed with what makes byte, scalar and cluster steps differ:
+    /// a combining mark, a prepended mark that takes the next character into
     /// its cluster, wide and joined characters, tabs, every line ending.
     fn text(&mut self, pieces: usize) -> String {
         const PIECES: [&str; 30] = [

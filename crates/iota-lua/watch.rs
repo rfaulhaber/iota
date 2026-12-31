@@ -5,14 +5,15 @@
 //! doorbell, and [`drain`] on the main thread judges each report against the
 //! buffer and fires the `file-changed` hook. What to do about a change is
 //! Lua policy (`runtime/core/recovery.lua`, WS-17); this module only decides
-//! *whether* the file moved.
+//! *whether* the file changed.
 //!
 //! Parent directories are watched, not the files: an atomic-rename writer
 //! replaces the inode, and a watch on the file follows the old one. Events
 //! are hints. The owner thread coalesces them for the debounce, stats the
-//! files, and reports each file's [`FileIdentity`]; the compare against the
-//! buffer's recorded identity is the decision, which is also what keeps the
-//! editor's own saves from announcing themselves (`judge`).
+//! files, and reports each file's [`FileIdentity`]. Comparing that with the
+//! identity the buffer recorded decides whether to announce a change, and the
+//! same comparison keeps the editor's own saves from being announced
+//! (`judge`).
 //!
 //! Watches are taken, and events routed, under the filesystem's own spelling
 //! of each directory (`keys_for`). inotify hands back one watch descriptor
@@ -67,7 +68,7 @@ pub const WATCH_RETRY: Duration = Duration::from_secs(1);
 /// deferred for good.
 const MAX_REARMS: u32 = 20;
 
-/// The doorbell rung when the owner thread has results (the `lsp` shape).
+/// The doorbell rung when the owner thread has results (as in `lsp`).
 type Waker = Arc<dyn Fn() + Send + Sync>;
 
 /// Main thread to owner thread. A file is named by its resolved path, the
@@ -79,9 +80,9 @@ enum Command {
     Unwatch(Utf8PathBuf),
     /// Look at this file again after the debounce.
     Recheck(Utf8PathBuf),
-    /// Look at this file now and report it as a baseline: a buffer that
-    /// believes nothing about its file started watching it, and whatever is
-    /// there at that moment is not news.
+    /// Look at this file now and report it as a baseline: a buffer with no
+    /// recorded identity for its file started watching it, so whatever is
+    /// there at that moment is not announced.
     Baseline(Utf8PathBuf),
 }
 
@@ -102,10 +103,11 @@ struct Tracked {
     /// `raw` made absolute and lexically normalized: the spelling the owner
     /// thread knows the file by and reports it under.
     resolved: Utf8PathBuf,
-    /// The disk state already announced through the hook, so one fires
-    /// once: the identity the buffer believed then, and the one observed
-    /// (`None` for a removal). The belief is part of it because a save or a
-    /// reload that moves the buffer on makes the same disk state news again.
+    /// The disk state already announced through the hook, so that the hook
+    /// fires once for it: the identity the buffer believed then, and the one
+    /// observed (`None` for a removal). The believed identity is part of it
+    /// because after a save or a reload changes that identity, the same disk
+    /// state has to be announced again.
     notified: Option<(Option<FileIdentity>, Option<FileIdentity>)>,
 }
 
@@ -131,7 +133,7 @@ pub fn install(lua: &Lua) {
     install_with_debounce(lua, WATCH_DEBOUNCE);
 }
 
-/// [`install`] with an explicit debounce — tests use a short one.
+/// [`install`] with an explicit debounce; tests use a short one.
 pub fn install_with_debounce(lua: &Lua, debounce: Duration) {
     install_with_timings(lua, debounce, WATCH_RETRY);
 }
@@ -211,7 +213,7 @@ fn split(path: &Utf8Path) -> Option<(&Utf8Path, &str)> {
 
 /// Reconcile the watched set with the open buffers' paths: watch new and
 /// re-pointed files, release closed and pathless ones. Called after every
-/// Lua segment (the `lsp::note_edits` slot); a buffer whose path is already
+/// Lua segment (alongside `lsp::note_edits`); a buffer whose path is already
 /// tracked costs one string compare.
 ///
 /// The watch is taken a segment after the load recorded the file's identity,
@@ -219,8 +221,9 @@ fn split(path: &Utf8Path) -> Option<(&Utf8Path, &str)> {
 /// identity therefore gets one look at its file once the watch is in place.
 /// One that recorded none (rebound to a path, never read from it) gets a
 /// baseline instead: any file there would read as a change the moment it
-/// was looked at, and a look can come without a change — FSEvents delivers
-/// events from just before a watch began, and a rescan looks at everything.
+/// was looked at, and a look can come without a change, since FSEvents
+/// delivers events from just before a watch began and a rescan looks at
+/// everything.
 pub fn note_paths(lua: &Lua) {
     let Some(mut state) = lua.app_data_mut::<WatchState>() else {
         return;
@@ -326,8 +329,8 @@ fn judge_reports(lua: &Lua) -> Vec<Drift> {
 
     // A baseline answers a watch taken before any report about the file
     // could follow it, so it is applied first: the disk state it saw counts
-    // as announced. A buffer that has read or written the file since has a
-    // belief of its own and ignores it.
+    // as announced. A buffer that has read or written the file since has an
+    // identity of its own and ignores it.
     for report in baselines {
         let Some(identity) = report.identity else {
             continue;
@@ -421,7 +424,7 @@ enum Verdict {
     /// The file differs from the buffer's belief, and that state has already
     /// been announced.
     Announced,
-    /// The file moved on from the buffer's belief in a way not yet announced.
+    /// The file differs from the buffer's belief in a way not yet announced.
     Drifted(DiskState),
 }
 
@@ -429,15 +432,16 @@ enum Verdict {
 ///
 /// A save renames a temp file over the target, so the watcher sees the
 /// buffer's own write. While the write runs, or after it landed but before
-/// `commit_save` recorded its identity, the buffer's belief is stale by
-/// construction; comparing against the landed identity too covers the second
-/// window, since `finish_write` clears the in-flight marker before the
-/// resumed segment records it.
+/// `commit_save` recorded its identity, the buffer's belief is stale.
+/// Comparing against the landed identity too covers the second window, since
+/// `finish_write` clears the in-flight marker before the resumed segment
+/// records it.
 ///
-/// An announcement stands only while the belief it was made against does.
-/// The belief can move without the watcher ever seeing the file match it —
-/// a save judged in that landed window, then committed — and the disk state
-/// it drifts to next is news even when it is the one announced before.
+/// An announcement counts only while the buffer's belief is the one it was
+/// made against. The belief can change without the watcher ever seeing the
+/// file match it (a save judged in that landed window, then committed). The
+/// disk state the file drifts to after that is announced even when it was
+/// announced before.
 fn judge(evidence: &Evidence) -> Verdict {
     match evidence.write {
         Some(PendingWrite::Landed(landed)) if evidence.observed == Some(landed) => {
@@ -459,8 +463,9 @@ fn judge(evidence: &Evidence) -> Verdict {
     })
 }
 
-/// Run the `file-changed` hook (the `lsp::fire_diagnostics_hook` shape). Hook
-/// policy being absent (headless embeddings) is fine.
+/// Run the `file-changed` hook, as `lsp::fire_diagnostics_hook` does for
+/// diagnostics. It is fine for the hook policy to be absent (headless
+/// embeddings).
 fn fire_file_changed(lua: &Lua, change: &Drift) {
     let run = lua
         .globals()
@@ -510,7 +515,7 @@ struct Route {
     /// two files: the same file through two spellings of its directory.
     names: HashMap<String, HashSet<Utf8PathBuf>>,
     /// Whether the kernel watch is in place. A refused one leaves the route
-    /// standing, its files waiting in the retry set.
+    /// in the table, with its files waiting in the retry set.
     watching: bool,
     /// Whether a refusal was logged already, so a retry does not repeat it.
     refused: bool,
@@ -543,8 +548,9 @@ impl Table {
         made
     }
 
-    /// Stop routing events at `key` to `file`. The route, taken out, when
-    /// that emptied it: its watch is to be dropped.
+    /// Stop routing events at `key` to `file`. Returns the route, removed
+    /// from the table, when that emptied it, so that its watch can be
+    /// dropped.
     fn unroute(&mut self, (dir, name): &Key, file: &Utf8Path) -> Option<Route> {
         let route = self.routes.get_mut(dir)?;
         if let Some(files) = route.names.get_mut(name) {
@@ -609,7 +615,7 @@ fn keys_for(file: &Utf8Path) -> Vec<Key> {
 /// backends report its events under. On Windows that carries the `\\?\`
 /// prefix, which is harmless: the same spelling is watched and routed. A
 /// directory that exists but will not canonicalize (some network
-/// filesystems) is taken as given; no directory is `None`.
+/// filesystems) is taken as given. Returns `None` when there is no directory.
 fn resolve_dir(dir: &Utf8Path) -> Option<Utf8PathBuf> {
     fs_err::canonicalize(dir)
         .ok()
@@ -836,8 +842,8 @@ impl Owner {
         let event = match event {
             Ok(event) => event,
             Err(err) => {
-                // An error in the stream may have swallowed events; looking
-                // at everything is cheap and losing a change is not.
+                // An error in the stream may have lost events; looking at
+                // everything is cheap and losing a change is not.
                 log::debug!("file watcher error: {err}");
                 self.queue_all();
                 return;
@@ -917,7 +923,7 @@ impl Owner {
 
     /// Re-key and stat every queued file. The re-key comes first, so the
     /// table follows what the events were about — a retargeted symlink, a
-    /// directory made again, a file that appeared — before the stat. That
+    /// directory made again, a file that appeared — before the stat. The stat
     /// follows symlinks, as the load path does, so the identities compare
     /// equal to the ones buffers record.
     fn settle(&mut self) -> Vec<Observed> {
@@ -993,7 +999,7 @@ mod tests {
 
     /// The owner thread never reaches Lua: its body takes the command
     /// channel, the result channel and the doorbell, and nothing else
-    /// (docs/workspaces_sessions.org §10) — every `&Lua`-taking entry point
+    /// (docs/workspaces_sessions.org §10). Every `&Lua`-taking entry point
     /// of this module runs on the main thread. `Lua` is `Send` under mlua's
     /// `send` feature, so the compiler would let a parameter through; this
     /// coercion would not.
@@ -1259,8 +1265,8 @@ mod tests {
 
     /// A full runtime whose watcher debounces for 20 ms and retries files
     /// with no watch every 50 ms. The default policy is removed so it does
-    /// not reload the buffers under test: these tests judge the hook, not
-    /// the answer to it. `seen` collects `kind path`.
+    /// not reload the buffers under test: these tests check the hook, not
+    /// what the policy does in response. `seen` collects `kind path`.
     fn fixture() -> Fixture {
         let (rt, d, r, v) = setup();
         install_with_timings(
@@ -1394,8 +1400,8 @@ mod tests {
         }
 
         /// Keep draining for a while, for the assertions that something does
-        /// not happen: the watcher reports within a debounce or two, so a
-        /// window of several is what "nothing fired" can mean.
+        /// not happen: the watcher reports within a debounce or two, so
+        /// "nothing fired" here means within a window of several debounces.
         async fn grace(&self) {
             let until = Instant::now() + Duration::from_millis(150);
             while Instant::now() < until {
@@ -1846,8 +1852,8 @@ mod tests {
     }
 
     /// A save-as moves the watch to the new file as it commits: neither its own
-    /// write nor the file it left announces anything, and the new file is
-    /// watched from then on.
+    /// write nor the file it left is announced, and the new file is watched
+    /// from then on.
     #[tokio::test]
     async fn a_save_as_never_fires_and_moves_the_watch() {
         let mut f = fixture();
@@ -1885,10 +1891,10 @@ mod tests {
         assert_eq!(f.seen(), vec![format!("modified {a}")]);
     }
 
-    /// An announcement counts only against the belief it was made against:
-    /// a save judged before its commit never brings the buffer back in sync
-    /// through the watcher, yet the commit moves the belief, so the same
-    /// removal happening again is news.
+    /// An announcement counts only while the buffer's belief is the one it
+    /// was made against: a save judged before its commit never brings the
+    /// buffer back in sync through the watcher, yet the commit changes the
+    /// belief, so the same removal happening again is announced.
     #[tokio::test]
     async fn a_removal_after_a_save_is_announced_again() {
         let mut f = fixture();

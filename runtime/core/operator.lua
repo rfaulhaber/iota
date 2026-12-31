@@ -8,9 +8,9 @@
 -- build verbs over selections instead.
 
 -- Each registry keeps a `desc` beside its values, never inside them (the K-3
--- rule commands and bindings follow), in `__meta[name] = { desc }`, read by
--- `describe(name)` → `{ desc }` or nil. `opts.desc` on `define` sets it; the
--- help pages and the manual's tables are its consumers.
+-- rule that commands and bindings follow), in `__meta[name] = { desc }`.
+-- `describe(name)` reads it, returning `{ desc }` or nil. `opts.desc` on
+-- `define` sets it, and the help pages and the manual's tables read it.
 local function describe_in(meta, name)
   local m = meta[name]
   return m and { desc = m.desc } or nil
@@ -53,28 +53,30 @@ iota.op.__pending = iota.op.__pending or {}   -- view id -> { operator, collect,
 
 -- A motion is referenced by registered name *or* supplied directly as a closure.
 -- Parameterized motions (vim's find-char, which captures its target char) have no
--- static name, so the motion-consuming seams below resolve either form. Neutral:
--- any package with argument-bearing motions rides this without a special case.
+-- static name, so the functions below that take a motion resolve either form.
+-- This is paradigm-neutral: any package with argument-bearing motions can use
+-- it without a special case.
 --
 -- A motion may return a third value, `"linewise"` (vim's `gg`/`G`/`H`/`M`/`L`/
 -- `j`/`k`): `region_motion` below expands it to whole lines; `move`/`extend`
 -- simply ignore the extra return, since a plain movement or a selection head
--- has no use for line-shaped bounds.
+-- has no use for whole-line bounds.
 local function motion_fn(motion)
   return type(motion) == "function" and motion or iota.motion.__defs[motion]
 end
 
--- Whole lines `[from_line, to_line]` as a linewise region: the region spans
--- the start of `from_line` to the start of the line after `to_line`, or, when
--- `to_line` is the buffer's last line, eats the newline *before* `from_line`
--- instead (there being no following one to eat) so the line count still
--- drops by the right amount. `to_line` may run past the end: the region stops
--- at the last line, and the empty line after a final newline is not one — so
--- an over-long count takes the text and leaves that newline.
+-- Whole lines `[from_line, to_line]` as a linewise region. The region spans
+-- from the start of `from_line` to the start of the line after `to_line`. When
+-- `to_line` is the buffer's last line there is no following newline, so the
+-- region takes the newline *before* `from_line` and the line count still drops
+-- by the right amount. `to_line` may run past the end: the region stops at the
+-- last line, and the empty line after a final newline does not count as one,
+-- so an over-long count takes the text and leaves that newline.
 --
--- The region names its lines (`from_line`, `to_line`) beside its bytes,
--- because the bytes alone cannot: `from` on a newline is either the eaten one
--- or an empty first line of the region's own.
+-- The region records its lines (`from_line`, `to_line`) beside its bytes,
+-- because the bytes alone are ambiguous: a `from` on a newline is either the
+-- newline taken before the first line or an empty first line of the region's
+-- own.
 function iota.op.region_lines(buf, from_line, to_line)
   local last = buf:len_lines() - 1
   if from_line < last and buf:line_content_len(last) == 0 then last = last - 1 end
@@ -92,8 +94,8 @@ function iota.op.region_lines(buf, from_line, to_line)
 end
 
 -- The lines a region touches, first and last, or nil for a region that holds
--- nothing. A linewise region answers with the lines it names; one built by
--- hand from bytes alone reads a `from` that is not a line start as the eaten
+-- nothing. A linewise region returns the lines it records. For one built by
+-- hand from bytes alone, a `from` that is not a line start is taken to be the
 -- newline before its first line.
 function iota.op.lines_of(buf, region)
   if region.from_line then return region.from_line, region.to_line end
@@ -106,9 +108,9 @@ function iota.op.lines_of(buf, region)
   return from_line, math.max(from_line, to_line)
 end
 
--- Where a caret collapsed onto `region` rests: its start — for a linewise
--- region the start of its first line, which `from` is not when it eats the
--- newline before it.
+-- Where a caret collapsed onto `region` rests: its start. For a linewise
+-- region that is the start of its first line, which differs from `from` when
+-- the region takes in the newline before it.
 local function region_rest(buf, region)
   local from_line = region.linewise and iota.op.lines_of(buf, region)
   return from_line and buf:line_to_byte(from_line) or region.from
@@ -139,15 +141,16 @@ end
 -- cursor. Gathers every cursor's region against the *pre-edit* snapshot, runs
 -- `op.apply` per cursor, applies the whole batch in one undo node, and (if set)
 -- runs `op.collect(ctx, regions, region_fn)` once on the pre-edit regions (so
--- yank/cut can grab text before a delete applies). `region_fn` rides along for
--- an operator that defers its edit past this call — surround's add gathers its
--- region here, asks for the pair, and only then edits, re-gathering through
--- the same builder so a later replay finds the region at the cursor of the
--- moment. Used by operator-pending completion and by selection (visual) verbs
--- alike — verb→object and object→verb share it.
+-- yank/cut can grab text before a delete applies). `region_fn` is passed to
+-- `collect` for an operator that defers its edit past this call: surround's
+-- add gathers its region here, asks for the pair, and only then edits. It
+-- re-gathers through the same builder, so a later replay finds the region at
+-- wherever the cursor is then. Used by operator-pending completion and by
+-- selection (visual) verbs alike, so verb-object and object-verb order both go
+-- through it.
 --
 -- `after` is the resting state to switch to (a package concern); it is honored
--- only when set, so the neutral core imposes no paradigm's resting state — a
+-- only when set, so the neutral core imposes no paradigm's resting state. A
 -- modeless package omits it and the state is left unchanged.
 --
 -- Carets rest at each region's start (for whole lines, the start of the first
@@ -156,7 +159,7 @@ end
 -- returns post-edit positions per cursor (vim's `>>` rests on the first
 -- non-blank).
 --
--- Cursors whose regions coincide — two in one word, or inside one pair — are
+-- Cursors whose regions coincide (two in one word, or inside one pair) are
 -- one application of the operator, not two: an `apply` that inserts would
 -- otherwise insert once per cursor at the same place. Deletes that overlap
 -- without coinciding remove everything any of them covers.
@@ -192,7 +195,7 @@ function iota.op.pending(ctx)
 end
 
 -- Complete the pending operator (set by `enter`) with `region_fn(buf, cur,
--- count)`. Composes operator count × motion count, and carries the operator's
+-- count)`. Composes operator count × motion count, and copies the operator's
 -- register selection into the completing keystroke's ctx (`"adw`: the register
 -- arrived with `d`, the region arrives with `w`), then defers to `run`.
 function iota.op.complete(ctx, region_fn)
@@ -214,9 +217,10 @@ end
 
 -- Apply operator `op_name` to each cursor's *selection* (object→verb, as in vim
 -- visual or kakoune). Selections are half-open `[min(anchor,head), max)`: the
--- head is a boundary, as everywhere else. A package that wants vim's
--- inclusive-of-the-head feel grows the head a char when it enters its selection
--- state (see the vim `v` binding), so the inclusivity policy stays in the package.
+-- head is a boundary, as everywhere else. A package that wants vim's behavior,
+-- where the selection includes the character at the head, grows the head a
+-- char when it enters its selection state (see the vim `v` binding), so the
+-- inclusivity policy stays in the package.
 function iota.op.apply_selection(ctx, op_name)
   local op = iota.operator.__defs[op_name]
   iota.op.run(ctx, op, function(_buf, cur)
@@ -231,7 +235,7 @@ function iota.op.region_motion(buf, cur, motion, count)
   local to, inclusive, linewise = motion_fn(motion)(buf, cur.head, count)
   -- The sentinel is the literal string, not mere truthiness: some motions
   -- (vim's find-char) already return a third value of their own (`found`,
-  -- a boolean) with no relation to line-shaped bounds.
+  -- a boolean) with no relation to whole-line bounds.
   if linewise == "linewise" then
     local from_line = buf:byte_to_line(math.min(cur.head, to))
     local to_line = buf:byte_to_line(math.max(cur.head, to))
@@ -247,7 +251,8 @@ function iota.op.region_textobject(buf, cur, name)
 end
 
 -- The doubled operator key (`dd`, `cc`, `yy`): linewise over `count` lines. The
--- `linewise` flag rides the region so `collect`/paste can treat it as lines.
+-- `linewise` flag is set on the region so `collect`/paste can treat it as
+-- lines.
 function iota.op.region_linewise(buf, cur, count)
   local line = buf:byte_to_line(cur.head)
   return iota.op.region_lines(buf, line, line + count - 1)
@@ -303,7 +308,7 @@ end
 -- Selection-extending movement: move every cursor's head to the motion target,
 -- leaving anchors in place (visual mode / selection grow). An *inclusive* motion
 -- (e.g. vim `e`) lands on its last char; since selections are half-open, grow the
--- head one boundary past it so that char is covered — mirroring complete_motion.
+-- head one boundary past it so that char is covered, as complete_motion does.
 function iota.op.extend(ctx, motion)
   local fn = motion_fn(motion)
   local targets = {}

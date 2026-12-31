@@ -149,7 +149,7 @@ mod tests {
         }
     }
 
-    /// A view whose only cached line is `text` at `top_line` — enough to
+    /// A view whose only cached line is `text` at `top_line`. That is enough to
     /// exercise the gutter (floors at 4, G4-3) and click math without a real
     /// connection.
     fn view_with(text: &str, top_line: u64) -> ViewState {
@@ -214,7 +214,7 @@ mod tests {
             focused: ViewId(1),
         };
         // The global message/status row sits below the layout area entirely
-        // (G3-6) — never part of any window's rect.
+        // (G3-6) and is never part of any window's rect.
         assert!(window_at(&layout, 5, 24).is_none());
     }
 

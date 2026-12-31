@@ -5,8 +5,8 @@
 //! the bytes (AL2-1): a save's content — ordinarily a rope snapshot, encoded by
 //! the job rather than the caller — moves *into* the background job at spawn,
 //! and an open's decoded text is stashed *back* by the job for an apply
-//! primitive to consume on the main thread. The resumption channel stays a
-//! control channel — payloads cross the thread boundary once, inside Rust.
+//! primitive to consume on the main thread. The resumption channel carries
+//! control only: payloads cross the thread boundary once, inside Rust.
 //!
 //! The map lives in the Lua VM's `app_data` as [`IoStaging`]; its inner state is
 //! behind an [`Arc`]`<`[`Mutex`]`>` so a spawned job can update it off-thread
@@ -267,20 +267,20 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "__stage_list",
         lua.create_function(|lua, path: String| stage_list(lua, Utf8PathBuf::from(path)))?,
     )?;
-    // `iota.io.resolve(path)`: the absolute, normalized form of a path — what
-    // "is this file already open" compares (item 79). It never parks and never
-    // turns a missing file into an error; a relative path joins the server's
-    // working directory exactly as a read would resolve it. Symlinks stay as
-    // spelled, except one a `..` follows (`resolve_path`).
+    // `iota.io.resolve(path)`: the absolute, normalized form of a path, which
+    // the "is this file already open" check compares (item 79). It never parks
+    // and never turns a missing file into an error; a relative path joins the
+    // server's working directory exactly as a read would resolve it. Symlinks
+    // are left as written, except one that a `..` follows (`resolve_path`).
     io.set(
         "resolve",
         lua.create_function(|_lua, path: String| Ok(resolve_path(&path).into_string()))?,
     )?;
     // `iota.io.canonical(path)`: the filesystem's own spelling — symlinks
     // followed, the Windows verbatim prefix dropped — or nil when the path
-    // does not exist or is not UTF-8. One synchronous `realpath`; it keys a
-    // session file per workspace root (workspaces_sessions.org WS-8), never
-    // a keystroke.
+    // does not exist or is not UTF-8. One synchronous `realpath`: it is used
+    // to key a session file per workspace root (workspaces_sessions.org WS-8)
+    // and is not run per keystroke.
     io.set(
         "canonical",
         lua.create_function(|_lua, path: String| Ok(canonical_path(&path)))?,
@@ -454,10 +454,10 @@ pub(crate) fn stage_save(lua: &Lua, request: SaveRequest) -> mlua::Result<Option
 
 /// The absolute, normalized form of `path`: joined to the working directory
 /// when relative, `.` dropped, `..` folded into its parent (a `..` at the root
-/// stays at the root). The one thing looked up is whether the component before
-/// a `..` is a symlink, since the kernel takes the parent of the directory it
-/// points to: folding it as text would name another file. A path with no `..`
-/// touches no filesystem.
+/// stays at the root). The only filesystem lookup checks whether the component
+/// before a `..` is a symlink, since the kernel takes the parent of the
+/// directory it points to and folding it as text would name another file. A
+/// path with no `..` touches no filesystem.
 pub(crate) fn resolve_path(path: &str) -> Utf8PathBuf {
     let given = Utf8PathBuf::from(path);
     let absolute = if given.is_absolute() {
@@ -520,8 +520,8 @@ pub(crate) fn same_entry(a: &Utf8Path, b: &Utf8Path) -> bool {
 /// The filesystem's spelling of `path`: resolved, then every
 /// symlink followed. `None` when the path does not exist or is not UTF-8.
 /// Windows reports a `\\?\` verbatim path, which Win32 never normalizes and
-/// nothing else in the tree spells, so the prefix comes off (the `iota-lsp`
-/// URI code's rule).
+/// which nothing else in the tree uses, so the prefix comes off (the
+/// `iota-lsp` URI code's rule).
 pub(crate) fn canonical_path(path: &str) -> Option<String> {
     let canonical = fs_err::canonicalize(resolve_path(path).as_std_path()).ok()?;
     let text = Utf8PathBuf::from_path_buf(canonical).ok()?.into_string();
@@ -639,7 +639,7 @@ pub(crate) fn stage_journal(
     Ok(token)
 }
 
-/// Claim `path` for a write or removal no staged entry describes — the
+/// Claim `path` for a write or removal that no staged entry describes: the
 /// crash-recovery journal's own jobs (WS-20), which run outside any command.
 /// The claim joins the one-writer-per-path set, so a save, an `iota.fs` job
 /// or another journal job on the same file waits its turn and the shutdown
@@ -746,7 +746,8 @@ pub(crate) fn consume_write(lua: &Lua, token: u64) -> Option<StagedWrite> {
             version,
             identity: landed,
         }),
-        // Not a write — restore it so a mis-token never drops a pending read.
+        // Not a write: restore it, so a token of the wrong kind never drops a
+        // pending read.
         Some(other) => {
             inner.entries.insert(token, other);
             None
@@ -773,7 +774,7 @@ pub(crate) fn consume_loaded(lua: &Lua, token: u64) -> Option<LoadedFile> {
 /// Drop a read-side entry (a read, listing, text read, journal listing or
 /// journal read, pending or completed) that its owner decided not to apply.
 /// Writes, puts and removals are never dropped here: their jobs and commits
-/// own them. A token with no entry, or a job still running, is fine — the
+/// own them. A token with no entry, or a job still running, is fine: the
 /// job's stash finds no placeholder and discards its result.
 pub(crate) fn discard(lua: &Lua, token: u64) {
     let Some(staging) = lua.app_data_ref::<IoStaging>() else {
@@ -930,8 +931,9 @@ pub(crate) fn finish_put(staging: &IoStaging, token: u64, path: &Utf8Path) {
     }
 }
 
-/// Why a text read failed: a missing file is the one case a caller tells
-/// apart (no session yet is not an error), the rest is a message.
+/// Why a text read failed: a missing file is the one case a caller
+/// distinguishes (having no session yet is not an error); the rest is a
+/// message.
 #[derive(Debug)]
 pub(crate) struct ReadTextError {
     pub not_found: bool,
@@ -983,7 +985,8 @@ pub(crate) async fn read_text(path: &Utf8Path) -> Result<String, ReadTextError> 
 /// Job side: write `bytes` to `path` atomically, creating the parent
 /// directories first. A state file is the user's own history and text, so
 /// on Unix the directories are made `0o700` (the XDG rule for a state home)
-/// and the file lands `0o600` from its temp file on, with no wider moment.
+/// and the file is `0o600` from its temp file on, so it never has wider
+/// permissions.
 /// With `backup`, a file already there moves to a `.bak` name first; if it
 /// cannot, nothing is written.
 pub(crate) async fn put_bytes(path: &Utf8Path, bytes: Vec<u8>, backup: bool) -> Result<(), String> {
@@ -1115,9 +1118,9 @@ pub fn drain_writes(lua: &Lua, timeout: Duration) -> bool {
 
 /// The C-g sweep's IO leg (`docs/async-loop.org` §9, CG1-5): drop every staged
 /// read and stash, and evict any [`Staged::Write`] whose path is no longer in
-/// flight — its write landed but the committing command is gone, so the
+/// flight. Its write landed but the committing command is gone, so the
 /// metadata would otherwise leak (the §8.4 orphan). A write whose job is
-/// running is untouchable by design: its payload already moved into the job,
+/// running is left alone, because its payload already moved into the job,
 /// which completes and clears its own marker regardless (AL2-5), so a shutdown
 /// [`drain_writes`] still accounts for it; the entry it leaves behind is one
 /// bounded orphan for the next sweep. A write or put that was staged but
@@ -1126,11 +1129,12 @@ pub fn drain_writes(lua: &Lua, timeout: Duration) -> bool {
 /// sweep frees the path itself.
 ///
 /// An evicted write that landed still wrote the file, so its identity is
-/// recorded on the buffer as `commit_save` would have (F1-1); only the
-/// `modified` flag, which the cancelled command never got to clear, stays.
-/// Otherwise the watcher would take the editor's own write for another
-/// program's (WS-16). A save-as is the exception: cancelled before its commit,
-/// it leaves the buffer on the file it had, which the write says nothing about.
+/// recorded on the buffer as `commit_save` would have (F1-1), because
+/// otherwise the watcher would take the editor's own write for another
+/// program's (WS-16). Only the `modified` flag, which the canceled command
+/// never got to clear, stays. A save-as is the exception: canceled before its
+/// commit, it leaves the buffer on the file it had, which the write says
+/// nothing about.
 pub fn clear(lua: &Lua) {
     let Some(staging) = lua.app_data_ref::<IoStaging>() else {
         return;
@@ -1275,7 +1279,8 @@ mod tests {
             resolve("elsewhere/dir/../x.txt"),
             root.join("elsewhere/x.txt")
         );
-        // The name a file was opened under is kept where it is not misleading.
+        // A symlink with no `..` after it stays as written, so the name a file
+        // was opened under is kept where it is not misleading.
         assert_eq!(resolve("link/x.txt"), root.join("link/x.txt"));
         assert_eq!(resolve("link/.//x.txt"), root.join("link/x.txt"));
     }
@@ -1415,7 +1420,7 @@ mod tests {
     #[test]
     fn clear_sweeps_a_pending_list() {
         // The C-g sweep (AL2-7): a swept placeholder drops the eventual
-        // stash, and the consume on a resumed-then-cancelled path is None.
+        // stash, and the consume on a resumed-then-canceled path is None.
         let lua = lua_with_staging();
         let token = stage_list(&lua, Utf8PathBuf::from("/d")).unwrap();
         clear(&lua);
@@ -1462,8 +1467,8 @@ mod tests {
     #[test]
     fn clear_evicts_a_landed_but_uncommitted_write() {
         // §9 CG1-5: the write landed (its in-flight marker cleared) but the
-        // committing command was cancelled — the leftover metadata is the §8.4
-        // orphan and must go, or every cancelled save leaks an entry forever.
+        // committing command was canceled. The leftover metadata is the §8.4
+        // orphan and must go, or every canceled save leaks an entry forever.
         let lua = lua_with_staging();
         let token = stage_write(
             &lua,
@@ -1492,7 +1497,7 @@ mod tests {
 
     /// The evicted write still landed: the buffer records what it wrote, so
     /// the watcher does not take the file for another program's, while
-    /// `modified` — the cancelled commit's to clear — stays.
+    /// `modified`, which the canceled commit would have cleared, stays.
     #[test]
     fn clear_records_what_an_evicted_write_landed() {
         let lua = lua_with_staging();
@@ -1816,7 +1821,7 @@ mod tests {
         let remove = stage_remove(&lua, Utf8PathBuf::from("/r"))
             .unwrap()
             .unwrap();
-        // A remove of a path with a write in flight is refused outright.
+        // A remove of a path with a write in flight is refused.
         assert!(
             stage_remove(&lua, Utf8PathBuf::from("/p"))
                 .unwrap()
@@ -1835,7 +1840,8 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        // A late stash for the swept read is dropped, never resurrected.
+        // A late stash for the swept read is dropped and does not recreate
+        // the entry.
         stash_text(&handle(&lua).unwrap(), text, "late".to_owned());
         assert!(consume_text(&lua, text).is_none());
     }

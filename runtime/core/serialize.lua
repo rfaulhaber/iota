@@ -1,14 +1,14 @@
 -- iota standard library (core): the data codec for the editor's own files
 -- (docs/workspaces_sessions.org WS-9).
 --
--- A session or any other state file is a Lua chunk that returns one table —
--- the configuration language is the data language (decision 13). `serialize`
--- emits a deterministic chunk (sorted keys, stable number formatting) over
--- nil, booleans, finite numbers, strings and acyclic tables, and raises on
--- anything else, so a file never silently drops a field. `deserialize` loads
--- that chunk as text with an empty environment: table constructors and
--- literals need no globals, and a file that tries to call anything fails
--- instead of running.
+-- A session or any other state file is a Lua chunk that returns one table, so
+-- the configuration language is also the data language (decision 13).
+-- `serialize` emits a deterministic chunk (sorted keys, stable number
+-- formatting) over nil, booleans, finite numbers, strings and acyclic tables,
+-- and raises on anything else, so a file never silently drops a field.
+-- `deserialize` loads that chunk as text with an empty environment: table
+-- constructors and literals need no globals, and a file that tries to call
+-- anything fails instead of running.
 
 local KEYWORDS = {}
 for word in ("and break do else elseif end false for function goto if in local "
@@ -21,11 +21,11 @@ local function is_identifier(s)
 end
 
 -- Numbers read back with the subtype they had, in decimal. An integer is
--- `%d` — except `math.mininteger`, whose decimal spelling lexes as a float,
+-- `%d`, except `math.mininteger`, whose decimal spelling lexes as a float,
 -- so it takes `%q`'s hexadecimal form. A float is the shortest round-trip
 -- decimal, kept a float when it is whole (`1.0`, not `1`); the infinities
 -- are the literal Lua reads back as such. NaN has no literal and would come
--- back as an expression, and a data file carries values only.
+-- back as an expression, and a data file holds values only.
 local function format_number(n)
   if math.type(n) == "integer" then
     if n == math.mininteger then return string.format("%q", n) end
@@ -142,9 +142,9 @@ end
 
 -- The value a chunk from `serialize` returns, or `nil, err` when the text
 -- does not parse, returns nothing, or raises. Text-only, with an empty
--- environment: no global is reachable, so a file can build values and call
--- none of the editor — string methods and plain loops are still Lua, so a
--- hostile file in one's own state directory can waste time, not act.
+-- environment: no global is reachable, so a file can build values but cannot
+-- call into the editor. String methods and plain loops are still Lua, so a
+-- hostile file in one's own state directory can waste time but cannot act.
 function iota.deserialize(text)
   if type(text) ~= "string" then
     return nil, "deserialize: text must be a string"

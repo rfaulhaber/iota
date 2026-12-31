@@ -1,8 +1,8 @@
 //! `file://` URIs for the language-server wire.
 //!
 //! LSP identifies documents by URI; iota identifies them by
-//! [`Utf8Path`]. The mapping lives here so the encoding rules exist
-//! exactly once. Only absolute paths make valid file URIs — callers
+//! [`Utf8Path`]. The mapping is defined here so that the encoding rules exist
+//! in one place. Only absolute paths make valid file URIs, so callers
 //! resolve a relative path first. Servers escape more or less of a path than
 //! [`file_uri`] does, so an incoming URI is compared by the path it decodes
 //! to, never as a string.
@@ -12,29 +12,30 @@
 //! become `/` (and back), the drive colon is left literal rather than
 //! percent-encoded (`C:`, not `C%3A`), and a UNC path
 //! (`\\server\share\...`, or its `\\?\UNC\server\share\...` verbatim form)
-//! becomes a URI authority — `file://server/share/...` — instead of living
-//! in the path. The `\\?\` verbatim prefix itself is just Windows's own
-//! escape from `MAX_PATH` and path normalization; it is stripped, not
-//! reproduced. [`encode`]/[`decode`] take the platform as a `windows` flag
-//! rather than reading `cfg!` themselves, so both branches type-check and
-//! are unit-tested on every host — the same reason `iota-protocol`'s
-//! `platform_socket_name` takes a `cfg!` result rather than checking it
-//! internally; [`file_uri`]/[`uri_to_path`] pass `cfg!(windows)` for real
-//! use.
+//! becomes a URI authority (`file://server/share/...`) instead of part of
+//! the path. The `\\?\` verbatim prefix itself is Windows's own escape from
+//! `MAX_PATH` and path normalization; it is stripped, not reproduced.
+//! [`encode`]/[`decode`] take the platform as a `windows` flag rather than
+//! reading `cfg!` themselves, so both branches type-check and are unit-tested
+//! on every host. `iota-protocol`'s `platform_socket_name` takes a `cfg!`
+//! result for the same reason. [`file_uri`]/[`uri_to_path`] pass
+//! `cfg!(windows)` for real use.
 
 use camino::{Utf8Path, Utf8PathBuf};
 
 /// Percent-encode `path` as a `file://` URI (`cfg!(windows)` selects the
-/// encoding rules — see the module doc).
+/// encoding rules; see the module doc).
 pub fn file_uri(path: &Utf8Path) -> String {
     encode(path.as_str(), cfg!(windows))
 }
 
-/// Decode a `file://` URI back to a path — [`file_uri`]'s inverse
-/// (`cfg!(windows)` selects the decoding rules — see the module doc), plus
-/// tolerance for an authority component (`file://localhost/x`) and for
-/// servers that percent-encode more than iota does. `None` for other
-/// schemes, malformed percent escapes, or paths that are not UTF-8.
+/// Decode a `file://` URI back to a path.
+///
+/// This is [`file_uri`]'s inverse (`cfg!(windows)` selects the decoding
+/// rules; see the module doc), and it also tolerates an authority component
+/// (`file://localhost/x`) and servers that percent-encode more than iota
+/// does. `None` for other schemes, malformed percent escapes, or paths that
+/// are not UTF-8.
 pub fn uri_to_path(uri: &str) -> Option<Utf8PathBuf> {
     decode(uri, cfg!(windows)).map(Utf8PathBuf::from)
 }
@@ -66,7 +67,7 @@ fn encode(raw: &str, windows: bool) -> String {
     }
 }
 
-/// Decode `uri` back to a path string — [`encode`]'s inverse. `None` for
+/// Decode `uri` back to a path string: [`encode`]'s inverse. `None` for
 /// anything but a `file://` URI or a broken percent escape.
 fn decode(uri: &str, windows: bool) -> Option<String> {
     let rest = uri.strip_prefix("file://")?;
@@ -85,7 +86,7 @@ fn decode(uri: &str, windows: bool) -> Option<String> {
 
 /// Split a Windows path into a UNC server authority (empty for an ordinary
 /// drive or rootless path) and the remainder that follows it, unwrapping
-/// the `\\?\` verbatim prefix and its `\\?\UNC\` form first — both turn up
+/// the `\\?\` verbatim prefix and its `\\?\UNC\` form first. Both turn up
 /// in paths iota gets back from canonicalization and from rust-analyzer.
 fn windows_split(raw: &str) -> (String, String) {
     if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
@@ -134,8 +135,8 @@ fn windows_path_from_uri(authority: &str, remainder: &str) -> Option<String> {
 }
 
 /// Percent-encode `s` byte-wise: unreserved characters and `/` pass
-/// through unchanged. On Windows the drive colon joins that set — `C:`
-/// survives literally, matching what rust-analyzer and VS Code send.
+/// through unchanged. On Windows the drive colon joins that set, so `C:`
+/// is kept literal, matching what rust-analyzer and VS Code send.
 /// Everything else becomes `%XX`.
 fn percent_encode(s: &str, windows: bool) -> String {
     let mut out = String::with_capacity(s.len());
@@ -154,7 +155,7 @@ fn percent_encode(s: &str, windows: bool) -> String {
     out
 }
 
-/// Percent-decode `s`, validating each escape and requiring valid UTF-8 —
+/// Percent-decode `s`, validating each escape and requiring valid UTF-8:
 /// [`percent_encode`]'s inverse. `None` on a malformed escape or non-UTF-8
 /// output.
 fn percent_decode(s: &str) -> Option<String> {
@@ -180,7 +181,7 @@ fn percent_decode(s: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    // The Unix rules are exercised through the platform-parametrised
+    // The Unix rules are exercised through the platform-parameterized
     // helpers so they hold on every host, Windows CI included; the
     // public functions are covered by the platform-neutral cases below.
 
@@ -214,8 +215,8 @@ mod tests {
     #[test]
     fn unix_authority_other_than_localhost_is_still_just_discarded() {
         // Unlike Windows, a non-`localhost` authority names no UNC share on
-        // Unix — it is tolerated the same way `localhost` is, kept only for
-        // servers slightly looser than iota's own encoder.
+        // Unix. It is tolerated the same way `localhost` is, only for the
+        // sake of servers slightly looser than iota's own encoder.
         assert_eq!(decode("file://server/share/x", false).unwrap(), "/share/x");
     }
 

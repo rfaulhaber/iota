@@ -2,10 +2,10 @@
 --
 -- Package policy over the neutral command-line state: `iota.vim.ex.parse` is
 -- the `opts.parse` vim hands `iota.commandline.enter`, turning an ex line
--- into a command name and args — ranges, `:s/…/…/flags`, `:N`, `q!` — and
--- the commands below are the vocabulary the ex grammar reaches that the
--- neutral core does not define. Loaded by the vim package after its states;
--- nothing here touches the keymap.
+-- into a command name and args (ranges, `:s/…/…/flags`, `:N`, `q!`). The
+-- commands below are the ones the ex grammar can reach that the neutral core
+-- does not define. The vim package loads this file after its states; nothing
+-- here touches the keymap.
 
 iota.vim = iota.vim or {}
 iota.vim.ex = iota.vim.ex or {}
@@ -146,14 +146,15 @@ function iota.vim.ex.parse(line)
   if range then
     return "ex-range-error", { name = name }
   end
-  -- A file name may be typed as vim wants it, its spaces escaped.
+  -- A file name may be typed vim's way, with its spaces escaped.
   return name, iota.command.split_args(name, body, { unescape = true })
 end
 
--- The way in, as a command (docs/documentation_and_polish.org DP-9): the
--- `:` key binds it by name, so help can say which key opens the ex line.
--- From a visual state the selection ends and becomes the range, as vim's
--- `:` does: the line opens as `:'<,'>`, which the marks above resolve.
+-- The command that opens the ex line (docs/documentation_and_polish.org
+-- DP-9): the `:` key binds it by name, so help can say which key opens the
+-- line. From a visual state the selection ends and becomes the range, as
+-- vim's `:` does: the line opens as `:'<,'>`, which the mark addresses above
+-- resolve.
 iota.command.define("ex", function(ctx)
   local opts = { parse = iota.vim.ex.parse }
   if iota.vim.leave_visual(ctx) then opts.line = "'<,'>" end
@@ -162,9 +163,9 @@ end, { desc = "Enter the ex command line" })
 
 -- ── Substitute ───────────────────────────────────────────────────────────────
 
--- Split `/pat/rep/flags` on its (unescaped) delimiter — any non-alphanumeric,
--- non-blank character but `\`, blanks before it skipped. A missing trailing
--- delimiter is fine.
+-- Split `/pat/rep/flags` on its (unescaped) delimiter: any non-alphanumeric,
+-- non-blank character except `\`. Blanks before the delimiter are skipped, and
+-- a missing trailing delimiter is fine.
 local function split_substitute(body)
   body = body:match("^%s*(.*)$")
   local delim = body:sub(1, 1)
@@ -195,11 +196,11 @@ local function split_substitute(body)
   return parts[1] or "", parts[2] or "", flags
 end
 
--- vim's replacement escapes onto the engine's `$`-expansion: `&` and `\0`
--- are the whole match, `\1`–`\9` groups, `\&` a literal `&`, `\\` a
+-- Convert vim's replacement escapes to the engine's `$`-expansion: `&` and
+-- `\0` are the whole match, `\1`–`\9` groups, `\&` a literal `&`, `\\` a
 -- backslash, `\t` a tab, `\r` a line break in the buffer's own line ending;
--- a literal `$` must double. `\n` is a line break too: vim's meaning, a NUL
--- byte, is never what someone typing it into a substitution wants.
+-- a literal `$` is doubled. `\n` is a line break too, because vim's meaning,
+-- a NUL byte, is never what someone typing it into a substitution wants.
 local function convert_replacement(rep, eol)
   local out, i = {}, 1
   while i <= #rep do

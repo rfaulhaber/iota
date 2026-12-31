@@ -34,15 +34,15 @@ new_key_type! {
 /// A named, view-scoped decoration layer (docs/search.org §5): absolute byte
 /// ranges with opaque style ids, valid only against the buffer version
 /// stamped here. Core stores overlays; it never interprets style ids or
-/// validates ranges against text — the Lua boundary validates at set time,
-/// and the render path drops a stale overlay wholesale rather than remapping
-/// it (decision S-4).
+/// validates ranges against text. The Lua boundary validates at set time, and
+/// the render path drops a stale overlay wholesale rather than remapping it
+/// (decision S-4).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Overlay {
     /// The buffer version the spans were computed against.
     pub version: u64,
     /// Byte ranges with interned style ids, kept sorted by start
-    /// ([`View::set_overlay`] sorts, stably — a later same-range span wins
+    /// ([`View::set_overlay`] sorts stably, so a later same-range span wins
     /// under the render merge).
     pub spans: Vec<(ByteRange, u32)>,
 }
@@ -93,20 +93,22 @@ pub struct View {
     /// §4). It is here, not in a Lua side table, because it is read on every
     /// keystroke and by the render path, and is genuinely view-scoped.
     state: String,
-    /// Named decoration layers (docs/search.org §5) — the view-local highlight
-    /// slot DESIGN §2.1 reserved. View-scoped so two views of one buffer hold
-    /// independent searches while clients sharing a view share highlights.
+    /// Named decoration layers (docs/search.org §5), in the view-local
+    /// highlight slot that DESIGN §2.1 reserved. View-scoped so two views of
+    /// one buffer hold independent searches while clients sharing a view share
+    /// highlights.
     overlays: HashMap<String, Overlay>,
     /// Bumped on every overlay mutation. Overlay changes bump no buffer
-    /// version, so the render path compares this instead to know a repaint is
-    /// due — per connection, so view-sharing mirrors each catch up.
+    /// version, so the render path compares this instead to know that a
+    /// repaint is due. It compares per connection, so each mirror sharing the
+    /// view catches up.
     overlay_epoch: u64,
 }
 
 /// The state a freshly opened view starts in: a modeless self-insert baseline.
 const DEFAULT_STATE: &str = "insert";
 
-/// Viewport height before any client reports a size — the classic 24-row
+/// Viewport height before any client reports a size: the classic 24-row
 /// terminal, matching the server's pre-`Resize` connection default.
 const DEFAULT_VIEWPORT_HEIGHT: usize = 24;
 
@@ -192,10 +194,12 @@ impl View {
         self.overlay_epoch
     }
 
-    /// Drop every overlay not stamped `version` — the buffer moved on, and
-    /// stale byte ranges may split codepoints or overrun lines; a repaint
-    /// without highlights is honest (docs/search.org §12). `true` when
-    /// anything was dropped (the epoch bumped).
+    /// Drop every overlay not stamped `version`.
+    ///
+    /// The buffer has changed since those were computed, and stale byte ranges
+    /// may split codepoints or overrun lines, so a repaint without highlights
+    /// is preferred (docs/search.org §12). Returns `true` when anything was
+    /// dropped (the epoch bumped).
     pub fn drop_stale_overlays(&mut self, version: u64) -> bool {
         let before = self.overlays.len();
         self.overlays
@@ -244,8 +248,8 @@ impl View {
         self.cursors.get_mut(index)
     }
 
-    /// A view always has at least one cursor, so `is_empty` is intentionally
-    /// omitted — it would always return `false`.
+    /// A view always has at least one cursor, so `is_empty` is omitted: it
+    /// would always return `false`.
     #[allow(clippy::len_without_is_empty)]
     pub fn cursor_count(&self) -> usize {
         self.cursors.len()
@@ -336,7 +340,7 @@ impl View {
             .unwrap_or(self.cursors.len() - 1);
     }
 
-    /// Free the marks of every cursor and the scroll anchors — call before
+    /// Free the marks of every cursor and the scroll anchors. Call this before
     /// dropping the view so they don't linger in the buffer.
     pub fn release(&mut self, buffer: &mut Buffer) {
         buffer.remove_scroll_anchor(self.scroll_top);
@@ -363,12 +367,12 @@ impl View {
     /// fresh marks in `buffer` and freeing the old ones.
     ///
     /// Used by undo/redo and the Lua selection API. **Atomic:** the new cursors
-    /// are built first; if any offset is invalid (out of bounds or mid-codepoint
-    /// — the selection API takes caller-supplied offsets) the marks allocated so
-    /// far are freed and the view is left untouched, so a bad snapshot never
-    /// corrupts the cursor set or leaks marks. A snapshot always holds at least
-    /// one cursor; an empty one becomes a single collapsed cursor at the origin
-    /// to preserve the non-empty invariant.
+    /// are built first. If any offset is invalid (out of bounds or
+    /// mid-codepoint, since the selection API takes caller-supplied offsets),
+    /// the marks allocated so far are freed and the view is left untouched, so
+    /// a bad snapshot never corrupts the cursor set or leaks marks. A snapshot
+    /// always holds at least one cursor; an empty one becomes a single
+    /// collapsed cursor at the origin to preserve the non-empty invariant.
     pub fn restore(&mut self, buffer: &mut Buffer, snapshot: &CursorSnapshot) -> Result<()> {
         let mut rebuilt = Vec::with_capacity(snapshot.cursors.len());
         for resolved in &snapshot.cursors {
@@ -717,9 +721,10 @@ mod tests {
         ed.buffer_mut(b).unwrap().insert(0, ">>").unwrap();
 
         let buffer = ed.buffer(b).unwrap();
-        // v1 cursor was at 0 with right gravity → rides the insertion to 2.
+        // v1 cursor was at 0 with right gravity, so it moves with the insertion
+        // to 2.
         assert_eq!(ed.view(v1).unwrap().primary().head_offset(buffer), Some(2));
-        // v2 cursor was at 6 → shifts to 8.
+        // v2 cursor was at 6, so it shifts to 8.
         assert_eq!(ed.view(v2).unwrap().primary().head_offset(buffer), Some(8));
     }
 

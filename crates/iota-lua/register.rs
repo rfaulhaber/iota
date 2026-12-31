@@ -1,18 +1,20 @@
 //! Registers: the server-global yank/cut store (DESIGN §3.3).
 //!
-//! Registers are shared across views and clients, so the store lives in the Lua
-//! VM's `app_data` (one VM per server), reached from Lua via `iota.register`. A
-//! register holds **slots** — one per cursor at yank time
-//! (`docs/multiple-cursor-semantics.org` MC-5) — plus a `linewise` flag so paste
-//! can reconstruct whole lines. The store is a neutral core tool; *which* key
-//! yanks into *which* register is package policy (vim's `"a`, etc.).
+//! Registers are shared across views and clients, so the store is kept in the
+//! Lua VM's `app_data` (one VM per server) and reached from Lua via
+//! `iota.register`. A register holds **slots**, one per cursor at yank time
+//! (`docs/multiple-cursor-semantics.org` MC-5), plus a `linewise` flag so
+//! paste can reconstruct whole lines. The store is a neutral core tool;
+//! *which* key yanks into *which* register is package policy (vim's `"a`,
+//! etc.).
 
 use std::collections::HashMap;
 
 use mlua::{Lua, Table, Value};
 use parking_lot::Mutex;
 
-/// One register's contents: per-cursor slots and whether it was a line-wise grab.
+/// One register's contents: per-cursor slots and whether it was yanked
+/// line-wise.
 #[derive(Debug, Clone, Default)]
 struct Register {
     slots: Vec<String>,
@@ -35,7 +37,7 @@ impl Registers {
     }
 }
 
-/// Install the [`Registers`] store and the `iota.register.set` / `get` surface.
+/// Install the [`Registers`] store and `iota.register.set` / `get`.
 /// The `iota` global must already exist.
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.set_app_data(Registers::default());

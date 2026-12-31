@@ -3,9 +3,9 @@
 //!
 //! `render::panel` asks [`winner`] for the view's panel and [`epoch`] for
 //! the repaint signal. Completion keeps its own session store and panel
-//! builder (`completion.rs`) and is consulted first — it is the
-//! highest-priority producer by construction and a measured, gated
-//! subsystem (CP-11) that this seam leaves untouched. Every other producer
+//! builder (`completion.rs`) and is consulted first, so it always has the
+//! highest priority. It is a measured, gated subsystem (CP-11), and this
+//! module leaves it untouched. Every other producer
 //! (hover, signature help, the code-action pick, which-key) is a row of
 //! this store, written from Lua through `iota.panel.show`.
 //!
@@ -217,7 +217,7 @@ fn bad(message: impl Into<String>) -> mlua::Error {
 }
 
 /// Resolve `group` to a style id through the theme, falling back to the
-/// completion group it shadows. Calls Lua, so this runs before any
+/// corresponding completion group. Calls Lua, so this runs before any
 /// `app_data` borrow; `cache` keeps a show's repeated groups to one call.
 fn style_of(lua: &Lua, cache: &mut HashMap<String, u32>, group: &str) -> u32 {
     if let Some(&id) = cache.get(group) {
@@ -342,8 +342,8 @@ fn page(rows: Vec<Row>, selected: Option<usize>, height: usize) -> (Vec<Row>, Op
 }
 
 /// `iota.panel.__show`: validate, resolve styles (Lua), resolve the anchor
-/// against the editor, then store. `Ok(false)` when the view is gone — a
-/// hover that landed after its window closed is not a programmer error.
+/// against the editor, then store. `Ok(false)` when the view is gone, since a
+/// hover that arrives after its window closed is not a programmer error.
 fn show(lua: &Lua, view_id: ViewId, raw: &Table) -> mlua::Result<bool> {
     let spec = parse_spec(lua, raw)?;
     let (anchor, watch) = {
@@ -549,8 +549,8 @@ pub fn clear(lua: &Lua) {
     });
 }
 
-/// Whether any store entry survives for `view` — the leak assertion
-/// behind the view-destruction tests.
+/// Whether any store entry survives for `view`, the leak check that the
+/// view-destruction tests use.
 pub fn has_view_state(lua: &Lua, view_id: ViewId) -> bool {
     lua.app_data_ref::<PanelState>()
         .is_some_and(|state| state.views.contains_key(&view_id))
@@ -575,8 +575,8 @@ mod tests {
     use crate::ui;
     use crate::view::ViewHandle;
 
-    /// The completion fixture's shape: the full core policy layer over one
-    /// buffer in one view, exposed to Lua as `buf` / `view`.
+    /// Like the completion fixture: the full core policy layer over one buffer
+    /// in one view, exposed to Lua as `buf` / `view`.
     fn setup(text: &str) -> (LuaRuntime, BufferId, ViewId) {
         let mut editor = Editor::new();
         let id = editor.create_buffer_from_text(text);
@@ -747,8 +747,8 @@ mod tests {
         sweep(runtime.lua());
         assert_eq!(epoch(runtime.lua(), view), shown, "an idle sweep is silent");
 
-        // An edit on another line still moves the version: the anchor's
-        // content is stale by definition.
+        // An edit on another line still moves the version, so the anchor's
+        // content counts as stale.
         runtime.exec("buf:insert(3, 'x')").unwrap();
         sweep(runtime.lua());
         assert!(epoch(runtime.lua(), view) > shown);
@@ -927,8 +927,8 @@ mod tests {
             vec![("sel".to_owned(), style_of("panel.selected"))]
         );
 
-        // A theme that never heard of the panel groups paints them as the
-        // completion groups they shadow, so no theme needs a change.
+        // A theme that does not know the panel groups paints them as the
+        // corresponding completion groups, so no theme needs a change.
         runtime
             .exec(
                 r#"iota.syntax.theme["panel.key"] = nil

@@ -87,10 +87,10 @@ pub struct MarkHandle {
 
 impl UserData for MarkHandle {
     fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
-        // Reading a mark is the sanctioned re-entry point for a resumed
-        // command: the remapped offset is only meaningful against the
-        // buffer's current state, so the read re-synchronizes the staleness
-        // guard ("mark-based operations succeed", DESIGN §15 invariant 6).
+        // Reading a mark is how a resumed command is meant to re-enter: the
+        // remapped offset is only meaningful against the buffer's current
+        // state, so the read re-synchronizes the staleness guard ("mark-based
+        // operations succeed", DESIGN §15 invariant 6).
         methods.add_method("position", |lua, this, ()| {
             let state = lua
                 .app_data_ref::<Editor>()
@@ -140,9 +140,9 @@ fn parse_bias(bias: Option<&str>) -> mlua::Result<Bias> {
     }
 }
 
-/// The `unit` spelling every stepping surface shares (docs/text-units.org
-/// TU-2): absent or `"grapheme"` is the extended grapheme cluster, `"char"`
-/// the Unicode scalar.
+/// Parse the `unit` option that all the stepping methods accept
+/// (docs/text-units.org TU-2): absent or `"grapheme"` is the extended
+/// grapheme cluster, `"char"` the Unicode scalar.
 pub(crate) fn parse_unit(unit: Option<&str>) -> mlua::Result<TextUnit> {
     match unit {
         None | Some("grapheme") => Ok(TextUnit::Grapheme),
@@ -159,7 +159,7 @@ impl UserData for BufferHandle {
         // the staleness guard (DESIGN §4.2): inside a resumed segment of a
         // demoted command, using a position against a buffer whose version
         // advanced while the command was parked raises `E_STALE`. Mutations
-        // that pass the check re-synchronize the guard afterwards — the
+        // that pass the check re-synchronize the guard afterward — the
         // buffer was provably clean, so the new version is the command's own.
         methods.add_method("insert", |lua, this, (offset, text): (usize, String)| {
             this.with_buffer_mut(lua, |buf| {
@@ -182,7 +182,7 @@ impl UserData for BufferHandle {
         // The yield-forbidden apply segment (DESIGN §4.2). Running `body` in a
         // child coroutine means a stray `coroutine.yield` (e.g. an
         // `iota.async.*` call) surfaces here as a status of `Resumable`, which
-        // we reject — rather than suspending the enclosing command mid-apply.
+        // we reject so that the enclosing command is not suspended mid-apply.
         // `body` edits through the buffer handle it closes over.
         methods.add_method("transact", |lua, _this, body: mlua::Function| {
             let thread = lua.create_thread(body)?;
@@ -214,11 +214,10 @@ impl UserData for BufferHandle {
         });
 
         // The text-shape predicates. Unlike every other positional method
-        // these do not consult the staleness guard and never raise: their
-        // whole value is answering "could this span be that text" for a
-        // position the caller is not sure about (a completion accept probing
-        // each cursor), where an exception is the wrong answer and `false`
-        // is the right one.
+        // these do not consult the staleness guard and never raise. They
+        // answer "could this span be that text" for a position the caller is
+        // not sure about (a completion accept probing each cursor), so a bad
+        // position returns `false`.
         methods.add_method("is_char_boundary", |lua, this, offset: usize| {
             this.with_buffer(lua, |buf| Ok(buf.is_char_boundary(offset)))
         });
@@ -275,8 +274,8 @@ impl UserData for BufferHandle {
 
         // A rectangle's rows in one call: per line of `first..=last`, where
         // the byte columns `left` and `right` fall and where the line ends.
-        // One crossing for the whole block, which a visual-block motion
-        // re-derives on every key.
+        // The whole block takes one crossing, because a visual-block motion
+        // re-derives it on every key.
         methods.add_method(
             "row_spans",
             |lua, this, (first, last, left, right, unit): (usize, usize, usize, usize, Option<String>)| {
@@ -357,10 +356,10 @@ impl UserData for BufferHandle {
             })
         });
 
-        // Mark-backed diagnostic reads (docs/lsp.org L-6/§6): offsets are
-        // current by construction — the marks remap with every edit — so no
-        // staleness guard applies. `range` (`{ from =, to = }`) clips to
-        // diagnostics overlapping `[from, to)`.
+        // Mark-backed diagnostic reads (docs/lsp.org L-6/§6): the marks remap
+        // with every edit, so offsets are always current and no staleness
+        // guard applies. `range` (`{ from =, to = }`) clips to diagnostics
+        // overlapping `[from, to)`.
         methods.add_method("diagnostics", |lua, this, range: Option<mlua::Table>| {
             let range = match range {
                 Some(t) => Some((
@@ -387,8 +386,9 @@ impl UserData for BufferHandle {
             })
         });
 
-        // Per-severity totals for statuslines; `clipped` reports a set past
-        // the publish cap (highest-severity-first survived).
+        // Per-severity totals for statuslines; `clipped` reports that the set
+        // went past the publish cap, where the highest-severity entries are
+        // the ones kept.
         methods.add_method("diagnostic_counts", |lua, this, ()| {
             let (counts, clipped) = crate::diagnostics::counts(lua, this.id);
             let t = lua.create_table()?;
@@ -452,10 +452,10 @@ impl UserData for BufferHandle {
             })
         });
 
-        // The clamping counterpart to `line_col_to_byte` (G4-5): a click
-        // names wherever the user aimed, so out-of-range input is clamped
-        // rather than rejected. Infallible, so there is nothing to bless
-        // beyond the leading staleness check.
+        // The clamping counterpart to `line_col_to_byte` (G4-5): a click can
+        // land anywhere, so out-of-range input is clamped rather than
+        // rejected. Infallible, so there is nothing to bless beyond the
+        // leading staleness check.
         methods.add_method(
             "position_to_offset",
             |lua, this, (line, col): (usize, usize)| {
@@ -466,7 +466,7 @@ impl UserData for BufferHandle {
             },
         );
 
-        // The staleness escape hatches and the mark surface (DESIGN §4.2-4.3).
+        // The staleness escape hatches and the mark methods (DESIGN §4.2-4.3).
         methods.add_method("version", |lua, this, ()| {
             this.with_buffer(lua, |buf| Ok(buf.version()))
         });
@@ -564,9 +564,9 @@ impl UserData for BufferHandle {
         // adopt path/encoding/lossy. Cursors of any views on the buffer
         // follow through mark remapping; there is no acting view to clamp.
         //
-        // `opts.must_exist` refuses a read that found no file, leaving the
-        // buffer untouched: a reload must not empty a buffer whose file was
-        // deleted since the read was staged (WS-17).
+        // `opts.must_exist` turns a read that found no file into an error and
+        // leaves the buffer untouched: a reload must not empty a buffer whose
+        // file was deleted since the read was staged (WS-17).
         methods.add_method("apply_load", |lua, this, args: (u64, Option<Table>)| {
             let (token, opts) = args;
             let must_exist = opts
@@ -624,8 +624,9 @@ impl UserData for BufferHandle {
             let Some(buf) = editor.buffer_mut(this.id) else {
                 return io_refusal(lua, "no_buffer", "buffer closed".to_owned());
             };
-            // The view-side `apply_load`'s rule: a load into a fresh buffer is
-            // the base state, a load over history one undo node.
+            // The same rule as the view-side `apply_load`: a load into a fresh
+            // buffer is the base state, and a load over history is one undo
+            // node.
             if fresh {
                 buf.clear_undo_history();
             }
@@ -640,8 +641,9 @@ impl UserData for BufferHandle {
             status.into_lua_multi(lua)
         });
 
-        // The view methods' save (`crate::view::prepare_save`) for a buffer no
-        // view shows, always to its own path.
+        // The same save as the view methods' (`crate::view::prepare_save`), for
+        // a buffer that no view shows. It always writes to the buffer's own
+        // path.
         methods.add_method("stage_save", |lua, this, opts: Option<Table>| {
             let consent = crate::view::parse_consent(opts.as_ref())?;
             let prepared = this.with_buffer(lua, |buf| {
@@ -673,7 +675,7 @@ impl UserData for BufferHandle {
 
         // ── Syntax (docs/treesitter.org §5) ───────────────────────────────
 
-        // Attach a grammar (full parse now, incremental afterwards); `nil`
+        // Attach a grammar (full parse now, incremental afterward); `nil`
         // detaches. An unknown language is a programmer error and raises.
         methods.add_method("set_language", |lua, this, name: Option<String>| {
             let Some(name) = name else {
@@ -682,9 +684,9 @@ impl UserData for BufferHandle {
                 return Ok(());
             };
             // The registry check stays synchronous and raising: an unknown
-            // grammar must fail the call, never a silent background job
-            // (docs/async-loop.org §4). Checked before the path split so the
-            // raise cannot move off-thread.
+            // grammar must fail the call itself, never turn into a background
+            // job that fails silently (docs/async-loop.org §4). It is checked
+            // before the path split so that the raise cannot move off-thread.
             if iota_treesitter::language(&name).is_none() {
                 return Err(mlua::Error::external(
                     iota_treesitter::Error::UnknownLanguage(name),
@@ -698,8 +700,9 @@ impl UserData for BufferHandle {
                 // install_ready lands the tree.
                 Some(threshold) if byte_len > threshold => {
                     let (store, version) = this.with_buffer_mut(lua, |buf| {
-                        // Discard history predating the snapshot — the
-                        // background analogue of Syntax::new's edit-log discard.
+                        // Discard history that predates the snapshot. This is
+                        // the background counterpart of Syntax::new discarding
+                        // the edit log.
                         let _ = buf.take_syntax_edits();
                         Ok((buf.snapshot_store(), buf.version()))
                     })?;
@@ -708,7 +711,7 @@ impl UserData for BufferHandle {
                     Ok(())
                 }
                 // Cheap attach, or no background machinery (headless, tests):
-                // the original inline full parse, unchanged.
+                // parse in full, inline.
                 _ => {
                     let built = this.with_buffer_mut(lua, |buf| {
                         iota_treesitter::Syntax::new(&name, buf).map_err(mlua::Error::external)
@@ -938,8 +941,8 @@ impl UserData for BufferHandle {
                     .ok_or_else(|| mlua::Error::external("buffer closed"))?
                     .version();
                 stale::check(lua, this.id, version)?;
-                // The batch is its own undo step (§8.1's transact), never a
-                // rider on a pending typing burst; holds still coalesce.
+                // The batch is its own undo step (§8.1's transact) and never
+                // joins a pending typing burst; holds still coalesce.
                 match editor
                     .transact_buffer(this.id, |buf| buf.replace_all(&spec, &replacement, range))
                 {
@@ -1192,7 +1195,7 @@ mod tests {
         assert_eq!(view_text(&rt, v), "");
     }
 
-    /// A file loaded into the fresh scratch buffer is where editing starts:
+    /// A file loaded into the fresh scratch buffer becomes the base state:
     /// undo has nothing to take back, and does not empty the file.
     #[tokio::test]
     async fn a_load_into_a_fresh_buffer_is_the_base_state_not_an_undo_step() {

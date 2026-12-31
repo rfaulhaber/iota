@@ -36,7 +36,7 @@ pub struct Args {
     pub no_animate: bool,
 
     /// Cells per tab stop in the terminal UI and the GUI, 1 to 16 (how a tab
-    /// displays; the indentation settings live in Lua)
+    /// displays; indentation is configured in Lua)
     #[arg(long, value_name = "N", default_value_t = 8)]
     pub tab_width: u16,
 
@@ -58,8 +58,8 @@ pub struct Args {
     #[arg(value_name = "FILE")]
     pub file: Option<Utf8PathBuf>,
 
-    /// The file to open, as the flag it was before the positional argument
-    /// existed — kept, hidden, so scripts written against `-f` still run.
+    /// The older flag spelling of the file argument. It is hidden from the
+    /// help and kept so that scripts written against `-f` still run.
     #[arg(
         short = 'f',
         long = "file",

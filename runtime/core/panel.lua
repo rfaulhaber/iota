@@ -1,12 +1,12 @@
 -- The generic anchored panel (docs/documentation_and_polish.org DP-12..DP-14).
 --
--- One panel per view reaches the client (completion.org CP-1). Behind it
--- sits a store of producers — hover, signature help, the code-action pick,
--- which-key — each with a fixed priority; the highest live one is what the
--- client sees, and completion, which keeps its own session machinery, wins
--- over all of them. A producer owns one panel per view: `show` replaces
--- its previous one, `close` removes it. Rows are presentation vocabulary
--- (styled spans against the theme), never semantics.
+-- One panel per view reaches the client (completion.org CP-1). The engine
+-- keeps a store of producers for it (hover, signature help, the code-action
+-- pick, which-key), each with a fixed priority. The client sees the highest
+-- live one, and completion, which keeps its own session machinery, outranks
+-- all of them. A producer has one panel per view: `show` replaces its previous
+-- one, and `close` removes it. Rows are styled spans against the theme and
+-- have no meaning beyond their presentation.
 --
 -- Programmer errors (a missing producer, a malformed anchor or row) raise;
 -- a view that is gone by the time a parked producer shows is not one, so
@@ -128,8 +128,8 @@ function iota.panel.close(view, producer)
   return iota.panel.__close(view, producer)
 end
 
--- The producer whose panel `view` shows — "completion" while a session has
--- rows, else the highest-priority live producer — or nil.
+-- The producer whose panel `view` shows ("completion" while a session has
+-- rows, else the highest-priority live producer), or nil.
 function iota.panel.active(view)
   if iota.panel.__active == nil then return nil end
   return iota.panel.__active(view)

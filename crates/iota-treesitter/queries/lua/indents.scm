@@ -14,9 +14,10 @@
   (arguments)
 ] @indent.begin
 
-; An unclosed construct parses as one flat ERROR (no block exists to count);
-; spanning the anchor it contributes the level that keeps statements typed
-; inside it indented (IN-7). Inert in balanced files.
+; An unclosed construct parses as one flat ERROR (no block exists to count).
+; When that ERROR spans the anchor, it contributes the level that keeps
+; statements typed inside it indented (IN-7). It has no effect in balanced
+; files.
 (ERROR) @indent.begin
 
 ; Keyword-delimited blocks: the closer (and mid-block branches like `else`)

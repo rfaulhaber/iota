@@ -1,20 +1,19 @@
-//! `iota-server`: the editor server — the single owner of all state.
+//! `iota-server`: the editor server, the single owner of all state.
 //!
 //! The [`Server`] owns a [`LuaRuntime`] (which holds the
 //! [`Editor`](iota_core::editor::Editor) in its `app_data`) and the command
 //! [`Dispatcher`]. Input flows *through Lua*: the server normalizes a protocol
 //! `KeyEvent` to a canonical token (the one place that touches wire types and
 //! the keymap notation), then hands it to the [`keymap`] layer, which resolves a
-//! binding and dispatches it as a coroutine. This is the keymap-design §2
-//! ownership inversion — the editor's behaviour is Lua, the server is the
-//! transport-and-state shell around it.
+//! binding and dispatches it as a coroutine. See keymap design §2: Lua defines
+//! the editor's behavior, and the server handles transport and state.
 //!
 //! The loop is synchronous but **multi-client** (F-2): per-connection forwarder
-//! threads drain each transport into one merged, connection-tagged channel the
-//! single Lua thread services (`docs/protocol.org` P4-8), so many clients share
-//! one editor without a background async runtime yet. Clients open independent
-//! views onto shared buffers; an edit from one is broadcast to the others. The
-//! server is the *only* place that maps connection-scoped wire ids
+//! threads drain each transport into one merged, connection-tagged channel that
+//! the single Lua thread services (`docs/protocol.org` P4-8), so many clients
+//! share one editor without a background async runtime yet. Clients open
+//! independent views onto shared buffers; an edit from one is broadcast to the
+//! others. The server is the *only* place that maps connection-scoped wire ids
 //! ([`iota_protocol::ViewId`]) to `iota-core` slotmap keys; clients never see a
 //! core type (Protocol Discipline Rule 1).
 
@@ -73,8 +72,8 @@ pub enum ServerError {
 }
 
 impl ServerError {
-    /// The one line worth echoing to a user (DP-11): for a Lua failure the
-    /// chunk location and message without the traceback, else the error.
+    /// The one line to show a user (DP-11): for a Lua failure the chunk
+    /// location and message without the traceback, else the error.
     pub fn brief(&self) -> String {
         match self {
             ServerError::Lua(err) => ui::brief_error(err),
@@ -105,8 +104,8 @@ pub fn resolve_config_dir(
     None
 }
 
-/// Resolve the state directory for the editor's own files — sessions and
-/// journals (`docs/workspaces_sessions.org` WS-14): `$IOTA_STATE` (an explicit
+/// Resolve the state directory for the editor's own files (sessions and
+/// journals, `docs/workspaces_sessions.org` WS-14): `$IOTA_STATE` (an explicit
 /// override) wins, else `$XDG_STATE_HOME/iota`, else `$HOME/.local/state/iota`.
 /// Pure like [`resolve_config_dir`]; `None` when nothing is set, which turns
 /// the persistence policies off rather than guessing a location.
@@ -138,12 +137,12 @@ pub struct Server {
     runtime: LuaRuntime,
     dispatcher: Dispatcher,
     /// The cross-keystroke input state machine (pending tokens, counts, the
-    /// ambiguity timeout). Owns no state core cares about — it sits beside the
-    /// dispatcher (keymap design §6).
+    /// ambiguity timeout). Core depends on none of its state; it sits beside
+    /// the dispatcher (keymap design §6).
     input: InputRouter,
     /// The background-domain runtime. Held for its lifetime so the
     /// [`Scheduler`]'s handle stays valid; demoted commands run their effects on
-    /// it. Unused directly — hence the leading underscore.
+    /// it. Unused directly, hence the leading underscore.
     _background: tokio::runtime::Runtime,
 }
 
@@ -159,10 +158,10 @@ impl Server {
         let mark = stats::phase("tokio", mark);
 
         let mut editor = Editor::new();
-        // The implicit workspace roots at the server's working directory —
-        // the project-search walk root (docs/search.org §9) until workspace
-        // management proper lands (Phase 11). A non-UTF-8 cwd leaves the
-        // root unset; project search then reports `no_root`.
+        // The implicit workspace roots at the server's working directory,
+        // which is the project-search walk root (docs/search.org §9) until
+        // workspace management proper lands (Phase 11). A non-UTF-8 cwd leaves
+        // the root unset; project search then reports `no_root`.
         if let Ok(cwd) = std::env::current_dir()
             && let Ok(cwd) = camino::Utf8PathBuf::from_path_buf(cwd)
         {
@@ -182,8 +181,8 @@ impl Server {
         // AL1-8: the syntax layer spawns its background parses on the same
         // scheduler; absent this install, `set_language` always parses inline.
         // The search layer likewise (SR-5); absent its install, the search
-        // session scans every buffer synchronously — and the project-search
-        // walker (SR-6) rides the same scheduler.
+        // session scans every buffer synchronously. The project-search walker
+        // (SR-6) uses the same scheduler.
         search_jobs::install(runtime.lua(), Arc::clone(&scheduler))?;
         project_search::install(runtime.lua(), Arc::clone(&scheduler));
         // The LSP engine layer (docs/lsp.org LS-2): registry, (server, root)
@@ -191,7 +190,7 @@ impl Server {
         // (loaded by keymap::install below) bind to it.
         lsp::install(runtime.lua(), Arc::clone(&scheduler))?;
         // The crash-recovery journal (workspaces_sessions.org WS-19..WS-21):
-        // its timer and its writes ride the same scheduler.
+        // its timer and its writes use the same scheduler.
         journal::install(runtime.lua(), Arc::clone(&scheduler))?;
         syntax_jobs::install(runtime.lua(), scheduler);
         // The file watcher (workspaces_sessions.org WS-16): its thread starts
@@ -213,9 +212,9 @@ impl Server {
     }
 
     /// Tell Lua where the config and state directories are (`iota.paths`,
-    /// WS-14). The binary calls this once it has resolved them; a server that
-    /// never hears (tests, embeddings) leaves both `nil`, and nothing writes
-    /// state.
+    /// WS-14). The binary calls this once it has resolved them; a server on
+    /// which it is never called (tests, embeddings) leaves both `nil`, and
+    /// nothing writes state.
     pub fn set_paths(
         &self,
         config: Option<&camino::Utf8Path>,
@@ -230,9 +229,9 @@ impl Server {
     }
 
     /// Re-root the default workspace at the project root above the working
-    /// directory (WS-4), honouring the `workspace.markers` a config may have
-    /// set — so the binary calls this after the config loads. Returns the root
-    /// in force afterwards.
+    /// directory (WS-4), using the `workspace.markers` a config may have set,
+    /// so the binary calls this after the config loads. Returns the root that
+    /// results.
     pub fn detect_workspace_root(&self) -> Result<Option<String>, ServerError> {
         let root: Option<String> = self
             .runtime
@@ -251,7 +250,7 @@ impl Server {
     /// Load a user's configuration from `dir` (E-4). Prepends `dir` to Lua's
     /// `package.path` so `init.lua` can `require` sibling modules (the "require
     /// paths", C-3), then runs `dir/init.lua` if it exists. Returns whether a
-    /// config was loaded — `false` (not an error) when there is no `init.lua`,
+    /// config was loaded: `false` (not an error) when there is no `init.lua`,
     /// so the caller can apply its own zero-config default.
     pub fn load_user_config(&self, dir: &camino::Utf8Path) -> Result<bool, ServerError> {
         self.extend_package_path(dir)?;
@@ -296,7 +295,7 @@ impl Server {
         Ok(result?)
     }
 
-    /// Queue a message for the first client's message area, carried by the
+    /// Queue a message for the first client's message area, sent with the
     /// first segment that renders for it. The binary reports a config that
     /// failed to load this way (DP-11): the editor still opens, on the
     /// default keymap, and says why.
@@ -321,23 +320,23 @@ impl Server {
         keymap::install_vim(self.runtime.lua()).map_err(ServerError::from)
     }
 
-    /// Load the cua package — the modeless CUA/nano-style release default
+    /// Load the cua package, the modeless CUA/nano-style release default
     /// (keymap design §14, decision #33). Like vim, an opt-in over the neutral
     /// baseline; the binary applies it when no user config loads.
     pub fn enable_cua_bindings(&self) -> Result<(), ServerError> {
         keymap::install_cua(self.runtime.lua()).map_err(ServerError::from)
     }
 
-    /// Serve a single in-process connection until it leaves — the default binary
-    /// and tests. Equivalent to [`serve`](Self::serve) with no listener and one
-    /// initial transport.
+    /// Serve a single in-process connection until it leaves; the default binary
+    /// and tests use this. Equivalent to [`serve`](Self::serve) with no
+    /// listener and one initial transport.
     pub fn run(self, transport: ServerTransport) -> Result<(), Disconnected> {
         self.serve(None, vec![transport])
     }
 
-    /// Serve multiple clients over `listener` — the daemon (F-2). Accepts
-    /// connections, multiplexes their input onto this single Lua thread, and
-    /// shares buffer state across them.
+    /// Serve multiple clients over `listener`, as the daemon does (F-2).
+    /// Accepts connections, multiplexes their input onto this single Lua
+    /// thread, and shares buffer state across them.
     pub fn serve_socket(self, listener: iota_protocol::SocketListener) -> Result<(), Disconnected> {
         self.serve(Some(listener), Vec::new())
     }
@@ -374,9 +373,8 @@ impl Server {
         let (events_tx, events_rx) = crossbeam_channel::unbounded::<ServerEvent>();
 
         // AL1-2: background completions wake the loop through the merged
-        // channel — the doorbell that makes demoted commands and finished
-        // parses first-class wake sources rather than passengers on the next
-        // unrelated input.
+        // channel. This doorbell makes demoted commands and finished parses
+        // wake sources, so they do not wait for the next unrelated input.
         let waker: Arc<dyn Fn() + Send + Sync> = {
             let tx = events_tx.clone();
             Arc::new(move || {
@@ -390,7 +388,7 @@ impl Server {
         journal::set_waker(runtime.lua(), Arc::clone(&waker));
         syntax_jobs::set_waker(runtime.lua(), waker);
 
-        // P4-15: persistence is a property of *having a listener*, captured
+        // P4-15: a run is persistent if it *has a listener*. Record that
         // before the listener moves into the accept thread below.
         let persistent = listener.is_some();
         // The accept thread turns each new connection into an `Accepted` event.
@@ -491,22 +489,23 @@ enum ClientEvent {
 }
 
 /// The running serve loop: everything [`Server::serve`] threads through the
-/// merged-channel drain. Holding the state here (rather than as `serve` locals
-/// routed through free functions) gives the F-4 lifecycle logic a home and keeps
-/// the per-message dispatch off the 8-argument path clippy warned about.
+/// merged-channel drain. Holding the state here, rather than in `serve` locals
+/// passed to free functions, puts the F-4 lifecycle logic in one place and
+/// keeps the per-message dispatch from needing the 8 arguments that clippy
+/// warns about.
 struct ServeLoop {
     runtime: LuaRuntime,
     dispatcher: Dispatcher,
     input: InputRouter,
     /// The background-domain runtime, held for the loop's lifetime so the
     /// [`Scheduler`]'s handle stays valid (demoted commands run on it). Unused
-    /// directly — hence the leading underscore.
+    /// directly, hence the leading underscore.
     _background: tokio::runtime::Runtime,
     sessions: HashMap<ConnId, Session>,
     next_conn: ConnId,
-    /// The session's primary shared view — the first view opened. A client that
-    /// mirrors (F-3) attaches to it, and it is the durable seat a teardown never
-    /// closes (P4-16).
+    /// The session's primary shared view, which is the first view opened. A
+    /// client that mirrors (F-3) attaches to it, and it is the durable seat a
+    /// teardown never closes (P4-16).
     primary_view: Option<CoreViewId>,
     /// The scratch buffer every client's initial view opens onto (P4-9).
     shared_buffer: BufferId,
@@ -524,9 +523,9 @@ struct ServeLoop {
     pending_requests: HashMap<RequestId, (ConnId, Option<CommandId>)>,
     /// Which connection owns each demoted command (AL1-5): assigned at first
     /// park from the spawning segment's owner, dropped when the command
-    /// retires. An owner's disconnect leaves the entry — the command keeps
-    /// running; its owner-targeted effects simply find no session. C-g
-    /// cancellation, once wired, must clear the cancelled ids here too.
+    /// retires. An owner's disconnect leaves the entry: the command keeps
+    /// running, and its owner-targeted effects find no session. C-g
+    /// cancellation, once wired, must clear the canceled ids here too.
     command_owners: HashMap<CommandId, ConnId>,
     /// Sessions whose teardown is under way. A `client-detach` handler's
     /// effects may address the departing session itself, whose dead transport
@@ -541,18 +540,19 @@ impl ServeLoop {
         initial: Vec<ServerTransport>,
     ) -> Result<(), Disconnected> {
         let result = self.run_inner(events_rx, initial);
-        // Hot exit (WS-21): every way the loop ends lands here, so the journal
-        // catches up on the last seconds of typing before the drain below
-        // waits for it. Two rounds: the second retires the journals the
-        // first round's writes replaced, which waits on their landing.
+        // Hot exit (WS-21): every path out of the loop reaches this point, so
+        // the journal catches up on the last seconds of typing before the
+        // drain below waits for it. Two rounds: the second retires the
+        // journals the first round's writes replaced, so it waits for those
+        // writes to finish.
         journal::flush(self.runtime.lua());
         iota_lua::io_effects::drain_writes(self.runtime.lua(), std::time::Duration::from_secs(5));
         journal::flush(self.runtime.lua());
         // AL2-5: an in-flight atomic write survives the loop's return only if
-        // we wait for it — dropping the runtime aborts its task at the next
-        // await point, which is not corruption (temp + rename) but *is* a
-        // silently lost save. Every exit path funnels through here; `quit`
-        // (one client leaving a live server) never reaches it.
+        // we wait for it. Dropping the runtime aborts its task at the next
+        // await point, which does not corrupt the file (temp + rename) but
+        // *does* silently lose the save. Every exit path passes through here;
+        // `quit` (one client leaving a live server) never reaches it.
         if !iota_lua::io_effects::drain_writes(
             self.runtime.lua(),
             std::time::Duration::from_secs(5),
@@ -643,10 +643,10 @@ impl ServeLoop {
     /// Fire every due pending keychord sequence, one attributed segment per
     /// firing (AL1-4): the segment's owner is the connection that armed the
     /// sequence, so a timed-out binding's effects reach the client that typed
-    /// the prefix — this branch used to drain no effects at all. Returns
-    /// whether a firing asked the server to stop. A firing error aborts the
-    /// sweep (the remaining due sequences re-fire on the next deadline, the
-    /// pre-AL behaviour); its segment still drains so nothing bleeds forward.
+    /// the prefix. Returns whether a firing asked the server to stop. A firing
+    /// error aborts the sweep (the remaining due sequences re-fire on the next
+    /// deadline); its segment still drains, so none of its effects carry into
+    /// the next one.
     fn fire_due_segments(&mut self) -> bool {
         loop {
             let fired = {
@@ -688,10 +688,10 @@ impl ServeLoop {
     }
 
     /// Paint every due which-key hint (docs/documentation_and_polish.org
-    /// DP-7). The producer only writes the panel store, so this is no
-    /// segment: the `render_all` that follows the deadline branch carries
-    /// the panel to every connection showing the view. A failed paint is
-    /// logged; its deadline is already consumed.
+    /// DP-7). The producer only writes the panel store, so this does not open
+    /// a segment: the `render_all` that follows the deadline branch sends the
+    /// panel to every connection showing the view. A failed paint is logged;
+    /// its deadline is already consumed.
     fn fire_which_key(&mut self) {
         let Self { runtime, input, .. } = &mut *self;
         if let Err(err) = input.fire_which_key_due(runtime.lua(), Instant::now()) {
@@ -755,7 +755,7 @@ impl ServeLoop {
             // The input path's render fan-out, keyed to the owner: its windows
             // render unconditionally (the resumed command may have moved a
             // cursor without an edit), observers re-sync through the version
-            // gate — a segment that changed nothing sends nothing, so the
+            // gate. A segment that changed nothing sends nothing, so the
             // lockstep debug client is not flooded with no-op deltas. An
             // owner-less segment still broadcasts: its edits reach every
             // session through that same gate.
@@ -781,12 +781,12 @@ impl ServeLoop {
         for buffer in installed {
             self.render_buffer_windows(buffer);
         }
-        // Landed background scans (SR-5), one at a time so each install's UI
-        // effects — the async match-count echo — attribute to the connection
-        // that typed the search (the session's recorded `ctx.client`), the
-        // pump loop's owner discipline. The install painted the view's
-        // overlay, so its epoch bump makes the buffer-window render below a
-        // real repaint, not a no-op.
+        // Finished background scans (SR-5), one at a time so each install's UI
+        // effects (the async match-count echo) attribute to the connection
+        // that typed the search (the session's recorded `ctx.client`),
+        // following the pump loop's owner rule. The install painted the view's
+        // overlay, so the epoch bump is what makes the buffer-window render
+        // below repaint.
         loop {
             let landed = {
                 let Self { runtime, .. } = &mut *self;
@@ -811,9 +811,9 @@ impl ServeLoop {
         // LSP traffic (docs/lsp.org LS-2/LS-3): pump instance events
         // (deferred didOpens, exits, publishDiagnostics installs) and flush
         // due document-sync deadlines. Buffers whose diagnostics changed
-        // render like a finished background parse — a publish is not an
-        // edit (no damage, no version bump), so each window's re-render
-        // fires off the diagnostics-epoch compare instead.
+        // render like a finished background parse. A publish is not an edit
+        // (no damage, no version bump), so each window's re-render is
+        // triggered by the diagnostics-epoch compare.
         let repainted = {
             let Self { runtime, .. } = &mut *self;
             lsp::drain(runtime.lua())
@@ -826,7 +826,7 @@ impl ServeLoop {
         // runs ownerless: it dispatches what they spawned (the reload) and
         // routes their buffer-addressed reports (WS-18); an edit a handler
         // made directly reaches every session through the observer gate. The
-        // default reload's content renders when its own resumed segment lands.
+        // default reload's content renders when its own resumed segment runs.
         let changed = {
             let Self { runtime, .. } = &mut *self;
             watch::drain(runtime.lua())
@@ -853,9 +853,9 @@ impl ServeLoop {
         false
     }
 
-    /// Render every visible window of every session that shows `buffer` — the
-    /// AL1-7 install render. An attach is not an edit (no version bump, no
-    /// damage), so the version-gated observer broadcast would skip it; the
+    /// Render every visible window of every session that shows `buffer`. This
+    /// is the AL1-7 install render. An attach is not an edit (no version bump,
+    /// no damage), so the version-gated observer broadcast would skip it; the
     /// highlight repaint flag set at install makes each window's refresh
     /// regenerate its styled lines. Sessions that fail to send are torn down.
     fn render_buffer_windows(&mut self, buffer: BufferId) {
@@ -893,12 +893,12 @@ impl ServeLoop {
     /// the origin is unknowable): owner-targeted effects drop, prompts and
     /// clipboard reads resolve `nil`, global verbs still apply. In the
     /// returned flags, `gone` means the owner's session must be removed by
-    /// the caller — a send failed, or the segment asked to quit.
+    /// the caller, because a send failed or the segment asked to quit.
     fn after_segment(&mut self, owner: Option<ConnId>) -> AfterInput {
         // Replay what the segment queued via `iota.keymap.inject` — a macro's
         // keys (docs/keybinding_packages.org §7) — as ordinary input under the
         // segment's owner. First, so the sweeps below see the replayed edits
-        // and the whole macro lands in this segment's render. An ownerless
+        // and the whole macro is in this segment's render. An ownerless
         // segment feeds under the null client, as the hook drain does.
         {
             let Self {
@@ -923,7 +923,7 @@ impl ServeLoop {
         journal::note_edits(self.runtime.lua());
         // The completion-session sweep (docs/completion.org CP-3): re-derive
         // each live session's prefix and liveness. One map check when no
-        // session is open. The owner's focused view is the acting view — the
+        // session is open. The owner's focused view is the acting view, the
         // only one the CP-5 auto-trigger consult may fire for.
         let acting = owner
             .and_then(|id| self.sessions.get(&id))
@@ -932,10 +932,10 @@ impl ServeLoop {
         completion::sweep(self.runtime.lua(), acting);
         // The generic panel's sweep (docs/documentation_and_polish.org
         // DP-13): a hover or signature panel whose caret left its line or
-        // whose buffer moved on closes here, before this segment's render.
+        // whose buffer changed closes here, before this segment's render.
         panel::sweep(self.runtime.lua());
-        // Dispatch what the segment queued via `iota.command.spawn` — parked
-        // completion gathers, mainly (CS-3). Before the demotion drain, so a
+        // Dispatch what the segment queued via `iota.command.spawn`, mainly
+        // parked completion gathers (CS-3). Before the demotion drain, so a
         // spawned command that parks is owned by this segment's owner.
         self.dispatcher.drain_spawns(self.runtime.lua());
         for id in self.dispatcher.take_newly_demoted() {
@@ -960,8 +960,8 @@ impl ServeLoop {
             }
             gone = true;
         }
-        // Requests queued by a quitting/vanished owner drain as owner-gone —
-        // resolved `nil` — rather than sitting queued to bleed into the next
+        // Requests queued by a quitting/vanished owner drain as owner-gone
+        // (resolved `nil`), so they do not stay queued and carry into the next
         // segment (the pre-AL same-tick edge recorded in docs/protocol.org).
         let relay_owner = if gone { None } else { owner };
         if self.relay_client_requests(relay_owner) {
@@ -970,8 +970,8 @@ impl ServeLoop {
         self.emit_mode_changes();
         if outcome.cancel_pending {
             // End of the tail (CG1-3): the `take_newly_demoted` drain above has
-            // already landed this segment's parks, so the sweep sees fully
-            // current bookkeeping — including a prompt this same segment queued.
+            // already recorded this segment's parks, so the sweep sees fully
+            // current bookkeeping, including a prompt this same segment queued.
             self.run_cancel_sweep(if gone { None } else { owner });
         }
         AfterInput {
@@ -983,23 +983,23 @@ impl ServeLoop {
     /// The global C-g sweep (`docs/async-loop.org` §9): drop every parked
     /// command and its background job, clear the ownership and prompt
     /// bookkeeping, then sweep each subsystem registry for orphaned artifacts,
-    /// in the fixed CG1-4 order — cancel first, so the registries' "nothing
-    /// left to resume" assumption holds when their waiters drop unfired. A
-    /// completion racing past the sweep resolves against a gone id and is
-    /// discarded (`pump_one`'s stale-resumption rule); what it staged is one
-    /// bounded orphan for the next sweep. The count status goes to the acting
-    /// connection only, overriding the command's own "Quit" echo; a failed
-    /// send is ignored like the quit notification above.
+    /// in the fixed CG1-4 order. Cancelling comes first, so the registries'
+    /// "nothing left to resume" assumption holds when their waiters drop
+    /// unfired. A completion racing past the sweep resolves against a gone id
+    /// and is discarded (`pump_one`'s stale-resumption rule); what it staged is
+    /// one bounded orphan for the next sweep. The count status goes to the
+    /// acting connection only, overriding the command's own "Quit" echo; a
+    /// failed send is ignored like the quit notification above.
     fn run_cancel_sweep(&mut self, owner: Option<ConnId>) {
         let cancelled = self.dispatcher.parked_count();
         self.dispatcher.cancel_all();
         Dispatcher::clear_spawns(self.runtime.lua());
         // Queued macro keys are pending input too. The drain at the head of
-        // `after_segment` empties the queue before the sweep runs, so this is
-        // the contract's belt to that brace.
+        // `after_segment` empties the queue before the sweep runs, so this
+        // clear, which the contract asks for, is a redundant safeguard.
         InputRouter::clear_injection(self.runtime.lua());
         self.command_owners.clear();
-        // Command-bound prompt/clipboard entries drop — the late reply then
+        // Command-bound prompt/clipboard entries drop, so the late reply then
         // hits a missing entry and no-ops (CG1-6). Fire-and-forget clipboard
         // acks keep theirs: nothing is parked on them.
         self.pending_requests
@@ -1010,10 +1010,11 @@ impl ServeLoop {
         word_jobs::clear(lua);
         iota_lua::io_effects::clear(lua);
         lsp::clear_requests(lua);
-        // Sessions last: their parked gathers died with `cancel_all` above and
-        // their batch stashes with the LSP leg, so closing every session here
-        // leaves a late batch nothing to land in (S-12). The epoch bumps reach
-        // this same tick's render — every client's panel erases now.
+        // Sessions last: their parked gathers were dropped by `cancel_all`
+        // above and their batch stashes by the LSP step, so closing every
+        // session here leaves a late batch with nothing to install into
+        // (S-12). The epoch bumps reach this same tick's render, so every
+        // client's panel is erased now.
         completion::clear(lua);
         panel::clear(lua);
         if cancelled > 0
@@ -1058,8 +1059,8 @@ impl ServeLoop {
         self.note_attached();
     }
 
-    /// Tell Lua how many clients are attached, for `iota.quit` to know
-    /// whether the one leaving takes the server with it.
+    /// Tell Lua how many clients are attached, so `iota.quit` knows whether
+    /// the server stops when the quitting client leaves.
     fn note_attached(&self) {
         iota_lua::ui::set_attached(self.runtime.lua(), self.persistent, self.sessions.len());
     }
@@ -1158,8 +1159,9 @@ impl ServeLoop {
         if shutdown {
             return true;
         }
-        // The view the acting session drove — an observer mirroring it (F-3) must
-        // re-render even on a cursor-only move, which advances no buffer version.
+        // This is the view the acting session drove. An observer mirroring it
+        // (F-3) must re-render even on a cursor-only move, which advances no
+        // buffer version.
         let acting_core = self
             .sessions
             .get(&id)
@@ -1174,11 +1176,11 @@ impl ServeLoop {
 
     /// The after-input step for the acting session `id` (P4-21/24/25): drain
     /// the input segment attributed to the actor (AL1-4), then render the
-    /// actor's visible windows. The render stays last — it is the client's
-    /// sync point. Demoted commands are *not* resumed here: their completions
-    /// arrive as [`ServerEvent::Wake`] and run as their owners' own segments
-    /// (AL1-3). `gone` reports whether the actor must be removed; `shutdown`
-    /// whether a command asked the server to stop.
+    /// actor's visible windows. The render stays last because it is the
+    /// client's sync point. Demoted commands are *not* resumed here: their
+    /// completions arrive as [`ServerEvent::Wake`] and run as their owners'
+    /// own segments (AL1-3). `gone` reports whether the actor must be removed;
+    /// `shutdown` whether a command asked the server to stop.
     fn after_input(&mut self, id: ConnId) -> AfterInput {
         let flags = self.after_segment(Some(id));
         if flags.shutdown {
@@ -1199,7 +1201,7 @@ impl ServeLoop {
     /// anything else (unknown id, wrong connection) is ignored. A matched entry
     /// carrying a [`CommandId`] resolves that command with the answer; the
     /// resolve rings the doorbell, so the resume runs as the next event's own
-    /// attributed segment (AL1-3) — same-thread FIFO keeps it effectively
+    /// attributed segment (AL1-3). Same-thread FIFO keeps it effectively
     /// immediate. An entry with no command (a fire-and-forget write's `Ack`)
     /// is just dropped.
     fn handle_response(
@@ -1235,7 +1237,7 @@ impl ServeLoop {
     }
 
     /// Drain the UI-effect queue after a Lua segment (P4-19/25, AL1-4).
-    /// Status/message effects go to the segment's owner only — `None` (the
+    /// Status/message effects go to the segment's owner only. `None` (the
     /// owner already left) drops them; the buffer-addressed forms
     /// ([`UiEffect::BufferStatus`], [`UiEffect::BufferMessage`], WS-18) go to
     /// every session with a visible window on the buffer, owner or not. A
@@ -1391,9 +1393,9 @@ impl ServeLoop {
     /// request id. A `Prompt`/`ClipboardRead` keeps its parked [`CommandId`] so the
     /// eventual response resumes it; a `ClipboardWrite` is fire-and-forget (`None`).
     /// If the owner is already gone (`None`, or its session vanished), the parked
-    /// command is resolved with `nil` so it never waits forever — a slept command
-    /// prompting after its client left gets a declined prompt, not a hang.
-    /// Returns whether a send to the owner failed.
+    /// command is resolved with `nil` so it never waits forever: a slept
+    /// command prompting after its client left gets a declined prompt, not a
+    /// hang. Returns whether a send to the owner failed.
     fn relay_client_requests(&mut self, owner: Option<ConnId>) -> bool {
         let requests = match self.runtime.lua().app_data_ref::<ClientRequests>() {
             Some(queue) => queue.drain(),
@@ -1440,8 +1442,8 @@ impl ServeLoop {
     }
 
     /// Drain the mode-change queue (P4-24) and send `ModeChanged` to every session
-    /// focused on the transitioned view — mirrors included, translated to each
-    /// session's own wire id. Chained hook transitions emit one message each.
+    /// focused on the transitioned view (mirrors included, translated to each
+    /// session's own wire id). Chained hook transitions emit one message each.
     /// Runs before the render, which stays the client's sync point.
     fn emit_mode_changes(&mut self) {
         let changes = match self.runtime.lua().app_data_ref::<ModeChanges>() {
@@ -1691,9 +1693,9 @@ impl ServeLoop {
             if let Some(mut editor) = runtime.lua().app_data_mut::<Editor>() {
                 for &core in &to_close {
                     capture_snapshot(&editor, core, &mut snapshots);
-                    // A buffer close (`kill-buffer`, `workspace-close`) takes
-                    // its views with it before the diff runs; the view being
-                    // gone already is the outcome the close wanted.
+                    // A buffer close (`kill-buffer`, `workspace-close`) closes
+                    // its views before the diff runs, so a view that is already
+                    // gone is the expected outcome.
                     match editor.close_view(core) {
                         Ok(()) | Err(iota_core::error::Error::ViewNotFound) => {}
                         Err(err) => {
@@ -1719,7 +1721,7 @@ impl ServeLoop {
     /// resumes rather than waiting forever on a vanished client.
     ///
     /// F-6 routes slow-client *eviction* here too: a peer whose outbound queue
-    /// overflowed is torn down by exactly this path (P4-31), distinguished only
+    /// overflowed is torn down by this same path (P4-31), distinguished only
     /// by the warning it logs.
     ///
     /// Re-entry for a session already being removed is a no-op: its detach
@@ -1756,8 +1758,8 @@ impl ServeLoop {
         self.note_attached();
         if session.transport.evicted() {
             // F-6: this connection was dropped for not draining its socket, not
-            // by the user leaving — worth saying out loud, since from the
-            // client's side it looks like the server vanished.
+            // by the user leaving. Log it, since from the client's side it
+            // looks like the server vanished.
             log::warn!(
                 "evicted client {id}: it stopped reading and its outbound queue overflowed \
                  (docs/protocol.org P4-31); reconnecting resyncs from scratch"
@@ -1795,21 +1797,22 @@ impl ServeLoop {
     }
 
     /// Fire `client-detach` `{ client }` for session `id` (WS-13), before any
-    /// of its teardown so its views are still alive to the handlers. Half the
-    /// ways a session ends never run a Lua command — a `Goodbye`, a hangup —
-    /// so this is the seam that lets session state be saved for them.
+    /// of its teardown so the handlers can still see its views. Half the ways
+    /// a session ends (a `Goodbye`, a hangup) never run a Lua command, so this
+    /// is where their session state can be saved.
     ///
     /// Runs as an ownerless dispatched coroutine rather than a bare hook call
-    /// so a handler may park: the `iota.fs.*` shims refuse a context that
-    /// cannot. A write it stages is spawned by the dispatch itself, and lands
-    /// in the in-flight set AL2-5's shutdown drain waits on. What the segment
-    /// queues drains here, ownerless and narrowly — spawns and UI effects
-    /// only, so nothing bleeds into the next segment's owner. The full
-    /// `after_segment` tail must not run here: `remove_session` is reached
-    /// from inside other segments' drains (a failed send to a non-owner), and
-    /// a nested request relay would resolve the enclosing owner's own prompt
-    /// `nil`. A detach handler therefore cannot prompt, inject keys, cancel
-    /// or ask for a shutdown; those are dropped with a warning.
+    /// so a handler may park: the `iota.fs.*` shims reject a context that
+    /// cannot. A write it stages is spawned by the dispatch itself, and is
+    /// added to the in-flight set that AL2-5's shutdown drain waits on. What
+    /// the segment queues is drained here with no owner, and the drain covers
+    /// only spawns and UI effects, so nothing carries into the next segment's
+    /// owner. The full `after_segment` tail must not run here:
+    /// `remove_session` is reached from inside other segments' drains (a
+    /// failed send to a non-owner), and a nested request relay would resolve
+    /// the enclosing owner's own prompt `nil`. A detach handler therefore
+    /// cannot prompt, inject keys, cancel or ask for a shutdown; those are
+    /// dropped with a warning.
     fn fire_client_detach(&mut self, id: ConnId) {
         {
             let Self {
@@ -1900,8 +1903,8 @@ impl ServeLoop {
 }
 
 /// The views from `candidates` that must be closed now, sparing (a) the session
-/// `primary` (the durable seat) and (b) any view in `spared` — a view another
-/// live connection still references or shows. Deduplicated, since a core may
+/// `primary` (the durable seat) and (b) any view in `spared` (one that another
+/// live connection still references or shows). Deduplicated, since a core may
 /// reach the candidate set under several wire ids (a mirror is a second
 /// registration). Shared by the F-4 disconnect teardown (candidates = the
 /// departing connection's registered views, spared = every other connection's
@@ -1955,13 +1958,13 @@ fn capture_snapshot(
     }
 }
 
-/// Release the per-view state that lives outside the `Editor` for views the
-/// server has just destroyed: the router's pending input, the background
+/// Release the per-view state kept outside the `Editor` for views the server
+/// has just destroyed: the router's pending input, the background
 /// search scan, the completion session (plus its bookkeeping) and the
 /// generic panel store directly, everything else through the `view-closed`
 /// hook, which fires last, carrying the view's entry in `snapshots`. Runs
-/// after the `Editor` borrow drops — every leg but the router, search and
-/// panel ones calls Lua.
+/// after the `Editor` borrow drops, because every step except the router,
+/// search and panel ones calls Lua.
 fn forget_view_state<'a>(
     runtime: &LuaRuntime,
     closed: impl IntoIterator<Item = &'a CoreViewId>,
@@ -1977,7 +1980,7 @@ fn forget_view_state<'a>(
 }
 
 /// The current version of the buffer a view shows (0 if the view or buffer is
-/// gone) — the observer-broadcast staleness signal (P4-10).
+/// gone). This is the observer-broadcast staleness signal (P4-10).
 fn view_buffer_version(runtime: &LuaRuntime, core: CoreViewId) -> u64 {
     let Some(editor) = runtime.lua().app_data_ref::<Editor>() else {
         return 0;
@@ -2008,11 +2011,12 @@ struct Connection {
     /// window's width (P4-26).
     width: u64,
     /// The fractional split layout this connection last received (G3-3), as
-    /// `(view, fx, fy, fw, fh)` in `0..1`. `None` for a never-split connection —
-    /// the implicit single window over the focused view (its visible set is then
-    /// `{focused}`). Cached so a terminal `Resize` reflows by re-multiplying the
-    /// fractions with no Lua round trip, and so the visibility diff (G3-4) knows
-    /// what this connection was showing before a new layout arrived.
+    /// `(view, fx, fy, fw, fh)` in `0..1`. `None` for a never-split connection,
+    /// which has the implicit single window over the focused view (its visible
+    /// set is then `{focused}`). Cached so a terminal `Resize` reflows by
+    /// re-multiplying the fractions with no Lua round trip, and so the
+    /// visibility diff (G3-4) knows what this connection was showing before a
+    /// new layout arrived.
     layout: Option<Vec<LayoutFrame>>,
     /// The views of a split this client attached or detached out of, until
     /// those that nobody shows are closed.
@@ -2163,7 +2167,7 @@ struct EffectOutcome {
     cancel_pending: bool,
 }
 
-/// What the feed step decided a message needs next — the after-input step and
+/// What the feed step decided a message needs next. The after-input step and
 /// the observer broadcast run against the whole session map afterwards.
 enum Routed {
     /// A request (Hello/AttachView) that replied and rendered itself.
@@ -2220,7 +2224,7 @@ fn handle_request(
             log::info!("client {client_name:?} connected (protocol {version:?})");
 
             // Each client opens its *own* view onto the *shared* scratch buffer
-            // (P4-9): independent views, shared state.
+            // (P4-9).
             let opened = match runtime.lua().app_data_mut::<Editor>() {
                 Some(mut editor) => {
                     // Somebody may have closed it.
@@ -2241,7 +2245,7 @@ fn handle_request(
                     return transport.send(reject("failed to open view", id));
                 }
             };
-            // The first view opened is the session's primary — the one a later
+            // The first view opened is the session's primary, the one a later
             // client mirrors (F-3).
             primary_view.get_or_insert(core_view);
             let wire_view = conn.register_view(core_view);
@@ -2307,7 +2311,7 @@ fn handle_request(
                 result: Ok(ServerResponse::AttachView { view: wire_view }),
             })?;
             // P4-26: focus moved to the mirrored view, so the layout's window
-            // now names it — re-emit before the render.
+            // now names it. Re-emit the layout before the render.
             if let Some(layout) = layout_notification(conn) {
                 transport.send(FromServer::Notification(layout))?;
             }
@@ -2337,9 +2341,9 @@ fn layout_notification(conn: &Connection) -> Option<ServerNotification> {
 /// Map a fractional edge (`0..1`) to a cell column/row over an `extent`-cell axis
 /// (G3-3). Rounds then clamps so the `f64`→`u32` cast can neither truncate a
 /// boundary nor wrap. Edge-stable by construction: a window's right edge
-/// (`round((fx+fw)·W)`) and its neighbour's left edge (`round(fx'·W)`, where
+/// (`round((fx+fw)·W)`) and its neighbor's left edge (`round(fx'·W)`, where
 /// `fx' == fx+fw`) round the *same* value, so rects tile with no gap or overlap,
-/// and the last window's `fx+fw == 1.0` lands exactly on `extent`.
+/// and the last window's `fx+fw == 1.0` comes out equal to `extent`.
 fn frac_to_cell(frac: f64, extent: u64) -> u32 {
     let extent = extent as f64;
     (frac * extent).round().clamp(0.0, extent) as u32
@@ -2348,8 +2352,8 @@ fn frac_to_cell(frac: f64, extent: u64) -> u32 {
 /// The viewport (text) rows a window `height` cells tall gives its view (G3-6):
 /// in a real split (two or more emitted windows) one row is the window's status
 /// bar, but a one-window layout draws no status row at all (vim `laststatus=1`,
-/// the G-3 as-built rule the TUI paints by) — a collapsed split must get its
-/// full height back or its last text row goes permanently unrendered. At least
+/// the G-3 as-built rule the TUI paints by). A collapsed split must therefore
+/// get its full height back, or its last text row is never rendered. At least
 /// one row, so a degenerate window still renders a line.
 fn viewport_rows(window_height: u32, split: bool) -> u64 {
     let rows = if split {
@@ -2591,10 +2595,10 @@ fn handle_notification(
         }
         ClientNotification::Goodbye => return Ok(Flow::Quit),
         // G4-4: only left-press is meaningful in v1 (the client sends nothing
-        // else); route it through the ordinary command seam as `mouse-click`
+        // else); route it through the ordinary command path as `mouse-click`
         // so it gets a fresh coroutine, an undo boundary, and the standard
         // after-input render like any other command. The acting view is the
-        // *clicked* one, named by the event's own `view` field — not the
+        // *clicked* one, named by the event's own `view` field. It is not the
         // `core_view` resolved above, which is this connection's focus and
         // may be a different window in a split. An unresolvable view (a wire
         // id this connection never registered) is ignored, not an error: a
@@ -2620,10 +2624,10 @@ fn handle_notification(
 }
 
 /// Run a named command through the Lua command registry. Lifecycle verbs
-/// (`quit`/`shutdown`) are no longer special-cased here (P4-19): they flow as
-/// ordinary commands that enqueue effects the loop turns into flow control.
-// G3-2 threaded the acting client through the feed path; this thin wrapper picks
-// up the extra argument.
+/// (`quit`/`shutdown`) are not special-cased here (P4-19): they are ordinary
+/// commands that enqueue effects the loop turns into flow control.
+// The extra argument is the acting client, which G3-2 threads through the feed
+// path.
 #[allow(clippy::too_many_arguments)]
 fn execute_command(
     runtime: &LuaRuntime,
@@ -2776,7 +2780,7 @@ fn render_focused(
 ///
 /// This is the sole chokepoint that sends a `ViewSnapshot`/`ViewDelta` to a
 /// connection (G5-3): every render path — Hello, split registration, attach,
-/// resize/resync, and the ordinary after-input render — funnels through here,
+/// resize/resync, and the ordinary after-input render — goes through here,
 /// so the buffer-identity diff below runs exactly once per render message
 /// rather than being duplicated at each call site.
 fn render_view(
@@ -2826,8 +2830,8 @@ fn render_view(
     }
     conn.last_render.insert(wire_view, state);
     // Any styles interned since this connection last looked must reach it
-    // before the spans that reference them (docs/treesitter.org §6, HL-4) —
-    // a fresh connection replays the whole backlog here.
+    // before the spans that reference them (docs/treesitter.org §6, HL-4).
+    // A fresh connection replays the whole backlog here.
     let (new_styles, mark) = iota_lua::highlight::styles_since(runtime.lua(), conn.style_mark);
     conn.style_mark = mark;
     if !new_styles.is_empty() {
@@ -2985,9 +2989,8 @@ fn window_place(runtime: &LuaRuntime, conn: &Connection, wire: WireViewId) -> Op
 
 // ── Key normalization (keymap design §3) ─────────────────────────────
 //
-// The server owns the protocol→token mapping: it is the single source of truth
-// for the canonical notation, kept here (next to the wire types) so `iota-lua`
-// never sees a `KeyEvent`.
+// The server maps protocol keys to tokens. The canonical notation is defined
+// only here, next to the wire types, so `iota-lua` never sees a `KeyEvent`.
 
 /// Normalize a [`KeyEvent`] to its canonical token (`"a"`, `"C-x"`, `"<cr>"`,
 /// `"M-<tab>"`). Returns `None` only for codes with no token form.
@@ -3017,7 +3020,7 @@ fn char_mods(modifiers: &Modifiers) -> String {
     prefix
 }
 
-/// Modifier prefix for a named key — `S-` is meaningful here (e.g. `S-<tab>`).
+/// Modifier prefix for a named key. `S-` is meaningful here (e.g. `S-<tab>`).
 fn named_mods(modifiers: &Modifiers) -> String {
     let mut prefix = char_mods(modifiers);
     if modifiers.shift {
@@ -3166,7 +3169,7 @@ mod tests {
             other => panic!("expected layout, got {other:?}"),
         }
         // G5-3: the first render for any (connection, view) is always preceded
-        // by a `ViewInfo` — here a scratch buffer, so its path is `None`.
+        // by a `ViewInfo`. Here it is a scratch buffer, so its path is `None`.
         match client.recv().unwrap() {
             FromServer::Notification(ServerNotification::ViewInfo(info)) => {
                 assert_eq!(info.view, WireViewId(0));
@@ -3193,7 +3196,7 @@ mod tests {
     }
 
     /// Typing text produces a damaged-line delta covering exactly the edited
-    /// line — proving the path runs through Lua self-insert *and* the
+    /// line, which shows that the path runs through Lua self-insert *and* the
     /// damage-tracking render (DESIGN §6.3).
     #[test]
     fn text_input_produces_a_one_line_delta() {
@@ -3377,9 +3380,10 @@ mod tests {
         handle.join().unwrap().unwrap();
     }
 
-    /// A tree that lands in the background restyles lines nobody edited, at a
-    /// version every window has already drawn. The first window to render
-    /// drains that damage, so the others need telling some other way.
+    /// A tree that arrives from a background parse restyles lines that were
+    /// not edited, at a version every window has already drawn. The first
+    /// window to render drains that damage, so the others must be told another
+    /// way.
     #[test]
     fn a_background_reparse_restyles_every_window() {
         let (client_a, server_a) = in_process();
@@ -3452,10 +3456,10 @@ mod tests {
 
     /// A client attaching after styles are already interned (RV-K1) opens a
     /// fresh view onto the shared scratch buffer (P4-9) and so gets a full
-    /// snapshot on its first render — which must not reference any style id
-    /// its own `StyleTable` stream hasn't announced yet. Pre-fix, the
-    /// registry's drain was global and one-shot: A's earlier render had
-    /// already emptied it, so B's snapshot styled spans with ids B never saw.
+    /// snapshot on its first render, which must not reference any style id
+    /// its own `StyleTable` stream hasn't announced yet. This guards against a
+    /// global, one-shot registry drain: A's earlier render empties it, so B's
+    /// snapshot styles spans with ids B never saw.
     #[test]
     fn late_joining_client_receives_the_style_backlog() {
         let (client_a, server_a) = in_process();
@@ -3546,12 +3550,12 @@ mod tests {
     /// styles interned afterward by another connection: B's next render,
     /// reached through `broadcast_to_observers` rather than its own input,
     /// must carry a `StyleTable` covering every id its spans reference.
-    /// Pre-fix, the registry's one-shot drain belonged to whichever
-    /// connection rendered first (A here), leaving B's later resync — which
-    /// carries the already-attached highlighting but finds the shared
-    /// `pending` queue already emptied — with undeclared ids. Attaching a
-    /// language alone bumps no buffer version, so B is only resynced once A
-    /// edits again after the attach; that resync is the one under test.
+    /// This guards against a one-shot registry drain that belongs to whichever
+    /// connection renders first (A here): B's later resync carries the
+    /// already-attached highlighting, finds the shared `pending` queue already
+    /// emptied, and is left with undeclared ids. Attaching a language alone
+    /// bumps no buffer version, so B is only resynced once A edits again after
+    /// the attach; that resync is the one under test.
     #[test]
     fn a_second_client_receives_styles_interned_after_it_attached() {
         let (client_a, server_a) = in_process();
@@ -3569,8 +3573,9 @@ mod tests {
             }))
             .unwrap();
         client_a.recv().unwrap(); // A's own (unstyled) delta
-        // B's resync from that same edit, still unstyled (no language yet) —
-        // drained here so the assertion below cannot pass against it by accident.
+        // B's resync from that same edit, still unstyled (no language yet). It
+        // is drained here so the assertion below cannot pass against it by
+        // accident.
         loop {
             if let FromServer::Notification(
                 ServerNotification::ViewDelta(_) | ServerNotification::ViewSnapshot(_),
@@ -3679,7 +3684,8 @@ mod tests {
     }
 
     /// Undoing through the neutral `C-z` binding damages the restored line and
-    /// arrives as a delta — undo/redo shares the mutation path damage rides on.
+    /// arrives as a delta, because undo/redo uses the same mutation path that
+    /// records damage.
     #[test]
     fn undo_arrives_as_a_damaged_line_delta() {
         let (client, server) = in_process();
@@ -3769,7 +3775,7 @@ mod tests {
     }
 
     /// KS-9 (docs/keybinding_packages.org §7): tokens a command queues with
-    /// `iota.keymap.inject` replay inside the segment that queued them — the
+    /// `iota.keymap.inject` replay inside the segment that queued them: the
     /// key's first render already carries the replayed keys' edits, and
     /// nothing waits for the next keystroke.
     #[test]
@@ -3815,9 +3821,9 @@ mod tests {
     }
 
     /// Handshake + drain the Hello response, style table, layout, the scratch
-    /// `ViewInfo` (G5-3: the first render for any view always precedes with
-    /// one), and the initial snapshot (F-5 P4-26 added the layout ahead of
-    /// the snapshot).
+    /// `ViewInfo` (G5-3: the first render for any view is always preceded by
+    /// one), and the initial snapshot (the layout precedes the snapshot, F-5
+    /// P4-26).
     fn hello(client: &iota_protocol::ClientTransport) {
         client
             .send(FromClient::Request {
@@ -4079,8 +4085,8 @@ mod tests {
         );
     }
 
-    /// A config that fails to load must not leave the editor silent: the
-    /// default keymap opens and the first render says why (DP-11).
+    /// A config that fails to load must be reported: the default keymap opens
+    /// and the first render says why (DP-11).
     #[test]
     fn a_failing_init_lua_is_echoed_on_the_first_render_and_the_editor_opens_anyway() {
         let dir = tempfile::tempdir().unwrap();
@@ -4152,7 +4158,7 @@ mod tests {
     fn two_clients_share_buffer_state() {
         // Two connections onto one server open independent views on the *same*
         // scratch buffer (P4-9), so one client's edit is broadcast to the other
-        // (P4-10) — the F-2 milestone.
+        // (P4-10). This is the F-2 milestone.
         let (client_a, server_a) = in_process();
         let (client_b, server_b) = in_process();
         let handle = std::thread::spawn(move || {
@@ -4179,8 +4185,8 @@ mod tests {
         handle.join().unwrap().unwrap();
     }
 
-    /// A client that has run no command yet follows a kill of the buffer it
-    /// looks at, as one that has.
+    /// A client that has not run a command yet follows a kill of the buffer it
+    /// is looking at, the same as a client that has.
     #[test]
     fn killing_a_buffer_another_client_shows_moves_that_client_on() {
         let (client_a, server_a) = in_process();
@@ -4229,7 +4235,7 @@ mod tests {
         hello(&client_b);
         client_b.send(text_input("here")).unwrap();
         recv_text_containing(&client_b, "here");
-        // The primary view died with the buffer, and has a successor.
+        // The primary view was closed with the buffer and has a successor.
         client_b
             .send(FromClient::Request {
                 id: RequestId(1),
@@ -4321,9 +4327,9 @@ mod tests {
 
     #[test]
     fn a_mirroring_client_shares_the_cursor() {
-        // Client B mirrors A's (primary) view, so A moving its cursor moves B's
-        // — they are the *same* view (F-3), not two independent views on one
-        // buffer.
+        // Client B mirrors A's (primary) view, so A moving its cursor moves
+        // B's. They are the *same* view (F-3), not two independent views on
+        // one buffer.
         let (client_a, server_a) = in_process();
         let (client_b, server_b) = in_process();
         let handle = std::thread::spawn(move || {
@@ -4332,7 +4338,7 @@ mod tests {
 
         hello(&client_a);
         // A types "ab" (round-tripping each render so the edits are committed
-        // before B connects — no race on the merged channel).
+        // before B connects, so there is no race on the merged channel).
         for ch in ['a', 'b'] {
             client_a
                 .send(FromClient::Notification(ClientNotification::Key(
@@ -4360,8 +4366,8 @@ mod tests {
 
     #[test]
     fn text_input_applies_while_a_second_client_is_connected() {
-        // Found at GC-1 (KNOWN-ISSUES): with any second client connected — no
-        // mirror needed — the first client's `TextInput` was silently dropped
+        // Found at GC-1 (KNOWN-ISSUES): with any second client connected (no
+        // mirror needed), the first client's `TextInput` was silently dropped
         // while its `Key` events kept working.
         let (client_a, server_a) = in_process();
         let (client_b, server_b) = in_process();
@@ -4423,15 +4429,15 @@ mod tests {
 
     #[test]
     fn text_input_commits_and_reaches_a_mirror_after_attach() {
-        // The full shape of GC-1's mirror smoke, over the daemon's real accept
-        // path: A opens a file (an *async* load — its render splits per AL-2,
-        // which is what desynced the lockstep debug client and produced the
+        // GC-1's mirror smoke in full, over the daemon's real accept path: A
+        // opens a file (an *async* load, so its render splits per AL-2; that
+        // split desynced the lockstep debug client and produced the
         // misdiagnosed "TextInput dropped under multi-client" report), B
         // attaches as a mirror, and only then does A move and commit text.
         // Both connections must converge on the committed content. Assertions
-        // drain to a sentinel and judge cumulative text — never recv
-        // positions (AL-2) — because unsolicited pushes (the load render, the
-        // P4-10 mirror re-sync) interleave freely here.
+        // drain to a sentinel and judge cumulative text, never recv positions
+        // (AL-2), because unsolicited pushes (the load render, the P4-10
+        // mirror re-sync) interleave freely here.
         let dir = tempfile::tempdir().unwrap();
         let file = format!("{}/smoke.rs", dir.path().display());
         fs_err::write(&file, "fn main() {\n}\n").unwrap();
@@ -4577,9 +4583,10 @@ mod tests {
 
     #[test]
     fn vim_colon_q_quits_the_session() {
-        // The vim `:q` ex-command flows feed_command → Lua `quit` → effect → flow
-        // control (P4-19), shutting this one session down; serve returns on the
-        // non-persistent path once it is the last client.
+        // The vim `:q` ex-command runs feed_command, then Lua `quit`, whose
+        // effect the loop turns into flow control (P4-19), shutting this one
+        // session down; serve returns on the non-persistent path once it is
+        // the last client.
         let (client, server) = in_process();
         let handle = std::thread::spawn(move || {
             let srv = Server::new().unwrap();
@@ -4608,8 +4615,8 @@ mod tests {
 
     /// cua's `C-q` (G2-5) is a server quit end to end: the chord resolves in the
     /// package keymap, the `quit` command's effect shuts the session down, and
-    /// the client is told — the flow the TUI relies on now that its local
-    /// intercept is gone.
+    /// the client is told. The TUI relies on this flow because it does not
+    /// intercept the key itself.
     #[test]
     fn cua_ctrl_q_quits_the_session() {
         let (client, server) = in_process();
@@ -4666,7 +4673,7 @@ mod tests {
         drop(c1);
 
         // Client 2 connects after client 1 is gone; its initial snapshot must
-        // carry "X" — the shared buffer persisted with zero clients.
+        // carry "X", because the shared buffer persisted with zero clients.
         let c2 = iota_protocol::connect(&path).unwrap();
         c2.send(FromClient::Request {
             id: RequestId(0),
@@ -4718,9 +4725,10 @@ mod tests {
     // ── Slice F-6: non-blocking socket sends ──────────────────────────────
 
     /// A client that completes `Hello` by hand and then *never reads*, so its
-    /// receive buffer fills and stays full — the stalled peer of F-6. Framed
-    /// directly (length prefix + `encode`) because a `ClientTransport` would
-    /// spawn a reader thread and drain the very buffer the test needs full.
+    /// receive buffer fills and stays full. This is the stalled peer of F-6.
+    /// Framed directly (length prefix + `encode`) because a `ClientTransport`
+    /// would spawn a reader thread and drain the very buffer the test needs
+    /// full.
     #[cfg(unix)]
     fn stalled_client(path: &str) -> std::os::unix::net::UnixStream {
         use std::io::Write;
@@ -4810,10 +4818,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_evicted_client_is_torn_down_like_any_disconnect() {
-        // P4-31: overflowing the outbound queue drops the *connection*, and
-        // that lands on the server's ordinary `Disconnected` teardown — the
-        // evicted peer sees its buffered prefix and then EOF, exactly as if
-        // the server process had gone away, and the daemon stops cleanly.
+        // P4-31: overflowing the outbound queue drops the *connection*, which
+        // takes the server's ordinary `Disconnected` teardown path. The
+        // evicted peer sees its buffered prefix and then EOF, as if the server
+        // process had gone away, and the daemon stops cleanly.
         use std::io::Read;
 
         let dir = tempfile::tempdir().unwrap();
@@ -4904,7 +4912,7 @@ mod tests {
             .unwrap();
         client_b.send(char_key('Z')).unwrap();
 
-        // The insert lands in B's own view (wire id 0, caret was at origin),
+        // The insert goes into B's own view (wire id 0, caret was at origin),
         // making "Zab" with B's caret at column 1.
         loop {
             let msg = client_b.recv().unwrap();
@@ -4991,8 +4999,8 @@ mod tests {
 
     #[test]
     fn attach_before_hello_is_rejected() {
-        // `AttachView` before `Hello` used to silently drive the primary view
-        // unversioned; it is now rejected (P4-20).
+        // `AttachView` before `Hello` is rejected (P4-20): it would otherwise
+        // drive the primary view with no version negotiated.
         let (client, server) = in_process();
         let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
 
@@ -5223,8 +5231,8 @@ mod tests {
         }
     }
 
-    /// A command that prompts and inserts the answer, or reports a cancel — the
-    /// full P4-21 suspend/resume round trip driven from Lua.
+    /// A command that prompts and inserts the answer, or reports a cancel. This
+    /// drives the full P4-21 suspend/resume round trip from Lua.
     const ASK_COMMAND: &str = r#"
         iota.command.define("ask", function(ctx)
             local a = iota.prompt("Name? ")
@@ -5359,7 +5367,7 @@ mod tests {
             })
             .unwrap();
 
-        // A answers for real — proving the request was never consumed by B.
+        // Now A answers, which proves that B did not consume the request.
         client_a
             .send(FromClient::Response {
                 id,
@@ -5377,7 +5385,7 @@ mod tests {
 
     #[test]
     fn disconnect_with_pending_prompt_resolves_nil() {
-        // A client that drops with a prompt outstanding must not wedge the loop
+        // A client that drops with a prompt outstanding must not hang the loop
         // (P4-21 tail): its parked command is resolved `nil` on teardown, and the
         // server keeps serving the other client.
         let (client_a, server_a) = in_process();
@@ -5540,7 +5548,7 @@ mod tests {
                 },
             })
             .unwrap();
-        // Response, style table, then the layout — before the initial snapshot.
+        // Response, style table, then the layout, before the initial snapshot.
         client.recv().unwrap();
         client.recv().unwrap();
         match client.recv().unwrap() {
@@ -5744,7 +5752,8 @@ mod tests {
     #[test]
     fn caret_past_bottom_scrolls_the_view() {
         // G1-1: driving the caret below the last visible row scrolls the view so
-        // it reappears at the bottom row — a snapshot with the corrected top.
+        // it reappears at the bottom row. The render is a snapshot with the
+        // corrected top.
         let (client, server) = in_process();
         let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
 
@@ -5779,8 +5788,8 @@ mod tests {
 
         hello(&client);
 
-        // 23 newlines put the caret on line 23 — the last visible row of the
-        // default 24-row window — with top_line still 0.
+        // 23 newlines put the caret on line 23, the last visible row of the
+        // default 24-row window, with top_line still 0.
         client
             .send(FromClient::Notification(ClientNotification::TextInput {
                 text: "\n".repeat(23),
@@ -5806,8 +5815,9 @@ mod tests {
     #[test]
     fn wheel_peek_survives_and_caret_snaps_back() {
         // G1-4: a `ViewportMoved` (wheel) peek leaves the caret alone, so the
-        // caret-moved gate (G1-1) does not snap it back — the peeked top holds.
-        // The next caret motion then trips the clamp and pulls the view back.
+        // caret-moved gate (G1-1) does not snap it back and the peeked top
+        // holds. The next caret motion then trips the clamp and pulls the view
+        // back.
         let (client, server) = in_process();
         let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
 
@@ -8006,7 +8016,7 @@ mod tests {
         let (first_view, first_text, _) = render_parts(&recv_render(&client)).unwrap();
         assert_eq!(first_view, new_view);
         assert_eq!(first_text, "hello", "the new view shows the shared buffer");
-        // The original window re-syncs (its rect shrank) — same text.
+        // The original window re-syncs (its rect shrank) with the same text.
         let (second_view, second_text, _) = render_parts(&recv_render(&client)).unwrap();
         assert_eq!(second_view, orig_view, "the sibling window re-syncs");
         assert_eq!(second_text, "hello", "both windows show the same buffer");
@@ -8021,8 +8031,8 @@ mod tests {
     fn resize_window_command_reshapes_the_cell_rects() {
         // W-1 end to end: `resize-window height 0.1` shifts the stacked split
         // to 0.6/0.4, and the server's cell math turns that into 14/10 rows of
-        // the 24-row drawable area (edge-stable rounding at 14.4). Zero wire
-        // changes: the same LayoutUpdate shape carries the new rects.
+        // the 24-row drawable area (edge-stable rounding at 14.4). This needs
+        // no wire change: the same LayoutUpdate message carries the new rects.
         let (client, server) = in_process();
         let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
 
@@ -8054,8 +8064,8 @@ mod tests {
     #[test]
     fn focus_next_routes_input_to_the_other_window() {
         // After a split (focus on the new window), `focus-next` moves focus back
-        // to the original, so subsequent input edits the original view — with an
-        // independent caret from the new window's (G3-2/G3-5).
+        // to the original, so subsequent input edits the original view, which
+        // has a caret independent of the new window's (G3-2/G3-5).
         let (client, server) = in_process();
         let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
 
@@ -8104,9 +8114,9 @@ mod tests {
     #[test]
     fn a_wake_segment_results_fill_reaches_the_owner() {
         // A parked command that splits and fills the results window on
-        // *resume* (the lsp-references shape, docs/lsp.org §7): the wake
+        // *resume* (as lsp-references does, docs/lsp.org §7): the wake
         // segment's layout, content render, and status must all reach the
-        // owning client — AL1-4's attribution, exercised past the park.
+        // owning client. This exercises AL1-4's attribution past the park.
         let (client, server) = in_process();
         let handle = std::thread::spawn(move || {
             let srv = Server::new().unwrap();
@@ -8210,7 +8220,8 @@ mod tests {
     fn close_window_closes_the_orphaned_view() {
         // `close-window` drops back to one full-area window and reaps the view no
         // window shows (G3-4). The session primary survives, so a later mirror
-        // still attaches to it — the behavioural proof the reap spared the seat.
+        // still attaching to it is the behavioral proof that the reap spared
+        // the seat.
         let (client_a, server_a) = in_process();
         let (client_b, server_b) = in_process();
         let handle = std::thread::spawn(move || {
@@ -8265,7 +8276,7 @@ mod tests {
 
     /// A runtime with the full core policy layer over one buffer in one
     /// view (exposed to Lua as `buf` / `view`), without a server around
-    /// it — the construction the seam tests below drive directly.
+    /// it. The tests below drive this construction directly.
     fn policy_runtime(text: &str) -> (LuaRuntime, CoreViewId) {
         let runtime = LuaRuntime::new(Editor::new()).unwrap();
         ui::install(runtime.lua()).unwrap();
@@ -8322,7 +8333,7 @@ mod tests {
         assert_eq!(panel_row_text(&panel), ["doc"]);
         assert_eq!(panel.selected, None);
 
-        // Closing it is a change too — the close must reach the client.
+        // Closing it is a change too, and the close must reach the client.
         runtime.exec(r#"iota.panel.close(view, "hover")"#).unwrap();
         let third = draw(Some(second.clone()));
         assert!(third.panel_epoch > second.panel_epoch);
@@ -8331,9 +8342,9 @@ mod tests {
 
     #[tokio::test]
     async fn closing_a_view_drops_its_panels_and_fires_view_closed_last() {
-        // DP-12: the generic store is a `forget_view_state` leg of its own,
-        // and the `view-closed` hook fires from the seam after every leg,
-        // not from inside completion's.
+        // DP-12: the generic store is a separate step in `forget_view_state`,
+        // and the `view-closed` hook fires from `forget_view_state` after
+        // every step, not from inside completion's.
         let (runtime, view) = policy_runtime("hello\n");
         runtime
             .exec(
@@ -8350,8 +8361,9 @@ mod tests {
         }
         forget_view_state(&runtime, std::iter::once(&view), HashMap::new());
         assert!(!iota_lua::panel::has_view_state(runtime.lua(), view));
-        // The command-line entry goes through the hook, not a seam of its
-        // own: it holds the line of a view that no longer exists.
+        // The command-line entry is dropped by the hook and has no step of its
+        // own; it would otherwise hold the line of a view that no longer
+        // exists.
         runtime
             .exec("assert(iota.commandline.line(view) == nil)")
             .unwrap();
@@ -8364,10 +8376,10 @@ mod tests {
         // and racy; this drives `forget_view_state` directly against a
         // `LuaRuntime`, the construction `search_jobs`'s own tests use.
         // `install_next` returning `None` doesn't discriminate the wiring
-        // under test from the pre-existing lazy `Fate::Dead` path (both
+        // under test from the lazy `Fate::Dead` path (both
         // leave a closed view's scan uninstalled), so the assertion instead
         // watches the doorbell: a job that ran to completion rings it, one
-        // cancelled before its match loop starts never does.
+        // canceled before its match loop starts never does.
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let editor = Editor::new();
@@ -8457,7 +8469,7 @@ mod tests {
     #[test]
     fn resize_reflows_a_split_layout_without_lua() {
         // A split connection reflows on `Resize` by re-multiplying its cached
-        // fractions — no Lua round trip (G3-3).
+        // fractions, with no Lua round trip (G3-3).
         let (client, server) = in_process();
         let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
 
@@ -8493,8 +8505,8 @@ mod tests {
     fn viewport_heights_follow_the_window_rects() {
         // Each split window sizes its view's clamp to the *window* height, not the
         // terminal's (G3-3/G3-6). A 12-row window is 11 text rows, so driving the
-        // caret to line 20 scrolls the view to top = 20 - (11 - 1) = 10 — the
-        // window height, not the terminal's 24.
+        // caret to line 20 scrolls the view to top = 20 - (11 - 1) = 10, from
+        // the window height and not the terminal's 24.
         let (client, server) = in_process();
         let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
 
@@ -8559,7 +8571,7 @@ mod tests {
     #[test]
     fn mouse_click_moves_the_caret() {
         // G4-4: a left-press notification routes through the ordinary command
-        // seam as `mouse-click` and answers with exactly the one render every
+        // path as `mouse-click` and answers with exactly the one render every
         // command produces (never split, so there is no sibling to re-sync).
         let (client, server) = in_process();
         let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
@@ -8695,7 +8707,7 @@ mod tests {
         // `:cmd edit <path>` (G5-2) binds a real path to the buffer; the next
         // render for that view must be preceded by a ViewInfo carrying it
         // (G5-3). The read demotes the command (AL2-4), so the input segment
-        // renders first (path still unbound — no ViewInfo yet); the resumed
+        // renders first (path still unbound, so no ViewInfo yet); the resumed
         // segment then emits the status, the identity notification, and the
         // content render, strictly in that order.
         let (_dir, path) = temp_file("note.txt", "hi");
@@ -8735,8 +8747,8 @@ mod tests {
     #[test]
     fn ordinary_edit_after_a_bound_path_emits_no_view_info() {
         // Once a path is bound and its ViewInfo sent, an ordinary content
-        // edit must not re-emit it (G5-3): the diff holds because the path
-        // itself did not change.
+        // edit must not re-emit it (G5-3): the path itself did not change, so
+        // the comparison matches.
         let (_dir, path) = temp_file("note.txt", "hi");
         let (client, server) = in_process();
         let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
@@ -8773,7 +8785,7 @@ mod tests {
         // A split (G3-3) opens a new View on the same buffer under a fresh
         // wire id; this connection never rendered that wire id before, so its
         // first render is preceded by its own ViewInfo (G5-3) carrying the
-        // buffer's already-bound path — even though that path's ViewInfo was
+        // buffer's already-bound path, even though that path's ViewInfo was
         // already sent once, for the original window.
         let (_dir, path) = temp_file("note.txt", "hello");
         let (client, server) = in_process();
@@ -8784,7 +8796,7 @@ mod tests {
 
         client.send(edit_command(&path)).unwrap();
         // Consume the demoted edit's traffic through its content render
-        // (AL2-4) — the original window's ViewInfo rides inside it.
+        // (AL2-4). The original window's ViewInfo is part of it.
         collect_until_render_containing(&client, "hello");
 
         client.send(execute("split")).unwrap();
@@ -8825,8 +8837,8 @@ mod tests {
 
     /// Block until a `StatusUpdate`, returning its text; renders and other
     /// notifications are skipped. A slept command's status arrives behind its
-    /// owner's observer renders (AL1-4), so a matcher — not a fixed message
-    /// count — is the robust way to reach it.
+    /// owner's observer renders (AL1-4), so this matches on the message and
+    /// does not rely on a fixed message count.
     fn recv_message(client: &iota_protocol::ClientTransport) -> String {
         loop {
             if let FromServer::Notification(ServerNotification::MessageArea { text }) =
@@ -8851,8 +8863,8 @@ mod tests {
     /// message seen up to and including it. A negative — "B never received X" —
     /// cannot be proven by a blocking recv, so a test drives its *own* edit to a
     /// known render and inspects this backlog: a misrouted owner-only effect
-    /// (AL1-4) would sit here ahead of the render, sent during the earlier resume
-    /// segment the FIFO transport ordered before this input.
+    /// (AL1-4) would appear here ahead of the render, sent during the earlier
+    /// resume segment, which the FIFO transport ordered before this input.
     fn collect_until_render_containing(
         client: &iota_protocol::ClientTransport,
         needle: &str,
@@ -8868,8 +8880,9 @@ mod tests {
         }
     }
 
-    /// Everything `client` has queued right now, without blocking — the trailing
-    /// backlog after a synchronizing round-trip, for the same negative assertions.
+    /// Everything `client` has queued right now, without blocking. This is the
+    /// trailing backlog after a synchronizing round-trip, for the same negative
+    /// assertions.
     fn drain_pending(client: &iota_protocol::ClientTransport) -> Vec<FromServer> {
         let mut seen = Vec::new();
         while let Ok(Some(message)) = client.try_recv() {
@@ -8880,11 +8893,12 @@ mod tests {
 
     #[test]
     fn slept_command_resumes_with_no_further_input() {
-        // The headline AL-1 fix (AL1-2/3): a demoted `iota.async.sleep` completes
-        // on the scheduler and rings the doorbell, so the loop resumes the command
-        // and delivers its status with *no* subsequent client event. Pre-AL the
-        // resumption channel was invisible to the blocking point, so an idle
-        // server left the command parked forever and this hung.
+        // The main AL-1 fix (AL1-2/3): a demoted `iota.async.sleep` completes
+        // on the scheduler and rings the doorbell, so the loop resumes the
+        // command and delivers its status with *no* subsequent client event.
+        // This guards against a resumption channel that the blocking point
+        // cannot see, under which an idle server leaves the command parked
+        // forever.
         let (client, server) = in_process();
         let handle = std::thread::spawn(move || {
             let srv = Server::new().unwrap();
@@ -8920,10 +8934,10 @@ mod tests {
     #[test]
     fn slept_status_reaches_its_owner_not_the_actor() {
         // Attribution (AL1-4): A's slept command resumes under the doorbell and its
-        // status routes to A — the command's recorded owner — even though B's
-        // keystroke was the traffic in flight when the sleep elapsed. Pre-AL the
-        // effect went to whoever next pumped, so B (the actor) would have received
-        // A's status.
+        // status routes to A, the command's recorded owner, even though B's
+        // keystroke was the traffic in flight when the sleep elapsed. This
+        // guards against routing the effect to whoever pumps next, which would
+        // send A's status to B (the actor).
         let (client_a, server_a) = in_process();
         let (client_b, server_b) = in_process();
         let handle = std::thread::spawn(move || {
@@ -8954,7 +8968,8 @@ mod tests {
         client_b.send(char_key('x')).unwrap();
         recv_render_containing(&client_b, "x");
 
-        // A's status reaches A, and only after the sleep — the doorbell resume.
+        // A's status reaches A, and only after the sleep, through the doorbell
+        // resume.
         assert_eq!(recv_status(&client_a), "woke-a");
 
         // B round-trips its own edit so the loop has run everything through A's
@@ -9008,7 +9023,7 @@ mod tests {
         client_b.send(char_key('x')).unwrap();
         recv_render_containing(&client_b, "x"); // B edits during A's sleep
 
-        // A's resumed quit shuts A's session down — A is told, B is not.
+        // A's resumed quit shuts A's session down: A is told, B is not.
         assert!(recv_until_shutdown(&client_a));
 
         // B is unaffected and keeps editing the shared buffer.
@@ -9022,11 +9037,11 @@ mod tests {
 
     #[test]
     fn slept_prompt_asks_its_owner() {
-        // The P4-21 known gap, closed by AL1-4: a prompt from a *resumed* command
-        // used to be addressed by drain-time identity, so a post-sleep
-        // `iota.prompt` reached whoever pumped. It now reaches the command's owner
-        // (A), whose answer resumes it; B, the actor during the sleep, gets no
-        // request at all.
+        // P4-21/AL1-4: a prompt from a *resumed* command is addressed to the
+        // command's owner (A), whose answer resumes it; B, the actor during the
+        // sleep, gets no request at all. This guards against addressing it by
+        // drain-time identity, under which a post-sleep `iota.prompt` reaches
+        // whoever pumps.
         let (client_a, server_a) = in_process();
         let (client_b, server_b) = in_process();
         let handle = std::thread::spawn(move || {
@@ -9091,11 +9106,12 @@ mod tests {
 
     #[test]
     fn timeout_fired_binding_delivers_its_effects() {
-        // The keychord-ambiguity branch is an attributed segment now (AL1-4): a
-        // binding that is both complete and a prefix fires the shorter binding on
-        // the timeout, and *its* effects drain to the arming client. Pre-AL the
-        // timeout branch pumped but drained no effects, so the status sat queued
-        // until unrelated later input flushed (and misattributed) it.
+        // The keychord-ambiguity branch is an attributed segment (AL1-4): a
+        // binding that is both complete and a prefix fires the shorter binding
+        // on the timeout, and *its* effects drain to the arming client. This
+        // guards against a timeout branch that pumps but drains no effects,
+        // which leaves the status queued until unrelated later input flushes
+        // (and misattributes) it.
         let (client, server) = in_process();
         let handle = std::thread::spawn(move || {
             let srv = Server::new().unwrap();
@@ -9134,10 +9150,10 @@ mod tests {
     #[test]
     fn which_key_reaches_the_client_after_its_delay_and_waits_for_the_key() {
         // DP-7 end to end: a pending prefix arms the which-key deadline, the
-        // loop wakes for it, the hint goes out as the panel ahead of a
-        // render, and — the prefix having no binding of its own — the
-        // ambiguity timeout is cancelled so the hint waits for its key, which
-        // then closes it.
+        // loop wakes for it, and the hint goes out as the panel ahead of a
+        // render. The prefix has no binding of its own, so the ambiguity
+        // timeout is canceled and the hint waits for its key, which then
+        // closes it.
         let (client, server) = in_process();
         let handle = std::thread::spawn(move || {
             let srv = Server::new().unwrap();
@@ -9173,13 +9189,12 @@ mod tests {
         };
         assert_eq!(panel.anchor, iota_protocol::PanelAnchor::EchoArea);
         assert_eq!(panel_row_text(&panel), ["x  Probe x"]);
-        // The render the hint rode ahead of.
+        // The render that the hint preceded.
         while render_parts(&client.recv().unwrap()).is_none() {}
 
-        // Past the 500ms ambiguity window the prefix is still pending — no
-        // close and no flush reach the client while the window elapses —
-        // then `x` completes it, the hint closes, and the binding's status
-        // follows.
+        // Past the 500ms ambiguity window the prefix is still pending: no
+        // close and no flush reach the client while the window elapses. Then
+        // `x` completes it, the hint closes, and the binding's status follows.
         let window = Instant::now() + Duration::from_millis(700);
         while Instant::now() < window {
             if let Some(message) = client.try_recv().unwrap() {
@@ -9198,8 +9213,8 @@ mod tests {
                 KeyEvent::new(KeyCode::Char('x'), Modifiers::NONE),
             )))
             .unwrap();
-        // The status is an effect of the segment and the close rides the
-        // segment's render (CP-1 orders it ahead of the render message), so
+        // The status is an effect of the segment and the close is sent with
+        // the segment's render (CP-1 orders it ahead of the render message), so
         // read through to that render and check both.
         let (mut closed, mut status) = (false, None);
         loop {
@@ -9226,10 +9241,10 @@ mod tests {
 
     #[test]
     fn owner_disconnect_drops_slept_effects_without_killing_the_server() {
-        // AL1-5: a command outlives its owner's disconnect — it is not cancelled.
-        // When it resumes, its owner-targeted status finds no session and drops,
-        // and the loop neither panics nor misroutes. B keeps working throughout,
-        // and the serve thread returns cleanly.
+        // AL1-5: a command outlives its owner's disconnect; it is not
+        // canceled. When it resumes, its owner-targeted status finds no
+        // session and drops, and the loop neither panics nor misroutes. B keeps
+        // working throughout, and the serve thread returns cleanly.
         let (client_a, server_a) = in_process();
         let (client_b, server_b) = in_process();
         let handle = std::thread::spawn(move || {
@@ -9312,7 +9327,7 @@ mod tests {
     #[test]
     fn ctrl_g_with_nothing_pending_reports_quit_only() {
         // §9.3 no-op: the base C-g dispatches `cancel`, whose own "Quit" echo
-        // arrives — and with nothing parked, no count status follows.
+        // arrives. With nothing parked, no count status follows.
         let (client, server) = in_process();
         let handle = std::thread::spawn(move || {
             let srv = Server::new().unwrap();
@@ -9327,8 +9342,8 @@ mod tests {
         client.send(ctrl_key('g')).unwrap();
         assert_eq!(recv_status(&client), "Quit");
 
-        // Wire order is the proof: the very next status is the marker's own,
-        // so no "cancelled" count slipped in between.
+        // Wire order shows that no "cancelled" count came in between: the very
+        // next status is the marker's own.
         client
             .send(FromClient::Notification(
                 ClientNotification::ExecuteCommand {
@@ -9347,7 +9362,7 @@ mod tests {
 
     #[test]
     fn ctrl_g_cancels_a_slept_command_and_reports_the_count() {
-        // §9.3 sleep-park: C-g drops the parked command for good — the count
+        // §9.3 sleep-park: C-g drops the parked command for good. The count
         // status arrives, and the body after the yield never runs even well
         // past the sleep's own deadline.
         let (client, server) = in_process();
@@ -9372,8 +9387,8 @@ mod tests {
         assert_eq!(recv_status(&client), "Quit — cancelled 1");
 
         // A time-floored poll (the owner_disconnect pattern, inverted): had
-        // the 30 ms sleep survived, its resume would land inside this window
-        // and flip the status to "resumed".
+        // the 30 ms sleep survived, its resume would arrive inside this window
+        // and change the status to "resumed".
         let deadline = std::time::Instant::now() + Duration::from_millis(120);
         while std::time::Instant::now() < deadline {
             client
@@ -9462,10 +9477,10 @@ mod tests {
 
     #[test]
     fn ctrl_g_is_global_across_clients() {
-        // The CG1-2 ruling, pinned deliberately: one C-g drops every parked
-        // command regardless of owner. Alpha multi-client is one human
-        // mirroring, and every sweep registry is ownerless by construction;
-        // owner-scoped cancel is the named contingency, not the behavior.
+        // Pins decision CG1-2: one C-g drops every parked command regardless
+        // of owner. Alpha multi-client is one human mirroring, and no sweep
+        // registry records an owner; owner-scoped cancel is the named
+        // contingency, not the behavior.
         let (client_a, server_a) = in_process();
         let (client_b, server_b) = in_process();
         let handle = std::thread::spawn(move || {
@@ -9489,7 +9504,7 @@ mod tests {
             ))
             .unwrap();
         // Cross-connection ordering is not guaranteed, so B waits until the
-        // server has demonstrably parked A's command before cancelling.
+        // server is known to have parked A's command before canceling.
         loop {
             client_b
                 .send(FromClient::Notification(
@@ -9587,8 +9602,8 @@ mod tests {
             "the background install must intern non-default styles: {style_entries:?}",
         );
 
-        // The convergence render follows, its spans referencing the new styles —
-        // arriving on the doorbell alone, with nothing else sent.
+        // The convergence render follows, its spans referencing the new styles.
+        // It arrives on the doorbell alone, with nothing else sent.
         let lines = loop {
             let (lines, styled) = match client.recv().unwrap() {
                 FromServer::Notification(ServerNotification::ViewDelta(delta)) => {
@@ -9645,7 +9660,7 @@ mod tests {
 
     /// The `save` command demotes at the write effect (AL2-3) and resumes via
     /// the doorbell: its status arrives with no further input, and the file
-    /// lands atomically.
+    /// is written atomically.
     #[test]
     fn async_save_delivers_status_via_wake() {
         let dir = tempfile::tempdir().unwrap();
@@ -9664,7 +9679,7 @@ mod tests {
         client.send(execute_with("save", &[path_str])).unwrap();
 
         // Nothing further is sent: the write ran on the scheduler and the
-        // resumed segment's status crossed on the wake path alone.
+        // resumed segment's status arrived through the wake path alone.
         assert_eq!(recv_status(&client), format!("wrote {path_str}"));
         assert_eq!(fs_err::read_to_string(&path).unwrap(), "hello, disk");
 
@@ -9675,8 +9690,8 @@ mod tests {
     }
 
     /// AL2-5 end to end: a client that saves and immediately leaves still gets
-    /// its file — every serve-loop exit drains in-flight writes before the
-    /// runtime (and its write task) is dropped.
+    /// its file, because every serve-loop exit drains in-flight writes before
+    /// the runtime (and its write task) is dropped.
     #[test]
     fn save_then_immediate_quit_lands_the_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -9694,7 +9709,7 @@ mod tests {
             .unwrap();
         // The stage + job spawn happen inside the save command's own segment,
         // so by the time the Goodbye is processed the write is registered as
-        // in flight — the drain must wait for it even though the loop exits
+        // in flight. The drain must wait for it even though the loop exits
         // before the command ever resumes.
         client.send(execute_with("save", &[path_str])).unwrap();
         client
@@ -9794,8 +9809,8 @@ mod tests {
     // ── Phase 8 CS-1: completion sessions and the anchored panel ─────────
 
     /// Drain until the next render, returning the panel notifications seen on
-    /// the way — CP-1 orders a panel change ahead of its render message, so
-    /// one render's worth of messages always carries it.
+    /// the way. CP-1 orders a panel change ahead of its render message, so
+    /// the messages for one render always include it.
     fn recv_render_collecting_panels(
         client: &iota_protocol::ClientTransport,
     ) -> (Vec<ServerNotification>, FromServer) {
@@ -10057,8 +10072,8 @@ mod tests {
             iota_protocol::PanelAnchor::Text { line: 0, col: 11 }
         );
 
-        // C-n with the session open selects; the refreshed panel bakes the
-        // selection in and reports it.
+        // C-n with the session open selects; the refreshed panel renders the
+        // selection into its rows and reports it.
         client.send(ctrl_key('n')).unwrap();
         let (panels, _) = recv_render_collecting_panels(&client);
         match panels.as_slice() {
@@ -10303,9 +10318,9 @@ mod tests {
 
     #[test]
     fn panels_stay_with_their_view() {
-        // AL1-4's panel leg: A's session paints only where A's view renders.
-        // B holds its own view onto the shared scratch buffer, sees A's edits
-        // as renders, and must never see A's panel.
+        // The panel case of AL1-4: A's session paints only where A's view
+        // renders. B holds its own view onto the shared scratch buffer, sees
+        // A's edits as renders, and must never see A's panel.
         let (client_a, server_a) = in_process();
         let (client_b, server_b) = in_process();
         let handle = std::thread::spawn(move || {
@@ -10327,8 +10342,8 @@ mod tests {
             [ServerNotification::PanelUpdate(_)]
         ));
 
-        // B's backlog carries the broadcast renders of A's typing — and no
-        // panel arm.
+        // B's backlog has the broadcast renders of A's typing and no panel
+        // arm.
         let backlog = drain_pending(&client_b);
         assert!(
             backlog.iter().any(|m| render_parts(m).is_some()),
@@ -10623,7 +10638,7 @@ mod tests {
     /// Classify one render message into the P4-10 accounting: bytes and a
     /// count, bucketed by whether it is a full `ViewSnapshot` or a
     /// damaged-line `ViewDelta`. Anything else (a status line, a panel) is
-    /// not a render and is ignored — `recv_render` never hands one back.
+    /// not a render and is ignored. `recv_render` never hands one back.
     fn tally_render(
         msg: &FromServer,
         snap_bytes: &mut u64,
@@ -10648,19 +10663,18 @@ mod tests {
     /// The P3 scaling harness for P4-10: the cost of one keystroke's own
     /// render (`render_acting`) plus the observer resync loop
     /// (`broadcast_to_observers`), as a function of how many other views on
-    /// the buffer are watching. Each observer is a genuinely separate
-    /// connection — `Server::serve` opens every `Hello` its own view onto
-    /// the shared buffer (F-2) — rather than a same-session split, so each
-    /// pays the P4-10 version-mismatch path: its damage was already
-    /// drained by the acting render, so it re-syncs with a full
-    /// `ViewSnapshot` rather than a `ViewDelta`. Timing spans the
-    /// in-process channel round trip (send the keystroke, receive every
-    /// session's render); that channel is a microsecond-class addition
-    /// next to the render costs under measurement. The tally (bytes and
-    /// message kind) is taken after the timed region: this transport is
-    /// in-process, so no protocol encoding happens on it; a socket
-    /// transport would add a per-observer encode this number omits.
-    /// Results live in DESIGN §6.3. Run:
+    /// the buffer are watching. Each observer is a separate connection
+    /// (`Server::serve` opens every `Hello` its own view onto the shared
+    /// buffer, F-2) rather than a same-session split, so each takes the P4-10
+    /// version-mismatch path: its damage was already drained by the acting
+    /// render, so it re-syncs with a full `ViewSnapshot` rather than a
+    /// `ViewDelta`. Timing spans the in-process channel round trip (send the
+    /// keystroke, receive every session's render); that channel is a
+    /// microsecond-class addition next to the render costs under measurement.
+    /// The tally (bytes and message kind) is taken after the timed region:
+    /// this transport is in-process, so no protocol encoding happens on it; a
+    /// socket transport would add a per-observer encode this number omits.
+    /// Results are in DESIGN §6.3. Run:
     /// `cargo test -p iota-server --release measure_render_observers -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -10699,7 +10713,7 @@ mod tests {
                 hello(c);
             }
 
-            // One load carries the ~200 KiB buffer to every session already
+            // One load sends the ~200 KiB buffer to every session already
             // watching.
             client_a.send(text_input(&text)).unwrap();
             recv_render(&client_a);
@@ -10823,7 +10837,8 @@ mod tests {
                 iota_protocol::encode(&FromServer::Notification(message)).unwrap();
             }
 
-            /// Run the background parses out; the slowest main-thread step.
+            /// Run the background parses to completion and return the slowest
+            /// main-thread step.
             fn settle(&mut self) -> Duration {
                 let mut slowest = Duration::ZERO;
                 loop {
@@ -10951,7 +10966,7 @@ mod tests {
     /// keystroke that damages it, however long the line is. One client, no
     /// observers, so the round trip measured is `render_acting` alone, with
     /// no observer resync (H2) or save-path encode (H3(c), command.rs)
-    /// mixed in. Results live in DESIGN §6.3.
+    /// mixed in. Results are in DESIGN §6.3.
     /// Run: `cargo test -p iota-server --release measure_long_line -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -11026,8 +11041,8 @@ mod tests {
 
     /// Install a `record(text)` global in `srv`'s Lua that sends each call down
     /// `tx`, so a test reads what its handlers saw once the server thread has
-    /// finished — an order the assertions then judge by position, never by
-    /// recv sequence.
+    /// finished. The assertions judge order by position in that record, never
+    /// by recv sequence.
     fn install_recorder(srv: &Server, tx: crossbeam_channel::Sender<String>) {
         let lua = srv.runtime.lua();
         let record = lua
@@ -11048,7 +11063,7 @@ mod tests {
 
     /// A `Goodbye` — which never runs a Lua command — still fires
     /// `client-detach` naming the departing client, and fires it while that
-    /// client's views are alive to the handler: the hook precedes the
+    /// client's views are still visible to the handler: the hook precedes the
     /// `view-closed` its teardown produces. Client B's own view is the one that
     /// closes; A's is the session primary and survives.
     #[test]
@@ -11371,7 +11386,7 @@ mod tests {
         handle.join().unwrap().unwrap();
 
         let log: Vec<String> = log.try_iter().collect();
-        // The quitting command's own client rides the payload (the `quit`
+        // The quitting command's own client is in the payload (the `quit`
         // command passes its ctx), and the detach names the same one.
         let before = log
             .iter()
@@ -11391,8 +11406,9 @@ mod tests {
         );
     }
 
-    /// The last client of a server that ends with it is asked before unsaved
-    /// text nothing journals goes: this server has no state directory.
+    /// When the server will exit with its last client, that client is asked
+    /// before unsaved text that nothing journals is lost; this server has no
+    /// state directory.
     #[test]
     fn the_last_client_is_asked_before_unsaved_text_is_lost() {
         let (client, server) = in_process();
@@ -11476,7 +11492,7 @@ mod tests {
     /// Rewrite `path` with ever-longer text until `wanted` arrives on `rx`.
     /// A rewrite of the length the file had, inside one timestamp tick, would
     /// keep its identity (the F1-1 hole), so each write differs from the last
-    /// in length and none can pass for it.
+    /// in length and none can be mistaken for it.
     fn rewrite_until(
         path: &str,
         rx: &crossbeam_channel::Receiver<FromServer>,
@@ -11632,8 +11648,8 @@ mod tests {
         handle.join().unwrap().unwrap();
     }
 
-    /// The default policy end to end: a file rewritten behind two clients'
-    /// backs reloads in the buffer they share, and both are told and shown
+    /// The default policy end to end: a file rewritten outside the editor
+    /// reloads in the buffer two clients share, and both are told and shown
     /// the new text.
     #[test]
     fn an_external_write_reloads_the_buffer_for_every_client_showing_it() {
@@ -11717,8 +11733,8 @@ mod tests {
 
     /// A `client-detach` handler that reports to a buffer the departing
     /// client shows sends to that client's dead transport too. The failed
-    /// send must not start the same session's removal again (it recursed
-    /// until the stack overflowed); the survivors are still told.
+    /// send must not start the same session's removal again (which would
+    /// recurse until the stack overflows); the survivors are still told.
     #[test]
     fn a_detach_report_to_the_departing_clients_buffer_does_not_recurse() {
         let (client_a, server_a) = in_process();
@@ -11753,8 +11769,8 @@ mod tests {
         handle.join().unwrap().unwrap();
     }
 
-    /// A save through the command path never fires `file-changed`, though its
-    /// rename is exactly what the watcher sees; a later outside write does.
+    /// A save through the command path never fires `file-changed`, though the
+    /// watcher does see its rename; a later outside write does.
     #[test]
     fn a_save_from_a_client_never_fires_file_changed() {
         let dir = tempfile::tempdir().unwrap();
@@ -11828,8 +11844,8 @@ mod tests {
     }
 
     /// This process's journals of the file at `path`, under `dir`'s state
-    /// directory. A name carries the buffer too, which a test out here cannot
-    /// know, so they are found by the `<key>-<instance>-` prefix.
+    /// directory. A journal's name also includes the buffer, which the test
+    /// cannot know, so they are found by the `<key>-<instance>-` prefix.
     fn journals_of(dir: &camino::Utf8Path, path: &str, instance: &str) -> Vec<camino::Utf8PathBuf> {
         let prefix = format!(
             "{:016x}-{instance}-",
@@ -11982,9 +11998,9 @@ mod tests {
     }
 
     /// A write at the exit that replaces a buffer's journal under another name
-    /// retires the old one before the server returns: one file, the latest
-    /// text. The replacement here is a rebind; a recovered journal replaced by
-    /// the buffer's own-named one takes the same path.
+    /// retires the old one before the server returns, leaving one file with the
+    /// latest text. The replacement here is a rebind; a recovered journal
+    /// replaced by the buffer's own-named one takes the same path.
     #[test]
     fn a_journal_replaced_at_the_exit_is_retired_before_the_server_returns() {
         let temp = tempfile::tempdir().unwrap();

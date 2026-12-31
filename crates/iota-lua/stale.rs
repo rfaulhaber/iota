@@ -15,11 +15,11 @@
 //! reading a live position (`mark:position()`, `view:cursors()`), and the
 //! explicit `buffer:sync()` escape hatch. Mark-based mutations that take no
 //! positional arguments (`view:insert` and friends) succeed on a stale
-//! buffer — marks remap, that is the point — but deliberately do *not*
-//! bless: the command's captured raw offsets are still stale.
+//! buffer, since marks remap, but do *not* bless: the command's captured raw
+//! offsets are still stale.
 //!
-//! Commands that never yield never see a guard; the interactive path pays
-//! one absent-`app_data` lookup per positional call.
+//! Commands that never yield never see a guard; on the interactive path each
+//! positional call costs one `app_data` lookup that finds nothing.
 
 use std::collections::HashMap;
 
@@ -44,8 +44,8 @@ impl StaleGuard {
 
 /// Every buffer's current version — the observation set recorded when a
 /// command parks for the first time. The first segment of a command runs
-/// synchronously on the main thread, so nothing can have edited behind it:
-/// at first park, everything it captured is valid at the current versions.
+/// synchronously on the main thread, so nothing else can have edited during
+/// it: at first park, everything it captured is valid at the current versions.
 pub(crate) fn current_versions(lua: &Lua) -> HashMap<BufferId, u64> {
     match lua.app_data_ref::<Editor>() {
         Some(editor) => editor

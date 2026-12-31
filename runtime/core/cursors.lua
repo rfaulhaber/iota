@@ -4,7 +4,7 @@
 -- to keys. They build only on the engine's selection API
 -- (view:cursors / :set_selections / :extend / :add_cursor / :collapse_cursors),
 -- so a vim, kakoune, or helix package reaches multi-cursor the same way without
--- patching Rust. No bindings live here.
+-- patching Rust. No bindings are defined here.
 
 iota.cursors = iota.cursors or {}
 
@@ -34,8 +34,8 @@ function iota.cursors.add_above(ctx) add_vertical(ctx, -1) end
 -- Replace the cursor set with a selection over every occurrence of `needle`
 -- (kakoune / helix selection-first creation). `opts` takes the search spec
 -- flags (docs/search.org §2.1): regex / case_insensitive / whole_word; the
--- default is a literal, case-sensitive match. Zero-width matches are skipped —
--- an empty "selection" per match is noise, not a selection set.
+-- default is a literal, case-sensitive match. Zero-width matches are skipped,
+-- since they would only add empty selections.
 function iota.cursors.select_all_matches(ctx, needle, opts)
   if not needle or #needle == 0 then return end
   opts = opts or {}
@@ -61,13 +61,14 @@ end
 -- Decompose a rectangle into one char-wise selection per row (keymap §9.3):
 -- corners `a`/`b` are `{ line, col }` in byte-column space, cols half-open
 -- `[left, right)`, and the returned `{ anchor, head }` list (top row first) is
--- meant to *become* the view's cursors — blockwise-ness lives entirely in this
--- decomposition, never in a selection kind. Byte columns snap down to char
--- boundaries (the add_below v1 simplification; both upgrade to display columns
--- together). A row shorter than the left column yields a zero-width selection
--- at its line end rather than being skipped, so rows stay aligned with
--- register slots and a caret survives on every row. Each row also carries
--- `stop`, the end of its line's content, for a caller that extends the block.
+-- meant to *become* the view's cursors. The blockwise behavior comes entirely
+-- from this decomposition, and there is no blockwise selection kind. Byte
+-- columns snap down to char boundaries (the add_below v1 simplification; both
+-- upgrade to display columns together). A row shorter than the left column
+-- yields a zero-width selection at its line end rather than being skipped, so
+-- rows stay aligned with register slots and a caret survives on every row.
+-- Each row also carries `stop`, the end of its line's content, for a caller
+-- that extends the block.
 function iota.cursors.block_selections(buf, a, b)
   local top, bot = math.min(a.line, b.line), math.max(a.line, b.line)
   local left, right = math.min(a.col, b.col), math.max(a.col, b.col)

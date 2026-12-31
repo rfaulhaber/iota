@@ -1,22 +1,22 @@
 -- iota standard library (core): the help system (docs/documentation_and_polish.org §3).
 --
--- Help is read from the registries at run time — commands, settings, the
--- keymaps, modes, hooks — and from nowhere else (DP-1): the manual's tables
--- are generated from the same data, so nothing here embeds prose. One front
--- door, `help` (DP-3): the index with no argument, apropos with one;
--- `describe-command` is the unit of help (DP-4); `list-bindings`,
--- `list-modes` and `list-hooks` complete the browser family beside
--- introspect.lua's. Every page is plain text in the shared results window
--- (DP-10); `<cr>` on a row describes the item under it.
+-- Help is read at run time from the registries (commands, settings, the
+-- keymaps, modes, hooks) and from nowhere else (DP-1). The manual's tables
+-- are generated from the same data, so nothing here embeds prose. `help` is
+-- the single entry point (DP-3): it shows the index with no argument and
+-- apropos with one. `describe-command` is the unit of help (DP-4), and
+-- `list-bindings`, `list-modes` and `list-hooks` are browsers like the ones in
+-- introspect.lua. Every page is plain text in the shared results window
+-- (DP-10), and `<cr>` on a row describes the item under it.
 
 iota.help = iota.help or {}
 
--- Where the manual lives.
+-- The URL of the manual.
 iota.help.manual_url = "https://github.com/rfaulhaber/iota/tree/main/docs/manual"
 
--- The commands that open a command line — the neutral one by name, emacs's
+-- The commands that open a command line: the neutral one by name, emacs's
 -- and vim's. The index looks their keys up to say how the command line is
--- reached in the active package; nothing else about them is special.
+-- reached in the active package. Nothing else about them is special.
 local COMMAND_LINE = { "command-line", "execute-extended-command", "ex" }
 
 -- ── Shared ───────────────────────────────────────────────────────────
@@ -37,8 +37,8 @@ local function matches(text, query)
   return text ~= nil and text:lower():find(query, 1, true) ~= nil
 end
 
--- The package the user is driving: the last one loaded, or none when only
--- the base keymap is in (`iota.__packages` is the loaders' record).
+-- The package the user is using: the last one loaded, or none when only
+-- the base keymap is loaded (`iota.__packages` is the loaders' record).
 local function active_package()
   local packages = iota.__packages
   return packages and packages[#packages] or nil
@@ -46,7 +46,7 @@ end
 
 -- Run a row's command where the user was, not in the results window: the
 -- origin window when it is still on screen, else here (introspect.lua's
--- rule). The workspace rides along so a refill that has to open a fresh
+-- rule). The workspace is passed along so a refill that has to open a fresh
 -- results buffer places it where the first one was.
 local function origin_ctx(ctx, session)
   if session.origin_view and iota.window.focus_view(ctx, session.origin_view:id()) then
@@ -129,8 +129,8 @@ local function binding_line(row)
   return table.concat(parts)
 end
 
--- The keys that run `name`, one per line, each with its origin — or the one
--- line saying none do.
+-- The keys that run `name`, one per line, each with its origin, or a single
+-- line saying that none do.
 local function key_lines(ctx, name, indent)
   local lines = {}
   for _, b in ipairs(iota.keymap.bindings_for(ctx, name)) do
@@ -185,8 +185,8 @@ local function describe_command_lines(ctx, name)
     local tokens = line:match("^%s+(.-)  %(")
     if tokens then rows[line] = { kind = "keys", tokens = tokens } end
   end
-  -- Closures bound by a package are invisible to the reverse index by
-  -- construction (DP-6); say so where one may be loaded.
+  -- Closures bound by a package have no command name, so the reverse index
+  -- cannot find them (DP-6). Say so when a package is loaded.
   if active_package() then
     lines[#lines + 1] = "  (a key bound to a closure rather than a command name is not listed)"
   end
@@ -347,7 +347,8 @@ iota.command.define("list-hooks", function(ctx)
     lines[#lines + 1] = line
     rows[line] = { kind = "hook", name = event.name }
   end
-  -- Subscribed to, declared by no one: still an event, merely undocumented.
+  -- Events that have handlers but no declaration are listed too, marked as
+  -- undeclared.
   for _, name in ipairs(iota.hook.undeclared()) do
     local line = hook_line({ name = name, payload = {} }) .. "  (undeclared)"
     lines[#lines + 1] = line
@@ -396,7 +397,7 @@ local function count(t)
   return n
 end
 
--- The index (DP-3): what this is, which package is driving, how to reach
+-- The index (DP-3): what this is, which package is loaded, how to reach
 -- the command line and help from it, the registries' sizes, the manual.
 local function index(ctx)
   local lines, rows = {}, {}

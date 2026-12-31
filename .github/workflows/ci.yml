@@ -20,7 +20,7 @@ env:
 
 jobs:
   # Platform-independent gates: formatting, workspace invariants, lints.
-  # These run once on Linux — repeating them per-OS buys nothing.
+  # They give the same result on every OS, so they run once, on Linux.
   checks:
     name: Lint & invariants
     runs-on: ubuntu-latest
@@ -42,8 +42,8 @@ jobs:
         run: |
           set -euo pipefail
           # Rule 2 / invariant #1: no client crate may link iota-core,
-          # directly or transitively — a helper crate smuggling it in counts,
-          # so this inspects the resolved dependency graph, not the manifest.
+          # directly or through another crate, so this inspects the resolved
+          # dependency graph and not only the manifest.
           # Dev-dependencies are exempt (-e normal): the rule governs what
           # ships in the linked client, and client tests may drive a server.
           status=0
@@ -78,13 +78,13 @@ jobs:
           # Client-side crates must keep compiling for macOS and Windows.
           # `cargo check --target` with only the target's std catches
           # Unix-isms (a std::os::unix leak, a unix-only dependency) on every
-          # push — the native test-cross job below covers full builds and
-          # tests but only gates main. Scope is the pure-Rust client stack:
-          # server crates carry vendored C (mlua's Lua, tree-sitter) that
-          # cannot cross-compile from Linux without a target C toolchain.
-          # Lib targets only, deliberately — client dev-dependencies may pull
-          # the server for tests (the boundary rule exempts them), and the
-          # portability rule likewise governs what ships, not test harnesses.
+          # push. The native test-cross job below covers full builds and
+          # tests but only gates main. Only the pure-Rust client crates are
+          # checked: the server crates include vendored C (mlua's Lua,
+          # tree-sitter) that cannot cross-compile from Linux without a target
+          # C toolchain. Lib targets only, because client dev-dependencies may
+          # pull in the server for tests (the boundary rule exempts them) and
+          # this rule is also about what ships.
           for target in aarch64-apple-darwin x86_64-pc-windows-msvc; do
             cargo check --locked --target "$target" \
               -p iota-protocol -p iota-client -p iota-debug-client -p iota-tui -p iota-gui
@@ -104,9 +104,9 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked --no-fail-fast
 
-  # The flake is what README's `nix run` promises and nothing else exercises
-  # it: a cold `nix build` of the package (no binary cache beyond nixpkgs's),
-  # then the built binary answers for itself.
+  # README's `nix run` uses the flake, and no other job builds it. This runs a
+  # cold `nix build` of the package (no binary cache beyond nixpkgs's), then
+  # the built binary.
   nix:
     name: Nix build
     runs-on: ubuntu-latest
@@ -128,8 +128,8 @@ jobs:
           test -f ./result/share/icons/hicolor/scalable/apps/io.github.rfaulhaber.iota.svg
 
   # macOS minutes bill at 10x and Windows at 2x on a private repo, so
-  # cross-platform coverage gates main (pushes and PRs targeting it)
-  # rather than burning the budget on every dev push.
+  # cross-platform coverage runs only for main (pushes and PRs targeting it)
+  # and not on every dev push.
   test-cross:
     name: Test (${{ matrix.os }})
     if: github.ref == 'refs/heads/main' || github.base_ref == 'main'

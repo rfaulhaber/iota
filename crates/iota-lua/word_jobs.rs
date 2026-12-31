@@ -4,17 +4,17 @@
 //! The buffer-word source is tiered by S-2's rule. Under
 //! [`COMPLETION_WORD_SYNC_MAX`] it scans inside the trigger segment and the
 //! panel opens with its words already in it; over the threshold it *stages*
-//! the scan here — an O(1) store snapshot plus the scan's own options — and
+//! the scan here (an O(1) store snapshot plus the scan's own options) and
 //! yields a `word_scan` effect. The dispatcher moves the payload into a
 //! scheduler job that traverses the snapshot off the interactive thread and
 //! stashes the words back under the same token; the source's resumed segment
 //! consumes them and returns them as its batch, which installs through the
 //! ordinary generation gate.
 //!
-//! Structurally [`replace_jobs`](crate::replace_jobs) with one simplification:
-//! words are position-independent, so there is no version guard to carry.
-//! A scan whose session died or moved on is refused one seam further along,
-//! at `__install`, and a scan whose command was cancelled drops its entry and
+//! It is structured like [`replace_jobs`](crate::replace_jobs) with one
+//! simplification: words are position-independent, so there is no version
+//! guard to carry. A scan whose session died or moved on is rejected later,
+//! at `__install`, and a scan whose command was canceled drops its entry and
 //! never resumes.
 
 use std::collections::HashMap;
@@ -28,29 +28,28 @@ use parking_lot::Mutex;
 /// inside the trigger segment; larger ones park on a background scan.
 ///
 /// Sized from the per-byte *pass* cost alone, because a byte size is the
-/// only thing the source can test *before* scanning — but the scan itself
-/// stops at whichever comes first, the end of the buffer or
-/// `WORD_CANDIDATE_LIMIT` distinct words, and repetitive text never reaches
-/// the limit and so pays for its whole length, which makes it the shape
-/// this is sized against. Measured 2026-09-08 (`measure_completion`
-/// gate (d), release, p50): 4.5 µs/KiB over 64 → 1024 KiB, so 64 KiB of
-/// repeated words costs ≈ 0.35 ms.
+/// only thing the source can test *before* scanning. The scan itself stops at
+/// whichever comes first, the end of the buffer or `WORD_CANDIDATE_LIMIT`
+/// distinct words. Repetitive text never reaches the limit and so costs its
+/// whole length, which makes it the case this is sized against. Measured
+/// 2026-09-08 (`measure_completion` gate (d), release, p50): 4.5 µs/KiB over
+/// 64 → 1024 KiB, so 64 KiB of repeated words costs ≈ 0.35 ms.
 ///
 /// The pass is rarely the larger cost, and this threshold does not bound
 /// the other one. Every distinct word the scan keeps still crosses the
 /// boundary (JSON → Lua → Rust) at ≈ 2 µs each, so a buffer well under this
 /// threshold but dense enough to approach `WORD_CANDIDATE_LIMIT` pays up to
 /// ≈ 8 ms of crossing on top of a near-nothing pass (gate (d): 2.1 ms at
-/// 1 000 distinct words in 10 KiB, 7.9 ms at 10 000 in 107 KiB) —
-/// frame-class, not keystroke-class, and bounded by `WORD_CANDIDATE_LIMIT`,
-/// not by this threshold; lowering `COMPLETION_WORD_SYNC_MAX` would not
-/// touch it. Bringing the automatic trigger inside the ~1 ms keystroke
-/// class it shares with its insertion segment is a named follow-up — it
-/// means bounding or moving that crossing, not resizing this threshold.
+/// 1 000 distinct words in 10 KiB, 7.9 ms at 10 000 in 107 KiB). That cost is
+/// frame-class, not keystroke-class. `WORD_CANDIDATE_LIMIT` bounds it and this
+/// threshold does not, so lowering `COMPLETION_WORD_SYNC_MAX` would not change
+/// it. Bringing the automatic trigger inside the ~1 ms keystroke class it
+/// shares with its insertion segment is a named follow-up: it means bounding
+/// or moving that crossing, not resizing this threshold.
 pub const COMPLETION_WORD_SYNC_MAX: usize = 64 * 1024;
 
-/// What the scan job needs, moved out of the entry at spawn (the
-/// `replace_jobs::GatherPayload` shape).
+/// What the scan job needs, moved out of the entry at spawn, as
+/// `replace_jobs::GatherPayload` is.
 pub(crate) struct ScanPayload {
     pub store: Box<dyn TextStore>,
     pub min_len: usize,
@@ -87,7 +86,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     install_with_threshold(lua, COMPLETION_WORD_SYNC_MAX)
 }
 
-/// [`install`] with an explicit threshold — tests set a tiny one so small
+/// [`install`] with an explicit threshold: tests set a tiny one so small
 /// fixtures exercise the parked path. The threshold is published to Lua as
 /// `iota.completion.__word_sync_max` (the `iota.search.__sync_max`
 /// convention): the source needs it *before* it scans, to pick the tier, so
@@ -152,7 +151,7 @@ pub(crate) fn stage(
 }
 
 /// Take the job payload for a yielded `word_scan` token. `None` when the
-/// token names no pending payload (stale, or spawned twice) — the caller
+/// token names no pending payload (stale, or spawned twice). The caller
 /// resumes the source so it cannot hang, and `__take_words` reports the
 /// missing result as a cancellation.
 pub(crate) fn begin_job(lua: &Lua, token: u64) -> Option<ScanPayload> {
@@ -171,13 +170,13 @@ pub(crate) fn stash_result(staging: &WordStaging, token: u64, result: (Vec<Strin
     }
 }
 
-/// Job side: drop a token's entry (a cancelled scan stashes nothing).
+/// Job side: drop a token's entry (a canceled scan stashes nothing).
 pub(crate) fn drop_entry(staging: &WordStaging, token: u64) {
     staging.inner.lock().entries.remove(&token);
 }
 
 /// Consume a landed scan on the resumed segment. `None` when the token names
-/// no completed entry — swept by C-g, or cancelled with its command.
+/// no completed entry (swept by C-g, or canceled with its command).
 pub(crate) fn take_result(lua: &Lua, token: u64) -> Option<(Vec<String>, bool)> {
     let staging = lua.app_data_ref::<WordStaging>()?;
     let mut inner = staging.inner.lock();
@@ -187,8 +186,8 @@ pub(crate) fn take_result(lua: &Lua, token: u64) -> Option<(Vec<String>, bool)> 
     }
 }
 
-/// Drop every staged scan — the C-g sweep hook, beside `replace_jobs::clear`.
-/// A source cancelled while parked leaks its entry until this runs. Scans are
+/// Drop every staged scan: the C-g sweep hook, beside `replace_jobs::clear`.
+/// A source canceled while parked leaks its entry until this runs. Scans are
 /// pure reads over their own snapshots, so everything is droppable.
 pub fn clear(lua: &Lua) {
     if let Some(staging) = lua.app_data_ref::<WordStaging>() {
@@ -196,21 +195,21 @@ pub fn clear(lua: &Lua) {
     }
 }
 
-/// Number of staged entries — test observability only.
+/// Number of staged entries, for test observability only.
 #[cfg(test)]
 pub(crate) fn staged_count(lua: &Lua) -> usize {
     lua.app_data_ref::<WordStaging>()
         .map_or(0, |staging| staging.inner.lock().entries.len())
 }
 
-/// Whether any scan is staged — the leak assertion behind the session tests.
+/// Whether any scan is staged, the leak check that the session tests use.
 #[cfg(test)]
 pub(crate) fn has_pending(lua: &Lua) -> bool {
     staged_count(lua) > 0
 }
 
-/// Staged scans whose words have landed — how the CP-11 harness waits out
-/// the worker so it times only the main-thread half of the resume.
+/// Staged scans whose words have landed. The CP-11 harness waits out the
+/// worker on this so it times only the main-thread half of the resume.
 #[cfg(test)]
 pub(crate) fn results_ready(lua: &Lua) -> usize {
     lua.app_data_ref::<WordStaging>().map_or(0, |staging| {
@@ -301,7 +300,7 @@ mod tests {
         let staging = handle(&lua).unwrap();
         clear(&lua);
         assert!(!has_pending(&lua));
-        // The job outran the sweep: its stash must not resurrect the entry.
+        // The job outran the sweep: its stash must not recreate the entry.
         stash_result(&staging, token, (vec!["alpha".to_owned()], false));
         assert!(take_result(&lua, token).is_none());
         assert_eq!(staged_count(&lua), 0);

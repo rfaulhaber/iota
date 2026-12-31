@@ -79,7 +79,7 @@ impl Display {
         self.tab_width
     }
 
-    /// The first display column `view`'s text area paints — 0 until a caret
+    /// The first display column `view`'s text area paints, or 0 until a caret
     /// has scrolled it.
     pub fn left_col(&self, view: ViewId) -> u16 {
         self.left_cols.get(&view).copied().unwrap_or(0)
@@ -334,8 +334,7 @@ fn row_in<'t>(text: &'t str, starts: Option<&[RowStart]>, at: RowRef) -> Row<'t>
 /// Once the server has announced a `Layout` (G3-3), it is authoritative:
 /// every window it names gets painted, not just the focused one. Before the
 /// first `LayoutUpdate` arrives — or in the degenerate case of a layout with
-/// no windows — this falls back to the single full-frame view, unchanged
-/// from before splits existed.
+/// no windows — this falls back to the single full-frame view.
 pub fn draw(frame: &mut Frame, client: &Client, display: &mut Display) {
     display.panels.clear();
     let area = frame.area();
@@ -403,7 +402,7 @@ fn draw_layout(
         };
         // A `LayoutUpdate` can name a window before that window's first
         // `ViewSnapshot` arrives (G3-3 sends the layout, then renders
-        // newly-visible views) — nothing cached to paint yet.
+        // newly-visible views). There is nothing cached to paint yet.
         let Some(view) = client.view(window.view) else {
             continue;
         };
@@ -433,7 +432,7 @@ fn draw_layout(
         Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1).intersection(area);
     frame.render_widget(chrome(status, display.tab_width()), status_area);
 
-    // Hardware cursor: the focused window's caret only (G3-6) — other
+    // Hardware cursor: the focused window's caret only (G3-6). Other
     // windows' carets are never visible, even when in range.
     if let Some(position) = focused_cursor {
         frame.set_cursor_position(position);
@@ -641,17 +640,18 @@ fn render_text(
 }
 
 /// The spans of `row` of a line as the painter must see them: cluster-aligned,
-/// every cluster as `width::painted` writes it — tabs expanded to the spaces
-/// that reach their next stop of `tab_width`, control characters spelled out —
+/// every cluster as `width::painted` writes it (tabs expanded to the spaces
+/// that reach their next stop of `tab_width`, control characters spelled out),
 /// and only the `cells` display cells from the row's `left_col` on. `Paragraph`
 /// would otherwise write a raw `\t` as one cell while the terminal jumps to its
-/// own stop and the next repositioned write lands on top of the shifted text —
-/// the garble the DP-15 live check recorded — and would pass an escape sequence
-/// in a file straight to the terminal. A cluster straddling the left cut — an
-/// expanded tab, a wide char — contributes blank cells for the part past it,
-/// the tail a terminal shows of a tab that began off-screen. Nothing starting
-/// past the right edge is built, so a long line costs a frame little more than
-/// what shows of it, and a blank that a row breaks at is not painted there.
+/// own stop and the next repositioned write lands on top of the shifted text
+/// (the garble the DP-15 live check recorded). It would also pass an escape
+/// sequence in a file straight to the terminal. A cluster straddling the left
+/// cut (an expanded tab, a wide char) contributes blank cells for the part past
+/// it, which is what a terminal shows of a tab that began off-screen. Nothing
+/// starting past the right edge is built, so a long line costs a frame little
+/// more than what shows of it, and a blank that a row breaks at is not painted
+/// there.
 fn visible_spans(
     line_spans: &[StyledSpan],
     row: Row,
@@ -692,10 +692,10 @@ fn visible_spans(
 }
 
 /// The spans of `row` of a line with every edge on a grapheme-cluster boundary.
-/// A style run that ends inside a cluster — a search match on the base of a
-/// composed character, a highlight ending between an emoji and its skin tone —
+/// A style run that ends inside a cluster (a search match on the base of a
+/// composed character, a highlight ending between an emoji and its skin tone)
 /// is extended to the cluster's end and the run after it shortened (or
-/// dropped): a cell holds one symbol in one style, and `Paragraph` segments
+/// dropped). A cell holds one symbol in one style, and `Paragraph` segments
 /// each span on its own, so a split cluster would paint as two symbols where
 /// `width.rs` counts one (docs/text-units.org TU-7). Spans already on
 /// boundaries pass through unchanged.
@@ -910,9 +910,9 @@ fn to_ratatui(style: ProtoStyle) -> Style {
     if style.italic {
         out = out.add_modifier(Modifier::ITALIC);
     }
-    // ratatui's cell model carries no underline *kind*, so every kind
-    // degrades to a plain underline (GU-1's sanctioned fallback); the color
-    // survives via `underline_color`.
+    // ratatui's cell model has no underline *kind*, so every kind degrades to
+    // a plain underline (the fallback GU-1 allows); the color is kept through
+    // `underline_color`.
     if style.underline.is_some() {
         out = out.add_modifier(Modifier::UNDERLINED);
     }
@@ -974,8 +974,8 @@ mod tests {
         }
     }
 
-    /// Like `view`, but with consecutive present lines starting at `top_line`
-    /// — for gutter tests (G4-3) that need more than one row of cache.
+    /// Like `view`, but with consecutive present lines starting at `top_line`,
+    /// for gutter tests (G4-3) that need more than one row of cache.
     fn multi_line_view(
         texts: &[&str],
         top_line: u64,
@@ -1157,7 +1157,7 @@ mod tests {
     #[test]
     fn a_tab_keeps_its_span_style() {
         // The expansion inherits the tab's span style, so a highlighted
-        // tab paints as highlighted blanks — a search match on whitespace
+        // tab paints as highlighted blanks, and a search match on whitespace
         // stays visible.
         let mut lines = BTreeMap::new();
         lines.insert(
@@ -1217,7 +1217,7 @@ mod tests {
         assert_eq!(settle(4, 3, 8), 0);
         assert_eq!(settle(10, 5, 8), 1);
         assert_eq!(settle(10, 0, 8), 0);
-        // A zero-width text area (the gutter ate it) changes nothing.
+        // A zero-width text area (the gutter took all of it) changes nothing.
         assert_eq!(settle(3, 1, 0), 3);
         assert_eq!(settle(3, 10, 0), 3);
     }
@@ -1745,8 +1745,8 @@ mod tests {
 
     /// Connects a `Client` over an in-process transport whose fake server
     /// sends `snapshots` (each populating a cached `ViewState`) and then, if
-    /// given, a `LayoutUpdate` — enough cached state to exercise `draw`'s
-    /// layout path without a real server.
+    /// given, a `LayoutUpdate`. That is enough cached state to exercise
+    /// `draw`'s layout path without a real server.
     fn client_with(snapshots: Vec<ServerNotification>, layout: Option<Layout>) -> Client {
         let (client_t, server_t) = in_process();
         let fake_server = thread::spawn(move || {
@@ -1785,9 +1785,9 @@ mod tests {
         let mut client = Client::connect(client_t, "test").unwrap();
         fake_server.join().unwrap();
         // The fake server drops its sender right after this script, so
-        // draining to empty always surfaces `Disconnected` here once
-        // everything scripted has been applied — expected in this harness,
-        // unlike a real server hanging up mid-conversation.
+        // draining to empty always returns `Disconnected` here once
+        // everything scripted has been applied. That is expected in this
+        // harness, unlike a real server hanging up mid-conversation.
         let _ = client.drain();
         client
     }
@@ -1892,7 +1892,7 @@ mod tests {
     fn single_window_layout_paints_text_over_the_full_rect_without_a_status_row() {
         // Every connection gets a one-window LayoutUpdate at Hello, and the
         // server stamps a never-split connection's viewport at the full
-        // drawable height — a per-window status row here would swallow the
+        // drawable height, so a per-window status row here would hide the
         // last text line the server renders (vim's `laststatus=1`).
         let layout = Layout {
             windows: vec![window(1, ViewId(1), 0, 0, 20, 5)],
@@ -1914,7 +1914,7 @@ mod tests {
             .unwrap();
 
         // Text occupies every row of the rect, including the last, which a
-        // split layout would have spent on the window status row. All 5
+        // split layout would have used for the window status row. All 5
         // lines are present, so every row gets a 4-wide numbered gutter.
         let backend = terminal.backend();
         for (y, expected) in ["  1 one", "  2 two", "  3 three", "  4 four", "  5 five"]
@@ -1939,8 +1939,7 @@ mod tests {
     #[test]
     fn draw_falls_back_to_the_single_view_when_no_layout_is_cached() {
         // Pre-handshake, before any `LayoutUpdate` (G3-6): `draw` must still
-        // paint the one cached view across the whole frame, unchanged from
-        // before splits existed.
+        // paint the one cached view across the whole frame.
         let client = client_with(vec![snapshot(ViewId(1), "solo", 2)], None);
 
         let mut terminal = Terminal::new(TestBackend::new(12, 3)).unwrap();
@@ -2062,7 +2061,7 @@ mod tests {
     #[test]
     fn rows_past_eof_paint_tilde_and_nothing_else() {
         // A single-line buffer in a 3-text-row area: row 0 is present, rows
-        // 1 and 2 are past EOF — an absent row within the rendered viewport
+        // 1 and 2 are past EOF. An absent row within the rendered viewport
         // can only mean past-EOF (the server snapshots every existing line,
         // including empty ones).
         let view = multi_line_view(&["only"], 0, 0, 0);
@@ -2094,8 +2093,8 @@ mod tests {
         // "👍" | "🏻" | "x": the first span ends between an emoji and its skin
         // tone. Painted per span the modifier would be a second two-cell
         // symbol and "x" would sit at cell 8; aligned, the cluster is one
-        // symbol and "x" follows it at cell 6 — where a caret at column 2
-        // (before "x") is placed.
+        // symbol and "x" follows it at cell 6, which is where a caret at
+        // column 2 (before "x") is placed.
         let mut lines = BTreeMap::new();
         lines.insert(
             0,
@@ -2150,7 +2149,7 @@ mod tests {
 
     #[test]
     fn wide_grapheme_cursor_lands_on_the_doubled_display_column() {
-        // "日本" — each char is 2 cells wide. Cursor at char-column 1 (after
+        // "日本": each char is 2 cells wide. Cursor at char-column 1 (after
         // the first char) must land at display column 2, not 1.
         let view = multi_line_view(&["日本"], 0, 0, 1);
         let mut terminal = Terminal::new(TestBackend::new(20, 3)).unwrap();
@@ -2438,7 +2437,7 @@ mod tests {
             })
             .unwrap();
 
-        // Anchor col 2 + gutter 4 = column 6; rows 0 and 1 carry the panel.
+        // Anchor col 2 + gutter 4 = column 6; rows 0 and 1 have the panel.
         assert_eq!(&row_text(terminal.backend(), 0, 20)[6..8], "x1");
         assert_eq!(&row_text(terminal.backend(), 1, 20)[6..8], "x2");
         // The anchor row itself is untouched.
@@ -2468,8 +2467,8 @@ mod tests {
             })
             .unwrap();
 
-        // No gutter: the text paints from the area's left edge, as before
-        // G4-3, clipped to the 4-cell-wide area.
+        // No gutter: the text paints from the area's left edge, clipped to the
+        // 4-cell-wide area.
         assert_eq!(row_text(terminal.backend(), 0, 4).trim_end(), "abcd");
     }
 }

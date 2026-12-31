@@ -9,11 +9,11 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::printable;
 
-/// The cells one cluster paints when it starts at display column `col`: a
-/// tab reaches the next multiple of `tab_width`, anything else the string
-/// width of what [`painted`] writes for it. A `tab_width` of 0 is treated as
-/// 1 (every column is a stop) so the math never divides by zero; the flag
-/// clamps to 1..16 long before this.
+/// The cells one cluster paints when it starts at display column `col`: a tab
+/// reaches the next multiple of `tab_width`, anything else the string width of
+/// what [`painted`] writes for it. A `tab_width` of 0 is treated as 1 (every
+/// column is a stop) so the math never divides by zero; the flag is clamped to
+/// 1..16 long before this.
 pub fn cluster_width(cluster: &str, col: usize, tab_width: u16) -> usize {
     if cluster == "\t" {
         let stop = usize::from(tab_width.max(1));

@@ -1,13 +1,13 @@
 name: Bug report
-description: Something broke — a crash, wrong behavior, a rendering glitch.
+description: A crash, wrong behavior, or a rendering glitch.
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for daily-driving iota. Before filing, skim
-        [KNOWN-ISSUES.org](https://github.com/rfaulhaber/iota/blob/main/KNOWN-ISSUES.org) —
-        the gap may already be recorded there.
+        Before filing, please check
+        [KNOWN-ISSUES.org](https://github.com/rfaulhaber/iota/blob/main/KNOWN-ISSUES.org),
+        in case the problem is already listed.
   - type: input
     id: version
     attributes:

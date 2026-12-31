@@ -1,7 +1,7 @@
-//! Text units (docs/text-units.org, item 79 F7): the extended grapheme
-//! cluster is what one horizontal step and one single-character delete count
-//! in — through base/cua's keys, the vim and emacs packages, the prompts, and
-//! the `unit = "char"` opt-out.
+//! Text units (docs/text-units.org, item 79 F7): one horizontal step and one
+//! single-character delete count in extended grapheme clusters. This covers
+//! base/cua's keys, the vim and emacs packages, the prompts, and the
+//! `unit = "char"` opt-out.
 
 use iota_core::editor::Editor;
 use iota_core::view::ViewId;
@@ -21,7 +21,7 @@ const ACUTE: &str = "\u{301}";
 const FAMILY: &str = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
 
 /// The primary caret's byte offset, read off the editor so the assertion does
-/// not route through the seam under test.
+/// not route through the code under test.
 fn caret(rt: &LuaRuntime, v: ViewId) -> usize {
     let editor = rt.lua().app_data_ref::<Editor>().unwrap();
     let view = editor.view(v).unwrap();
@@ -33,8 +33,8 @@ fn seed(rt: &LuaRuntime, r: &mut InputRouter, d: &mut Dispatcher, v: ViewId, tex
     r.feed_text(rt.lua(), d, TEST_CLIENT, v, text).unwrap();
 }
 
-/// Park one collapsed caret per offset, through the seam a package command
-/// would use.
+/// Park one collapsed caret per offset, through the same API a package
+/// command would use.
 fn place(rt: &LuaRuntime, r: &mut InputRouter, d: &mut Dispatcher, v: ViewId, offsets: &[usize]) {
     let sels: Vec<String> = offsets
         .iter()

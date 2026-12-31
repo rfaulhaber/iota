@@ -2,12 +2,12 @@
 //!
 //! Rendering is **line-based and palette-driven**. A [`ViewDelta`] carries only
 //! the lines that changed, styled by index into a server-pushed
-//! [`StyleTableUpdate`] rather than inline colors — this keeps a one-character
+//! [`StyleTableUpdate`] rather than inline colors. This keeps a one-character
 //! keystroke's delta to a damaged line or two, a few hundred bytes (a tested
 //! invariant of the golden-message corpus). Coordinates are logical lines and
-//! char-scalar columns — Unicode scalar values counted from the line start,
-//! the documented approximation of grapheme-cluster columns (G4-2); nothing
-//! assumes a terminal cell grid, so a GUI client maps spans to pixels itself.
+//! char-scalar columns (Unicode scalar values counted from the line start, the
+//! documented approximation of grapheme-cluster columns, G4-2). The messages
+//! assume no terminal cell grid, so a GUI client maps spans to pixels itself.
 
 use serde::{Deserialize, Serialize};
 
@@ -28,8 +28,8 @@ pub struct Rgb {
 /// How a run is underlined (GU-1). `Curl` is the diagnostics squiggle.
 ///
 /// Clients render the closest shape their backend offers, degrading to
-/// `Line` — the *kind* is presentation vocabulary, never semantics, so a
-/// lossy rendering is always acceptable.
+/// `Line`. The *kind* only describes presentation and has no semantic meaning,
+/// so a lossy rendering is always acceptable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum UnderlineKind {
     Line,
@@ -178,7 +178,7 @@ pub struct ViewSnapshot {
 }
 
 /// One row of a server-painted panel: one line of styled spans against the
-/// style table, like [`LineUpdate`] without a line index — panel rows are
+/// style table, like [`LineUpdate`] without a line index, since panel rows are
 /// dense and ordered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelRow {
@@ -186,27 +186,27 @@ pub struct PanelRow {
     pub hints: Vec<LineHint>,
 }
 
-/// Where a client places a panel. The anchor is logical — the client owns the
-/// logical→screen mapping (it already does for the caret), so it decides
-/// above/below flip and clamps to its own geometry.
+/// Where a client places a panel. The anchor is logical. The client does the
+/// logical-to-screen mapping (as it already does for the caret), so it decides
+/// whether to flip the panel above or below, and clamps it to its own geometry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PanelAnchor {
     /// At a text position: place adjacent to this (line, char-scalar col) —
     /// [`CursorMarker`]'s coordinate vocabulary.
     Text { line: u64, col: u64 },
     /// Adjacent to the client's echo/status area (the commandline completion
-    /// site). Pinned from the first panel message: a new anchor variant later
-    /// would break clients that match exhaustively.
+    /// site). Included from the first panel message, because adding an anchor
+    /// variant later would break clients that match exhaustively.
     EchoArea,
 }
 
 /// A server-painted floating panel for a view (docs/completion.org CP-1).
 ///
-/// The server owns the menu entirely — which rows, their order, scrolling,
-/// truncation, the selection already styled in. Rows are presentation
-/// vocabulary, not semantics: a client that can only blit styled text rows
-/// renders them losslessly, and a plain-text rendering (the debug client) is
-/// always acceptable.
+/// The server controls the whole menu: which rows, their order, scrolling,
+/// truncation, and the selection, which is already styled in. Rows only
+/// describe presentation and carry no semantic meaning. A client that can only
+/// blit styled text rows renders them losslessly, and a plain-text rendering
+/// (as in the debug client) is always acceptable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Panel {
     pub view: ViewId,
@@ -216,8 +216,8 @@ pub struct Panel {
     pub anchor: PanelAnchor,
     /// Rows in display order, selection already highlighted.
     pub rows: Vec<PanelRow>,
-    /// Which row is selected, for clients that can do better than the baked
-    /// highlight (screen readers); `None` = browsing not started.
+    /// Which row is selected, for clients that can do better than the highlight
+    /// baked into the rows (screen readers); `None` = browsing not started.
     pub selected: Option<u32>,
 }
 
@@ -230,7 +230,7 @@ pub enum CursorShape {
 }
 
 /// Caret appearance for a view (DESIGN §6.2 `CursorStyle`). Sent separately from
-/// content; positions travel in [`ViewDelta`].
+/// content; positions are sent in [`ViewDelta`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CursorStyle {
     pub shape: CursorShape,

@@ -40,10 +40,10 @@ pub struct RowSpan {
 /// [`disk_identity`](Buffer::disk_identity) starts over at `InSync`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DiskState {
-    /// The file is what the buffer believes it is.
+    /// The file matches what the buffer last read or wrote.
     #[default]
     InSync,
-    /// The file changed behind the buffer's back.
+    /// The file has changed on disk since the buffer read or wrote it.
     Changed,
     /// The file no longer exists.
     Removed,
@@ -55,8 +55,8 @@ pub enum DiskState {
 /// All public positions are **byte offsets** on UTF-8 character boundaries
 /// (DESIGN §2.2). Mutations go through [`apply`](Buffer::apply), which is the
 /// single code path that normalizes a batch, bumps the version once, and
-/// reports the applied changes — the source of truth that later feeds undo,
-/// mark remapping, tree-sitter, and protocol deltas.
+/// reports the applied changes. Undo, mark remapping, tree-sitter, and
+/// protocol deltas are all fed from that report.
 #[derive(Debug)]
 pub struct Buffer {
     store: Box<dyn TextStore>,
@@ -79,8 +79,8 @@ pub struct Buffer {
     /// coalescing idle check (§7). Meaningless while nothing is pending.
     undo_pending_at: Option<Instant>,
     /// Damaged lines accumulated since the last [`take_damage`](Buffer::take_damage)
-    /// (DESIGN §6.3); recorded on the single mutation path so undo/redo damage
-    /// like forward edits.
+    /// (DESIGN §6.3); recorded on the single mutation path, so undo and redo
+    /// mark damage the same way forward edits do.
     damage: Damage,
     /// Bounded log of changes for the syntax layer (docs/treesitter.org §3),
     /// recorded alongside damage and drained via
@@ -93,14 +93,16 @@ pub struct Buffer {
     cell_grid: bool,
     modified: bool,
     /// The encoding the buffer saves in, and whether its text was loaded from
-    /// a file holding invalid byte sequences for it. Save is refused while it
-    /// was, so we don't silently round-trip lossy transformations.
+    /// a file holding byte sequences that are invalid in that encoding. Saving
+    /// such a buffer is refused, so we don't silently round-trip lossy
+    /// transformations.
     provenance: Provenance,
     /// What was on disk at `file_path` when the buffer was read or last
     /// written; `None` when no file is expected there (docs/async-loop.org
     /// §8.5, F1-1). A save compares against it before replacing the file.
     disk_identity: Option<FileIdentity>,
-    /// Whether the file has moved on from `disk_identity` (WS-17).
+    /// Whether the file has changed since `disk_identity` was recorded
+    /// (WS-17).
     disk_state: DiskState,
 }
 
@@ -283,7 +285,7 @@ impl Buffer {
             }
             if self.store.len_lines() == lines_before {
                 // Joining or splitting a CRLF moves the start to a neighboring
-                // line while the count stands still, so the line it lands on
+                // line while the count stays the same, so the line it lands on
                 // changed as well.
                 self.damage.line(line);
                 self.damage.line(self.store.byte_to_line(change.pos()));
@@ -403,7 +405,7 @@ impl Buffer {
 
     /// The first match of `spec` at or after byte offset `from`. The whole
     /// buffer is the haystack, so boundary assertions (`\b`) see their
-    /// context before `from` — unlike a search over a slice starting there.
+    /// context before `from`, unlike a search over a slice starting there.
     pub fn find(&self, spec: &SearchSpec, from: usize) -> Result<Option<ByteRange>> {
         let len = self.store.len_bytes();
         if from > len {
@@ -417,10 +419,10 @@ impl Buffer {
     }
 
     /// Replace every match of `spec` in `range` (default: the whole buffer)
-    /// with `replacement`, as **one** applied batch — one version bump, one
-    /// mark remap, one undo record (DESIGN §15 invariant 3). Returns the
-    /// replacement count. Refuses sets over the cap rather than silently
-    /// replacing a clipped prefix (docs/search.org §8.1).
+    /// with `replacement`, as **one** applied batch: one version bump, one
+    /// mark remap and one undo record (DESIGN §15 invariant 3). Returns the
+    /// replacement count. A match set over the cap is an error, so a clipped
+    /// prefix is never silently replaced (docs/search.org §8.1).
     pub fn replace_all(
         &mut self,
         spec: &SearchSpec,
@@ -648,7 +650,7 @@ impl Buffer {
     /// like a mouse click, which name a position the user aimed at rather
     /// than one a caller computed and should be trusted. `line_col_to_byte`
     /// stays strict because an out-of-range position there is a programmer
-    /// error worth surfacing, not a UI event to accommodate.
+    /// error that should be reported, not a UI event to accommodate.
     pub fn position_to_offset(&self, line: usize, col: usize) -> usize {
         let line_count = self.store.len_lines();
         let line = line.min(line_count.saturating_sub(1));
@@ -738,8 +740,9 @@ impl Buffer {
         unit::is_boundary(&*self.store, offset, unit)
     }
 
-    /// The nearest boundary in `unit` at or before `offset` — where a motion
-    /// that preserved a byte column lands so it never rests inside a cluster.
+    /// The nearest boundary in `unit` at or before `offset`. A motion that
+    /// preserved a byte column lands there, so it never rests inside a
+    /// cluster.
     pub fn snap_to_boundary(&self, offset: usize, unit: TextUnit) -> usize {
         unit::snap_to_boundary(&*self.store, offset, unit)
     }
@@ -772,7 +775,7 @@ impl Buffer {
     /// `open`/`close` pairs: going [`Forward`](Direction::Forward) the first
     /// such `close` after `from`, [`Backward`](Direction::Backward) the first
     /// such `open` before it. A character at `from` itself is never counted.
-    /// Only a delimiter that begins a cluster in `unit` is one.
+    /// A delimiter counts only if it begins a cluster in `unit`.
     pub fn find_unmatched(
         &self,
         open: char,
@@ -824,8 +827,9 @@ impl Buffer {
     }
 
     /// Merge one transaction's acting view and before/after cursor snapshots
-    /// into the pending undo group (DESIGN §7). No-op when nothing is pending —
-    /// a transaction that edited nothing has nothing to restore around.
+    /// into the pending undo group (DESIGN §7). No-op when nothing is pending,
+    /// since a transaction that edited nothing has no edits to restore cursors
+    /// around.
     pub fn merge_pending_undo_cursors(
         &mut self,
         view: ViewId,
@@ -852,8 +856,8 @@ impl Buffer {
     }
 
     /// When the pending undo group last received an edit, if anything is
-    /// pending. Consulted lazily by the coalescing idle rule (DESIGN §7) —
-    /// there are no timers.
+    /// pending. Consulted lazily by the coalescing idle rule (DESIGN §7),
+    /// since there are no timers.
     pub fn undo_pending_since(&self) -> Option<Instant> {
         if self.undo.has_pending() {
             self.undo_pending_at
@@ -866,7 +870,7 @@ impl Buffer {
     /// changes plus the cursor state to restore, or `None` at the root.
     ///
     /// Restoring the acting view's cursors from [`UndoStep::cursors`] is the
-    /// caller's responsibility (cursors live in views).
+    /// caller's responsibility (cursors belong to views).
     pub fn undo(&mut self) -> Option<UndoStep> {
         // Commit before reading: with a still-open coalesced group, the node
         // being undone is the one this commit creates.
@@ -909,9 +913,9 @@ impl Buffer {
         !self.undo.is_empty()
     }
 
-    /// Forget the undo history, so the text as it stands is the base state
-    /// nothing undoes past — a file loaded into a fresh buffer is where
-    /// editing starts, not an edit to the empty buffer before it.
+    /// Forget the undo history, so the text as it stands becomes the base
+    /// state that undo cannot go past. A file loaded into a fresh buffer is
+    /// where editing starts, not an edit to the empty buffer before it.
     pub fn clear_undo_history(&mut self) {
         self.undo = UndoTree::new();
         self.undo_pending_at = None;
@@ -1085,7 +1089,7 @@ impl Buffer {
 
     /// Bind the buffer to `path`. The disk identity describes the file the
     /// buffer was read from, so binding to a *different* path drops it: the
-    /// next save expects nothing there (F1-1), the save-as rule.
+    /// next save expects nothing there. This is the save-as rule (F1-1).
     pub fn set_file_path(&mut self, path: Option<Utf8PathBuf>) {
         if self.file_path != path {
             self.disk_identity = None;
@@ -1163,21 +1167,21 @@ impl Buffer {
     }
 
     /// Clear the `lossy_load` flag, allowing save to proceed. This covers the
-    /// text the load installed and its edits, not a text an undo or a redo
-    /// reaches past a load.
+    /// text the load installed and its edits, not a text that an undo or a
+    /// redo reaches past a load.
     pub fn acknowledge_lossy_load(&mut self) {
         self.provenance.lossy = false;
     }
 
-    /// The file this buffer believes is at [`file_path`](Self::file_path):
-    /// `None` when none is expected (a new file, a scratch buffer).
+    /// The identity of the file the buffer expects at
+    /// [`file_path`](Self::file_path): `None` when none is expected (a new
+    /// file, a scratch buffer).
     pub fn disk_identity(&self) -> Option<FileIdentity> {
         self.disk_identity
     }
 
-    /// Record what the load read or the save wrote (F1-1). The new identity
-    /// is the buffer's belief about the disk again, so any recorded drift is
-    /// cleared.
+    /// Record what the load read or the save wrote (F1-1). The buffer takes
+    /// the new identity as what is on disk, so any recorded drift is cleared.
     pub fn set_disk_identity(&mut self, identity: Option<FileIdentity>) {
         self.disk_identity = identity;
         self.disk_state = DiskState::InSync;
@@ -1499,9 +1503,9 @@ mod tests {
 
     #[test]
     fn replace_batches_never_hit_the_overlap_drop_rule() {
-        // Empty and adjacent matches are the adversarial case for the
-        // conservative drop rule; find_iter's advance semantics keep the
-        // batch non-overlapping by construction.
+        // Empty and adjacent matches are the cases most likely to hit the
+        // conservative drop rule. The way find_iter advances keeps the batch
+        // non-overlapping.
         let mut buf = Buffer::from("baab");
         let spec = SearchSpec {
             pattern: "a*".into(),
@@ -2176,8 +2180,8 @@ mod tests {
         assert_eq!(buf.encoding(), Encoding::Utf8);
     }
 
-    /// The bytes behind a text can change without the text: U+FFFD itself is
-    /// valid UTF-8.
+    /// The bytes a text was loaded from can change while the text stays equal,
+    /// because U+FFFD itself is valid UTF-8.
     #[test]
     fn a_load_of_equal_text_is_a_step_when_it_changes_the_flag() {
         let mut buf = Buffer::from_loaded("caf\u{fffd}", None, Encoding::Utf8, true);
@@ -2294,7 +2298,7 @@ mod tests {
         let after = buf.create_mark(1, Bias::After).unwrap();
         buf.insert(1, "XY").unwrap();
         assert_eq!(buf.mark_offset(before), Some(1)); // stays left
-        assert_eq!(buf.mark_offset(after), Some(3)); // rides right
+        assert_eq!(buf.mark_offset(after), Some(3)); // moves right
     }
 
     #[test]
@@ -2349,7 +2353,8 @@ mod tests {
     #[test]
     fn undo_replay_remaps_marks_and_bumps_version() {
         let mut buf = Buffer::from("hello world");
-        // Right gravity: the mark rides the re-inserted text back to 6 on undo.
+        // Right gravity: on undo the mark moves back to 6, after the
+        // re-inserted text.
         let m = buf.create_mark(6, Bias::After).unwrap(); // start of "world"
         buf.delete(0, 6).unwrap(); // remove "hello "
         buf.commit_undo();
@@ -2436,28 +2441,26 @@ mod tests {
     // ── RR-5: the measure_marks harness (P3) ───────────────────────────
 
     /// The P3 scaling harness: `MarkStore::remap` is `O(marks × changes)`
-    /// (mark.rs), so the two axes are swept together against a third —
-    /// cursor count — because a cursor's anchor and head are themselves
-    /// marks (view.rs), and a multi-cursor session grows the mark set the
-    /// same way a pile of LSP-diagnostic marks would. `changes` is applied
-    /// as one batch the way a multi-cursor command or a `replace_all`
-    /// would (`Buffer::apply`), evenly spaced so no batch member drops to
-    /// the overlap rule. "Total" times the whole `apply` (store mutation,
-    /// damage, syntax log, undo record, remap); "remap" isolates
-    /// `MarkStore::remap` alone against an equal-sized store built from
-    /// `MarkStore`'s own public API, so no production seam is needed to
-    /// separate the two — every mark in that parallel store sits at offset
-    /// 0 rather than the buffer's real distribution, which is sound only
-    /// because `remap`'s cost is a function of mark and change *counts*,
-    /// not positions; "total" minus a markless floor tracks "remap" at
-    /// every corner, which is the check that the substitution holds.
-    /// Grounds the D4 offset-ordered-index question
-    /// (docs/divergences.org) on evidence — including that the worst
-    /// corner (10 000 marks x 10 000 changes) is reachable today, not
-    /// merely hypothetical: `iota-lua/diagnostics.rs`'s
-    /// `measure_replace_all_with_diagnostics` drives it through `:replace`
-    /// on a buffer holding a full diagnostic set. Results live in
-    /// DESIGN §4.3. Run:
+    /// (mark.rs), so the two axes are swept together against a third, cursor
+    /// count, because a cursor's anchor and head are themselves marks
+    /// (view.rs), and a multi-cursor session grows the mark set the same way a
+    /// pile of LSP-diagnostic marks would. `changes` is applied as one batch
+    /// the way a multi-cursor command or a `replace_all` would
+    /// (`Buffer::apply`), evenly spaced so that the overlap rule drops no batch
+    /// member. "Total" times the whole `apply` (store mutation, damage, syntax
+    /// log, undo record, remap). "remap" isolates `MarkStore::remap` alone
+    /// against an equal-sized store built from `MarkStore`'s own public API, so
+    /// production code needs nothing added to separate the two. Every mark in
+    /// that parallel store sits at offset 0 rather than the buffer's real
+    /// distribution. This is sound only because the cost of `remap` depends
+    /// on mark and change *counts*, not positions. "Total" minus a markless
+    /// floor tracks "remap" at every corner, which checks that the
+    /// substitution holds. These numbers are the evidence for the D4
+    /// offset-ordered-index question (docs/divergences.org). The worst corner
+    /// (10 000 marks x 10 000 changes) is reachable today:
+    /// `iota-lua/diagnostics.rs`'s `measure_replace_all_with_diagnostics`
+    /// drives it through `:replace` on a buffer holding a full diagnostic
+    /// set. Results are recorded in DESIGN §4.3. Run:
     /// `cargo test -p iota-core --release measure_marks -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -2508,10 +2511,10 @@ mod tests {
                             text: "x".to_owned(),
                         })
                         .collect();
-                    // Mirrors where each inserted byte lands after the
-                    // batch shifts everything at a lower offset — the
-                    // pairing that lets a delete batch restore the buffer
-                    // exactly so every iteration starts from the same text.
+                    // These ranges mirror where each inserted byte lands after
+                    // the batch shifts everything at a lower offset, so the
+                    // delete batch restores the buffer exactly and every
+                    // iteration starts from the same text.
                     let delete_ops: Vec<EditOp> = offsets
                         .iter()
                         .enumerate()

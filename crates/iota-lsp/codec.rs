@@ -2,10 +2,10 @@
 //!
 //! [`encode`] frames an outbound payload; [`FrameDecoder`] incrementally
 //! extracts inbound payloads from an arbitrary chunking of the byte
-//! stream. Decode errors are recoverable by construction: the decoder
-//! discards the bytes it knows to be bad and resynchronizes on the next
-//! plausible header start, so the reader loop can log the error and keep
-//! calling — a misbehaving server garbles one frame, not the session.
+//! stream. Decode errors are recoverable: the decoder discards the bytes it
+//! knows to be bad and resynchronizes on the next plausible header start, so
+//! the reader loop can log the error and keep calling. A misbehaving server
+//! therefore garbles one frame, and the session continues.
 
 use thiserror::Error;
 
@@ -14,10 +14,10 @@ use thiserror::Error;
 /// the stream is garbage, not a slow frame.
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 
-/// Ceiling on a declared payload size. Multi-megabyte responses are real
+/// Ceiling on a declared payload size. Multi-megabyte responses do occur
 /// (`textDocument/references` on a large workspace), but a length beyond
-/// this is far more likely a corrupt header — and honoring it would
-/// buffer unboundedly waiting for a body that never comes.
+/// this is far more likely to be a corrupt header. Honoring it would
+/// buffer without bound while waiting for a body that never comes.
 const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
 
 const HEADER_TERMINATOR: &[u8] = b"\r\n\r\n";
@@ -104,7 +104,7 @@ impl FrameDecoder {
 
     /// Drop everything ahead of the next plausible header start: a full
     /// `Content-Length` occurrence, or a buffer-final prefix of one that
-    /// the next `feed` may complete. Best-effort — garbage that happens
+    /// the next `feed` may complete. Best-effort: garbage that happens
     /// to contain the marker yields another decode error, never a hang.
     fn resync(&mut self) {
         if let Some(pos) = find_ci(&self.buf, CONTENT_LENGTH) {

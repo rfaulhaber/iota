@@ -1,12 +1,12 @@
--- iota standard library (core): the typed hook system — a neutral event bus.
+-- iota standard library (core): the typed hook system, a neutral event bus.
 --
 -- Like `command`/`keymap`, this is a *tool* loaded by every iota regardless of
--- paradigm (Dispatcher::install → keymap install). An event is just a string
--- key; many handlers register under it with optional `after`/`before` id
--- dependencies, `run` fires them in a stable topological order, and a failing
+-- paradigm (Dispatcher::install → keymap install). An event is a string key.
+-- Many handlers can register under it, with optional `after`/`before` id
+-- dependencies. `run` fires them in a stable topological order, and a failing
 -- handler is isolated so its siblings still run (DESIGN §8.3). Handlers are
--- plain synchronous Lua — one that yields simply demotes the firing command
--- (the §4.2 two-domain rule), no special machinery here.
+-- plain synchronous Lua. One that yields demotes the firing command (the §4.2
+-- two-domain rule), so nothing special is needed here.
 
 iota.hook = iota.hook or {}
 -- event name → array of handler records `{ id, fn, after, before }` in
@@ -18,8 +18,8 @@ iota.hook.__auto = iota.hook.__auto or 0
 iota.hook.__declared = iota.hook.__declared or {}
 -- Events subscribed to without a declaration, each noted once.
 iota.hook.__undeclared = iota.hook.__undeclared or {}
--- Whether `add` checks declarations: off while the core loads — a module
--- may subscribe before the owner's chunk has run — and on from
+-- Whether `add` checks declarations: off while the core loads (a module may
+-- subscribe before the owner's chunk has run), and on from
 -- `__finish_bootstrap`, which also sweeps what the core subscribed to.
 iota.hook.__strict = iota.hook.__strict or false
 
@@ -53,8 +53,8 @@ function iota.hook.events()
   return out
 end
 
--- Note an event subscribed to without a declaration — once per event, in the
--- log, and proceed: a user-defined event stays legal, it is merely
+-- Note in the log, once per event, that a handler was added for an event with
+-- no declaration, and proceed. A user-defined event stays legal; it is only
 -- undocumented.
 local function note_undeclared(event)
   if iota.hook.__declared[event] or iota.hook.__undeclared[event] then return end
@@ -62,7 +62,7 @@ local function note_undeclared(event)
   log("warn", "hook: a handler was added for the undeclared event '" .. event .. "'")
 end
 
--- The undeclared events noted so far, sorted — introspection for tests.
+-- The undeclared events noted so far, sorted. Introspection for tests.
 function iota.hook.undeclared()
   local names = {}
   for name in pairs(iota.hook.__undeclared) do names[#names + 1] = name end
@@ -140,10 +140,11 @@ end
 
 -- Resolve the dependency-respecting firing order for `list` (a registration-
 -- ordered array of handler records). Returns the ordered array, or `nil` if the
--- `after`/`before` edges form a cycle — the caller falls back to registration
--- order. Kahn's algorithm, always picking the lowest registration index among
--- ready nodes so registration order is the tiebreaker (and the order when there
--- are no deps at all). Dependencies naming an unregistered id are ignored.
+-- `after`/`before` edges form a cycle, and the caller falls back to
+-- registration order. Kahn's algorithm, always picking the lowest registration
+-- index among ready nodes so registration order is the tiebreaker (and the
+-- order when there are no deps at all). Dependencies naming an unregistered id
+-- are ignored.
 local function resolve_order(list)
   local n = #list
   local index_of = {}
@@ -227,7 +228,7 @@ function iota.hook.run(event, payload)
   for _, rec in ipairs(order) do
     local ok, err = pcall(rec.fn, payload)
     if not ok then
-      -- Visible by handler id (DP-11), and in the log in full.
+      -- Report by handler id (DP-11), and log the text in full.
       local text = "hook handler '" .. tostring(rec.id) .. "' failed in '" .. event .. "': " .. tostring(err)
       iota.message(text)
       log("error", text)
@@ -250,9 +251,9 @@ function iota.hook.handlers(event)
   return ids
 end
 
--- The editor-lifecycle events fired from more than one module — `edit`,
+-- The editor-lifecycle events fired from more than one module (`edit`,
 -- `iota.buffer.open`, the jumps, session restore and recovery all fire
--- `buffer-open` — are declared here, by the bus, rather than by one of them.
+-- `buffer-open`) are declared here, by the bus, rather than by one of them.
 iota.hook.declare("buffer-open", {
   desc = "A buffer was loaded from a file, or switched to under a path",
   payload = { "view", "buffer", "path" },

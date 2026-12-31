@@ -3,11 +3,11 @@
 //!
 //! A [`ServerInstance`] is a pair of tokio tasks around a [`Transport`]:
 //! the writer drains an outbound channel (serialization happens there,
-//! off the interactive thread — L-4's split), the reader parses inbound
+//! off the interactive thread; this is L-4's split), the reader parses inbound
 //! frames, pushes them onto a crossbeam channel, and rings the doorbell.
 //! The lifecycle machine (`starting → ready → dead`) advances only on
-//! the owning thread, inside [`ServerInstance::pump`] — the tasks carry
-//! bytes, never state, so there is nothing to lock.
+//! the owning thread, inside [`ServerInstance::pump`]. The tasks carry
+//! bytes and never state, so there is nothing to lock.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -28,12 +28,12 @@ use crate::message::{INTERNAL_ERROR, METHOD_NOT_FOUND, Message, RequestId, Respo
 use crate::transport::Transport;
 
 /// The doorbell rung after each inbound push, so an otherwise-idle serve
-/// loop learns traffic is waiting (the `syntax_jobs` waker shape).
+/// loop learns that traffic is waiting (as with the `syntax_jobs` waker).
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
-/// Caller-minted token naming who asked for a request — a parked
-/// command's identity in later slices. Returned with the correlated
-/// response by [`ServerInstance::pump`].
+/// Caller-minted token that identifies who asked for a request (a parked
+/// command, in later slices). [`ServerInstance::pump`] returns it with the
+/// correlated response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RequestToken(pub u64);
 
@@ -46,7 +46,7 @@ pub enum Lifecycle {
 }
 
 /// Synthesized error code for requests orphaned by a server that died
-/// before responding — the crash-mid-request path (§11): the parked
+/// before responding. This is the crash-mid-request path (§11): the parked
 /// command resumes with an error instead of hanging.
 pub const SERVER_DIED: i64 = -32099;
 
@@ -73,16 +73,16 @@ pub enum Event {
         method: String,
         params: Value,
     },
-    /// EOF from the server — crash or clean exit. The instance is `Dead`.
+    /// EOF from the server (a crash or a clean exit). The instance is `Dead`.
     Exited,
 }
 
 /// How [`ServerInstance::shutdown`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownOutcome {
-    /// The server left by itself, or had already gone.
+    /// The server exited by itself, or had already exited.
     Clean,
-    /// It outstayed the wait.
+    /// It was still running when the wait ran out.
     Killed,
 }
 
@@ -96,11 +96,11 @@ enum Pending {
     User(RequestToken),
 }
 
-/// What travels down the outbound channel. Plain messages are already
+/// What is sent on the outbound channel. Plain messages are already
 /// built; document-sync items carry a [`TextStore`] snapshot instead of
-/// text so the rope → `String` → JSON rendering runs on the writer
-/// task, off the interactive thread (L-4's split — the main-thread cost
-/// of a flush is the `clone_box` and this channel send).
+/// text, so that the rendering from rope to `String` to JSON runs on the
+/// writer task, off the interactive thread. This is L-4's split: the
+/// main-thread cost of a flush is the `clone_box` and this channel send.
 pub(crate) enum Outgoing {
     Message(Message),
     DidOpen {
@@ -117,7 +117,7 @@ pub(crate) enum Outgoing {
 }
 
 impl Outgoing {
-    /// Render into the wire message — writer-task-side only.
+    /// Render into the wire message. Call this only on the writer task.
     fn into_message(self) -> Message {
         fn full_text(store: &dyn TextStore) -> String {
             store.slice(0..store.len_bytes())
@@ -153,8 +153,8 @@ impl Outgoing {
 
 pub struct ServerInstance {
     state: Lifecycle,
-    /// `None` once `exit` is queued — dropping the sender is what makes
-    /// the writer task drain and close the server's stdin.
+    /// `None` once `exit` is queued. Dropping the sender makes the writer
+    /// task drain the channel and close the server's stdin.
     outbound: Option<mpsc::UnboundedSender<Outgoing>>,
     inbound: Receiver<Inbound>,
     /// Signaled with every push onto `inbound`, for the one reader that
@@ -174,7 +174,8 @@ impl ServerInstance {
     /// handshake. `initialize_params` is caller policy (the LS-2 ensure
     /// path builds it); the instance is `Starting` until the reply is
     /// pumped. Requests sent meanwhile queue in the writer channel
-    /// behind `initialize` — ordering is the mechanism (§4).
+    /// behind `initialize`, so channel ordering alone sends `initialize`
+    /// first (§4).
     pub fn start(
         transport: Box<dyn Transport>,
         handle: &tokio::runtime::Handle,
@@ -236,7 +237,7 @@ impl ServerInstance {
 
     /// Whether the server accepted the utf-8 position-encoding offer (L-5).
     /// Absent or anything else means the spec-default UTF-16, whose
-    /// conversion tax stays confined to the consumers of this flag.
+    /// conversion cost is confined to the consumers of this flag.
     pub fn utf8_positions(&self) -> bool {
         self.capabilities
             .as_ref()
@@ -244,11 +245,12 @@ impl ServerInstance {
             .is_some_and(|kind| kind.as_str() == "utf-8")
     }
 
-    /// Whether the initialize capabilities declare support for `method` —
-    /// the feature shims' fail-fast probe (§4: an unsupported request
-    /// returns `nil, unsupported` without a wire round trip). Keyed by the
-    /// wire method so `lsp_types` stays confined to this crate. Unknown
-    /// methods and a still-`Starting` instance read as unsupported.
+    /// Whether the initialize capabilities declare support for `method`.
+    ///
+    /// This is the feature shims' fail-fast probe (§4: an unsupported request
+    /// returns `nil, unsupported` without a wire round trip). It is keyed by
+    /// the wire method so `lsp_types` stays confined to this crate. Unknown
+    /// methods and a still-`Starting` instance are reported as unsupported.
     pub fn supports(&self, method: &str) -> bool {
         fn provided<T>(cap: &Option<lsp_types::OneOf<bool, T>>) -> bool {
             matches!(
@@ -280,7 +282,7 @@ impl ServerInstance {
                 None => false,
             },
             // Resolve support is a *flag on* the code-action options, not a
-            // provider of its own — plain `codeActionProvider: true` means
+            // provider of its own. Plain `codeActionProvider: true` means
             // actions arrive fully formed and resolve must not be sent.
             "codeAction/resolve" => matches!(
                 &caps.code_action_provider,
@@ -291,7 +293,8 @@ impl ServerInstance {
             "workspace/symbol" => provided(&caps.workspace_symbol_provider),
             "textDocument/completion" => caps.completion_provider.is_some(),
             // Like codeAction/resolve: a flag *on* the provider options, not
-            // a provider of its own — absent means items arrive fully formed.
+            // a provider of its own. When it is absent, items arrive fully
+            // formed.
             "completionItem/resolve" => matches!(
                 &caps.completion_provider,
                 Some(options) if options.resolve_provider == Some(true)
@@ -301,8 +304,8 @@ impl ServerInstance {
     }
 
     /// The advertised completion trigger characters (empty when none, or
-    /// before `Ready`) — the Lua source's registration metadata
-    /// (docs/completion.org CS-3), surfaced as strings so `lsp_types`
+    /// before `Ready`). They are the Lua source's registration metadata
+    /// (docs/completion.org CS-3), returned as strings so `lsp_types`
     /// stays confined to this crate.
     pub fn completion_trigger_characters(&self) -> Vec<String> {
         self.capabilities
@@ -314,7 +317,7 @@ impl ServerInstance {
 
     /// Send `method` with `params`, correlated to `token`; the reply
     /// arrives as [`Event::Response`]. Fails immediately against a
-    /// `Dead` instance — the caller surfaces `nil, lsp_down` (L-10).
+    /// `Dead` instance, and the caller surfaces `nil, lsp_down` (L-10).
     pub fn send_request(
         &mut self,
         method: &str,
@@ -388,7 +391,7 @@ impl ServerInstance {
     }
 
     /// Answer a server-initiated request ([`Event::ServerRequest`]).
-    /// Silently dropped against a dead server — there is no one left to
+    /// Silently dropped against a dead server, since there is no one left to
     /// answer.
     pub fn respond(&mut self, id: RequestId, result: Result<Value, ResponseError>) {
         if self.state == Lifecycle::Dead {
@@ -450,8 +453,9 @@ impl ServerInstance {
             params: Value::Null,
         });
         self.outbound = None;
-        // The process, not the end of its output: a helper it started can
-        // hold the inherited stdout open after the server has gone.
+        // Wait for the process, not for the end of its output: a helper it
+        // started can hold the inherited stdout open after the server has
+        // gone.
         let gone = async {
             match &mut self.process {
                 Some(process) => {
@@ -587,10 +591,11 @@ impl ServerInstance {
 }
 
 /// Dropping an instance hard-stops it: the tasks abort and the process is
-/// killed (an error, ignored, on one that already exited; tokio reaps it).
-/// The graceful path is [`ServerInstance::shutdown`], which consumes the
-/// instance and leans on this drop for its escalation — a live server
-/// can never be leaked by losing its instance.
+/// killed (killing one that already exited is an error, which is ignored;
+/// tokio reaps the process). The graceful path is
+/// [`ServerInstance::shutdown`], which consumes the instance and relies on
+/// this drop to escalate. Losing an instance therefore never leaks a live
+/// server.
 impl Drop for ServerInstance {
     fn drop(&mut self) {
         self.reader.abort();
@@ -620,8 +625,8 @@ async fn write_loop(
             break;
         }
     }
-    // Channel closed (shutdown) or the pipe broke: closing our half is
-    // stdin EOF to the server — its own cue to exit.
+    // Channel closed (shutdown) or the pipe broke: closing our half gives
+    // the server EOF on stdin, telling it to exit.
     let _ = writer.shutdown().await;
 }
 
@@ -692,8 +697,8 @@ mod tests {
         (instance, peer)
     }
 
-    /// Pump until at least `want` events have arrived, with a ceiling —
-    /// inbound traffic crosses two tasks, so tests poll rather than
+    /// Pump until at least `want` events have arrived, with a ceiling.
+    /// Inbound traffic crosses two tasks, so tests poll rather than
     /// assume a single pump sees everything.
     async fn pump_until(instance: &mut ServerInstance, want: usize) -> Vec<Event> {
         let mut events = Vec::new();
@@ -773,8 +778,8 @@ mod tests {
         .await
         .unwrap();
         pump_until(&mut instance, 1).await;
-        // `false` and absent both read unsupported; bool-true, options
-        // objects, and provider options all read supported.
+        // `false` and absent both count as unsupported; bool-true, options
+        // objects, and provider options all count as supported.
         assert!(!instance.supports("textDocument/hover"));
         assert!(instance.supports("textDocument/definition"));
         assert!(instance.supports("textDocument/references"));
@@ -923,7 +928,7 @@ mod tests {
     async fn malformed_frames_recover_and_later_traffic_flows() {
         let (mut instance, mut peer) = ready_instance(noop_waker()).await;
         // A frame with a broken header, then one with invalid JSON, then
-        // a healthy notification: only the last surfaces.
+        // a healthy notification: only the last one is emitted.
         peer.send_raw(b"Garbage: header\r\n\r\n").await.unwrap();
         peer.send_raw(&codec::encode(b"{not json")).await.unwrap();
         peer.send(Message::Notification {
@@ -1005,7 +1010,8 @@ mod tests {
             panic!("expected the exit notification");
         };
         assert_eq!(method, "exit");
-        // Stdin EOF follows the drained queue; a compliant server exits.
+        // Stdin EOF follows once the queue is drained, and a compliant server
+        // exits.
         assert!(peer.recv().await.is_none());
         peer.close();
 
@@ -1015,7 +1021,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn shutdown_kills_an_unresponsive_server_at_the_deadline() {
         let (instance, peer) = ready_instance(noop_waker()).await;
-        // The peer neither answers nor hangs up — hold it open so the
+        // The peer neither answers nor hangs up. Hold it open so the
         // reader never sees EOF.
         let outcome = instance.shutdown(Duration::from_millis(100)).await;
         assert_eq!(outcome, ShutdownOutcome::Killed);
@@ -1031,7 +1037,7 @@ mod tests {
             panic!("expected the shutdown request");
         };
         // A request of the server's own is declined, not left hanging, and
-        // is no answer.
+        // does not count as the answer to ours.
         peer.send(Message::Request {
             id: RequestId::Number(41),
             method: "workspace/configuration".into(),

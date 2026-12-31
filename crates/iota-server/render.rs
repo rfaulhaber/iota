@@ -58,20 +58,21 @@ pub(crate) struct RenderState {
     /// mirrors, which each compare their own last-seen epoch.
     pub(crate) overlay_epoch: u64,
     /// The buffer's diagnostics epoch as of this render (docs/lsp.org §6)
-    /// — the overlay-epoch mechanism, buffer-scoped: a publish or clear
-    /// damages no lines, so this is what makes every window showing the
+    /// This is the overlay-epoch mechanism scoped to the buffer: a publish or
+    /// clear damages no lines, so this is what makes every window showing the
     /// buffer repaint its squiggles independently.
     pub(crate) diag_epoch: u64,
     /// The view's merged panel epoch as of this render (docs/completion.org
     /// CP-1, documentation_and_polish.org DP-12: completion's epoch plus
-    /// the generic store's) — the same mechanism, view-scoped. A mismatch
-    /// makes `render_view` re-emit the panel (or its close) ahead of the
-    /// render message; it does not force a snapshot, since the panel rides
-    /// its own notification.
+    /// the generic store's). It is the same mechanism, scoped to the view. A
+    /// mismatch makes `render_view` re-emit the panel (or its close) ahead of
+    /// the render message; it does not force a snapshot, since the panel is
+    /// sent in its own notification.
     pub(crate) panel_epoch: u64,
-    /// The buffer's [`highlight::epoch`] at that render. A tree that lands in
-    /// the background restyles lines without an edit, and the first window to
-    /// render drains that damage; a mismatch re-snapshots the others.
+    /// The buffer's [`highlight::epoch`] at that render. A tree that arrives
+    /// from a background parse restyles lines without an edit, and the first
+    /// window to render drains that damage; a mismatch re-snapshots the
+    /// others.
     pub(crate) syntax_epoch: u64,
     /// The buffer's [`decorations::epoch`] at that render: decorating a
     /// buffer is no edit either, so a mismatch re-snapshots.
@@ -449,13 +450,13 @@ fn spans_for(
         .map(Vec::as_slice)
 }
 
-/// Merge the view's overlays into the syntax span map for `indices` — the
-/// third client of the later-paint-wins merge (HL-6), after the root and
+/// Merge the view's overlays into the syntax span map for `indices`. This is
+/// the third client of the later-paint-wins merge (HL-6), after the root and
 /// injection layers (docs/search.org §5). Namespaces paint in name order
 /// (deterministic across the HashMap); span order within a namespace is
 /// preserved by the stable sort at set time, so a later same-range span
 /// (`search.current` over its `search.match` twin) wins. Overlays not
-/// stamped with the buffer's current version are skipped — `render` drops
+/// stamped with the buffer's current version are skipped: `render` drops
 /// those, but `snapshot` can be reached directly.
 fn merge_overlays(
     view: &View,
@@ -483,9 +484,9 @@ fn merge_overlays(
 }
 
 /// The interned `selection` style, resolved only when the view has a region
-/// (`selection_sig != 0`) and — this matters — while no app data is borrowed:
+/// (`selection_sig != 0`). It must be resolved while no app data is borrowed:
 /// interning may create the style registry with `set_app_data`, which panics
-/// under any live app-data borrow, so the lookup runs between the render's
+/// under any live app-data borrow. So the lookup runs between the render's
 /// editor borrows rather than inside the merge. `None` when the theme has no
 /// such group.
 fn selection_style(lua: &Lua, selection_sig: u64) -> Option<u32> {
@@ -808,7 +809,7 @@ mod tests {
                 style: 7
             }]
         );
-        // Line 1 starts at byte 8: the span lands line-relative.
+        // Line 1 starts at byte 8: the span comes out line-relative.
         assert_eq!(
             map[&1],
             vec![LineSpan {
@@ -853,8 +854,8 @@ mod tests {
     }
 
     /// The full §6 merge order through the real chain: syntax spans, then
-    /// diagnostics, then overlays — a search highlight paints over the
-    /// stretch of squiggle it covers, the rest of the squiggle survives.
+    /// diagnostics, then overlays. A search highlight paints over the part of
+    /// a squiggle it covers, and the rest of the squiggle survives.
     #[tokio::test]
     async fn overlays_win_over_diagnostics_in_the_render_merge() {
         use iota_lua::runtime::LuaRuntime;

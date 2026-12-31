@@ -4,8 +4,8 @@
 //!
 //! SIGHUP keeps its default action. It announces a terminal that has hung up,
 //! and crossterm reads such a terminal (zero bytes, forever) without returning
-//! to the event loop: a handler would trade a process that dies for one
-//! spinning on a core.
+//! to the event loop. With a handler installed, the process would spin on a
+//! core instead of dying.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,8 +18,8 @@ pub(crate) fn terminate_requested() -> bool {
 }
 
 /// Restores each signal's previous disposition on drop: once the terminal is
-/// given back, a signal should end the process again — a server slow to shut
-/// down must stay interruptible.
+/// given back, a signal should end the process again, because a server slow to
+/// shut down must stay interruptible.
 pub(crate) struct Caught {
     #[cfg(unix)]
     previous: Vec<(libc::c_int, libc::sigaction)>,

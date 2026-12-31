@@ -3,35 +3,9 @@
 #+STARTUP: overview
 
 #+begin_quote
-Expands the Phase 12 plan entry (guides; built-in searchable help,
-keybinding introspection, command discovery; profiling, memory and
-startup audits, dogfooding fixes; release 1.0) and the four review
-avenues the 2026-09-08 review folded into it: the generic anchored
-panel (F5), which-key over it (F3), tab stops, and horizontal scroll
-with soft wrap (F7). Drafted 2026-10-12 against =c425a58=, the Phase 11
-closing commit: a repository that is still private with no tag ever
-cut; a protocol at (2, 1) whose one panel is completion's alone; 100
-named commands (every =define= carries a =desc=; the six vim aliases
-carry none), 11 settings, 12 hook events fired with no registry of
-their names, a =walk= that cannot list a prefix's continuations, a
-results window of plain text rows; a default (cua) keymap that reaches
-neither the command line nor any =describe-= command; a TUI that paints
-a tab as one cell and clamps the caret at the right edge; no manual, no
-Lua API reference, no release workflow. Present-tense "today" claims
-below describe that baseline; the as-built notes (§12) record what
-each slice changed.
+Expands the Phase 12 plan entry (guides; built-in searchable help, keybinding introspection, command discovery; profiling, memory and startup audits, dogfooding fixes; release 1.0) and the four review avenues the 2026-09-08 review folded into it: the generic anchored panel (F5), which-key over it (F3), tab stops, and horizontal scroll with soft wrap (F7). Drafted 2026-10-12 against =c425a58=, the Phase 11 closing commit. At that commit the repository is still private and no tag has been cut. The protocol is at (2, 1), and its only panel belongs to completion. There are 100 named commands (every =define= has a =desc=; the six vim aliases have none), 11 settings, and 12 hook events fired with no registry of their names. =walk= cannot list a prefix's continuations, and the results window holds plain text rows. The default (cua) keymap reaches neither the command line nor any =describe-= command. The TUI paints a tab as one cell and clamps the caret at the right edge. There is no manual, Lua API reference or release workflow. Present-tense "today" claims below describe that baseline; the as-built notes (§12) record what each slice changed.
 
-~70% quality per the standing timebox discipline; slice as-builts
-correct it. Adopted, not re-litigated: the protocol freeze and its
-minor/major rule (=docs/protocol.org=, P4-20), CP-1 (one panel per
-view; a panel id is a named wire revisit), K-3/K-5 (=desc= beside the
-registries, =describe-key=), TU-7 (clients own cell math), GU-2
-(geometry is client policy), MX-1..MX-12 (=docs/commands.org=, parked),
-the AC-4..AC-8 rulings, and the standing non-goals (GUI as a 1.0
-promise, package management, transient UI, CRDT, AI). Every decision
-below is tested against two questions: "can a new user find it without
-reading the source?" and "does the promise this creates survive the
-phase after it?"
+The draft aims at ~70% quality, per the standing timebox discipline, and the slices' as-built notes correct it. These are adopted without further debate: the protocol freeze and its minor/major rule (=docs/protocol.org=, P4-20), CP-1 (one panel per view; a panel id is a named wire revisit), K-3/K-5 (=desc= beside the registries, =describe-key=), TU-7 (clients own cell math), GU-2 (geometry is client policy), MX-1..MX-12 (=docs/commands.org=, parked), the AC-4..AC-8 rulings, and the standing non-goals (GUI as a 1.0 promise, package management, transient UI, CRDT, AI). Every decision below is tested against two questions: "can a new user find it without reading the source?" and "does the promise this creates survive the phase after it?"
 #+end_quote
 
 * 1. Scope and shape
@@ -44,27 +18,13 @@ dispositions: the generic anchored-panel API with signature help, hover
 and the code-action pick migrating onto it (F5); which-key over it
 (F3); tab stops, horizontal scroll and soft wrap (F7).
 
-Phase 12 is several kinds of work under one bar, and this document
-keeps them apart because they fail differently:
+Phase 12 is several kinds of work held to one release bar. This document treats them separately because they fail in different ways:
 
-- *A help subsystem* (§3) — the one piece of genuinely new behaviour.
-  It is Lua over data the registries already hold, plus two things they
-  do not: enumeration of a keymap node's continuations and a reverse
-  index from a command name to the keys that run it. Its only Rust is
-  the which-key timer in the router and the panel seam below.
-- *The panel seam* (§4) — a refactor of a seam that exists.
-  =render::panel= asks one producer today (=completion::panel=,
-  =crates/iota-server/render.rs:253=); it asks a prioritized list
-  tomorrow. No wire change. Hover, signature help, the code-action pick
-  and which-key become producers.
-- *Display polish* (§5) — tabs and horizontal scroll, both client-side;
-  soft wrap decided and deferred.
-- *The manual* (§6) — seven documents under =docs/manual/=, three of
-  them carrying generated tables, all pinned by tests so they cannot go
-  stale silently.
-- *Measurement and release* (§7) — startup and memory numbers that do
-  not exist yet, the known-issues triage, the release machinery AC-5
-  promised, and the 1.0 bar (§11).
+- *A help subsystem* (§3): the only part that is genuinely new behavior. It is Lua over data the registries already hold, plus two things they do not: enumeration of a keymap node's continuations and a reverse index from a command name to the keys that run it. Its only Rust is the which-key timer in the router and the panel seam below.
+- *The panel seam* (§4): a refactor of an existing seam. Today =render::panel= asks one producer (=completion::panel=, =crates/iota-server/render.rs:253=), and after this phase it asks a prioritized list. No wire change. Hover, signature help, the code-action pick and which-key become producers.
+- *Display polish* (§5): tabs and horizontal scroll, both client-side; soft wrap decided and deferred.
+- *The manual* (§6): seven documents under =docs/manual/=, three of them carrying generated tables, all pinned by tests so they cannot go stale silently.
+- *Measurement and release* (§7): startup and memory numbers that do not exist yet, the known-issues triage, the release machinery AC-5 promised, and the 1.0 bar (§11).
 
 What the phase adds architecturally, versus what exists:
 
@@ -87,133 +47,34 @@ What the phase adds architecturally, versus what exists:
 - Generated documentation blocks checked by tests, an API inventory
   test, a release workflow, startup instrumentation.
 
-Not in this phase: soft wrap (DP-17); the column-clipped line message
-(DP-16); a panel id (CP-1's revisit); panel rendering in the GUI (it
-draws none today, =docs/completion.org= CS-1); a fuzzy palette beyond
-the command line's own completion (DP-8); a styled help browser (the
-transient-UI framework's business, post-1.0); a dynamic grammar loader
-(=docs/treesitter.org=); the demand-gated slices the plan lists.
+Not in this phase: soft wrap (DP-17); the column-clipped line message (DP-16); a panel id (CP-1's revisit); panel rendering in the GUI (it draws none today, =docs/completion.org= CS-1); a fuzzy palette beyond the command line's own completion (DP-8); a styled help browser (left to the transient-UI framework, post-1.0); a dynamic grammar loader (=docs/treesitter.org=); the demand-gated slices the plan lists.
 
 * 2. Decisions
 ** Help
-- DP-1 :: *Help is derived from the registries at runtime; there is no
-  second source of truth for commands, settings, keys, modes or hooks.*
-  =iota.command.__defs=/=__meta= (=runtime/core/command.lua:8-14=),
-  =iota.settings.__defs= (=settings.lua:55-60=), the three keymap
-  shapes, =iota.mode.__defs= and the new hook registry (DP-2) are what
-  every help page reads. The in-editor help embeds no prose from the
-  manual, and the manual hand-copies no registry: its tables are
-  generated from the same data (DP-20).
+- DP-1 :: *Help is derived from the registries at runtime; there is no second source of truth for commands, settings, keys, modes or hooks.* =iota.command.__defs=/=__meta= (=runtime/core/command.lua:8-14=), =iota.settings.__defs= (=settings.lua:55-60=), the three kinds of keymap, =iota.mode.__defs= and the new hook registry (DP-2) are what every help page reads. The in-editor help embeds no prose from the manual, and the manual hand-copies no registry: its tables are generated from the same data (DP-20).
 
-  /Rationale:/ Phase 10's K-3 put =desc= beside the registries so that
-  "Phase 12's help system and which-key are consumers of this data, not
-  producers" (=docs/keybinding_packages.org= §1). A help text written
-  apart from the registry is the Emacs docstring-drift problem in
-  miniature; a generated manual table is the golden-corpus pattern
-  applied to documentation.
+  /Rationale:/ Phase 10's K-3 put =desc= beside the registries so that "Phase 12's help system and which-key are consumers of this data, not producers" (=docs/keybinding_packages.org= §1). A help text written apart from the registry would reproduce Emacs's docstring-drift problem on a small scale. Generating the manual's tables applies the golden-corpus pattern to documentation.
 
-- DP-2 :: *Hooks get a registry; modes get a =desc=; commands get a
-  =source=.* =iota.hook.declare(name, { desc, payload })= records an
-  event's description and payload field names; =iota.hook.events()=
-  lists them. The twelve events fired today (=buffer-open=,
-  =buffer-save=, =before-quit=, =mode-defined=, =mode-enter=,
-  =mode-exit=, =setting-changed=, =completion-accepted= from Lua;
-  =view-closed=, =file-changed=, =diagnostics-updated=, =journal-tick=,
-  =client-detach= from Rust) are declared by the Lua module that owns
-  the subsystem (window.lua declares =view-closed=, recovery.lua
-  =file-changed= and =journal-tick=, lsp.lua =diagnostics-updated=,
-  session.lua =client-detach=). =iota.hook.add= on an undeclared event
-  logs once and proceeds — user-defined events stay legal.
-  =iota.mode.define= accepts =desc=. =iota.command.define= stamps
-  =source= from =iota.__loading=, which each loader sets to the chunk's
-  name before running it and clears after (=keymap::install= per
-  embedded file, =register_packages= per package, =load_user_config=
-  to the config path). =describe(name)= returns ={ desc, source }= —
-  and, after MXS-1, =params= — and distinguishes an unknown name (nil)
-  from a described one.
+- DP-2 :: *Hooks get a registry; modes get a =desc=; commands get a =source=.* =iota.hook.declare(name, { desc, payload })= records an event's description and payload field names; =iota.hook.events()= lists them. The twelve events fired today (=buffer-open=, =buffer-save=, =before-quit=, =mode-defined=, =mode-enter=, =mode-exit=, =setting-changed=, =completion-accepted= from Lua; =view-closed=, =file-changed=, =diagnostics-updated=, =journal-tick=, =client-detach= from Rust) are declared by the Lua module that owns the subsystem (window.lua declares =view-closed=, recovery.lua =file-changed= and =journal-tick=, lsp.lua =diagnostics-updated=, session.lua =client-detach=). =iota.hook.add= on an undeclared event logs once and proceeds, so that user-defined events stay legal. =iota.mode.define= accepts =desc=. =iota.command.define= stamps =source= from =iota.__loading=, which each loader sets to the chunk's name before running it and clears after (=keymap::install= per embedded file, =register_packages= per package, =load_user_config= to the config path). =describe(name)= returns ={ desc, source }= — and, after MXS-1, =params= — and distinguishes an unknown name (nil) from a described one.
 
-  /Rationale:/ The debug library is not loaded (=Lua::new()= is mlua's
-  =ALL_SAFE=, which excludes =DEBUG=), so =debug.getinfo= cannot
-  attribute a definition to a file; the loader can, for free, and the
-  user's =init.lua= gets attributed too. A hook registry costs twelve
-  declarations and gives =list-hooks= and the configuration guide's
-  hook table one source.
+  /Rationale:/ The debug library is not loaded (=Lua::new()= is mlua's =ALL_SAFE=, which excludes =DEBUG=), so =debug.getinfo= cannot attribute a definition to a file. The loader can do it at no cost, and that covers the user's =init.lua= too. A hook registry costs twelve declarations and gives =list-hooks= and the configuration guide's hook table one source.
 
-- DP-3 :: *One front door: =help=.* =help= with no argument opens the
-  index page: version, the active package, the keys that reach the
-  command line and help in that package, counts of commands, settings
-  and bindings, and the manual's URL. =help <query>= is apropos: a
-  case-insensitive substring match over the names and descriptions of
-  commands, settings, bindings (their =desc=), modes and hooks, grouped
-  by kind. =<cr>= on a row describes the item (DP-4). =apropos= is an
-  alias. The index and every result go to the results window (DP-10).
+- DP-3 :: *One entry point: =help=.* =help= with no argument opens the index page: version, the active package, the keys that reach the command line and help in that package, counts of commands, settings and bindings, and the manual's URL. =help <query>= is apropos: a case-insensitive substring match over the names and descriptions of commands, settings, bindings (their =desc=), modes and hooks, grouped by kind. =<cr>= on a row describes the item (DP-4). =apropos= is an alias. The index and every result go to the results window (DP-10).
 
   /Rationale:/ Emacs's help has a dozen entry points; vim's has one
   (=:help topic=); Helix has none in the editor. One verb with an
   optional query is the smallest surface that answers both "what is
   there" and "what is this", and it is what a new user types first.
 
-- DP-4 :: *=describe-command= is the unit of help.* =describe-command
-  <name>= prints the description, the source (package or file), the
-  signature from =params= when the command declares one (empty until
-  MXS-1 lands — DP-31), every binding that runs it with its origin
-  (DP-6), and "alias of X" for an alias. =describe-mode [name]= prints
-  the modes active on the buffer — category, activation rule, the
-  settings it sets, its bindings — or one mode by name. =describe-
-  setting= grows the doc and scope it omits today
-  (=settings.lua:214=); =list-settings= prints table defaults as Lua
-  literals through =iota.serialize= instead of =table: 0x…=
-  (=introspect.lua:247=). =list-modes= and =list-hooks= complete the
-  browser family; =list-bindings= is DP-5's page. The six vim aliases
-  assigned straight into =__defs= (=runtime/vim/init.lua:2553-2558=)
-  move to =iota.command.alias(name, target)=, which records =__meta=
-  so =list-commands= and =describe-command= see them.
+- DP-4 :: *=describe-command= is the unit of help.* =describe-command <name>= prints the description, the source (package or file), the signature from =params= when the command declares one (empty until MXS-1 lands — DP-31), every binding that runs it with its origin (DP-6), and "alias of X" for an alias. =describe-mode [name]= prints the modes active on the buffer — category, activation rule, the settings it sets, its bindings — or one mode by name. =describe-setting= gains the doc and scope it omits today (=settings.lua:214=); =list-settings= prints table defaults as Lua literals through =iota.serialize= instead of =table: 0x…= (=introspect.lua:247=). =list-modes= and =list-hooks= complete the browser family; =list-bindings= is DP-5's page. The six vim aliases assigned straight into =__defs= (=runtime/vim/init.lua:2553-2558=) move to =iota.command.alias(name, target)=, which records =__meta= so =list-commands= and =describe-command= see them.
 
-- DP-5 :: *Enumeration: =iota.keymap.continuations(ctx, tokens)=.*
-  Returns the tokens reachable in one step from =tokens=, merged across
-  the candidate maps in =candidate_maps= order (state, then active
-  modes by category, then base; an =exclusive= state only its own),
-  first-wins per token exactly as =walk= resolves. Each entry is
-  ={ token, desc, run, more, when, origin }=: =run= is the command
-  name when the binding names one, else the string =<function>= as
-  =describe-key= prints; =when= is =true | false | "skipped" |
-  "error: …"= evaluated against =ctx= as =explain= does — a raising
-  predicate is reported, never propagated (the KS-1 rule). The
-  file-local =is_metadata= (=keymap.lua:52-54=) becomes
-  =iota.keymap.is_metadata=, public and documented, because every
-  enumerator needs it. =list-bindings= flattens =continuations=
-  recursively from the root for the current view, grouped by origin —
-  the "what can I press here" page. which-key (DP-7) and the manual's
-  generator (DP-20) read the same function.
+- DP-5 :: *Enumeration: =iota.keymap.continuations(ctx, tokens)=.* Returns the tokens reachable in one step from =tokens=, merged across the candidate maps in =candidate_maps= order (state, then active modes by category, then base; an =exclusive= state only its own), first-wins per token, as =walk= resolves. Each entry is ={ token, desc, run, more, when, origin }=: =run= is the command name when the binding names one, else the string =<function>= as =describe-key= prints; =when= is =true | false | "skipped" | "error: …"= evaluated against =ctx= as =explain= does. A raising predicate is reported, never propagated (the KS-1 rule). The file-local =is_metadata= (=keymap.lua:52-54=) becomes =iota.keymap.is_metadata=, public and documented, because every enumerator needs it. =list-bindings= flattens =continuations= recursively from the root for the current view, grouped by origin, to give the "what can I press here" page. which-key (DP-7) and the manual's generator (DP-20) use the same function.
 
-  /(As built, RS-2: =when= is never ="skipped"= — first-wins elides the
-  candidates below a winner, and a token every map declines reports its
-  first candidate with =when = false= — §12.)/
+  /(As built, RS-2: =when= is never ="skipped"=, because first-wins elides the candidates below a winner, and a token every map declines reports its first candidate with =when = false= (§12).)/
 
-  /Rationale:/ =walk= breaks at the first non-metadata key
-  (=keymap.lua:94-96=) because dispatch needs only "is there more"; the
-  three maps are plain nested tables, so enumeration is a second
-  traversal over the same shape, not a new structure. Evaluating =when=
-  during enumeration is what makes which-key honest about what a key
-  would do /now/; predicates are pure by contract (§8 names the one that
-  is not).
+  /Rationale:/ =walk= breaks at the first non-metadata key (=keymap.lua:94-96=) because dispatch needs only to know whether there is more. The three maps are plain nested tables, so enumeration is a second traversal of the same tables and needs no new structure. Evaluating =when= during enumeration lets which-key show what a key would do /now/. Predicates are pure by contract (§8 names the one that is not).
 
-- DP-6 :: *Reverse index: =iota.keymap.bindings_for(ctx, name)=.*
-  Walks every map a view could consult — all defined states, all
-  modes' keybindings, base — for nodes whose =run= is the string
-  =name=, returning ={ tokens, origin }= rows (=d w= in vim's =normal=
-  state). Computed on demand; the maps are small and a cache would need
-  invalidation on every rebind. Bindings that run an anonymous closure
-  are invisible to it by construction, and =describe-command= says so
-  in a footer when a package is loaded. The emacs package's
-  =cmd(name, fn)= wrapper (some forty call sites) registers =name= in
-  the command registry when the name is free, binding =run = name=
-  through its recording wrapper, so =M-x scroll-up-command= stops
-  reporting "unknown command" and =bindings_for= finds it; a name a
-  core command already owns keeps the core definition and the binding
-  stays a closure. /(The emacs clause landed early, in MXS-2 —
-  2026-10-12, =docs/commands.org= §12 — whose =C-u 3 M-x forward-char=
-  smoke needed the names to exist; RS-3 inherits it.)/
+- DP-6 :: *Reverse index: =iota.keymap.bindings_for(ctx, name)=.* Walks every map a view could consult — all defined states, all modes' keybindings, base — for nodes whose =run= is the string =name=, returning ={ tokens, origin }= rows (=d w= in vim's =normal= state). Computed on demand; the maps are small and a cache would need invalidation on every rebind. The lookup matches names, so it cannot see bindings that run an anonymous closure; =describe-command= says so in a footer when a package is loaded. The emacs package's =cmd(name, fn)= wrapper (some forty call sites) registers =name= in the command registry when the name is free, binding =run = name= through its recording wrapper, so =M-x scroll-up-command= stops reporting "unknown command" and =bindings_for= finds it; a name a core command already owns keeps the core definition and the binding stays a closure. /(The emacs clause landed early, in MXS-2 — 2026-10-12, =docs/commands.org= §12 — whose =C-u 3 M-x forward-char= smoke needed the names to exist; RS-3 inherits it.)/
 
 - DP-7 :: *which-key is a panel producer armed by a second deadline in
   the router.* When a key leaves a prefix pending (=outcome.more=,
@@ -241,91 +102,24 @@ transient-UI framework's business, post-1.0); a dynamic grammar loader
   =integer|boolean= setting; columns are clipped to their share of
   =panel.max_width=; the producer lives in =introspect.lua= — §12.)/
 
-  /Rationale:/ Nothing fires when a prefix becomes pending today — the
-  router waits and records a deadline. A timer, not an immediate
-  display, because a fast =C-x C-s= must never paint; the delay is a
-  setting because Helix users expect instant and Emacs users expect a
-  second. The panel's =EchoArea= anchor is the pinned variant that fits
-  a view-wide hint (=PanelAnchor=, =crates/iota-protocol/render.rs:
-  138-147=).
+  /Rationale:/ Nothing fires today when a prefix becomes pending: the router waits and records a deadline. which-key uses a timer and not an immediate display because a fast =C-x C-s= must never paint. The delay is a setting because Helix users expect instant and Emacs users expect a second. The panel's =EchoArea= anchor is the pinned variant that fits a view-wide hint (=PanelAnchor=, =crates/iota-protocol/render.rs: 138-147=).
 
-- DP-8 :: *Command discovery is the command line's own completion,
-  enriched.* The =command= completion source (=runtime/core/
-  completion.lua:816-834=) returns ={ label = name, detail = desc }=
-  sorted, instead of bare unsorted names; the candidate parser already
-  reads =detail= (=crates/iota-lua/completion.rs:930=) and the panel
-  renders it as a column. No new palette UI: the panel plus the
-  command-line completion /is/ the palette the MX-12 B deferral named.
-  A binding beside each candidate (=desc  C-x C-s=) is a one-line
-  change in the source once the panel's width budget is measured on
-  the dogfood terminals — recorded, not built.
+- DP-8 :: *Command discovery is the command line's own completion, enriched.* The =command= completion source (=runtime/core/completion.lua:816-834=) returns ={ label = name, detail = desc }= sorted, instead of bare unsorted names; the candidate parser already reads =detail= (=crates/iota-lua/completion.rs:930=) and the panel renders it as a column. No new palette UI: the panel plus the command-line completion /is/ the palette the MX-12 B deferral named. A binding beside each candidate (=desc  C-x C-s=) is a one-line change in the source once the panel's width budget is measured on the dogfood terminals. It is recorded here and not built.
 
-- DP-9 :: *Every package reaches help and the command line.* cua binds
-  =<f1>= to =help= and =M-x= to the command line (the neutral
-  whitespace parse emacs uses, =commandline.lua:92=); its one-time
-  status hint (=runtime/cua/init.lua:319=) grows =F1 help=. vim gains
-  =:help= / =:h= (ex aliases of =help=, argument passed through). emacs
-  binds =C-h a= (apropos), =C-h ?= and =<f1>= (help), =C-h m=
-  (describe-mode), =C-h b= (list-bindings) beside its existing =C-h
-  k/f/v=. The base keymap binds =<f1>= too, so an =init.lua= that
-  loads no package still has help.
+- DP-9 :: *Every package reaches help and the command line.* cua binds =<f1>= to =help= and =M-x= to the command line (the neutral whitespace parse emacs uses, =commandline.lua:92=); its one-time status hint (=runtime/cua/init.lua:319=) gains =F1 help=. vim gains =:help= / =:h= (ex aliases of =help=, argument passed through). emacs binds =C-h a= (apropos), =C-h ?= and =<f1>= (help), =C-h m= (describe-mode), =C-h b= (list-bindings) beside its existing =C-h k/f/v=. The base keymap binds =<f1>= too, so an =init.lua= that loads no package still has help.
 
-  /Rationale:/ A help system no key reaches is a test fixture. cua has
-  no route to any command today (the release audit's blocker 4); =M-x=
-  is unbound there (its modifier is Ctrl) and is the chord people try
-  when nothing else works; =<f1>= is the help key on every platform's
-  menus.
+  /Rationale:/ A help system that no key reaches is only usable from tests. cua has no way to reach any command today (the release audit's blocker 4). =M-x= is unbound there (its modifier is Ctrl) and is the chord people try when nothing else works, and =<f1>= is the help key in every platform's menus.
 
-- DP-10 :: *Help output goes to the results window and nowhere else.*
-  One results session per client (SR-6, =runtime/core/project.lua:
-  70-109=), shared with search results, diagnostics and the browsers;
-  =q= closes, =<cr>= follows through the session's =on_select=. Plain
-  text, unstyled. No new mode: =search-results= (category =ui=) serves.
-  The four-line fill copy-pasted into lsp, window, workspace and
-  recovery becomes one =iota.project.results_fill(ctx, lines, opts)=
-  so every browser and help page shares it.
+- DP-10 :: *Help output goes only to the results window.* One results session per client (SR-6, =runtime/core/project.lua: 70-109=), shared with search results, diagnostics and the browsers; =q= closes, =<cr>= follows through the session's =on_select=. Plain text, unstyled. No new mode: =search-results= (category =ui=) serves. The four-line fill copy-pasted into lsp, window, workspace and recovery becomes one =iota.project.results_fill(ctx, lines, opts)= so every browser and help page shares it.
 
-  /Rationale:/ A styled, multi-pane help browser with its own keymap is
-  the transient-UI framework's business and is post-1.0 by the standing
-  non-goals; the one-window rule is what every other browser accepted,
-  and the help pages are text.
+  /Rationale:/ A styled, multi-pane help browser with its own keymap belongs to the transient-UI framework, which the standing non-goals place after 1.0. Every other browser accepted the one-window rule, and the help pages are text.
 
-- DP-11 :: *Errors become visible.* Three silences today: a =when=
-  predicate that raises is only logged (KS-1 as-built); an =init.lua=
-  that fails to load is only logged and the editor falls back to cua
-  (=main.rs:203-213=); a hook handler's error is logged by =hook.run=.
-  Each becomes a one-line echo: =init.lua: <file>:<line>: <message>
-  (falling back to the default keymap)= is queued as a pending message
-  the first client's first render carries; =when= and hook errors echo
-  once per segment with the binding's tokens or the handler's id, and
-  the full error stays in the log.
+- DP-11 :: *Errors become visible.* Three kinds of error show up only in the log today: a =when= predicate that raises (KS-1 as-built); an =init.lua= that fails to load, after which the editor falls back to cua (=main.rs:203-213=); and a hook handler's error, which =hook.run= logs. Each becomes a one-line echo: =init.lua: <file>:<line>: <message> (falling back to the default keymap)= is queued as a pending message the first client's first render carries; =when= and hook errors echo once per segment with the binding's tokens or the handler's id, and the full error stays in the log.
 
-  /Rationale:/ The dispatch-boundary contract says no Lua error crashes
-  the editor; it does not say errors hide. A user who mistyped
-  =init.lua= must not wonder why their bindings vanished — that is the
-  first bug report a public release would get.
+  /Rationale:/ The dispatch-boundary contract says that no Lua error crashes the editor. It does not say that errors should be hidden. A user who mistyped =init.lua= must not be left wondering why their bindings vanished. That would be the first bug report a public release got.
 
 ** Panel
-- DP-12 :: *=iota.panel=: a producer store with priorities and one
-  merged epoch; completion is the highest-priority producer and is
-  otherwise untouched.* Rust, =crates/iota-lua/panel.rs=: per view, a
-  map =producer → PanelData= and an =epoch: u64=; =show= and =close=
-  bump the epoch; =winner(view)= returns the highest-priority live
-  producer. =render::panel= asks =panel::winner=, which consults
-  completion first (its =PanelData= and epoch stay in
-  =completion.rs=); the merged epoch for a view is
-  =completion::epoch(view) + panel::epoch(view)= — both monotone, so
-  any change on either side, including a winner change when completion
-  closes over a live hover, changes the sum. Both call sites that read
-  the epoch today (=render.rs:176=, =lib.rs:2452= in =needs_resync=)
-  read the merged one. Cleanup is generic: =forget_view=, the =C-g=
-  =clear= and the per-segment =sweep= iterate producers, and the
-  =view-closed= hook stops piggybacking on =completion::forget_view=
-  (=completion.rs:177=). Priorities: completion 100, pick 80, signature
-  60, hover 40, which-key 20. One panel per view (CP-1). No wire
-  change: =PanelUpdate=/=PanelClose= carry the winner, and
-  =panels_are_suppressed_for_clients_that_negotiated_2_0= keeps
-  holding.
+- DP-12 :: *=iota.panel=: a producer store with priorities and one merged epoch; completion is the highest-priority producer and is otherwise untouched.* Rust, =crates/iota-lua/panel.rs=: per view, a map =producer → PanelData= and an =epoch: u64=; =show= and =close= bump the epoch; =winner(view)= returns the highest-priority live producer. =render::panel= asks =panel::winner=, which consults completion first (its =PanelData= and epoch stay in =completion.rs=); the merged epoch for a view is =completion::epoch(view) + panel::epoch(view)=. Both are monotone, so any change on either side changes the sum, including a winner change when completion closes over a live hover. Both call sites that read the epoch today (=render.rs:176=, =lib.rs:2452= in =needs_resync=) read the merged one. Cleanup is generic: =forget_view=, the =C-g= =clear= and the per-segment =sweep= iterate producers, and the =view-closed= hook stops piggybacking on =completion::forget_view= (=completion.rs:177=). Priorities: completion 100, pick 80, signature 60, hover 40, which-key 20. One panel per view (CP-1). No wire change: =PanelUpdate=/=PanelClose= carry the winner, and =panels_are_suppressed_for_clients_that_negotiated_2_0= keeps holding.
 
   Lua surface:
   #+begin_src lua
@@ -347,157 +141,40 @@ transient-UI framework's business, post-1.0); a dynamic grammar loader
   =panel.max_height= (10) and =panel.max_width= (60) are the generic
   defaults; completion keeps its own.
 
-  /Rationale:/ The plan's F5 text names the seam exactly: a producer
-  list and a merged epoch. Folding completion /into/ the generic store
-  would move a measured, gated subsystem (CP-11) for no behaviour
-  change; letting it stay and win is the "first cut: one panel per
-  view, completion wins" the review proposed. A sum of monotone
-  counters is the cheapest epoch that also detects winner changes.
+  /Rationale:/ The plan's F5 text names the seam: a producer list and a merged epoch. Folding completion /into/ the generic store would move a measured, gated subsystem (CP-11) for no behavior change. Leaving it in place with the highest priority is the "first cut: one panel per view, completion wins" that the review proposed. A sum of monotone counters is the cheapest epoch that also detects winner changes.
 
-- DP-13 :: *Non-completion panels close on movement; completion keeps
-  its own rules.* A text-anchored producer (hover, signature) is
-  closed by the per-segment =sweep= when the view's primary caret
-  leaves the anchor line, when the buffer's version changes, or when
-  its producer calls =show= again (replace). which-key closes with the
-  pending entry (DP-7); the pick closes on accept or cancel (DP-14).
-  Because the version rule runs before any paint, an anchor made stale
-  by an edit above it is never painted — the staleness the epoch-only
-  re-emit would otherwise allow.
+- DP-13 :: *Non-completion panels close on movement; completion keeps its own rules.* A text-anchored producer (hover, signature) is closed by the per-segment =sweep= when the view's primary caret leaves the anchor line, when the buffer's version changes, or when its producer calls =show= again (replace). which-key closes with the pending entry (DP-7); the pick closes on accept or cancel (DP-14). Because the version rule runs before any paint, an anchor made stale by an edit above it is never painted. The epoch-only re-emit would otherwise allow that staleness.
 
-- DP-14 :: *Hover, signature help and the code-action pick migrate;
-  =iota.prompt= stays for confirmations.* Hover (=lsp.lua:365-378=):
-  the panel at the caret shows the hover's lines up to
-  =panel.max_height=, markdown kept as text, a =(N more —
-  lsp-hover-doc)= footer; =lsp-hover-doc= keeps the full text in the
-  results window. Signature help (=lsp.lua:428-433=):
-  =normalize_signature= (=crates/iota-lua/lsp.rs:2840=) returns
-  ={ label, parameters = { { start, stop }… }, active_parameter,
-  documentation? }= instead of the bare label, and the panel shows the
-  active signature's label with the active parameter in
-  =panel.selected= plus one row of its documentation when present. The
-  code-action pick (=lsp.lua:672-723=) stops building a =1) … 2) …=
-  prompt string: =lsp-code-action= stores the actions per view, opens a
-  =pick= producer with the titles as rows and =selected = 0=, and
-  enters a lazily-defined =pick= mode (category =completion=, the
-  completion mode's pattern at =completion.lua:697-711=) binding
-  =C-n=/=C-p=/=<down>=/=<up>= to move, =<cr>= to accept, =<esc>=/=C-g=
-  to cancel and =1=..=9= to pick by number, each gated by =when = pick
-  active=. Accept runs =lsp-code-action-apply <index>= through the
-  existing apply path — the completion session pattern (open, select,
-  accept as separate commands), not a parked coroutine, so no new
-  effect and no change to the dispatcher. Confirmations — rename's
-  "Apply N edits in M files?", =reload=, recovery — stay =iota.prompt=.
-  MX-11's "and the code-action pick" clause is superseded here; the
-  MXS-2 reconcile or RS-1's as-built records it in =docs/commands.org=.
+- DP-14 :: *Hover, signature help and the code-action pick migrate; =iota.prompt= stays for confirmations.* Hover (=lsp.lua:365-378=): the panel at the caret shows the hover's lines up to =panel.max_height=, markdown kept as text, a =(N more — lsp-hover-doc)= footer; =lsp-hover-doc= keeps the full text in the results window. Signature help (=lsp.lua:428-433=): =normalize_signature= (=crates/iota-lua/lsp.rs:2840=) returns ={ label, parameters = { { start, stop }… }, active_parameter, documentation? }= instead of the bare label, and the panel shows the active signature's label with the active parameter in =panel.selected= plus one row of its documentation when present. The code-action pick (=lsp.lua:672-723=) stops building a =1) … 2) …= prompt string: =lsp-code-action= stores the actions per view, opens a =pick= producer with the titles as rows and =selected = 0=, and enters a lazily-defined =pick= mode (category =completion=, the completion mode's pattern at =completion.lua:697-711=) binding =C-n=/=C-p=/=<down>=/=<up>= to move, =<cr>= to accept, =<esc>=/=C-g= to cancel and =1=..=9= to pick by number, each gated by =when = pick active=. Accept runs =lsp-code-action-apply <index>= through the existing apply path. This follows the completion session pattern (open, select and accept are separate commands) and parks no coroutine, so it needs no new effect and no change to the dispatcher. Confirmations — rename's "Apply N edits in M files?", =reload=, recovery — stay =iota.prompt=. MX-11's "and the code-action pick" clause is superseded here; the MXS-2 reconcile or RS-1's as-built records it in =docs/commands.org=.
 
-  /Rationale:/ A prompt is a free-text line on the wire
-  (=ServerRequest::Prompt=); a numbered pick parsed with =tonumber= is
-  the alpha story. The panel exists, is rendered by the TUI and the
-  debug client, and keys already travel raw — selection is server
-  keymap policy exactly as completion's is. The GUI draws no panel, so
-  under =--gui= the pick is unusable until it does; the GUI is
-  experimental at 1.0 (DP-29), and the as-built records this.
+  /Rationale:/ A prompt is a free-text line on the wire (=ServerRequest::Prompt=), and a numbered pick parsed with =tonumber= is alpha-quality. The panel exists and is rendered by the TUI and the debug client, and keys already reach the server raw, so selection is server keymap policy, as it is for completion. The GUI draws no panel, so under =--gui= the pick is unusable until the GUI draws one. The GUI is experimental at 1.0 (DP-29), and the as-built records this.
 
   /Superseded 2026-12-31:/ the GUI draws panels, and a click on a row of the pick runs that action in both clients (=docs/display.org= DV-11, DV-12).
 
   /(As built, RS-1: the pick is a =pick= *state*, not a mode — §12.)/
 
 ** Display polish
-- DP-15 :: *Tabs: the client expands a tab to the next stop of a
-  client-local width; the server owns indentation policy.* TUI:
-  =width.rs= advances a =\t= to the next multiple of =tab_width= and
-  =render_text= paints that many spaces; =display_column= and its
-  mouse inverse, the panel anchor and the caret all use the one
-  function. GUI: cosmic-text's buffer =tab_width= is set to the same
-  option (it is 8 by the library's default and nothing sets it today).
-  Client option =--tab-width N= (1..16), default 8, on both clients.
-  Server: settings =tab_width= (integer, buffer scope, default 8) and
-  =indent.use_tabs= (boolean, default false); =indent_unit=
-  (=syntax.lua:276-282=) returns =\t= when =use_tabs=; =reindent_line=
-  measures existing indentation in columns with =tab_width= so a mixed
-  file reindents correctly; =indent_width= keeps meaning spaces per
-  level. The base =<tab>= keeps inserting =\t= (=runtime/base/init.lua:
-  155=) — a self-insert — and =indent-line= stays the command packages
-  bind for indentation. The slice's first step is the live check: the
-  ratatui read (a =\t= placed as a one-cell symbol and written raw,
-  =paragraph.rs:468-478= in 0.29) predicts a tab-indented file renders
-  shifted in the TUI today; the as-built records what was seen.
+- DP-15 :: *Tabs: the client expands a tab to the next stop of a client-local width; the server owns indentation policy.* TUI: =width.rs= advances a =\t= to the next multiple of =tab_width= and =render_text= paints that many spaces; =display_column= and its mouse inverse, the panel anchor and the caret all use the one function. GUI: cosmic-text's buffer =tab_width= is set to the same option (it is 8 by the library's default and nothing sets it today). Client option =--tab-width N= (1..16), default 8, on both clients. Server: settings =tab_width= (integer, buffer scope, default 8) and =indent.use_tabs= (boolean, default false); =indent_unit= (=syntax.lua:276-282=) returns =\t= when =use_tabs=; =reindent_line= measures existing indentation in columns with =tab_width= so a mixed file reindents correctly; =indent_width= keeps meaning spaces per level. The base =<tab>= remains a self-insert of =\t= (=runtime/base/init.lua: 155=), and =indent-line= stays the command packages bind for indentation. The slice's first step is the live check: reading ratatui (a =\t= is placed as a one-cell symbol and written raw, =paragraph.rs:468-478= in 0.29) predicts that a tab-indented file renders shifted in the TUI today. The as-built records what was seen.
 
-  /Why 8:/ terminals, =cat=, =git diff=, gofmt and POSIX make assume
-  8, so a file that looks right in iota at 8 looks right everywhere
-  else; 4 is the modern /editor/ default (VS Code, Zed, Helix) and is
-  one flag away. The server default matches the client default so a
-  fresh install is consistent; they can disagree because settings are
-  not on the wire — the recorded gap G-4's line-number toggle shares.
-  Its closure is a =ViewOptions { view, tab_width, line_numbers }=
-  additive notification at a (2, 2) bump, built when a second
-  client-local option asks for server authority. Not now.
+  /Why 8:/ terminals, =cat=, =git diff=, gofmt and POSIX make assume 8, so a file that looks right in iota at 8 looks right everywhere else; 4 is the modern /editor/ default (VS Code, Zed, Helix) and is one flag away. The server default matches the client default so that a fresh install is consistent. The two can still disagree because settings are not on the wire, a recorded gap that G-4's line-number toggle also has. The fix for it is a =ViewOptions { view, tab_width, line_numbers }= additive notification at a (2, 2) bump, to be built when a second client-local option needs server authority, and not before.
 
   /Superseded 2026-12-31:/ the line-number toggle is the setting =display.line_numbers=, which reaches a client as a hint on =ViewInfo= (=docs/display.org= DV-7, DV-18). There is no =ViewOptions= message, and the tab width is still each client's own.
 
-  /Rationale:/ TU-7 — cells follow the painter. The client has the text
-  and the width; the server has neither reason nor means to know a
-  terminal's tab stops.
+  /Rationale:/ TU-7: clients own cell math. The client has the text and the width, and the server has no reason or means to know a terminal's tab stops.
 
-- DP-16 :: *Horizontal scroll is client-side; the wire does not
-  change.* The TUI keeps a =left_col= (display columns) per window;
-  after laying out a frame it ensures the primary caret's cell lies in
-  =[left_col, left_col + width)=, jumping by half the text width when
-  it does not (vim's =sidescroll=0=); lines paint from =left_col=,
-  sliced by cluster; the panel's text anchor and the mouse =col=
-  mapping shift by =left_col=. The GUI does the same with a pixel
-  offset over its shaped line (it clips today, =paint.rs:86-101=).
-  =ViewportMoved= stays vertical; mirrors scroll independently
-  (geometry is client policy — GU-2's argument). The debug client
-  prints whole lines, unchanged. The known issue "A damaged line
-  reaches the client whole" stays: the clip that fixes it needs the
-  server to know the horizontal window — a client→server =Viewport=
-  message carrying =left_col= and =width=, and a windowed line message
-  — two additive arms at (2, 2), recorded as a trigger-gated revisit
-  (the trigger: a dogfood complaint about a line over 100 KB).
+- DP-16 :: *Horizontal scroll is client-side; the wire does not change.* The TUI keeps a =left_col= (display columns) per window; after laying out a frame it ensures the primary caret's cell lies in =[left_col, left_col + width)=, jumping by half the text width when it does not (vim's =sidescroll=0=); lines paint from =left_col=, sliced by cluster; the panel's text anchor and the mouse =col= mapping shift by =left_col=. The GUI does the same with a pixel offset over its shaped line (it clips today, =paint.rs:86-101=). =ViewportMoved= stays vertical; mirrors scroll independently (geometry is client policy, as GU-2 argues). The debug client prints whole lines, unchanged. The known issue "A damaged line reaches the client whole" stays. The clip that fixes it needs a windowed line message, and the server needs to know the horizontal window, from a client-to-server =Viewport= message carrying =left_col= and =width=. Those are two additive arms at (2, 2), recorded as a trigger-gated revisit (the trigger: a dogfood complaint about a line over 100 KB).
 
   /Superseded for wrapped views, 2026-12-31:/ a view that wraps has no horizontal scroll (=docs/display.org= DV-8 and DV-14). For every other view this decision stands, and so does the clip with its trigger.
 
-  /Rationale:/ The client already holds the full logical line
-  (=LineUpdate=, =crates/iota-protocol/render.rs:72-79=), so the
-  caret-off-screen defect — the one every user hits, =render.rs:
-  353-354= and =443-444= clamp it — is a client-only fix. The perf
-  cliff is a 1 MiB-line problem documented since G-5.
+  /Rationale:/ The client already holds the full logical line (=LineUpdate=, =crates/iota-protocol/render.rs:72-79=), so the caret-off-screen defect is a client-only fix. Every user hits that defect, and =render.rs:353-354= and =443-444= are where the caret is clamped. The perf cliff is a 1 MiB-line problem documented since G-5.
 
-- DP-17 :: *Soft wrap is post-1.0; iota 1.0 ships without wrap, with
-  horizontal scroll.* The design fork is recorded so the next phase
-  does not rediscover it. (a) Server-side row layout: the server
-  computes wrapped rows from =Resize.width= with shared column math;
-  the viewport becomes rows and =scroll_top= gains a sub-line row —
-  D5's "soft-wrap state on =View="; but a =View= is shared by mirrored
-  clients with different widths, so layout cannot live on it and would
-  have to live per connection. (b) Client-side wrap with the server's
-  vertical accounting corrected by a client-reported row budget — the
-  same =Viewport= message DP-16's clip revisit needs, carrying the rows
-  each visible line occupies. (b) keeps TU-7 and GU-2 and is this
-  document's recommendation when the phase comes; one (2, 2) bump then
-  serves the clip and the wrap. Default no-wrap is Helix's, Kakoune's,
-  VS Code's and Zed's default; vim and emacs wrap by default, and their
-  packages can request wrap when it exists.
+- DP-17 :: *Soft wrap is post-1.0; iota 1.0 ships without wrap, with horizontal scroll.* The two design options are recorded so that the next phase does not have to rediscover them. (a) Server-side row layout: the server computes wrapped rows from =Resize.width= with shared column math; the viewport becomes rows and =scroll_top= gains a sub-line row (D5's "soft-wrap state on =View="). But a =View= is shared by mirrored clients with different widths, so layout cannot be kept on it and would have to be kept per connection. (b) Client-side wrap with the server's vertical accounting corrected by a client-reported row budget (the same =Viewport= message DP-16's clip revisit needs, carrying the rows each visible line occupies). (b) keeps TU-7 and GU-2 and is this document's recommendation when the phase comes. One (2, 2) bump then serves the clip and the wrap. No wrap is the default in Helix, Kakoune, VS Code and Zed. Vim and emacs wrap by default, and their packages can request wrap when it exists.
 
-  /Rationale:/ The phase's budget is two to three months to a release;
-  soft wrap is a month by itself and redefines a viewport row in two
-  crates and the protocol. The D5 checkbox for soft-wrap state is
-  pointed here.
+  /Rationale:/ The phase has a budget of two to three months to reach a release. Soft wrap is a month of work by itself and redefines what a viewport row is in two crates and the protocol. The D5 checkbox for soft-wrap state points here.
 
   /Superseded 2026-12-31:/ both clients wrap where =display.wrap= is on, by option (b). =docs/display.org= owns the design: DV-8 for where a line breaks, DV-13 to DV-16 for the place of each window and what a client reports of it, DV-18 for the setting. The default is still no wrap.
 
-- DP-18 :: *Known issues at 1.0: fix the two that are cheap and
-  user-visible, re-ship the rest documented.* Fix: the buffer-word
-  source's ASCII word scan (=is_scan_word_char= → =is_word_char=,
-  =crates/iota-core/completion.rs:58-71=, the pinning test updated) and
-  tabs (DP-15, not even listed today). Re-ship with KNOWN-ISSUES
-  retitled for 1.0: injections structure (F4, demand-gated), mouse-drag
-  resize (W-1), wire columns as scalars (a negotiated vocabulary later),
-  scroll position after restore (WS-10), the journal cap, last-writer
-  sessions, the whole-line cliff (DP-16). Each keeps its owning
-  section; none blocks 1.0 (the 2026-09-08 review's triage, re-read
-  here against the code).
+- DP-18 :: *Known issues at 1.0: fix the two that are cheap and user-visible, and keep shipping the rest, documented.* Fix: the buffer-word source's ASCII word scan (=is_scan_word_char= replaced by =is_word_char=, =crates/iota-core/completion.rs:58-71=, the pinning test updated) and tabs (DP-15, not even listed today). These ship again, with KNOWN-ISSUES retitled for 1.0: injections structure (F4, demand-gated), mouse-drag resize (W-1), wire columns as scalars (a negotiated vocabulary later), scroll position after restore (WS-10), the journal cap, last-writer sessions, the whole-line cliff (DP-16). Each keeps the section that owns it, and none blocks 1.0 (the 2026-09-08 review's triage, checked again here against the code).
 
 ** The manual
 - DP-19 :: *The manual lives at =docs/manual/= as org files with a
@@ -513,67 +190,15 @@ transient-UI framework's business, post-1.0); a dynamic grammar loader
   generator and no second format. Each file states the version it
   describes in a =#+SUBTITLE:= line the release slice bumps.
 
-  /Rationale:/ The plan names six guides plus the architecture
-  overview; the default package needs a key reference as much as vim
-  and emacs do (README lists eight keys). One directory, one format,
-  rendered where the repository is read.
+  /Rationale:/ The plan names six guides plus the architecture overview. The default package needs a key reference as much as vim and emacs do (README lists eight keys). The manual is one directory in one format, rendered where the repository is read.
 
-- DP-20 :: *Keybinding references, the settings table and the hook
-  table are generated between markers by tests that fail when they are
-  stale.* A test module in =iota-lua= beside =parity.rs= boots each
-  package through =test_support::setup_package=, flattens
-  =continuations= from the root of every state and mode, and renders
-  org tables (=| Keys | Does | Command | Where |=) per state and mode;
-  the same module renders the settings table (=| Setting | Type |
-  Default | Scope | Doc |=) from =iota.settings.definitions()= and the
-  hook table from =iota.hook.events()= (DP-2). Each generated block
-  sits between =# begin generated: <name>= and =# end generated= lines
-  in the manual file, with hand-written prose around it. The test
-  compares and fails with a diff; =IOTA_UPDATE_MANUAL=1 cargo test -p
-  iota-lua manual= rewrites the blocks in place. A coverage gate in the
-  same module: every binding in a shipped package carries a =desc=, so
-  no row is blank — the base, cua, command-line and search-state
-  backfill (about fifty bindings; vim and emacs are near-complete) is
-  part of the slice that lands the gate.
+- DP-20 :: *Keybinding references, the settings table and the hook table are generated between markers by tests that fail when they are stale.* A test module in =iota-lua= beside =parity.rs= boots each package through =test_support::setup_package=, flattens =continuations= from the root of every state and mode, and renders org tables (=| Keys | Does | Command | Where |=) per state and mode; the same module renders the settings table (=| Setting | Type | Default | Scope | Doc |=) from =iota.settings.definitions()= and the hook table from =iota.hook.events()= (DP-2). Each generated block sits between =# begin generated: <name>= and =# end generated= lines in the manual file, with hand-written prose around it. The test compares and fails with a diff; =IOTA_UPDATE_MANUAL=1 cargo test -p iota-lua manual= rewrites the blocks in place. A coverage gate in the same module: every binding in a shipped package carries a =desc=, so no row is blank. The base, cua, command-line and search-state backfill (about fifty bindings; vim and emacs are near-complete) is part of the slice that lands the gate.
 
-  /Rationale:/ The golden corpus is the project's proven pattern for "a
-  document that must match the code" (=tests/golden.rs=, the digest
-  test). A binding reference hand-maintained for three packages is the
-  first thing to rot. A test rather than a script keeps one toolchain:
-  there is no Lua interpreter outside the editor and the runtime is
-  =include_str!=-embedded (=keymap.rs:1104-1129=).
+  /Rationale:/ The golden corpus is the project's proven pattern for "a document that must match the code" (=tests/golden.rs=, the digest test). A binding reference hand-maintained for three packages would be the first thing to go stale. A test rather than a script keeps one toolchain: there is no Lua interpreter outside the editor and the runtime is =include_str!=-embedded (=keymap.rs:1104-1129=).
 
-- DP-21 :: *The Lua API reference is hand-written, organized by module,
-  pinned by an inventory test, with stability declared per entry.*
-  About 300 entries: 164 core Lua functions (82% already carry a =--=
-  header), 20 Rust module functions, 9 =Query=/=Ring= methods, 107
-  userdata methods on =BufferHandle= (50), =ViewHandle= (32),
-  =WorkspaceHandle=, =SyntaxNode=, =MarkHandle=, =ProjectSearchHandle=.
-  No annotation convention is introduced: zero =---@= lines exist, and
-  retrofitting LuaLS annotations onto 300 entries buys a generator's
-  output, which the free-form headers already beat — they are the
-  reference's first draft. The inventory test walks =iota= at runtime
-  for every non-=__= function in =iota.*= (recursively over plain
-  tables) and scans the =iota-lua= sources for =add_method("name"= per
-  =UserData= impl (a source scan, the PS-7 precedent), then asserts
-  each name appears in =lua_api.org= as a =~module.name~= or
-  =~Type:method~= entry and that every entry in the file exists — a
-  rename cannot leave a ghost. Stability: entries are /stable/ by
-  default; =__= names are never listed; the staging and effect plumbing
-  (=stage_*=, =commit_*=, =apply_load= on buffers and views; the
-  =__effect= yield vocabulary) is listed under one "Effect plumbing
-  (internal)" heading outside the promise. =DESIGN.org= §9's module
-  list is corrected to the modules that exist (it names =cursor=,
-  =region=, =mark=, =view=, =process=, =regex=, =ui=, =log=, =ts=, none
-  of which does). The =__= rule is written down in CONTRIBUTING and the
-  reference's preface: =__= names are internal; shipped packages may
-  use them (they move with the editor; vim does twelve times); user
-  code that does is unsupported.
+- DP-21 :: *The Lua API reference is hand-written, organized by module, pinned by an inventory test, with stability declared per entry.* About 300 entries: 164 core Lua functions (82% already carry a =--= header), 20 Rust module functions, 9 =Query=/=Ring= methods, 107 userdata methods on =BufferHandle= (50), =ViewHandle= (32), =WorkspaceHandle=, =SyntaxNode=, =MarkHandle=, =ProjectSearchHandle=. No annotation convention is introduced. There are no =---@= lines, and retrofitting LuaLS annotations onto 300 entries would only get a generator's output, which the existing free-form headers already beat. Those headers are the reference's first draft. The inventory test walks =iota= at runtime for every non-=__= function in =iota.*= (recursively over plain tables) and scans the =iota-lua= sources for =add_method("name"= per =UserData= impl (a source scan, the PS-7 precedent), then asserts each name appears in =lua_api.org= as a =~module.name~= or =~Type:method~= entry and that every entry in the file exists, so a rename cannot leave an entry for a name that is gone. Stability: entries are /stable/ by default; =__= names are never listed; the staging and effect plumbing (=stage_*=, =commit_*=, =apply_load= on buffers and views; the =__effect= yield vocabulary) is listed under one "Effect plumbing (internal)" heading outside the promise. =DESIGN.org= §9's module list is corrected to the modules that exist (it names =cursor=, =region=, =mark=, =view=, =process=, =regex=, =ui=, =log=, =ts=, none of which does). The =__= rule is written down in CONTRIBUTING and the reference's preface: =__= names are internal; shipped packages may use them (they change along with the editor; vim uses them twelve times); user code that does is unsupported.
 
-  /Rationale:/ AC-7 made the reference "the canonical reference for
-  iota's Lua API, no superfluous docs needed". Canonical means
-  enforced: an inventory test is the cheapest way to make a
-  hand-written reference unable to lie about what exists.
+  /Rationale:/ AC-7 made the reference "the canonical reference for iota's Lua API, no superfluous docs needed". To be canonical, the reference has to be enforced, and an inventory test is the cheapest way to keep a hand-written reference accurate about what exists.
 
 - DP-22 :: *The surround extension ships as a requirable package and
   is the extending guide's worked example.* =runtime/surround/
@@ -590,103 +215,22 @@ transient-UI framework's business, post-1.0); a dynamic grammar loader
   dogfooding wants =ds"= by default, that is a vim-package decision
   later, with a Changed entry.
 
-  /Rationale:/ AC-7: "writing surround as a real runtime extension —
-  extension-authoring litmus test, demo, and documentation in one".
-  Writing it against the public API is DP-21's test: every call it
-  makes must be a documented stable entry (the slice greps for it).
+  /Rationale:/ AC-7: "writing surround as a real runtime extension — extension-authoring litmus test, demo, and documentation in one". Writing it against the public API tests DP-21: every call it makes must be a documented stable entry (the slice greps for it).
 
-- DP-23 :: *Getting started and configuration are task-shaped, short,
-  and complete about the surfaces that exist.* Getting started:
-  install (flake, =cargo install --git=, binaries), first launch, the
-  default keys, the three packages and =require=, help (=<f1>=,
-  =help=, =describe-key=), where state lives, the platform statement
-  (DP-28). Configuration: =init.lua= location and =-c=, settings (the
-  generated table) through =set-option= and =iota.settings.set=,
-  keybindings (the node shape with =desc=, =when=, prefixes), the
-  per-package knobs, LSP registration (=iota.lsp.register=),
-  workspaces and =workspace.markers=, sessions and recovery, the
-  environment variables (=IOTA_CONFIG=, =IOTA_STATE=, =IOTA_SOCKET=),
-  client flags (=--mode daemon|connect=, =--mirror=, =--gui=,
-  =--tab-width=). Extending: the reference's chapters in tutorial order
-  with surround. Keys: the generated tables plus one hand-written page
-  per package on what differs from the original (vim: =:s= flags, the
-  ex aliases, the =unit= option; emacs: the kill ring over registers,
-  the non-goals =docs/keybinding_packages.org= §5 lists).
+- DP-23 :: *Getting started and configuration are organized by task, short, and complete about the features that exist.* Getting started: install (flake, =cargo install --git=, binaries), first launch, the default keys, the three packages and =require=, help (=<f1>=, =help=, =describe-key=), where state lives, the platform statement (DP-28). Configuration: =init.lua= location and =-c=, settings (the generated table) through =set-option= and =iota.settings.set=, keybindings (the node shape with =desc=, =when=, prefixes), the per-package knobs, LSP registration (=iota.lsp.register=), workspaces and =workspace.markers=, sessions and recovery, the environment variables (=IOTA_CONFIG=, =IOTA_STATE=, =IOTA_SOCKET=), client flags (=--mode daemon|connect=, =--mirror=, =--gui=, =--tab-width=). Extending: the reference's chapters in tutorial order with surround. Keys: the generated tables plus one hand-written page per package on what differs from the original (vim: =:s= flags, the ex aliases, the =unit= option; emacs: the kill ring over registers, the non-goals =docs/keybinding_packages.org= §5 lists).
 
-- DP-24 :: *The root triplet is refreshed, and the public-pointer rule
-  covers the triplet and the manual.* README: the feature table at
-  1.0, install with binaries, the platform statement, the GUI stance
-  (DP-29), the manual link, no stage word. ARCHITECTURE: the stale
-  "file watching … not yet built" line (=ARCHITECTURE.org:45-47=; the
-  watcher shipped at PS-4), a crate map, a =docs/protocol.org= row, the
-  status paragraph. CONTRIBUTING: the generated blocks and how to
-  update them, the =__= rule, the inventory test. =docs/protocol.org=
-  lines 12–35 brought current ((2, 1), 37 pins, the panel addition); a
-  wire reference for third-party client authors is not written in this
-  phase — the golden corpus and =iota-protocol='s rustdoc are the
-  reference, and CONTRIBUTING says so. The CLAUDE.md rule "nothing
-  public may point here" is read as covering the triplet and the
-  manual; =DESIGN.org= and the plan are shipped engineering records
-  that may name their agent companion — they are not where a human is
-  sent for orientation. =main.rs='s module doc (it describes flags
-  that no longer exist), =iota --help= (bare, leaking slice ids) and
-  the bug-report template ("alpha", a =v0.1.0= placeholder) are
-  brought current in the dogfood slice.
+- DP-24 :: *The root triplet is refreshed, and the public-pointer rule covers the triplet and the manual.* README: the feature table at 1.0, install with binaries, the platform statement, the GUI stance (DP-29), the manual link, no stage word. ARCHITECTURE: the stale "file watching … not yet built" line (=ARCHITECTURE.org:45-47=; the watcher shipped at PS-4), a crate map, a =docs/protocol.org= row, the status paragraph. CONTRIBUTING: the generated blocks and how to update them, the =__= rule, the inventory test. =docs/protocol.org= lines 12–35 brought current ((2, 1), 37 pins, the panel addition); a wire reference for third-party client authors is not written in this phase. The golden corpus and =iota-protocol='s rustdoc are the reference, and CONTRIBUTING says so. The CLAUDE.md rule "nothing public may point here" is read as covering the triplet and the manual; =DESIGN.org= and the plan are shipped engineering records that may name their agent companion, because they are not where a human is sent for orientation. =main.rs='s module doc (it describes flags that no longer exist), =iota --help= (bare, leaking slice ids) and the bug-report template ("alpha", a =v0.1.0= placeholder) are brought current in the dogfood slice.
 
 ** Measurement and release
-- DP-25 :: *Startup and memory get numbers before budgets: =IOTA_STATS=1=
-  prints phase timings and RSS; the budgets are pinned in §12 from the
-  first measurement under a sanity ceiling.* With =IOTA_STATS=1= the
-  server logs at first render: runtime construction (tokio, =Editor=),
-  the Lua installs (per group), config load, workspace detection,
-  session restore, time to first render; plus RSS at first render and
-  at exit (=/proc/self/statm= on Linux, =task_info= on macOS,
-  =GetProcessMemoryInfo= on Windows — behind one small function). The
-  GUI's =IOTA_GUI_STATS= stays as is. A =measure_startup= ignored test
-  times =Server::new= and the loads headless in release. The G5-4 open
-  item — many-cursor latency is unprofiled — closes: =:bench= under 50
-  cursors on the 319 KB =crates/iota-server/lib.rs=, recorded. Ceilings
-  for 1.0, tightened by the first numbers: first render ≤ 150 ms
-  (release, TUI, warm cache); idle RSS ≤ 100 MiB with one 300 KB rust
-  file open and highlighted; keystroke p50 inside the G5-4 budget with
-  everything armed, re-measured as PS-7 did.
+- DP-25 :: *Startup and memory get numbers before budgets: =IOTA_STATS=1= prints phase timings and RSS; the budgets are pinned in §12 from the first measurement under a sanity ceiling.* With =IOTA_STATS=1= the server logs at first render: runtime construction (tokio, =Editor=), the Lua installs (per group), config load, workspace detection, session restore, time to first render; plus RSS at first render and at exit (=/proc/self/statm= on Linux, =task_info= on macOS, =GetProcessMemoryInfo= on Windows, all behind one small function). The GUI's =IOTA_GUI_STATS= stays as is. A =measure_startup= ignored test times =Server::new= and the loads headless in release. The G5-4 open item (many-cursor latency is unprofiled) is closed by running =:bench= under 50 cursors on the 319 KB =crates/iota-server/lib.rs= and recording the result. Ceilings for 1.0, tightened by the first numbers: first render ≤ 150 ms (release, TUI, warm cache); idle RSS ≤ 100 MiB with one 300 KB rust file open and highlighted; keystroke p50 inside the G5-4 budget with everything armed, re-measured as PS-7 did.
 
-  /Rationale:/ No startup timing or memory measurement exists anywhere
-  (the audit's grep). A 1.0 claims nothing it has not measured; the
-  pattern is G5-4's and CP-11's — measure, record, pin.
+  /Rationale:/ No startup timing or memory measurement exists anywhere (the audit's grep). 1.0 should claim only what has been measured. This follows G5-4 and CP-11: measure, record, pin.
 
-- DP-26 :: *1.0 is =1.0.0=, tagged =v1.0.0=, the first tag.* AC-5's
-  plain-tag rule. The workspace version moves from 0.1.0 to 1.0.0 in
-  the closing commit, every crate adopting =[workspace.package]
-  version= so one line changes thereafter. Neither the alpha nor the
-  beta was tagged (=git tag= is empty), so the CHANGELOG's =[0.1.0] —
-  unreleased (first public alpha)= section folds into =[1.0.0]= with
-  one sentence of history (alpha 2026-07-29, beta 2026-09-28), and
-  =[Unreleased]= becomes =[1.0.0] — <date>=. =iota --version= prints
-  =iota 1.0.0=; the stage word leaves README, CHANGELOG, KNOWN-ISSUES,
-  CONTRIBUTING and ARCHITECTURE — a 1.0 needs no stage.
+- DP-26 :: *1.0 is =1.0.0=, tagged =v1.0.0=, the first tag.* AC-5's plain-tag rule. The workspace version moves from 0.1.0 to 1.0.0 in the closing commit, every crate adopting =[workspace.package] version= so one line changes thereafter. Neither the alpha nor the beta was tagged (=git tag= is empty), so the CHANGELOG's =[0.1.0] — unreleased (first public alpha)= section folds into =[1.0.0]= with one sentence of history (alpha 2026-07-29, beta 2026-09-28), and =[Unreleased]= becomes =[1.0.0] — <date>=. =iota --version= prints =iota 1.0.0=; the stage word leaves README, CHANGELOG, KNOWN-ISSUES, CONTRIBUTING and ARCHITECTURE, because a 1.0 needs no stage.
 
-- DP-27 :: *The 1.0 promise, stated once in the CHANGELOG preamble and
-  repeated in README.* (1) The wire protocol is frozen; a major bump
-  after 1.0 ships a migration — the beta waiver ends at publication
-  (=docs/protocol.org:28-31=, =version.rs:49=), and 1.0 is the
-  publication. (2) The Lua API documented in =lua_api.org= as stable
-  changes additively in minor releases; a break needs a major release
-  and a Breaking entry. (3) CLI flags, the three environment variables
-  and the config and state directory layouts are stable. (4) Session
-  and journal files are read forward: a 1.x iota reads any 1.y file
-  (the session file already carries =version=, =session.lua:198=; the
-  journal gains the same field if it lacks one). (5) The shipped
-  packages — =vim=, =emacs=, =cua=, =surround= — are part of the
-  surface: a default binding change is a Changed entry, a removal
-  Breaking.
+- DP-27 :: *The 1.0 promise, stated once in the CHANGELOG preamble and repeated in README.* (1) The wire protocol is frozen, and a major bump after 1.0 ships a migration. The beta waiver ends at publication (=docs/protocol.org:28-31=, =version.rs:49=), and 1.0 is the publication. (2) The Lua API documented in =lua_api.org= as stable changes additively in minor releases; a break needs a major release and a Breaking entry. (3) CLI flags, the three environment variables and the config and state directory layouts are stable. (4) Session and journal files are read forward: a 1.x iota reads any 1.y file (the session file already carries =version=, =session.lua:198=; the journal gains the same field if it lacks one). (5) The shipped packages — =vim=, =emacs=, =cua=, =surround= — are part of the public surface: changing a default binding is a Changed entry, and removing one is Breaking.
 
-- DP-28 :: *Platforms: Linux and macOS supported; Windows builds,
-  passes CI, and is labelled "tested in CI, not daily-driven".* AC-5
-  asked for a Windows test before release: the release slice runs the
-  TUI interactively once on a Windows machine or VM and records the
-  result; if nobody can, the label says so. The statement goes in
-  README and getting started.
+- DP-28 :: *Platforms: Linux and macOS supported; Windows builds, passes CI, and is labeled "tested in CI, not daily-driven".* AC-5 asked for a Windows test before release: the release slice runs the TUI interactively once on a Windows machine or VM and records the result; if nobody can, the label says so. The statement goes in README and getting started.
 
 - DP-29 :: *The GUI ships in the 1.0 binary as experimental.* The code
   is in the root binary unconditionally today (=main.rs:60=) while
@@ -697,35 +241,13 @@ transient-UI framework's business, post-1.0); a dynamic grammar loader
   names it in one sentence; =docs/gui.org='s header and CLAUDE.md's
   non-goal wording are updated to say "experimental at 1.0".
 
-  /Rationale:/ Deleting shipped code to honour a scope line is worse
-  than labelling it; promising it is worse still.
+  /Rationale:/ Labeling shipped code as experimental is better than deleting it to honor a scope line, and promising it would be worse than either.
 
   /Superseded 2026-12-31:/ the GUI draws panels, so completion, which-key and the pick work there too (=docs/display.org= DV-11). It is still experimental.
 
-- DP-30 :: *Release machinery: a tag-triggered workflow builds
-  binaries; the flake is CI-tested.* =release.yml= on =v*= tags:
-  Linux x86_64 and aarch64 (gnu), macOS x86_64 and arm64, Windows
-  x86_64; =cargo build --release --locked=; archives plus
-  =SHA256SUMS=; a /draft/ GitHub release with the CHANGELOG section as
-  body, published by Ryan. CI gains a =nix build= job (the Determinate
-  installer, no binary cache). The flake's package gains =meta= and a
-  =wrapProgram= so =--gui= finds vulkan, wayland and xkbcommon on
-  NixOS — =nix run= is what README promises and nothing exercises it
-  today. =cargo install --git= joins the install list (AC-5 named it;
-  README omits it). Soft-launch and announcement stay Ryan's (AC-8);
-  the release slice stops at "tag pushed, release drafted"; flipping
-  the repository public is his action in the same sitting.
+- DP-30 :: *Release machinery: a tag-triggered workflow builds binaries; the flake is CI-tested.* =release.yml= on =v*= tags: Linux x86_64 and aarch64 (gnu), macOS x86_64 and arm64, Windows x86_64; =cargo build --release --locked=; archives plus =SHA256SUMS=; a /draft/ GitHub release with the CHANGELOG section as body, published by Ryan. CI gains a =nix build= job (the Determinate installer, no binary cache). The flake's package gains =meta= and a =wrapProgram= so =--gui= finds vulkan, wayland and xkbcommon on NixOS. README promises =nix run=, and nothing exercises it today. =cargo install --git= joins the install list (AC-5 named it; README omits it). Soft-launch and announcement stay Ryan's (AC-8); the release slice stops at "tag pushed, release drafted"; flipping the repository public is his action in the same sitting.
 
-- DP-31 :: *The parked M-x design is recommended into this phase as
-  its own slices, between which-key and help.* =docs/commands.org=
-  MXS-1/MXS-2 were pulled forward from "Phase 12's command discovery"
-  and parked for Phase 11. =describe-command='s signature line,
-  =list-commands='s signatures and every argument-shaped prompt depend
-  on them. Recommendation: MXS-1 and MXS-2 run after RS-2 and before
-  RS-3. If declined, help renders without signatures and §11 drops the
-  signature line; nothing else moves. Item 82 is Ryan's; this is a
-  recommendation, not a decision. /(Accepted 2026-10-12: MXS-1 and
-  MXS-2 landed the same day; RS-3 next.)/
+- DP-31 :: *Recommendation: bring the parked M-x design into this phase as its own slices, between which-key and help.* =docs/commands.org= MXS-1/MXS-2 were pulled forward from "Phase 12's command discovery" and parked for Phase 11. =describe-command='s signature line, =list-commands='s signatures and every prompt for an argument depend on them. Recommendation: MXS-1 and MXS-2 run after RS-2 and before RS-3. If declined, help renders without signatures and §11 drops the signature line; nothing else changes. Item 82 is Ryan's; this is a recommendation, not a decision. /(Accepted 2026-10-12: MXS-1 and MXS-2 landed the same day; RS-3 next.)/
 
 - DP-32 :: *Plan item 57 closes with the tag.* Its remaining
   "execution before the tag" is this phase's release slice; it is
@@ -894,9 +416,7 @@ Phase 12 heading DONE; the timeline row.
   =when = "error: …"= on that row; which-key still paints the rest;
   =list-bindings= shows the row flagged. The error is echoed once
   (DP-11), not per row.
-- A =when= predicate with side effects (none shipped; the contract says
-  pure): enumeration evaluates it once per row per display, which is
-  the price of honesty; the reference states the contract.
+- A =when= predicate with side effects (none shipped; the contract says pure): enumeration evaluates it once per row per display, so that each row shows a current result; the reference states the contract.
 - A binding whose =run= is a closure and whose =desc= is missing (the
   backfill target): =continuations= returns =desc = nil=, which-key
   prints the token alone, and the DP-20 gate fails for shipped
@@ -904,28 +424,13 @@ Phase 12 heading DONE; the timeline row.
 - which-key while a count or register is pending (=3 g=, ="a=):
   =pending()= carries them; the panel shows the continuations of the
   token prefix, not the count.
-- which-key when completion is open (emacs =C-x= mid-session):
-  completion wins by priority; the which-key producer is still stored
-  and would show if completion closed within the pending window — it
-  closes with the pending entry instead.
+- which-key when completion is open (emacs =C-x= mid-session): completion wins by priority; the which-key producer is still stored and would show if completion closed within the pending window. It closes with the pending entry instead.
 - which-key on a =capture= binding (=m= awaiting a register): one row,
   =awaiting register=.
-- vim =d= (a state switch): nothing shows; =list-bindings= in
-  =operator-pending= lists the motions and objects — whose registry
-  entries carry no =desc= today (=operator.lua:12-18=); the backfill
-  gives them one.
-- Hover result arriving after the caret moved off the line (a parked
-  request): the producer's =show= passes the anchor it captured; the
-  very next =sweep= sees the caret on another line and closes it — one
-  frame of panel at most, and none if the version moved.
-- A view closed with a pick open: =forget_view= drops the producer; the
-  stored actions are per view and die with it; =lsp-code-action-apply=
-  on a stale view id is a no-op with a message.
-- Two clients mirroring one view, one with completion: the panel
-  message is per connection (=render_view=), both see the winner;
-  which-key shows on the client whose key armed it (G3-2's stamped
-  client) and on the mirror too, since the panel is view state — the
-  accepted CP-1 behaviour.
+- vim =d= (a state switch): nothing shows; =list-bindings= in =operator-pending= lists the motions and objects. Their registry entries have no =desc= today (=operator.lua:12-18=), and the backfill gives them one.
+- Hover result arriving after the caret moved off the line (a parked request): the producer's =show= passes the anchor it captured; the very next =sweep= sees the caret on another line and closes it. The panel shows for one frame at most, and not at all if the version moved.
+- A view closed with a pick open: =forget_view= drops the producer; the stored actions are per view and are dropped with it; =lsp-code-action-apply= on a stale view id is a no-op with a message.
+- Two clients mirroring one view, one with completion: the panel message is per connection (=render_view=), both see the winner; which-key shows on the client whose key armed it (G3-2's stamped client) and on the mirror too, since the panel is view state. CP-1 accepted this behavior.
 - A =\t= at =left_col='s boundary: the cell slice starts inside the
   expansion; the TUI pads with spaces for the tab's remaining cells, as
   a terminal would.
@@ -933,16 +438,9 @@ Phase 12 heading DONE; the timeline row.
 - A line longer than the client can measure quickly (1 MiB): the
   client-side =display_column= is linear in the line; the known issue
   stands and names DP-16's revisit.
-- The manual generator when a package fails to load in the test
-  runtime: the test fails with the load error, which is the right
-  failure.
-- An =iota.*= function that is deliberately undocumented: there is no
-  allowlist; it is either =__=-prefixed (internal) or documented. The
-  effect-plumbing heading is how "documented but not promised" is
-  spelled.
-- A user =init.lua= that defines a command named like a core one: the
-  registry replaces it (today's behaviour); =source= shows =init.lua=,
-  so =describe-command= explains the surprise.
+- The manual generator when a package fails to load in the test runtime: the test fails with the load error, as it should.
+- An =iota.*= function left undocumented on purpose: there is no allowlist, so it is either =__=-prefixed (internal) or documented. Functions that are "documented but not promised" go under the effect-plumbing heading.
+- A user =init.lua= that defines a command named like a core one: the registry replaces it (today's behavior); =source= shows =init.lua=, so =describe-command= shows where the definition came from.
 - =IOTA_STATS= under =--mode connect=: the client has no server phases;
   it prints its own time to first frame only.
 - A release tag pushed with a dirty CHANGELOG =[Unreleased]= heading:
@@ -1029,12 +527,7 @@ cargo test -p iota-lua manual= then =git diff= shows only the blocks.
 
 ** DONE RS-7 — the Lua API reference
 CLOSED: [2026-10-15 Thu]
-DP-21: =lua_api.org= written module by module from the headers and
-the registration sites; the inventory test; the stability preface and
-the effect-plumbing heading; =DESIGN.org= §9's module list corrected;
-the =__= rule in CONTRIBUTING. Tests: the inventory test green with
-zero missing and zero ghost entries; a deliberately unlisted function
-fails it (the mutation check, then reverted). Smoke: none (a document).
+DP-21: =lua_api.org= written module by module from the headers and the registration sites; the inventory test; the stability preface and the effect-plumbing heading; =DESIGN.org= §9's module list corrected; the =__= rule in CONTRIBUTING. Tests: the inventory test green with zero missing and zero stale entries; a deliberately unlisted function fails it (the mutation check, then reverted). Smoke: none (a document).
 
 ** DONE RS-8 — surround and the extending guide
 CLOSED: [2026-10-15 Thu]
@@ -1064,11 +557,7 @@ anything over a ceiling as their own commits. Tests: =rss_bytes=
 returns =Some= on Linux; the stats path is inert when unset.
 
 ** DONE RS-11 — dogfood fixes
-DP-18's buffer-word predicate; the flake's =meta= and =wrapProgram=;
-the =nix build= CI job; the DP-24 text fixes not taken in RS-9;
-whatever daily driving files between now and the release, each its
-own commit with a CHANGELOG line. Open-ended by design; closes when
-RS-12 starts.
+DP-18's buffer-word predicate; the flake's =meta= and =wrapProgram=; the =nix build= CI job; the DP-24 text fixes not taken in RS-9; whatever daily driving turns up between now and the release, each its own commit with a CHANGELOG line. Open-ended by design; closes when RS-12 starts.
 
 ** IN-PROGRESS RS-12 — release
 DP-26..DP-30, DP-32: the version bump, the CHANGELOG fold and
@@ -1096,8 +585,7 @@ path is final). RS-11 runs throughout. RS-12 last.
   under all three; =M-x= reaches the command line under cua and emacs.
 - A =TestBackend= render test per client-local option (tab width,
   horizontal scroll) and one with both at once.
-- The manual's generated blocks current, the =desc= gate, the inventory
-  test, the link check, the env/flag check — all ordinary =cargo test=.
+- The manual's generated blocks current, the =desc= gate, the inventory test, the link check, the env/flag check, all of them ordinary =cargo test=.
 - =measure_startup=, the many-cursor =:bench= record, the keystroke
   re-measurement — ignored measurement tests and the debug client,
   recorded in §12.
@@ -1106,33 +594,19 @@ path is final). RS-11 runs throughout. RS-12 last.
 
 * 11. Done criteria [/]
 The 1.0 bar. All of:
-- [ ] RS-1..RS-12 landed, each with its live smoke (§12); MXS-1/MXS-2
-  per DP-31's ruling.
+- [ ] RS-1..RS-12 landed, each with its live smoke (§12); MXS-1/MXS-2 per DP-31's decision.
 - [X] From a fresh default install: =<f1>= opens help; =help save=
   finds the command; =describe-command save= lists its keys in the
   active package; =M-x= reaches the command line (the parity rows).
 - [X] which-key appears after emacs =C-x= and vim =C-w= at the default
   delay, never when disabled; completion wins over it.
-- [ ] Hover, signature help and the code-action pick render on the
-  panel; no =iota.prompt= call in =runtime/= reads anything but a
-  confirmation. /(The panel half: RS-1. The prompt half fails as
-  written since RS-8: surround's tag read, =runtime/surround/init.lua=
-  =iota.prompt("Tag: ")=, is a mid-operator read the parameter reader
-  cannot take — RS-12's notes; Ryan's ruling.)/
+- [ ] Hover, signature help and the code-action pick render on the panel; no =iota.prompt= call in =runtime/= reads anything but a confirmation. /(The panel half: RS-1. The prompt half fails as written since RS-8: surround's tag read, =runtime/surround/init.lua= =iota.prompt("Tag: ")=, is a mid-operator read the parameter reader cannot take (RS-12's notes; Ryan's decision).)/
 - [X] A tab-indented file renders at the client tab width in the TUI
   and the GUI; typing past the right edge scrolls both clients with the
   caret visible. /(RS-4, RS-5, 2026-10-15.)/
 - [X] No wire change: =PROTOCOL_VERSION= (2, 1) and the corpus digest
   untouched (=phase_12_left_the_wire_at_2_1=).
-- [ ] =docs/manual/= holds the index and seven files; every generated
-  block is current; the inventory test is green with zero undocumented
-  stable entries and zero ghosts; =require("surround")= works and the
-  guide's recipes are the tested ones. /(The files and the blocks:
-  RS-6, 2026-10-15. The inventory test: RS-7, 2026-10-15, green at 326
-  entries with zero missing and zero ghosts. Surround: RS-8,
-  2026-10-15, =require("surround")= through =package.preload=, the
-  three recipes loaded from =extending.org= by the tests that drive
-  them; the inventory now covers the package, at 335 entries.)/
+- [ ] =docs/manual/= holds the index and seven files; every generated block is current; the inventory test is green with zero undocumented stable entries and zero stale entries; =require("surround")= works and the guide's recipes are the tested ones. /(The files and the blocks: RS-6, 2026-10-15. The inventory test: RS-7, 2026-10-15, green at 326 entries with zero missing and zero stale. Surround: RS-8, 2026-10-15, =require("surround")= through =package.preload=, the three recipes loaded from =extending.org= by the tests that drive them; the inventory now covers the package, at 335 entries.)/
 - [X] Startup, RSS, keystroke and many-cursor numbers recorded in §12
   and within the DP-25 ceilings. /(RS-10, 2026-10-15: first render
   10 ms, 12.5 MiB; 18–25 MiB idle with the 332 KB =lib.rs= open and
@@ -1157,55 +631,11 @@ The 1.0 bar. All of:
 * 12. As-built notes
 /(Filled per slice.)/
 
-*RS-1 (2026-10-12).* The seam as DP-12 reads: =crates/iota-lua/panel.rs=
-holds =PanelData= / =PanelDataAnchor= (moved out of =completion.rs=,
-which re-exports them) and a per-view =BTreeMap<producer, Producer>=
-with its own epoch; =winner= asks =completion::panel= first, =epoch= is
-the sum, =render::panel= / =RenderState.panel_epoch= / =needs_resync=
-read the merged pair, =panel::sweep= runs in =after_segment= right after
-completion's (every segment kind, resumes included — which is what makes
-"never painted" true for a late hover), =panel::clear= in the C-g sweep,
-=panel::forget_view= in =forget_view_state=, which now fires
-=view-closed= itself once every leg has run — the hook no longer rides
-=completion::forget_view=, and the command-line cleanup test moved to
-that seam. =iota.panel.active= says ="completion"= while a session has
-rows, through a row-free =completion::has_panel= probe, so a per-key
-=when= never builds a page. Theme: =panel.text/selected/detail/key= in
-the default table with completion's values, and the engine falls back
-to the completion group each shadows when a theme leaves them out.
+*RS-1 (2026-10-12).* The seam is built as DP-12 describes. =crates/iota-lua/panel.rs= holds =PanelData= / =PanelDataAnchor= (moved out of =completion.rs=, which re-exports them) and a per-view =BTreeMap<producer, Producer>= with its own epoch. =winner= asks =completion::panel= first, =epoch= is the sum, and =render::panel= / =RenderState.panel_epoch= / =needs_resync= read the merged pair. =panel::sweep= runs in =after_segment= right after completion's, for every segment kind including resumes, so "never painted" holds for a late hover. =panel::clear= runs in the C-g sweep, and =panel::forget_view= runs in =forget_view_state=. That function now fires =view-closed= itself once every leg has run, so the hook is no longer fired from =completion::forget_view=, and the command-line cleanup test moved with it. =iota.panel.active= returns ="completion"= while a session has rows, through a row-free =completion::has_panel= probe, so a per-key =when= never builds a page. Theme: =panel.text/selected/detail/key= are in the default table with completion's values, and the engine falls back to the corresponding completion group when a theme leaves them out.
 
-What the =show= spec gained over DP-12's sketch: =anchor = { offset }=
-(a byte offset the engine turns into line + scalar column, completion's
-conversion — producers hold offsets, not columns); =version= (the
-version the rows were computed against: hover and signature capture it
-/before/ parking, so a result landing after an edit is swept before any
-paint); =sticky= (opts a producer out of the DP-13 sweep — the pick);
-=priority= (shipped names fixed as DP-12 lists, anything else 50). Rows
-are paged around =selected= as completion pages candidates. =show= is
-=false=, not an error, for a view that is gone; a malformed spec
-raises. Rows must be non-empty.
+What the =show= spec gained over DP-12's sketch: =anchor = { offset }= (a byte offset the engine turns into line + scalar column, completion's conversion — producers hold offsets, not columns); =version= (the version the rows were computed against: hover and signature capture it /before/ parking, so a result landing after an edit is swept before any paint); =sticky= (opts a producer out of the DP-13 sweep — the pick); =priority= (shipped names fixed as DP-12 lists, anything else 50). Rows are paged around =selected= as completion pages candidates. =show= returns =false=, not an error, for a view that is gone; a malformed spec raises. Rows must be non-empty.
 
-*The pick is a state, not a mode.* DP-14 sketched a completion-category
-mode gated by =when=; the state map outranks modes (keymap.lua
-=candidate_maps=), vim's normal state claims =<cr>= (deferring only to
-=ui=-category modes) and its router eats =1=..=9= as counts before any
-walk, emacs claims =C-n=/=C-p=/=<cr>=/=<up>=/=<down>= with no deferral
-at all. A state is the one layer every package already yields to — the
-command line's own pattern — so =lsp-code-action= enters an exclusive
-=pick= state (=fallback= and =commit= swallow unbound keys and pastes)
-and returns to the state it entered from, not to =normal=, so an
-insert-state invocation goes back to insert. Keys: =C-n=/=<down>=,
-=C-p=/=<up>= (wrapping), =<cr>= accepts the selection, =1=..=9= pick by
-number (a number past the list is refused and the pick stays), =<esc>=
-and =C-g= cancel (C-g is the state's local cancel, as in the command
-line). Commands: =lsp-code-action-apply [n]=, =-next=, =-prev=,
-=-cancel=. The per-view pick (token, titles, selection, anchor, resting
-state) lives in =lsp.lua=; a =view-closed= hook discards it and the
-engine stash; a second =lsp-code-action= from inside the pick replaces
-it and keeps the first's resting state. Degenerate case found while
-building: another client's =C-g= sweep clears the panel and the engine
-stash under an open pick — the next =<cr>= leaves the state and reports
-"code actions were cancelled" rather than applying anything.
+*The pick is a state, not a mode.* DP-14 sketched a completion-category mode gated by =when=. However, the state map outranks modes (keymap.lua =candidate_maps=), vim's normal state claims =<cr>= (deferring only to =ui=-category modes) and its router consumes =1=..=9= as counts before any walk, and emacs claims =C-n=/=C-p=/=<cr>=/=<up>=/=<down>= with no deferral at all. A state is the one layer every package already yields to (the command line's own pattern). So =lsp-code-action= enters an exclusive =pick= state (=fallback= and =commit= consume unbound keys and pastes) and returns to the state it entered from, not to =normal=, so an insert-state invocation goes back to insert. Keys: =C-n=/=<down>=, =C-p=/=<up>= (wrapping), =<cr>= accepts the selection, =1=..=9= pick by number (a number past the list is refused and the pick stays), =<esc>= and =C-g= cancel (C-g is the state's local cancel, as in the command line). Commands: =lsp-code-action-apply [n]=, =-next=, =-prev=, =-cancel=. The per-view pick (token, titles, selection, anchor, resting state) lives in =lsp.lua=; a =view-closed= hook discards it and the engine stash; a second =lsp-code-action= from inside the pick replaces it and keeps the first's resting state. Degenerate case found while building: another client's =C-g= sweep clears the panel and the engine stash under an open pick. The next =<cr>= then leaves the state, reports "code actions were cancelled" and applies nothing.
 
 =normalize_signature= returns ={ label, parameters = { { start, stop }
 … }, active_parameter, documentation }=: =[start, stop)= byte offsets
@@ -1219,171 +649,23 @@ spaces (one byte each, so the ranges hold). Hover rows are the contents'
 lines up to =panel.max_height= with a =(N more — lsp-hover-doc)= footer
 in =panel.detail=; =lsp-hover-doc= is unchanged.
 
-Tests: fourteen in =panel.rs= (epoch on two producers and a winner
-change, completion over hover and back, close on caret-line and version
-change, the pre-park version, sticky and echo-anchored exemptions,
-replace, =forget_view=, =clear= idempotence, group fallbacks, geometry
-and paging, settings defaults, nine malformed specs); two server seam
-tests (a store producer's panel through =render::panel= with its epoch,
-=forget_view_state= dropping the store and firing the hook last); one
-normalizer test; eleven =lsp.rs= tests over the scripted peer (accept by
-=C-n <cr>=, by number with wrap and the out-of-range refusal, =C-g= and
-=<esc>= cancel, unbound keys and pastes ignored, a closed view's stash,
-a replacing re-ask, the seven existing code-action tests re-driven
-through the state, hover's footer and =lsp-hover-doc=, a late hover
-swept unpainted, the signature's active-parameter spans). Workspace
-green (983 iota-lua, 118 iota-server), clippy clean,
-=panels_are_suppressed_for_clients_that_negotiated_2_0= and the wire
-pins untouched. Live smoke against a scripted python LSP server over
-stdio (hover, signatureHelp, codeAction with a command and an edit),
-through the release binary's debug client: =:cmd lsp-hover= printed
-=panel (0:0):= with nine rows and =(3 more — lsp-hover-doc)=; =:cmd
-lsp-signature= the label row and "The entry point."; =:cmd
-lsp-code-action= two rows with the marker on the first, =:down= moved it
-(the debug client's =:key= sends bare characters only, so =<down>= stood
-in for =C-n= — the same binding), =:enter= applied "rename main to
-fixed" — the buffer read =fn fixed() {}=, the echo said =applied: … (1
-edit)=, and the server saw the =didChange= that followed. The GUI draws
-no panel (completion.org CS-1), so under =--gui= the pick enters its
-state with nothing on screen — recorded in =KNOWN-ISSUES.org=.
+Tests: fourteen in =panel.rs= (epoch on two producers and a winner change, completion over hover and back, close on caret-line and version change, the pre-park version, sticky and echo-anchored exemptions, replace, =forget_view=, =clear= idempotence, group fallbacks, geometry and paging, settings defaults, nine malformed specs); two server seam tests (a store producer's panel through =render::panel= with its epoch, =forget_view_state= dropping the store and firing the hook last); one normalizer test; eleven =lsp.rs= tests over the scripted peer (accept by =C-n <cr>=, by number with wrap and the out-of-range refusal, =C-g= and =<esc>= cancel, unbound keys and pastes ignored, a closed view's stash, a replacing re-ask, the seven existing code-action tests re-driven through the state, hover's footer and =lsp-hover-doc=, a late hover swept unpainted, the signature's active-parameter spans). Workspace green (983 iota-lua, 118 iota-server), clippy clean, =panels_are_suppressed_for_clients_that_negotiated_2_0= and the wire pins untouched. Live smoke against a scripted python LSP server over stdio (hover, signatureHelp, codeAction with a command and an edit), through the release binary's debug client: =:cmd lsp-hover= printed =panel (0:0):= with nine rows and =(3 more — lsp-hover-doc)=; =:cmd lsp-signature= the label row and "The entry point."; =:cmd lsp-code-action= two rows with the marker on the first, =:down= moved it (the debug client's =:key= sends bare characters only, so =<down>=, which has the same binding, stood in for =C-n=), =:enter= applied "rename main to fixed": the buffer read =fn fixed() {}=, the echo said =applied: … (1 edit)=, and the server saw the =didChange= that followed. The GUI draws no panel (completion.org CS-1), so under =--gui= the pick enters its state with nothing on screen. This is recorded in =KNOWN-ISSUES.org=.
 
-*RS-2 (2026-10-12).* Enumeration as DP-5 reads:
-=iota.keymap.continuations(ctx, tokens)= in =keymap.lua= walks the
-same candidate maps =walk= does, merges per token first-wins with the
-=when= fallthrough (a state binding that declines or raises does not
-hide the base binding under it), ORs =more= across maps, and resolves
-=desc= as K-3 says — the binding's, else its command's. Two deviations
-from the sketch: =when= is never ="skipped"= (first-wins elides what
-sits below a winner), and a token every map declines keeps its first
-candidate with =when = false= (or the ="error: …"= that raised) so the
-row names what refused rather than vanishing; an unknown command name
-reads =name (unknown command)= as =explain= prints it. =origin= carries
-=explain='s exact labels, category included (=mode:rust (language)=).
-=iota.keymap.is_metadata= is public.
+*RS-2 (2026-10-12).* Enumeration is built as DP-5 describes: =iota.keymap.continuations(ctx, tokens)= in =keymap.lua= walks the same candidate maps =walk= does, merges per token first-wins with the =when= fallthrough (a state binding that declines or raises does not hide the base binding under it), ORs =more= across maps, and resolves =desc= as K-3 says — the binding's, else its command's. Two deviations from the sketch: =when= is never ="skipped"= (first-wins elides what sits below a winner), and a token every map declines keeps its first candidate with =when = false= (or the ="error: …"= that raised) so the row shows what declined instead of disappearing; an unknown command name reads =name (unknown command)= as =explain= prints it. =origin= uses =explain='s exact labels, category included (=mode:rust (language)=). =iota.keymap.is_metadata= is public.
 
-which-key as DP-7 reads, with one semantic addition found on the first
-run: the router's =Pending= gains =which_key: Option<Instant>= and
-=pure_prefix: bool=; =next_deadline= is the minimum over both
-deadlines; the server's timeout branch fires due ambiguity segments
-first, then =fire_which_key_due= (a panel change, no segment of its
-own), then renders all. The deadline is armed whenever the entry waits
-for a key — a prefix (=more=), a capture's argument, a register name —
-and a delay of 0 paints inside the keystroke. One close path:
-=forget_pending= drops the entry and closes the producer at every site
-that used to call =pending.remove=, a prefix that extends closes the
-stale hint and re-arms, and the C-g sweep's =panel::clear= covers the
-rest. *The addition:* vim's =C-w=, =g=, =]= are prefixes with no
-binding of their own under the 500 ms ambiguity timeout, so at the
-400 ms default the hint painted and was erased 100 ms later when the
-prefix flushed — a hint nobody can read. Once a hint has painted for a
-=pure_prefix= entry (=more= without =run=), the ambiguity timeout is
-cancelled and the prefix waits for its key, the which-key.nvim
-behaviour; an ambiguous node (base's =g= against =gx=, =d= against
-=dd=) keeps its timeout, the hint closes when it dispatches. With
-=which_key.delay = false= nothing changes from before.
+which-key is built as DP-7 describes, with one addition to its behavior found on the first run: the router's =Pending= gains =which_key: Option<Instant>= and =pure_prefix: bool=; =next_deadline= is the minimum over both deadlines; the server's timeout branch fires due ambiguity segments first, then =fire_which_key_due= (a panel change, no segment of its own), then renders all. The deadline is armed whenever the entry waits for a key — a prefix (=more=), a capture's argument, a register name — and a delay of 0 paints inside the keystroke. One close path: =forget_pending= drops the entry and closes the producer at every site that used to call =pending.remove=, a prefix that extends closes the stale hint and re-arms, and the C-g sweep's =panel::clear= covers the rest. *The addition:* vim's =C-w=, =g=, =]= are prefixes with no binding of their own under the 500 ms ambiguity timeout, so at the 400 ms default the hint painted and was erased 100 ms later when the prefix flushed, too soon for anyone to read it. Once a hint has painted for a =pure_prefix= entry (=more= without =run=), the ambiguity timeout is canceled and the prefix waits for its key, which is how which-key.nvim behaves. An ambiguous node (base's =g= against =gx=, =d= against =dd=) keeps its timeout, and the hint closes when it dispatches. With =which_key.delay = false= nothing changes from before.
 
-The setting is =integer|boolean=, which did not exist: =settings.lua=
-grew =|=-unions of its four scalar types (=type_members=, the checks
-and the command-line =coerce= trying members in order), so =set-option
-which_key.delay false= coerces to the boolean and ="soon"= is refused
-at =set=. =true= means the default delay. The producer lives in
-=introspect.lua= (the settings registry loads after keymap.lua); rows
-are =token  desc= spans (=panel.key=, =panel.text=, the =+= in
-=panel.detail=), filled top to bottom then left to right in as few
-columns as fit =panel.max_height=, each column clipped to its share of
-=panel.max_width= with an ellipsis — the server knows no viewport
-width (TU-7), and 13 =C-w= continuations with 30-character
-descriptions did not fit 60 cells in one column. A row whose =when=
-declined or raised is left out unless the token continues; a prefix
-without =desc= reads =+prefix=; a closure without =desc= shows the
-token alone; the awaiting rows read =awaiting register= and =awaiting
-argument=. Whether a which-key-specific width setting is wanted is an
-RS-11 dogfood question.
+The setting is =integer|boolean=, a type that did not exist, so =settings.lua= gained =|=-unions of its four scalar types (=type_members=, the checks and the command-line =coerce= trying members in order), so =set-option which_key.delay false= coerces to the boolean and ="soon"= is refused at =set=. =true= means the default delay. The producer lives in =introspect.lua= (the settings registry loads after keymap.lua); rows are =token  desc= spans (=panel.key=, =panel.text=, the =+= in =panel.detail=), filled top to bottom then left to right in as few columns as fit =panel.max_height=, each column clipped to its share of =panel.max_width= with an ellipsis. The server knows no viewport width (TU-7), and 13 =C-w= continuations with 30-character descriptions did not fit 60 cells in one column. A row whose =when= declined or raised is left out unless the token continues; a prefix without =desc= reads =+prefix=; a closure without =desc= shows the token alone; the awaiting rows read =awaiting register= and =awaiting argument=. Whether a which-key-specific width setting is wanted is an RS-11 dogfood question.
 
-The backfill: every base, cua, command-line, search and
-replace-pending binding that runs a closure carries a =desc= (the ones
-that name a command report the command's); the operator registry
-stores =desc= beside its values — =iota.motion.define(name, fn, {
-desc })=, =iota.textobject.define(name, fn, { desc })=,
-=iota.operator.define(name, { …, desc })= — with =describe(name)= on
-each, and vim's motions, text objects and operators are all described
-(a test pins that no registry entry is left without one).
+The backfill: every base, cua, command-line, search and replace-pending binding that runs a closure has a =desc= (the ones that name a command report the command's); the operator registry stores =desc= beside its values — =iota.motion.define(name, fn, { desc })=, =iota.textobject.define(name, fn, { desc })=, =iota.operator.define(name, { …, desc })= — with =describe(name)= on each, and vim's motions, text objects and operators are all described (a test pins that no registry entry is left without one).
 
-Found and fixed beside the slice: a view destroyed with a prefix
-pending kept a past-due deadline the loop woke for and
-=resolve_on_timeout= could never clear — its context build failed on
-the closed view before the entry was dropped — so the server would
-spin at 100 % until the next C-g. =InputRouter::forget_view= now drops
-the view's pending entry, recording and queued replay from
-=forget_view_state=, and the timeout path drops the entry however the
-context build ends.
+Found and fixed beside the slice: a view destroyed with a prefix pending kept a past-due deadline. The loop woke for it, and =resolve_on_timeout= could never clear it because its context build failed on the closed view before the entry was dropped. The server would therefore spin at 100 % until the next C-g. =InputRouter::forget_view= now drops the view's pending entry, recording and queued replay from =forget_view_state=, and the timeout path drops the entry however the context build ends.
 
-Tests: sixteen in =keymap.rs= (merge order across state, mode and base
-with first-wins and the K-3 desc fallback; =when= fallthrough, a
-declined-everywhere token, an unknown name, a raise with and without a
-fallback; an exclusive state; the deadline fires once at its delay and
-not before, never under =false=, inside the key under 0; the hint
-closes on the completing key, on the ambiguity timeout for an
-ambiguous node, and when the prefix extends — re-arming for the longer
-one; a painted pure prefix cancels its timeout and stays pending; the
-count and register ride the entry without reaching the rows; the
-capture and register awaiting rows; a state switch arms nothing; the
-packer's column count, clipping and width bound; =forget_view=; a
-timeout on a closed view drops its entry; the union setting from the
-command line and at =set=; every registry entry described), one wire
-test in =lib.rs= (the hint reaches the client echo-anchored ahead of a
-render, the prefix outlives the 500 ms window, the key closes it and
-runs), the seven existing timeout tests re-pointed at a test-only
-=next_timeout_deadline= (the merged =next_deadline= is now the hint's
-at the defaults). Workspace green, clippy clean, the wire pins
-untouched.
+Tests: sixteen in =keymap.rs= (merge order across state, mode and base with first-wins and the K-3 desc fallback; =when= fallthrough, a declined-everywhere token, an unknown name, a raise with and without a fallback; an exclusive state; the deadline fires once at its delay and not before, never under =false=, inside the key under 0; the hint closes on the completing key, on the ambiguity timeout for an ambiguous node, and when the prefix extends (re-arming for the longer one); a painted pure prefix cancels its timeout and stays pending; the count and register are held on the entry and do not reach the rows; the capture and register awaiting rows; a state switch arms nothing; the packer's column count, clipping and width bound; =forget_view=; a timeout on a closed view drops its entry; the union setting from the command line and at =set=; every registry entry described), one wire test in =lib.rs= (the hint reaches the client echo-anchored ahead of a render, the prefix outlives the 500 ms window, the key closes it and runs), the seven existing timeout tests re-pointed at a test-only =next_timeout_deadline= (the merged =next_deadline= is now the hint's at the defaults). Workspace green, clippy clean, the wire pins untouched.
 
-*RS-3 (2026-10-15).* =runtime/core/help.lua= (loaded after
-introspect.lua): =help= / =apropos= (an alias — the first use of
-=iota.command.alias= in core), =describe-command=, =describe-mode=,
-=list-modes=, =list-hooks=, =list-bindings=, all through
-=iota.project.results_fill=, with =<cr>= routed by a line → ={ kind,
-name | tokens }= map the fill closes over (kinds command, setting,
-keys, mode, hook; a key row opens =describe-key=, a hook row echoes its
-handlers and payload). The index dedupes a sequence bound in two maps
-(=<f1>= in a package's state and in base) and looks the command line up
-under three names — the neutral =command-line= (new, in
-commandline.lua: =iota.commandline.enter(ctx, "M-x ")=, what cua's
-=M-x= binds), emacs's =execute-extended-command= and vim's =ex= — so
-vim's =:= is now bound by name to an =ex= command defined in ex.lua
-rather than to a closure. =describe-command= prints the closure footer
-only when a package is loaded (=iota.__packages=, the loaders' record,
-is also how the index names the active package).
+*RS-3 (2026-10-15).* =runtime/core/help.lua= (loaded after introspect.lua): =help= / =apropos= (an alias, and the first use of =iota.command.alias= in core), =describe-command=, =describe-mode=, =list-modes=, =list-hooks=, =list-bindings=, all through =iota.project.results_fill=, with =<cr>= routed by a map from line to ={ kind, name | tokens }= that the fill closes over (kinds command, setting, keys, mode, hook; a key row opens =describe-key=, a hook row echoes its handlers and payload). The index dedupes a sequence bound in two maps (=<f1>= in a package's state and in base) and looks the command line up under three names: the neutral =command-line= (new, in commandline.lua: =iota.commandline.enter(ctx, "M-x ")=, what cua's =M-x= binds), emacs's =execute-extended-command= and vim's =ex=. For that reason vim's =:= is now bound by name to an =ex= command defined in ex.lua rather than to a closure. =describe-command= prints the closure footer only when a package is loaded (=iota.__packages=, the loaders' record, is also how the index names the active package).
 
-Registries as built: =iota.command.define= stamps =source= from
-=iota.__loading=, which =load_runtime_file= (keymap.rs; also the
-dispatcher's own command.lua load) sets to =core/<file>.lua= /
-=base/init.lua=, =load_package= to the package name for every chunk of
-a package, and the server's =run_config_chunk= to the config path;
-chunks are named too (==core/x.lua=, =@<path>=), so load errors name
-their file. =describe(name)= returns ={ desc?, params?, source?, alias?
-}= for any registered name — ={}= for one placed in =__defs= directly
-— and nil only for an unknown one; the KS-3 redefinition test's =nil=
-pin moved to =desc == nil=. =iota.command.alias= shares the target's
-callable (a front door keeps reading the target's parameters) and
-records ={ alias, source }=; vim's six ex aliases, =:h=, emacs's
-=query-replace= and =switch-to-buffer= go through it. The hook
-registry: =declare= / =events= / =undeclared=; *thirteen* events are
-declared, not twelve (DP-2's list has thirteen) — the lifecycle trio
-=buffer-open= / =buffer-save= / =before-quit= by hook.lua itself, since
-each is fired from several modules, the rest by their owners (mode,
-settings, completion, window, recovery ×2, lsp, session). The
-undeclared check is *not* order-sensitive: =add= checks only after
-=iota.hook.__finish_bootstrap()=, which keymap.rs calls once the last
-core chunk has run and which sweeps everything the core subscribed to
-(commandline.lua and search.lua subscribe to =view-closed= before
-window.lua declares it; session.lua to =journal-tick= before
-recovery.lua) — a test pins that the sweep finds nothing. =iota.log(
-level, text)= (ui.rs) is what "logs" means from Lua; =iota.version=
-(runtime.rs) is the crate version; =iota.settings.literal= renders a
-table value on one line (=iota.serialize= is multi-line) for
-=list-settings= and =describe-setting=, which also gained the doc and
-scope.
+Registries as built: =iota.command.define= stamps =source= from =iota.__loading=, which =load_runtime_file= (keymap.rs; also the dispatcher's own command.lua load) sets to =core/<file>.lua= / =base/init.lua=, =load_package= to the package name for every chunk of a package, and the server's =run_config_chunk= to the config path; chunks are named too (==core/x.lua=, =@<path>=), so load errors name their file. =describe(name)= returns ={ desc?, params?, source?, alias? }= for any registered name — ={}= for one placed in =__defs= directly — and nil only for an unknown one; the KS-3 redefinition test's =nil= pin moved to =desc == nil=. =iota.command.alias= shares the target's callable (a front door keeps reading the target's parameters) and records ={ alias, source }=; vim's six ex aliases, =:h=, emacs's =query-replace= and =switch-to-buffer= go through it. The hook registry: =declare= / =events= / =undeclared=; *thirteen* events are declared, not twelve (DP-2's list has thirteen). hook.lua itself declares the lifecycle trio =buffer-open= / =buffer-save= / =before-quit=, since each is fired from several modules, and the owners declare the rest (mode, settings, completion, window, recovery ×2, lsp, session). The undeclared check is *not* order-sensitive: =add= checks only after =iota.hook.__finish_bootstrap()=, which keymap.rs calls once the last core chunk has run and which sweeps everything the core subscribed to (commandline.lua and search.lua subscribe to =view-closed= before window.lua declares it; session.lua to =journal-tick= before recovery.lua). A test pins that the sweep finds nothing. =iota.log(level, text)= (ui.rs) is what "logs" means from Lua; =iota.version= (runtime.rs) is the crate version; =iota.settings.literal= renders a table value on one line (=iota.serialize= is multi-line) for =list-settings= and =describe-setting=, which also gained the doc and scope.
 
 DP-11 as built: the router echoes =when raised at <tokens>: <message>=
 from =feed_key='s walk-error branch (then drops the pending entry and
@@ -1412,45 +694,11 @@ window (where the lockstep client's focus sits after the first fill).
 The debug client has no =<f1>= token; the key itself is pinned by the
 parity rows under all three packages.
 
-Tests: twenty-two in =keymap.rs= (sources per chunk kind and a chunk-named load error; an alias describing, listing and running as its target; =bindings_for= across a state, a mode and base in that order; the undeclared-event note once and cleared by a declaration, the bootstrap sweep finding nothing; the index; apropos by name, by description, by key, grouped, and the no-match message; =describe-command= keys with origins under emacs and the unknown name; =<cr>= on a command row then on a key row; =list-bindings= by origin; =list-hooks= with every declared event and no undeclared row; =describe-mode= / =list-modes= on a rust file and on a scratch; =describe-setting= scope and doc and a table literal in =list-settings=; a raising =when= echoed once at dispatch with nothing left pending and once per enumeration call; a failing hook handler named; =M-x scroll-up-command= under emacs — which found the emacs page motions raising since KS-6, fixed beside this slice; cua =<f1>= and =M-x=; vim =:help= and =:h=; emacs =C-h ?= / =b= / =m= and =<f1>=), =HELP_ROWS= in =parity.rs= (=help save= and =describe-command save= under vim, emacs and cua, the emacs chord row, =<f1>= under all three, the command line under all three), the command source's =detail= in =completion.rs=, and two in the server's =lib.rs= (a failing init.lua echoed on the first render with the editor open on cua; a config-defined command's =source= is the config path). Workspace green, clippy clean, the wire pins untouched.
+Tests: twenty-two in =keymap.rs= (sources per chunk kind and a chunk-named load error; an alias describing, listing and running as its target; =bindings_for= across a state, a mode and base in that order; the undeclared-event note once and cleared by a declaration, the bootstrap sweep finding nothing; the index; apropos by name, by description, by key, grouped, and the no-match message; =describe-command= keys with origins under emacs and the unknown name; =<cr>= on a command row then on a key row; =list-bindings= by origin; =list-hooks= with every declared event and no undeclared row; =describe-mode= / =list-modes= on a rust file and on a scratch; =describe-setting= scope and doc and a table literal in =list-settings=; a raising =when= echoed once at dispatch with nothing left pending and once per enumeration call; a failing hook handler named; =M-x scroll-up-command= under emacs (which found that the emacs page motions had been raising since KS-6; fixed beside this slice); cua =<f1>= and =M-x=; vim =:help= and =:h=; emacs =C-h ?= / =b= / =m= and =<f1>=), =HELP_ROWS= in =parity.rs= (=help save= and =describe-command save= under vim, emacs and cua, the emacs chord row, =<f1>= under all three, the command line under all three), the command source's =detail= in =completion.rs=, and two in the server's =lib.rs= (a failing init.lua echoed on the first render with the editor open on cua; a config-defined command's =source= is the config path). Workspace green, clippy clean, the wire pins untouched.
 
-*RS-4 (2026-10-15).* The live check first, as DP-15 asks. The TUI
-under tmux 3.7c on a private socket (a real terminal emulator whose
-screen =capture-pane= reads back; the recipe is in the RS-11 note
-below) opened a Makefile and showed =\tcargo build= as =^Icarbuild=:
-the raw tab moved the terminal to column 8 while ratatui's buffer
-believed one cell, and its next repositioned write — the diff skips
-unchanged blank cells, so =build= after the space gets its own
-=MoveTo= — landed on top of the shifted =cargo=; =x\ty\tz= survived
-only because nothing was written after its tabs. The caret after two
-=<right>= sat at cell 6, on the tab's blank, two cells left of the =c=
-it followed. Garbled, not merely shifted.
+*RS-4 (2026-10-15).* The live check first, as DP-15 asks. The TUI under tmux 3.7c on a private socket (a real terminal emulator whose screen =capture-pane= reads back; the recipe is in the RS-11 note below) opened a Makefile and showed =\tcargo build= as =^Icarbuild=: the raw tab moved the terminal to column 8 while ratatui's buffer believed one cell, and its next repositioned write (the diff skips unchanged blank cells, so =build= after the space gets its own =MoveTo=) landed on top of the shifted =cargo=; =x\ty\tz= survived only because nothing was written after its tabs. The caret after two =<right>= sat at cell 6, on the tab's blank, two cells left of the =c= it followed. The line was garbled as well as shifted.
 
-Built as DP-15 reads. =crates/iota-tui/width.rs=: =cluster_width(
-cluster, col, tab_width)= gives a tab the distance to its next stop,
-and =display_column= / =char_column_at= take the width (every cell of
-an expanded tab targets the tab). =render.rs=: =visible_spans= expands
-each tab to spaces inside its span — the style survives, so a
-highlighted tab paints as highlighted blanks — before =Paragraph= sees
-the line; a new =iota_tui::Display= carries the tab width (and RS-5's
-scroll) and =draw= takes it; =iota_tui::Options { tab_width }= is the
-entry point's half. The binary's =--tab-width N= clamps to 1..16 with a
-=log::warn= and feeds both clients. The GUI sets cosmic-text's
-=set_tab_width= on every shaped buffer (=Gfx.tab_width=, through
-=shape_line= and =shape_plain=), so the caret, a click and the
-accessibility geometry follow the tab glyph's advance with no further
-code — the library default was already 8, which is why the GUI never
-showed the defect. The shared grapheme fixture's =tab-between= row now
-counts its cells at the default stop (=9=, header amended); only the
-TUI reads that column. Server (=runtime/core/syntax.lua=): settings
-=tab_width= (integer, 8, buffer) and =indent.use_tabs= (boolean,
-false); =indent_unit= returns =\t= under =use_tabs=;
-=iota.syntax.describe_unit= renders it for =describe-indent=. /Not
-built:/ DP-15's "=reindent_line= measures existing indentation in
-columns" — the level comes from the tree, never from the whitespace,
-and the function already replaced the whole leading run, so a mixed
-run normalises in either direction without measuring anything. The
-GUI's default inner size is 1200×800; a smaller display clips it.
+Built as DP-15 describes. =crates/iota-tui/width.rs=: =cluster_width(cluster, col, tab_width)= gives a tab the distance to its next stop, and =display_column= / =char_column_at= take the width (every cell of an expanded tab targets the tab). =render.rs=: =visible_spans= expands each tab to spaces inside its span before =Paragraph= sees the line. The style survives, so a highlighted tab paints as highlighted blanks. A new =iota_tui::Display= holds the tab width (and RS-5's scroll) and =draw= takes it; the entry point takes =iota_tui::Options { tab_width }=. The binary's =--tab-width N= clamps to 1..16 with a =log::warn= and feeds both clients. The GUI sets cosmic-text's =set_tab_width= on every shaped buffer (=Gfx.tab_width=, through =shape_line= and =shape_plain=), so the caret, a click and the accessibility geometry follow the tab glyph's advance with no further code. The library default was already 8, so the GUI never showed the defect. The shared grapheme fixture's =tab-between= row now counts its cells at the default stop (=9=, header amended); only the TUI reads that column. Server (=runtime/core/syntax.lua=): settings =tab_width= (integer, 8, buffer) and =indent.use_tabs= (boolean, false); =indent_unit= returns =\t= under =use_tabs=; =iota.syntax.describe_unit= renders it for =describe-indent=. /Not built:/ DP-15's "=reindent_line= measures existing indentation in columns". The level comes from the tree, never from the whitespace, and the function already replaced the whole leading run, so a mixed run normalizes in either direction without measuring anything. The GUI's default inner size is 1200×800; a smaller display clips it.
 
 Tests: =width.rs= (stops at 4 and 8, two tabs in a row, the click on
 every cell of a tab, a wide cluster after a tab, the fixture at 8);
@@ -1465,341 +713,31 @@ Makefile at 8 (=  2         cargo build=, caret cells 13 and 13 for
 warning. The GUI on a private Xvfb, screenshot through ImageMagick's
 =import=: the Makefile at 8 with a block caret covering a whole tab.
 
-*RS-5 (2026-10-15).* As DP-16 reads, with one recorded deviation: the
-scroll is per /view/, not per window — =Display.left_cols: HashMap<
-ViewId, u16>= — because a client paints a view once per frame and two
-windows on one view would share a caret and so a scroll; views the
-layout no longer names are dropped after each =draw=. =paint_text_area=
-(the half =draw_view= and =draw_window= share) settles the scroll
-before anything paints: =settle(current, column, width)= keeps it while
-the caret's display cell is inside =[left, left + width)= and otherwise
-re-centres, =column - width / 2= floored at 0 — vim's =sidescroll=0=,
-so typing past the edge jumps half a width and =<home>= lands at 0; a
-zero-width text area (the gutter ate it) changes nothing; a caret
-scrolled out vertically leaves it alone. =visible_spans= drops the
-first =left_col= cells, padding a cluster the cut lands inside;
-=cursor_position= and the panel anchor subtract the scroll, and the
-mouse adds it back (=click_position= takes the width and scroll
-=render= painted with; the gutter still targets column 0). The GUI:
-=App.hscroll: HashMap<ViewId, f32>= in physical pixels, settled per
-window between pass 1 and pass 2 by =paint::settle_px= with the
-caret's advance so a wide glyph fits whole, applied as the line origin
-=win.x - left_px= to span quads, carets, block-caret overlays and every
-glyph =TextArea= (bounds still clip at the window edge), added back in
-=click=, and carried to the accessibility tree as =AccessWin.left_px=.
-Snaps, never animates; =ViewportMoved= and the wire untouched; the
-"damaged line reaches the client whole" issue stands with DP-16's
-trigger-gated revisit named in KNOWN-ISSUES.
+*RS-5 (2026-10-15).* Built as DP-16 describes, with one recorded deviation: the scroll is per /view/ (=Display.left_cols: HashMap<ViewId, u16>=) and not per window, because a client paints a view once per frame and two windows on one view would share a caret and therefore a scroll. Views that the layout no longer names are dropped after each =draw=. =paint_text_area= (the part =draw_view= and =draw_window= share) settles the scroll before anything paints: =settle(current, column, width)= keeps it while the caret's display cell is inside =[left, left + width)= and otherwise re-centers, =column - width / 2= floored at 0 — vim's =sidescroll=0=, so typing past the edge jumps half a width and =<home>= lands at 0; a zero-width text area (the gutter took all of it) changes nothing; a caret scrolled out vertically leaves it alone. =visible_spans= drops the first =left_col= cells, padding a cluster the cut lands inside; =cursor_position= and the panel anchor subtract the scroll, and the mouse adds it back (=click_position= takes the width and scroll =render= painted with; the gutter still targets column 0). The GUI: =App.hscroll: HashMap<ViewId, f32>= in physical pixels, settled per window between pass 1 and pass 2 by =paint::settle_px= with the caret's advance so a wide glyph fits whole, applied as the line origin =win.x - left_px= to span quads, carets, block-caret overlays and every glyph =TextArea= (bounds still clip at the window edge), added back in =click=, and carried to the accessibility tree as =AccessWin.left_px=. The scroll snaps and never animates; =ViewportMoved= and the wire are untouched; the "damaged line reaches the client whole" issue remains, with DP-16's trigger-gated revisit named in KNOWN-ISSUES.
 
-Tests: =render.rs= (=settle= at every edge; a caret past the right
-edge scrolling to mid-width, moving within the window without a jump,
-=<home>= returning to 0; a caret off the vertical viewport keeping the
-scroll; a tab cut by the scroll padding its tail; 語 cut in half padding
-its second cell; tabs and scroll at width 4 together; the panel anchor
-shifted; a view's scroll forgotten when it leaves the layout);
-=mouse.rs= (a click on a scrolled line); =paint.rs= (=settle_px=).
-Smoke under tmux, a 60-column pane: 200 columns typed into a scratch
-buffer left the view at column 168 with the caret at cell 36; =<home>=
-back to 0; =<end>= to 172; thirty =<left>= re-centred once, at the
-first step past the edge, then held. The GUI on Xvfb (=xdotool
-windowfocus= first — with no window manager nothing holds X input
-focus and XTEST keys go nowhere; then =xdotool type=): 200 columns
-typed left the caret visible near the right edge, =<home>= showed
-column 0, =<end>= re-centred the caret at half the window's width.
+Tests: =render.rs= (=settle= at every edge; a caret past the right edge scrolling to mid-width, moving within the window without a jump, =<home>= returning to 0; a caret off the vertical viewport keeping the scroll; a tab cut by the scroll padding its tail; 語 cut in half padding its second cell; tabs and scroll at width 4 together; the panel anchor shifted; a view's scroll forgotten when it leaves the layout); =mouse.rs= (a click on a scrolled line); =paint.rs= (=settle_px=). Smoke under tmux, a 60-column pane: 200 columns typed into a scratch buffer left the view at column 168 with the caret at cell 36; =<home>= back to 0; =<end>= to 172; thirty =<left>= re-centered once, at the first step past the edge, then held. The GUI on Xvfb (=xdotool windowfocus= first, because with no window manager nothing holds X input focus and XTEST keys go nowhere; then =xdotool type=): 200 columns typed left the caret visible near the right edge, =<home>= showed column 0, =<end>= re-centered the caret at half the window's width.
 
-*RS-6 (2026-10-15).* =crates/iota-lua/manual.rs= (test-only) and
-=docs/manual/= — the index and the seven pages, =getting_started=,
-=extending= and =lua_api= as honest skeletons (a lead paragraph, the
-section headings DP-23/DP-21/DP-22 will fill, a line saying so), the
-keys and configuration pages carrying their generated blocks. The
-generator is a Lua probe loaded into a =setup_package= runtime that
-walks the registries and hands back =\x1f=-joined rows; Rust renders
-aligned org tables. Deviations from DP-20, each for a reason:
-(1) /the key tables are a static merge, not =continuations=/ — the
-state's map over base (an exclusive state alone), first binding per
-key sequence winning exactly as =walk= resolves, but a =when=
-predicate is taken as holding and the row marked /(conditional)/
-rather than evaluated: the generator's scratch buffer is nobody's
-context, and vim's normal-state =<cr>=, =<tab>=, =<bs>=, =<del>= all
-sit behind a predicate over keys base also binds, so a declined
-predicate would have printed base's binding in their place. A test
-pins the merge to =continuations= at the root of each package's
-resting state wherever nothing is conditional. (2) /One block per
-table/, named =keys:<package>:state:<state>=, =keys:mode:<mode>=,
-=settings=, =hooks=, so the prose owns the headings and the reading
-order; a state the generator knows and the file lacks (or the
-reverse) fails in both modes with the marker lines to paste — the
-author places a new table, the generator never appends. (3) /Mode
-tables once/, in =keys_default.org=, three columns (/Where/ is
-constant): a mode's map is the same object under every package and
-sits between the state and base when the mode is active. (4) A
-capture binding prints ={char}= after its key; the space key prints
-=<space>=; a closure's /Command/ cell is empty rather than
-=<function>=; an untyped setting shows its default's Lua type. The
-=desc= gate found nineteen blank bindings, not the estimated fifty —
-RS-2/RS-3 had backfilled base and the core states already: vim's
-insert-state wrappers over base now carry base's =desc=, vim's
-replace-state =<cr>= / =<bs>= and emacs's in-search =C-s= / =C-r=
-got theirs, and emacs's =cmd= helper gives a second key bound to a
-taken name that command's description (the K-3 rule by hand — a
-closure has no name to follow), which covered its five. The gate also
-flags a binding naming a command nothing owns. One read-modify-write
-per file, so the four file tests run in parallel safely. Thirteen
-tests, among them DP-19's subtitle check: every page's =#+SUBTITLE:=
-names =CARGO_PKG_VERSION=, so RS-12's bump is enforced, not
-remembered. README's documentation table and CONTRIBUTING (the
-generated blocks, the update recipe) gained their lines now rather
-than at RS-9, since a contributor who edits a binding meets the
-failing test today. Smoke: one hand-edited cell in =keys_default.org=
-failed the plain run with a two-line diff naming its block; the
-update run rewrote it and =diff= against a copy taken before the edit
-was empty. Sizes: vim normal 125 rows; settings 16; hooks 13. Noticed,
-not touched (an RS-11 item): the search state and the search-results
-mode bind =<enter>= beside =<cr>=, but no client names Enter
-=<enter>= — the rows are dead bindings, not aliases.
+*RS-6 (2026-10-15).* =crates/iota-lua/manual.rs= (test-only) and =docs/manual/= — the index and the seven pages, =getting_started=, =extending= and =lua_api= as skeletons (a lead paragraph, the section headings DP-23/DP-21/DP-22 will fill, a line saying they are skeletons), the keys and configuration pages carrying their generated blocks. The generator is a Lua probe loaded into a =setup_package= runtime that walks the registries and hands back =\x1f=-joined rows; Rust renders aligned org tables. Deviations from DP-20, each for a reason: (1) /the key tables are a static merge, not =continuations=/. A table is the state's map over base (an exclusive state alone), with the first binding per key sequence winning, as =walk= resolves. A =when= predicate is not evaluated: it is taken as holding, and the row is marked /(conditional)/. The generator's scratch buffer is not a user's context, and vim's normal-state =<cr>=, =<tab>=, =<bs>=, =<del>= all sit behind a predicate over keys that base also binds, so a declined predicate would have printed base's binding in their place. A test pins the merge to =continuations= at the root of each package's resting state wherever nothing is conditional. (2) /One block per table/, named =keys:<package>:state:<state>=, =keys:mode:<mode>=, =settings=, =hooks=, so the headings and the reading order are written by hand in the prose; a state the generator knows and the file lacks (or the reverse) fails in both modes with the marker lines to paste. The author places a new table, and the generator never appends. (3) /Mode tables once/, in =keys_default.org=, three columns (/Where/ is constant): a mode's map is the same object under every package and sits between the state and base when the mode is active. (4) A capture binding prints ={char}= after its key; the space key prints =<space>=; a closure's /Command/ cell is empty rather than =<function>=; an untyped setting shows its default's Lua type. The =desc= gate found nineteen blank bindings, not the estimated fifty, because RS-2/RS-3 had already backfilled base and the core states. Vim's insert-state wrappers over base now have base's =desc=, vim's replace-state =<cr>= / =<bs>= and emacs's in-search =C-s= / =C-r= got theirs, and emacs's =cmd= helper gives a second key bound to a taken name that command's description (the K-3 rule applied by hand, since a closure has no name to follow), which covered its five. The gate also flags a binding naming a command that is not registered. One read-modify-write per file, so the four file tests run in parallel safely. Thirteen tests, among them DP-19's subtitle check: every page's =#+SUBTITLE:= names =CARGO_PKG_VERSION=, so a test enforces RS-12's version bump. README's documentation table and CONTRIBUTING (the generated blocks, the update recipe) gained their lines now rather than at RS-9, since a contributor who edits a binding meets the failing test today. Smoke: one hand-edited cell in =keys_default.org= failed the plain run with a two-line diff naming its block; the update run rewrote it and =diff= against a copy taken before the edit was empty. Sizes: vim normal 125 rows; settings 16; hooks 13. Noticed, not touched (an RS-11 item): the search state and the search-results mode bind =<enter>= beside =<cr>=, but no client names Enter =<enter>=, so those rows are dead bindings and not aliases.
 
-*RS-7 (2026-10-15).* =docs/manual/lua_api.org= written in full — 326
-entries by module, not the estimated ~300: 50 =Buffer= methods, 32
-=View=, 10 =Workspace=, 9 =Node=, 3 =ProjectSearch=, 2 =Mark=, 5
-=Query=, 4 =Ring=, and 211 functions on =iota= and its 35 modules, the
-six the vim package adds (=iota.vim.*=, =iota.op.paste=) under their
-own heading. The inventory test (=api_inventory_matches_reference=) is
-the DP-21 walk and scan with three refinements found on the way:
-(1) /the runtime is the server's/ — =setup_package= plus the
-scheduler-backed installs (search, project search, journal, syntax
-jobs, the watcher) and an LSP layer over a transport nothing calls,
-under each of the three packages, since a layer the test runtime
-lacked would hide its functions; (2) /the scan reads the crate
-directory at test time/, not an =include_str!= list, so a new =impl
-UserData= in any file is scanned without being registered — it fails
-until =USERDATA_TYPES= gives the type its Lua-facing name
-(=BufferHandle= is written =Buffer=, as the reader sees =buf:insert=);
-and the scan tolerates rustfmt's line break after the parenthesis,
-which hid nineteen methods (=View:insert=, =Buffer:create_mark=,
-=syntax_node=, …) from the first draft; (3) the two Lua-defined types,
-=Query= and =Ring=, are walked through their constructors' metatables,
-since no =iota.*= path reaches them. An entry is recognised by shape
-(=- ~name(args)~ ::=); the test reports missing, ghost and duplicate
-names; and the mutation check is kept as a unit test over a synthetic
-document beside the by-hand run (dropping =iota.text.word_at= failed
-the real test naming it). Data fields (=iota.version=,
-=iota.keymap.base=, =iota.paths.config=, …) are written in equals
-signs so the recogniser skips them. Stability: the preface declares
-entries stable by default and the =__= rule, and the thirteen staged
-halves of the async shims (=stage_*=, =commit_*=, =apply_load=,
-=search_scan=, =ProjectSearch:token=) sit under "Effect plumbing
-(internal)" outside the promise. =DESIGN.org= §9's module list now
-names the thirty-five modules that exist and records the nine it
-named that never did; CONTRIBUTING gained the =__= rule and the
-inventory test beside the generated-blocks bullet. Written from the
-=--= headers and the registration sites, as DP-21 intended: the
-headers were the first draft, and every entry says what the function
-returns, whether it yields and which error codes matter — which the
-Lua headers mostly did and the Rust registrations mostly did not.
-Noticed, not changed: =View:delete_line='s source comment still calls
-it a stand-in "until operators land".
+*RS-7 (2026-10-15).* =docs/manual/lua_api.org= written in full, with 326 entries by module (the estimate was ~300): 50 =Buffer= methods, 32 =View=, 10 =Workspace=, 9 =Node=, 3 =ProjectSearch=, 2 =Mark=, 5 =Query=, 4 =Ring=, and 211 functions on =iota= and its 35 modules, the six the vim package adds (=iota.vim.*=, =iota.op.paste=) under their own heading. The inventory test (=api_inventory_matches_reference=) is the DP-21 walk and scan with three refinements found on the way: (1) /the runtime is the server's/: =setup_package= plus the scheduler-backed installs (search, project search, journal, syntax jobs, the watcher) and an LSP layer over a transport nothing calls, under each of the three packages, since a layer the test runtime lacked would hide its functions; (2) /the scan reads the crate directory at test time/, not an =include_str!= list, so a new =impl UserData= in any file is scanned without being registered. It fails until =USERDATA_TYPES= gives the type its Lua-facing name (=BufferHandle= is written =Buffer=, as the reader sees =buf:insert=); and the scan tolerates rustfmt's line break after the parenthesis, which hid nineteen methods (=View:insert=, =Buffer:create_mark=, =syntax_node=, …) from the first draft; (3) the two Lua-defined types, =Query= and =Ring=, are walked through their constructors' metatables, since no =iota.*= path reaches them. An entry is recognized by its form (=- ~name(args)~ ::=); the test reports missing, stale and duplicate names; and the mutation check is kept as a unit test over a synthetic document beside the by-hand run (dropping =iota.text.word_at= failed the real test naming it). Data fields (=iota.version=, =iota.keymap.base=, =iota.paths.config=, …) are written in equals signs so the recognizer skips them. Stability: the preface declares entries stable by default and the =__= rule, and the thirteen staged halves of the async shims (=stage_*=, =commit_*=, =apply_load=, =search_scan=, =ProjectSearch:token=) are listed under "Effect plumbing (internal)" outside the promise. =DESIGN.org= §9's module list now names the thirty-five modules that exist and records the nine it named that never did; CONTRIBUTING gained the =__= rule and the inventory test beside the generated-blocks bullet. Written from the =--= headers and the registration sites, as DP-21 intended: the headers were the first draft, and every entry says what the function returns, whether it yields and which error codes matter. The Lua headers mostly gave that information and the Rust registrations mostly did not. Noticed, not changed: =View:delete_line='s source comment still calls it a stand-in "until operators land".
 
-*RS-8 (2026-10-15).* =runtime/surround/init.lua= (DP-22) and
-=docs/manual/extending.org= (the extending half of DP-23), with the
-recipes as tests. The package: three commands with declared
-parameters over three functions (=iota.surround.add/change/delete=),
-a pair registry (=register=, =pairs=; the built-ins registered
-through the same public call, =b=/=B= as vim's aliases, =t= the tag
-pseudo-pair), text objects =i<key>=/=a<key>= defined only where the
-keybinding package has not defined the name (vim's =i"= keeps vim's
-line rule whichever loads first), and a one-key reader
-(=iota.surround.read=, the =surround-pair= state: exclusive, no
-timeout, returns to the state it was entered from). Finders: a pair
-whose halves read the same follows vim's quote rule (the caret's
-line, occurrences paired off, backslash escapes, the span containing
-the caret else the first after it); distinct halves nest and are
-paired with a stack over the whole buffer; tags are paired per name
-with self-closing ones skipped, and a written-out tag names which.
-Every edit goes through =iota.op.run= — one batch, one undo node,
-duplicate edits from two cursors in one pair dropped by the batch's
-overlap rule — with a delete listed before an insert at the same
-offset, which the batch's stable sort keeps. Carets rest on the first
-character inside the pair in every case (the cursor mark's bias puts
-it after text inserted at it), so =.= on the same word finds the word
-again. Failures are reported by the functions, not the commands, so a
-recipe calling them directly says the same thing. Four seams the
-design did not have: the "operator seam the vim package already
-exposes" for =.= did not exist — =set_last= was package-private — so
-=iota.vim.repeatable(ctx, replay)= names it; =iota.state.keymap(name)=
-because no public call could bind into a package's state (the
-recipes' first need); =iota.op.pending(ctx)= because =s= after =y=,
-=c= and =d= means three things; and =collect(ctx, regions,
-region_fn)= because an operator that must ask for the pair after the
-motion needs the region builder back to edit later and to replay.
-=ys= rides vim's own operator-pending completion unchanged: the
-recipe enters a =surround-add= operator whose =apply= returns nothing
-and whose =collect= reads the pair, so =ysiw=, =ys$= and the
-count-aware =ysi(= all compose, and the tag prompt is asked once (the
-replay is given the resolved pair). Surround is kept out of
-=iota.__packages=, whose last entry is the package the help index
-describes. Tests: =crates/iota-lua/surround.rs=, fifteen — add/change/
-delete on one and three cursors with one undo, the quote rule and
-escapes, nesting, a user pair of multi-character halves, tags by
-name, the missing-pair report, text-object deference, the three
-recipes loaded from the page by =#+name:= and driven by keys (vim's
-with =.= after =ysiw"=, =cs"'= and =ds'=, =<esc>= abandoning the
-read), the tag prompt through the vim recipe, every Lua block in the
-guide compiling, and =the_package_calls_only_documented_api= (every
-=iota.*= call and every =:method(= call minus Lua's string methods
-must be a reference entry). Reference entries added for the four
-seams and the six package functions (335 in all); the =iota.state.define=
-entry now names =timeout= and =count= too. Not in the recipe: =yss=
-(whole line) and vim-surround's padding-by-closer distinction, both
-vim-package decisions for later with a Changed entry if dogfooding
-wants them.
+*RS-8 (2026-10-15).* =runtime/surround/init.lua= (DP-22) and =docs/manual/extending.org= (the extending half of DP-23), with the recipes as tests. The package: three commands with declared parameters over three functions (=iota.surround.add/change/delete=), a pair registry (=register=, =pairs=; the built-ins registered through the same public call, =b=/=B= as vim's aliases, =t= the tag pseudo-pair), text objects =i<key>=/=a<key>= defined only where the keybinding package has not defined the name (vim's =i"= keeps vim's line rule whichever loads first), and a one-key reader (=iota.surround.read=, the =surround-pair= state: exclusive, no timeout, returns to the state it was entered from). Finders: a pair whose halves read the same follows vim's quote rule (the caret's line, occurrences paired off, backslash escapes, the span containing the caret else the first after it); distinct halves nest and are paired with a stack over the whole buffer; tags are paired per name with self-closing ones skipped, and writing a tag out says which name is meant. Every edit goes through =iota.op.run= (one batch and one undo node, with duplicate edits from two cursors in one pair dropped by the batch's overlap rule). A delete is listed before an insert at the same offset, and the batch's stable sort keeps that order. Carets rest on the first character inside the pair in every case (the cursor mark's bias puts it after text inserted at it), so =.= on the same word finds the word again. Failures are reported by the functions, not the commands, so a recipe that calls them directly reports the same message. The design was missing four seams. The "operator seam the vim package already exposes" for =.= did not exist (=set_last= was private to the package), so =iota.vim.repeatable(ctx, replay)= exposes it. The other three are =iota.state.keymap(name)=, because no public call could bind into a package's state (the recipes' first need); =iota.op.pending(ctx)=, because =s= after =y=, =c= and =d= means three things; and =collect(ctx, regions, region_fn)=, because an operator that must ask for the pair after the motion needs the region builder back to edit later and to replay. =ys= uses vim's own operator-pending completion unchanged: the recipe enters a =surround-add= operator whose =apply= returns nothing and whose =collect= reads the pair, so =ysiw=, =ys$= and the count-aware =ysi(= all compose, and the tag prompt appears once (the replay is given the resolved pair). Surround is kept out of =iota.__packages=, whose last entry is the package the help index describes. Tests: fifteen in =crates/iota-lua/surround.rs=, covering add/change/delete on one and three cursors with one undo, the quote rule and escapes, nesting, a user pair of multi-character halves, tags by name, the missing-pair report, text-object deference, the three recipes loaded from the page by =#+name:= and driven by keys (vim's with =.= after =ysiw"=, =cs"'= and =ds'=, =<esc>= abandoning the read), the tag prompt through the vim recipe, every Lua block in the guide compiling, and =the_package_calls_only_documented_api= (every =iota.*= call and every =:method(= call minus Lua's string methods must be a reference entry). Reference entries added for the four additions and the six package functions (335 in all); the =iota.state.define= entry now names =timeout= and =count= too. Not in the recipe: =yss= (whole line) and vim-surround's padding-by-closer distinction, both vim-package decisions for later with a Changed entry if dogfooding calls for them.
 
-*RS-9 (2026-10-15).* The two guides written in full and the root
-documents refreshed, with four scans in =crates/iota-lua/manual.rs=
-holding all of it to the tree. Getting started covers DP-23's list
-(the release archives named as what the first tag will carry, since
-no tag exists yet; =cargo install --git= with the package name, since
-the workspace has two binaries; the platform statement; the GUI in
-one sentence as DP-29 reads) and configuration the rest, with two
-facts the lookups changed: an =init.lua= /replaces/ the
-zero-configuration default — =build_server= loads cua only when no
-config loaded, so a config that requires no package runs on base
-alone, with =<f1>= but no command line and no quit key — and the
-packages define no settings of their own, so "the per-package knobs"
-are the engine settings they read and the states they expose to bind
-into. The keys pages' difference sections are written from the
-packages' own stated simplifications and the parity decisions (vim:
-=:s= over Rust =regex=, =/= literal with smart case, ASCII word
-classes, grapheme units, =cw=, replace-mode =<bs>=, =3D=, the jump
-list's dedupe; emacs: K-12's ring, the =cmd()= names, the region,
-=<esc>=, =M-%=, tree undo, the stated gaps). =iota --help= rewritten
-without slice ids, with =about=, =after_help= naming the configuration
-path and the manual, and doc comments on the =Mode= variants (the
-release binary on disk predated =--tab-width=, which is why the flag
-seemed missing at first); =main.rs='s module doc describes =--mode=
-and =--file= as they are; the bug template asks for =iota --version=.
-README: the help bullet, the feature table with tabs and horizontal
-scroll, surround, help and which-key, soft wrap as post-1.0, the GUI
-sentence, install with archives and Cargo, the stage word now only in
-the status block (DP-26 removes it there). ARCHITECTURE: the diagram
-note corrected (the watcher shipped at PS-4; the diff service is the
-preview's own Lua), a crate map with =runtime/= as its last row,
-=iota-gui= among the clients, =docs/protocol.org= and =docs/commands.org=
-rows, the Phase 12 status. CONTRIBUTING: the wire reference is the
-corpus and the rustdoc; the prose checks. =docs/protocol.org='s
-status quote and versioning section record the 2.0 (2026-08-11) and
-2.1 (2026-08-25) bumps and the 37 pins. The scans: =file:= links and
-repository paths set in code (under =docs/=, =crates/=, =runtime/=,
-=tests/=, =.github/=, or a root file) resolve against the document's
-directory then the root; =IOTA_*= names in the prose are string
-literals of the Rust sources, and the flags in a code span starting
-with a dash or =iota=, or on an example line starting with =iota=,
-are =Args= fields of the root =lib.rs= (with =--mode= values the
-=Mode= variants); every hyphenated lowercase name set in code is a
-command, state, mode, setting or hook event of some shipped package
-with surround loaded, a crate, a name the page's own Lua blocks
-define, or one of five program names; and no public document names
-the agent file. The changelog is held to links only, being history.
-Two real catches on the first run: CONTRIBUTING's literal
-=[[file:…]]= and =delete-selection-mode= set in code on the emacs
-page; a planted mutation (a wrong =--mode= value, a misspelt flag,
-variable and command, a dead link and a dead path) named all six.
-Noticed, not changed (RS-11 items): =search-toggle-regex=,
-=search-toggle-case= and =search-toggle-word= exist as commands and
-no package binds them, so a search state has no key for regex or
-whole-word matching; =iota <file>= as a positional argument is what
-=main.rs='s old doc promised and every editor accepts, and the flag
-is =-f=; the GUI's monospace smoke and the =nix run= promise are
-unchanged. Smoke: as a stranger, in a private tmux on the release
-binary — =iota --help= reads as the page says; a fresh =IOTA_CONFIG=
-with no file: =<f1>= opens the index (=package: cua=, =command line:
-M-x=, =help: <f1>=, 86 commands · 16 settings · 42 bindings · 7 modes
-· 13 hooks), =M-x help save= answers "11 matches for save" with
-=save= among the commands, =C-q= exits; an =init.lua= with a syntax
-error: the message area reads =init.lua: <path>:2: …= and the
-default package runs (=C-q= exits); an =init.lua= that binds a key
-and requires nothing: the index reads =package: none (the base
-keymap)= and =C-q= does nothing, which is what the configuration
-page warns.
+*RS-9 (2026-10-15).* The two guides written in full and the root documents refreshed, with four scans in =crates/iota-lua/manual.rs= that check all of it against the tree. Getting started covers DP-23's list (the release archives named as what the first tag will contain, since no tag exists yet; =cargo install --git= with the package name, since the workspace has two binaries; the platform statement; the GUI in one sentence as DP-29 reads) and configuration the rest, with two corrections found by looking things up. First, an =init.lua= /replaces/ the zero-configuration default: =build_server= loads cua only when no config loaded, so a config that requires no package runs on base alone, with =<f1>= but no command line and no quit key. Second, the packages define no settings of their own, so "the per-package knobs" are the engine settings they read and the states they expose to bind into. The keys pages' difference sections are written from the packages' own stated simplifications and the parity decisions (vim: =:s= over Rust =regex=, =/= literal with smart case, ASCII word classes, grapheme units, =cw=, replace-mode =<bs>=, =3D=, the jump list's dedupe; emacs: K-12's ring, the =cmd()= names, the region, =<esc>=, =M-%=, tree undo, the stated gaps). =iota --help= rewritten without slice ids, with =about=, =after_help= naming the configuration path and the manual, and doc comments on the =Mode= variants (the flag =--tab-width= seemed missing at first because the release binary on disk predated it); =main.rs='s module doc describes =--mode= and =--file= as they are; the bug template asks for =iota --version=. README: the help bullet, the feature table with tabs and horizontal scroll, surround, help and which-key, soft wrap as post-1.0, the GUI sentence, install with archives and Cargo, the stage word now only in the status block (DP-26 removes it there). ARCHITECTURE: the diagram note corrected (the watcher shipped at PS-4; the diff service is the preview's own Lua), a crate map with =runtime/= as its last row, =iota-gui= among the clients, =docs/protocol.org= and =docs/commands.org= rows, the Phase 12 status. CONTRIBUTING: the wire reference is the corpus and the rustdoc; the prose checks. =docs/protocol.org='s status quote and versioning section record the 2.0 (2026-08-11) and 2.1 (2026-08-25) bumps and the 37 pins. The scans: =file:= links and repository paths set in code (under =docs/=, =crates/=, =runtime/=, =tests/=, =.github/=, or a root file) resolve against the document's directory then the root; =IOTA_*= names in the prose are string literals of the Rust sources, and the flags in a code span starting with a dash or =iota=, or on an example line starting with =iota=, are =Args= fields of the root =lib.rs= (with =--mode= values the =Mode= variants); every hyphenated lowercase name set in code is a command, state, mode, setting or hook event of some shipped package with surround loaded, a crate, a name the page's own Lua blocks define, or one of five program names; and no public document names the agent file. The changelog is history, so only its links are checked. The first run caught two things: CONTRIBUTING's literal =[[file:…]]= and =delete-selection-mode= set in code on the emacs page. The scans also named all six faults of a planted mutation (a wrong =--mode= value, a misspelled flag, variable and command, a dead link and a dead path). Noticed, not changed (RS-11 items): =search-toggle-regex=, =search-toggle-case= and =search-toggle-word= exist as commands and no package binds them, so a search state has no key for regex or whole-word matching; =iota <file>= as a positional argument is what =main.rs='s old doc described and every editor accepts, while the flag is =-f=; the GUI's monospace smoke and the =nix run= promise are unchanged. Smoke, as a stranger would do it, in a private tmux on the release binary: =iota --help= reads as the page says; a fresh =IOTA_CONFIG= with no file: =<f1>= opens the index (=package: cua=, =command line: M-x=, =help: <f1>=, 86 commands · 16 settings · 42 bindings · 7 modes · 13 hooks), =M-x help save= returns "11 matches for save" with =save= among the commands, =C-q= exits; an =init.lua= with a syntax error: the message area reads =init.lua: <path>:2: …= and the default package runs (=C-q= exits); an =init.lua= that binds a key and requires nothing: the index reads =package: none (the base keymap)= and =C-q= does nothing, which the configuration page warns about.
 
-*RS-10 (2026-10-15).* =crates/iota-server/stats.rs= as §7.1 reads,
-with two small departures: the recorder is a struct behind a
-=OnceLock= (=Stats::new(enabled)= is what the inertness test
-constructs, the global reads the variable once), and Linux reads
-=VmRSS= from =/proc/self/status= rather than =statm= (kilobytes
-already, no page size to look up); macOS is =task_info= with
-=MACH_TASK_BASIC_INFO= and Windows =GetProcessMemoryInfo= through
-=windows-sys= 0.61 — both arms written against the crates' sources,
-since =mlua='s vendored Lua cannot be cross-compiled here, so CI's
-macOS and Windows jobs are their first compile. =IOTA_STATS=1= alone
-shows the lines: the binary raises the =iota_server::stats= target to
-=info= in its =env_logger= builder, so no =RUST_LOG= is needed. The
-phases are =Server::new='s four (=tokio=, =lua runtime=, =engine=,
-=core lua=) plus the binary's =config= (or =default package=) and
-=workspace=; the first render is marked at the top of
-=render_connection=, idempotently; the client side logs =connect=
-(the Hello through the first render received) and =restore= (the
-=session-restore= round trip) as they happen, which is all a
-=--mode connect= client has (§8), and =exit= logs at the end of
-=main=. The =measure_startup= harness is an ignored test in
-=crates/iota-server/lib.rs=: ten rounds of a headless =Server::new=,
-a =require= of each shipped package on a fresh runtime, and workspace
-detection.
+*RS-10 (2026-10-15).* =crates/iota-server/stats.rs= is built as §7.1 describes, with two small departures: the recorder is a struct behind a =OnceLock= (the inertness test constructs it with =Stats::new(enabled)=, and the global reads the variable once), and Linux reads =VmRSS= from =/proc/self/status= rather than =statm= (kilobytes already, no page size to look up); macOS is =task_info= with =MACH_TASK_BASIC_INFO= and Windows =GetProcessMemoryInfo= through =windows-sys= 0.61. Both arms were written against the crates' sources, because =mlua='s vendored Lua cannot be cross-compiled here, so CI's macOS and Windows jobs are the first to compile them. =IOTA_STATS=1= alone shows the lines: the binary raises the =iota_server::stats= target to =info= in its =env_logger= builder, so no =RUST_LOG= is needed. The phases are =Server::new='s four (=tokio=, =lua runtime=, =engine=, =core lua=) plus the binary's =config= (or =default package=) and =workspace=; the first render is marked at the top of =render_connection=, idempotently; the client side logs =connect= (the Hello through the first render received) and =restore= (the =session-restore= round trip) as they happen, which is all a =--mode connect= client has (§8), and =exit= logs at the end of =main=. The =measure_startup= harness is an ignored test in =crates/iota-server/lib.rs=: ten rounds of a headless =Server::new=, a =require= of each shipped package on a fresh runtime, and workspace detection.
 
 The numbers, release binary, warm cache, this machine (a desktop
 Linux host; the release slice re-measures on the same recipes):
 
-- /Startup, =IOTA_STATS=:/ tokio 1.0 ms · lua runtime 0.2 ms ·
-  engine 0.5 ms · core lua 7.3 ms · default package 0.3 ms ·
-  workspace 0.1 ms; connect 9.5 ms; *first render at 9.6–10.0 ms,
-  RSS 12.1–12.5 MiB*; restore 0.2 ms. With =require("vim")=: config
-  3.0 ms, first render at 12.3–13.2 ms, RSS 12.6–12.8 MiB. The TUI in
-  a 120×40 tmux with the 332 KB =crates/iota-server/lib.rs= as
-  =--file=: first render at 10.0 ms; *RSS at exit after three idle
-  seconds, the file open and highlighted, 17.8–24.6 MiB* over three
-  runs. Core Lua — the twenty-odd =runtime/core= files — is
-  three-quarters of the startup.
+- /Startup, =IOTA_STATS=:/ tokio 1.0 ms · lua runtime 0.2 ms · engine 0.5 ms · core lua 7.3 ms · default package 0.3 ms · workspace 0.1 ms; connect 9.5 ms; *first render at 9.6–10.0 ms, RSS 12.1–12.5 MiB*; restore 0.2 ms. With =require("vim")=: config 3.0 ms, first render at 12.3–13.2 ms, RSS 12.6–12.8 MiB. The TUI in a 120×40 tmux with the 332 KB =crates/iota-server/lib.rs= as =--file=: first render at 10.0 ms; *RSS at exit after three idle seconds, the file open and highlighted, 17.8–24.6 MiB* over three runs. Core Lua (the twenty-odd =runtime/core= files) is three-quarters of the startup.
 - /=measure_startup= (headless, ten rounds):/ =Server::new= median
   8.20 ms (7.58–9.19); =require= cua 0.22 ms, vim 2.64 ms, emacs
   0.71 ms, surround 0.33 ms; workspace root 0.07 ms; RSS 12.1 MiB.
-- /Keystroke, =:bench 500 x= in insert state under vim, one character
-  typed first so the journal timer is armed, the watcher on the
-  file's directory, a copy of the 332 KB =lib.rs= with its grammar
-  attached:/ *one cursor p50 22–23 µs*, p90 28–29 µs, p99 63–152 µs,
-  max 1.1 ms. *Fifty cursors* (=0=, =C-v=, =49j=, =c= — the block
-  change opens a fifty-caret insert session, verified by a typed =Z=
-  at every visible line start): *p50 154–167 µs*, p90 168–193 µs, p99
-  270–308 µs, max 2.7–17.5 ms (a background parse or the journal
-  write landing inside a tick). Fifty cursors cost seven times one;
-  the G5-4 open item closes with every dispatch contingency still
-  unbuilt.
-- /The PS-7 record (197 µs p50 on the same recipe) is not reproduced:/
-  =c425a58= rebuilt in a scratch worktree and run on its own 319 KB
-  =lib.rs= gives p50 21 µs today, so that figure was the machine's
-  state that day (its p99 of 382 µs sits where today's p99 does), not
-  a path that has since sped up.
+- /Keystroke, =:bench 500 x= in insert state under vim, one character typed first so the journal timer is armed, the watcher on the file's directory, a copy of the 332 KB =lib.rs= with its grammar attached:/ *one cursor p50 22–23 µs*, p90 28–29 µs, p99 63–152 µs, max 1.1 ms. *Fifty cursors* (=0=, =C-v=, =49j=, =c= — the block change opens a fifty-caret insert session, verified by a typed =Z= at every visible line start): *p50 154–167 µs*, p90 168–193 µs, p99 270–308 µs, max 2.7–17.5 ms (a background parse or the journal write landing inside a tick). Fifty cursors cost seven times as much as one, and the G5-4 open item closes with every dispatch contingency still unbuilt.
+- /The PS-7 record (197 µs p50 on the same recipe) is not reproduced:/ =c425a58= rebuilt in a scratch worktree and run on its own 319 KB =lib.rs= gives p50 21 µs today, so that figure reflected the machine's state that day (its p99 of 382 µs is where today's p99 is) and not a code path that has since sped up.
 
-The budgets 1.0 holds itself to, tightened from DP-25's sanity
-ceilings by these numbers, each at least four times the measurement:
-*first render ≤ 50 ms* (release, TUI, warm cache; DP-25 said 150);
-*idle RSS ≤ 50 MiB* with a 300 KB rust file open and highlighted
-(DP-25 said 100); *keystroke p50 ≤ 200 µs at one cursor and ≤ 1 ms at
-fifty* (the G5-4 budget, now with the many-cursor row); *=Server::new=
-≤ 25 ms* headless. Nothing is over a ceiling, so no fix commits.
-Noticed, not changed (RS-11 items): vim's visual-block state binds
-=c= and =d= but not =x=, =I= or =A= — the bench's first attempt typed
-=x= into block mode and measured nothing — and vim's =I= in block mode
-is the natural way to raise many carets; the debug client prints the
-view one render behind after a multi-key =:key=, so a caret check
-needs a =:refresh=. Tests: =rss_bytes_is_some_on_linux=,
-=the_stats_path_is_inert_when_unset= (a disabled recorder keeps no
-phase and reports no first render; an enabled one keeps them in
-order and the first render once), =the_global_recorder_follows_the_environment=.
-Smoke: the three =IOTA_STATS= runs above; =--mode daemon= with the
-variable set and a =--mode connect --debug= client (a socket under
-=XDG_RUNTIME_DIR=; a scratch path overran =sun_path=): the daemon
-logs the phases, the first render at the moment the client arrived
-and the exit, the client only its =connect=, =restore= and =exit=
-lines with its own resident set.
+The budgets 1.0 holds itself to, tightened from DP-25's sanity ceilings by these numbers, each at least four times the measurement: *first render ≤ 50 ms* (release, TUI, warm cache; DP-25 said 150); *idle RSS ≤ 50 MiB* with a 300 KB rust file open and highlighted (DP-25 said 100); *keystroke p50 ≤ 200 µs at one cursor and ≤ 1 ms at fifty* (the G5-4 budget, now with the many-cursor row); *=Server::new= ≤ 25 ms* headless. Nothing is over a ceiling, so there are no fix commits. Noticed, not changed (RS-11 items): vim's visual-block state binds =c= and =d= but not =x=, =I= or =A= — the bench's first attempt typed =x= into block mode and measured nothing — and vim's =I= in block mode is the natural way to raise many carets; the debug client prints the view one render behind after a multi-key =:key=, so a caret check needs a =:refresh=. Tests: =rss_bytes_is_some_on_linux=, =the_stats_path_is_inert_when_unset= (a disabled recorder keeps no phase and reports no first render; an enabled one keeps them in order and the first render once), =the_global_recorder_follows_the_environment=. Smoke: the three =IOTA_STATS= runs above; =--mode daemon= with the variable set and a =--mode connect --debug= client (a socket under =XDG_RUNTIME_DIR=; a scratch path overran =sun_path=): the daemon logs the phases, the first render at the moment the client arrived and the exit, the client only its =connect=, =restore= and =exit= lines with its own resident set.
 
 *RS-11 (running).* 2026-10-15: the GUI's monospace resolution
 (=crates/iota-gui/gfx.rs= =load_font_system=) — fontconfig's
@@ -1812,48 +750,11 @@ Xvfb: the log names the fc-match family. The font tests return early
 on a host with no upright monospaced face, so a font-less CI runner
 passes them vacuously.
 
-2026-10-16: vim's =:= from the visual states (a dogfood report: ex
-commands could not be launched from visual mode). The three states
-bind =:= to the same =ex= command normal binds, and =ex= asks the view
-its state: from a visual one it leaves through the new
-=iota.vim.leave_visual= — the state's own =<esc>= path, so =gv= and
-the marks record the selection — and opens the line through a new
-neutral seam, =opts.line= on =iota.commandline.enter=, prefilled with
-='<,'>=. The marks ='<= and ='>= read the record =gv= already keeps
-(=iota.vim.mark_position= serves them beside the named marks, so the
-ex grammar and the mark jumps needed no change); the record grew a
-block shape, so =gv= reselects a rectangle and a block exit records
-one. Two things the tests forced: a charwise selection is half-open,
-so ='>= is the line holding its /last byte/ (consistent with what =d=
-on the same selection removes), and the mark at that end needs
-=after= gravity — the engine's marks default to =before=, and a
-=:'<,'>s= whose last match was the last selected character slid the
-mark before the replacement and dropped the line from the range. And
-one the TUI smoke caught after the test's =any= had let it through:
-state hooks fire after the command body (§4.1), so the visual state's
-=on_exit=, which clears the status, wiped the =:'<,'>= echo; the
-command-line state now re-echoes its line from its own =on_enter= —
-the insert indicator's pattern — and the test pins the /last/ status.
-A bare =:N,M= now lands on M (vim); it landed on N.
+2026-10-16: vim's =:= from the visual states (a dogfood report: ex commands could not be launched from visual mode). The three states bind =:= to the same =ex= command normal binds, and =ex= asks the view its state: from a visual one it leaves through the new =iota.vim.leave_visual= — the state's own =<esc>= path, so =gv= and the marks record the selection — and opens the line through a new neutral seam, =opts.line= on =iota.commandline.enter=, prefilled with ='<,'>=. The marks ='<= and ='>= read the record =gv= already keeps (=iota.vim.mark_position= serves them beside the named marks, so the ex grammar and the mark jumps needed no change); the record gained a block shape, so =gv= reselects a rectangle and a block exit records one. The tests forced two things: a charwise selection is half-open, so ='>= is the line holding its /last byte/ (consistent with what =d= on the same selection removes), and the mark at that end needs =after= gravity. The engine's marks default to =before=, and a =:'<,'>s= whose last match was the last selected character slid the mark before the replacement and dropped the line from the range. The TUI smoke also caught a bug that the test's =any= had let through: state hooks fire after the command body (§4.1), so the visual state's =on_exit=, which clears the status, wiped the =:'<,'>= echo. The command-line state now re-echoes its line from its own =on_enter=, following the insert indicator's pattern, and the test pins the /last/ status. A bare =:N,M= now lands on M, as in vim; before this it landed on N.
 
-2026-10-16, the search toggles: =search-toggle-regex=/=-case=/=-word=
-are bound in every package's search state (cua and vim =M-r=/=M-c=/
-=M-w=; emacs =M-r=/=M-c=/=M-s w=) through =iota.state.keymap=; the
-case toggle flips the smart-case-resolved value so its first press is
-visible. The dead =<enter>= rows (RS-6's finding) are dropped from the
-search, results and command-line maps. Lesson: a state keymap is a
-/nested/ trie — a chord is =map["M-s"] = { w = … }=, not a
-space-joined key; the flat string silently binds nothing and the
-test's caret told the story.
+2026-10-16, the search toggles: =search-toggle-regex=/=-case=/=-word= are bound in every package's search state (cua and vim =M-r=/=M-c=/=M-w=; emacs =M-r=/=M-c=/=M-s w=) through =iota.state.keymap=; the case toggle flips the smart-case-resolved value so its first press is visible. The dead =<enter>= rows (RS-6's finding) are dropped from the search, results and command-line maps. Lesson: a state keymap is a /nested/ trie, where a chord is =map["M-s"] = { w = … }= and not a space-joined key. The flat string silently binds nothing, and the test's caret position showed it.
 
-2026-10-16, vim block =I=/=A= (and =x=, =s=, ragged =$=): the
-=docs/keymap-state-mode.org= §9.3 as-built note has the design. Lesson:
-a raw =buf:insert= carries no view stamp, so under a held undo group
-the next view transaction breaks first (=transact_grouped='s
-=undo_pending_view() ~= view= test) and the pads became their own node
-— the test's =u= left the padding behind. Package code that wants an
-edit inside a session's group goes through =view:apply_operator=, whose
-carets also ride the marks past the inserted pads.
+2026-10-16, vim block =I=/=A= (and =x=, =s=, ragged =$=): the =docs/keymap-state-mode.org= §9.3 as-built note has the design. Lesson: a raw =buf:insert= has no view stamp, so under a held undo group the next view transaction breaks first (=transact_grouped='s =undo_pending_view() ~= view= test) and the pads became their own node, and the test's =u= left the padding behind. Package code that wants an edit inside a session's group goes through =view:apply_operator=, whose carets also follow the marks past the inserted pads.
 
 2026-10-16, =iota <file>=: the positional =[FILE]= is the argument;
 =-f=/=--file= stay as a hidden alias (=file_flag=, =conflicts_with=
@@ -1862,22 +763,9 @@ by =Args::try_parse_from= tests in =lib.rs= (the help renders =[FILE]=
 and not =--file=). README, getting started and the configuration
 page's flag table say =iota notes.txt=.
 
-2026-10-16, DP-18's buffer-word predicate: =collect_words= splits on
-=is_word_char=, the anchor's class; =is_scan_word_char= is gone and
-the pinning test asserts =naïve= whole. The KNOWN-ISSUES entry is
-removed (RS-12 retitles the file). One iota-lua test moved: the
-anchor test's panel now holds the buffer's own =héllo= beside the test
-source's — sources are deduplicated within themselves, not against
-each other — so it pins the anchor and not the union.
+2026-10-16, DP-18's buffer-word predicate: =collect_words= splits on =is_word_char=, the anchor's class; =is_scan_word_char= is gone and the pinning test asserts =naïve= whole. The KNOWN-ISSUES entry is removed (RS-12 retitles the file). One iota-lua test moved: the anchor test's panel now holds the buffer's own =héllo= beside the test source's, because sources are deduplicated within themselves and not against each other. The test therefore pins the anchor and not the union.
 
-2026-10-16, the debug client's stale frame (RS-10's note): =:key= with
-several keys ticked once per key and printed without the drain the
-shared tick path does, so a segment that pushed two renders (a state
-hook's transition rides a later one) left the second queued and the
-print one render behind; =:bench= likewise. Both drain before going
-on. The =bench:= line printing on the prompt's line is every output's
-behaviour under a piped stdin (the prompt has no newline and nothing
-echoes the input) — left as is.
+2026-10-16, the debug client's stale frame (RS-10's note): =:key= with several keys ticked once per key and printed without the drain the shared tick path does, so a segment that pushed two renders (a state hook's transition arrives in a later one) left the second queued and the print one render behind; =:bench= likewise. Both drain before going on. The =bench:= line printing on the prompt's line is every output's behavior under a piped stdin (the prompt has no newline and nothing echoes the input). It is left as is.
 
 2026-10-16, the state =cursor= field: =fire_state_hooks= pushes the
 destination's declared shape as a =CursorStyle= effect before
@@ -1887,44 +775,20 @@ longer call =iota.cursor_style=. Test:
 underline, normal block); the server's mirror test is unchanged. The
 =View:delete_line= comment is fixed in its own commit.
 
-2026-10-16, the flake and its CI job (DP-30's RS-11 share): the
-package gains =meta= (=agpl3Plus=, =mainProgram=, =platforms.unix=)
-and, on Linux, a =wrapProgram= that prefixes =LD_LIBRARY_PATH= with
-the GUI's runtime libraries — the list the dev shell already carried,
-now one =guiRuntimeLibs= binding both use, empty on darwin. =ci.yml=
-gains a =nix= job (the Determinate installer, =nix build
---print-build-logs=, then =--version= and =--help= from =result=).
-Baseline: =nix build= of the unchanged flake already succeeded (the
-GUI crates build without fontconfig in =buildInputs=; the dev shell's
-=pkg-config=/=fontconfig= are a dev-time convenience), so the change is
-the wrapper and the metadata only.
+2026-10-16, the flake and its CI job (DP-30's RS-11 share): the package gains =meta= (=agpl3Plus=, =mainProgram=, =platforms.unix=) and, on Linux, a =wrapProgram= that prefixes =LD_LIBRARY_PATH= with the GUI's runtime libraries. That is the list the dev shell already had, now a single =guiRuntimeLibs= binding that both use, empty on darwin. =ci.yml= gains a =nix= job (the Determinate installer, =nix build --print-build-logs=, then =--version= and =--help= from =result=). Baseline: =nix build= of the unchanged flake already succeeded (the GUI crates build without fontconfig in =buildInputs=; the dev shell's =pkg-config=/=fontconfig= are a dev-time convenience), so the change is the wrapper and the metadata only.
 
-2026-10-16, undo past a load (found by the block smoke's =u u=, which
-emptied the file): both =apply_load=s replace the content as one undo
-node — right for a reload, a recovery and an open over typed text
-(=docs/workspaces_sessions.org= promises undo returns the previous
-text) and wrong for the fresh scratch buffer every start opens into,
-where the first =u= took the file away. Rule as built: a load into a
-buffer that is empty and has no undo history (=has_undo_history=,
-committed or pending) ends with =clear_undo_history=, so the loaded
-text is the base state; any other load keeps the node. Pinned on the
-buffer path by =a_load_into_a_fresh_buffer_is_the_base_state_not_an_undo_step=
-and =a_load_over_edited_text_stays_one_undo_step=; the view path (the
-=edit= command, hence the positional file) carries the same rule.
-Smoke lesson: tmux's =send-keys= takes a bare =;= as its own command
-separator — a literal one is =\;= — so a smoke that "typed" one typed
-nothing.
+2026-10-16, undo past a load (found by the block smoke's =u u=, which emptied the file): both =apply_load=s replace the content as one undo node — right for a reload, a recovery and an open over typed text (=docs/workspaces_sessions.org= says that undo returns the previous text) and wrong for the fresh scratch buffer every start opens into, where the first =u= took the file away. Rule as built: a load into a buffer that is empty and has no undo history (=has_undo_history=, committed or pending) ends with =clear_undo_history=, so the loaded text is the base state; any other load keeps the node. Pinned on the buffer path by =a_load_into_a_fresh_buffer_is_the_base_state_not_an_undo_step= and =a_load_over_edited_text_stays_one_undo_step=; the view path (the =edit= command, hence the positional file) follows the same rule. Smoke lesson: tmux's =send-keys= takes a bare =;= as its own command separator (a literal one is =\;=), so a smoke that "typed" one typed nothing.
 
-*RS-12 (2026-11-03, in progress — stops before the tag).* Ryan's rulings: DP-15, DP-17 and DP-29 as written; DP-26 with one change — the CHANGELOG keeps the never-tagged =[0.1.0]= as its own section, retitled "first public alpha (2026-07-29, never tagged)", instead of folding it into =[1.0.0]=. Scope: CI green and the release dry run, no =v1.0.0= tag.
+*RS-12 (2026-11-03, in progress; stops before the tag).* Ryan's decisions: DP-15, DP-17 and DP-29 as written; DP-26 with one change: the CHANGELOG keeps the never-tagged =[0.1.0]= as its own section, retitled "first public alpha (2026-07-29, never tagged)", instead of folding it into =[1.0.0]=. Scope: CI green and the release dry run, no =v1.0.0= tag.
 
-CI first. The cross-platform jobs had been red since 2026-10-12 (MXS-2's push; the 20 commits after it were unpushed): 3 macOS and 25 Windows failures on the RS-11 head. Three were production bugs. (1) =iota.workspace.create= and =ws:set_root= stored their root as given while =for_path= resolves the path it compares, so on Windows a root built as =ROOT .. "/a/b"= held nothing; both now resolve (a Lua-surface break listed in the CHANGELOG). (2) A buffer rebound to an existing file it never read announced that file as changed on the first report about it — FSEvents delivers events from just before a watch starts, and a rescan looks at everything — so =note_paths= now sends =Command::Baseline= and the owner thread's at-once stat marks the disk state then as announced. (3) =FileIdentity::from_header= read =1.5= as five nanoseconds and, off Unix, ignored trailing fields. The rest were tests: CRLF checkouts on Windows runners (=.gitattributes= now =* text=auto eol=lf=, which also keeps the =include_str!= runtime LF in a Windows build), Windows paths interpolated into Lua source or joined with =/= in expectations, two identities equal off Unix, and macOS's 60-column temp directory filling the default completion panel. One Windows limitation is shipped: a deleted and remade directory is no longer watched (=ReadDirectoryChangesW= says nothing about the watched directory itself) — KNOWN-ISSUES, its test gated off Windows. Lesson: =TMPDIR= set to a long path reproduced the macOS failure on Linux, red then green, before any billed run.
+CI came first. The cross-platform jobs had been red since 2026-10-12 (MXS-2's push; the 20 commits after it were unpushed): 3 macOS and 25 Windows failures on the RS-11 head. Three were production bugs. (1) =iota.workspace.create= and =ws:set_root= stored their root as given while =for_path= resolves the path it compares, so on Windows a root built as =ROOT .. "/a/b"= held nothing; both now resolve (a Lua-surface break listed in the CHANGELOG). (2) A buffer rebound to an existing file it never read announced that file as changed on the first report about it, because FSEvents delivers events from just before a watch starts and a rescan looks at everything. =note_paths= now sends =Command::Baseline=, and the owner thread's immediate stat marks the disk state at that moment as already announced. (3) =FileIdentity::from_header= read =1.5= as five nanoseconds and, off Unix, ignored trailing fields. The rest were tests: CRLF checkouts on Windows runners (=.gitattributes= now =* text=auto eol=lf=, which also keeps the =include_str!= runtime LF in a Windows build), Windows paths interpolated into Lua source or joined with =/= in expectations, two identities equal off Unix, and macOS's 60-column temp directory filling the default completion panel. One Windows limitation is shipped: a deleted and remade directory is no longer watched (=ReadDirectoryChangesW= says nothing about the watched directory itself). It is listed in KNOWN-ISSUES, and its test is gated off on Windows. Lesson: =TMPDIR= set to a long path reproduced the macOS failure on Linux, red then green, before any billed run.
 
-Then the release text: workspace version 1.0.0 with every crate on =version.workspace = true= (the flake reads =cargoToml.workspace.package.version= now, since =package.version= became a table); the eight manual subtitles; the CHANGELOG preamble stating DP-27's five promises (the stable environment variables are the four the configuration page lists, the GUI outside the promise), =[Unreleased]= → =[1.0.0] — unreleased= with one sentence of history (the date replaces "unreleased" in the tagging commit); the stage word out of README (whose status block now repeats the promise), CONTRIBUTING, ARCHITECTURE (the status section as one paragraph at 1.0) and the getting-started install list; KNOWN-ISSUES retitled with DP-18's dispositions; =lua_api.org='s stability section aligned with DP-27(2) (it allowed a listed rename in any release); =docs/protocol.org= and =version.rs= say the beta waiver ended at 1.0; =phase_12_left_the_wire_at_2_1= pins the version and the digest; =docs/gui.org= and CLAUDE.md say "experimental at 1.0". DP-27(4) needed no code: the journal header already carries a format version and refuses a newer one.
+Then the release text: workspace version 1.0.0 with every crate on =version.workspace = true= (the flake reads =cargoToml.workspace.package.version= now, since =package.version= became a table); the eight manual subtitles; the CHANGELOG preamble stating DP-27's five promises (the stable environment variables are the four the configuration page lists, the GUI outside the promise), =[Unreleased]= renamed to =[1.0.0] — unreleased= with one sentence of history (the date replaces "unreleased" in the tagging commit); the stage word out of README (whose status block now repeats the promise), CONTRIBUTING, ARCHITECTURE (the status section as one paragraph at 1.0) and the getting-started install list; KNOWN-ISSUES retitled with DP-18's dispositions; =lua_api.org='s stability section aligned with DP-27(2) (it allowed a listed rename in any release); =docs/protocol.org= and =version.rs= say the beta waiver ended at 1.0; =phase_12_left_the_wire_at_2_1= pins the version and the digest; =docs/gui.org= and CLAUDE.md say "experimental at 1.0". DP-27(4) needed no code: the journal header already has a format version, and a newer one is rejected.
 
-=.github/workflows/release.yml= as DP-30 reads: five targets (Intel macOS cross-built on the arm64 runner, aarch64 Linux on =ubuntu-24.04-arm=), =cargo build --release --locked=, an archive per target with the binary, LICENSE, README and CHANGELOG (the runtime is compiled in), a =--version= smoke against the tag on the native builds, =SHA256SUMS=, and a draft release whose body is the CHANGELOG section converted by pandoc — a pre-release tag of a version not in the file takes =[Unreleased]=. The notes step was run locally first (the =[1.0.0]= section converts to 56 KB of markdown).
+=.github/workflows/release.yml= is built as DP-30 describes: five targets (Intel macOS cross-built on the arm64 runner, aarch64 Linux on =ubuntu-24.04-arm=), =cargo build --release --locked=, an archive per target with the binary, LICENSE, README and CHANGELOG (the runtime is compiled in), a =--version= smoke against the tag on the native builds, =SHA256SUMS=, and a draft release whose body is the CHANGELOG section converted by pandoc. A pre-release tag of a version that is not in the file takes =[Unreleased]=. The notes step was run locally first (the =[1.0.0]= section converts to 56 KB of markdown).
 
-The dry run, from a =v1.0.0-rc1= tag on the closing commit: all five targets built and four failed their smoke — =--version= prints the crate's =1.0.0= and the check compared it with =1.0.0-rc1=. The smoke now compares the tag's version without its pre-release suffix (a real tag still has to match exactly), and =v1.0.0-rc2= ran clean: five archives (Linux 12 MB, macOS 8 MB, Windows 8 MB zip), =SHA256SUMS=, and a draft pre-release whose body is the =[1.0.0]= section. The slice's smoke ran against both distribution paths — the flake's =nix build= result and the downloaded Linux x86_64 archive (checksum verified; it links only libc, libm, libgcc_s and the loader, so it ran under nixpkgs' glibc loader on NixOS) — each opening a file, showing the =<f1>= index (=iota 1.0.0= on its first line) and quitting cleanly under tmux. The rc tags and the draft were deleted; =git tag= is empty again.
+The dry run, from a =v1.0.0-rc1= tag on the closing commit: all five targets built and four failed their smoke, because =--version= prints the crate's =1.0.0= and the check compared it with =1.0.0-rc1=. The smoke now compares the tag's version without its pre-release suffix (a real tag still has to match exactly), and =v1.0.0-rc2= ran clean: five archives (Linux 12 MB, macOS 8 MB, Windows 8 MB zip), =SHA256SUMS=, and a draft pre-release whose body is the =[1.0.0]= section. The slice's smoke ran against both distribution paths: the flake's =nix build= result and the downloaded Linux x86_64 archive (checksum verified; it links only libc, libm, libgcc_s and the loader, so it ran under nixpkgs' glibc loader on NixOS). Each opened a file, showed the =<f1>= index (=iota 1.0.0= on its first line) and quit cleanly under tmux. The rc tags and the draft were deleted; =git tag= is empty again.
 
-DP-28's Windows smoke: no Windows machine was available to this session, so the platform statement stands as written — Windows builds and passes CI, "tested in CI, not daily-driven".
+DP-28's Windows smoke: no Windows machine was available to this session, so the platform statement stands as written: Windows builds and passes CI, "tested in CI, not daily-driven".
 
-Left for the tag, Ryan's: date the =[1.0.0]= heading, tag =v1.0.0=, publish the drafted release, flip the repository public (DP-30, AC-8); then items 57 and 83, the Phase 12 heading and the timeline row close, and §11's last box ticks. Open ruling: the prompt criterion above.
+Left for Ryan at tag time: date the =[1.0.0]= heading, tag =v1.0.0=, publish the drafted release, flip the repository public (DP-30, AC-8); then items 57 and 83, the Phase 12 heading and the timeline row close, and §11's last box ticks. Open decision: the prompt criterion above.

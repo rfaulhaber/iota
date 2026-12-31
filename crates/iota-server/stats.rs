@@ -1,9 +1,9 @@
 //! Startup and memory statistics (docs/documentation_and_polish.org DP-25).
 //! With `IOTA_STATS=1` the server logs, under the [`TARGET`] log target, how
-//! long each bootstrap phase took, when the first render went out and the
-//! resident set then, and the resident set at exit; the binary adds its own
-//! lines for the client side (connecting, restoring the session). The GUI's
-//! `IOTA_GUI_STATS` frame statistics are separate and unchanged.
+//! long each bootstrap phase took, when the first render went out, and the
+//! resident set at that point and at exit. The binary adds its own lines for
+//! the client side (connecting, restoring the session). The GUI's
+//! `IOTA_GUI_STATS` frame statistics are separate.
 //!
 //! Zero cost when the variable is unset: every entry point reads one flag
 //! and returns. The phases are process-global because the server is built on
@@ -65,9 +65,9 @@ impl Stats {
         self.phases.lock().clone()
     }
 
-    /// Log one line now: `name` took the time since `began`, at this point
-    /// since the start. For the client side, whose steps come after the
-    /// server's first render and are not phases of it.
+    /// Log one line now with the time `name` took since `began` and the time
+    /// elapsed since the start. For the client side, whose steps come after
+    /// the server's first render and are not phases of it.
     pub fn note(&self, name: &'static str, began: Instant) {
         if !self.enabled {
             return;
@@ -81,8 +81,8 @@ impl Stats {
     }
 
     /// The first render of any connection: log the phases, the time since
-    /// the start and the resident set. Idempotent; later renders are not
-    /// first. Returns when it was, once recorded.
+    /// the start and the resident set. Idempotent: only the first call logs.
+    /// Returns the recorded time of that first render.
     pub fn first_render(&self) -> Option<Duration> {
         if !self.enabled {
             return None;
@@ -197,7 +197,7 @@ pub fn rss_bytes() -> Option<u64> {
     let mut info: libc::mach_task_basic_info = unsafe { std::mem::zeroed() };
     let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
     // SAFETY: `mach_task_self` names this process; `info` is a zeroed struct
-    // of the flavour's own type and `count` its size in integers, which is
+    // of the flavor's own type and `count` its size in integers, which is
     // the contract `task_info` documents for MACH_TASK_BASIC_INFO.
     let rc = unsafe {
         libc::task_info(
@@ -239,8 +239,8 @@ pub fn rss_bytes() -> Option<u64> {
 mod tests {
     use super::*;
 
-    /// DP-25: the probe answers on Linux, with a number a process that has
-    /// loaded a Lua runtime cannot be under.
+    /// DP-25: the probe works on Linux and returns more than 1 MiB, which any
+    /// process that has loaded a Lua runtime exceeds.
     #[cfg(target_os = "linux")]
     #[test]
     fn rss_bytes_is_some_on_linux() {
@@ -248,8 +248,8 @@ mod tests {
         assert!(rss > 1 << 20, "{rss}");
     }
 
-    /// Unset, the recorder records nothing and reports nothing; set, it
-    /// keeps the phases in order and the first render once.
+    /// With the variable unset, the recorder records and reports nothing. With
+    /// it set, it keeps the phases in order and records the first render once.
     #[test]
     fn the_stats_path_is_inert_when_unset() {
         let off = Stats::new(false);

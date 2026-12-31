@@ -1,25 +1,25 @@
 //! Display-column math (G4-2, docs/text-units.org TU-7).
 //!
-//! `CursorMarker.column` on the wire is a char-scalar count — the documented
+//! `CursorMarker.column` on the wire is a char-scalar count, the documented
 //! render-coordinate approximation of a grapheme column (see `docs/tui.org`
-//! G4-2). How many terminal cells that many chars actually occupies is
-//! terminal knowledge, not editor knowledge, and the answer here is exactly
-//! the painter's: the text goes through ratatui's `Paragraph`, whose line
-//! truncator keeps one symbol per extended grapheme cluster, sized by the
-//! cluster's string width — combining marks add nothing, CJK and emoji
-//! sequences take two — and drops only zero-width clusters. Summing
-//! per-scalar widths instead put the caret up to six cells right of a ZWJ
-//! emoji family. `Paragraph` would hand a control character to the terminal
-//! as it is, so what reaches it is not always the text ([`painted`]): a
-//! control is spelled out (`^[`, `<9b>`) and takes the cells of its spelling,
-//! and `\t` is expanded to the next stop of the client's tab width
-//! (docs/documentation_and_polish.org DP-15), so a tab's cells depend on the
-//! column it starts at, and every function here takes the tab width to agree
-//! with that expansion. What one cluster takes is `iota_client::width`, which
-//! the GUI lays a cell grid out by. The conversion — and its inverse, for mapping a mouse
-//! click's screen column back to a char column — lives here, client-side,
-//! rather than on the wire. `render_text` keeps style-span edges on cluster
-//! boundaries so the painter never splits a cluster these sums count whole.
+//! G4-2). How many terminal cells that many chars occupy is terminal knowledge,
+//! not editor knowledge, and the answer here matches the painter's. The text
+//! goes through ratatui's `Paragraph`, whose line truncator keeps one symbol
+//! per extended grapheme cluster, sized by the cluster's string width
+//! (combining marks add nothing, CJK and emoji sequences take two), and drops
+//! only zero-width clusters. Summing per-scalar widths instead would put the
+//! caret up to six cells right of a ZWJ emoji family. `Paragraph` would hand a
+//! control character to the terminal as it is, so what reaches it is not always
+//! the text ([`painted`]). A control is spelled out (`^[`, `<9b>`) and takes
+//! the cells of its spelling. `\t` is expanded to the next stop of the client's
+//! tab width (docs/documentation_and_polish.org DP-15), so a tab's cells depend
+//! on the column it starts at, and every function here takes the tab width to
+//! agree with that expansion. What one cluster takes is `iota_client::width`,
+//! which the GUI lays a cell grid out by. The conversion, and its inverse for
+//! mapping a mouse click's screen column back to a char column, is done here on
+//! the client and not on the wire. `render_text` keeps style-span edges on
+//! cluster boundaries so the painter never splits a cluster that these sums
+//! count whole.
 
 pub(crate) use iota_client::width::{cluster_width, painted};
 use iota_client::wrap::{Cell, break_rows};
