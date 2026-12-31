@@ -2,8 +2,8 @@ use camino::Utf8PathBuf;
 use clap::{Parser, ValueEnum};
 
 /// The command line of the `iota` binary. The help text is user-facing (the
-/// manual's configuration page lists the same flags), so it names no slice
-/// and explains each flag in the editor's own words.
+/// manual's configuration page lists the same flags), so it explains each flag
+/// in the editor's own words.
 #[derive(Parser, Debug)]
 #[command(
     version,

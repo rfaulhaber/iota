@@ -41,11 +41,11 @@ jobs:
       - name: Protocol boundary check
         run: |
           set -euo pipefail
-          # Rule 2 / invariant #1: no client crate may link iota-core,
-          # directly or through another crate, so this inspects the resolved
-          # dependency graph and not only the manifest.
-          # Dev-dependencies are exempt (-e normal): the rule governs what
-          # ships in the linked client, and client tests may drive a server.
+          # No client crate may link iota-core, directly or through another
+          # crate, so this inspects the resolved dependency graph and not only
+          # the manifest. Dev-dependencies are exempt (-e normal): the rule
+          # governs what ships in the linked client, and client tests may
+          # drive a server.
           status=0
           for crate in iota-client iota-debug-client iota-tui iota-gui; do
             deps=$(cargo tree --locked -p "$crate" -e normal --prefix none)
@@ -59,9 +59,9 @@ jobs:
       - name: License metadata check
         run: |
           set -euo pipefail
-          # AC-3: every workspace package carries the license of record.
-          # Inheritance is opt-in per crate (`license.workspace = true`), so a
-          # new crate that forgets it would otherwise ship unlicensed metadata.
+          # Every workspace package carries the license of record. Inheritance
+          # is opt-in per crate (`license.workspace = true`), so a new crate
+          # that forgets it would otherwise ship unlicensed metadata.
           bad=$(cargo metadata --no-deps --locked --format-version 1 |
             jq -r '.packages[] | select(.license != "AGPL-3.0-or-later") | .name')
           if [ -n "$bad" ]; then

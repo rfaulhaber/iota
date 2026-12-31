@@ -1,5 +1,5 @@
 -- iota standard library (core): explainable keys and registry browsers
--- (docs/keybinding_packages.org §3, the Phase 10 opener).
+-- (docs/keybinding_packages.org).
 --
 -- Neutral tools over data every package already has: `describe-key` renders
 -- the explain walk (`iota.keymap.explain`) for a key sequence (given as
@@ -205,7 +205,7 @@ local function run_command_row(ctx, session, line)
 end
 
 -- `list-commands [filter]`: every registered command with its signature
--- (`name <required> [optional]`, docs/commands.org MX-1) and description,
+-- (`name <required> [optional]`, docs/commands.org) and description,
 -- substring-filtered; an alias shows as `name — alias of <target>`. `<cr>`
 -- runs the one under the caret with no arguments, and a command with
 -- parameters then reads them.
@@ -232,7 +232,7 @@ end, { desc = "Browse the command registry", params = { { "filter", optional = t
 
 -- `<cr>` on a settings row runs `set-option <name>` in the origin window.
 -- `set-option`'s front door reads the value there, with the current value as
--- the default (docs/commands.org §7), so coercion and its messages are shared.
+-- the default (docs/commands.org), so coercion and its messages are shared.
 local function set_setting_row(ctx, session, line)
   local name = row_name(line)
   if not name or not iota.settings.describe(name) then return end
@@ -262,7 +262,7 @@ iota.command.define("list-settings", function(ctx, filter)
 end, { desc = "Browse the settings registry", params = { { "filter", optional = true } } })
 
 -- ── which-key ────────────────────────────────────────────────────────
--- The pending-prefix hint (docs/documentation_and_polish.org DP-7): once a
+-- The pending-prefix hint (docs/help.org): once a
 -- key leaves a prefix pending, the router arms a second deadline beside the
 -- ambiguity timeout and, when it fires, calls `iota.keymap.__which_key` to
 -- paint the prefix's continuations on the echo-anchored panel. The router

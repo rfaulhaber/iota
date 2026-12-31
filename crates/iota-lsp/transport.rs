@@ -1,8 +1,8 @@
-//! The byte pipe to a language server (L-1).
+//! The byte pipe to a language server.
 //!
 //! [`Transport`] abstracts where the bytes go, so that lifecycle logic can
-//! be tested headless: production talks to a child process's stdio (the
-//! LS-2 transport), and tests talk to the in-memory [`ScriptedPeer`], the
+//! be tested headless: production talks to a child process's stdio
+//! ([`ChildTransport`]), and tests talk to the in-memory [`ScriptedPeer`], the
 //! far end of the wire, which the test body drives step by step. No CI
 //! platform needs a mock binary.
 
@@ -21,7 +21,7 @@ pub struct TransportParts {
     pub reader: Box<dyn AsyncRead + Send + Unpin>,
     pub writer: Box<dyn AsyncWrite + Send + Unpin>,
     /// The process behind the wire. A shutdown waits for it, and kills it if
-    /// it is still running when the wait ends (L-10). `None` for the
+    /// it is still running when the wait ends. `None` for the
     /// in-memory peer, whose hangup is the end of the stream.
     pub process: Option<Child>,
 }
@@ -33,7 +33,7 @@ pub trait Transport: Send {
 }
 
 /// A language server as a child process speaking LSP over stdio: the
-/// production transport (L-1).
+/// production transport.
 pub struct ChildTransport {
     child: Child,
     stdin: ChildStdin,
@@ -43,10 +43,9 @@ pub struct ChildTransport {
 impl ChildTransport {
     /// Spawn `cmd args…` with `root` as its working directory. stderr is
     /// discarded: draining it would need a task this layer cannot spawn,
-    /// and an undrained pipe would eventually block the server. Capturing
-    /// stderr is deferred (`docs/lsp.org` §14). Must be called within a
-    /// tokio runtime context, because the child's pipes register with
-    /// its reactor.
+    /// and an undrained pipe would eventually block the server. Must be
+    /// called within a tokio runtime context, because the child's pipes
+    /// register with its reactor.
     pub fn spawn(cmd: &str, args: &[String], root: &Utf8Path) -> std::io::Result<ChildTransport> {
         let mut child = Command::new(cmd)
             .args(args)

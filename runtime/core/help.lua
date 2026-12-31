@@ -1,13 +1,13 @@
--- iota standard library (core): the help system (docs/documentation_and_polish.org §3).
+-- iota standard library (core): the help system (docs/help.org).
 --
 -- Help is read at run time from the registries (commands, settings, the
--- keymaps, modes, hooks) and from nowhere else (DP-1). The manual's tables
--- are generated from the same data, so nothing here embeds prose. `help` is
--- the single entry point (DP-3): it shows the index with no argument and
--- apropos with one. `describe-command` is the unit of help (DP-4), and
--- `list-bindings`, `list-modes` and `list-hooks` are browsers like the ones in
--- introspect.lua. Every page is plain text in the shared results window
--- (DP-10), and `<cr>` on a row describes the item under it.
+-- keymaps, modes, hooks) and from nowhere else. The manual's tables are
+-- generated from the same data, so nothing here embeds prose. `help` is the
+-- single entry point: it shows the index with no argument and apropos with
+-- one. `describe-command` is the unit of help, and `list-bindings`,
+-- `list-modes` and `list-hooks` are browsers like the ones in introspect.lua.
+-- Every page is plain text in the shared results window, and `<cr>` on a row
+-- describes the item under it.
 
 iota.help = iota.help or {}
 
@@ -76,7 +76,7 @@ local function show(ctx, name, lines, rows)
   return iota.project.results_fill(ctx, lines, { name = name, on_select = select })
 end
 
--- A binding's description: its own, else its command's (the K-3 rule).
+-- A binding's description: its own, else its command's.
 local function desc_of(entry)
   if entry.desc then return entry.desc end
   if type(entry.run) == "string" and entry.run ~= "<function>" then
@@ -95,7 +95,7 @@ local function resting(ctx)
 end
 
 -- Every binding reachable from the root for `ctx`'s view, as rows of
--- `{ tokens, run, desc, origin, when }`: `continuations` (DP-5) walked
+-- `{ tokens, run, desc, origin, when }`: `continuations` walked
 -- depth first, so a prefix that also runs something is both a row and a
 -- subtree. The rows are exactly what which-key would show at each prefix.
 function iota.help.bindings(ctx)
@@ -161,7 +161,7 @@ end
 -- ── describe-command ─────────────────────────────────────────────────
 
 -- The page for one command: description, source, signature, every key
--- that runs it with its origin (DP-6), `alias of` for an alias.
+-- that runs it with its origin, `alias of` for an alias.
 local function describe_command_lines(ctx, name)
   local meta = iota.command.describe(name)
   if meta == nil then return nil end
@@ -186,7 +186,7 @@ local function describe_command_lines(ctx, name)
     if tokens then rows[line] = { kind = "keys", tokens = tokens } end
   end
   -- Closures bound by a package have no command name, so the reverse index
-  -- cannot find them (DP-6). Say so when a package is loaded.
+  -- cannot find them. Say so when a package is loaded.
   if active_package() then
     lines[#lines + 1] = "  (a key bound to a closure rather than a command name is not listed)"
   end
@@ -397,7 +397,7 @@ local function count(t)
   return n
 end
 
--- The index (DP-3): what this is, which package is loaded, how to reach
+-- The index: what this is, which package is loaded, how to reach
 -- the command line and help from it, the registries' sizes, the manual.
 local function index(ctx)
   local lines, rows = {}, {}
@@ -431,7 +431,7 @@ local function index(ctx)
   return lines, rows
 end
 
--- Apropos (DP-3): a case-insensitive substring match over the names and
+-- Apropos: a case-insensitive substring match over the names and
 -- descriptions of commands, settings, the view's bindings, modes and hooks,
 -- grouped by kind.
 local function apropos(ctx, query)
@@ -529,7 +529,7 @@ function iota.help.__select(ctx, row)
 end
 
 iota.command.define("help", function(ctx, query)
-  -- Every word typed is the query: `help describe command` finds both.
+  -- Every word typed is the query, joined with spaces into one substring.
   local words = {}
   for i, word in ipairs(ctx.args or {}) do words[i] = word end
   if query ~= nil and #words == 0 then words[1] = query end

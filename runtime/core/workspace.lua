@@ -1,13 +1,13 @@
 -- iota standard library (core): workspace policy
--- (docs/workspaces_sessions.org §3, decisions WS-1..WS-7).
+-- (docs/workspaces_sessions.org).
 --
 -- The engine keeps the membership index and hands out handles, and the policy
 -- (everything a user would call a decision) is here. A workspace is a project
 -- root. A file joins the workspace whose root is the longest prefix of its
--- path, else the acting one as a loose file (WS-3). A root is the nearest
+-- path, else the acting one as a loose file. A root is the nearest
 -- ancestor containing a VCS marker, detected at startup and on
--- `workspace-open`, never on a file open (WS-4). Nothing from a project
--- directory is executed (WS-7).
+-- `workspace-open`, never on a file open. Nothing from a project
+-- directory is executed.
 
 iota.workspace = iota.workspace or {}
 
@@ -66,7 +66,7 @@ function iota.workspace.for_path(path)
   return best
 end
 
--- Place `buffer` (WS-3): in the workspace owning `path` when one does, else
+-- Place `buffer`: in the workspace owning `path` when one does, else
 -- in `fallback` (the acting workspace), else the default. Returns the
 -- workspace it is now in.
 function iota.workspace.place(buffer, path, fallback)
@@ -77,7 +77,7 @@ function iota.workspace.place(buffer, path, fallback)
 end
 
 -- Re-root the default workspace at the project root above the directory
--- the server started in (WS-4). The binary runs this once the config has
+-- the server started in. The binary runs this once the config has
 -- loaded, so a `workspace.markers` set there takes effect.
 function iota.workspace.__startup()
   local ws = iota.workspace.current()
@@ -175,7 +175,7 @@ local function close_workspace(ctx, what, force)
   end
   if not force and refuse_modified(ws) then return end
   local name = ws:name()
-  -- The session is written while its buffers still exist (WS-13), so the
+  -- The session is written while its buffers still exist, so the
   -- workspace reopens where it was left; a failed write is only reported.
   if iota.session then
     local saved, serr = iota.session.save({ client = ctx.client, workspace = ws })

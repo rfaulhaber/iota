@@ -8,7 +8,7 @@
 //! - **Environmental failures** (file missing, no path, lossy-load guard) are
 //!   conditions correct code can hit, so they return `nil, { code, message }`.
 //!   These are built at their call sites (e.g. the file-IO primitives in
-//!   `view.rs`, `docs/async-loop.org` §8), where the stable `code` vocabulary
+//!   `view.rs`, `docs/async-loop.org`), where the stable `code` vocabulary
 //!   is defined, rather than derived from the core error type here.
 
 use iota_core::error::Error as CoreError;

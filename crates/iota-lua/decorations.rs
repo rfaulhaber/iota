@@ -1,5 +1,5 @@
 //! Decorations: styled ranges, line fills and gutter signs that belong to a
-//! buffer (docs/display.org DV-17).
+//! buffer (docs/display.org).
 //!
 //! One [`DecorationStore`] app-data map beside the diagnostic store: each
 //! buffer's items by namespace, all held by the buffer, so they move with its

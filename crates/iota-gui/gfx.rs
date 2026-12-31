@@ -1,8 +1,7 @@
-//! The rendering stack (GU-6, resolved at GC-0): a wgpu surface, glyphon's
-//! glyph-atlas text renderer over cosmic-text shaping, and a hand-rolled
-//! instanced quad pipeline for everything that is not a glyph (span
-//! backgrounds, carets, text decorations, chrome). Font loading and the
-//! cell-metrics probe (GU-4) are here too.
+//! The rendering stack: a wgpu surface, glyphon's glyph-atlas text renderer
+//! over cosmic-text shaping, and a hand-rolled instanced quad pipeline for
+//! everything that is not a glyph (span backgrounds, carets, text decorations,
+//! chrome). Font loading and the cell-metrics probe are here too.
 
 use std::sync::Arc;
 
@@ -14,8 +13,8 @@ use crate::grid::{ClusterCache, GridFont};
 use crate::metrics::CellMetrics;
 
 /// Window background. Quad colors are written to an sRGB surface from a
-/// linear-space shader, so all quad colors are linearized via [`lin`];
-/// glyphon does its own conversion for text (the GC-0 double-encoding bug).
+/// linear-space shader, so all quad colors are linearized via [`lin`].
+/// glyphon converts text colors itself, so those must not go through it.
 pub(crate) const BG: wgpu::Color = wgpu::Color {
     r: 0.0130,
     g: 0.0130,
@@ -191,13 +190,13 @@ pub(crate) struct Gfx {
     pub viewport: glyphon::Viewport,
     pub atlas: glyphon::TextAtlas,
     pub text_renderer: glyphon::TextRenderer,
-    /// A second renderer over the same atlas for overlay chrome (the modal
-    /// prompt, GC-3): its glyphs must draw *after* the over-text quads that
+    /// A second renderer over the same atlas for overlay chrome (panels and
+    /// the modal prompt): its glyphs must draw *after* the over-text quads that
     /// paint the overlay's backdrop over document glyphs. One renderer draws
     /// all its areas at one z, so layering above quads needs a second one.
     pub overlay_text: glyphon::TextRenderer,
     pub quads: QuadPipeline,
-    /// Configured font family; `None` = system monospace (GU-10).
+    /// Configured font family; `None` = system monospace.
     pub family: Option<String>,
     /// Font size in logical pixels, as configured.
     font_size_logical: f32,
@@ -205,7 +204,7 @@ pub(crate) struct Gfx {
     /// happens in physical pixels.
     pub font_size: f32,
     pub metrics: CellMetrics,
-    /// Cells per tab stop (DP-15), handed to every shaped buffer.
+    /// Cells per tab stop, handed to every shaped buffer.
     pub tab_width: u16,
     /// What cell grids are drawn with, shaped at the current size.
     pub clusters: ClusterCache,
@@ -231,11 +230,10 @@ impl Gfx {
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or(GuiError::SurfaceConfig)?;
         config.present_mode = wgpu::PresentMode::Fifo;
-        // One frame in flight, not wgpu's default two (GC-2): prep is
-        // sub-millisecond (GC-0), so there is nothing to pipeline and the
-        // extra queued frame would only add latency (the GU-8 rule).
-        // Fifo + latency 1 also paces redraw-after-present animation at the
-        // display's refresh on backends without frame callbacks.
+        // One frame in flight, not wgpu's default two: prep is
+        // sub-millisecond, so there is nothing to pipeline and the extra queued
+        // frame would only add latency. Fifo + latency 1 is also what paces
+        // redraw-after-present animation at the display's refresh.
         config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
         log::info!(
@@ -325,10 +323,10 @@ impl Gfx {
     }
 }
 
-/// Derive [`CellMetrics`] from the font (GU-4): the cell width is the advance
-/// of one reference glyph, the line height is ascent + descent + gap from the
-/// face's own metrics (falling back to 1.25× the font size if the face
-/// reports nothing usable), ceiled so rows land on whole pixels.
+/// Derive [`CellMetrics`] from the font: the cell width is the advance of one
+/// reference glyph, the line height is ascent + descent + gap from the face's
+/// own metrics (falling back to 1.25× the font size if the face reports
+/// nothing usable), ceiled so rows land on whole pixels.
 fn probe_metrics(
     font_system: &mut glyphon::FontSystem,
     family: Option<&str>,

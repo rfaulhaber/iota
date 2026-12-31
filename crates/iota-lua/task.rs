@@ -1,21 +1,19 @@
 //! Internal task plumbing for the [`Scheduler`](crate::scheduler::Scheduler).
 //!
-//! Each spawned Lua job runs as a tokio task owned by the scheduler. This
-//! module will house the helpers that wrap `tokio::task::JoinHandle` with
-//! cancellation and error routing; for now it exposes only the shared
-//! `JobError` type so the scheduler and its callers share one set of errors.
+//! Each spawned job runs as a tokio task owned by the scheduler. This module
+//! holds what the scheduler and its callers share: the [`JobError`] type and
+//! the [`JobCancel`] handle through which a job observes cancellation.
 
 use tokio_util::sync::CancellationToken;
 
-/// Errors produced when a Lua job finishes abnormally.
+/// Errors produced when a job finishes abnormally.
 ///
 /// The scheduler never panics on a job failure: it converts every
 /// terminal outcome into one of these variants and hands it to the
 /// configured error reporter.
 #[derive(Debug, thiserror::Error)]
 pub enum JobError {
-    /// The Lua function returned an error (runtime error, bad argument,
-    /// raised `error()`, etc.).
+    /// An `mlua` error the job returned.
     #[error("lua error: {0}")]
     Lua(#[from] mlua::Error),
 

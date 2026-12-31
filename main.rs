@@ -2,8 +2,8 @@
 //!
 //! `--mode` picks which halves of the editor this process runs:
 //! - `in-process` (the default): server and client in one process over the
-//!   in-process transport. This is the walking skeleton (decision #17), and
-//!   the one place allowed to use both the server side and the client side.
+//!   in-process transport. This is the one place allowed to use both the
+//!   server side and the client side.
 //! - `daemon`: bind the socket and serve every client that connects, with no
 //!   client of its own; it idles on zero clients until `shutdown`.
 //! - `connect`: a client against a daemon's socket. `--mirror` attaches it to
@@ -43,8 +43,7 @@ enum Ui {
 }
 
 /// `--tab-width` outside 1..=16 is clamped with a warning rather than
-/// rejected (DP-15): a typo in a shell alias should not keep the editor from
-/// opening.
+/// rejected: a typo in a shell alias should not keep the editor from opening.
 fn clamp_tab_width(requested: u16) -> u16 {
     let clamped = requested.clamp(1, 16);
     if clamped != requested {
@@ -54,7 +53,7 @@ fn clamp_tab_width(requested: u16) -> u16 {
 }
 
 fn main() -> ExitCode {
-    // The statistics clock starts before anything else (DP-25).
+    // The statistics clock starts before anything else.
     iota_server::stats::start();
     init_logger();
 
@@ -154,8 +153,8 @@ fn run_in_process(ui: Ui, file: Option<Utf8PathBuf>, config: Option<Utf8PathBuf>
     server.join().unwrap_or(false) && client_ok
 }
 
-/// `--daemon`: bind the socket and serve a single connection (F-1). The listener
-/// removes its socket file on drop, so a clean exit leaves no stale path.
+/// `--mode daemon`: bind the socket and serve every client until `shutdown`. A
+/// clean exit leaves no stale socket path.
 fn run_daemon(config: Option<Utf8PathBuf>) -> bool {
     let socket = socket_path();
     // `listen` secures the containing directory (per-user, 0o700, owner-verified).
@@ -170,22 +169,22 @@ fn run_daemon(config: Option<Utf8PathBuf>) -> bool {
         return false;
     };
     log::info!("iota daemon listening on {socket}");
-    // Serve every client until an explicit shutdown (P4-15): a persistent
-    // daemon idles on `recv` rather than exiting when the session set empties.
+    // Serve every client until an explicit shutdown: a persistent daemon idles
+    // on `recv` rather than exiting when the session set empties.
     let served = server.serve_socket(listener);
     if let Err(err) = &served {
         log::error!("server stopped: {err}");
     }
     // The accept thread owns the `SocketListener` and is blocked in `accept()`
     // when shutdown arrives, so its Drop (which normally removes the socket
-    // file) never runs; remove it here instead (P4-15).
+    // file) never runs; remove it here instead.
     let _ = fs_err::remove_file(&socket);
     served.is_ok()
 }
 
-/// `--connect`: run the client half against a daemon over the socket. With
-/// `--mirror`, attach to the session's shared primary view (F-3) instead of
-/// opening an independent one.
+/// `--mode connect`: run the client half against a daemon over the socket. With
+/// `--mirror`, attach to the session's shared primary view instead of opening
+/// an independent one.
 fn run_connect(ui: Ui, mirror: bool, file: Option<Utf8PathBuf>) -> bool {
     let socket = socket_path();
     let transport = match iota_protocol::connect(&socket) {
@@ -211,13 +210,13 @@ fn run_connect(ui: Ui, mirror: bool, file: Option<Utf8PathBuf>) -> bool {
     run_client(client, ui, file, mirror)
 }
 
-/// Build the server and apply the config policy (E-4): load the config file
-/// named by `--config` if given (overriding the environment resolution
-/// entirely), else the resolved directory's init.lua if present, else fall
-/// back to the cua package, the neutral release default (keymap design §14,
-/// decision #33). To get vim, add `require("vim")` to init.lua. `None` if the
-/// runtime failed to initialize. A config that fails to load logs and boots
-/// the cua fallback rather than aborting, for the flag and directory alike.
+/// Build the server and apply the config policy: load the config file named by
+/// `--config` if given (overriding the environment resolution entirely), else
+/// the resolved directory's init.lua if present, else fall back to the cua
+/// package, the neutral release default. To get vim, add `require("vim")` to
+/// init.lua. `None` if the runtime failed to initialize. A config that fails
+/// to load logs and boots the cua fallback rather than aborting, for the flag
+/// and directory alike.
 fn build_server(config_file: Option<Utf8PathBuf>) -> Option<Server> {
     let server = match Server::new() {
         Ok(server) => server,
@@ -239,8 +238,8 @@ fn build_server(config_file: Option<Utf8PathBuf>) -> Option<Server> {
             std::env::var("HOME").ok().as_deref(),
         ),
     };
-    // The state directory (sessions and journals; docs/workspaces_sessions.org
-    // WS-14) is handed to Lua before the config runs, so init.lua can read it.
+    // The state directory (sessions and journals; docs/workspaces_sessions.org)
+    // is handed to Lua before the config runs, so init.lua can read it.
     let state_dir = iota_server::resolve_state_dir(
         std::env::var("IOTA_STATE").ok().as_deref(),
         std::env::var("XDG_STATE_HOME").ok().as_deref(),
@@ -278,8 +277,8 @@ fn build_server(config_file: Option<Utf8PathBuf>) -> Option<Server> {
         log::error!("failed to load cua bindings: {err}");
     }
     let mark = iota_server::stats::phase(if loaded { "config" } else { "default package" }, mark);
-    // The project root above the working directory (WS-4), with the marker
-    // list the config may have changed.
+    // The project root above the working directory, with the marker list the
+    // config may have changed.
     match server.detect_workspace_root() {
         Ok(Some(root)) => log::info!("workspace root {root}"),
         Ok(None) => {}
@@ -289,10 +288,10 @@ fn build_server(config_file: Option<Utf8PathBuf>) -> Option<Server> {
     Some(server)
 }
 
-/// Tell the first client its config did not load (DP-11): one line in the
-/// message area, queued now and sent with the first render. The log holds the
-/// full error. The editor still opens, on the default keymap, and the message
-/// says so.
+/// Tell the first client its config did not load: one line in the message
+/// area, queued now and sent with the first render. The log holds the full
+/// error. The editor still opens, on the default keymap, and the message says
+/// so.
 fn report_config_failure(server: &Server, err: &iota_server::ServerError) {
     if let Err(queue_err) = server.queue_message(&format!(
         "init.lua: {} (falling back to the default keymap)",
@@ -310,9 +309,9 @@ fn run_client(mut client: Client, ui: Ui, file: Option<Utf8PathBuf>, mirror: boo
     // load into the cache). A load error surfaces in the message area; the
     // editor still opens on an empty buffer. One command restores and opens the
     // file because the tick returns at the first render, before a parked command
-    // finishes: a separate `edit` would race the restore (workspaces_sessions.org
-    // WS-12). This blocking tick is safe for the GUI too: its forwarder thread
-    // (GU-5) only starts inside `iota_gui::run`.
+    // finishes: a separate `edit` would race the restore
+    // (docs/workspaces_sessions.org). This blocking tick is safe for the GUI
+    // too: its forwarder thread only starts inside `iota_gui::run`.
     if mirror {
         if let Some(file) = file {
             let _ = client.execute_command("edit", vec![file.to_string()]);
@@ -345,8 +344,8 @@ fn run_client(mut client: Client, ui: Ui, file: Option<Utf8PathBuf>, mirror: boo
     ended.is_ok()
 }
 
-/// The socket path shared by `--daemon` and `--connect` (P4-4). Tagged by the
-/// real uid so a shared `/tmp` fallback is per-user (P4-7).
+/// The socket path shared by `--mode daemon` and `--mode connect`. Tagged by
+/// the real uid so a shared `/tmp` fallback is per-user.
 fn socket_path() -> String {
     iota_protocol::resolve_socket_path(
         std::env::var("IOTA_SOCKET").ok().as_deref(),

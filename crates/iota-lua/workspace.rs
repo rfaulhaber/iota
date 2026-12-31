@@ -1,12 +1,11 @@
 //! `iota.workspace`, the Lua API over `Editor`'s workspaces
-//! (`docs/workspaces_sessions.org` §3).
+//! (`docs/workspaces_sessions.org`).
 //!
-//! Decision #9 made the API plural from day one behind a single
-//! `iota.workspace.current()`; Phase 11 fills it in. The engine side holds
-//! mechanism only (handles, the membership index, a marker walk). Every
-//! policy question (which workspace a file joins, what a root is, what
-//! closing does to the buffers) is answered in `runtime/core/workspace.lua`,
-//! so a package or a config can replace it without touching Rust.
+//! The engine side holds mechanism only (handles, the membership index, a
+//! marker walk). Every policy question (which workspace a file joins, what a
+//! root is, what closing does to the buffers) is answered in
+//! `runtime/core/workspace.lua`, so a package or a config can replace it
+//! without touching Rust.
 
 use camino::{Utf8Path, Utf8PathBuf};
 use iota_core::editor::Editor;
@@ -105,7 +104,7 @@ impl UserData for WorkspaceHandle {
             Ok(handles)
         });
 
-        // Move a buffer here (WS-3's raw step; `iota.workspace.place` is the
+        // Move a buffer here (the raw step; `iota.workspace.place` is the
         // policy over it). A closed buffer or workspace is a programmer error.
         methods.add_method("adopt", |lua, this, buffer: UserDataRef<BufferHandle>| {
             let mut editor = lua.app_data_mut::<Editor>().ok_or_else(editor_missing)?;
@@ -138,7 +137,7 @@ impl UserData for WorkspaceHandle {
         });
 
         // Spawn a streaming project-wide search over the workspace root
-        // (docs/search.org §9): returns the handle whose `take`/`search_wait`
+        // (docs/search.org): returns the handle whose `take`/`search_wait`
         // loop the consuming command drives, or `nil, err` for the
         // environmental failures (no root to walk, pattern typo).
         methods.add_method("search_async", |lua, this, spec: mlua::Table| {

@@ -1,10 +1,10 @@
-//! Cell metrics (GU-4): the GUI's terminal-unit mapping, derived from its font.
+//! Cell metrics: the GUI's terminal-unit mapping, derived from its font.
 //!
-//! The wire uses cell units in three places (`Resize`, `Layout` and `Mouse`),
-//! and all three map losslessly for monospace: a cell is the advance width of
-//! a reference glyph by the font's line height. This module does the mapping as
-//! pure math over an already-probed [`CellMetrics`]; the probing itself (which
-//! needs a font system) is in `gfx`.
+//! The wire uses cell units in two places (`Resize` and `Layout`), and both map
+//! losslessly for monospace: a cell is the advance width of a reference glyph
+//! by the font's line height. This module does the mapping as pure math over an
+//! already-probed [`CellMetrics`]; the probing itself (which needs a font
+//! system) is in `gfx`.
 
 /// One cell's pixel dimensions, in physical pixels (probed at the current
 /// scale factor; a scale change re-probes).
@@ -17,10 +17,10 @@ pub(crate) struct CellMetrics {
 impl CellMetrics {
     /// The `Resize` grid for a drawable pixel area: `floor(px / cell)` with
     /// one row excluded for the status bar, which is chrome that the server
-    /// never lays buffer text into (as in the TUI's `rows - 1`, G1-5). `None`
-    /// when the window is too small for a text row plus the status row (the
-    /// TUI's `height < 2` guard): nothing is reported, so the server's
-    /// last-known size stands.
+    /// never lays buffer text into (as in the TUI's `rows - 1`). `None` when
+    /// the window is too small for a text row plus the status row (the TUI's
+    /// `height < 2` guard): nothing is reported, so the server's last-known
+    /// size stands.
     pub fn grid(self, px_width: f32, px_height: f32) -> Option<(u32, u32)> {
         let cols = (px_width / self.cell_w) as u32;
         let rows = (px_height / self.line_h) as u32;

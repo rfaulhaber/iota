@@ -1,11 +1,12 @@
-//! Tree-sitter integration: one syntax tree per buffer, updated
-//! incrementally from the buffer's syntax-edit log (docs/treesitter.org).
+//! Tree-sitter integration: a syntax tree per buffer, updated incrementally
+//! from the buffer's syntax-edit log, and a small tree for each region that
+//! injects another language (docs/treesitter.org).
 //!
 //! This crate owns parsing and tree state. It depends on `iota-core` for
 //! text access and the [`SyntaxEdit`] stream, and is consumed only by
 //! `iota-lua`, which stores one [`Syntax`] per attached buffer. Grammars are
-//! compiled in (§2): adding a language is a [`language`] registry arm plus a
-//! Cargo dependency.
+//! compiled in: adding a language is a [`language`] registry arm plus a Cargo
+//! dependency.
 
 mod splice;
 
@@ -48,7 +49,7 @@ pub enum Error {
     IncludedRanges,
 }
 
-/// The compiled-in grammar registry (docs/treesitter.org §2).
+/// The compiled-in grammar registry (docs/treesitter.org).
 pub fn language(name: &str) -> Option<Language> {
     match name {
         "rust" => Some(tree_sitter_rust::LANGUAGE.into()),
@@ -57,7 +58,7 @@ pub fn language(name: &str) -> Option<Language> {
         // is the one that stands alone. The inline grammar is an injection
         // layer (emphasis, code spans, links over paragraph interiors) the
         // block grammar injects. It is registry-internal, reachable by name
-        // but not by extension/mode (TS7-7).
+        // but not by extension/mode.
         "markdown" => Some(tree_sitter_md::LANGUAGE.into()),
         "markdown_inline" => Some(tree_sitter_md::INLINE_LANGUAGE.into()),
         "toml" => Some(tree_sitter_toml_ng::LANGUAGE.into()),
@@ -69,16 +70,16 @@ pub fn language(name: &str) -> Option<Language> {
 /// The bundled highlights query for a compiled-in language.
 ///
 /// Queries are bundled through the grammar registry so that a grammar/query
-/// version mismatch is a build error, not a runtime condition
-/// (docs/treesitter.org §10). `None` for unknown languages or languages that
-/// ship no highlights query. Callers can test for this; it is not an error.
+/// version mismatch fails this crate's tests rather than being met at runtime
+/// (docs/treesitter.org). `None` for unknown languages or languages that ship
+/// no highlights query. Callers can test for this; it is not an error.
 pub fn highlights_query(name: &str) -> Option<&'static str> {
     match name {
         "rust" => Some(tree_sitter_rust::HIGHLIGHTS_QUERY),
         "lua" => Some(tree_sitter_lua::HIGHLIGHTS_QUERY),
         // The block query covers headings, fences, and lists; the inline
         // query (emphasis, code spans, links) styles the injected inline layer
-        // TS-7 spawns over paragraph interiors.
+        // over paragraph interiors.
         "markdown" => Some(tree_sitter_md::HIGHLIGHT_QUERY_BLOCK),
         "markdown_inline" => Some(tree_sitter_md::HIGHLIGHT_QUERY_INLINE),
         "toml" => Some(tree_sitter_toml_ng::HIGHLIGHTS_QUERY),
@@ -87,12 +88,12 @@ pub fn highlights_query(name: &str) -> Option<&'static str> {
     }
 }
 
-/// The bundled injections query for a compiled-in language (docs/treesitter.org
-/// §11, TS7-2/3). Only languages that inject register one, and the registry is
-/// what bounds the depth (TS7-3). v1 registers `markdown` (fenced code,
-/// front-matter, the inline layer) and `markdown_inline` (html/latex; we lack
-/// those grammars, so discovery from the inline layer stops there). `None` for
-/// every other language, which stops the layer forest from recursing.
+/// The bundled injections query for a compiled-in language
+/// (docs/treesitter.org). Only languages that inject register one, and the
+/// registry is what bounds the depth. `markdown` (fenced code, front-matter,
+/// the inline layer) and `markdown_inline` (html/latex; we lack those
+/// grammars, so discovery from the inline layer stops there) have one. `None`
+/// for every other language, which stops the layer forest from recursing.
 pub fn injections_query(name: &str) -> Option<&'static str> {
     match name {
         "markdown" => Some(tree_sitter_md::INJECTION_QUERY_BLOCK),
@@ -101,11 +102,11 @@ pub fn injections_query(name: &str) -> Option<&'static str> {
     }
 }
 
-/// The bundled indents query for a compiled-in language (docs/treesitter.org
-/// §8, IN-4). Hand-written, because the grammar crates ship no indents
-/// queries, and bundled beside the registry so that drift against the pinned
-/// grammar fails this crate's tests and not the editor at runtime. `None` for
-/// unknown languages or languages that ship none.
+/// The bundled indents query for a compiled-in language (docs/treesitter.org).
+/// Hand-written, because the grammar crates ship no indents queries, and
+/// bundled beside the registry so that drift against the pinned grammar fails
+/// this crate's tests and not the editor at runtime. `None` for unknown
+/// languages or languages that ship none.
 pub fn indents_query(name: &str) -> Option<&'static str> {
     match name {
         "rust" => Some(include_str!("queries/rust/indents.scm")),
@@ -141,7 +142,7 @@ impl CompiledQuery {
 
     /// The query's capture names (without the `@`), in capture-index order.
     /// The highlight layer hands these to Lua policy at attach time
-    /// (docs/treesitter.org §6, HL-3).
+    /// (docs/treesitter.org).
     pub fn capture_names(&self) -> &[&str] {
         self.query.capture_names()
     }
@@ -155,7 +156,7 @@ impl std::fmt::Debug for CompiledQuery {
     }
 }
 
-/// Compile-once cache keyed by (language, source) (docs/treesitter.org §5).
+/// Compile-once cache keyed by (language, source) (docs/treesitter.org).
 /// Nested maps so a hit borrows `&str` keys without allocating.
 #[derive(Debug, Default)]
 pub struct QueryCache {
@@ -192,8 +193,9 @@ pub struct Capture<'q> {
 }
 
 /// A lightweight, non-retained description of one tree node. Computed fresh
-/// per query so there is no handle to go stale when the tree is replaced
-/// (retained node userdata arrives with TS-4's version-check discipline).
+/// per query so there is no handle to go stale when the tree is replaced. A
+/// caller that retains a node holds its [`NodePath`] instead, under a version
+/// check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeInfo {
     /// The grammar's node kind, e.g. `function_item`.
@@ -206,9 +208,9 @@ pub struct NodeInfo {
 
 /// Lines whose syntactic structure changed since the last drain.
 ///
-/// This is the highlight layer's invalidation feed (docs/treesitter.org §6,
-/// HL-2). Edit damage alone is not enough: an opening `/*` recolors every line
-/// below it, and only the reparse can tell.
+/// This is the highlight layer's invalidation feed (docs/treesitter.org). Edit
+/// damage alone is not enough: an opening `/*` recolors every line below it,
+/// and only the reparse can tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangedLines {
     /// The tree was rebuilt from scratch (or the range log overflowed):
@@ -223,18 +225,18 @@ pub enum ChangedLines {
 /// render, so an undrained buffer must not grow without bound.
 const CHANGED_RANGE_CAP: usize = 256;
 
-/// Mints the per-attach [`epoch`](Syntax::epoch) ids (N-3): retained node
-/// paths must never resolve against a tree from a different attach, and the
-/// buffer version cannot tell attaches apart (attaching is not an edit).
+/// Mints the per-attach [`epoch`](Syntax::epoch) ids: retained node paths must
+/// never resolve against a tree from a different attach, and the buffer
+/// version cannot tell attaches apart (attaching is not an edit).
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(0);
 
-/// A root-descent path of raw child indices identifying one node (N-1).
+/// A root-descent path of raw child indices identifying one node.
 /// Meaningful only against the exact tree it was derived from. Callers pair
 /// it with [`Syntax::epoch`] and the buffer version to enforce that.
 pub type NodePath = Vec<usize>;
 
-/// The result of [`Syntax::catch_up`] (`docs/async-loop.org` AL1-7's install
-/// step).
+/// The result of [`Syntax::catch_up`], the install step of a background parse
+/// (`docs/async-loop.org`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatchUp {
     /// The tree's offsets reflect the buffer's current version.
@@ -291,7 +293,7 @@ const WINDOW_CAP: usize = 64;
 ///
 /// [`sync`](Self::sync) parses to completion, so a consumer that acts on
 /// structure never sees a tree that disagrees with the text
-/// (docs/treesitter.org §4). The highlighter instead calls
+/// (docs/treesitter.org). The highlighter instead calls
 /// [`sync_within`](Self::sync_within) or [`defer`](Self::defer), which may
 /// leave the tree inexact, and finishes the parse on another thread through
 /// [`fork`](Self::fork) and [`adopt`](Self::adopt).
@@ -309,10 +311,10 @@ pub struct Syntax {
     /// ones the consumer paints, and no range is reportable.
     rows_are_lines: bool,
     /// The root language's compiled injections query, or `None` when it
-    /// injects nothing (TS7-2). Compiled once at attach, reused every sync.
+    /// injects nothing. Compiled once at attach, reused every sync.
     injections: Option<Arc<Query>>,
-    /// The injection forest (TS7-1): one [`Layer`] per injected *language*,
-    /// each holding all its regions. Buffer-global offsets, so a consumer
+    /// The injection forest: one [`Layer`] per injected *language*, each
+    /// holding all its regions. Buffer-global offsets, so a consumer
     /// still sees a single handle over the buffer.
     layers: Vec<Layer>,
     /// Every injected language seen so far, `None` for one with no grammar.
@@ -355,8 +357,8 @@ impl Reparse {
     }
 }
 
-/// A language the forest can parse, with its own injections query so the
-/// one-level-down fan-out (TS7-3) needs no re-compile.
+/// A language the forest can parse, with its own injections query so that
+/// searching inside its regions needs no re-compile.
 #[derive(Clone)]
 struct Injected {
     grammar: Language,
@@ -367,10 +369,10 @@ struct Injected {
 /// for that range alone. There is a tree per region, not one tree over the
 /// whole range set, because a multi-range `set_included_ranges` reparse is
 /// O(document) for grammars whose incremental reuse fails when the included
-/// ranges shift (measured 2026-07-10: `markdown_inline` over ~1400 paragraph
-/// ranges reparses the whole document on any keystroke, and a pure shift costs
-/// as much as a content edit). A per-region tree reparses only the edited
-/// region (docs §11.1 as-built).
+/// ranges shift (`markdown_inline` over ~1400 paragraph ranges reparses the
+/// whole document on any keystroke, and a pure shift costs as much as a content
+/// edit). A per-region tree reparses only the edited region
+/// (docs/treesitter.org).
 #[derive(Clone)]
 struct Region {
     range: Range,
@@ -383,9 +385,9 @@ struct Region {
     dirty: bool,
 }
 
-/// One injected-language layer of the forest (TS7-1): every [`Region`] of a
-/// single injected language, buffer-global offsets, ascending and disjoint.
-/// The root tree is unaffected.
+/// One injected-language layer of the forest: every [`Region`] of a single
+/// injected language, buffer-global offsets, ascending and disjoint. The root
+/// tree is unaffected.
 #[derive(Clone)]
 pub struct Layer {
     name: String,
@@ -584,8 +586,8 @@ impl Layer {
 
 /// Parse one injected region into its own tree: an unseeded parse restricted to
 /// `range`'s buffer-global offsets. Regions are small, so a fresh parse (29 µs
-/// measured for a paragraph) beats seeding, and a fresh parse cannot inherit a
-/// stale seed across a membership change (TS7-4 as-built).
+/// for a paragraph) beats seeding, and a fresh parse cannot inherit a stale
+/// seed across a membership change.
 fn parse_region(
     parser: &mut Parser,
     range: Range,
@@ -599,7 +601,7 @@ fn parse_region(
 }
 
 /// Compile a language's bundled injections query, if it registers one. A
-/// bundled query is build-verified to compile (§10), so a compile failure
+/// bundled query is verified by a test to compile, so a compile failure
 /// silently disables injections for that language rather than aborting attach.
 fn compile_injections(name: &str, grammar: &Language) -> Option<Arc<Query>> {
     injections_query(name)
@@ -658,7 +660,7 @@ fn hull(a: Range, b: Range) -> Range {
 }
 
 /// Run an injections query over the parts of `tree` that meet `windows`,
-/// appending every match (TS7-2). The language is the static
+/// appending every match. The language is the static
 /// `#set! injection.language` value when present, else the
 /// `@injection.language` node's lowercased text (fence info strings); the
 /// content is the `@injection.content` node's range. Empty content is skipped.
@@ -749,10 +751,11 @@ impl Syntax {
         Ok(syntax)
     }
 
-    /// The background counterpart of [`new`](Self::new) (`docs/async-loop.org`
-    /// AL1-6): attach `name` to a store snapshot taken at `version`, injection
-    /// layers included. Touches no [`Buffer`] and no Lua, so it can run on any
-    /// thread. Fails with [`Error::Interrupted`] once `stop` answers `true`.
+    /// The background counterpart of [`new`](Self::new)
+    /// (`docs/async-loop.org`): attach `name` to a store snapshot taken at
+    /// `version`, injection layers included. Touches no [`Buffer`] and no Lua,
+    /// so it can run on any thread. Fails with [`Error::Interrupted`] once
+    /// `stop` answers `true`.
     ///
     /// The result reports every line as changed, since the install repaints
     /// the whole buffer.
@@ -951,8 +954,8 @@ impl Syntax {
     }
 
     /// Bring a tree from [`from_snapshot`](Self::from_snapshot) up to the
-    /// buffer's current version (`docs/async-loop.org` AL1-7's install step)
-    /// by replaying the edit log accumulated since the snapshot was taken. The
+    /// buffer's current version (the install step, `docs/async-loop.org`) by
+    /// replaying the edit log accumulated since the snapshot was taken. The
     /// log must contain *exactly* the edits applied since the snapshot.
     /// Draining and discarding any earlier history at snapshot time is the
     /// caller's job (the background analogue of [`new`](Self::new)'s
@@ -1055,7 +1058,7 @@ impl Syntax {
     /// Drain the lines whose syntactic structure changed since the last
     /// drain. Ranges accumulated across multiple syncs stay valid to merge
     /// with render damage: line-shifting edits are structural and have
-    /// open-tail damage of their own (docs/treesitter.org §6, HL-2).
+    /// open-tail damage of their own (docs/treesitter.org).
     pub fn take_changed_lines(&mut self) -> ChangedLines {
         let changed = std::mem::take(&mut self.changed);
         let unnumbered = !self.rows_are_lines && !changed.is_empty();
@@ -1089,7 +1092,8 @@ impl Syntax {
     }
 
     /// The named-node chain covering `[start, end]`, innermost first, ending
-    /// at the root. One crossing, bulk result (DESIGN §9 boundary patterns).
+    /// at the root. One bulk result, so a caller in Lua crosses the boundary
+    /// once.
     pub fn ancestors_at(&self, start: usize, end: usize) -> Vec<NodeInfo> {
         let mut chain = Vec::new();
         let mut node = self
@@ -1103,7 +1107,7 @@ impl Syntax {
         chain
     }
 
-    /// The VM-unique id of this attach (N-3). A [`NodePath`] is valid only
+    /// The VM-unique id of this attach. A [`NodePath`] is valid only
     /// against the `(epoch, buffer version)` pair it was derived under.
     pub fn epoch(&self) -> u64 {
         self.epoch
@@ -1175,7 +1179,7 @@ impl Syntax {
         Some(p)
     }
 
-    /// The path of the first child filling grammar field `field` (N-4). Field
+    /// The path of the first child filling grammar field `field`. Field
     /// children may be unnamed, and the field match takes precedence over
     /// whether the node is named.
     pub fn field_path(&self, path: &[usize], field: &str) -> Option<NodePath> {
@@ -1222,18 +1226,18 @@ impl Syntax {
         run_captures(&self.tree, query, &self.name, buffer, range)
     }
 
-    /// The injection forest (TS7-1): one layer per injected language, in
-    /// discovery order. Empty when the root injects nothing. Consumers merge
-    /// each layer's captures after the root's (TS7-6).
+    /// The injection forest: one layer per injected language, in discovery
+    /// order. Empty when the root injects nothing. Consumers merge each layer's
+    /// captures after the root's.
     pub fn layers(&self) -> &[Layer] {
         &self.layers
     }
 
-    /// Bring the injection forest in line with the freshly parsed root
-    /// (TS7-2/4), looking only at `windows`: the text that was edited and the
-    /// text whose structure changed. Regions elsewhere were already moved when
-    /// the edits were spliced in, so a keystroke costs work proportional to
-    /// the edit, not the document (docs §11.1 as-built).
+    /// Bring the injection forest in line with the freshly parsed root, looking
+    /// only at `windows`: the text that was edited and the text whose structure
+    /// changed. Regions elsewhere were already moved when the edits were
+    /// spliced in, so a keystroke costs work proportional to the edit, not the
+    /// document (docs/treesitter.org).
     ///
     /// Within the windows the result of discovery decides each region: a
     /// region it finds again unchanged keeps its tree, one it finds changed or
@@ -1241,9 +1245,9 @@ impl Syntax {
     /// until all of that has succeeded, so an interrupted pass leaves the old
     /// forest.
     ///
-    /// Layer fan-out one level down (TS7-3) is bounded by the registry: in v1
-    /// only `markdown` and `markdown_inline` inject, and the inline layer's
-    /// targets (html/latex) have no grammar, so the forest is flat in practice.
+    /// A region whose own language injects is searched in turn, so a markdown
+    /// fence inside markdown gets its own fences and inline markup. Only
+    /// `markdown` and `markdown_inline` inject.
     fn reconcile_layers(&mut self, source: &dyn ChunkSource, stop: Stop<'_>) -> Result<(), Error> {
         let Some(query) = self.injections.clone() else {
             return Ok(());
@@ -1297,7 +1301,7 @@ impl Syntax {
                 self.injected.insert(name.clone(), injected);
             }
             // Unknown injected language (```brainfuck, html/yaml/latex): skip
-            // silently (TS7-2), leaving the region root-styled.
+            // silently, leaving the region root-styled.
             let Some(Some(injected)) = self.injected.get(&name) else {
                 continue;
             };
@@ -1563,7 +1567,7 @@ fn input_edit(e: &SyntaxEdit) -> InputEdit {
 
 /// Text the parser and the query predicates can stream chunks from: either a
 /// [`Buffer`] or a bare [`TextStore`] snapshot (background parsing,
-/// `docs/async-loop.org` AL1-6).
+/// `docs/async-loop.org`).
 trait ChunkSource {
     fn len_bytes(&self) -> usize;
     fn chunk_at_byte(&self, byte: usize) -> (&str, usize);
@@ -1654,9 +1658,9 @@ mod tests {
     use super::*;
 
     /// Every compiled-in grammar, including the registry-internal
-    /// `markdown_inline` injection grammar (TS7-2): it has a highlights query
-    /// but no indents query, and the iterating tests below account for that.
-    /// It has no extension/mode and is reachable only by name (TS7-7).
+    /// `markdown_inline` injection grammar: it has a highlights query but no
+    /// indents query, and the iterating tests below account for that. It has no
+    /// extension/mode and is reachable only by name.
     const BUNDLED_LANGUAGES: [&str; 6] =
         ["rust", "lua", "markdown", "markdown_inline", "toml", "json"];
 
@@ -1766,7 +1770,7 @@ mod tests {
         assert_matches_fresh(&buf, &syntax);
     }
 
-    // ── TS-3: changed-line reporting ─────────────────────────────────────
+    // ── Changed-line reporting ───────────────────────────────────────────
 
     #[test]
     fn cross_line_edits_report_changed_lines_beyond_the_edit() {
@@ -1817,7 +1821,7 @@ mod tests {
         assert_eq!(syntax.take_changed_lines(), ChangedLines::All);
     }
 
-    // ── TS-2: query compilation and captures ────────────────────────────
+    // ── Query compilation and captures ──────────────────────────────────
 
     /// Every capture as `(name, captured text)`. Offsets are asserted
     /// separately where they matter.
@@ -1850,7 +1854,7 @@ mod tests {
     /// A grammar-crate upgrade that renamed these captures would silently
     /// unstyle the tokens `runtime/core/syntax.lua`'s `capture_groups` maps,
     /// and nothing in this crate would fail. Pin the vocabulary the
-    /// Lua policy targets so drift fails a test here instead (TS6-3).
+    /// Lua policy targets so drift fails a test here instead.
     #[test]
     fn bundled_highlights_expose_the_captures_policy_targets() {
         let expected: &[(&str, &[&str])] = &[
@@ -1861,7 +1865,7 @@ mod tests {
                 &["text.title", "text.literal", "punctuation.special"],
             ),
             // markdown_inline: the injection layer's emphasis/strong/link
-            // vocabulary the Lua policy styles (TS-7). `punctuation.delimiter`
+            // vocabulary the Lua policy styles. `punctuation.delimiter`
             // and `string.escape` are matched by the dotted fallback, so they
             // are not pinned here. Only the exact names `capture_groups`
             // targets are.
@@ -1963,7 +1967,8 @@ mod tests {
         let texts = capture_texts(&buf, &caps);
 
         // Keys have their own capture so policy can style them apart from
-        // string values (TS6-3 maps `string.special.key` to property).
+        // string values (the Lua policy maps `string.special.key` to
+        // property).
         assert!(
             texts.contains(&("string.special.key".into(), "\"name\"".into())),
             "missing object key capture: {texts:?}"
@@ -2109,7 +2114,7 @@ mod tests {
         ));
     }
 
-    // ── TS-5: bundled indents queries ────────────────────────────────────
+    // ── Bundled indents queries ──────────────────────────────────────────
 
     #[test]
     fn bundled_indents_queries_exist_and_compile() {
@@ -2117,10 +2122,9 @@ mod tests {
             let source = indents_query(lang).unwrap();
             CompiledQuery::new(lang, source).unwrap();
         }
-        // The TS-6 grammars and the inline injection grammar ship no indents
-        // query (TS6-5, TS7): markdown/json indentation is handled by the
-        // no-language fallback, and the registry represents the absence as
-        // `None`.
+        // The markdown, toml, json and inline injection grammars ship no
+        // indents query: their indentation is handled by the no-language
+        // fallback, and the registry represents the absence as `None`.
         for lang in ["markdown", "markdown_inline", "toml", "json", "cobol"] {
             assert!(indents_query(lang).is_none());
         }
@@ -2151,7 +2155,7 @@ mod tests {
     #[test]
     fn error_nodes_are_indent_begins() {
         // Unclosed constructs parse as a flat ERROR; the indents query must
-        // capture it so typing inside one still indents (IN-7).
+        // capture it so typing inside one still indents.
         let (buf, syntax) = rust_buffer("fn main() {\nlet x = 1;\n");
         let query = CompiledQuery::new("rust", indents_query("rust").unwrap()).unwrap();
         let caps = syntax.captures(&query, &buf, None).unwrap();
@@ -2180,7 +2184,7 @@ mod tests {
         );
     }
 
-    // ── TS-4: path-based node navigation ─────────────────────────────────
+    // ── Path-based node navigation ───────────────────────────────────────
 
     #[test]
     fn path_at_round_trips_through_node_at_path() {
@@ -2205,7 +2209,7 @@ mod tests {
                 None => break,
             }
         }
-        // Must match the TS-1 ancestor chain exactly.
+        // Must match the `ancestors_at` chain exactly.
         let expected: Vec<&str> = syntax.ancestors_at(16, 17).iter().map(|n| n.kind).collect();
         assert_eq!(kinds, expected);
     }
@@ -2259,7 +2263,7 @@ mod tests {
         assert!(kinds.contains(&"let_declaration"));
     }
 
-    // ── Background parse (docs/async-loop.org AL1-6/7) ────────────────────
+    // ── Background parse (docs/async-loop.org) ────────────────────────────
 
     #[test]
     fn a_snapshot_parse_matches_an_inline_attach_parse() {
@@ -2346,7 +2350,7 @@ mod tests {
         assert_eq!(syntax.version(), stale_version);
     }
 
-    // ── TS-7: injection layers ───────────────────────────────────────────
+    // ── Injection layers ─────────────────────────────────────────────────
 
     fn markdown_buffer(text: &str) -> (Buffer, Syntax) {
         let mut buf = Buffer::from(text);
@@ -2359,9 +2363,9 @@ mod tests {
     }
 
     /// The forest invariant: after edits + sync, every layer's tree must equal
-    /// a from-scratch attach's layer of the same language. The incremental
-    /// seeded reparse (unchanged fence) and the fresh reparse (changed fence)
-    /// both have to produce the tree the grammar would build from scratch.
+    /// a from-scratch attach's layer of the same language. A region that kept
+    /// its tree (unchanged text) and one parsed again (changed text) both have
+    /// to hold the tree the grammar would build from scratch.
     fn assert_layers_match_fresh(buf: &Buffer, syntax: &Syntax) {
         let mut fresh_buf = Buffer::from(buf.text().as_str());
         let fresh = Syntax::new(syntax.language_name(), &mut fresh_buf).unwrap();
@@ -2429,7 +2433,7 @@ mod tests {
             "unknown language must not become a layer"
         );
         // The inline layer is still discovered elsewhere, but nothing errored:
-        // an unresolved fence is skipped silently (TS7-2).
+        // an unresolved fence is skipped silently.
         assert!(!syntax.layers().iter().any(|l| l.language() == "brainfuck"));
     }
 
@@ -2467,10 +2471,9 @@ mod tests {
     #[test]
     fn a_length_preserving_fence_edit_seeds_and_matches_fresh() {
         // Replacing `main` with `MAIN` keeps the fence content length, so the
-        // range set is unchanged. This is the plain in-fence keystroke for
-        // which the seeded incremental reparse (TS7-4) must reproduce a fresh
-        // parse exactly. (Range *changes* take the same seeded path; other
-        // tests pin those.)
+        // range set is unchanged. This is the plain in-fence keystroke: the
+        // region's range is the same but its text is not, so the old tree must
+        // not be kept.
         let (mut buf, mut syntax) = markdown_buffer("```rust\nfn main() {}\n```\n");
         let at = buf.text().find("main").unwrap();
         buf.delete(at, at + 4).unwrap();
@@ -2495,7 +2498,7 @@ mod tests {
             .iter()
             .filter(|l| l.language() == "rust")
             .count();
-        assert_eq!(rust_layers, 1, "same language shares one layer (TS7-1)");
+        assert_eq!(rust_layers, 1, "same language shares one layer");
         assert_eq!(
             layer(&syntax, "rust").unwrap().ranges().len(),
             2,
@@ -2526,8 +2529,7 @@ mod tests {
     fn a_prose_edit_does_not_reparse_the_fence_layer() {
         // The inline layer spans every paragraph, but a prose edit falls
         // outside every fence, so the rust layer's regions must only shift and
-        // never reparse. This is what the TS-7 perf fix (docs §11.1) is for:
-        // work proportional to the edit, not the document.
+        // never reparse: work proportional to the edit, not the document.
         let (mut buf, mut syntax) =
             markdown_buffer("```rust\nfn a() {}\n```\n\nSome *prose* here.\n\nmore text\n");
         assert_eq!(

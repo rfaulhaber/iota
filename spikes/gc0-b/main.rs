@@ -1,6 +1,6 @@
-//! GC-0 spike B: winit + vello + parley painting a live iota daemon's
-//! `ViewState`. Throwaway measurement code: the sibling of gc0-a with the
-//! rendering stack swapped. The harness, benches, and output format match.
+//! Rendering-stack spike B: winit + vello + parley painting a live iota
+//! daemon's `ViewState`. Throwaway measurement code: the sibling of gc0-a with
+//! the rendering stack swapped. The harness, benches, and output format match.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -145,8 +145,8 @@ struct App {
 }
 
 /// Shape one logical line: concatenate span texts, then color/weight/style
-/// each span's byte range. Whole-line shaping (GU-7) comes directly from
-/// parley's ranged builder.
+/// each span's byte range. Whole-line shaping comes directly from parley's
+/// ranged builder.
 fn shape_line(
     font_cx: &mut FontContext,
     layout_cx: &mut LayoutContext<Brush>,
@@ -359,8 +359,8 @@ impl App {
             );
         }
 
-        // IME preedit overlay (GU-3): composition drawn client-side at the
-        // caret; the server never sees it.
+        // IME preedit overlay: composition drawn client-side at the caret;
+        // the server never sees it.
         if let Some(preedit) = self.preedit.clone() {
             if let Some(cursor) = view.cursors.iter().find(|c| c.primary).copied() {
                 if cursor.line >= view.top_line && cursor.line < view.top_line + rows {

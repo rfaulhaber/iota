@@ -1,5 +1,4 @@
-//! LSP server registry, activation, and document sync (`docs/lsp.org`
-//! L-4/L-7, slice LS-2).
+//! LSP server registry, activation, and document sync (`docs/lsp.org`).
 //!
 //! The mechanism/policy split: `iota-lsp` implements the wire protocol
 //! (framing, the actor pair, lifecycle), and this module decides *which*
@@ -8,27 +7,26 @@
 //! `(server name, root)`, and the per-buffer sync ledger `{ uri, opened,
 //! dirty, deadline, last_flushed_version }`.
 //!
-//! Sync is debounced full text (L-4): edits are noticed by a
-//! post-segment sweep ([`note_edits`]) that compares buffer versions
-//! against the ledger — the buffer's mutation path itself stays
-//! untouched — and arms a deadline plus a scheduler timer that rings
-//! the doorbell. The wake path ([`drain`]) pumps instance events and
-//! flushes due buffers; a flush is a `clone_box` snapshot handed to the
-//! writer task, which renders it to JSON off the interactive thread.
+//! Sync is debounced full text: edits are noticed by a post-segment
+//! sweep ([`note_edits`]) that compares buffer versions against the
+//! ledger — the buffer's mutation path itself stays untouched — and arms
+//! a deadline plus a scheduler timer that rings the doorbell. The wake
+//! path ([`drain`]) pumps instance events and flushes due buffers; a
+//! flush is a `clone_box` snapshot handed to the writer task, which
+//! renders it to JSON off the interactive thread.
 //! [`flush_before_request`] is the request barrier: send ordering
 //! through the writer queue is the only synchronization.
 //!
-//! Position contract (`docs/lsp.org` §9, L-9): wire positions are
-//! line/character in the negotiated encoding (UTF-16 unless the server
-//! declared otherwise); internal positions are byte offsets, and a
-//! buffer's version is the LSP document version the server last
-//! acknowledged. Navigation converts tolerantly: an out-of-range
-//! position clamps to the nearest valid one, because landing near a stale
-//! or generous location is still useful. Mutation does the opposite: a
-//! workspace edit, a formatting response, or a completion item's edits
-//! are validated strictly and applied all-or-nothing, so one malformed or
-//! overlapping entry gets the whole batch refused, and the readable
-//! remainder is not applied either.
+//! Position contract (`docs/lsp.org`): wire positions are line/character
+//! in the negotiated encoding (UTF-16 unless the server declared
+//! otherwise); internal positions are byte offsets, and the LSP document
+//! version is the buffer's version at flush. Navigation converts
+//! tolerantly: an out-of-range position clamps to the nearest valid one,
+//! because landing near a stale or generous location is still useful.
+//! Mutation does the opposite: a workspace edit, a formatting response,
+//! or a completion item's edits are validated strictly and applied
+//! all-or-nothing, so one malformed or overlapping entry gets the whole
+//! batch refused, and the readable remainder is not applied either.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -59,14 +57,12 @@ use crate::io_effects::resolve_path;
 use crate::scheduler::Scheduler;
 use crate::syntax;
 
-/// Debounce between an edit and its `didChange` flush. Provisional per
-/// L-4, to be measured against rust-analyzer dogfooding before pinning
-/// (servers debounce analysis internally, so finer granularity gains
-/// nothing).
+/// Debounce between an edit and its `didChange` flush. Servers debounce
+/// analysis internally, so finer granularity gains nothing.
 pub const LSP_SYNC_DEBOUNCE: Duration = Duration::from_millis(150);
 
 /// How long a stopping server gets to answer `shutdown` and exit before it
-/// is killed (L-10). Quitting waits for this, so it bounds how long a hung
+/// is killed. Quitting waits for this, so it bounds how long a hung
 /// server can delay quitting. Servers shut down in parallel, so several cost
 /// no more than one.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
@@ -81,7 +77,7 @@ type Waker = Arc<dyn Fn() + Send + Sync>;
 
 /// How ensure turns a registered spec into a byte pipe. Production is
 /// [`ChildTransport::spawn`]; tests substitute the in-memory scripted
-/// peer, which the L-1 trait allows.
+/// peer, which the `Transport` trait allows.
 pub type TransportFactory =
     Box<dyn Fn(&str, &[String], &Utf8Path) -> std::io::Result<Box<dyn Transport>> + Send>;
 
@@ -96,8 +92,8 @@ struct ServerSpec {
     settings: Option<Value>,
 }
 
-/// One running server: the `(name, root)`-keyed instance (L-7) and the
-/// buffers attached to it.
+/// One running server: the `(name, root)`-keyed instance and the buffers
+/// attached to it.
 struct Instance {
     name: String,
     root: Utf8PathBuf,
@@ -108,10 +104,10 @@ struct Instance {
     stop_at: Option<Instant>,
 }
 
-/// Per-buffer sync ledger (L-4/§5). `opened` stays false until the
-/// instance reaches `Ready`: `didOpen` follows `initialized`, and its
-/// snapshot is taken at send time so that nothing typed while the server
-/// booted is lost.
+/// Per-buffer sync ledger. `opened` stays false until the instance
+/// reaches `Ready`: `didOpen` follows `initialized`, and its snapshot is
+/// taken at send time so that nothing typed while the server booted is
+/// lost.
 struct BufferSync {
     instance: u64,
     /// The attached file, resolved ([`resolve_path`]). Anything the server
@@ -143,7 +139,7 @@ enum RequestKind {
     ExecuteCommand,
     WorkspaceSymbol,
     Completion,
-    /// Follow-up minted by an accept's finish (CP-9), never by `__request`.
+    /// Follow-up minted by an accept's finish, never by `__request`.
     CompletionResolve,
 }
 
@@ -165,7 +161,7 @@ impl RequestKind {
         }
     }
 
-    /// Whether responses of this kind stage edits to apply (L-9). Mutating
+    /// Whether responses of this kind stage edits to apply. Mutating
     /// requests broaden the flush barrier to the whole instance and snapshot
     /// flushed versions, which the guard checks at the eventual apply.
     fn mutating(self) -> bool {
@@ -184,10 +180,10 @@ impl RequestKind {
 /// doorbell, never touching Lua or app-data.
 type RequestWaiter = Box<dyn FnOnce() + Send>;
 
-/// One staged request (L-3): minted by [`request_for`], resolved by the
+/// One staged request: minted by [`request_for`], resolved by the
 /// pump's `Event::Response` handling, consumed by [`take_response`] on
 /// the resumed segment. The payload stays here, and Lua holds only the
-/// token across the park (AL2-1).
+/// token across the park.
 struct PendingLspRequest {
     instance: u64,
     request_id: RequestId,
@@ -203,17 +199,17 @@ struct PendingLspRequest {
     /// flush landing mid-request make the versions equal again while the
     /// response is stale).
     /// `CompletionResolve` uses it too: the single-buffer guard anchor
-    /// pinned when the accept's finish sent the resolve (CP-9).
+    /// pinned when the accept's finish sent the resolve.
     flushed: HashMap<BufferId, u64>,
-    /// `Completion` only: what the server was sent (CP-9).
+    /// `Completion` only: what the server was sent.
     completion: Option<CompletionSnapshot>,
     waiter: Option<RequestWaiter>,
     response: Option<Result<Value, ResponseError>>,
 }
 
-/// What a completion response's positions refer to (CP-9's *S*
-/// coordinates): the text as it was flushed, and the byte offsets the
-/// request named in it.
+/// What a completion response's positions refer to, the *S* coordinates:
+/// the text as it was flushed, and the byte offsets the request named in
+/// it.
 ///
 /// Every position in the response — a `textEdit` range, an
 /// `additionalTextEdits` range — is a position in *this* text, not in
@@ -224,9 +220,10 @@ struct PendingLspRequest {
 /// request costs a pointer, not a copy of the file.
 struct CompletionSnapshot {
     /// The buffer version of the snapshot text, equal to the entry's
-    /// `last_flushed_version`, since the L-4 barrier flushes immediately
-    /// before the send. Accept's guard short-circuits on it: an unchanged
-    /// version means nothing was typed and no remapping is needed.
+    /// `last_flushed_version`, since the request barrier flushes
+    /// immediately before the send. Accept's guard short-circuits on it: an
+    /// unchanged version means nothing was typed and no remapping is
+    /// needed.
     version: u64,
     /// The request position's byte offset.
     head: usize,
@@ -236,7 +233,7 @@ struct CompletionSnapshot {
 }
 
 /// An item's eager `additionalTextEdits`, resolved at *response* time,
-/// which is the only moment their positions are unambiguous (CP-9).
+/// which is the only moment their positions are unambiguous.
 enum EagerExtras {
     Ready {
         /// `(start, end, text)` byte triples in the request snapshot's
@@ -258,10 +255,10 @@ enum EagerExtras {
     Rejected(String),
 }
 
-/// One completion response's raw items, stashed at take time (AL2-1: an
-/// item can carry documentation and edits Lua never needs) and consumed by
-/// the accept's finish, for eager `additionalTextEdits` or for the
-/// `completionItem/resolve` round trip (CP-9). Bounded by
+/// One completion response's raw items, stashed at take time (an item can
+/// carry documentation and edits Lua never needs) and consumed by the
+/// accept's finish, for eager `additionalTextEdits` or for the
+/// `completionItem/resolve` round trip. Bounded by
 /// [`MAX_COMPLETION_BATCHES`]; an evicted batch degrades accept to the
 /// main edit only.
 struct CompletionBatch {
@@ -282,7 +279,7 @@ struct CompletionBatch {
 const MAX_COMPLETION_BATCHES: usize = 8;
 
 /// The batch-level facts of one completion response, beside its items:
-/// the server's `isIncomplete` (CP-9, which arms the re-query consult) and
+/// the server's `isIncomplete` (which arms the re-query consult) and
 /// whether items were dropped off the end before conversion, which the
 /// policy layer forwards to the store so that the panel footer is accurate.
 #[derive(Clone, Copy)]
@@ -300,7 +297,7 @@ struct WireEdit {
     text: String,
 }
 
-/// One file's share of a staged workspace edit (L-9).
+/// One file's share of a staged workspace edit.
 struct StagedFileEdits {
     path: Utf8PathBuf,
     edits: Vec<WireEdit>,
@@ -327,8 +324,8 @@ struct StagedEdit {
 }
 
 /// A code-action response awaiting the user's numbered pick: the raw
-/// actions stay here (AL2-1: an action can carry a full workspace edit),
-/// and Lua gets only the titles.
+/// actions stay here (an action can carry a full workspace edit), and Lua
+/// gets only the titles.
 struct StagedActions {
     instance: u64,
     utf16: bool,
@@ -438,10 +435,10 @@ pub fn drain(lua: &Lua) -> Vec<BufferId> {
 }
 
 /// The post-segment sweep: derive `dirty` from a version mismatch and
-/// arm the flush deadline (invariant #3's mutation path stays
-/// untouched; a handful of u64 compares per segment is the entire
-/// keystroke cost). One timer job covers each sweep's newly dirty
-/// buffers, since they all get the same deadline.
+/// arm the flush deadline (the buffer's mutation path stays untouched; a
+/// handful of u64 compares per segment is the entire keystroke cost). One
+/// timer job covers each sweep's newly dirty buffers, since they all get
+/// the same deadline.
 pub fn note_edits(lua: &Lua) {
     let Some(mut state) = lua.app_data_mut::<LspState>() else {
         return;
@@ -487,10 +484,10 @@ fn ring_after(state: &LspState, delay: Duration) {
     });
 }
 
-/// The request barrier (L-4): flush this buffer now if its text has
-/// changed since the last flush. Send ordering through the writer queue
-/// makes the request see current text without locks. LS-4's request
-/// shims call this before every send; `didSave` and detach use it too.
+/// The request barrier: flush this buffer now if its text has changed
+/// since the last flush. Send ordering through the writer queue makes the
+/// request see current text without locks. The request shims call this
+/// before every send, and `didSave` uses it too.
 pub fn flush_before_request(lua: &Lua, id: BufferId) {
     let Some(mut state) = lua.app_data_mut::<LspState>() else {
         return;
@@ -512,9 +509,8 @@ fn pump_instances(lua: &Lua) {
     // Installing a publish mints marks (which needs a mutable editor) and
     // calls into Lua for style policy. The borrows this loop holds allow
     // neither, so inbound diagnostics are collected here and installed after.
-    // Responses only need the pending map, but the instances iterator
-    // borrow shadows it, so they are collected too and staged right after the
-    // loop.
+    // Responses only need the pending map; they are collected too and staged
+    // in one pass right after the loop.
     let mut publishes: Vec<(BufferId, Value, bool)> = Vec::new();
     let mut cleared: Vec<BufferId> = Vec::new();
     let mut responses: Vec<(RequestToken, Result<Value, ResponseError>)> = Vec::new();
@@ -552,7 +548,7 @@ fn pump_instances(lua: &Lua) {
                     );
                 }
                 Event::Exited => {
-                    // L-10 detach: attached buffers become server-less and
+                    // Detach: attached buffers become server-less and
                     // inert, and their diagnostics are cleared below. There
                     // is no auto-restart; `:lsp-restart` re-ensures.
                     log::warn!("lsp: {} ({}) exited", instance.name, instance.root);
@@ -591,10 +587,11 @@ fn pump_instances(lua: &Lua) {
             }
         }
     }
-    // Stage responses and wake their parked commands (§3's wake handler:
-    // stage result, resolve, doorbell). A token with no pending entry was
-    // evicted by the C-g sweep. Its resumption would be discarded anyway,
-    // so the late response is dropped here (CG1-5's bounded-orphan rule).
+    // Stage responses and wake their parked commands (stage the result,
+    // fire the waiter, which queues the resume and rings the doorbell). A
+    // token with no pending entry was evicted by the C-g sweep. Its
+    // resumption would be discarded anyway, so the late response is dropped
+    // here.
     for (token, result) in responses {
         match state.pending.get_mut(&token.0) {
             Some(pending) => {
@@ -623,13 +620,12 @@ fn pump_instances(lua: &Lua) {
 }
 
 /// Admit a `publishDiagnostics` only when its positions are valid against
-/// the buffer's *current* text (§6's stale-buffer drop): the target must be
-/// an open attachment, the publish's version (when carried) must be the
-/// last flushed one, and the buffer must not have been edited since that
-/// flush. A dropped publish leaves the previous set painted — its marks
-/// have remapped across the edits — and the next debounced flush provokes
-/// a fresh publish, so staleness is bounded by the debounce plus server
-/// think time.
+/// the buffer's *current* text: the target must be an open attachment, the
+/// publish's version (when carried) must be the last flushed one, and the
+/// buffer must not have been edited since that flush. A dropped publish
+/// leaves the previous set painted — its marks have remapped across the
+/// edits — and the next debounced flush provokes a fresh publish, so
+/// staleness is bounded by the debounce plus server think time.
 fn gate_publish(
     editor: &Editor,
     sync: &HashMap<BufferId, BufferSync>,
@@ -658,10 +654,9 @@ fn gate_publish(
     Some((id, params["diagnostics"].take(), utf16))
 }
 
-/// The typed `diagnostics-updated` event (§3's wake handler): fired after
-/// an installed publish so statuslines and extensions can react without
-/// polling. It is fine for the hook policy to be absent (headless
-/// embeddings).
+/// The typed `diagnostics-updated` event: fired after an installed publish
+/// so statuslines and extensions can react without polling. It is fine for
+/// the hook policy to be absent (headless embeddings).
 fn fire_diagnostics_hook(lua: &Lua, id: BufferId) {
     let run = lua
         .globals()
@@ -729,7 +724,7 @@ fn forget_buffer(lua: &Lua, state: &mut LspState, editor: &Editor, id: BufferId)
 }
 
 /// Flush one buffer if its text moved past the last flush. LSP version
-/// = buffer version at flush (L-4's 1:1 mapping over flushed states).
+/// = buffer version at flush (a 1:1 mapping over flushed states).
 fn flush_entry(editor: &Editor, instance: &mut Instance, id: BufferId, entry: &mut BufferSync) {
     if !entry.opened || instance.server.state() != Lifecycle::Ready {
         return;
@@ -793,7 +788,7 @@ fn detach_entry(state: &mut LspState, editor: &Editor, id: BufferId) {
     }
 }
 
-// ── Stopping servers (L-10) ──────────────────────────────────────────
+// ── Stopping servers ─────────────────────────────────────────────────
 
 /// Wind an instance down off this thread: `shutdown`, `exit`, and the kill
 /// if it is still there after [`SHUTDOWN_GRACE`]. The caller has already
@@ -875,15 +870,15 @@ pub(crate) enum EnsureOutcome {
     /// Nothing applies (no language, no path, or no registered server);
     /// any previous attachment was closed.
     Detached,
-    /// Environmental failure starting the server (§9: `nil, err`).
+    /// Environmental failure starting the server (DESIGN §9: `nil, err`).
     Failed { code: &'static str, message: String },
 }
 
 /// Resolve `(registered server, root)` for this buffer and attach it,
-/// starting or reusing the `(name, root)` instance (L-7). Idempotent:
-/// re-ensuring an unchanged attachment is a no-op; a changed language,
-/// path, or root closes the old attachment first. A buffer with no
-/// language/path/matching spec detaches.
+/// starting or reusing the `(name, root)` instance. Idempotent: re-ensuring
+/// an unchanged attachment is a no-op; a changed language, path, or root
+/// closes the old attachment first. A buffer with no language/path/matching
+/// spec detaches.
 ///
 /// When the server could not start before and now runs, the buffers that were
 /// waiting for it attach along with this one.
@@ -922,8 +917,8 @@ fn attach_buffer(lua: &Lua, id: BufferId) -> EnsureOutcome {
             return EnsureOutcome::Detached;
         };
         let path = editor.buffer(id).and_then(resolved_file_path);
-        // The buffer's own workspace (WS-1), not the default one: two
-        // projects open at once fall back to two roots.
+        // The buffer's own workspace, not the default one: two projects open
+        // at once fall back to two roots.
         let root = editor
             .workspace_of(id)
             .and_then(|ws| editor.workspace(ws))
@@ -959,8 +954,8 @@ fn attach_buffer(lua: &Lua, id: BufferId) -> EnsureOutcome {
             && let Some(mut editor) = lua.app_data_mut::<Editor>()
         {
             detach_entry(state, &editor, id);
-            // A server-less buffer shows no squiggles (L-10); the waker
-            // ring gets the cleared windows repainted on the next drain.
+            // A server-less buffer shows no squiggles; the waker ring gets the
+            // cleared windows repainted on the next drain.
             if diagnostics::clear(lua, &mut editor, id) {
                 (state.waker.lock().clone())();
             }
@@ -1116,8 +1111,8 @@ fn announce_save(lua: &Lua, id: BufferId) {
 }
 
 /// Stop this buffer's server and ensure every buffer that was attached to
-/// it again. This is the `:lsp-restart` verb (L-10's manual recovery; there
-/// is no automatic one). Also the retry for a server that could not start,
+/// it again. This is the `:lsp-restart` verb (the manual recovery; there is
+/// no automatic one). Also the retry for a server that could not start,
 /// from any of the buffers waiting for it. Returns the server's name, or the
 /// `(code, message)` of what went wrong.
 ///
@@ -1185,14 +1180,14 @@ pub(crate) fn restart_for(lua: &Lua, id: BufferId) -> Result<String, (&'static s
     }
 }
 
-// ── Requests (L-3, slice LS-4) ───────────────────────────────────────
+// ── Requests ─────────────────────────────────────────────────────────
 
-/// Stage and send one feature request for `id`'s attachment: run the L-4
+/// Stage and send one feature request for `id`'s attachment: run the
 /// flush barrier, gate on lifecycle and capabilities (fail fast, no wire
 /// round trip), encode the position per the negotiated encoding, and hand
 /// the request to the writer task. Returns the staging token the caller
-/// yields as `{__effect = "lsp", token}`, or `nil, err` (§9's
-/// environmental-failure convention) before anything parks.
+/// yields as `{__effect = "lsp", token}`, or `nil, err` (the DESIGN §9
+/// convention for environmental failures) before anything parks.
 fn request_for(
     lua: &Lua,
     id: BufferId,
@@ -1291,7 +1286,7 @@ fn request_for(
         }
         // No `context`: trigger classification is optional and the response
         // shape does not depend on it. The prefix the position implies was
-        // flushed by the L-4 barrier above.
+        // flushed by the request barrier above.
         RequestKind::Completion => json!({
             "textDocument": { "uri": uri },
             "position": { "line": line, "character": character },
@@ -1307,11 +1302,11 @@ fn request_for(
             params
         }
     };
-    // A completion request keeps the text it was computed against (CP-9):
+    // A completion request keeps the text it was computed against:
     // `offset` is the request head and the source passes its session
     // anchor's byte offset as `extra`, so every position the response
     // carries resolves in the same coordinates the server answered in. The
-    // L-4 barrier above just flushed, so the buffer version *is* the
+    // request barrier above just flushed, so the buffer version *is* the
     // entry's `last_flushed_version`, the version the server holds.
     let completion = match (kind, &extra) {
         (RequestKind::Completion, extra) => {
@@ -1425,9 +1420,9 @@ pub(crate) fn register_request_waiter(
 }
 
 /// Consume `token`'s staged response on the resumed segment: normalize
-/// the raw JSON into the feature's Lua shape in one bulk crossing (AL2-1:
-/// the megabytes stay in Rust and Lua gets rows). `nil` means the server
-/// had nothing there, and `nil, err` means an environmental failure.
+/// the raw JSON into the feature's Lua shape in one bulk crossing (the
+/// megabytes stay in Rust and Lua gets rows). `nil` means the server had
+/// nothing there, and `nil, err` means an environmental failure.
 fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
     let (pending, open_buffers) = {
         let Some(mut state) = lua.app_data_mut::<LspState>() else {
@@ -1523,7 +1518,8 @@ fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
         }
         RequestKind::Formatting => {
             // Bare `TextEdit[]` naming no document: the target is the
-            // requesting buffer (L-9's single-buffer degenerate case).
+            // requesting buffer (the single-buffer degenerate case of a
+            // workspace edit).
             let edits = match normalize_text_edits(&result) {
                 Ok(edits) => edits,
                 Err(message) => return lsp_failure(lua, "lsp_error", message),
@@ -1590,8 +1586,8 @@ fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
         RequestKind::ExecuteCommand => {
             // The response payload is command-defined and nothing consumes
             // it; only the completion of the round trip is used. Side effects
-            // the server pushes back as `workspace/applyEdit` are a named gap
-            // (§14): server-to-client requests are not handled.
+            // the server pushes back as `workspace/applyEdit` do not happen:
+            // server-to-client requests are declined.
             let table = lua.create_table()?;
             table.set("executed", true)?;
             table.into_lua_multi(lua)
@@ -1600,7 +1596,7 @@ fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
             // `CompletionItem[] | CompletionList | null`. An empty batch
             // still crosses to Lua when `isIncomplete` is set, because
             // installing it clears the source's stale batch and arms the
-            // re-query (CP-9).
+            // re-query.
             let incomplete = result["isIncomplete"].as_bool().unwrap_or(false);
             let mut items = into_items(result);
             if items.is_empty() && !incomplete {
@@ -1638,8 +1634,8 @@ fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
             )
         }
         RequestKind::CompletionResolve => {
-            // Only the resolved item's `additionalTextEdits` are used (CP-9:
-            // the auto-import); its main edit was applied at accept and is
+            // Only the resolved item's `additionalTextEdits` are used (the
+            // auto-import); its main edit was applied at accept and is
             // ignored here. The edits stage against the guard recorded when
             // the finish sent the resolve, so if the buffer has changed since,
             // the whole set is refused ("stale …") and none of it applied.
@@ -1662,7 +1658,7 @@ fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
 }
 
 /// Resolve one item's `textEdit` range into the `(extend_left,
-/// extend_right)` byte counts a candidate carries (CP-9), in the request
+/// extend_right)` byte counts a candidate carries, in the request
 /// snapshot's coordinates.
 ///
 /// `Ok(None)` means the item named no range and completes the session
@@ -1705,7 +1701,7 @@ fn edit_extensions(
 }
 
 /// Resolve one item's eager `additionalTextEdits` into the request
-/// snapshot's coordinates (CP-9), or refuse the set whole.
+/// snapshot's coordinates, or refuse the set whole.
 ///
 /// Response time is the only moment these positions are unambiguous, so
 /// this is where they become byte offsets. The whole set is refused, and
@@ -1772,13 +1768,13 @@ fn eager_extras(
 }
 
 /// Build the Lua row batch for a completion response and stash the raw
-/// items (CP-9). Each row carries what the candidate store holds (CP-4)
-/// plus `data_batch`/`data_item` back-references into the stash for the
-/// accept's finish. `replace_before` / `replace_after` are the byte
-/// distances the server's `textEdit` reaches either side of the session's
-/// own span. Both are resolved in the request snapshot, which is the only
-/// text those positions ever referred to. The [`BatchFlags`] are set on the
-/// batch table beside the rows.
+/// items. Each row carries what the candidate store holds plus
+/// `data_batch`/`data_item` back-references into the stash for the accept's
+/// finish. `replace_before` / `replace_after` are the byte distances the
+/// server's `textEdit` reaches either side of the session's own span. Both
+/// are resolved in the request snapshot, which is the only text those
+/// positions ever referred to. The [`BatchFlags`] are set on the batch
+/// table beside the rows.
 fn completion_rows(
     lua: &Lua,
     instance: u64,
@@ -1937,7 +1933,7 @@ fn completion_kind_name(kind: u64) -> Option<&'static str> {
     })
 }
 
-/// CP-8's tolerant snippet stripper, run only on `insertTextFormat: 2`
+/// A tolerant snippet stripper, run only on `insertTextFormat: 2`
 /// payloads. The declared `snippetSupport: false` makes conforming servers
 /// send plain text, so this is defense in depth, not a feature.
 /// Tab stops (`$n`/`${n}`) collapse to nothing, `${n:placeholder}` to its
@@ -2057,13 +2053,14 @@ fn brace_end(inner: &str) -> Option<usize> {
     None
 }
 
-/// The LSP part of the C-g sweep (L-10, CG1-4/5): evict every pending
-/// request and send a best-effort `$/cancelRequest` for ids still in flight.
-/// Waiters are dropped unfired, since the sweep runs after `cancel_all` has
-/// already dropped the parked commands. A response landing after the sweep
-/// finds no token in the pump and is dropped there. The LS-5 staging is swept
-/// too: the detached buffers that staged edits' gathers created are closed
-/// (nobody is left to apply or discard them), and action stashes are dropped.
+/// The LSP part of the C-g sweep: evict every pending request and send a
+/// best-effort `$/cancelRequest` for ids still in flight. Waiters are
+/// dropped unfired, since the sweep runs after `cancel_all` has already
+/// dropped the parked commands. A response landing after the sweep finds no
+/// token in the pump and is dropped there. The edit and action staging is
+/// swept too: the detached buffers that staged edits' gathers created are
+/// closed (nobody is left to apply or discard them), and action stashes are
+/// dropped.
 pub fn clear_requests(lua: &Lua) {
     let loaded: Vec<BufferId> = {
         let Some(mut state) = lua.app_data_mut::<LspState>() else {
@@ -2118,7 +2115,7 @@ fn fail_pending_for(state: &mut LspState, iid: u64, message: &str) {
     }
 }
 
-// ── Workspace edits (L-9: gather async, apply sync, all-or-nothing) ──
+// ── Workspace edits (gather async, apply sync, all-or-nothing) ───────
 
 /// Classify one target file of a workspace edit and pin its guard.
 ///
@@ -2170,7 +2167,7 @@ fn disk_identity_of(path: &Utf8Path) -> Option<FileIdentity> {
         .map(|metadata| FileIdentity::from_metadata(&metadata))
 }
 
-/// Stage a normalized workspace edit (the response side of L-9 stage 1):
+/// Stage a normalized workspace edit, the first of stage, gather and apply:
 /// classify every target, pin the guards, and hand Lua the summary —
 /// `{ edit = token, files = { { path, open, edits } … } }`. The edits
 /// themselves stay here. Any guard failure refuses the whole edit now,
@@ -2313,7 +2310,7 @@ fn convert_file_edits(
     Ok(converted)
 }
 
-/// Consume a staged edit and apply it (L-9 stage 3): re-check every
+/// Consume a staged edit and apply it, the last step: re-check every
 /// pinned version, convert and validate every file's edits, and only
 /// then mutate, with one `transact_buffer` undo node per buffer. Any failure
 /// aborts the whole apply with nothing written and the gather buffers
@@ -2548,7 +2545,7 @@ fn send_follow_up(
 }
 
 /// Apply a just-accepted candidate's eager `additionalTextEdits`, inside
-/// the accept's undo hold and *before* its main edit (CP-9).
+/// the accept's undo hold and *before* its main edit.
 ///
 /// The edits are in the request snapshot's coordinates (*S*); the buffer
 /// is at accept time (*A*). The two differ only by what the user typed
@@ -2686,9 +2683,9 @@ fn completion_extras(
     // holding view, and a view-less transaction leaves it unattributed.
     // That would put the main edit in a second node.
     let applied = editor.transact(view_id, |_view, buf| {
-        // Descending, one `apply` per edit, as the L-9 apply does and for
-        // the same reason: a batch that ties a replace and an unrelated
-        // insert is resolved conservatively.
+        // Descending, one `apply` per edit, as the workspace-edit apply does
+        // and for the same reason: a batch that ties a replace and an
+        // unrelated insert is resolved conservatively.
         for (start, end, text) in remapped.iter().rev() {
             let mut ops = Vec::with_capacity(2);
             if end > start {
@@ -2725,20 +2722,20 @@ fn completion_extras(
     }
 }
 
-/// The accept's finish (CP-9): what remains to be done for a just-accepted
+/// The accept's finish: what remains to be done for a just-accepted
 /// candidate beyond its main edit. `nil` when nothing (eager extras already
 /// applied, batch evicted, resolve unsupported, server gone). The accept has
 /// already succeeded, so a failure here only degrades it.
 ///
 /// This handles only the resolve case: a `data`-carrying item with no eager
 /// `additionalTextEdits` sends `completionItem/resolve` and returns
-/// `{ resolve = token }` for the accept tail to park on, with the
-/// single-buffer guard pinned at the flush this send forced, which is the
-/// L-9 degenerate case. Because the send happens after the main insert, a
-/// resolved item's edits are in *post-insert* coordinates and are
-/// converted against the post-insert text, which is what the pinned guard
-/// asserts is still there. Eager extras take the opposite path — request
-/// coordinates, applied before the main edit by
+/// `{ resolve = token }` for the accept tail to park on, with the guard
+/// pinned at the flush this send forced, which is the single-buffer
+/// degenerate case of a workspace edit. Because the send happens after the
+/// main insert, a resolved item's edits are in *post-insert* coordinates and
+/// are converted against the post-insert text, which is what the pinned
+/// guard asserts is still there. Eager extras take the opposite path —
+/// request coordinates, applied before the main edit by
 /// [`completion_extras`] — because the server computed them before the
 /// insert existed.
 fn completion_finish(
@@ -3013,7 +3010,7 @@ fn normalize_locations(result: &Value) -> Vec<(String, u64, u64)> {
 }
 
 /// Location rows as the `{locations, utf16}` table the list commands
-/// consume (§7's results-buffer grammar).
+/// consume (the results-buffer grammar).
 fn locations_table(lua: &Lua, rows: &[LocationRow], utf16: bool) -> mlua::Result<mlua::Table> {
     let list = lua.create_table()?;
     for (i, row) in rows.iter().enumerate() {
@@ -3095,7 +3092,7 @@ fn symbol_kind_name(kind: Option<u64>) -> Option<&'static str> {
     })
 }
 
-/// The active signature, normalized for the panel (DP-14): its label, each
+/// The active signature, normalized for the panel: its label, each
 /// parameter as a `[start, stop)` byte range into that label, which one is
 /// active, and its documentation flattened to text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3199,10 +3196,10 @@ fn normalize_signature(result: &Value, utf16: bool) -> Option<SignatureHelp> {
 /// gated on version equality, request-time conversions run against
 /// just-flushed text, and response-time conversions run against the
 /// retained request snapshot, so `text` always *is* the text the position
-/// refers to (L-5's confinement). Everything clamps: a line past the end
-/// goes to EOF, a column past the content to the content end, and a column
-/// mid-codepoint to the boundary before it. A caller that must not act on a
-/// clamped answer checks the wire line itself (`completion_rows`).
+/// refers to. Everything clamps: a line past the end goes to EOF, a column
+/// past the content to the content end, and a column mid-codepoint to the
+/// boundary before it. A caller that must not act on a clamped answer checks
+/// the wire line itself (`completion_rows`).
 ///
 /// Every step is an index lookup, never a walk of the line: a server can
 /// name thousands of positions on one line of a minified file.
@@ -3287,8 +3284,8 @@ fn into_items(result: Value) -> Vec<Value> {
 }
 
 /// Walk `root_markers` up from the file's directory; first hit wins.
-/// No marker anywhere falls back to the workspace root (SR-6's cwd
-/// rule), then to the file's own directory.
+/// No marker anywhere falls back to the workspace root, then to the
+/// file's own directory.
 fn resolve_root(
     start: &Utf8Path,
     markers: &[String],
@@ -3308,9 +3305,9 @@ fn resolve_root(
         .unwrap_or_else(|| start.to_owned())
 }
 
-/// The negotiated capability set (§4): utf-8 offered first (L-5), sync
-/// kind Full, `willSaveWaitUntil` declined on principle (L-12), and the
-/// Phase 9 feature set declared so LS-4/LS-5 need no renegotiation.
+/// The negotiated capability set: utf-8 offered first, sync kind Full,
+/// `willSaveWaitUntil` declined because a save must not wait for a server
+/// round trip, and every feature iota requests declared up front.
 fn initialize_params(root: &Utf8Path, settings: Option<&Value>) -> Value {
     let root_uri = file_uri(root);
     let mut params = json!({
@@ -3337,17 +3334,15 @@ fn initialize_params(root: &Utf8Path, settings: Option<&Value>) -> Value {
                 "formatting": {},
                 // `snippetSupport` is declared false so that conforming
                 // servers send plain-text inserts, and having no snippet
-                // engine then loses nothing (CP-8). `insertReplaceSupport`
-                // stays undeclared for the same reason: plain `TextEdit`
-                // only. `resolveSupport` is required, as
-                // codeActionLiteralSupport is: rust-analyzer withholds
-                // import-adding completions entirely unless the client
-                // defers some expensive property, and `additionalTextEdits`
-                // alone does not qualify (measured against 2026-06 r-a; it
-                // wants documentation or detail lazy too). `documentation`
-                // is the one to defer: it is unused until the CP-12 docs
-                // panel exists, while `detail` stays eager for the panel
-                // column.
+                // engine then loses nothing. `insertReplaceSupport` stays
+                // undeclared for the same reason: plain `TextEdit` only.
+                // `resolveSupport` is required, as codeActionLiteralSupport
+                // is: rust-analyzer withholds import-adding completions
+                // entirely unless the client defers some expensive property,
+                // and `additionalTextEdits` alone does not qualify (it wants
+                // documentation or detail lazy too). `documentation` is the
+                // one to defer, since nothing shows it, while `detail` stays
+                // eager for the panel column.
                 "completion": {
                     "completionItem": {
                         "snippetSupport": false,
@@ -3371,9 +3366,9 @@ fn initialize_params(root: &Utf8Path, settings: Option<&Value>) -> Value {
             "workspace": {
                 "symbol": {},
                 "workspaceFolders": true,
-                // Text-document edits in either encoding apply (L-9);
-                // resource operations stay undeclared, and an edit that
-                // carries one is refused whole rather than half applied.
+                // Text-document edits in either encoding apply; resource
+                // operations stay undeclared, and an edit that carries one is
+                // refused whole rather than half applied.
                 "workspaceEdit": { "documentChanges": true, "failureHandling": "abort" },
             },
         },
@@ -3593,8 +3588,8 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, token: u64| take_response(lua, token))?,
     )?;
 
-    // The gather step (L-9 stage 2): register a detached buffer against
-    // its staged edit so the staging owns it across the io parks.
+    // The gather step: register a detached buffer against its staged
+    // edit so the staging owns it across the io parks.
     lsp.set(
         "__adopt",
         lua.create_function(
@@ -3651,10 +3646,10 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // The completion source's capability probe (CP-9/CS-3): `nil` until
-    // the buffer's instance is Ready and advertises `completionProvider`,
-    // else `{ trigger_chars, resolve }`. Cheap enough for the CP-5 auto
-    // consult to call per empty-prefix keystroke.
+    // The completion source's capability probe: `nil` until the buffer's
+    // instance is Ready and advertises `completionProvider`, else
+    // `{ trigger_chars, resolve }`. Cheap enough for the auto consult to call
+    // per empty-prefix keystroke.
     lsp.set(
         "__completion_caps",
         lua.create_function(|lua, buffer: mlua::AnyUserData| {
@@ -3689,8 +3684,8 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // The accept's finish (CP-9): eager extras staged now, or a resolve
-    // token for the accept tail to park on. See [`completion_finish`].
+    // The accept's finish: eager extras staged now, or a resolve token
+    // for the accept tail to park on. See [`completion_finish`].
     lsp.set(
         "__completion_finish",
         lua.create_function(
@@ -3701,7 +3696,7 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
         )?,
     )?;
 
-    // The eager half of the accept's finish (CP-9): apply the item's
+    // The eager half of the accept's finish: apply the item's
     // `additionalTextEdits` now, remapped from the request snapshot onto
     // the session's live `anchor`/`head`. Called inside the accept's undo
     // hold and before its main edit, so the whole accept is one node.
@@ -3735,11 +3730,10 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // Best-effort cancellation of one in-flight request (§9's isIncomplete
-    // storm: a re-query supersedes its predecessor). The entry is evicted
-    // and `$/cancelRequest` sent; a parked waiter still fires so the
-    // superseded trampoline resumes into the `cancelled` failure instead
-    // of hanging.
+    // Best-effort cancellation of one in-flight request (a re-query after
+    // `isIncomplete` supersedes its predecessor). The entry is evicted and
+    // `$/cancelRequest` sent; a parked waiter still fires so the superseded
+    // trampoline resumes into the `cancelled` failure instead of hanging.
     lsp.set(
         "__cancel",
         lua.create_function(|lua, token: u64| {
@@ -3769,8 +3763,9 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // Converts a wire position to a byte offset, clamped and with no
-    // staleness guard. Jump targets are version-tolerant by design (§7):
-    // land nearby rather than raise, which is the SR-6 jump's drift rule.
+    // staleness guard. Jump targets are version-tolerant by design:
+    // land nearby rather than raise, as a project-search result jump does
+    // when the text has drifted.
     lsp.set(
         "__position_offset",
         lua.create_function(
@@ -3965,7 +3960,7 @@ mod tests {
         answer_initialize_with(peer, serde_json::json!({})).await
     }
 
-    /// Every capability the LS-4 request shims probe for.
+    /// Every capability the request shims probe for.
     fn full_caps() -> Value {
         json!({
             "hoverProvider": true,
@@ -4095,7 +4090,7 @@ mod tests {
         };
         assert_eq!(method, "textDocument/didChange");
         // Both keystrokes coalesced into one flush carrying the final
-        // text, versioned at the buffer's version at flush time (L-4).
+        // text, versioned at the buffer's version at flush time.
         assert_eq!(params["contentChanges"][0]["text"], "bafn main() {}\n");
         assert_eq!(
             params["textDocument"]["version"],
@@ -4131,8 +4126,8 @@ mod tests {
         runtime
             .exec("iota.hook.run('buffer-save', { buffer = b1 })")
             .unwrap();
-        // The pending change precedes the save announcement (L-4's
-        // flush-on-didSave ordering).
+        // The pending change precedes the save announcement
+        // (flush-on-didSave ordering).
         let Message::Notification { method, .. } = recv_msg(&mut peer).await else {
             panic!("expected didChange");
         };
@@ -4225,7 +4220,7 @@ mod tests {
             .unwrap();
         open_rust_buffer(&runtime, &root.join("src").join("main.rs"), "b1");
         let spawn = spawns.try_recv().unwrap();
-        assert_eq!(spawn.root, root, "SR-6's cwd rule is the fallback");
+        assert_eq!(spawn.root, root, "the workspace root is the fallback");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4251,8 +4246,8 @@ mod tests {
         note_edits(runtime.lua());
         drain(runtime.lua());
 
-        // L-10: recovery is manual. Restart re-runs ensure for the
-        // instance's buffers against a fresh spawn.
+        // Recovery is manual. Restart re-runs ensure for the instance's
+        // buffers against a fresh spawn.
         let spawns = restart_spawns(&runtime);
         let name = restart_for(runtime.lua(), id).ok();
         assert_eq!(name.as_deref(), Some("rust-analyzer"));
@@ -4563,7 +4558,7 @@ mod tests {
         register_rust_analyzer(&runtime);
         let id = open_rust_buffer(&runtime, &root.join("src").join("main.rs"), "b1");
         // The hook path only put the error in the message area; the direct
-        // call classifies it (§9: environmental → nil, err).
+        // call classifies it (DESIGN §9: environmental → nil, err).
         match ensure_buffer(runtime.lua(), id) {
             EnsureOutcome::Failed { code, message } => {
                 assert_eq!(code, "spawn_failed");
@@ -4616,7 +4611,7 @@ mod tests {
         assert!(spawns.try_recv().is_err());
     }
 
-    // ── LS-3: diagnostics ────────────────────────────────────────────
+    // ── Diagnostics ──────────────────────────────────────────────────
 
     fn publish_msg(uri: &str, version: i32, diagnostics: Value) -> Message {
         Message::Notification {
@@ -4743,7 +4738,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        // L-10: a server-less buffer shows no squiggles, and the clear is
+        // A server-less buffer shows no squiggles, and the clear is
         // reported so its windows repaint clean.
         assert_eq!(repainted, vec![id]);
         runtime
@@ -4753,7 +4748,7 @@ mod tests {
         assert_eq!(editor.buffer(id).unwrap().mark_count(), 0, "marks freed");
     }
 
-    // ── LS-4: requests ───────────────────────────────────────────────
+    // ── Requests ─────────────────────────────────────────────────────
 
     /// Open a view over `id` and expose it to Lua as global `name`.
     fn open_view(runtime: &LuaRuntime, id: BufferId, name: &str) -> ViewId {
@@ -4811,12 +4806,12 @@ mod tests {
             "#,
         );
         // Parked at the yield, and the park surfaced for the server's
-        // owner-attribution bookkeeping (AL1-5).
+        // owner-attribution bookkeeping.
         assert_eq!(dispatcher.parked_count(), 1);
         assert_eq!(dispatcher.take_newly_demoted().len(), 1);
 
         // Wire order: the dirty buffer's flush entered the queue before the
-        // request did (the L-4 barrier).
+        // request did (the request barrier).
         let Message::Notification { method, .. } = recv_msg(&mut peer).await else {
             panic!("expected didChange");
         };
@@ -4879,8 +4874,8 @@ mod tests {
         .unwrap();
     }
 
-    /// DP-14: hover shows on the panel at the caret, the overflow folded
-    /// into a footer that names the command that shows the rest.
+    /// Hover shows on the panel at the caret, the overflow folded into a
+    /// footer that names the command that shows the rest.
     #[tokio::test(flavor = "multi_thread")]
     async fn hover_opens_a_panel_at_the_caret_with_an_overflow_footer() {
         let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
@@ -4937,8 +4932,8 @@ mod tests {
         assert_eq!(panel_texts(&data), ["**bold** doc", "second"]);
     }
 
-    /// DP-13 for a parked producer: the caret moved while the request was
-    /// in flight, so the hover that lands is never painted.
+    /// The panel sweep covers a parked producer: the caret moved while the
+    /// request was in flight, so the hover that lands is never painted.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_hover_landing_after_the_caret_left_the_line_is_swept_unpainted() {
         let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
@@ -4966,8 +4961,8 @@ mod tests {
         assert!(crate::panel::winner(runtime.lua(), view).is_none());
     }
 
-    /// DP-14: the active parameter is styled apart on the signature row,
-    /// the documentation's first line follows.
+    /// The active parameter is styled apart on the signature row, and the
+    /// documentation's first line follows.
     #[tokio::test(flavor = "multi_thread")]
     async fn signature_help_highlights_the_active_parameter_on_the_panel() {
         let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
@@ -5057,7 +5052,7 @@ mod tests {
         .unwrap();
         resolve_parked(&runtime, &mut dispatcher).await;
 
-        // A server that accepted the utf-8 offer gets byte offsets (L-5).
+        // A server that accepted the utf-8 offer gets byte offsets.
         let (runtime, mut dispatcher, _dir, _root, id, mut peer) = ready_project_with(
             Duration::from_secs(60),
             json!({"hoverProvider": true, "positionEncoding": "utf-8"}),
@@ -5146,7 +5141,7 @@ mod tests {
             panic!("expected the hover request");
         };
         // EOF: the instance synthesizes SERVER_DIED for the in-flight id
-        // (§11's crash-mid-request), which classifies as lsp_down.
+        // (a crash mid-request), which classifies as lsp_down.
         peer.close();
         resolve_parked(&runtime, &mut dispatcher).await;
         runtime
@@ -5170,7 +5165,7 @@ mod tests {
         let Message::Request { id: rid, .. } = recv_msg(&mut peer).await else {
             panic!("expected the hover request");
         };
-        // The CG1-4 order: parked commands drop first, then the LSP part
+        // The sweep's order: parked commands drop first, then the LSP part
         // evicts its staging and tells the server (best-effort).
         dispatcher.cancel_all();
         clear_requests(runtime.lua());
@@ -5348,9 +5343,9 @@ mod tests {
         runtime.exec(r#"assert(got:find("E_STALE"), got)"#).unwrap();
     }
 
-    /// DP-14: signature help carries its parameters as byte offsets into
-    /// the label, the active one resolved, and its documentation flattened.
-    /// That is enough for the panel to style the active parameter apart.
+    /// Signature help carries its parameters as byte offsets into the label,
+    /// the active one resolved, and its documentation flattened. That is enough
+    /// for the panel to style the active parameter apart.
     #[test]
     fn signature_help_normalizes_parameters_to_label_offsets() {
         // String parameter labels are substrings of the signature label.
@@ -5492,7 +5487,7 @@ mod tests {
         assert!(normalize_locations(&json!(null)).is_empty());
     }
 
-    // ── LS-5: mutating requests (L-9) ────────────────────────────────
+    // ── Mutating requests ────────────────────────────────────────────
 
     /// Like [`dispatch_probe`] but string-concatenated, so probe bodies
     /// may contain Lua table constructors (braces break `format!`).
@@ -5583,8 +5578,8 @@ mod tests {
         panic!("the command never asked");
     }
 
-    /// Pump until the L-9 gather has parked on its io read: a staged edit
-    /// exists and the command is still parked.
+    /// Pump until the workspace-edit gather has parked on its io read: a staged
+    /// edit exists and the command is still parked.
     async fn pump_until_gathering(runtime: &LuaRuntime, dispatcher: &mut Dispatcher) {
         for _ in 0..400 {
             drain(runtime.lua());
@@ -5888,7 +5883,7 @@ mod tests {
         })
         .await
         .unwrap();
-        // Two files, one unopened: the preview gate asks (WS-23).
+        // Two files, one unopened: the preview gate asks.
         let question = answer_prompt(&runtime, &mut dispatcher, "y").await;
         assert_eq!(question, "Apply 2 edits in 2 files? (y/n) ");
         resolve_parked(&runtime, &mut dispatcher).await;
@@ -5900,7 +5895,7 @@ mod tests {
         );
         assert_eq!(buffer_count(&runtime), baseline, "detached buffer closed");
         assert_eq!(staged_counts(&runtime), (0, 0));
-        // The §8 echo reports the scope of the change.
+        // The rename echo reports the scope of the change.
         assert!(
             ui_texts(&runtime)
                 .iter()
@@ -6017,8 +6012,8 @@ mod tests {
         assert_eq!(staged_counts(&runtime), (0, 0));
     }
 
-    /// The same refusal through the real command: the §8 echo may not stop
-    /// at "renamed in 2 buffers" when one of them is only in a buffer.
+    /// The same refusal through the real command: the echo may not stop at
+    /// "renamed in 2 buffers" when one of them is only in a buffer.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_rename_echo_names_the_file_it_could_not_save() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
@@ -6068,8 +6063,9 @@ mod tests {
             &mut peer,
             &[
                 (&root.join("src").join("main.rs"), 0, 3, 7),
-                // The file does not exist, so the gather loads it empty (the
-                // G5-2 new-file rule) and the edit inserts into nothing.
+                // The file does not exist, so the gather loads it empty (as
+                // opening a missing path does) and the edit inserts into
+                // nothing.
                 (&unwritable, 0, 0, 0),
             ],
         )
@@ -6326,9 +6322,9 @@ mod tests {
         assert_eq!(staged_counts(&runtime), (0, 0));
     }
 
-    /// Drive `lsp-code-action` to its pick (DP-14): dispatch with a real
-    /// ctx, answer the codeAction request with `actions`, pump until the
-    /// pick panel is up on `view`. Returns the panel's row texts.
+    /// Drive `lsp-code-action` to its pick: dispatch with a real ctx, answer
+    /// the codeAction request with `actions`, pump until the pick panel is up
+    /// on `view`. Returns the panel's row texts.
     async fn code_action_to_pick(
         runtime: &LuaRuntime,
         dispatcher: &mut Dispatcher,
@@ -6343,7 +6339,8 @@ mod tests {
             r#"iota.command.run({ view = v1, buffer = v1:buffer(), client = 1 },
                                 "lsp-code-action")"#,
         );
-        // A dirty buffer flushes first (the L-4 barrier): skip the didChange.
+        // A dirty buffer flushes first (the request barrier): skip the
+        // didChange.
         let (rid, method, params) = loop {
             match recv_msg(peer).await {
                 Message::Request { id, method, params } => break (id, method, params),
@@ -6884,7 +6881,7 @@ mod tests {
         assert_eq!(staged_counts(&runtime), (0, 0));
     }
 
-    // ── PS-6: the workspace-edit preview (docs/workspaces_sessions.org WS-23) ──
+    // ── The workspace-edit preview (docs/workspaces_sessions.org) ────
 
     /// Run the real `lsp-rename` from client 1's window over `v1` and answer
     /// it with one edit per file: `main.rs` (open) and each of `more`, whose
@@ -7624,8 +7621,8 @@ mod tests {
         .unwrap();
         pump_until_gathering(&runtime, &mut dispatcher).await;
         assert!(buffer_count(&runtime) > baseline, "gather buffer exists");
-        // The CG1-4 order: commands drop, io staging clears, the LSP part
-        // evicts — including the L-9 staging and its adopted buffers.
+        // The sweep's order: commands drop, io staging clears, the LSP part
+        // evicts, including the staged edit and its adopted buffers.
         dispatcher.cancel_all();
         crate::io_effects::clear(runtime.lua());
         clear_requests(runtime.lua());
@@ -7686,9 +7683,9 @@ mod tests {
         }
     }
 
-    /// LS-5's accepted bounded leak, pinned one stage later: C-g while the
-    /// save tail is parked drops the command mid-loop. Nothing crashes,
-    /// nothing closes twice, and the edit stays in the buffer that holds it.
+    /// An accepted, bounded leak: C-g while the save tail is parked drops the
+    /// command mid-loop. Nothing crashes, nothing closes twice, and the edit
+    /// stays in the buffer that holds it.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_sweep_in_the_save_tail_leaves_the_edit_in_its_buffer() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
@@ -7731,12 +7728,12 @@ mod tests {
             .unwrap();
     }
 
-    /// The LS-6 churn form of the sweep tests above: every kind of
-    /// residue the request layer can hold mid-flight — a parked request,
-    /// a staged edit with an adopted gather buffer, an unclaimed action
-    /// stash — created and swept repeatedly, with the canceled round's
-    /// response racing in late each cycle. Nothing may accumulate: no
-    /// pending entries, no staging, no leaked buffers, no resumed commands.
+    /// The churn form of the sweep tests above: every kind of residue the
+    /// request layer can hold mid-flight — a parked request, a staged edit with
+    /// an adopted gather buffer, an unclaimed action stash — created and swept
+    /// repeatedly, with the canceled round's response racing in late each
+    /// cycle. Nothing may accumulate: no pending entries, no staging, no leaked
+    /// buffers, no resumed commands.
     #[tokio::test(flavor = "multi_thread")]
     async fn repeated_sweeps_under_churn_leave_no_residue() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
@@ -8026,15 +8023,14 @@ mod tests {
         );
     }
 
-    // ── LS-6: the measure_lsp harness (L-11) ─────────────────────────
+    // ── The measure_lsp harness ──────────────────────────────────────
 
-    /// The L-11 risk-checkpoint gates, pinned as numbers (in the style of
-    /// `measure_highlight_phases`/`measure_search`). Main-thread cost only:
-    /// the scripted peer answers instantly, so nothing here includes server
-    /// think time, which the checkpoint requires to be separated out. Gate
-    /// (a)'s realistic composed form (full keystroke round trip, syntax +
-    /// rust-analyzer attached) is the live-smoke `:bench`; this pins the LSP
-    /// increment in isolation. Run:
+    /// The main-thread cost of the LSP paths, as numbers (in the style of
+    /// `measure_highlight_phases`/`measure_search`). The scripted peer answers
+    /// instantly, so nothing here includes server think time. Gate (a)'s
+    /// realistic composed form (full keystroke round trip, syntax +
+    /// rust-analyzer attached) is the debug client's `:bench`; this pins the
+    /// LSP increment in isolation. Run:
     /// `cargo test -p iota-lua --release measure_lsp -- --ignored --nocapture`
     #[allow(clippy::print_stdout)]
     #[tokio::test(flavor = "multi_thread")]
@@ -8244,7 +8240,7 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         );
     }
 
-    // ── CS-3: the completion source (docs/completion.org CP-9) ───────
+    // ── The completion source (docs/completion.org) ──────────────────
 
     #[test]
     fn snippet_stripper_handles_the_cp8_grammar() {
@@ -8320,11 +8316,11 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
             .unwrap();
     }
 
-    /// Trigger completion on `v1` and run the CS-3 sequence up to the
-    /// wire: the trigger returns synchronously (sync sources opened the
-    /// panel this segment), the spawn drain parks the gather trampoline
-    /// on the already-sent request, and the peer sees the L-4 flush then
-    /// the completion request. Returns the request id to answer.
+    /// Trigger completion on `v1` and run the trigger sequence up to the wire:
+    /// the trigger returns synchronously (sync sources opened the panel this
+    /// segment), the spawn drain parks the gather trampoline on the
+    /// already-sent request, and the peer sees the barrier's flush then the
+    /// completion request. Returns the request id to answer.
     async fn completion_request(
         runtime: &LuaRuntime,
         dispatcher: &mut Dispatcher,
@@ -8372,7 +8368,7 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         .unwrap();
         resolve_parked(&runtime, &mut dispatcher).await;
 
-        // The mark-anchored design (CP-3) filters the batch against the
+        // The mark-anchored design filters the batch against the
         // *current* prefix, not the one it was asked at.
         let labels = panel_labels(&runtime, "v1");
         assert!(labels.iter().any(|l| l.contains("seat")), "{labels:?}");
@@ -8401,8 +8397,8 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
                 .any(|l| l.contains("seed_one"))
         );
 
-        // Local re-filtering is not enough once the prefix has moved (CP-9):
-        // the sweep consults the source again, with no debounce (§9).
+        // Local re-filtering is not enough once the prefix has moved:
+        // the sweep consults the source again, with no debounce.
         runtime.exec("v1:insert('e')").unwrap();
         crate::completion::sweep(runtime.lua(), None);
         dispatcher.drain_spawns(runtime.lua());
@@ -8444,9 +8440,9 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
     }
 
     /// Narrow the session to the lsp source plus a synchronous priority-0
-    /// source that serves `count` words built from `stem`. This is the CS-7
-    /// admission repro: a cheap local source fills the store before the
-    /// ranked source gathered alongside it returns.
+    /// source that serves `count` words built from `stem`. This reproduces the
+    /// admission case: a cheap local source fills the store before the ranked
+    /// source gathered alongside it returns.
     fn flood_and_lsp_sources(runtime: &LuaRuntime, stem: &str, count: usize) {
         lsp_only_sources(runtime);
         runtime
@@ -8833,7 +8829,7 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         .await
         .unwrap();
         resolve_parked(&runtime, &mut dispatcher).await;
-        // An edit past the caret: the session survives it (CP-3 only
+        // An edit past the caret: the session survives it (the sweep only
         // watches the anchor..head span) but the extras' coordinates no
         // longer describe this buffer, and no delta explains the growth.
         capture_messages(&runtime);
@@ -9079,7 +9075,7 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         resolve_parked(&runtime, &mut dispatcher).await;
 
         // The accept applies its main edit synchronously, then the tail
-        // parks on completionItem/resolve (CP-9).
+        // parks on completionItem/resolve.
         dispatch_probe(
             &runtime,
             &mut dispatcher,
@@ -9214,8 +9210,8 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         };
         assert_eq!(method, "completionItem/resolve");
 
-        // The buffer moves during the round trip: the L-9 single-buffer
-        // guard drops the extras whole, so none is applied in part (CP-9).
+        // The buffer moves during the round trip: the single-buffer guard
+        // drops the extras whole, so none is applied in part.
         edit_buffer(&runtime, id, "X");
         peer.send(Message::Response {
             id: rid,
@@ -9242,8 +9238,8 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         seed_prefix(&runtime, id);
         let rid1 = completion_request(&runtime, &mut dispatcher, &mut peer).await;
 
-        // A re-trigger replaces the session (CP-3) while the first gather
-        // is still parked: its eventual batch presents a dead generation.
+        // A re-trigger replaces the session while the first gather is still
+        // parked: its eventual batch presents a dead generation.
         dispatch_probe(&runtime, &mut dispatcher, "iota.completion.trigger(v1)");
         dispatcher.drain_spawns(runtime.lua());
         assert_eq!(dispatcher.parked_count(), 2);
@@ -9295,7 +9291,7 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         seed_prefix(&runtime, id);
         let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
 
-        // The C-g sweep (CG1-4 order): parked commands die, then the
+        // The C-g sweep, in its order: parked commands die, then the
         // registries evict, and the in-flight id gets a best-effort cancel.
         dispatcher.cancel_all();
         Dispatcher::clear_spawns(runtime.lua());
@@ -9368,8 +9364,8 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
             ready_project(Duration::from_secs(60)).await;
         lsp_only_sources(&runtime);
         // "foobar" with the caret after "fo": the server's replace-mode
-        // range covers the whole word, tail included (CP-9). Reading only
-        // its start would leave "obar" stranded after the insert.
+        // range covers the whole word, tail included. Reading only its
+        // start would leave "obar" stranded after the insert.
         seed_line(&runtime, id, "foobar\n", 2);
         let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
         peer.send(Message::Response {
@@ -9481,7 +9477,7 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
             ready_project(Duration::from_secs(60)).await;
         seed_prefix(&runtime, id);
         let rid = completion_request(&runtime, &mut dispatcher, &mut peer).await;
-        // Defense in depth (CP-8): snippetSupport is declared false, but a
+        // Defense in depth: snippetSupport is declared false, but a
         // non-conforming payload still collapses instead of leaking `$0`.
         peer.send(Message::Response {
             id: rid,
@@ -9530,9 +9526,9 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         runtime.exec("assert(iota.completion.active(v1))").unwrap();
     }
 
-    // ── CS-5: the C-g sweep over sessions and parked sources ─────────
+    // ── The C-g sweep over sessions and parked sources ───────────────
 
-    /// The server's `run_cancel_sweep`, subsystem half, in the CG1-4 order.
+    /// The server's `run_cancel_sweep`, subsystem half, in the same order.
     fn cg_sweep(runtime: &LuaRuntime, dispatcher: &mut Dispatcher) {
         dispatcher.cancel_all();
         Dispatcher::clear_spawns(runtime.lua());
@@ -9547,14 +9543,13 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         editor.buffer(id).unwrap().mark_count()
     }
 
-    /// The CS-5 churn form of the C-g sweep over completion (the LS-6
-    /// third-shape lesson): every kind of residue a session can hold when
-    /// the sweep fires — a parked gather trampoline, a gather still in the
-    /// spawn queue under an invisible `allow_empty` session, a dead
-    /// session's late batch with no coroutine attached at all — created
-    /// and swept repeatedly, with each canceled round's response racing
-    /// in late. Nothing may accumulate: no sessions, no marks, no panels,
-    /// no pending requests, no batch stashes, no resumed coroutines.
+    /// The churn form of the C-g sweep over completion: every kind of residue a
+    /// session can hold when the sweep fires — a parked gather trampoline, a
+    /// gather still in the spawn queue under an invisible `allow_empty`
+    /// session, a dead session's late batch with no coroutine attached at
+    /// all — created and swept repeatedly, with each canceled round's response
+    /// racing in late. Nothing may accumulate: no sessions, no marks, no
+    /// panels, no pending requests, no batch stashes, no resumed coroutines.
     #[tokio::test(flavor = "multi_thread")]
     async fn repeated_cg_sweeps_under_completion_churn_leave_no_residue() {
         let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
@@ -9640,8 +9635,8 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
                 }
                 // The third shape: no coroutine anywhere, only a session and,
                 // after the sweep, a straggling batch presenting its
-                // generation. It must be dropped at the S-12 seam and must not
-                // bring a panel back.
+                // generation. The generation check must drop it, and it must
+                // not bring a panel back.
                 _ => {
                     runtime
                         .exec(
@@ -9693,16 +9688,16 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         assert_eq!(session_mark_count(&runtime, id), baseline);
     }
 
-    // ── CS-5: the measure_completion harness (CP-11) ─────────────────
+    // ── The measure_completion harness ───────────────────────────────
 
-    /// The CP-11 phase gates, pinned as numbers (in the style of
+    /// The completion latency gates, pinned as numbers (in the style of
     /// `measure_lsp`). Main-thread cost only, against the scripted peer, so
     /// these include no server think time; gate (a)'s realistic composed
     /// form (full keystroke, tree-sitter + rust-analyzer + session open)
-    /// is the live `:bench` recorded in docs/completion.org §12. Gate (a)
+    /// is the debug client's `:bench` against a live server. Gate (a)
     /// sweeps the store population to expose the per-candidate re-rank
-    /// slope, the number that sizes `CANDIDATE_CAP` against the
-    /// keystroke budget's measured headroom. Run:
+    /// slope, which is what a larger `CANDIDATE_CAP` would cost each
+    /// keystroke. Run:
     /// `cargo test -p iota-lua --release measure_completion -- --ignored --nocapture`
     #[allow(clippy::print_stdout)]
     #[tokio::test(flavor = "multi_thread")]
@@ -9781,7 +9776,7 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         // and the panel repaint (page build + match positions for the
         // visible rows). The prefix alternates "wor"/"word" so the query
         // changes every time and every candidate matches, which is the
-        // full-sort worst case. The no-session sweep is the §11 regression
+        // full-sort worst case. The no-session sweep is the regression
         // control.
         let (mut noop_us, mut edits) = (Vec::new(), 0u32);
         for i in 0..200u32 {
@@ -9848,7 +9843,7 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         let (p_lo, t_lo) = slope_points[0];
         let (p_hi, t_hi) = slope_points[slope_points.len() - 1];
         println!(
-            "gate (a) re-rank slope: {:.1}ns/candidate over {p_lo}→{p_hi} (derives CANDIDATE_CAP against the live-bench headroom)",
+            "gate (a) re-rank slope: {:.1}ns/candidate over {p_lo}→{p_hi} (what a larger CANDIDATE_CAP would cost each keystroke)",
             (t_hi.saturating_sub(t_lo)) as f64 * 1000.0 / (p_hi - p_lo) as f64,
         );
         runtime.exec("iota.completion.dismiss(v1)").unwrap();
@@ -9979,7 +9974,7 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
         // Gate (c), resolve tail: `send` is the accept segment that parks
         // on completionItem/resolve after committing the main edit;
         // `stage` lands the response; `resume` applies the extras through
-        // the L-9 guard. The gap between them is server time.
+        // the single-buffer guard. The gap between them is server time.
         runtime.exec("only_source('lsp')").unwrap();
         let (mut send_us, mut rstage_us, mut rresume_us) = (Vec::new(), Vec::new(), Vec::new());
         for _ in 0..30u32 {
@@ -10068,8 +10063,8 @@ pub fn frobnicate(registry: &mut Registry, plan: &DamagePlan) -> Result<Vec<Span
             p50(&mut rresume_us),
         );
 
-        // Gate (d): the buffer-word source's two tiers (docs/completion.org
-        // §6). The sync tier is measured against the frame budget, gate
+        // Gate (d): the buffer-word source's two tiers (docs/completion.org).
+        // The sync tier is measured against the frame budget, gate
         // (b)'s class for a trigger, because opening the panel is a one-off,
         // unlike the per-keystroke re-rank gate (a) bounds. Two buffer
         // shapes, because the scan stops at `WORD_CANDIDATE_LIMIT` distinct

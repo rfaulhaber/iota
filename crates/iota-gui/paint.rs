@@ -1,7 +1,7 @@
-//! Scene-building helpers: the per-line shaped-layout cache (§4 of
-//! `docs/gui.org`) and the glyph-walk math that keeps paint, caret, and
-//! hit-testing on one layout (GU-4/GU-7). The three can never disagree
-//! because they all read the same shaped line.
+//! Scene-building helpers: the per-line shaped-layout cache (`docs/gui.org`)
+//! and the glyph-walk math that keeps paint, caret, and hit-testing on one
+//! layout. The three can never disagree because they all read the same shaped
+//! line.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -26,15 +26,15 @@ use crate::{PROMPT_BG, PROMPT_BORDER};
 /// ([`fill_behind`]). The width is in whole px, `None` where lines are not
 /// broken, and tells two windows of one view apart that break its lines at
 /// different places. Staleness is checked by comparing keys at lookup time.
-/// This was measured adequate at GC-0 (warm-cache prep ~330 µs for a full
-/// screen, comparisons included) and is simpler to keep correct than
-/// delta-driven eviction, because the presence of an entry never has to be
-/// trusted. Callers `clear` on anything that changes shaping globally (font
-/// size, scale, style-table redefinition) and `evict_distant` to bound growth
-/// over long scrolls.
+/// Comparing is cheap enough (warm-cache prep ~330 µs for a full screen,
+/// comparisons included) and is simpler to keep correct than delta-driven
+/// eviction, because the presence of an entry never has to be trusted. Callers
+/// `clear` on anything that changes shaping globally (font size, scale,
+/// style-table redefinition) and `evict_distant` to bound growth over long
+/// scrolls.
 ///
 /// Generic over the cached value so invalidation is unit-testable without a
-/// font system (`T = ()` in tests, a [`crate::grid::Shaped`] line in production).
+/// font system (plain numbers in tests, shaped text in production).
 pub(crate) struct LineCache<T> {
     entries: HashMap<(ViewId, Option<u32>, u64), Entry<T>>,
 }
@@ -54,8 +54,8 @@ impl<T> LineCache<T> {
 
     /// The cached value for `view`'s `line`, only if it was shaped from exactly
     /// `spans`; a changed span vector (text or style ids) is a miss. The view
-    /// is part of the key (GC-4) because two split windows over different
-    /// buffers use the same line numbers.
+    /// is part of the key because two split windows over different buffers
+    /// use the same line numbers.
     pub fn get(
         &self,
         view: ViewId,
@@ -104,8 +104,8 @@ impl<T> LineCache<T> {
     /// dropped, and so are entries for views no anchor names (their window
     /// closed) or for a width it no longer has. This is purely a memory bound:
     /// `ViewState` owns the data, so an evicted line reshapes on its next visit
-    /// (~37 µs, the GC-0 number). `anchors` is each painted window's view, wrap
-    /// width and first line.
+    /// (~37 µs). `anchors` is each painted window's view, wrap width and
+    /// first line.
     pub fn evict_distant(&mut self, anchors: &[(ViewId, Option<u32>, u64)], rows: u64) {
         let cap = (rows.saturating_mul(8)).max(256) as usize * anchors.len().max(1);
         if self.entries.len() <= cap {
@@ -121,7 +121,7 @@ impl<T> LineCache<T> {
     }
 }
 
-// ── Colors (docs/display.org DV-4) ──────────────────────────────────────
+// ── Colors (docs/display.org) ───────────────────────────────────────────
 
 fn rgb(color: glyphon::Color) -> Rgb {
     Rgb {
@@ -248,17 +248,17 @@ pub(crate) fn one_row(text: &str) -> Cow<'_, str> {
 }
 
 /// Shape one logical line: a single shaping run over the concatenated span
-/// texts (GU-7: span boundaries color glyphs and never split the shaping input,
-/// so ligatures survive a highlighter's span cuts), colored per span at shape
+/// texts (span boundaries color glyphs and never split the shaping input, so
+/// ligatures survive a highlighter's span cuts), colored per span at shape
 /// time, but for text that takes its row's color. Without a `wrap_width` the
 /// line is one row however long, and the paint bounds clip it, which also keeps
 /// resizes from invalidating it. With one it breaks where it would be wider: at
 /// a space, behind a `-` or `/`, or inside a word that no row can hold. Where
 /// exactly is for the shaper to say, and another client can break elsewhere
-/// (docs/display.org DV-8). Tabs shape to the next stop of `tab_width` (DP-15),
-/// counted from the start of the line on every row: the tab glyph's advance is
-/// the distance to its stop, so every reader of the layout (caret, click,
-/// accessibility) sees it.
+/// (docs/display.org). Tabs shape to the next stop of `tab_width`, counted from
+/// the start of the line on every row: the tab glyph's advance is the distance
+/// to its stop, so every reader of the layout (caret, click, accessibility)
+/// sees it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn shape_line(
     font_system: &mut glyphon::FontSystem,
@@ -324,10 +324,10 @@ pub(crate) fn shape_plain(
     buffer
 }
 
-// ── IME composition splice (GC-3) ───────────────────────────────────────
+// ── IME composition splice ──────────────────────────────────────────────
 
-/// Preedit backdrop (GU-3): distinguishable from the document without using
-/// a palette entry.
+/// Preedit backdrop: distinguishable from the document without using a
+/// palette entry.
 const PREEDIT_BG: Rgb = Rgb {
     r: 0x3A,
     g: 0x44,
@@ -356,9 +356,8 @@ fn preedit_style() -> ProtoStyle {
     }
 }
 
-/// `Double`, so the segment improves with no change here if kind-faithful
-/// decorations are ever added; today the backdrop alone distinguishes it
-/// (kinds degrade).
+/// `Double` would set the segment apart if underline kinds were drawn. Each is
+/// drawn as a plain line, so the backdrop is what distinguishes it.
 fn preedit_active_style() -> ProtoStyle {
     ProtoStyle {
         fg: Some(PREEDIT_FG),
@@ -368,12 +367,12 @@ fn preedit_active_style() -> ProtoStyle {
     }
 }
 
-/// A line reshaped with live IME composition spliced in at the caret (GU-3,
-/// GC-3): synthetic spans whose `StyleId`s index [`styles`](Self::styles)
-/// rather than the server's palette. Shaping and quad-building resolve through
-/// that table, so the composition never uses a real palette entry, and
-/// everything downstream (span quads, caret x, GU-7's one-layout invariant)
-/// works unchanged over the spliced buffer.
+/// A line reshaped with live IME composition spliced in at the caret:
+/// synthetic spans whose `StyleId`s index [`styles`](Self::styles) rather than
+/// the server's palette. Shaping and quad-building resolve through that table,
+/// so the composition never uses a real palette entry, and everything
+/// downstream (span quads, caret x, the one layout they all read) works
+/// unchanged over the spliced buffer.
 pub(crate) struct SplicedLine {
     pub spans: Vec<StyledSpan>,
     pub styles: Vec<ProtoStyle>,
@@ -435,7 +434,7 @@ pub(crate) fn preedit_caret_byte(
     cursor.map(|(begin, _)| spliced.preedit_start + snap_boundary(preedit, begin))
 }
 
-/// Splice `preedit` into a line's span vector at `caret_byte` (GU-3). The
+/// Splice `preedit` into a line's span vector at `caret_byte`. The
 /// composition renders as its own span(s): base style, plus a brighter
 /// active-segment style when the winit cursor marks a range (`begin != end`,
 /// the converter's currently selected segment). `caret_byte` clamps to the
@@ -491,7 +490,7 @@ pub(crate) fn splice_preedit(
     out
 }
 
-// ── Glyph-walk math (GU-4) ──────────────────────────────────────────────
+// ── Glyph-walk math ─────────────────────────────────────────────────────
 //
 // Everything below reads the shaped layout's glyph list — byte ranges and
 // pixel extents — never `column × cell_w`, so wide graphemes and ligatures
@@ -646,9 +645,9 @@ fn glyph_at_x(row: &LayoutLine, x: f32) -> Option<&LayoutGlyph> {
 }
 
 /// The inverse: the char column whose glyph's pixel span on `row` contains `x`.
-/// This is the TUI's containment convention (G4-2/G4-6: clicking either half of
-/// a wide glyph targets that char), resolved through the shaped layout instead
-/// of cell division. Past the last glyph, the end-of-line column, or on a row
+/// This is the TUI's containment convention (clicking either half of a wide
+/// glyph targets that char), resolved through the shaped layout instead of
+/// cell division. Past the last glyph, the end-of-line column, or on a row
 /// that goes on below the last column that is still on it.
 pub(crate) fn char_column_at_x<'a>(
     line: impl Into<Laid<'a>>,
@@ -722,15 +721,15 @@ pub(crate) fn span_extents<'a>(
         .collect()
 }
 
-/// Per-character (row, x, advance) for the accessibility tree (GC-5): one walk
-/// over the shaped layout, distributing each glyph cluster's extent evenly
-/// across the characters it covers (a ligature's chars split it, and a wide
-/// glyph's one char takes it all). A blank the line broke at has no width, at
-/// the end of the row it follows. Positions are line-origin-relative,
-/// `x_of_byte`'s frame. Complex clusters shaped as several glyphs over one byte
-/// range keep the last glyph's share (approximate, accepted). RTL runs break
-/// the LTR monotonicity the AT assumes (value and caret stay correct, geometry
-/// is approximate; recorded under GC-5).
+/// Per-character (row, x, advance) for the accessibility tree: one walk over
+/// the shaped layout, distributing each glyph cluster's extent evenly across
+/// the characters it covers (a ligature's chars split it, and a wide glyph's
+/// one char takes it all). A blank the line broke at has no width, at the end
+/// of the row it follows. Positions are line-origin-relative, `x_of_byte`'s
+/// frame. Complex clusters shaped as several glyphs over one byte range keep
+/// the last glyph's share (approximate, accepted). RTL runs break the LTR
+/// monotonicity the AT assumes (value and caret stay correct, geometry is
+/// approximate).
 pub(crate) fn char_geometry<'a>(line: impl Into<Laid<'a>>, text: &str) -> Vec<(usize, f32, f32)> {
     let buffer = match line.into() {
         Laid::Text(buffer) => buffer,
@@ -762,7 +761,7 @@ pub(crate) fn char_geometry<'a>(line: impl Into<Laid<'a>>, text: &str) -> Vec<(u
     chars.collect()
 }
 
-// ── Horizontal scroll (DP-16) ───────────────────────────────────────────
+// ── Horizontal scroll ───────────────────────────────────────────────────
 
 /// The scroll that keeps a caret at line-relative `x`, `advance` px wide,
 /// inside a window `width` px wide: `current` when it already does, else the
@@ -776,7 +775,7 @@ pub(crate) fn settle_px(current: f32, x: f32, advance: f32, width: f32) -> f32 {
     }
 }
 
-// ── Animation-frame geometry (GC-2) ─────────────────────────────────────
+// ── Animation-frame geometry ────────────────────────────────────────────
 
 /// The row indices (relative to `top_line`, possibly negative) whose line box
 /// `[i·line_h + offset, i·line_h + offset + line_h)` intersects the text
@@ -789,10 +788,9 @@ pub(crate) fn visible_range(offset: f32, line_h: f32, region_h: f32) -> std::ops
     first..last
 }
 
-/// Clip a content quad to a window's text rect (GC-4). Quads shifted by an
-/// animation offset would otherwise spill into a neighboring split or the
-/// status rows (backgrounds and carets are drawn as quads, which no
-/// `TextBounds` clips).
+/// Clip a content quad to a window's text rect. Quads shifted by an animation
+/// offset would otherwise spill into a neighboring split or the status rows
+/// (backgrounds and carets are drawn as quads, which no `TextBounds` clips).
 pub(crate) fn clip_quad_rect(
     quad: Quad,
     left: f32,
@@ -816,7 +814,7 @@ pub(crate) fn clip_quad_rect(
 
 /// Clip a quad to `[left, right)` horizontally. The prompt overlay's input
 /// row scrolls to keep its caret visible, so composition backdrops and the
-/// caret can extend past the box and must be trimmed to it (GC-3).
+/// caret can extend past the box and must be trimmed to it.
 pub(crate) fn clip_quad_h(quad: Quad, left: f32, right: f32) -> Option<Quad> {
     let x0 = quad.pos[0].max(left);
     let x1 = (quad.pos[0] + quad.size[0]).min(right);
@@ -830,7 +828,7 @@ pub(crate) fn clip_quad_h(quad: Quad, left: f32, right: f32) -> Option<Quad> {
     })
 }
 
-// ── Layout windows (GC-4) ───────────────────────────────────────────────
+// ── Layout windows ──────────────────────────────────────────────────────
 
 /// One layout window resolved to physical pixels: the paint target, click
 /// hit-test region, and wheel routing target all read this one struct so the
@@ -847,7 +845,7 @@ pub(crate) struct WinRect {
     pub w: f32,
     pub h: f32,
     /// Height of the text region: the full rect, minus one row for the
-    /// per-window status row in a real split (G3-6).
+    /// per-window status row in a real split.
     pub text_h: f32,
     /// Width of the gutter at the window's left edge, whose last cell is the
     /// signs'.
@@ -1060,13 +1058,13 @@ impl LineBox {
 /// The window whose rect contains pixel `(px, py)`, or `None` outside every
 /// window (e.g. the global status row). The whole rect counts, per-window
 /// status row included — hover wheel routing scrolls from anywhere over the
-/// window (G4-6); click translation then drops status-row hits itself.
+/// window; click translation then drops status-row hits itself.
 pub(crate) fn win_at(wins: &[WinRect], px: f32, py: f32) -> Option<&WinRect> {
     wins.iter()
         .find(|win| px >= win.x && px < win.x + win.w && py >= win.y && py < win.y + win.h)
 }
 
-// ── Panels (docs/display.org DV-11) ─────────────────────────────────────
+// ── Panels (docs/display.org) ───────────────────────────────────────────
 
 /// A floating panel as one frame paints it. The last frame's are kept, so the
 /// mouse is answered by what is on screen rather than by what the client has
@@ -1330,8 +1328,8 @@ pub(crate) fn solid(x: f32, y: f32, w: f32, h: f32, color: Rgb) -> Quad {
 
 /// The quads under a window's text to start from: a line's fill in one
 /// rectangle over all its rows, from the gutter to the window's right edge
-/// (docs/display.org DV-5), for each of `lines` and its hints, cut to the
-/// window. What spans paint is added after, so it lies on the fill.
+/// (docs/display.org), for each of `lines` and its hints, cut to the window.
+/// What spans paint is added after, so it lies on the fill.
 pub(crate) fn fill_quads<'a>(
     win: &WinRect,
     lines: impl IntoIterator<Item = (LineBox, &'a [LineHint])>,
@@ -1414,10 +1412,9 @@ pub(crate) fn ime_area(x: f32, y: f32, advance: f32, line_h: f32) -> (i32, i32, 
 }
 
 /// Underline and strikethrough quads for one span extent, painted over the
-/// glyphs. Every `UnderlineKind` degrades to a plain line in GC-1 (the
-/// sanctioned lossy rendering — kind-faithful curls and dashes are later
-/// polish); `underline_color` is honored, defaulting to the color of the text,
-/// which can be that of the row's `fill`.
+/// glyphs. Every `UnderlineKind` degrades to a plain line (a sanctioned lossy
+/// rendering); `underline_color` is honored, defaulting to the color of the
+/// text, which can be that of the row's `fill`.
 pub(crate) fn decoration_quads(
     style: &ProtoStyle,
     fill: Option<&ProtoStyle>,
@@ -1441,12 +1438,11 @@ pub(crate) fn decoration_quads(
     }
 }
 
-/// The caret quad for one cursor (P4-25 shapes): `x`/`advance` come from the
-/// shaped layout, `color` from [`caret_colors`], and `alpha` distinguishes the
-/// primary caret from secondaries.
-/// The block form paints *under* the glyphs (the pass draws it in the
-/// under-text range) so the covered glyph stays legible; bar and underline
-/// paint over.
+/// The caret quad for one cursor: `x`/`advance` come from the shaped layout,
+/// `color` from [`caret_colors`], and `alpha` distinguishes the primary caret
+/// from secondaries. The block form paints *under* the glyphs (the pass draws
+/// it in the under-text range) so the covered glyph stays legible; bar and
+/// underline paint over.
 pub(crate) fn caret_quad(
     shape: CursorShape,
     x: f32,
@@ -1552,7 +1548,7 @@ pub(crate) mod tests {
         assert_eq!(char_column_at_x(&shaped, text, 0, f32::MAX), 12);
     }
 
-    // ── LineCache invalidation (§6: the wrong-line-invalidation bug class) ──
+    // ── LineCache invalidation (the wrong-line-invalidation bug class) ──────
 
     const V1: ViewId = ViewId(1);
     const V2: ViewId = ViewId(2);
@@ -1568,8 +1564,8 @@ pub(crate) mod tests {
         assert_eq!(cache.get(V1, None, 5, &[span("hellp", 0)]), None);
         // Same content on a different line.
         assert_eq!(cache.get(V1, None, 6, &[span("hello", 0)]), None);
-        // Same line number in a different view (GC-4: split windows over
-        // different buffers reuse line numbers).
+        // Same line number in a different view (split windows over different
+        // buffers reuse line numbers).
         assert_eq!(cache.get(V2, None, 5, &[span("hello", 0)]), None);
     }
 
@@ -1667,11 +1663,11 @@ pub(crate) mod tests {
         assert_eq!(cache.get(V1, None, 0, &[span("x", 0)]), Some(&0));
     }
 
-    // ── animation-frame geometry (GC-2) ─────────────────────────────────
+    // ── animation-frame geometry ────────────────────────────────────────
 
     #[test]
     fn visible_range_at_rest_is_the_grid() {
-        // 101 rows of 20 px: exactly the GC-1 loop.
+        // 101 rows of 20 px: at rest, exactly the window's rows.
         assert_eq!(visible_range(0.0, 20.0, 2020.0), 0..101);
     }
 
@@ -1748,7 +1744,7 @@ pub(crate) mod tests {
         assert!(clip_quad_rect(quad(10.0, 100.0, 50.0, 20.0), 100.0, 0.0, 300.0, 2020.0).is_none());
     }
 
-    // ── Layout window rects and hit-testing (GC-4) ──────────────────────
+    // ── Layout window rects and hit-testing ─────────────────────────────
 
     use iota_protocol::{Place, Window, WindowId};
 
@@ -1802,8 +1798,8 @@ pub(crate) mod tests {
 
     #[test]
     fn solo_window_keeps_its_full_rect_for_text() {
-        // One window: no per-window status row (G3-6: the server stamped
-        // this connection's viewport at full drawable height).
+        // One window: no per-window status row (the server stamped this
+        // connection's viewport at full drawable height).
         let l = layout(vec![window(1, V1, 0, 0, 100, 51)], V1);
         let wins = layout_win_rects(Some(&l), Some(V1), M, 1000.0, 1020.0, unsent);
         assert_eq!(wins.len(), 1);
@@ -1853,7 +1849,7 @@ pub(crate) mod tests {
         assert_eq!(win_at(&wins, 50.0, 50.0).map(|w| w.view), Some(V1));
         assert_eq!(win_at(&wins, 50.0, 600.0).map(|w| w.view), Some(V2));
         // The first window's status row still belongs to it (hover wheel
-        // routing scrolls from anywhere over the window, G4-6).
+        // routing scrolls from anywhere over the window).
         assert_eq!(win_at(&wins, 50.0, 490.0).map(|w| w.view), Some(V1));
         // Outside every window: the global status row.
         assert!(win_at(&wins, 50.0, 1021.0).is_none());
@@ -1871,7 +1867,7 @@ pub(crate) mod tests {
         assert_eq!(rows_of(&wins, V2, M), None);
     }
 
-    // ── The gutter, fills and signs (docs/display.org DV-5, DV-6) ───────
+    // ── The gutter, fills and signs (docs/display.org) ──────────────────
 
     /// A view of the last lines of a buffer of `lines`, `rows` of them.
     fn end_of(lines: u64, rows: u64) -> ViewState {
@@ -2098,7 +2094,7 @@ pub(crate) mod tests {
         assert_eq!(at(2).2, M.cell_w);
     }
 
-    // ── Lines that wrap (docs/display.org DV-13) ────────────────────────
+    // ── Lines that wrap (docs/display.org) ──────────────────────────────
 
     /// Shapes lines in cells `cell` px wide.
     pub(crate) struct Wrapper {
@@ -2486,7 +2482,7 @@ pub(crate) mod tests {
     }
 
     /// What a file of one long line costs: the line is shaped whole for every
-    /// character typed into it (docs/display.org DV-16). Run with
+    /// character typed into it (KNOWN-ISSUES.org). Run with
     /// `cargo test --release -p iota-gui -- --ignored --nocapture measure_wrapped`.
     #[test]
     #[ignore]
@@ -2520,7 +2516,7 @@ pub(crate) mod tests {
         }
     }
 
-    // ── Panels (docs/display.org DV-11) ─────────────────────────────────
+    // ── Panels (docs/display.org) ───────────────────────────────────────
 
     /// A panel painted at `rect` in rows `line_h` high, away from its window's
     /// edges and with no glyphs.
@@ -2796,7 +2792,7 @@ pub(crate) mod tests {
         assert_eq!(char_column_of_byte("abc", 100), 3);
     }
 
-    /// The rows of the shared grapheme fixture (docs/text-units.org TU-8): a
+    /// The rows of the shared grapheme fixture (docs/text-units.org): a
     /// label, the text, the scalar indices where clusters start with the scalar
     /// count after them, and the cells a terminal gives the text.
     pub(crate) fn fixture() -> Vec<(String, String, Vec<u64>, u16)> {
@@ -2825,9 +2821,9 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// The shared grapheme fixture (docs/text-units.org TU-8): every cluster
-    /// start the server can land a caret on maps to a byte and back through
-    /// the pure halves of the glyph walk. The glyph walk itself follows the
+    /// The shared grapheme fixture (docs/text-units.org): every cluster start
+    /// the server can land a caret on maps to a byte and back through the
+    /// pure halves of the glyph walk. The glyph walk itself follows the
     /// shaper's clusters, which depend on the font, so this test cannot pin
     /// them headlessly.
     #[test]
@@ -2849,7 +2845,7 @@ pub(crate) mod tests {
         }
     }
 
-    // ── Colors (docs/display.org DV-4) ──────────────────────────────────
+    // ── Colors (docs/display.org) ───────────────────────────────────────
 
     /// The window's own colors, text and background.
     pub(crate) const FG: Rgb = Rgb {
@@ -3117,7 +3113,7 @@ pub(crate) mod tests {
         assert_eq!(caret_colors(&reversed, None), (red, FG));
     }
 
-    // ── IME composition splice (GC-3) ───────────────────────────────────
+    // ── IME composition splice ──────────────────────────────────────────
 
     /// The spliced text re-concatenated, which must always equal
     /// `before ++ preedit ++ after`.

@@ -1,10 +1,10 @@
-//! Retained syntax-node handles (docs/treesitter.org §7, TS-4).
+//! Retained syntax-node handles (docs/treesitter.org).
 //!
 //! A handle is a re-derivation recipe, `(buffer, epoch, version, path)`, and
-//! not a live tree node (N-1). Every method re-checks the recipe against the
+//! not a live tree node. Every method re-checks the recipe against the
 //! buffer's current state and raises `E_STALE` when the text advanced or the
-//! language was detached/re-attached (N-2/N-3): a stale handle is re-fetched
-//! via `buffer:syntax_node`, never patched. Yield demotion needs no extra
+//! language was detached/re-attached: a stale handle is re-fetched via
+//! `buffer:syntax_node`, never patched. Yield demotion needs no extra
 //! handling: a handle captured before a park goes stale exactly when a raw
 //! offset would.
 
@@ -157,7 +157,7 @@ impl UserData for SyntaxNode {
         });
 
         // The first child filling grammar field `name` (it may be unnamed:
-        // field identity takes precedence over namedness, N-4); `nil` when
+        // field identity takes precedence over namedness); `nil` when
         // absent.
         methods.add_method("field", |lua, this, name: String| {
             with_syntax(lua, this, |syn| {

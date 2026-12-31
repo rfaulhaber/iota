@@ -1,8 +1,8 @@
 //! Paint the client's cached state with ratatui: either a single full-frame
 //! view (pre-handshake, before any `Layout` has been cached) or, once a
 //! `Layout` has arrived, every window it names into its own rect, each with
-//! its own status row when the layout is a real split (G3-6). Pure over its
-//! inputs so a `TestBackend` can assert the result.
+//! its own status row when the layout is a real split. Pure over its inputs
+//! so a `TestBackend` can assert the result.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -25,14 +25,13 @@ use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use crate::width::{self, Row, RowStart};
 
-/// Client-local display state (docs/documentation_and_polish.org DP-15,
-/// DP-16): the tab width the flag set, the horizontal scroll of every view
-/// this client paints, where its panel was painted, and where the rows of its
-/// wrapped lines start (docs/display.org DV-8). All are client geometry the
-/// server never learns — the wire's columns are char scalars, and a terminal's
-/// tab stops and width are the painter's business (TU-7); mirrors of one view
-/// scroll independently. `draw` settles them as it paints each frame and the
-/// mouse mapping reads the same values for that frame.
+/// Client-local display state (docs/display.org): the tab width the flag set,
+/// the horizontal scroll of every view this client paints, where its panel was
+/// painted, and where the rows of its wrapped lines start. All are client
+/// geometry the server never learns — the wire's columns are char scalars, and
+/// a terminal's tab stops and width are the painter's business; mirrors of one
+/// view scroll independently. `draw` settles them as it paints each frame and
+/// the mouse mapping reads the same values for that frame.
 #[derive(Debug, Clone)]
 pub struct Display {
     tab_width: u16,
@@ -92,7 +91,7 @@ impl Display {
 
     /// Settle `view`'s scroll so the primary caret, at display column
     /// `column`, lies inside a text area `width` cells wide, and return it.
-    /// A caret already inside leaves the scroll alone; one outside re-centres
+    /// A caret already inside leaves the scroll alone; one outside re-centers
     /// the view on it (vim's `sidescroll=0`), so typing past the edge jumps
     /// half a width and `<home>` lands back at 0. A zero-width area (the
     /// gutter ate it all) changes nothing.
@@ -331,10 +330,10 @@ fn row_in<'t>(text: &'t str, starts: Option<&[RowStart]>, at: RowRef) -> Row<'t>
 /// Draw the client's current state. The status line shows `message` when set
 /// (errors), else `status` (mode indicator / `:` command line / command result).
 ///
-/// Once the server has announced a `Layout` (G3-3), it is authoritative:
-/// every window it names gets painted, not just the focused one. Before the
-/// first `LayoutUpdate` arrives — or in the degenerate case of a layout with
-/// no windows — this falls back to the single full-frame view.
+/// Once the server has announced a `Layout`, it is authoritative: every
+/// window it names gets painted, not just the focused one. Before the first
+/// `LayoutUpdate` arrives — or in the degenerate case of a layout with no
+/// windows — this falls back to the single full-frame view.
 pub fn draw(frame: &mut Frame, client: &Client, display: &mut Display) {
     display.panels.clear();
     let area = frame.area();
@@ -376,9 +375,9 @@ pub fn draw(frame: &mut Frame, client: &Client, display: &mut Display) {
 }
 
 /// Paint every window in `layout` into its cell rect, then the terminal's own
-/// last row for the global message/status line (G3-6). The layout area
-/// itself already excludes that row: the TUI reports `rows - 1` as its
-/// drawable height (G1-5), so the server never places a window there.
+/// last row for the global message/status line. The layout area itself
+/// already excludes that row: the TUI reports `rows - 1` as its drawable
+/// height, so the server never places a window there.
 ///
 /// Per-window status rows appear only in a real split (two or more windows) —
 /// vim's `laststatus=1`. This is a contract with the server, not just taste:
@@ -401,7 +400,7 @@ fn draw_layout(
             continue;
         };
         // A `LayoutUpdate` can name a window before that window's first
-        // `ViewSnapshot` arrives (G3-3 sends the layout, then renders
+        // `ViewSnapshot` arrives (the server sends the layout, then renders
         // newly-visible views). There is nothing cached to paint yet.
         let Some(view) = client.view(window.view) else {
             continue;
@@ -432,8 +431,8 @@ fn draw_layout(
         Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1).intersection(area);
     frame.render_widget(chrome(status, display.tab_width()), status_area);
 
-    // Hardware cursor: the focused window's caret only (G3-6). Other
-    // windows' carets are never visible, even when in range.
+    // Hardware cursor: the focused window's caret only. Other windows' carets
+    // are never visible, even when in range.
     if let Some(position) = focused_cursor {
         frame.set_cursor_position(position);
     }
@@ -441,9 +440,9 @@ fn draw_layout(
 
 /// Intersect `window`'s server-computed cell rect with the frame ratatui
 /// actually has this paint. The server derives rects from the last size it
-/// was told (G3-3); a resize racing an in-flight `LayoutUpdate` can hand back
-/// a rect the current frame no longer covers. `Rect::intersection` clamps
-/// that down to what's real instead of handing an out-of-bounds rect to
+/// was told; a resize racing an in-flight `LayoutUpdate` can hand back a rect
+/// the current frame no longer covers. `Rect::intersection` clamps that down
+/// to what's real instead of handing an out-of-bounds rect to
 /// `Frame::render_widget`, which indexes the backend buffer directly and
 /// panics rather than clipping.
 fn clamp_to_frame(window: &Window, frame_area: Rect) -> Option<Rect> {
@@ -458,8 +457,8 @@ fn clamp_to_frame(window: &Window, frame_area: Rect) -> Option<Rect> {
     (!rect.is_empty()).then_some(rect)
 }
 
-/// Paint one window of a layout (G3-6): buffer text, and — only when the
-/// layout is a real `split` — that window's own status row on the last row: a
+/// Paint one window of a layout: buffer text, and — only when the layout is a
+/// real `split` — that window's own status row on the last row: a
 /// left-aligned label, reversed video when `focused`. A solo window's text
 /// covers its whole rect instead (see `draw_layout`). Returns the window's
 /// caret screen position (if visible), leaving it to the caller to apply it
@@ -530,11 +529,11 @@ pub fn draw_view(
 }
 
 /// Paint one window's text area — the part `draw_view` and `draw_window`
-/// share: settle the view's horizontal scroll on the primary caret (DP-16),
-/// then the text from that scroll, the panel over it, and return the caret's
-/// screen position. The scroll settles before anything paints so the text, the
-/// panel anchor and the caret all read the one value this frame. A view that
-/// wraps has none, and forgets the one it had.
+/// share: settle the view's horizontal scroll on the primary caret, then the
+/// text from that scroll, the panel over it, and return the caret's screen
+/// position. The scroll settles before anything paints so the text, the panel
+/// anchor and the caret all read the one value this frame. A view that wraps
+/// has none, and forgets the one it had.
 fn paint_text_area(
     frame: &mut Frame,
     window: &TextWindow,
@@ -572,22 +571,21 @@ fn gutter_in(view: &ViewState, first_line: u64, size: Size) -> u16 {
     gutter_cells(view, first_line, size.height, size.width)
 }
 
-/// Paint the text of `window`, behind a line-number gutter (G4-3). The first
-/// row of a line that is present in the cache gets its 1-based number,
-/// right-aligned and dimmed, and its sign in the gutter's last column; beside
-/// the rows it goes on in, the gutter is blank. A line absent from the cache is
-/// past the buffer's end — the server's snapshot sends a `LineUpdate` for every
-/// existing line in the viewport, including empty ones, so within the rendered
-/// viewport an absent row can only mean past-EOF — and gets a dim `~` at the
-/// gutter's left edge instead, with no text after it. A view without line
-/// numbers has neither, only the signs' column. A window too narrow for the
-/// gutter plus one text cell drops the gutter entirely rather than squeezing
-/// text into nothing. Text paints from display column `left_col` to the
-/// window's right edge with tabs at stops of the display's width
-/// (`visible_spans`), a filled line's over its fill, which reaches that edge on
-/// every row. Shared by the single-view fallback (`draw_view`) and per-window
-/// painting (`draw_window`, G3-6) so both stay pixel-identical over the same
-/// inputs.
+/// Paint the text of `window`, behind a line-number gutter. The first row of a
+/// line that is present in the cache gets its 1-based number, right-aligned and
+/// dimmed, and its sign in the gutter's last column; beside the rows it goes on
+/// in, the gutter is blank. A line absent from the cache is past the buffer's
+/// end — the server's snapshot sends a `LineUpdate` for every existing line in
+/// the viewport, including empty ones, so within the rendered viewport an
+/// absent row can only mean past-EOF — and gets a dim `~` at the gutter's left
+/// edge instead, with no text after it. A view without line numbers has
+/// neither, only the signs' column. A window too narrow for the gutter plus one
+/// text cell drops the gutter entirely rather than squeezing text into nothing.
+/// Text paints from display column `left_col` to the window's right edge with
+/// tabs at stops of the display's width (`visible_spans`), a filled line's over
+/// its fill, which reaches that edge on every row. Shared by the single-view
+/// fallback (`draw_view`) and per-window painting (`draw_window`) so both stay
+/// pixel-identical over the same inputs.
 fn render_text(
     frame: &mut Frame,
     window: &TextWindow,
@@ -644,14 +642,13 @@ fn render_text(
 /// that reach their next stop of `tab_width`, control characters spelled out),
 /// and only the `cells` display cells from the row's `left_col` on. `Paragraph`
 /// would otherwise write a raw `\t` as one cell while the terminal jumps to its
-/// own stop and the next repositioned write lands on top of the shifted text
-/// (the garble the DP-15 live check recorded). It would also pass an escape
-/// sequence in a file straight to the terminal. A cluster straddling the left
-/// cut (an expanded tab, a wide char) contributes blank cells for the part past
-/// it, which is what a terminal shows of a tab that began off-screen. Nothing
-/// starting past the right edge is built, so a long line costs a frame little
-/// more than what shows of it, and a blank that a row breaks at is not painted
-/// there.
+/// own stop and the next repositioned write lands on top of the shifted text.
+/// It would also pass an escape sequence in a file straight to the terminal. A
+/// cluster straddling the left cut (an expanded tab, a wide char) contributes
+/// blank cells for the part past it, which is what a terminal shows of a tab
+/// that began off-screen. Nothing starting past the right edge is built, so a
+/// long line costs a frame little more than what shows of it, and a blank that
+/// a row breaks at is not painted there.
 fn visible_spans(
     line_spans: &[StyledSpan],
     row: Row,
@@ -697,8 +694,8 @@ fn visible_spans(
 /// is extended to the cluster's end and the run after it shortened (or
 /// dropped). A cell holds one symbol in one style, and `Paragraph` segments
 /// each span on its own, so a split cluster would paint as two symbols where
-/// `width.rs` counts one (docs/text-units.org TU-7). Spans already on
-/// boundaries pass through unchanged.
+/// `width.rs` counts one (docs/text-units.org). Spans already on boundaries
+/// pass through unchanged.
 fn cluster_aligned<'a>(
     row: Row<'a>,
     line_spans: &'a [StyledSpan],
@@ -733,12 +730,12 @@ fn boundary_from(text: &str, at: usize) -> usize {
     }
 }
 
-/// The gutter's fixed v1 style: dim, so the numbers recede behind the text.
+/// The gutter's fixed style: dim, so the numbers recede behind the text.
 const GUTTER: Style = Style::new().fg(Color::DarkGray);
 
-/// A row's gutter but for its last cell, the sign's (G4-3): the 1-based line
-/// number right-aligned into `width` columns when `present`, else a `~` at the
-/// left edge padded out to them, vim's past-EOF marker.
+/// A row's gutter but for its last cell, the sign's: the 1-based line number
+/// right-aligned into `width` columns when `present`, else a `~` at the left
+/// edge padded out to them, vim's past-EOF marker.
 fn gutter_span(index: u64, present: bool, width: u16) -> Span<'static> {
     let pad = usize::from(width);
     let text = if present {
@@ -749,14 +746,14 @@ fn gutter_span(index: u64, present: bool, width: u16) -> Span<'static> {
     Span::styled(text, GUTTER)
 }
 
-/// Paint `panel` over `text_area` (CP-1) and return the screen cells it
-/// covers. The client's half is placement only — map the logical anchor to a
-/// cell, on the row that shows it, the way `cursor_position` does and let
-/// `place_panel` say where the rows go. Rows arrive pre-paged and pre-styled; a
-/// filled row takes its fill to the panel's edge, and trailing pad inherits any
-/// other row's last span style, so the panel reads as a solid block. A text
-/// anchor shifts by the window's horizontal scroll like the caret does; rows
-/// paint the way text does, so their widths are measured on what is painted.
+/// Paint `panel` over `text_area` and return the screen cells it covers. The
+/// client's half is placement only — map the logical anchor to a cell, on the
+/// row that shows it, the way `cursor_position` does and let `place_panel` say
+/// where the rows go. Rows arrive pre-paged and pre-styled; a filled row takes
+/// its fill to the panel's edge, and trailing pad inherits any other row's last
+/// span style, so the panel reads as a solid block. A text anchor shifts by the
+/// window's horizontal scroll like the caret does; rows paint the way text
+/// does, so their widths are measured on what is painted.
 fn draw_panel(
     frame: &mut Frame,
     window: &TextWindow,
@@ -774,8 +771,8 @@ fn draw_panel(
             let (col, row) = window.cell_in_area(line, col, left_col, display)?;
             PanelSpot::Cell { col, row }
         }
-        // The commandline site (CS-4): adjacent to the echo/status area,
-        // which sits below the text.
+        // The commandline site: adjacent to the echo/status area, which sits
+        // below the text.
         PanelAnchor::EchoArea => PanelSpot::Echo,
     };
 
@@ -887,9 +884,8 @@ fn on_fill(style: ProtoStyle, fill: Option<Style>) -> Style {
 
 /// The screen position of the primary caret of `window`, or `None` when it is
 /// scrolled out of the vertical viewport: the wire's char-scalar cursor column
-/// as an actual display column (G4-2) of its row, less the horizontal scroll and
-/// past the gutter `render_text` painted (contract 5), so the two can never
-/// disagree.
+/// as an actual display column of its row, less the horizontal scroll and past
+/// the gutter `render_text` painted, so the two can never disagree.
 fn cursor_position(window: &TextWindow, left_col: u16, display: &Display) -> Option<Position> {
     let caret = window.view.primary_cursor()?;
     let (x, y) = window.cell_in_area(caret.line, caret.column, left_col, display)?;
@@ -911,7 +907,7 @@ fn to_ratatui(style: ProtoStyle) -> Style {
         out = out.add_modifier(Modifier::ITALIC);
     }
     // ratatui's cell model has no underline *kind*, so every kind degrades to
-    // a plain underline (the fallback GU-1 allows); the color is kept through
+    // a plain underline (an allowed fallback); the color is kept through
     // `underline_color`.
     if style.underline.is_some() {
         out = out.add_modifier(Modifier::UNDERLINED);
@@ -975,7 +971,7 @@ mod tests {
     }
 
     /// Like `view`, but with consecutive present lines starting at `top_line`,
-    /// for gutter tests (G4-3) that need more than one row of cache.
+    /// for gutter tests that need more than one row of cache.
     fn multi_line_view(
         texts: &[&str],
         top_line: u64,
@@ -1050,7 +1046,7 @@ mod tests {
             })
             .unwrap();
         // Text rows fill all but the last; the buffer line lands on row 0,
-        // behind a 4-wide gutter ("  1 ") since only line 0 is present (G4-3).
+        // behind a 4-wide gutter ("  1 ") since only line 0 is present.
         assert_eq!(row_text(terminal.backend(), 0, 12).trim_end(), "  1 abc");
         // The last row is the status line.
         assert_eq!(
@@ -1089,7 +1085,7 @@ mod tests {
         assert_eq!(pos, Position::new(11, 0));
     }
 
-    // ── Slices RS-4 / RS-5: tabs and horizontal scroll (DP-15, DP-16) ──
+    // ── Tabs and horizontal scroll ──────────────────────────────────────
 
     /// Paint `view` through `draw_view` into a `width`×`height` backend with
     /// `display`, returning the terminal (its buffer and caret to assert on).
@@ -1120,10 +1116,10 @@ mod tests {
 
     #[test]
     fn a_tab_paints_as_spaces_to_the_next_stop() {
-        // The DP-15 live check: a raw `\t` through `Paragraph` moved the
-        // terminal to its own stop and the next write garbled the line.
-        // Expanded, "\ta" is eight blank cells then "a", behind the gutter;
-        // the caret after the tab sits where "a" does.
+        // A raw `\t` through `Paragraph` moves the terminal to its own stop
+        // and the next write garbles the line. Expanded, "\ta" is eight blank
+        // cells then "a", behind the gutter; the caret after the tab sits
+        // where "a" does.
         let mut terminal = paint(&view("\ta", 0, 1), 20, 3, &mut Display::new(8));
         assert_eq!(row_text(terminal.backend(), 0, 20), "  1         a       ");
         assert_eq!(
@@ -1741,7 +1737,7 @@ mod tests {
         }
     }
 
-    // ── Layout-driven multi-window painting (G3-6) ─────────────────────
+    // ── Layout-driven multi-window painting ────────────────────────────
 
     /// Connects a `Client` over an in-process transport whose fake server
     /// sends `snapshots` (each populating a cached `ViewState`) and then, if
@@ -1859,15 +1855,15 @@ mod tests {
         );
 
         // 24 layout rows (12 + 12) plus one more for the global message/status
-        // line, which the layout area itself excludes (G3-6).
+        // line, which the layout area itself excludes.
         let mut terminal = Terminal::new(TestBackend::new(80, 25)).unwrap();
         terminal
             .draw(|frame| draw(frame, &client, &mut Display::new(8)))
             .unwrap();
 
         // Each window's single present line gets a 4-wide gutter ("  1 ").
-        // The top window's label is its path's basename (G5-3); the bottom
-        // window never got a `ViewInfo`, so it falls back to `[scratch]`.
+        // The top window's label is its path's basename; the bottom window
+        // never got a `ViewInfo`, so it falls back to `[scratch]`.
         let backend = terminal.backend();
         assert_eq!(row_text(backend, 0, 80).trim_end(), "  1 top window");
         assert_eq!(row_text(backend, 11, 80).trim_end(), "top.txt");
@@ -1938,8 +1934,8 @@ mod tests {
 
     #[test]
     fn draw_falls_back_to_the_single_view_when_no_layout_is_cached() {
-        // Pre-handshake, before any `LayoutUpdate` (G3-6): `draw` must still
-        // paint the one cached view across the whole frame.
+        // Pre-handshake, before any `LayoutUpdate`: `draw` must still paint
+        // the one cached view across the whole frame.
         let client = client_with(vec![snapshot(ViewId(1), "solo", 2)], None);
 
         let mut terminal = Terminal::new(TestBackend::new(12, 3)).unwrap();
@@ -1954,9 +1950,9 @@ mod tests {
 
     #[test]
     fn a_window_rect_exceeding_the_frame_clamps_instead_of_panicking() {
-        // A resize racing an in-flight `LayoutUpdate` (G3-3) can hand the TUI
-        // a rect the server computed against a larger size than the frame it
-        // is actually painting now. `clamp_to_frame` must keep this from
+        // A resize racing an in-flight `LayoutUpdate` can hand the TUI a rect
+        // the server computed against a larger size than the frame it is
+        // actually painting now. `clamp_to_frame` must keep this from
         // panicking ratatui's buffer indexing.
         let layout = Layout {
             windows: vec![
@@ -1986,7 +1982,7 @@ mod tests {
         );
     }
 
-    // ── Window status labels (G5-3) ─────────────────────────────────────
+    // ── Window status labels ────────────────────────────────────────────
 
     #[test]
     fn a_window_of_a_split_is_labeled_by_its_name() {
@@ -2022,7 +2018,7 @@ mod tests {
         assert_eq!(row(5), "a b^[");
     }
 
-    // ── Line-number gutter and past-EOF markers (G4-3) ─────────────────
+    // ── Line-number gutter and past-EOF markers ────────────────────────
 
     #[test]
     fn numbered_gutter_prefixes_present_lines_and_is_dim() {
@@ -2448,7 +2444,7 @@ mod tests {
     fn narrow_window_drops_the_gutter() {
         // Gutter width would be 4; an area only 4 cells wide leaves no room
         // for the gutter plus at least one text cell, so the gutter is
-        // dropped entirely rather than squeezed to nothing (G4-3).
+        // dropped entirely rather than squeezed to nothing.
         let view = multi_line_view(&["abcdef"], 0, 0, 0);
         let mut terminal = Terminal::new(TestBackend::new(4, 3)).unwrap();
         terminal

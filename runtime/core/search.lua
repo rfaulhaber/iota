@@ -1,14 +1,14 @@
 -- iota standard library (core): search (docs/search.org).
 --
--- The paradigm-neutral incremental-search machinery (§6): a per-view session
--- driving the `search` line-entry state (modeled on the command line, §9.7),
+-- The paradigm-neutral incremental-search machinery: a per-view session
+-- driving the `search` line-entry state (modeled on the command line),
 -- viewport match overlays, and the repeat / toggle / select commands.
 -- Trigger keys, prompt style, and jump policy are package policy
 -- (runtime/vim, runtime/cua); no bindings are defined here.
 
 iota.search = iota.search or {}
 
--- Package-tunable policy (docs/search.org §6): `keep_highlight` leaves the
+-- Package-tunable policy (docs/search.org): `keep_highlight` leaves the
 -- match overlay up after an accepted search (vim's hlsearch model;
 -- `search-clear` takes it down). `smart_case` resolves an unset case toggle
 -- from the pattern (all-lowercase means insensitive). `rest(buf, pos)` says
@@ -24,7 +24,7 @@ iota.search.config = {
 -- sessions, and packages seed it (vim's `*`/`#` word search).
 iota.search.last = nil
 
--- ── Query builder (docs/search.org §4) ───────────────────────────────────
+-- ── Query builder (docs/search.org) ──────────────────────────────────────
 --
 -- Sugar over the plain spec table that `buffer:find_all` / `buffer:find` /
 -- `buffer:replace_all` accept. The built data lives under `.spec` so method
@@ -66,13 +66,13 @@ function Query:whole_word()
 end
 
 -- Restrict execution to the byte range [from, to). Range edges act as text
--- boundaries for anchors and \b (docs/search.org §3).
+-- boundaries for anchors and \b (docs/search.org).
 function Query:in_range(from, to)
   self.spec.in_range = { from = from, to = to }
   return self
 end
 
--- ── The incremental-search session (docs/search.org §6) ──────────────────
+-- ── The incremental-search session (docs/search.org) ─────────────────────
 
 local sessions = {}  -- view id → live entry-state session
 
@@ -110,7 +110,7 @@ local function echo(session)
   elseif session.matches then
     -- A pending background scan means the count so far covers only a window
     -- of the buffer: `n+?` until the whole-buffer result arrives
-    -- (docs/search.org §7).
+    -- (docs/search.org).
     local total = #session.matches
       .. (session.pending and "+?" or (session.clipped and "+" or ""))
     suffix = "  " .. (session.current or 0) .. "/" .. total
@@ -127,7 +127,7 @@ local function primary_of(cursors)
 end
 
 -- Paint all matches, the current one last: its same-range span is later in
--- set order, so it wins the overlay merge (docs/search.org §5). Zero-width
+-- set order, so it wins the overlay merge (docs/search.org). Zero-width
 -- matches paint nothing.
 local function paint(view, matches, current)
   local spans = {}
@@ -150,7 +150,7 @@ end
 -- Move only the primary cursor to cover `range`, selected (anchor = start,
 -- head = end) unless the package asked for a bare caret at the start. Other
 -- cursors stay where they are: search moves only the primary, and the cursor
--- set is kept (§6).
+-- set is kept.
 local function jump(ctx, range, select)
   local sels, primary = {}, 1
   for i, cur in ipairs(ctx.view:cursors()) do
@@ -204,13 +204,14 @@ local function restore_origin(ctx, session)
   ctx.view:set_selections(session.origin, session.origin_primary)
 end
 
--- The range the synchronous search runs over (docs/search.org §7). At or under
+-- The range the synchronous search runs over (docs/search.org). At or under
 -- `__sync_max`, or whenever the background machinery is absent, it is nil,
 -- meaning the whole buffer. Above that, it is a window of that size centered
 -- on the anchor. The follow-caret clamp keeps the viewport near the anchor,
 -- and the window is orders of magnitude taller than a screen, so on-screen
--- matches paint instantly while `search_scan` finds the rest. Edges snap
--- outward to char boundaries; window drift by a character is harmless.
+-- matches paint instantly while `search_scan` finds the rest. Edges step
+-- outward to grapheme cluster boundaries; window drift by a character is
+-- harmless.
 local function sync_range(ctx, session)
   local limit = iota.search.__sync_max
   local len = ctx.buffer:len_bytes()
@@ -226,11 +227,11 @@ end
 
 -- Re-run the search; refresh overlay, cursor, and echo. An invalid pattern
 -- keeps the session alive: the error echoes, the overlay clears and typing
--- continues (§12). With no match (or none yet), a live session returns the
+-- continues. With no match (or none yet), a live session returns the
 -- cursor to its origin rather than stranding it on a stale jump. Over the
 -- sync threshold, only the anchor window is searched here. The whole-buffer
 -- scan runs in the background and is installed through `__install`, and each
--- keystroke supersedes the last scan (S-12). A keystroke that stops needing
+-- keystroke supersedes the last scan. A keystroke that stops needing
 -- the scan (shrunk buffer, empty pattern, typo) cancels the in-flight one
 -- instead.
 local function refresh(ctx, session)
@@ -274,7 +275,7 @@ local function refresh(ctx, session)
   echo(session)
 end
 
--- Install a completed whole-buffer scan (docs/search.org §7). Rust calls this
+-- Install a completed whole-buffer scan (docs/search.org). Rust calls this
 -- only after its generation and version checks pass, so the ranges are valid
 -- for the buffer as it stands; a session that ended in a same-tick race (the
 -- scan is canceled at leave) makes this a no-op. This does the second half of
@@ -395,9 +396,9 @@ local function history_next(ctx)
 end
 
 -- No count/register rules: every key is pattern text. Counts belong to the
--- enclosing state's repeat bindings (`3n`), following the `f`/`;` precedent
--- (§9.6). The state is `exclusive` for the same reason as the command line:
--- keys the prompt does not bind must not edit the document under it.
+-- enclosing state's repeat bindings (`3n`), following the `f`/`;` precedent.
+-- The state is `exclusive` for the same reason as the command line: keys the
+-- prompt does not bind must not edit the document under it.
 iota.state.define("search", {
   cursor = "bar",
   exclusive = true,
@@ -410,7 +411,8 @@ iota.state.define("search", {
   keymaps = {
     ["<cr>"]    = { run = accept, desc = "Accept the search, leaving the caret at the match" },
     ["<esc>"]   = { run = cancel, desc = "Cancel the search, returning to where it began" },
-    -- C-g in a text-entry state is the local cancel, like <esc> (§9, CG1-8).
+    -- C-g in a text-entry state is the local cancel, like <esc>
+    -- (docs/async-loop.org).
     ["C-g"]     = { run = cancel, desc = "Cancel the search, returning to where it began" },
     ["<bs>"]    = { run = backspace, desc = "Delete the last pattern character" },
     ["<up>"]    = { run = history_prev, desc = "Recall the previous search pattern" },
@@ -418,7 +420,7 @@ iota.state.define("search", {
   },
 })
 
--- Begin incremental search on the view (docs/search.org §6). opts:
+-- Begin incremental search on the view (docs/search.org). opts:
 --   direction = "forward" (default) | "backward"
 --   live      = jump to the current match as the pattern grows (default true)
 --   select    = land with the match selected (default true; vim passes
@@ -449,7 +451,7 @@ function iota.search.start(ctx, opts)
     origin_primary = primary_index,
     anchor = math.min(primary.anchor, primary.head),
     -- The acting connection, so a background scan's install can route its
-    -- count echo back to whoever is typing (docs/search.org §7).
+    -- count echo back to whoever is typing (docs/search.org).
     client = ctx.client,
   }
   ring():reset()
@@ -465,7 +467,7 @@ iota.command.define("search-backward", function(ctx)
   iota.search.start(ctx, { direction = "backward" })
 end, { desc = "Start an incremental search backward" })
 
--- ── Repeat, toggles, select-all (docs/search.org §6) ─────────────────────
+-- ── Repeat, toggles, select-all (docs/search.org) ────────────────────────
 
 -- The n-th match stepping from `pos` (exclusive) in one direction, with
 -- wrap-around; returns the index and whether the step wrapped.
@@ -490,7 +492,7 @@ end
 -- Repeat the active or last accepted search from the primary cursor,
 -- honoring a count. `reverse` flips the stored direction (vim's N).
 -- The search re-runs every time, which costs microseconds and stays correct
--- under any edits (S-3).
+-- under any edits.
 local function repeat_search(ctx, reverse)
   local session = sessions[ctx.view:id()]
   local last = session or iota.search.last
@@ -547,7 +549,7 @@ iota.command.define("search-toggle-case", function(ctx) toggle(ctx, "case_insens
 iota.command.define("search-toggle-word", function(ctx) toggle(ctx, "whole_word") end, { desc = "Toggle whole-word matching in the active search" })
 
 -- Turn the matches of the active (or last) search into the cursor set. This
--- is the bridge to kakoune/helix-style editing (§6): one selection per match,
+-- is the bridge to kakoune/helix-style editing: one selection per match,
 -- with zero-width matches skipped. Closes an open search session first.
 iota.command.define("search-select-all", function(ctx)
   local session = sessions[ctx.view:id()]
@@ -586,10 +588,10 @@ iota.command.define("search-clear", function(ctx)
   iota.status("")
 end, { desc = "Clear the search match highlight" })
 
--- ── Replace (docs/search.org §8) ─────────────────────────────────────────
+-- ── Replace (docs/search.org) ────────────────────────────────────────────
 
 -- Replace every match of `spec` in `buffer` as one batch: one version bump,
--- one undo node (§8.1). At or under the sync threshold (or when the
+-- one undo node. At or under the sync threshold (or when the
 -- background machinery is absent, or the spec is range-scoped) this is the
 -- synchronous `buffer:replace_all`. Over it, this follows the gather-async /
 -- apply-sync pattern: the op batch is built on a worker from a snapshot while
@@ -616,11 +618,11 @@ function iota.search.replace_all(buffer, spec, replacement)
 end
 
 -- `replace <pattern> <replacement>`: replace every match in the buffer as
--- one batch / one undo node (§8.1; the engine refuses sets clipped at the
+-- one batch / one undo node (the engine refuses sets clipped at the
 -- cap rather than silently replacing a prefix). Command-line tokenization
 -- splits on whitespace, so a pattern with spaces goes through the prompts
--- (bare `replace`: a prompted value is the whole line, docs/commands.org
--- MX-4) or vim's `:s///` (runtime/vim/ex.lua).
+-- (bare `replace`: a prompted value is the whole line, docs/commands.org)
+-- or vim's `:s///` (runtime/vim/ex.lua).
 iota.command.define("replace", function(ctx, pattern, replacement)
   local count, err = iota.search.replace_all(ctx.buffer, { pattern = pattern }, replacement)
   if not count then
@@ -639,13 +641,13 @@ end, {
   },
 })
 
--- ── Interactive replace (docs/search.org §8.3) ───────────────────────────
+-- ── Interactive replace (docs/search.org) ────────────────────────────────
 --
 -- A per-view query-replace session over the `replace-pending` state:
 -- y replaces the candidate and advances, n skips, ! replaces all remaining,
 -- q/<esc>/<cr> stop. Runs from the cursor to the end of the buffer, no
 -- wrap (emacs's rule). Each accepted replacement is its own command
--- dispatch, hence its own undo node (S-7).
+-- dispatch, hence its own undo node.
 
 local rsessions = {}  -- view id → interactive-replace session
 
@@ -742,7 +744,7 @@ end
 -- Step past the current candidate, whose text now ends at `to`. `at` is
 -- where a fresh gather would resume: past a zero-width match by one scalar,
 -- not one cluster, since the next match may begin at the very next scalar
--- (docs/text-units.org TU-6), and on the next line when each line gets one.
+-- (docs/text-units.org), and on the next line when each line gets one.
 local function rp_step(ctx, session, to, empty)
   local buf = ctx.buffer
   local at = to
@@ -799,7 +801,7 @@ local function rp_skip(ctx, session)
 end
 
 -- Replace everything from the current candidate to the end of the range as
--- one batch, so the tail is one undo node, matching §8.1.
+-- one batch, so the tail is one undo node, matching replace all.
 local function rp_all(ctx, session)
   local buf = ctx.buffer
   local spec = rp_spec(session, session.candidate.from, rp_end(session, buf))
@@ -854,7 +856,7 @@ iota.state.define("replace-pending", {
   },
 })
 
--- Begin interactive replace from the primary cursor (docs/search.org §8.3)
+-- Begin interactive replace from the primary cursor (docs/search.org)
 -- to the end of the buffer. opts take the spec flags, `in_range` among them
 -- to run over `{ from, to }` instead; the pattern defaults from the last
 -- search when omitted (nil pattern + a last search → its pattern and flags).

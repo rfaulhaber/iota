@@ -2,13 +2,13 @@
 //!
 //! These run in the background domain (tokio worker threads). The interactive
 //! path never calls them directly; they are the job bodies behind the
-//! dispatcher's `io` yield effect (`docs/async-loop.org` §8): a command
+//! dispatcher's `io` yield effect (`docs/async-loop.org`): a command
 //! parks at the yield, the scheduler runs the future, and the completion
 //! resumes the coroutine on the main thread.
 //!
 //! The functions are narrow: load constructs a `Buffer`, and save transcribes
 //! one to disk atomically. Unless forced, save refuses a file that changed on
-//! disk since the buffer recorded it (`docs/async-loop.org` §8.5).
+//! disk since the buffer recorded it (`docs/async-loop.org`).
 //! Higher-level concerns (where to save, when to save, what to do on failure)
 //! are handled in Lua.
 
@@ -21,14 +21,14 @@ use crate::encoding;
 use crate::error::{Error, Result};
 
 /// What a buffer recorded about the file it was read from or last written
-/// to (docs/async-loop.org §8.5, F1-1): enough of the metadata to notice
-/// that another program has written the file since. Recorded by [`load_buffer`]
-/// before the read and by [`write_atomic`] from the temp file it renames
-/// into place (F1-2); compared by the write before it replaces the target
-/// (F1-3).
+/// to (docs/async-loop.org): enough of the metadata to notice that another
+/// program has written the file since. Recorded by [`load_buffer`] before the
+/// read and by [`write_atomic`] from the temp file it renames into place;
+/// compared by the write before it replaces the target.
 ///
-/// Mtime alone misses a same-size rewrite within one timestamp tick; the
-/// size and, on Unix, the device/inode pair close most of that gap.
+/// Mtime alone misses a rewrite within one timestamp tick. The size catches
+/// one that changes the length and, on Unix, the device/inode pair one that
+/// renamed a new file over the old, which closes most of that gap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileIdentity {
     modified: Option<SystemTime>,
@@ -54,7 +54,7 @@ impl FileIdentity {
     }
 
     /// The identity as one field of a crash-recovery journal's header
-    /// (workspaces_sessions.org WS-19): the modification time, the length
+    /// (docs/workspaces_sessions.org): the modification time, the length
     /// and, on Unix, the device and inode, comma-separated. The time is
     /// `none` when the platform reported none, else seconds and nanoseconds
     /// from the epoch, with a leading `-` for a time before it. Never holds a
@@ -80,7 +80,7 @@ impl FileIdentity {
     /// Parse [`to_header`](Self::to_header)'s form; `None` for anything else.
     /// A Unix build needs the device and inode, because without them the
     /// identity could never compare equal to a stat's. Any other build
-    /// ignores them.
+    /// writes neither and rejects a header that has them.
     pub fn from_header(field: &str) -> Option<Self> {
         let mut parts = field.split(',');
         let modified = match parts.next()? {
@@ -135,7 +135,7 @@ fn parse_header_time(text: &str) -> Option<SystemTime> {
     }
 }
 
-/// What a save expects to find at its target before replacing it (F1-3).
+/// What a save expects to find at its target before replacing it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expected {
     /// Replace whatever is there: a forced save.
@@ -163,8 +163,8 @@ impl Expected {
     }
 }
 
-/// The F1-3 comparison: `current` is what the write found at `target`
-/// (`None` for nothing).
+/// The conflict check: `current` is what the write found at `target` (`None`
+/// for nothing).
 fn check_expected(
     target: &Utf8Path,
     expected: Expected,
@@ -196,7 +196,7 @@ fn check_expected(
 /// writer appears and a device may never end, so anything else is refused on
 /// its metadata, without being opened.
 pub async fn load_buffer(path: &Utf8Path) -> Result<Buffer> {
-    // The identity is taken *before* the bytes (F1-2): a foreign write landing
+    // The identity is taken *before* the bytes: a foreign write landing
     // between the two calls then pairs new bytes with an old identity, which
     // causes a spurious conflict on the next save but never a silent
     // overwrite. Symlinks are followed, since the referent is what a save's
@@ -223,8 +223,8 @@ pub async fn load_buffer(path: &Utf8Path) -> Result<Buffer> {
 /// file looks like (modes, symlinks, hard links). Refuses to save while
 /// `buffer.is_lossy_load()` is true and refuses if the buffer has no
 /// `file_path`. Unless `force`, refuses a file that changed on disk since
-/// the buffer recorded it (`Error::ChangedOnDisk`, docs/async-loop.org
-/// §8.5) and one the process may not write (`Error::ReadOnly`). On success,
+/// the buffer recorded it (`Error::ChangedOnDisk`, docs/async-loop.org) and
+/// one the process may not write (`Error::ReadOnly`). On success,
 /// clears the buffer's modified flag and records the written file's identity.
 pub async fn save_buffer(buffer: &mut Buffer, force: bool) -> Result<()> {
     if buffer.is_lossy_load() {
@@ -302,7 +302,7 @@ pub async fn save_buffer(buffer: &mut Buffer, force: bool) -> Result<()> {
 /// permissions and symlink semantics there are a separate model, and a
 /// read-only file there fails the rename itself.
 ///
-/// On every platform the write checks the target against `expected` (F1-3)
+/// On every platform the write checks the target against `expected`
 /// before it writes anything and again right before the rename, since the
 /// fsync between them can take long enough for another program to write the
 /// file. A mismatch is `Error::ChangedOnDisk` with the target untouched. A
@@ -311,8 +311,7 @@ pub async fn save_buffer(buffer: &mut Buffer, force: bool) -> Result<()> {
 /// about.
 ///
 /// Returns the identity of the file it renamed into place, read off the temp
-/// file before the rename so it cannot describe another program's write
-/// (F1-2).
+/// file before the rename so it cannot describe another program's write.
 pub async fn write_atomic(
     target: &Utf8Path,
     bytes: Vec<u8>,
@@ -353,7 +352,7 @@ pub async fn write_atomic_private(target: &Utf8Path, bytes: Vec<u8>) -> Result<F
     }
 }
 
-/// Owner-only, for state files (WS-15).
+/// Owner-only, for state files.
 const PRIVATE_FILE_MODE: u32 = 0o600;
 
 /// Mode requested for a file the save creates. The umask filters it, so this
@@ -645,7 +644,7 @@ pub fn create_private_dirs(dir: &Utf8Path) -> std::io::Result<()> {
 /// directory if it is missing. This tries the creation instead of inspecting
 /// metadata, so that permissions, a read-only filesystem and a file in the way
 /// all give the same answer. Synchronous, for the one caller that needs the
-/// answer before going on (a quit, WS-21).
+/// answer before going on (a quit).
 pub fn can_write_private(dir: &Utf8Path) -> bool {
     create_private_dirs(dir).is_ok() && tempfile::NamedTempFile::new_in(dir).is_ok()
 }
@@ -676,10 +675,10 @@ pub async fn set_aside(path: &Utf8Path) -> Result<()> {
     .map_err(|join_err| Error::Io(std::io::Error::other(join_err)))?
 }
 
-// ── Crash-recovery journals (workspaces_sessions.org WS-19) ──────────
+// ── Crash-recovery journals (docs/workspaces_sessions.org) ───────────
 
-/// The most buffer text a journal holds: a larger buffer is not journaled
-/// (WS-20), and a larger journal is not read.
+/// The most buffer text a journal holds: a larger buffer is not journaled,
+/// and a larger journal is not read.
 pub const JOURNAL_TEXT_CAP: usize = 16 * 1024 * 1024;
 
 /// How much of a journal is read for its header, and the allowance for the
@@ -802,8 +801,8 @@ fn malformed(path: &Utf8Path, reason: String) -> Error {
 /// created (owner-only) if missing and the file is written owner-only, since
 /// it holds the user's text. Unlike [`write_atomic`] the directory is not
 /// fsynced after the rename, because losing the last few seconds of a journal
-/// on power loss is acceptable (WS-20). A path or root holding a tab or a
-/// newline cannot be written into the one-line header and is an error.
+/// on power loss is acceptable. A path or root holding a tab or a newline
+/// cannot be written into the one-line header and is an error.
 pub async fn write_journal(
     path: &Utf8Path,
     header: &JournalHeader,
@@ -1230,7 +1229,7 @@ mod tests {
         assert_eq!(fs_err::metadata(&a).unwrap().nlink(), 1);
     }
 
-    // ── F1: save-time conflict detection (docs/async-loop.org §8.5) ────
+    // ── Save-time conflict detection (docs/async-loop.org) ─────────────
 
     fn identity_of(path: &Utf8Path) -> FileIdentity {
         FileIdentity::from_metadata(&fs_err::metadata(path).unwrap())
@@ -1689,7 +1688,7 @@ mod tests {
         }
     }
 
-    // ── Journals (workspaces_sessions.org WS-19) ─────────────────────
+    // ── Journals (docs/workspaces_sessions.org) ──────────────────────
 
     #[test]
     fn an_identity_round_trips_through_its_header_field() {

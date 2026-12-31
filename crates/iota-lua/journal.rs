@@ -1,21 +1,20 @@
-//! The crash-recovery journal (`docs/workspaces_sessions.org` WS-19..WS-21,
-//! §6.1): a content snapshot of every modified buffer under
-//! `<state>/journal/`, written on an idle-driven Rust timer and removed on
-//! every transition to clean.
+//! The crash-recovery journal (`docs/workspaces_sessions.org`): a content
+//! snapshot of every modified buffer under `<state>/journal/`, written on an
+//! idle-driven Rust timer and removed on every transition to clean.
 //!
-//! The AL1-1 wake-source pattern shared with `lsp` and `watch`: `install`,
+//! The wake-source pattern shared with `lsp` and `watch`: `install`,
 //! `set_waker`, a per-segment `note_edits` sweep, and a `drain` on the
 //! doorbell. `flush` runs as the serve loop ends (hot exit), and a command that
 //! is about to end it flushes first and waits for the writes, so that when it
-//! tells the user what was kept, it has checked that on disk (WS-21).
+//! tells the user what was kept, it has checked that on disk.
 //!
 //! A process owns the journals it wrote — named for its instance — and the
-//! foreign ones it adopted by recovering them (WS-22); it writes and removes
-//! only those, and only the others are ever listed for recovery. Writes and
+//! foreign ones it adopted by recovering them; it writes and removes only
+//! those, and only the others are ever listed for recovery. Writes and
 //! removals are jobs on the scheduler, outside any command, so the `C-g`
 //! sweep never touches them; each claims its file in the io staging's
-//! in-flight set, which keeps one writer per file and makes the shutdown
-//! drain wait for it. The jobs capture the staging handle, a channel and the
+//! in-flight set, which keeps one writer per file and makes the shutdown drain
+//! wait for it. The jobs capture the staging handle, a channel and the
 //! doorbell, never the `Lua`.
 
 use std::collections::{HashMap, HashSet};
@@ -43,8 +42,7 @@ use crate::scheduler::Scheduler;
 use crate::ui::{self, UiEffect};
 use crate::view::io_refusal;
 
-/// How long every buffer must sit unchanged before the journal writes
-/// (WS-20).
+/// How long every buffer must sit unchanged before the journal writes.
 pub const JOURNAL_IDLE: Duration = Duration::from_secs(3);
 
 /// The longest a change waits for its journal while changes keep coming.
@@ -61,7 +59,7 @@ static INSTALLS: AtomicU64 = AtomicU64::new(0);
 /// and nothing changes.
 const JOURNAL_RECHECK: Duration = Duration::from_secs(30);
 
-/// The longest a quit waits for the journal's writes (WS-21).
+/// The longest a quit waits for the journal's writes.
 const FLUSH_WAIT: Duration = Duration::from_secs(5);
 
 /// The newest journal write spawned for a buffer.
@@ -971,7 +969,7 @@ fn spawn_write(state: &JournalState, staging: IoStaging, job: WriteJob) {
             store,
         } = job;
         // Materializing the snapshot scales with the buffer, so it happens
-        // here rather than on the keystroke path (as in the AL2-3 save).
+        // here rather than on the keystroke path (as in a save).
         let text = store.slice(0..store.len_bytes());
         let result = core_io::write_journal(&file, &header, text)
             .await
@@ -1049,7 +1047,7 @@ fn fire_journal_tick(lua: &Lua) {
     }
 }
 
-// ── Recovery (WS-22) ─────────────────────────────────────────────────
+// ── Recovery ─────────────────────────────────────────────────────────
 
 /// What a listing job needs: where to look, which file's journals, and
 /// which journals are this process's own.
@@ -1206,10 +1204,11 @@ pub(crate) async fn read_recovery(
 }
 
 /// The recovered buffer's journal is `file` for now, and the next tick writes
-/// the buffer's own in its place, retiring `file` once that has landed. The
-/// text stays on disk throughout, even when `file` itself has gone since it
-/// was read. The own journal records the file as it is today. The buffer's
-/// previous journal, if another, is given up.
+/// the buffer's own in its place, retiring `file` once that has landed, so the
+/// text stays on disk in the meantime. A `file` that has gone since it was read
+/// leaves no copy on disk until that tick writes one. The own journal records
+/// the file as it is today. The buffer's previous journal, if another, is
+/// given up.
 fn adopt(lua: &Lua, id: BufferId, file: Utf8PathBuf, version: u64) {
     if let Some(mut state) = lua.app_data_mut::<JournalState>() {
         let state = &mut *state;
@@ -1269,7 +1268,7 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
     };
 
     // Registers a change for the tick's deadline with no buffer behind it.
-    // This is how the session's dirty flag reaches the tick (WS-20).
+    // This is how the session's dirty flag reaches the tick.
     recovery.set(
         "__arm",
         lua.create_function(|lua, ()| {
@@ -1320,14 +1319,14 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // One round of a flush a command waits for (WS-21): journal every unsaved
-    // buffer the policy allows, as `flush` does at the exit. `limit` is when to
-    // give up. It is nil on the first round, which also retries writes that
-    // failed before, and later rounds pass back the limit returned. Returns
-    // whether another round is needed once the `journal_wait` effect has
-    // resumed, the limit, and how many milliseconds are left of it. When no
-    // other round is needed, every buffer's journal is settled for the segment
-    // the last one ran in.
+    // One round of a flush a command waits for: journal every unsaved buffer
+    // the policy allows, as `flush` does at the exit. `limit` is when to give
+    // up. It is nil on the first round, which also retries writes that failed
+    // before, and later rounds pass back the limit returned. Returns whether
+    // another round is needed once the `journal_wait` effect has resumed, the
+    // limit, and how many milliseconds are left of it. When no other round is
+    // needed, every buffer's journal is settled for the segment the last one
+    // ran in.
     recovery.set(
         "__flush",
         lua.create_function(|lua, limit: Option<u64>| {
@@ -1527,7 +1526,7 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
-/// A listing row as Lua sees it (§6.2).
+/// A listing row as Lua sees it.
 fn row_table(lua: &Lua, row: JournalRow) -> mlua::Result<Table> {
     let table = lua.create_table()?;
     table.set("file", row.file.as_str())?;
@@ -1849,7 +1848,7 @@ mod tests {
             .unwrap();
     }
 
-    // ── The thread boundary (docs/workspaces_sessions.org §10) ───────
+    // ── The thread boundary (docs/workspaces_sessions.org) ───────────
 
     /// The journal has no thread of its own; its off-main-thread work is
     /// the closures it hands the scheduler — the timer, a write, an orphan
@@ -1894,7 +1893,7 @@ mod tests {
         );
     }
 
-    // ── Cadence (WS-20) ──────────────────────────────────────────────
+    // ── Cadence ──────────────────────────────────────────────────────
 
     #[tokio::test]
     async fn a_change_is_journaled_after_the_idle_wait_and_not_before() {
@@ -2096,7 +2095,7 @@ mod tests {
         assert!(f.journals().is_empty());
     }
 
-    // ── Cleanup on every transition to clean (WS-21) ─────────────────
+    // ── Cleanup on every transition to clean ─────────────────────────
 
     #[tokio::test]
     async fn a_save_removes_the_journal() {
@@ -2505,7 +2504,7 @@ mod tests {
         assert!(journalable(&f), "a landed write clears the failure");
     }
 
-    // ── Rechecks, and what counts as kept (WS-20/WS-21) ──────────────
+    // ── Rechecks, and what counts as kept ────────────────────────────
 
     impl Fixture {
         /// Run a recheck, and let what it starts land: first the look for
@@ -2682,7 +2681,7 @@ mod tests {
         assert_eq!(report_unkept(f.rt.lua()), 0, "declined, not failed");
     }
 
-    // ── Listing and recovery (WS-22) ─────────────────────────────────
+    // ── Listing and recovery ─────────────────────────────────────────
 
     #[tokio::test]
     async fn the_listing_holds_the_foreign_journals_newest_first() {

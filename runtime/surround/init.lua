@@ -1,15 +1,14 @@
 -- iota package: surround — add, change and delete the pair around text.
 --
 -- A requirable package (`require("surround")`) and the manual's worked example
--- of an extension (docs/manual/extending.org, docs/documentation_and_polish.org
--- DP-22). It is written against the public API alone (a test checks that every
--- `iota.*` call in this file has an entry in the Lua API reference) and it
--- binds no keys: the guide gives a recipe for each keybinding package, and a
--- user's `init.lua` binds what it likes. Its paradigm-neutral interface is
--- three commands (`surround-add`, `surround-change`, `surround-delete`), the
--- functions they wrap, text objects `i<key>` / `a<key>` for every registered
--- pair, a registry for user pairs, and a one-key reader that a recipe uses to
--- read the pair's name.
+-- of an extension (docs/manual/extending.org). It is written against the
+-- public API alone (a test checks that every `iota.*` call in this file has an
+-- entry in the Lua API reference) and it binds no keys: the guide gives a
+-- recipe for each keybinding package, and a user's `init.lua` binds what it
+-- likes. Its paradigm-neutral interface is three commands (`surround-add`,
+-- `surround-change`, `surround-delete`), the functions they wrap, text objects
+-- `i<key>` / `a<key>` for every registered pair, a registry for user pairs, and
+-- a one-key reader that a recipe uses to read the pair's name.
 
 iota.surround = iota.surround or {}
 
@@ -35,10 +34,11 @@ local function describe(spec)
 end
 
 -- ── Finding the enclosing pair ──────────────────────────────────────────────
--- Each finder returns `{ from, to, open_len, close_len }` (the span of the
--- whole pair, closer included, and the width of each half) or nil. Offsets
--- are the buffer's (0-based); the scans run over Lua strings, whose indices
--- are 1-based, so each hit is converted once.
+-- `enclosing` and `tag_halves` return `{ from, to, open_len, close_len }` (the
+-- span of the whole pair, closer included, and the width of each half) or nil;
+-- the finders for plain pairs return where the two halves start. Offsets are
+-- the buffer's (0-based); the scans run over Lua strings, whose indices are
+-- 1-based, so each hit is converted once.
 
 -- Every start of `needle` in `s`, 1-based, non-overlapping, as plain text.
 local function occurrences(s, needle)

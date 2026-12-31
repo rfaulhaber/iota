@@ -1,14 +1,14 @@
-//! The modal prompt overlay (GC-3, GU-12): deferred answers to
-//! `ServerRequest::Prompt`. The GUI cannot block inside the `on_prompt`
-//! callback the way the TUI does, because the keys that would answer arrive as
-//! winit events on the loop the callback would block. Intercepted requests are
-//! therefore kept here as overlay state and are answered via `Client::respond`
-//! when the user accepts or cancels.
+//! The modal prompt overlay: deferred answers to `ServerRequest::Prompt`. The
+//! GUI cannot block inside the `on_prompt` callback the way the TUI does,
+//! because the keys that would answer arrive as winit events on the loop the
+//! callback would block. Intercepted requests are therefore kept here as
+//! overlay state and are answered via `Client::respond` when the user accepts
+//! or cancels.
 //!
 //! [`PromptInput`] is the pure line-editing state machine, fed protocol
 //! [`KeyEvent`]s (the output of `key::to_protocol`) so it is unit-testable
-//! without winit. It is the TUI's `PromptLine` (G4-7) plus a real caret,
-//! since the GUI draws one.
+//! without winit. It is the TUI's `PromptLine` plus a real caret, since the
+//! GUI draws one.
 
 use iota_protocol::{KeyCode, KeyEvent, RequestId};
 

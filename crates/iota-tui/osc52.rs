@@ -1,4 +1,4 @@
-//! OSC 52 clipboard-write escape sequences (P4-23).
+//! OSC 52 clipboard-write escape sequences.
 //!
 //! Over OSC 52 the terminal itself handles the system clipboard, so a clipboard
 //! write means emitting an escape sequence on the TUI's own stdout, not calling

@@ -1,10 +1,10 @@
-//! Where a line wider than its window breaks into rows (docs/display.org
-//! DV-8): at the last space that fits, or between grapheme clusters when none
-//! does. In cells, for a client that paints in them: the terminal client hands
-//! over the clusters its `width` module measures, each tab already expanded to
-//! the width it has counted from the start of the line. The GUI breaks lines
-//! with its text library and does not use this module, as clients need not
-//! break at the same places.
+//! Where a line wider than its window breaks into rows (docs/display.org): at
+//! the last space that fits, or between grapheme clusters when none does. In
+//! cells, for a client that paints in them: the terminal client hands over the
+//! clusters its `width` module measures, each tab already expanded to the width
+//! it has counted from the start of the line. The GUI breaks lines with its
+//! text library and does not use this module, as clients need not break at the
+//! same places.
 
 /// One grapheme cluster, as far as breaking is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

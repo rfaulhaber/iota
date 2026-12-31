@@ -8,10 +8,10 @@
 //! by default; the coalescing and hold primitives (DESIGN §7) let Lua group
 //! more than one transaction into a node.
 //!
-//! The motion and boundary logic here is an interim Rust stand-in: real
-//! motions are `(cursor, count) -> region` Lua functions (keymap design §9,
-//! Slice C). Until then, a handful of named directions cover the baseline
-//! keymap.
+//! Motions that operators compose with are Lua functions registered through
+//! `iota.motion.define` (docs/keymap-state-mode.org). The handful of named
+//! directions here, behind `view:move`, cover plain caret movement: one step
+//! each way and the ends of the line.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -78,9 +78,9 @@ impl UserData for ViewHandle {
             })
         });
 
-        // The view's buffer as a handle (W1-5). Rust owns the view→buffer
-        // mapping, so layout save reads it live instead of caching a pairing
-        // in Lua that could go stale if views are ever re-pointed.
+        // The view's buffer as a handle. Rust owns the view→buffer mapping, so
+        // layout save reads it live instead of caching a pairing in Lua that
+        // could go stale if views are ever re-pointed.
         methods.add_method("buffer", |lua, this, ()| {
             Self::with_editor(lua, |editor| {
                 let view = editor.view(this.id).ok_or_else(view_closed)?;
@@ -90,7 +90,8 @@ impl UserData for ViewHandle {
 
         methods.add_method("set_state", |lua, this, name: String| {
             // Record the transition for the router to fire `on_exit`/`on_enter`
-            // hooks after the command (§4.1) — never synchronously here.
+            // hooks after the command (docs/keymap-state-mode.org) — never
+            // synchronously here.
             let from = Self::with_editor_mut(lua, |editor| {
                 let view = editor.view_mut(this.id).ok_or_else(view_closed)?;
                 let from = view.state().to_owned();
@@ -103,7 +104,7 @@ impl UserData for ViewHandle {
             Ok(())
         });
 
-        // ── Overlays (docs/search.org §5) ─────────────────────────────
+        // ── Overlays (docs/search.org) ────────────────────────────────
         // `spans` is an array of `{ from, to, group }`. Theme groups resolve
         // to interned style ids now, at set time (an unknown group degrades
         // to unpainted, like an unmapped capture); offsets validate against
@@ -177,7 +178,7 @@ impl UserData for ViewHandle {
             })
         });
 
-        // ── Background scans (docs/search.org §7, SR-5) ───────────────
+        // ── Background scans (docs/search.org) ────────────────────────
         // Spawn (or supersede) the whole-buffer background scan for this
         // view's search session; the result is installed through
         // `iota.search.__install` and the count echo routes to `client`
@@ -211,10 +212,10 @@ impl UserData for ViewHandle {
 
         // Insert `text` at *every* caret as one batch / undo node. Right-gravity
         // marks move each caret to the end of its own inserted text
-        // (multiple-cursor-semantics.org §5.2); a single cursor is the len==1 case.
-        // `opts.coalesce` joins the buffer's pending undo group instead
-        // (DESIGN §7): `true` = the decision-16 default idle break, a number =
-        // a custom idle in milliseconds.
+        // (docs/multiple-cursor-semantics.org); a single cursor is the len==1
+        // case. `opts.coalesce` joins the buffer's pending undo group instead
+        // (DESIGN §7): `true` = the default idle break, a number = a custom
+        // idle in milliseconds.
         methods.add_method(
             "insert",
             |lua, this, (text, opts): (String, Option<Table>)| {
@@ -247,8 +248,8 @@ impl UserData for ViewHandle {
         );
 
         // Delete one unit — a grapheme cluster unless `opts.unit` is "char"
-        // (docs/text-units.org TU-2) — before every caret as one batch. Each
-        // caret collapses to its deletion start (§5.2); coincident carets merge.
+        // (docs/text-units.org) — before every caret as one batch. Each caret
+        // collapses to its deletion start; coincident carets merge.
         methods.add_method("delete_backward", |lua, this, opts: Option<Table>| {
             let unit = unit_opt(opts.as_ref())?;
             Self::with_editor_mut(lua, |editor| {
@@ -313,7 +314,7 @@ impl UserData for ViewHandle {
         // ── Undo (DESIGN §7) ─────────────────────────────────────────
         // Navigation plus the boundary-policy primitives packages build on.
         // None take positional arguments, so like mark-based mutations they
-        // neither consult nor re-synchronize the staleness guard (§4.2).
+        // neither consult nor re-synchronize the staleness guard (DESIGN §4.2).
 
         methods.add_method("undo", |lua, this, ()| {
             Self::with_editor_mut(lua, |editor| {
@@ -353,7 +354,7 @@ impl UserData for ViewHandle {
             })
         });
 
-        // ── Multi-cursor surface (Slice C) ───────────────────────────
+        // ── Multi-cursor surface ─────────────────────────────────────
 
         // A stable per-view identity for Lua to key transient state on (e.g.
         // the operator-pending slot). Opaque; only equality/identity matters.
@@ -367,7 +368,7 @@ impl UserData for ViewHandle {
         });
 
         // The cursor set in display order, each as `{ anchor, head, kind,
-        // primary }` — the logical "before" snapshot motions/operators read (§3).
+        // primary }` — the logical "before" snapshot motions/operators read.
         // `anchor`/`head` are byte offsets (equal = collapsed caret); `kind` is
         // `"char"|"line"|"block"`; `primary` marks the one primary cursor.
         methods.add_method("cursors", |lua, this, ()| {
@@ -412,13 +413,13 @@ impl UserData for ViewHandle {
             })
         });
 
-        // ── Selection API (keymap-state-mode.org §13.2/§13.3) ─────────
+        // ── Selection API (docs/keymap-state-mode.org) ────────────────
         // The neutral API that a selection-first package (kakoune/helix) or a
         // visual mode builds verbs on. A command reads `cursors()`, computes a
         // new selection set, and writes it back here. None of these change text,
         // so none create an undo node. As cursor motion, though, they commit an
-        // in-progress coalesced group (decision 16) unless it is held; the
-        // next edit snapshots the resulting set as its "before".
+        // in-progress coalesced group unless it is held; the next edit
+        // snapshots the resulting set as its "before".
 
         // Replace the whole cursor set with `selections` (each `{ anchor, head,
         // kind? }`), then normalize (sort by head, merge identical). `primary`
@@ -510,7 +511,7 @@ impl UserData for ViewHandle {
             })
         });
 
-        // The operator primitive (multiple-cursor-semantics.org §4.1, §5.2):
+        // The operator primitive (docs/multiple-cursor-semantics.org):
         // collapse each cursor `i` to `carets[i]` (before-coords), then apply
         // `edits` as one batch — all inside one `transact`, so it is a single
         // undo node and the marks move the carets to their post-edit positions.
@@ -543,16 +544,16 @@ impl UserData for ViewHandle {
             },
         );
 
-        // What is on screen (docs/display.org DV-16), in the window of the
-        // client whose input is running: its 0-based first line and how many
-        // lines it shows. Page motions and any package's paging policy are
-        // built from this. `wraps` says whether a line can take several rows,
-        // so that the last line shown can be cut off. `next_top_line` is the
-        // first line there will be, which differs from `top_line` once a command
-        // has moved the caret away or asked for a line since the last render. It
-        // can also differ when the line count is from before a page, and is then
-        // a guess at where the layout will put the window. A macro's next key
-        // finds both where a render would have put them.
+        // What is on screen (docs/display.org), in the window of the client
+        // whose input is running: its 0-based first line and how many lines it
+        // shows. Page motions and any package's paging policy are built from
+        // this. `wraps` says whether a line can take several rows, so that the
+        // last line shown can be cut off. `next_top_line` is the first line
+        // there will be, which differs from `top_line` once a command has moved
+        // the caret away or asked for a line since the last render. It can also
+        // differ when the line count is from before a page, and is then a guess
+        // at where the layout will put the window. A macro's next key finds
+        // both where a render would have put them.
         methods.add_method("viewport", |lua, this, ()| {
             let buffer = Self::with_editor(lua, |editor| {
                 let view = editor.view(this.id).ok_or_else(view_closed)?;
@@ -578,7 +579,7 @@ impl UserData for ViewHandle {
         // to the lines there are, when it is next drawn. The caret has to be in
         // sight, so from there a window goes on by the least distance that shows
         // it: line 0 with a caret further down puts the caret at the bottom,
-        // whatever the window's height (docs/display.org DV-13).
+        // whatever the window's height (docs/display.org).
         methods.add_method("show_from", |lua, this, line: i64| {
             Self::with_editor_mut(lua, |editor| {
                 let (view, buffer) = editor
@@ -591,8 +592,8 @@ impl UserData for ViewHandle {
 
         // Move the primary caret one step in `direction`; `opts.unit` picks the
         // horizontal step and the boundary a vertical step floors to
-        // (docs/text-units.org TU-2, TU-3). Returns whether the caret moved,
-        // which is what ends a counted loop at the edge of the text.
+        // (docs/text-units.org). Returns whether the caret moved, which is what
+        // ends a counted loop at the edge of the text.
         methods.add_method(
             "move",
             |lua, this, (direction, opts): (String, Option<Table>)| {
@@ -618,19 +619,18 @@ impl UserData for ViewHandle {
             },
         );
 
-        // ── File IO primitives (async-loop.org §8) ────────────────────
+        // ── File IO primitives (docs/async-loop.org) ──────────────────
         // Granular, synchronous, main-thread halves of the save/open effects.
         // Lua's `iota.io.*` shims stage here, yield the `io` effect, and apply
         // here on resume; the atomic write / read runs in between, off-thread.
 
-        // Stage a save (AL2-3) to the buffer's own file, or to `path` when
-        // that names another: see `prepare_save`. Returns the token, or
+        // Stage a save to the buffer's own file, or to `path` when that names
+        // another: see `prepare_save`. Returns the token, or
         // `nil, { code, message }` on refusal.
         //
         // `opts` relaxes the changed-on-disk and read-only checks
-        // (docs/async-loop.org §8.5, `parse_consent`); without it the write
-        // expects the file the buffer recorded, or none where it recorded none
-        // (F1-1).
+        // (docs/async-loop.org, `parse_consent`); without it the write expects
+        // the file the buffer recorded, or none where it recorded none.
         methods.add_method(
             "stage_save",
             |lua, this, (path, opts): (Option<String>, Option<Table>)| {
@@ -652,8 +652,7 @@ impl UserData for ViewHandle {
             commit_save(lua, token)
         });
 
-        // Register intent to open `path` (AL2-4). The only failure is a closed
-        // view.
+        // Register intent to open `path`. The only failure is a closed view.
         methods.add_method("stage_read", |lua, this, path: String| {
             Self::with_editor(lua, |editor| {
                 editor.view(this.id).map(|_| ()).ok_or_else(view_closed)
@@ -661,8 +660,8 @@ impl UserData for ViewHandle {
             io_effects::stage_read(lua, Utf8PathBuf::from(path))
         });
 
-        // Apply a completed open (AL2-4): replace the buffer content in one undo
-        // node, adopt path/encoding/lossy, clear `modified`, and return the open
+        // Apply a completed open: replace the buffer content in one undo node,
+        // adopt path/encoding/lossy, clear `modified`, and return the open
         // status.
         methods.add_method("apply_load", |lua, this, token: u64| {
             let Some(loaded) = io_effects::consume_loaded(lua, token) else {
@@ -711,7 +710,7 @@ impl UserData for ViewHandle {
                 // The rest is about the file, not the text, so no undo touches
                 // it: the file becomes the save target, and
                 // a freshly loaded buffer is unmodified. A missing file loaded
-                // empty still adopts its path so the first save creates it (G5-2).
+                // empty still adopts its path so the first save creates it.
                 if let Some(buffer) = editor.buffer_mut(buffer_id) {
                     // A load into a fresh buffer (empty and never edited:
                     // the scratch buffer the editor starts with, or one an
@@ -753,7 +752,7 @@ pub(crate) enum Consent {
     /// can wait arbitrarily long for the person, so the answer covers that
     /// file and not one written since.
     Seen(FileIdentity),
-    /// `opts.force`: whatever is there (F1-5).
+    /// `opts.force`: whatever is there.
     Any,
 }
 
@@ -777,7 +776,7 @@ pub(crate) fn parse_consent(opts: Option<&Table>) -> mlua::Result<Consent> {
 
 /// Whether `path` is a re-spelling of the file `buffer` already names —
 /// `./a.txt` for `a.txt`, or a way there through a symlinked directory — rather
-/// than a save-as. Only a different target is expected to be absent (F1-1) and
+/// than a save-as. Only a different target is expected to be absent and
 /// rebinds the buffer. A link to the file is a different target: the two are
 /// separate directory entries, and a save to either says which it means.
 fn names_the_same_file(buffer: &Buffer, path: &str) -> bool {
@@ -798,7 +797,7 @@ fn names_the_same_file(buffer: &Buffer, path: &str) -> bool {
 /// The snapshot and version are read under one borrow so they describe the
 /// same instant: the commit compares `version`, not bytes, so the version at
 /// snapshot time is all the staleness check needs. Materializing and encoding
-/// the snapshot happens in the background job, off the keystroke path (AL2-3).
+/// the snapshot happens in the background job, off the keystroke path.
 pub(crate) fn prepare_save(
     id: BufferId,
     buffer: &Buffer,
@@ -859,8 +858,7 @@ pub(crate) fn stage_prepared(
     }
 }
 
-/// Commit a completed save (AL2-3) on the resumed segment, and return its
-/// status.
+/// Commit a completed save on the resumed segment, and return its status.
 pub(crate) fn commit_save(lua: &mlua::Lua, token: u64) -> mlua::Result<MultiValue> {
     let Some(staged) = io_effects::consume_write(lua, token) else {
         return io_refusal(
@@ -906,8 +904,8 @@ fn settle_landed(buffer: &mut Buffer, staged: &io_effects::StagedWrite) {
     }
 }
 
-/// Record on `buffer` what a completed write landed (F1-1) — whether or not
-/// the version gate clears `modified`, since the disk now holds it. A buffer
+/// Record on `buffer` what a completed write landed — whether or not the
+/// version gate clears `modified`, since the disk now holds it. A buffer
 /// re-bound to another path mid-write keeps describing its own file.
 pub(crate) fn record_landed(buffer: &mut Buffer, staged: &io_effects::StagedWrite) {
     if let Some(identity) = staged.identity
@@ -928,7 +926,7 @@ pub(crate) fn io_refusal(lua: &mlua::Lua, code: &str, message: String) -> mlua::
 
 /// What a view was showing when the server destroyed it: its buffer's path
 /// and its resolved cursors, read before [`Editor::close_view`] frees the
-/// marks they depend on (workspaces_sessions.org WS-11).
+/// marks they depend on (docs/workspaces_sessions.org).
 #[derive(Debug, Clone)]
 pub struct ViewSnapshot {
     path: Option<String>,
@@ -1201,7 +1199,7 @@ fn target_offset(editor: &Editor, view: ViewId, motion: Motion, unit: TextUnit) 
 }
 
 /// Parse the optional `{ unit = "grapheme" | "char" }` motion/delete option
-/// (docs/text-units.org TU-2); absent means the grapheme cluster.
+/// (docs/text-units.org); absent means the grapheme cluster.
 fn unit_opt(opts: Option<&Table>) -> mlua::Result<TextUnit> {
     let Some(opts) = opts else {
         return Ok(TextUnit::default());
@@ -1238,9 +1236,9 @@ fn caret(editor: &Editor, view: ViewId) -> Option<usize> {
 }
 
 /// Vertical motion that preserves the byte column, clamped to the target
-/// line's content and floored to a boundary in `unit` (docs/text-units.org
-/// TU-3) so the caret never rests inside a scalar or a cluster. The line start
-/// and its content end are always boundaries, so the floor stays on the line.
+/// line's content and floored to a boundary in `unit` (docs/text-units.org)
+/// so the caret never rests inside a scalar or a cluster. The line start and
+/// its content end are always boundaries, so the floor stays on the line.
 fn vertical(buffer: &Buffer, caret: usize, down: bool, unit: TextUnit) -> Option<usize> {
     let (line, col) = buffer.byte_to_line_col(caret).ok()?;
     let target_line = if down {

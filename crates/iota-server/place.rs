@@ -1,5 +1,5 @@
 //! Where each window is scrolled to, as the server keeps it
-//! (docs/display.org DV-13, DV-15). A window is one client's view of a buffer.
+//! (docs/display.org). A window is one client's view of a buffer.
 //! The server counts logical lines and keeps the first one by an anchor in the
 //! text; the rows of a line are the client's affair, in `iota_client::layout`.
 

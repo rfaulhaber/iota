@@ -5,10 +5,8 @@ use serde::{Deserialize, Serialize};
 /// The wire protocol version, advertised by the client in `Hello` and agreed by
 /// the server in `HelloResult`.
 ///
-/// Compatibility is a shared `major`; a higher `minor` is additive-only. Until
-/// the end of Phase 5 the protocol is unstable and `major` stays `0` (DESIGN
-/// §6.4): breaking changes are expected and the in-tree clients are updated
-/// atomically with the server.
+/// Compatibility is a shared `major`; a higher `minor` is additive-only
+/// (DESIGN §6.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ProtocolVersion {
     pub major: u16,
@@ -30,8 +28,7 @@ impl ProtocolVersion {
     /// Whether this version includes the additive features introduced at
     /// `(major, minor)` — the gate a server applies to its *negotiated*
     /// per-connection version before emitting a notification a (major, m<minor)
-    /// client has no arm for (P4-20: minor-gated emission, not decode
-    /// tolerance).
+    /// client has no arm for (minor-gated emission, not decode tolerance).
     pub const fn at_least(self, major: u16, minor: u16) -> bool {
         self.major == major && self.minor >= minor
     }
@@ -39,53 +36,19 @@ impl ProtocolVersion {
 
 /// The protocol version this build speaks.
 ///
-/// Frozen 2026-07-09 at **1.0-beta** (Slice G-5, CLAUDE.md Protocol
-/// Discipline Rule 5): the TUI has now been built against the protocol and
-/// survived contact with real rendering, so this is no longer a design
-/// surface that moves for free. From here, additive changes bump `minor`;
-/// breaking changes bump `major`, regenerate the golden pins
-/// (`iota-protocol/tests/golden.rs`), and update [`GOLDEN_CORPUS_DIGEST`].
-/// The *beta* qualifier is a compatibility-window waiver, not a stability
-/// waiver: until the first release every client is in-tree and updated
-/// atomically with the server, so a major bump needs no interoperability
-/// period — only the deliberate act above. The waiver ends when 1.0 is
-/// tagged: from the tag on, a major bump also ships a migration
-/// (CHANGELOG.org, the 1.x promise).
+/// Additive changes bump `minor`; breaking changes bump `major`, regenerate
+/// the golden pins (`iota-protocol/tests/golden.rs`), and update
+/// [`GOLDEN_CORPUS_DIGEST`]. Until 1.0 is tagged every client is in-tree and
+/// updated atomically with the server, so a major bump needs no
+/// interoperability period — only the deliberate act above. From the tag on, a
+/// major bump also ships a migration (CHANGELOG.org, the 1.x promise).
 ///
-/// Bumped to (2, 0) 2026-08-11 (GC-P): the GU-1 [`Style`] widening —
-/// `underline` kind enum, `underline_color`, `strikethrough`. Structs encode
-/// positionally, so the widening is breaking on the wire.
+/// Structs encode positionally, so a change to a struct's fields is breaking
+/// on the wire. Enum arms are name-keyed, so a new one is additive; the hint
+/// lists ([`LineHint`], [`ViewHint`]) exist so that the next visual is one.
 ///
-/// Bumped to (2, 1) 2026-08-25 (CS-1): the anchored-panel addition —
-/// [`ServerNotification::PanelUpdate`]/[`PanelClose`] and the [`Panel`] /
-/// [`PanelAnchor`] / [`PanelRow`] vocabulary (docs/completion.org CP-1).
-/// Enum arms are name-keyed on the wire, so the addition is additive: the
-/// first exercise of the minor path since the freeze.
-///
-/// Bumped to (3, 0) 2026-12-30 (DS-1): the display vocabulary
-/// (docs/display.org DV-2). [`LineHint`] on lines and panel rows and
-/// [`ViewHint`] on [`ViewInfo`] say how text may be drawn, and a view may
-/// carry a `name`; [`Style`] gains the `attrs` bits; [`Place`] replaces
-/// `ViewSnapshot`'s `top_line` and `ViewDelta`'s `scroll` and `truncate`; a
-/// mouse event names a line instead of a window row; `AttachView` and
-/// `DetachView` lose a `view` the server ignored; [`ViewportMoved`] carries
-/// what tells a scroll from a layout report; [`PanelClick`] and `Panel`'s
-/// `serial` let a panel answer the mouse. Most of these are struct fields, so
-/// the bump is breaking. The hint lists exist so that the next visual is an
-/// enum arm.
-///
-/// [`Style`]: crate::render::Style
-/// [`ServerNotification::PanelUpdate`]: crate::message::ServerNotification::PanelUpdate
-/// [`PanelClose`]: crate::message::ServerNotification::PanelClose
-/// [`Panel`]: crate::render::Panel
-/// [`PanelAnchor`]: crate::render::PanelAnchor
-/// [`PanelRow`]: crate::render::PanelRow
 /// [`LineHint`]: crate::render::LineHint
 /// [`ViewHint`]: crate::message::ViewHint
-/// [`ViewInfo`]: crate::message::ViewInfo
-/// [`Place`]: crate::render::Place
-/// [`ViewportMoved`]: crate::message::ClientNotification::ViewportMoved
-/// [`PanelClick`]: crate::message::ClientNotification::PanelClick
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(3, 0);
 
 /// FNV-1a 64 digest of every golden-corpus pin (`iota-protocol/tests/golden.rs`),
@@ -95,9 +58,9 @@ pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(3, 0);
 /// accident — fails the corpus-digest test (`golden.rs`,
 /// `corpus_digest_is_pinned_beside_the_version`) until this constant is
 /// updated. Updating it here, next to [`PROTOCOL_VERSION`], is the
-/// deliberate act the freeze requires: a post-freeze wire change must bump
-/// `PROTOCOL_VERSION`, regenerate the affected pins, and recompute this
-/// digest from the new corpus. There is no other way to make the test pass.
+/// deliberate act a wire change requires: it must bump `PROTOCOL_VERSION`,
+/// regenerate the affected pins, and recompute this digest from the new
+/// corpus. There is no other way to make the test pass.
 pub const GOLDEN_CORPUS_DIGEST: u64 = 0xaa8a7e695cb87dee;
 
 #[cfg(test)]

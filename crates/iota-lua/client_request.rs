@@ -1,5 +1,5 @@
-//! Server-initiated client requests, built on the yield-demotion machinery
-//! (P4-21). A command that calls `iota.prompt` / `iota.clipboard.read` yields
+//! Server-initiated client requests, built on the yield-demotion machinery.
+//! A command that calls `iota.prompt` / `iota.clipboard.read` yields
 //! an effect table like any async primitive, but instead of spawning a
 //! background job the [`Dispatcher`](crate::command::Dispatcher) records the
 //! request here — tagged with the parked [`CommandId`] — and returns no job.
@@ -7,7 +7,7 @@
 //! sends the corresponding `ServerRequest`, and later feeds the client's answer
 //! back through [`Dispatcher::resolve`](crate::command::Dispatcher::resolve).
 //!
-//! `iota.clipboard.write` is the exception (P4-22): a fire-and-forget store that
+//! `iota.clipboard.write` is the exception: a fire-and-forget store that
 //! enqueues a [`ClientRequestEffect::ClipboardWrite`] *without yielding*, so a
 //! yank to `"+` does not demote the command just to await an unused `Ack`.
 //! Its entry carries no `CommandId`.
@@ -22,7 +22,7 @@ use crate::command::CommandId;
 /// A request a command asked the editor to relay to the acting client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientRequestEffect {
-    /// A command suspended awaiting a prompt answer (P4-21). `command` is
+    /// A command suspended awaiting a prompt answer. `command` is
     /// resumed via [`Dispatcher::resolve`](crate::command::Dispatcher::resolve):
     /// the text answer, or `nil` on cancel/decline.
     Prompt {
@@ -30,15 +30,15 @@ pub enum ClientRequestEffect {
         default: Option<String>,
         command: CommandId,
     },
-    /// A command suspended awaiting the client's clipboard contents
-    /// (P4-21/P4-27). `register` distinguishes `"+`/`"*` on the wire; the
-    /// client decides what each one means.
+    /// A command suspended awaiting the client's clipboard contents.
+    /// `register` distinguishes `"+`/`"*` on the wire; the client decides what
+    /// each one means.
     ClipboardRead {
         register: Option<String>,
         command: CommandId,
     },
-    /// Fire-and-forget clipboard store (P4-22): no command waits on the ack, so
-    /// this carries no `CommandId`.
+    /// Fire-and-forget clipboard store: no command waits on the ack, so this
+    /// carries no `CommandId`.
     ClipboardWrite {
         register: Option<String>,
         text: String,
@@ -61,7 +61,7 @@ impl ClientRequests {
 }
 
 /// Install the [`ClientRequests`] queue and register `iota.clipboard.write`
-/// (P4-22: fire-and-forget, no yield). Called from
+/// (fire-and-forget, no yield). Called from
 /// [`keymap::install`](crate::keymap::install) so the server and tests share
 /// one setup path. The `iota` global must already exist.
 ///

@@ -1,6 +1,6 @@
-//! Mouse → server translation: wheel scroll (G1-4, hover-routed per G4-6),
-//! click-to-caret (G4-4) and clicks on panel rows (docs/display.org DV-12).
-//! Release/drag/middle/right stay client-dropped in v1.
+//! Mouse → server translation: wheel scroll (hover-routed), click-to-caret and
+//! clicks on panel rows (docs/display.org). Release/drag/middle/right stay
+//! client-dropped.
 
 use crossterm::event::MouseEventKind;
 use iota_client::ViewState;
@@ -18,8 +18,8 @@ const WHEEL_ROWS: i64 = 3;
 
 /// The rows a crossterm mouse event scrolls by as a turn of the wheel, down
 /// when positive, or `None` for every other kind — release/drag/move and
-/// horizontal wheel are all deferred (the horizontal scroll follows the caret,
-/// DP-16; a wheel for it is not bound).
+/// horizontal wheel are all ignored (the horizontal scroll follows the caret;
+/// a wheel for it is not bound).
 pub fn wheel_rows(kind: MouseEventKind) -> Option<i64> {
     match kind {
         MouseEventKind::ScrollUp => Some(-WHEEL_ROWS),
@@ -30,9 +30,8 @@ pub fn wheel_rows(kind: MouseEventKind) -> Option<i64> {
 
 /// The layout window whose rect contains cell `(column, row)`, or `None`
 /// outside every window (e.g. the global message/status row below the
-/// layout area, G3-6). Shared by hover-wheel routing (G4-6) and click
-/// translation (G4-4) so both resolve "which window is this cell in"
-/// identically.
+/// layout area). One lookup serves hover-wheel routing and click translation,
+/// so both resolve "which window is this cell in" identically.
 pub(crate) fn window_at(layout: &Layout, column: u16, row: u16) -> Option<&Window> {
     let point = Position::new(column, row);
     layout
@@ -54,7 +53,7 @@ pub(crate) fn text_size(layout: &Layout, view: ViewId) -> Size {
 }
 
 /// The cells of `window` that show text: all of them, less its status row in a
-/// split (G3-6).
+/// split.
 pub(crate) fn text_area(window: &Window, split: bool) -> Rect {
     text_area_of(window_rect(window), split)
 }
@@ -73,14 +72,13 @@ fn window_rect(window: &Window) -> Rect {
 }
 
 /// Translate a click at absolute cell `(column, row)` inside `window` into
-/// the (line, char-col) pair the server's `mouse-click` command expects
-/// (G4-4): line the logical line drawn on the clicked row, by `rows`, what each
-/// text row of the window shows, and col a char-scalar column resolved over
-/// that line's cached text. `split` mirrors
-/// `render.rs`'s own rule (`layout.windows.len() >= 2`) for whether this
-/// window carries a per-window status row (G3-6) — the caller must pass the
-/// same value render used, or clicks and paint would disagree about where
-/// the text area ends.
+/// the (line, char-col) pair the server's `mouse-click` command expects: line
+/// the logical line drawn on the clicked row, by `rows`, what each text row of
+/// the window shows, and col a char-scalar column resolved over that line's
+/// cached text. `split` mirrors `render.rs`'s own rule
+/// (`layout.windows.len() >= 2`) for whether this window carries a per-window
+/// status row — the caller must pass the same value render used, or clicks
+/// and paint would disagree about where the text area ends.
 ///
 /// Returns `None` when the click lands on the window's status row, or
 /// otherwise outside its text area. The rest is up to
@@ -132,7 +130,7 @@ mod tests {
         assert!(wheel_rows(MouseEventKind::ScrollRight).is_none());
     }
 
-    // ── window_at / click_position (G4-4, G4-6) ─────────────────────────
+    // ── window_at / click_position ──────────────────────────────────────
 
     use std::collections::BTreeMap;
 
@@ -150,7 +148,7 @@ mod tests {
     }
 
     /// A view whose only cached line is `text` at `top_line`. That is enough to
-    /// exercise the gutter (floors at 4, G4-3) and click math without a real
+    /// exercise the gutter (floors at 4) and click math without a real
     /// connection.
     fn view_with(text: &str, top_line: u64) -> ViewState {
         let mut lines = BTreeMap::new();
@@ -214,7 +212,7 @@ mod tests {
             focused: ViewId(1),
         };
         // The global message/status row sits below the layout area entirely
-        // (G3-6) and is never part of any window's rect.
+        // and is never part of any window's rect.
         assert!(window_at(&layout, 5, 24).is_none());
     }
 
@@ -334,8 +332,8 @@ mod tests {
     fn click_position_solo_window_last_row_is_text() {
         let win = window(1, ViewId(1), 0, 0, 80, 12);
         let view = view_with("hello", 0);
-        // Unsplit (G3-6): text_height stays the full window height, so the
-        // last row (11) is still text, not a status row.
+        // Unsplit: text_height stays the full window height, so the last row
+        // (11) is still text, not a status row.
         assert!(clicked(&win, false, &view, (5, 11), 8, 0).is_some());
     }
 }

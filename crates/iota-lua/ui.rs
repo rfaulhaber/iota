@@ -8,17 +8,16 @@
 //! (stored in the Lua VM's `app_data`), and the server
 //! [`drain`](UiEffects::drain)s the queue after each input, translating status
 //! and message effects into protocol notifications and the lifecycle calls into
-//! flow control (P4-19).
+//! flow control.
 //!
 //! `iota.status` / `iota.message` also take `{ buffer = handle }` to address the
 //! text to every session showing that buffer rather than to the acting client:
 //! work that outlives its command (a reload the file watcher started) has no
 //! owner to answer to, and its result belongs to whoever is looking at the
-//! buffer (workspaces_sessions.org WS-18).
+//! buffer (`docs/workspaces_sessions.org`).
 //!
-//! This module is kept small: the general "commands emit effects" system
-//! (keymap design §8) will subsume it. Until then it keeps the server free of
-//! any knowledge of *which* Lua command set a status.
+//! This module is kept small. It keeps the server free of any knowledge of
+//! *which* Lua command set a status.
 
 use iota_core::buffer::BufferId;
 use iota_core::view::ViewId;
@@ -30,7 +29,7 @@ use crate::view::ViewHandle;
 
 /// A user-facing or session effect a command asked the editor to perform.
 ///
-/// Not `Eq`: [`UiEffect::Layout`] carries `f64` fractions (G3-3), which do not
+/// Not `Eq`: [`UiEffect::Layout`] carries `f64` fractions, which do not
 /// implement `Eq`. `PartialEq` is all the drain-order tests need.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiEffect {
@@ -38,23 +37,23 @@ pub enum UiEffect {
     Status(String),
     /// Transient message-area text (e.g. an error).
     Message(String),
-    /// Status text for every session showing `buffer` (WS-18), from any
+    /// Status text for every session showing `buffer`, from any
     /// segment — including one with no owner.
     BufferStatus { buffer: BufferId, text: String },
-    /// Message-area text for every session showing `buffer` (WS-18).
+    /// Message-area text for every session showing `buffer`.
     BufferMessage { buffer: BufferId, text: String },
-    /// This client asked to leave (P4-19): the server sends it `Shutdown` and
+    /// This client asked to leave: the server sends it `Shutdown` and
     /// removes its session; other clients keep editing.
     Quit,
-    /// The editor was asked to stop (P4-19): every session is shut down and the
+    /// The editor was asked to stop: every session is shut down and the
     /// serve loop returns.
     Shutdown,
     /// Drop every parked command and orphaned background artifact — the global
-    /// C-g sweep (`docs/async-loop.org` §9). The server runs the sweep at the
+    /// C-g sweep (`docs/async-loop.org`). The server runs the sweep at the
     /// end of the segment's tail, after this segment's parks have been
-    /// recorded in its ownership bookkeeping (CG1-3).
+    /// recorded in its ownership bookkeeping.
     CancelPending,
-    /// A view's caret shape is now `shape` (P4-25). Which mode gets which shape
+    /// A view's caret shape is now `shape`. Which mode gets which shape
     /// is Lua paradigm policy, so the shape is passed as a *string*: `iota-lua`
     /// stays protocol-type-free, and the server parses it to a `CursorShape`
     /// and warns/skips on an unknown name. Routed like `ModeChanged`: every
@@ -64,12 +63,12 @@ pub enum UiEffect {
         shape: String,
         blink: bool,
     },
-    /// This connection's window layout (G3-3): `windows` are the visible views
+    /// This connection's window layout: `windows` are the visible views
     /// with their fractional rects, `focused` the view whose caret owns the
     /// hardware cursor. The split-tree policy in `window.lua` computes this and
     /// enqueues it via `iota.window.__emit`; the server multiplies the fractions
     /// by the client's cell size, diffs visibility, and paints. Fractions (not
-    /// cells) so a terminal resize reflows with no Lua round trip (G3-1).
+    /// cells) so a terminal resize reflows with no Lua round trip.
     Layout {
         client: u64,
         focused: ViewId,
@@ -77,7 +76,7 @@ pub enum UiEffect {
     },
 }
 
-/// One window in a client's fractional layout (G3-3): the view `view` occupies
+/// One window in a client's fractional layout: the view `view` occupies
 /// the rect `(fx, fy, fw, fh)`, every component a fraction of the drawable area
 /// in `0..1`.
 #[derive(Debug, Clone, PartialEq)]
@@ -170,7 +169,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // `iota.cancel_pending()` (§9, CG1-8): the mechanism half of global C-g.
+    // `iota.cancel_pending()`: the mechanism half of global C-g.
     // Which key triggers it — and whether anything else does — is Lua policy.
     iota.set(
         "cancel_pending",
@@ -178,9 +177,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // `iota.log(level, text)`: the structured log, from Lua — what a
-    // registry's "logs once and proceeds" means (DP-2), and where the full
-    // text of an error the echo abbreviates goes (DP-11). `level` is error,
-    // warn, info, debug or trace; anything else logs at info.
+    // registry's "logs once and proceeds" means, and where the full text of
+    // an error the echo abbreviates goes. `level` is error, warn, info,
+    // debug or trace; anything else logs at info.
     iota.set(
         "log",
         lua.create_function(|_, (level, text): (String, String)| {
@@ -196,7 +195,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // `iota.cursor_style(view, shape[, blink])` (P4-25). `view` is a view handle
+    // `iota.cursor_style(view, shape[, blink])`. `view` is a view handle
     // (the `ctx.view` a command / state hook receives); `blink` defaults false.
     iota.set(
         "cursor_style",
@@ -219,7 +218,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         )?,
     )?;
 
-    // The raw layout emitter (G3-3): `window.lua`'s split-tree policy computes
+    // The raw layout emitter: `window.lua`'s split-tree policy computes
     // the fractional window list and calls this to enqueue the `Layout` effect.
     // Kept private-ish (`__emit`) so packages drive the public `iota.window.*`
     // surface `window.lua` installs on top of this table; `iota.window = iota.window
@@ -285,7 +284,7 @@ pub(crate) fn push(lua: &Lua, effect: UiEffect) -> mlua::Result<()> {
 
 /// Queue a message for the acting client's message area — `iota.message`
 /// for Rust-side callers: the router's echo of a raising `when` predicate and
-/// the binary's notice of a config that failed to load (DP-11).
+/// the binary's notice of a config that failed to load.
 pub fn message(lua: &Lua, text: impl Into<String>) -> mlua::Result<()> {
     push(lua, UiEffect::Message(text.into()))
 }
@@ -293,7 +292,7 @@ pub fn message(lua: &Lua, text: impl Into<String>) -> mlua::Result<()> {
 /// The one line of a Lua error to echo: its first line, without the
 /// `runtime error: ` / `syntax error: ` kind prefix mlua prepends, so what is
 /// left is the chunk name, the line and the message. The traceback that may
-/// follow belongs in the log, not the echo (DP-11).
+/// follow belongs in the log, not the echo.
 pub fn brief_error(err: &mlua::Error) -> String {
     let text = err.to_string();
     let first = text.lines().next().unwrap_or("").trim();

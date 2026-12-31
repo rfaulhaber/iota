@@ -1,10 +1,10 @@
 //! One running language server: the actor pair and its lifecycle
-//! (L-1, `docs/lsp.org` §4).
+//! (`docs/lsp.org`).
 //!
 //! A [`ServerInstance`] is a pair of tokio tasks around a [`Transport`]:
 //! the writer drains an outbound channel (serialization happens there,
-//! off the interactive thread; this is L-4's split), the reader parses inbound
-//! frames, pushes them onto a crossbeam channel, and rings the doorbell.
+//! off the interactive thread), the reader parses inbound frames, pushes them
+//! onto a crossbeam channel, and rings the doorbell.
 //! The lifecycle machine (`starting → ready → dead`) advances only on
 //! the owning thread, inside [`ServerInstance::pump`]. The tasks carry
 //! bytes and never state, so there is nothing to lock.
@@ -31,13 +31,13 @@ use crate::transport::Transport;
 /// loop learns that traffic is waiting (as with the `syntax_jobs` waker).
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
-/// Caller-minted token that identifies who asked for a request (a parked
-/// command, in later slices). [`ServerInstance::pump`] returns it with the
-/// correlated response.
+/// Caller-minted token that identifies who asked for a request (such as a
+/// parked command). [`ServerInstance::pump`] returns it with the correlated
+/// response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RequestToken(pub u64);
 
-/// §4's lifecycle states.
+/// The lifecycle states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lifecycle {
     Starting,
@@ -46,8 +46,8 @@ pub enum Lifecycle {
 }
 
 /// Synthesized error code for requests orphaned by a server that died
-/// before responding. This is the crash-mid-request path (§11): the parked
-/// command resumes with an error instead of hanging.
+/// before responding. This is the crash-mid-request path: the parked command
+/// resumes with an error instead of hanging.
 pub const SERVER_DIED: i64 = -32099;
 
 /// What [`ServerInstance::pump`] surfaces to the owner.
@@ -99,8 +99,8 @@ enum Pending {
 /// What is sent on the outbound channel. Plain messages are already
 /// built; document-sync items carry a [`TextStore`] snapshot instead of
 /// text, so that the rendering from rope to `String` to JSON runs on the
-/// writer task, off the interactive thread. This is L-4's split: the
-/// main-thread cost of a flush is the `clone_box` and this channel send.
+/// writer task, off the interactive thread: the main-thread cost of a flush is
+/// the `clone_box` and this channel send.
 pub(crate) enum Outgoing {
     Message(Message),
     DidOpen {
@@ -171,11 +171,10 @@ pub struct ServerInstance {
 
 impl ServerInstance {
     /// Spawn the task pair on `handle` and open the `initialize`
-    /// handshake. `initialize_params` is caller policy (the LS-2 ensure
-    /// path builds it); the instance is `Starting` until the reply is
-    /// pumped. Requests sent meanwhile queue in the writer channel
-    /// behind `initialize`, so channel ordering alone sends `initialize`
-    /// first (§4).
+    /// handshake. `initialize_params` is caller policy (the ensure path
+    /// builds it); the instance is `Starting` until the reply is pumped.
+    /// Requests sent meanwhile queue in the writer channel behind
+    /// `initialize`, so channel ordering alone sends `initialize` first.
     pub fn start(
         transport: Box<dyn Transport>,
         handle: &tokio::runtime::Handle,
@@ -226,7 +225,7 @@ impl ServerInstance {
 
     /// Capabilities from the initialize handshake; `None` until `Ready`.
     /// Feature shims consult these to fail fast as `unsupported` without
-    /// a wire round trip (§4).
+    /// a wire round trip.
     pub fn capabilities(&self) -> Option<&lsp_types::ServerCapabilities> {
         self.capabilities.as_ref()
     }
@@ -235,7 +234,7 @@ impl ServerInstance {
         self.server_info.as_ref()
     }
 
-    /// Whether the server accepted the utf-8 position-encoding offer (L-5).
+    /// Whether the server accepted the utf-8 position-encoding offer.
     /// Absent or anything else means the spec-default UTF-16, whose
     /// conversion cost is confined to the consumers of this flag.
     pub fn utf8_positions(&self) -> bool {
@@ -247,7 +246,7 @@ impl ServerInstance {
 
     /// Whether the initialize capabilities declare support for `method`.
     ///
-    /// This is the feature shims' fail-fast probe (§4: an unsupported request
+    /// This is the feature shims' fail-fast probe (an unsupported request
     /// returns `nil, unsupported` without a wire round trip). It is keyed by
     /// the wire method so `lsp_types` stays confined to this crate. Unknown
     /// methods and a still-`Starting` instance are reported as unsupported.
@@ -305,8 +304,8 @@ impl ServerInstance {
 
     /// The advertised completion trigger characters (empty when none, or
     /// before `Ready`). They are the Lua source's registration metadata
-    /// (docs/completion.org CS-3), returned as strings so `lsp_types`
-    /// stays confined to this crate.
+    /// (docs/completion.org), returned as strings so `lsp_types` stays
+    /// confined to this crate.
     pub fn completion_trigger_characters(&self) -> Vec<String> {
         self.capabilities
             .as_ref()
@@ -317,7 +316,7 @@ impl ServerInstance {
 
     /// Send `method` with `params`, correlated to `token`; the reply
     /// arrives as [`Event::Response`]. Fails immediately against a
-    /// `Dead` instance, and the caller surfaces `nil, lsp_down` (L-10).
+    /// `Dead` instance, and the caller surfaces `nil, lsp_down`.
     pub fn send_request(
         &mut self,
         method: &str,
@@ -351,7 +350,7 @@ impl ServerInstance {
 
     /// Announce a document with its full text (`textDocument/didOpen`).
     /// `text` is a store snapshot; rendering it to a string happens on
-    /// the writer task, not here (L-4).
+    /// the writer task, not here.
     pub fn did_open(
         &mut self,
         uri: &str,
@@ -421,7 +420,7 @@ impl ServerInstance {
         events
     }
 
-    /// The bounded L-10 teardown: the `shutdown` request, its response,
+    /// The bounded teardown: the `shutdown` request, its response,
     /// the `exit` notification, then the end of the process. Whatever has
     /// not happened within `grace` is not waited for, and a process still
     /// running then is killed. At most half of `grace` goes to the
@@ -502,8 +501,8 @@ impl ServerInstance {
 
     fn on_eof(&mut self, events: &mut Vec<Event>) {
         self.state = Lifecycle::Dead;
-        // Orphaned requests fail rather than hang (§11 crash-mid-
-        // request); sorted so the emission order is deterministic.
+        // Orphaned requests fail rather than hang (crash mid-request);
+        // sorted so the emission order is deterministic.
         let mut orphans: Vec<RequestToken> = self
             .pending
             .drain()
@@ -888,7 +887,7 @@ mod tests {
         instance
             .send_request("early/request", Value::Null, RequestToken(1))
             .unwrap();
-        // The writer channel preserves order: initialize first (§4).
+        // The writer channel preserves order: initialize first.
         let Some(Message::Request { method: first, .. }) = peer.recv().await else {
             panic!("expected a request");
         };

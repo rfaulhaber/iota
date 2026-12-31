@@ -1,13 +1,13 @@
 -- iota vim package: a verb→object modal model over the neutral core.
 --
--- Opt-in (keymap-state-mode.org §13): loaded on top of runtime/core + runtime/base
+-- Opt-in (docs/keymap-state-mode.org): loaded on top of runtime/core + runtime/base
 -- when a user wants vim-style editing. It adds the `normal` and `operator-pending`
 -- states, concrete WORD motions / text objects / operators, and the bindings,
 -- all written in terms of the core toolbox with no changes to Rust. An emacs
 -- or kakoune package is a sibling that does *not* load this.
 --
--- v1 simplifications: `cw` deletes the trailing space (no special case that
--- turns `cw` into `ce`, docs/keybinding_packages.org §4.1).
+-- One simplification: `cw` deletes the trailing space (no special case that
+-- turns `cw` into `ce`, docs/keybinding_packages.org).
 
 -- ── Motions: function(buf, head, count) -> to_offset, inclusive[, "linewise"] ─
 
@@ -76,7 +76,7 @@ iota.motion.define("^", function(buf, head, _count)
   return iota.text.first_non_blank(buf, buf:byte_to_line(head)), false
 end, { desc = "To the first non-blank character of the line" })
 
--- Word motions (K-8): `w`/`b`/`e` use the three-class scanner ("word");
+-- Word motions: `w`/`b`/`e` use the three-class scanner ("word");
 -- `W`/`B`/`E` use the two-class one ("WORD"). The scanner is in
 -- runtime/core/text.lua so that vim and cua share one implementation.
 -- `e`/`E` are inclusive. vim's `w`/`W`/`b`/`B` stop on an empty line ("an
@@ -213,7 +213,7 @@ iota.motion.define("{", function(buf, head, count)
   return pos, false
 end, { desc = "To the previous paragraph boundary" })
 
--- ── Structural motions (TS-4): next/prev function start ─────────────────────
+-- ── Structural motions: next/prev function start ────────────────────────────
 -- Built on the neutral `iota.syntax` toolbox; with no language attached the
 -- helpers return nil and the motion does not move (feature-testable, no
 -- error).
@@ -240,7 +240,7 @@ end, { desc = "To the previous function start" })
 -- ── Bracket matching (`%`) ────────────────────────────────────────────────
 -- Forward scan from an opener's position to its matching closer, and backward
 -- from a point to an enclosing opener, counting nesting across the whole
--- buffer (quotes/comments are not special, v1). Shared with the pair text
+-- buffer (quotes/comments are not special). Shared with the pair text
 -- objects below.
 
 local BRACKET_OPEN = { ["("] = ")", ["["] = "]", ["{"] = "}" }
@@ -291,7 +291,7 @@ end, { desc = "To the bracket matching the first one on the line (inclusive)" })
 
 -- ── Text objects: function(buf, head) -> { from, to } ───────────────────────
 
--- `iw`/`iW`: the run under the caret (K-8's word/WORD classes). `aw`/`aW`
+-- `iw`/`iW`: the run under the caret (the word/WORD classes). `aw`/`aW`
 -- add the trailing blanks on the line or, with none, the leading blanks,
 -- unless those are the line's indentation. The blanks never include the
 -- newline, so `daw` on a line's last word does not join the next line. A run
@@ -347,7 +347,7 @@ end, { desc = "Inner WORD" })
 iota.textobject.define("aW", function(buf, head) return around_word(buf, head, "WORD") end,
   { desc = "A WORD, with its trailing blanks" })
 
--- Function text objects (TS-4): `af` is the whole enclosing function, `if`
+-- Function text objects: `af` is the whole enclosing function, `if`
 -- its body's contents. Outside any function (or with no tree) the object is
 -- the empty region at the caret, so the operator applies to nothing.
 local function fn_object(inner)
@@ -517,16 +517,16 @@ for key, q in pairs(QUOTE_KEYS) do
     { desc = "The enclosing " .. q .. " quotes and their contents" })
 end
 
--- ── Registers: the vim register model (keymap-state-mode.org §9.4) ────────────
+-- ── Registers: the vim register model (docs/keybinding_packages.org) ──────────
 -- The store (`iota.register`) is neutral core; everything here is vim policy:
 -- the special registers (black hole `"_`, numbered `"0`/`"1`-`"9`, small-delete
 -- `"-`, uppercase append `"A`-`"Z`) and the unnamed-register mirroring rule.
 
--- Block-shaped registers (keymap §9.3): a block yank/cut stores one slot per
--- row through the neutral store like any multi-cursor grab; its *shape* is
--- recorded in a package-private sidecar so paste can rebuild the rectangle.
--- The sidecar is updated on every write, so a later non-block grab clears the
--- flag.
+-- Block-shaped registers (docs/keybinding_packages.org): a block yank/cut
+-- stores one slot per row through the neutral store like any multi-cursor
+-- grab; its *shape* is recorded in a package-private sidecar so paste can
+-- rebuild the rectangle. The sidecar is updated on every write, so a later
+-- non-block grab clears the flag.
 local block_regs = {}  -- register name -> true when its last write was a block
 
 local function is_upper(name)  -- an append target `"A`-`"Z`
@@ -554,9 +554,9 @@ end
 -- with it.
 local function write_register(name, slots, linewise, blockwise)
   if name == "_" then return end
-  -- System clipboard (P4-27/P4-22): "+/"* are written over the wire, not to
-  -- the neutral store. Slots join with "\n"; a linewise grab has the trailing
-  -- "\n" sentinel so a later read recovers its shape (paste's read heuristic).
+  -- System clipboard: "+/"* are written over the wire, not to the neutral
+  -- store. Slots join with "\n"; a linewise grab has the trailing "\n"
+  -- sentinel so a later read recovers its shape (paste's read heuristic).
   -- Fire-and-forget (no yield); the unnamed-register mirror in store_cut/
   -- store_yank is still stored locally, so `"+yy` then plain `p` works.
   if name == "+" or name == "*" then
@@ -737,19 +737,19 @@ iota.operator.define("change", { after = "insert", collect = cut_collect, apply 
 iota.operator.define("yank",   { after = "normal", collect = yank_collect, apply = function() return {} end,
   rest = rest_after_yank, desc = "Copy into the register" })
 
--- `>`/`<`/`=`/`g~`/`gu`/`gU` (docs/keybinding_packages.org §4): indent, reindent,
+-- `>`/`<`/`=`/`g~`/`gu`/`gU` (docs/keybinding_packages.org): indent, reindent,
 -- and case operators. None of them touches a register, because `iota.op.run`
 -- only calls `op.collect` when one is set, and these define none.
 
 -- The indent/reindent operators work on `iota.op.lines_of` a region: they take
--- whole lines however the region was built (`>w`, `>>`, `>ip` all indent the
--- same lines), and an empty region (a motion that did not move, or an empty
+-- whole lines however the region was built, by a charwise motion or a linewise
+-- object alike, and an empty region (a motion that did not move, or an empty
 -- text object) changes nothing.
 
 -- `>`/`<`: shift each covered line by one `iota.syntax.indent_unit(buf)`.
 -- `>` inserts it. `<` removes up to that many leading blank bytes (clipped to
--- what the line has, vim's shiftwidth-removal rule). `>` never gives a blank
--- line trailing whitespace.
+-- what the line has, vim's shiftwidth-removal rule). `>` leaves an empty line
+-- alone, so it gains no trailing whitespace.
 local function indent_apply(dir)
   return function(region, ctx)
     local buf = ctx.buffer
@@ -815,8 +815,8 @@ end
 
 -- `g~`/`gu`/`gU`: case over the exact region (charwise, unlike indent). The
 -- doubled forms (`guu`/`gUU`/`g~~`) go linewise the same way `dd`/`cc`/`yy`
--- do, through `rec_linewise`. ASCII-only, like the rest of the file's word
--- classifier: non-ASCII bytes pass through `string.upper`/`lower` unchanged.
+-- do, through `rec_linewise`. ASCII-only: non-ASCII bytes pass through
+-- `string.upper`/`lower` unchanged.
 local function case_apply(mode)
   return function(region, ctx)
     if region.to <= region.from then return {} end
@@ -879,16 +879,17 @@ iota.operator.define("case-lower", { after = "normal", apply = case_apply("lower
 iota.operator.define("case-upper", { after = "normal", apply = case_apply("upper"), rest = rest_region_start,
   desc = "Uppercase the text" })
 
--- The char-boundary-snapped byte offset of (line, col), clamped to the row.
+-- The byte offset of (line, col), clamped to the row and snapped to a grapheme
+-- cluster boundary.
 local function row_pos(buf, line, col)
   local start = buf:line_to_byte(line)
   return buf:snap_to_boundary(start + math.min(col, buf:line_content_len(line)))
 end
 
--- ── Page motions (G1-2/G1-3) ─────────────────────────────────────────────
+-- ── Page motions ─────────────────────────────────────────────────────────
 -- `C-f`/`C-b`/`C-d`/`C-u` scroll by the view's height, which the motion
 -- signature (`buf, head, count`) does not include. They therefore close over
--- `ctx.view` at bind time (as the D-7 find-char motions do) to read
+-- `ctx.view` at bind time (as the find-char motions do) to read
 -- `view:viewport().height`. They are ordinary motion closures, so they compose
 -- with operators and visual selections through the neutral machinery above,
 -- with no find-specific (or page-specific) code. The byte column is clamped as
@@ -999,11 +1000,12 @@ local function paste_point(buf, head, after)
   return head
 end
 
--- Paste a block-shaped register (keymap §9.3): slot j goes to (caret line +
--- j, the caret's byte column clamped to that row), so each caret produces the
--- whole rectangle. Rows past end-of-buffer are appended as one newline-joined
--- edit; short rows are not space-padded (v1). All offsets are computed against
--- the pre-edit snapshot; the engine's batch application orders them.
+-- Paste a block-shaped register (docs/keybinding_packages.org): slot j goes to
+-- (caret line + j - 1, the paste point's byte column clamped to that row), so
+-- each caret produces the whole rectangle. Rows past end-of-buffer are
+-- appended as one newline-joined edit; short rows are not space-padded. All
+-- offsets are computed against the pre-edit snapshot; the engine's batch
+-- application orders them.
 local function block_paste(ctx, slots, after)
   local buf = ctx.buffer
   local edits, carets = {}, {}
@@ -1038,7 +1040,7 @@ local function leading_blank_bytes(s)
 end
 
 -- Paste the selected register (default `"`) at each cursor. Slot i goes to
--- cursor i when counts match (MC-5), else the slots are joined. Line-wise
+-- cursor i when counts match, else the slots are joined. Line-wise
 -- pastes open lines below (`p`) or above (`P`); char-wise inserts after (`p`)
 -- or at (`P`) the caret. A block-shaped register rebuilds its rectangle
 -- instead. Vim rests the caret on the first non-blank of the first pasted line
@@ -1053,7 +1055,7 @@ function iota.op.paste(ctx, after)
     local path = ctx.buffer:file_path()
     slots, linewise = path and { path } or {}, false
   elseif name == "+" or name == "*" then
-    -- System clipboard (P4-27): the read yields, so the command demotes and
+    -- System clipboard: the read yields, so the command demotes and
     -- resumes with the clipboard text — or `nil` if the client has no clipboard
     -- or declined, in which case the operator aborts with a message and no edit.
     local text = iota.clipboard.read(name)
@@ -1130,7 +1132,7 @@ function iota.op.paste(ctx, after)
   ctx.view:apply_operator({}, targets)
 end
 
--- ── Replace mode type-over (vim's `R`, docs/keybinding_packages.org §4) ─────
+-- ── Replace mode type-over (vim's `R`, docs/keybinding_packages.org) ────────
 -- Shared by the `replace` state (defined with the other states, below) and
 -- its `.`-repeat replay: each character overwrites the one under the caret,
 -- extending past the line's end instead of consuming the next line's
@@ -1146,7 +1148,7 @@ local function replace_step(ctx, ch)
   -- the caret instead of overwriting the one under it (vim's rule for
   -- composing characters in Replace mode). So a mark typed after its base and
   -- a pasted base+mark leave the same text, and `.` replays a record built
-  -- from keystrokes the way they were typed (docs/text-units.org TU-5).
+  -- from keystrokes the way they were typed (docs/text-units.org).
   local attaches = iota.text.extends(ch)
   for i, cur in ipairs(ctx.view:cursors()) do
     local line = buf:byte_to_line(cur.head)
@@ -1162,14 +1164,14 @@ local function replace_step(ctx, ch)
 end
 
 -- One typed grapheme cluster replaces one cluster under the caret: a pasted
--- `e` + combining acute overwrites one character, not two (TU-5).
+-- `e` + combining acute overwrites one character, not two.
 local function type_over(ctx, text)
   for _, ch in ipairs(iota.text.graphemes(text)) do
     if ch == "\n" then ctx.view:insert("\n", { coalesce = true }) else replace_step(ctx, ch) end
   end
 end
 
--- ── `.`-repeat (keymap-state-mode.org §9.1) ─────────────────────────────────
+-- ── `.`-repeat (docs/keybinding_packages.org) ───────────────────────────────
 -- Pure-Lua, package-private. The per-view records are upvalues that persist
 -- across keystrokes (this chunk loads once; the bindings below close over them).
 -- A change stores a replay(ctx) closure rebuilt at the current cursor set; `.`
@@ -1181,7 +1183,7 @@ local last = {}        -- view id -> { replay = fn }
 local insert_rec = {}  -- view id -> { prefix = fn|nil, text = "", dirty = bool }
 local replaying = {}   -- view id -> bool
 
--- ── Keyboard macros (K-14, docs/keybinding_packages.org §7) ──────────────────
+-- ── Keyboard macros (docs/keybinding_packages.org) ───────────────────────────
 -- `q{reg}` records every key until the next `q` into a register, `@{reg}`
 -- replays it as ordinary input (`iota.keymap.inject`), `@@` repeats the last
 -- register replayed, a count replays that many times, and `qA` appends like
@@ -1252,7 +1254,7 @@ local function macro_run(ctx, reg, count)
 end
 
 -- Operators `.` replays: every edit-producing operator, indent/case/reindent
--- as well as delete/change (KS-4). Yank never becomes the record.
+-- as well as delete/change. Yank never becomes the record.
 local CHANGE_OP = {
   delete = true, change = true,
   ["indent-right"] = true, ["indent-left"] = true, reindent = true,
@@ -1292,7 +1294,7 @@ end
 -- distance the primary caret moved back), not a re-segmentation of the record
 -- on its own: the record's last cluster can differ from the buffer's when
 -- typed text joined what was already there (a flag's second indicator), and
--- `.` must replay what was left (docs/text-units.org TU-5). If the caret moved
+-- `.` must replay what was left (docs/text-units.org). If the caret moved
 -- back past the record's start, some of the deleted text was never in the
 -- record.
 local function primary_head(view)
@@ -1316,7 +1318,7 @@ local function rec_dirty(ctx)
 end
 
 -- A completion accept replaces the typed prefix with the candidate without
--- passing through the insert hooks (docs/keybinding_packages.org K-6):
+-- passing through the insert hooks (docs/keybinding_packages.org):
 -- rewrite the record to match (drop the replaced text, append the inserted
 -- one) when the record ends in exactly what was replaced. Otherwise the
 -- replaced span reached before the session's own text (a server edit that
@@ -1368,7 +1370,7 @@ local function finish_insert(ctx)
   local r = insert_rec[vid]
   if not r or replaying[vid] then return end
   insert_rec[vid] = nil
-  -- The read-only `".` register holds the last inserted text (§9.4), even if
+  -- The read-only `".` register holds the last inserted text, even if
   -- caret motion made the session non-repeatable for `.`.
   if #r.text > 0 then iota.register.set(".", { r.text }, false) end
   local text = (not r.dirty) and r.text or ""
@@ -1670,7 +1672,7 @@ local function rec_paste(ctx, after)
   end)
 end
 
--- `gv` (docs/keybinding_packages.org §4): the last visual/visual-line region,
+-- `gv` (docs/keybinding_packages.org): the last visual/visual-line region,
 -- kept as two per-view marks (so it remaps across edits) plus its shape:
 -- linewise, or a block, whose marks sit at the rectangle's corners. Saved
 -- whenever a visual session of any shape ends (`<esc>`, toggling out, or
@@ -1805,8 +1807,8 @@ local function visual_region(buf, from, to)
 end
 
 -- Visual verbs: apply the operator to the selection and record it for `.` with
--- the primary selection's extent in characters (§9.2: vim's "same amount of
--- text" from the current cursor, exact for single-line selections and a
+-- the primary selection's extent in characters (vim's "same amount of text"
+-- from the current cursor, exact for single-line selections and a
 -- length-based approximation for multi-line ones). Mirrors rec_motion: the
 -- change-group opens before a change-class operator so that visual `c` and its
 -- insert session are one undo node; yank records nothing (record_change
@@ -1847,7 +1849,7 @@ local function rec_visual(ctx, op_name)
   end)
 end
 
--- ── Visual-block (keymap §9.3) ──────────────────────────────────────────────
+-- ── Visual-block (docs/keybinding_packages.org) ─────────────────────────────
 -- A block is a cursor set, never a selection kind: the tracked rectangle is
 -- decomposed into one char-wise selection per row and those selections *are*
 -- the cursors, so operators, registers, undo, and `.` all work unchanged.
@@ -1972,7 +1974,8 @@ end
 -- text on escape), and the `<esc>` that ends the session collapses it
 -- (block_insert flag).
 -- `.` records the rectangle's *dimensions* and replays a same-size block at
--- each current caret: the blockwise analogue of §9.2's "same amount of text".
+-- each current caret: the blockwise analogue of visual repeat's "same amount
+-- of text".
 local function rec_block(ctx, op_name)
   local vid = ctx.view:id()
   local rect = block[vid]
@@ -2058,7 +2061,7 @@ local function place_block_carets(view, buf, rects, append)
 end
 
 -- `I`/`A` in block mode: a live multi-row insert on every row at once (as
--- block `c` does, §9.3), ended by `<esc>`, which collapses a session started
+-- block `c` does), ended by `<esc>`, which collapses a session started
 -- from a block to one caret. `.` replays a same-size block at each caret and
 -- then the typed text, as block `c` does.
 local function block_insert_enter(ctx, append)
@@ -2117,7 +2120,7 @@ do
   wrap("<tab>", function(ctx) rec_type(ctx, "\t") end)
   -- The recording wrap put <cr> in the *state* map, which outranks the
   -- completion layer. So with a popup row explicitly selected, this binding
-  -- declines and the key falls through to completion-accept (CP-6), as base's
+  -- declines and the key falls through to completion-accept, as base's
   -- bottom-ranked <cr> does. The accepted text reaches the record through the
   -- `completion-accepted` hook above.
   insert_def.keymaps["<cr>"].when = function(ctx)
@@ -2145,7 +2148,7 @@ do
   local base_commit = iota.keymap.commit_text
   iota.keymap.commit_text = function(ctx) base_commit(ctx); rec_type(ctx, ctx.text) end
 
-  -- Mode indicator via the on_enter/on_exit state hooks (§4.1): vim's
+  -- Mode indicator via the on_enter/on_exit state hooks: vim's
   -- `-- INSERT --`, shown on entry and cleared on exit. The visual and
   -- visual-block states have their own below. The caret's shape is each
   -- state's `cursor` declaration (bar here, block in normal), which the engine
@@ -2154,7 +2157,7 @@ do
   insert_def.on_exit = function(ctx) iota.status("") end
 end
 
--- ── Single-key edits (docs/keybinding_packages.org §4) ──────────────────────
+-- ── Single-key edits (docs/keybinding_packages.org) ─────────────────────────
 
 -- `A`/`I`: append at the line's end / insert at its first non-blank, each
 -- cursor moving independently before the shared insert session opens.
@@ -2198,7 +2201,7 @@ end
 -- `o`/`O`: open a line below/above and insert there with the opened line's
 -- indentation. The newline is inserted first, and the fresh line's indent is
 -- then computed: the tree-sitter indent level for *that* line when a language
--- is attached (a blank line under an opener, IN-7), so `o` agrees with `==`
+-- is attached (a blank line under an opener), so `o` agrees with `==`
 -- on the same line; else a copy of the leading whitespace of the line it
 -- was opened from. The `.`-repeat prefix re-runs the open at the *current*
 -- cursor before the typed text replays, so `o` + text + `.` opens and
@@ -2242,9 +2245,9 @@ local function rec_open(ctx, below)
   rec_insert(ctx, function(c) open_line(c, below) end)
 end
 
--- `J`: join N+1 lines (vim's rule): drop the next line's leading blanks,
--- then join with one space unless the joined line starts with `)`, the
--- current line already ends with blank, or either side is empty.
+-- One join of `J` (vim's rule): drop the next line's leading blanks, then join
+-- with one space unless the joined line starts with `)`, the current line
+-- already ends with blank, or either side is empty.
 local function join_once(buf, line)
   local line_start = buf:line_to_byte(line)
   local line_end = line_start + buf:line_content_len(line)
@@ -2292,7 +2295,7 @@ local function rest_on_joins(view, buf, points)
 end
 
 -- Join `joins` line-pairs at `line`, recorded for `.` as "the same number of
--- joins, from the new primary caret", which is the visual-repeat rule (§9.2)
+-- joins, from the new primary caret", which is the visual-repeat rule
 -- specialized to whole lines. Shared by visual's and visual-line's `J`.
 local function do_join(ctx, line, joins)
   local function run(c, from)
@@ -2351,13 +2354,13 @@ local function rec_visual_join(ctx)
   do_join(ctx, from_line, math.max(to_line - from_line, 1))
 end
 
--- `r{char}`: replace `count` characters with one; a count past the line's
--- end leaves the line untouched. `r<cr>` splits the line there instead
--- (vim's documented special case). This uses a private single-key capture
--- state instead of the general engine capture (§6.1's `awaiting_arg`, used by
--- `f`/marks), which aborts on any multi-char token and so cannot accept
--- `<cr>`. The state mirrors `describe-key`'s own interactive capture
--- (runtime/core/introspect.lua).
+-- `r{char}`: replace each of `count` characters with `char`; a count past the
+-- line's end leaves the line untouched. `r<cr>` replaces them with one line
+-- break instead (vim's documented special case). This uses a private
+-- single-key capture state instead of the general engine capture (the router's
+-- `awaiting_arg`, used by `f`/marks), which aborts on any multi-char token and
+-- so cannot accept `<cr>`. The state mirrors `describe-key`'s own interactive
+-- capture (runtime/core/introspect.lua).
 local function replace_chars(ctx, ch, count)
   local buf = ctx.buffer
   local newline = ch == "\n"
@@ -2424,9 +2427,9 @@ local function begin_replace_char(ctx)
 end
 
 -- `R`: type-over (replace mode). `<bs>` moves the caret left without
--- restoring the overwritten character, a v1 simplification; vim itself
--- remembers and restores it. The session records like an insert session
--- (§9.1) but replays as type-over, not a plain insert (`finish_insert`'s
+-- restoring the overwritten character, a simplification; vim itself
+-- remembers and restores it. The session records like an insert session but
+-- replays as type-over, not a plain insert (`finish_insert`'s
 -- `mode = "replace"`, set by `begin_insert` below).
 local function rec_replace(ctx)
   ctx.view:begin_undo_group()
@@ -2464,9 +2467,9 @@ iota.state.define("replace", {
   },
 })
 
--- ── Visual-line (`V`, docs/keybinding_packages.org §4) ──────────────────────
--- A visual-line session is a cursor set of one, like visual-block's rectangle
--- (§9.3): the tracked anchor/head *lines* are the source of truth, and the
+-- ── Visual-line (`V`, docs/keybinding_packages.org) ─────────────────────────
+-- A visual-line session is a cursor set of one. As with visual-block's
+-- rectangle, the tracked anchor/head *lines* are the source of truth, and the
 -- selection (whole lines from the lower to the higher) is derived again after
 -- every motion rather than grown incrementally, using the same whole-line
 -- builder (`iota.op.region_lines`) as the `ip`/`ap` text objects.
@@ -2533,9 +2536,9 @@ local function vline_exit(ctx)
   ctx.view:set_state("normal")
 end
 
--- Verbs (§9.3-style): apply the pending operator to the tracked line span,
--- then record `.` as "the same number of lines, from the new caret", which is
--- the visual-repeat rule (§9.2) specialized to whole lines.
+-- Verbs: apply the pending operator to the tracked line span, then record `.`
+-- as "the same number of lines, from the new caret", which is the
+-- visual-repeat rule specialized to whole lines.
 local function rec_vline(ctx, op_name)
   local vid = ctx.view:id()
   local v = vline_or_leave(ctx)
@@ -2600,9 +2603,9 @@ local function reselect_last_visual(ctx)
   end
 end
 
--- ── Find-char motions (keymap-state-mode.org §6.1) ────────────────────────────
+-- ── Find-char motions (docs/keybinding_packages.org) ──────────────────────────
 -- `f`/`t`/`F`/`T` search the current line for a literal char — captured as
--- `ctx.arg` via the §6.1 capture rule, the same mechanism named marks use — and
+-- `ctx.arg` by a `capture` binding, the same mechanism named marks use — and
 -- `;`/`,` repeat the last find in the same / opposite direction. Charwise,
 -- line-bounded, count-aware. Each resolves to a plain motion *closure* over the
 -- captured char, so operators (`dfx`), visual (`vfx`), counts (`3fx`, `d2tx`),
@@ -2695,7 +2698,7 @@ local function find_operate(ctx, kind, char, is_repeat)
   rec_motion(ctx, find_motion(kind, char, is_repeat))
 end
 
--- Install `f`/`F`/`t`/`T` (each captures the target char as `ctx.arg`, §6.1) and
+-- Install `f`/`F`/`t`/`T` (each captures the target char as `ctx.arg`) and
 -- `;`/`,` (repeat, `,` inverting) into a state's keymap, all routed through
 -- `run(ctx, kind, char, is_repeat)`. `on_empty` handles a repeat with no prior
 -- find (operator-pending cancels; normal/visual no-op). The keys are added
@@ -2723,12 +2726,12 @@ local function install_find_keys(keymaps, run, on_empty)
   keymaps[","] = { run = repeater(true), desc = "Repeat the last find in the opposite direction" }
 end
 
--- ── Named marks (keymap-state-mode.org §9.5) ──────────────────────────────────
+-- ── Named marks (docs/keybinding_packages.org) ────────────────────────────────
 -- `m{a-z}` sets a mark, `` `{a-z} `` jumps to it exactly, `'{a-z}` to the first
 -- non-blank of its line; `` `` ``/`''` jump back to the pre-jump position. A mark
 -- is a core mark handle (`buffer:create_mark`), so it remaps across edits with
--- no extra code (DESIGN §4.3). The `m`/`` ` ``/`'` bindings receive the mark
--- name in `ctx.arg` via the §6.1 capture rule.
+-- no extra code (DESIGN §4.3). The `m`/`` ` ``/`'` bindings are `capture`
+-- bindings, so the mark name arrives in `ctx.arg`.
 
 local named_marks = {}   -- buffer id -> { [name] = mark handle }
 local context_mark = {}  -- view id -> mark handle (the `` / '' pre-jump position)
@@ -2772,7 +2775,7 @@ function iota.vim.mark_position(ctx, name)
 end
 
 -- Set mark `name` at the primary caret. Re-setting frees the old handle first
--- (marks are explicitly-freed buffer resources, §4.3).
+-- (marks are explicitly-freed buffer resources, DESIGN §4.3).
 local function set_mark(ctx, name)
   local marks = marks_for(ctx.buffer)
   if marks[name] then marks[name]:free() end
@@ -2806,10 +2809,10 @@ local function goto_mark(ctx, name, linewise)
   jump_to(ctx, target)
 end
 
--- `*`/`#` (docs/search.org §11): whole-word search for the K-8 word (three-
--- class) under the caret, scanning forward to the next word when the caret
--- sits on whitespace (vim's rule). Seeds `iota.search.last` and steps once
--- via search-next, so `n`/`N` continue in the seeded direction.
+-- `*`/`#` (docs/search.org): whole-word search for the identifier under the
+-- caret or after it on the line, else for the non-blank run there (vim's
+-- rule). Seeds `iota.search.last` and steps once via
+-- search-next, so `n`/`N` continue in the seeded direction.
 local function word_search(ctx, direction)
   local head
   for _, cur in ipairs(ctx.view:cursors()) do
@@ -2984,7 +2987,7 @@ iota.state.define("normal", {
     ["r"] = { run = function(ctx) begin_replace_char(ctx) end, desc = "Replace N characters: r{char}" },
     ["V"] = { run = function(ctx) vline_enter(ctx) end, desc = "Enter visual line mode" },
     ["."] = { run = function(ctx) play(ctx) end, desc = "Repeat the last change" },
-    -- Macros (§7): `q` takes a register name only while idle (while
+    -- Macros: `q` takes a register name only while idle (while
     -- recording, it stops at once), so its capture is a predicate rather
     -- than a flag. A results window's own `q` (close) takes precedence, like
     -- `<cr>` above.
@@ -2996,7 +2999,7 @@ iota.state.define("normal", {
       desc = "Record a macro into a register: q{reg} … q" },
     ["@"] = { capture = true, run = function(ctx) macro_run(ctx, ctx.arg, ctx.count or 1) end,
       desc = "Replay a macro: @{reg}, @@ repeats the last one" },
-    -- Named marks (§9.5): the next key is the mark name (`ctx.arg`, §6.1 capture).
+    -- Named marks: the next key is the mark name, captured into `ctx.arg`.
     ["m"] = { capture = true, run = function(ctx) set_mark(ctx, ctx.arg) end, desc = "Set a mark: m{a-z}" },
     ["`"] = { capture = true, run = function(ctx) goto_mark(ctx, ctx.arg, false) end,
       desc = "Jump to a mark's position: `{a-z}" },
@@ -3031,7 +3034,7 @@ iota.state.define("normal", {
         desc = "Move to the previous function start" },
       ["d"] = { run = "lsp-prev-diagnostic", desc = "Go to the previous diagnostic" },
     },
-    -- Page motions (G1-3): full page / half page, up/down.
+    -- Page motions: full page / half page, up/down.
     ["C-f"] = { run = function(ctx) iota.op.move(ctx, page_motion(ctx, true)) end,
       desc = "Scroll down a page" },
     ["C-b"] = { run = function(ctx) iota.op.move(ctx, page_motion(ctx, false)) end,
@@ -3040,24 +3043,23 @@ iota.state.define("normal", {
       desc = "Scroll down half a page (a count sets the size)" },
     ["C-u"] = { run = function(ctx) iota.op.move(ctx, half_page(ctx, false)) end,
       desc = "Scroll up half a page (a count sets the size)" },
-    -- The jump list (KS-8) and the alternate buffer. `<tab>` stays unbound
-    -- here so a mode's own `<tab>` reaches the walk (vim folds it into
-    -- `C-i`; iota keeps the two tokens apart).
+    -- The jump list and the alternate buffer. A terminal sends `C-i` as
+    -- `<tab>`, which is bound above and yields to a UI mode's own `<tab>`.
     ["C-o"] = { run = "jump-back", desc = "Go back in the jump list" },
     ["C-i"] = { run = "jump-forward", desc = "Go forward in the jump list" },
     ["C-^"] = { run = "buffer-alternate", desc = "Show the alternate buffer" },
     ["C-6"] = { run = "buffer-alternate", desc = "Show the alternate buffer" },
     ["v"] = { run = function(ctx) visual_enter(ctx) end, desc = "Enter visual mode" },
     ["C-v"] = { run = function(ctx) block_enter(ctx) end, desc = "Enter visual block mode" },
-    -- Window splits (G3-7): the classic `C-w` chords over the neutral
-    -- `iota.window` split-tree. Multi-token trie (Slice B), like `]f`/`[f`.
+    -- Window splits: the classic `C-w` chords over the neutral `iota.window`
+    -- split-tree. Multi-token trie, like `]f`/`[f`.
     ["C-w"] = {
       ["s"] = { run = function(ctx) iota.window.split(ctx, "h") end, desc = "Split the window horizontally" },
       ["v"] = { run = function(ctx) iota.window.split(ctx, "v") end, desc = "Split the window vertically" },
       ["w"] = { run = function(ctx) iota.window.focus_next(ctx) end, desc = "Focus the next window" },
       ["q"] = { run = function(ctx) iota.window.close(ctx) end, desc = "Close the window" },
-      -- Grow/shrink (W1-6) over the neutral resize primitive, 0.05 per
-      -- count step (`3 C-w +`).
+      -- Grow/shrink over the neutral resize primitive, 0.05 per count step
+      -- (`3 C-w +`).
       ["+"] = { run = function(ctx) iota.window.resize(ctx, "height", 0.05 * (ctx.count or 1)) end,
         desc = "Increase the window's height" },
       ["-"] = { run = function(ctx) iota.window.resize(ctx, "height", -0.05 * (ctx.count or 1)) end,
@@ -3077,15 +3079,15 @@ iota.state.define("normal", {
         desc = "Focus the window to the right" },
       ["o"] = { run = function(ctx) iota.window.close_others(ctx) end, desc = "Close every other window" },
     },
-    -- Ex command line (§9.7): `:` is vim policy over the neutral command-line
+    -- Ex command line: `:` is vim policy over the neutral command-line
     -- state; the prompt prefix and the ex commands are this package's.
     -- The ex grammar (ranges, `:s`, `:N`) is the package's parse over the
     -- neutral line entry (runtime/vim/ex.lua, loaded after this chunk).
     [":"] = { run = "ex", desc = "Enter the ex command line" },
-    -- Incremental search (Phase 7, docs/search.org §11): `/`/`?` over the
-    -- neutral search state, leaving a bare caret at the match start
-    -- (`select = false`: selecting the match is the core default, and the
-    -- collapsed caret is vim's policy). `n`/`N` honor counts like `;`/`,`.
+    -- Incremental search (docs/search.org): `/`/`?` over the neutral search
+    -- state, leaving a bare caret at the match start (`select = false`: selecting
+    -- the match is the core default, and the collapsed caret is vim's policy).
+    -- `n`/`N` honor counts like `;`/`,`.
     ["/"] = { run = function(ctx)
       iota.search.start(ctx, { direction = "forward", select = false, skip_current = true })
     end, desc = "Start incremental search forward" },
@@ -3103,8 +3105,8 @@ iota.state.define("normal", {
   },
 })
 
--- Ex-command aliases over existing commands (§9.7). `sp`/`vs` alias the neutral
--- window commands (G3-7); `close-window`/`focus-next` are reachable by name.
+-- Ex-command aliases over existing commands. `sp`/`vs` alias the neutral
+-- window commands; `close-window`/`focus-next` are reachable by name.
 iota.command.alias("w", "save")
 iota.command.alias("write", "save")
 iota.command.alias("e", "edit")
@@ -3191,7 +3193,7 @@ iota.state.define("visual", {
       desc = "Extend the selection to the next function start" } },
     ["["] = { ["f"] = { run = function(ctx) visual_move(ctx, "[f") end,
       desc = "Extend the selection to the previous function start" } },
-    -- Page motions (G1-3): grow the selection a full/half page up/down.
+    -- Page motions: grow the selection a full/half page up/down.
     ["C-f"] = { run = function(ctx) visual_move(ctx, page_motion(ctx, true, visual_head)) end,
       desc = "Extend the selection down a page" },
     ["C-b"] = { run = function(ctx) visual_move(ctx, page_motion(ctx, false, visual_head)) end,
@@ -3281,10 +3283,10 @@ iota.state.define("visual-line", {
   },
 })
 
--- Visual-block mode (keymap §9.3): motions move the rectangle's head corner
--- and rebuild the per-row cursor set; the verbs are the same operators applied
--- to that set. `$` is a fixed-width block to the head row's end (rows shorter
--- than the block are ragged incidentally; vim's per-row ragged `$` is a v1 gap).
+-- Visual-block mode (docs/keybinding_packages.org): motions move the
+-- rectangle's head corner and rebuild the per-row cursor set; the verbs are the
+-- same operators applied to that set. `$` makes every row run to its own end,
+-- until a horizontal motion sets a column again.
 iota.state.define("visual-block", {
   cursor = "block",
   count = "prefix",
@@ -3390,7 +3392,7 @@ iota.state.define("operator-pending", {
       desc = "Move to the next function start" } },
     ["["] = { ["f"] = { run = function(ctx) rec_motion(ctx, "[f") end,
       desc = "Move to the previous function start" } },
-    -- Page motions (G1-3) are motion closures like the others, so `d C-f` etc.
+    -- Page motions are motion closures like the others, so `d C-f` etc.
     -- compose with no page-specific operator code.
     ["C-f"] = { run = function(ctx) rec_motion(ctx, page_motion(ctx, true)) end,
       desc = "Scroll down a page" },
@@ -3419,7 +3421,7 @@ install_find_keys(iota.state.__defs.visual.keymaps, find_extend)
 install_find_keys(iota.state.__defs["operator-pending"].keymaps, find_operate, iota.op.cancel)
 
 -- Set each cursor's selection to a registered text object's region (visual
--- object→verb, §4: "so `viw`, `vi(` work"), found from the character under the
+-- object→verb, so `viw` and `vi(` work), found from the character under the
 -- caret. An object that is not there leaves the selection as it was; one made
 -- of whole lines (`vip`) switches to visual-line, which tracks a single
 -- cursor, so a multi-cursor set keeps the lines as characterwise selections.
@@ -3444,7 +3446,7 @@ local function select_textobject(ctx, name)
   end)
 end
 
--- Every text-object key vim has after an operator or in visual (§4): `w`, `f`,
+-- Every text-object key vim has after an operator or in visual: `w`, `f`,
 -- `W`, `p`, brackets and quotes. Operator-pending records through
 -- `rec_textobject` (brackets get the count-aware `rec_pair` for `2i(`); visual
 -- selects through the same names.
@@ -3495,11 +3497,10 @@ do
   end
 end
 
--- Set the engine's default view state (G5-1). The core baseline is "insert",
--- which is right for base/cua and wrong for vim. A freshly opened session has
--- no prior view to inherit from (the G-3 split fix only copies state between
--- an existing view and its new sibling), so nothing else sets the *first*
--- view's state.
+-- Set the engine's default view state. The core baseline is "insert", which is
+-- right for base/cua and wrong for vim. A freshly opened session has no prior
+-- view to inherit from (a split only copies state from an existing view to its
+-- new sibling), so nothing else sets the *first* view's state.
 iota.state.set_default("normal")
 
 -- Enter normal from anywhere; `i` returns to insert. Leaving insert finalizes an
@@ -3511,7 +3512,7 @@ iota.keymap.base["<esc>"] = { run = function(ctx)
   finish_insert(ctx)
   ctx.view:end_undo_group()
   -- A block change's live multi-row insert ends here: collapse to the top
-  -- caret, restoring vim's single-cursor exit (§9.3).
+  -- caret, restoring vim's single-cursor exit.
   local vid = ctx.view:id()
   if block_insert[vid] then
     block_insert[vid] = nil
@@ -3525,7 +3526,7 @@ iota.keymap.base["<esc>"] = { run = function(ctx)
   end
 end, desc = "Return to normal mode" }
 
--- Search policy (docs/search.org §11): vim keeps match highlights up after an
+-- Search policy (docs/search.org): vim keeps match highlights up after an
 -- accepted search (hlsearch); `:noh` (runtime/vim/ex.lua) clears it through
 -- `search-clear`. Smart-case mirrors vim's `ignorecase` +
 -- `smartcase` pairing.

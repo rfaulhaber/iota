@@ -5,11 +5,11 @@
 //! Cursors belong to views, never to buffers; two views of the same buffer have
 //! independent cursors. Because cursors are marks in the buffer, and the first
 //! visible line an anchor in it, every view's remap automatically when the
-//! buffer is edited — no matter which view drove the edit (§3.2).
+//! buffer is edited — no matter which view drove the edit (DESIGN §3.2).
 //!
 //! Where a window is scrolled to is not the view's: each client showing a view
 //! has a place of its own in the buffer, and the server keeps those
-//! (docs/display.org DV-13).
+//! (docs/display.org).
 //!
 //! A view references its buffer by id only. Operations that create, move, or
 //! remove cursors therefore take the owning [`Buffer`] so they can manage the
@@ -31,12 +31,11 @@ new_key_type! {
     pub struct ViewId;
 }
 
-/// A named, view-scoped decoration layer (docs/search.org §5): absolute byte
+/// A named, view-scoped decoration layer (docs/search.org): absolute byte
 /// ranges with opaque style ids, valid only against the buffer version
 /// stamped here. Core stores overlays; it never interprets style ids or
 /// validates ranges against text. The Lua boundary validates at set time, and
-/// the render path drops a stale overlay wholesale rather than remapping it
-/// (decision S-4).
+/// the render path drops a stale overlay wholesale rather than remapping it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Overlay {
     /// The buffer version the spans were computed against.
@@ -89,14 +88,14 @@ pub struct View {
     own_edits: u64,
     /// The editing state this view is in (`"insert"`, `"normal"`, …). Core
     /// stores it as an opaque per-view label and never interprets it; its
-    /// meaning — keymaps, fallback, cursor shape — lives in Lua (keymap design
-    /// §4). It is here, not in a Lua side table, because it is read on every
-    /// keystroke and by the render path, and is genuinely view-scoped.
+    /// meaning — keymaps, fallback, cursor shape — lives in Lua
+    /// (docs/keymap-state-mode.org). It is here, not in a Lua side table,
+    /// because it is read on every keystroke and by the render path, and is
+    /// genuinely view-scoped.
     state: String,
-    /// Named decoration layers (docs/search.org §5), in the view-local
-    /// highlight slot that DESIGN §2.1 reserved. View-scoped so two views of
-    /// one buffer hold independent searches while clients sharing a view share
-    /// highlights.
+    /// Named decoration layers (docs/search.org). View-scoped (DESIGN §2.1)
+    /// so two views of one buffer hold independent searches while clients
+    /// sharing a view share highlights.
     overlays: HashMap<String, Overlay>,
     /// Bumped on every overlay mutation. Overlay changes bump no buffer
     /// version, so the render path compares this instead to know that a
@@ -151,7 +150,7 @@ impl View {
         self.buffer
     }
 
-    // ── State (keymap design §4) ─────────────────────────────────────
+    // ── State (docs/keymap-state-mode.org) ───────────────────────────
 
     /// The view's current editing state label.
     pub fn state(&self) -> &str {
@@ -164,7 +163,7 @@ impl View {
         self.state = state.into();
     }
 
-    // ── Overlays (docs/search.org §5) ─────────────────────────────────
+    // ── Overlays (docs/search.org) ────────────────────────────────────
 
     /// Replace the overlay in `namespace`. Spans are sorted by start (stably,
     /// so a later same-range span keeps winning the render merge) and the
@@ -198,7 +197,7 @@ impl View {
     ///
     /// The buffer has changed since those were computed, and stale byte ranges
     /// may split codepoints or overrun lines, so a repaint without highlights
-    /// is preferred (docs/search.org §12). Returns `true` when anything was
+    /// is preferred (docs/search.org). Returns `true` when anything was
     /// dropped (the epoch bumped).
     pub fn drop_stale_overlays(&mut self, version: u64) -> bool {
         let before = self.overlays.len();
@@ -311,8 +310,9 @@ impl View {
     /// Sort cursors by caret offset and merge cursors that coincide (same
     /// anchor and head), freeing the merged-away cursors' marks.
     ///
-    /// Preserves the primary cursor's identity: afterwards the primary points
-    /// to the cursor at (or nearest after) the previous primary's caret.
+    /// Afterwards the primary is the first cursor, in caret order, at or after
+    /// the previous primary's caret. That is the previous primary unless
+    /// another cursor shares its caret.
     pub fn normalize(&mut self, buffer: &mut Buffer) {
         let primary_head = self.primary().head_offset(buffer).unwrap_or(0);
 
@@ -405,7 +405,7 @@ impl View {
 
     /// Say what a window shows of this view: its first line, by the byte offset
     /// `top`, how many lines, and whether it `follows` the caret. This is what a
-    /// command is told (docs/display.org DV-16) and moves no window.
+    /// command is told (docs/display.org) and moves no window.
     pub fn set_visible(&mut self, buffer: &mut Buffer, top: usize, rows: usize, follows: bool) {
         // Putting an anchor where it is would lose what an undo needs to bring
         // a deleted line back.
@@ -431,7 +431,7 @@ impl View {
 
     /// Ask every window on this view to begin at `line`, or at the last line when
     /// there is no such line. Each does when it is next rendered, and from there
-    /// goes the least distance that shows the caret (docs/display.org DV-13).
+    /// goes the least distance that shows the caret (docs/display.org).
     pub fn show_from(&mut self, buffer: &mut Buffer, line: usize) -> Result<()> {
         let line = line.min(buffer.len_lines().saturating_sub(1));
         let top = buffer.line_to_byte(line)?;
@@ -728,7 +728,7 @@ mod tests {
         assert_eq!(ed.view(v2).unwrap().primary().head_offset(buffer), Some(8));
     }
 
-    // ── Overlays (docs/search.org §5) ─────────────────────────────────
+    // ── Overlays (docs/search.org) ────────────────────────────────────
 
     #[test]
     fn overlay_set_clear_and_epoch() {

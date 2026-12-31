@@ -79,14 +79,14 @@ pub struct Pumped {
 /// The Lua setup installed into the `iota` global: the command registry and the
 /// async shims that turn a yield into an effect descriptor. Authored as a real
 /// `.lua` file and embedded at compile time so the binary stays self-contained
-/// (keymap-state-mode.org §13.x packaging).
+/// (docs/keymap-state-mode.org).
 const SETUP_LUA: &str = include_str!("../../runtime/core/command.lua");
 
 /// A value handed back to a parked coroutine when its effect completes.
 ///
 /// Resumption is *multi-value*: [`into_multi`](ResumeValue::into_multi) yields
 /// what the coroutine receives from `coroutine.yield`. [`Outcome`] carries the
-/// §9 environmental-failure convention across the park/resume boundary (AL2-2):
+/// DESIGN §9 environmental-failure convention across the park/resume boundary:
 /// `Ok` resumes as `true` and `Err(m)` as `nil, m`, which is what every
 /// `iota.*` environmental API returns.
 ///
@@ -98,15 +98,14 @@ enum ResumeValue {
     Text(String),
     /// Resume with an environmental outcome: `Ok(())` → `true`; `Err(failure)`
     /// → `nil, message, code, seen`, the last two when the failure carries
-    /// them. Used by the file-IO effects (AL2-2, F1-4).
+    /// them. Used by the file-IO effects.
     Outcome(Result<(), JobFailure>),
 }
 
-/// An environmental failure crossing the park/resume boundary (AL2-2): the
-/// message every shim relays, plus a code for the failures Lua tells apart by
-/// name. Those are `changed_on_disk` and `read_only` (docs/async-loop.org
-/// §8.5, F1-4) and a state file's `not_found` (WS-15). `None` leaves the
-/// shim's generic code in place.
+/// An environmental failure crossing the park/resume boundary: the message
+/// every shim relays, plus a code for the failures Lua tells apart by name.
+/// Those are `changed_on_disk` and `read_only` (docs/async-loop.org) and a
+/// state file's `not_found`. `None` leaves the shim's generic code in place.
 struct JobFailure {
     code: Option<&'static str>,
     message: String,
@@ -167,7 +166,7 @@ struct Resumption {
     value: ResumeValue,
 }
 
-/// The doorbell the server installs (AL1-2): a completed background job (or a
+/// The doorbell the server installs: a completed background job (or a
 /// [`resolve`](Dispatcher::resolve)) rings it so the resume becomes a wake source
 /// of the serve loop's blocking point. It is absent by default: tests and
 /// simple drivers pump directly, so no wake is needed.
@@ -202,8 +201,8 @@ impl ResumeGate {
 /// the buffer versions it had acknowledged when it parked (DESIGN §4.2; these
 /// become the [`StaleGuard`] for its next resumed segment).
 ///
-/// `job` is `None` for a command parked on a *server-initiated request* (P4-21):
-/// a prompt or clipboard read has no tokio job to cancel and is resolved by a
+/// `job` is `None` for a command parked on a *server-initiated request*: a
+/// prompt or clipboard read has no tokio job to cancel and is resolved by a
 /// wire `Response`, not a background future.
 struct Parked {
     thread: Thread,
@@ -218,13 +217,13 @@ pub struct Dispatcher {
     next_id: u64,
     resume_tx: Sender<Resumption>,
     resume_rx: Receiver<Resumption>,
-    /// Rung after every resumption is queued (AL1-2). Behind a lock so the server
-    /// can install it after construction and a spawned job can clone the current
+    /// Rung after every resumption is queued. Behind a lock so the server can
+    /// install it after construction and a spawned job can clone the current
     /// one at spawn time.
     waker: Mutex<Option<Waker>>,
-    /// Commands that parked *for the first time* since the last drain (AL1-5).
-    /// The server maps each to the segment's owner; re-parks never appear here,
-    /// so ownership assigned at first park survives arbitrarily many resumes.
+    /// Commands that parked *for the first time* since the last drain. The
+    /// server maps each to the segment's owner; re-parks never appear here, so
+    /// ownership assigned at first park survives arbitrarily many resumes.
     newly_demoted: Mutex<Vec<CommandId>>,
 }
 
@@ -243,8 +242,8 @@ impl Dispatcher {
         }
     }
 
-    /// Install the doorbell rung after each resumption is queued (AL1-2). The
-    /// server passes a closure that enqueues a wake on its event loop; without one
+    /// Install the doorbell rung after each resumption is queued. The server
+    /// passes a closure that enqueues a wake on its event loop; without one
     /// (tests, the blocking debug-client pump) resumptions still queue and
     /// [`pump`](Dispatcher::pump) still drains them; only the automatic wake is
     /// absent. A job captures the waker current when it was spawned.
@@ -253,7 +252,7 @@ impl Dispatcher {
     }
 
     /// Drain the ids of commands that parked for the first time since the last
-    /// call (AL1-5). The server maps each to the segment that spawned it.
+    /// call. The server maps each to the segment that spawned it.
     pub fn take_newly_demoted(&self) -> Vec<CommandId> {
         std::mem::take(&mut self.newly_demoted.lock())
     }
@@ -272,9 +271,9 @@ impl Dispatcher {
     }
 
     /// Dispatch an anonymous command `function`, passing `arg` as its single
-    /// argument (the dispatch context, for keymap-resolved bindings; keymap
-    /// design §8). Runs in a fresh coroutine resumed once synchronously; yield
-    /// demotion applies exactly as for a named command.
+    /// argument (the dispatch context, for keymap-resolved bindings;
+    /// docs/keymap-state-mode.org). Runs in a fresh coroutine resumed once
+    /// synchronously; yield demotion applies exactly as for a named command.
     pub fn dispatch_function(
         &mut self,
         lua: &Lua,
@@ -286,7 +285,7 @@ impl Dispatcher {
         let dispatch = self.drive(lua, id, thread, arg)?;
         if let Dispatch::Demoted(id) = dispatch {
             // First park only: re-parks resume through `pump_one`, which drives
-            // the coroutine directly and never reaches this point (AL1-5).
+            // the coroutine directly and never reaches this point.
             self.newly_demoted.lock().push(id);
         }
         Ok(dispatch)
@@ -346,12 +345,12 @@ impl Dispatcher {
     }
 
     /// Dispatch everything `iota.command.spawn` queued during the segment
-    /// (docs/completion.org CS-3): each entry runs as its own fresh-coroutine
+    /// (docs/async-loop.org): each entry runs as its own fresh-coroutine
     /// command with ordinary yield demotion, so synchronous policy code can
-    /// hand off work that parks. Errors are isolated per entry (the E-1
-    /// rule: a failing spawned gather must not take the loop down) and a
-    /// spawned command may queue further spawns, drained in the same call
-    /// up to a defensive round bound.
+    /// hand off work that parks. Errors are isolated per entry (a failing
+    /// spawned gather must not take the loop down) and a spawned command may
+    /// queue further spawns, drained in the same call up to a defensive round
+    /// bound.
     pub fn drain_spawns(&mut self, lua: &Lua) {
         for _ in 0..8 {
             let batch: Vec<Function> = {
@@ -384,8 +383,9 @@ impl Dispatcher {
 
     /// Cancel a parked command: drop its coroutine (it is simply never resumed)
     /// and signal its background job to stop (DESIGN §4.2 cancellation). A
-    /// command parked on a client request (P4-21) has no job to cancel; a late
-    /// `Response` then resolves a dead id and is dropped by [`resume`].
+    /// command parked on a client request has no job to cancel; a late
+    /// `Response` then resolves a dead id and is dropped by
+    /// [`pump_one`](Dispatcher::pump_one).
     pub fn cancel(&mut self, id: CommandId) -> bool {
         match self.parked.remove(&id) {
             Some(parked) => {
@@ -407,14 +407,14 @@ impl Dispatcher {
         }
     }
 
-    /// Resolve a command parked on a server-initiated request (P4-21): feed the
-    /// client's answer back over the resumption channel and ring the doorbell so
-    /// the resume happens as the next wake iteration (AL1-3). `None` resumes the
+    /// Resolve a command parked on a server-initiated request: feed the
+    /// client's answer back over the resumption channel and ring the doorbell
+    /// so the resume happens as the next wake iteration. `None` resumes the
     /// command with `nil` (a declined prompt or absent clipboard); `Some(text)`
     /// with the string. A resolve for a canceled id is harmless, because
-    /// [`pump_one`](Dispatcher::pump_one) discards it under the stale-resumption
-    /// rule. The send failing (channel gone) is ignored, matching the
-    /// background-effect path.
+    /// [`pump_one`](Dispatcher::pump_one) discards it under the
+    /// stale-resumption rule. The send failing (channel gone) is ignored,
+    /// matching the background-effect path.
     pub fn resolve(&self, id: CommandId, value: Option<String>) {
         let value = match value {
             None => ResumeValue::Unit,
@@ -433,8 +433,7 @@ impl Dispatcher {
 
     /// Resume `thread` once with `resume_value`; park it again if it yields.
     /// `resume_value` is `IntoLuaMulti` so that it accepts either the single
-    /// initial argument or a multi-value resume ([`ResumeValue::Outcome`],
-    /// AL2-2).
+    /// initial argument or a multi-value resume ([`ResumeValue::Outcome`]).
     fn drive(
         &mut self,
         lua: &Lua,
@@ -480,12 +479,12 @@ impl Dispatcher {
         }
     }
 
-    /// The single resume path (AL1-3): drive `resumption`'s command one segment
-    /// and classify the outcome. `Ok(None)` means the command was already
-    /// canceled and the resumption is discarded; otherwise the returned
-    /// [`Pumped`] names the command, says whether it is now terminal, and carries
-    /// any Lua error it raised. Only an infrastructure failure (materializing the
-    /// resume value) surfaces as `Err`.
+    /// The single resume path: drive `resumption`'s command one segment and
+    /// classify the outcome. `Ok(None)` means the command was already canceled
+    /// and the resumption is discarded; otherwise the returned [`Pumped`] names
+    /// the command, says whether it is now terminal, and carries any Lua error
+    /// it raised. Only an infrastructure failure (materializing the resume
+    /// value) surfaces as `Err`.
     fn resume_one(&mut self, lua: &Lua, resumption: Resumption) -> mlua::Result<Option<Pumped>> {
         let id = resumption.id;
         let Some(parked) = self.parked.remove(&id) else {
@@ -523,7 +522,7 @@ impl Dispatcher {
 
     /// Interpret a yielded effect table. A background effect (`sleep`, `echo`)
     /// spawns a Rust job that eventually resumes command `id` and returns its
-    /// [`JobId`]. A server-initiated request (`prompt`, `clipboard_read`, P4-21)
+    /// [`JobId`]. A server-initiated request (`prompt`, `clipboard_read`)
     /// spawns *no* job: it records a [`ClientRequestEffect`] tagged with `id`
     /// for the server to relay, and is resumed later by [`resolve`] over the
     /// wire, so it returns `None`.
@@ -588,7 +587,7 @@ impl Dispatcher {
                 )?;
                 None
             }
-            // LSP request (docs/lsp.org L-3): params were staged and the
+            // LSP request (docs/lsp.org): params were staged and the
             // request sent before the yield; the waiter fires when the wake
             // path stages the correlated response, and the resumed segment
             // consumes it by token. There is no job: the reply is
@@ -608,11 +607,11 @@ impl Dispatcher {
                 )?;
                 None
             }
-            // Project search (docs/search.org §9): the consuming command parks
+            // Project search (docs/search.org): the consuming command parks
             // until the walker's next push. The waiter closure delivers the
             // resumption from the job side (like a completed sleep/io job, with
             // no server relay), and the walker's job id becomes the parked
-            // command's, so canceling the command also cancels the walk (S-12).
+            // command's, so canceling the command also cancels the walk.
             "search_wait" => {
                 let token: u64 = table.get("token")?;
                 crate::project_search::register_waiter(
@@ -626,10 +625,10 @@ impl Dispatcher {
                     }),
                 )?
             }
-            // Replace gather (docs/search.org §8.1): the compiled query and
+            // Replace gather (docs/search.org): the compiled query and
             // store snapshot were staged on the main thread. The job builds
             // the op batch off-thread, checking for cancellation between
-            // matches (S-12), and stashes it back for `commit_replace` on the
+            // matches, and stashes it back for `commit_replace` on the
             // resumed segment. Ops never cross into Lua.
             "replace_gather" => {
                 let token: u64 = table.get("token")?;
@@ -671,7 +670,7 @@ impl Dispatcher {
                     }
                 }
             }
-            // Buffer-word scan (docs/completion.org §6): the store snapshot
+            // Buffer-word scan (docs/completion.org): the store snapshot
             // was taken on the main thread. The job traverses it off-thread
             // with periodic cancellation checks and stashes the words back
             // for `__take_words` on the resumed segment. Only the words
@@ -716,9 +715,9 @@ impl Dispatcher {
                     }
                 }
             }
-            // The journal's flush before a quit (WS-21): park until its writes
-            // have landed, or for `ms`. Nothing is staged; the resumed segment
-            // asks the journal how they went.
+            // The journal's flush before a quit: park until its writes have
+            // landed, or for `ms`. Nothing is staged; the resumed segment asks
+            // the journal how they went.
             "journal_wait" => {
                 let ms: u64 = table.get("ms")?;
                 let settled = journal::settled(lua, Duration::from_millis(ms));
@@ -731,8 +730,8 @@ impl Dispatcher {
                     Ok::<(), JobError>(())
                 }))
             }
-            // File IO (AL2-1): the payload was staged on the main thread; the
-            // job carries only a handle to the staging map, moving the payload
+            // File IO: the payload was staged on the main thread; the job
+            // carries only a handle to the staging map, moving the payload
             // across the boundary exactly once inside Rust.
             "io" => {
                 let token: u64 = table.get("token")?;
@@ -799,7 +798,7 @@ impl Dispatcher {
                                     Ok(())
                                 }
                                 // A missing file is a new-file open, not a
-                                // failure (the G5-2 rule): stage an empty buffer.
+                                // failure: stage an empty buffer.
                                 Err(iota_core::error::Error::Io(io_err))
                                     if io_err.kind() == std::io::ErrorKind::NotFound =>
                                 {
@@ -829,9 +828,9 @@ impl Dispatcher {
                             Ok::<(), JobError>(())
                         }))
                     }
-                    // Directory listing (CS-4's path source): entries stage
-                    // back like a read's decoded text; the resumed segment
-                    // consumes them via `__take_list`.
+                    // Directory listing (the completion path source): entries
+                    // stage back like a read's decoded text; the resumed
+                    // segment consumes them via `__take_list`.
                     IoJobStart::List { path } => {
                         Some(self.scheduler.spawn(move |_cancel| async move {
                             let outcome: Result<(), String> =
@@ -852,9 +851,9 @@ impl Dispatcher {
                             Ok::<(), JobError>(())
                         }))
                     }
-                    // The `iota.fs` jobs (WS-15): a state file's text stages
-                    // back like a listing. A write lands or not and needs no
-                    // commit, and a removal is idempotent.
+                    // The `iota.fs` jobs: a state file's text stages back like
+                    // a listing. A write lands or not and needs no commit, and
+                    // a removal is idempotent.
                     IoJobStart::Text { path } => {
                         Some(self.scheduler.spawn(move |_cancel| async move {
                             let outcome: Result<(), JobFailure> =
@@ -889,7 +888,7 @@ impl Dispatcher {
                         Some(self.scheduler.spawn(move |_cancel| async move {
                             // Runs to completion like a save: the temp+rename
                             // lands wholly or not at all, and the marker must
-                            // clear either way for the shutdown drain (AL2-5).
+                            // clear either way for the shutdown drain.
                             let outcome = io_effects::put_bytes(&path, bytes, backup)
                                 .await
                                 .map_err(|err| format!("write failed: {err}"));
@@ -914,7 +913,7 @@ impl Dispatcher {
                             Ok::<(), JobError>(())
                         }))
                     }
-                    // The recovery reads (WS-22) stage back either the foreign
+                    // The recovery reads stage back either the foreign
                     // journals' headers, or one whole journal with the current
                     // identity of its file. As with a listing, the
                     // `iota.recovery` private functions consume them.
@@ -1019,7 +1018,7 @@ mod tests {
         dispatcher.install(runtime.lua()).unwrap();
         // The client-request queue (and `iota.clipboard.write`) normally installs
         // in `keymap::install`; the command tests exercise the dispatcher alone,
-        // so install it directly for the prompt/clipboard effects (P4-21/P4-22).
+        // so install it directly for the prompt/clipboard effects.
         crate::client_request::install(runtime.lua()).unwrap();
         // Likewise the io-effect staging map (normally installed by the server):
         // the save/open effects stage through it.
@@ -1145,7 +1144,7 @@ mod tests {
         assert_eq!(buffer_text(&runtime), "ok");
     }
 
-    // ── Server-initiated requests (P4-21/P4-22) ──────────────────────
+    // ── Server-initiated requests ────────────────────────────────────
 
     fn demoted(outcome: Dispatch) -> CommandId {
         match outcome {
@@ -1259,8 +1258,8 @@ mod tests {
             )
             .unwrap();
 
-        // Fire-and-forget (P4-22): the command completes in the interactive
-        // domain — no yield, no park — but the request is enqueued.
+        // Fire-and-forget: the command completes in the interactive domain — no
+        // yield, no park — but the request is enqueued.
         assert_eq!(
             dispatcher.dispatch(runtime.lua(), "copy").unwrap(),
             Dispatch::Completed
@@ -1324,7 +1323,7 @@ mod tests {
         assert!(runtime.eval::<Option<bool>>("RESUMED").unwrap().is_none());
     }
 
-    // ── AL-1: doorbell, pump_one, demotion reporting ─────────────────
+    // ── doorbell, pump_one, demotion reporting ───────────────────────
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn waker_rings_when_a_job_completes() {
@@ -1483,7 +1482,7 @@ mod tests {
         assert!(dispatcher.take_newly_demoted().is_empty());
     }
 
-    // ── E_STALE (DESIGN §4.2 staleness rules, invariant #6) ──────────
+    // ── E_STALE (DESIGN §4.2 staleness rules, DESIGN §15 invariant 6) ──
 
     use crate::runtime::LuaRuntime as Rt;
 
@@ -1756,7 +1755,7 @@ mod tests {
         assert_eq!(runtime.eval::<String>("RESULT").unwrap(), "fresh");
     }
 
-    // ── AL-2: file-IO effects (docs/async-loop.org §8) ────────────────
+    // ── file-IO effects (docs/async-loop.org) ─────────────────────────
 
     fn io_tempdir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
@@ -1948,11 +1947,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn save_pins_the_snapshot_taken_at_stage_time() {
-        // AL2-3, as amended: `stage_save` takes a rope snapshot rather than
-        // encoding eagerly, deferring materialize+encode to the background
-        // job. An edit landing after the snapshot but before the job runs
-        // must not leak into what gets written: the job encodes the snapshot,
-        // not the live buffer.
+        // `stage_save` takes a rope snapshot rather than encoding eagerly,
+        // deferring materialize+encode to the background job. An edit landing
+        // after the snapshot but before the job runs must not leak into what
+        // gets written: the job encodes the snapshot, not the live buffer.
         let (runtime, mut dispatcher) = setup();
         open_test_view(&runtime);
         let dir = io_tempdir();
@@ -1977,7 +1975,7 @@ mod tests {
         // Disk holds exactly the snapshot taken at stage time...
         assert_eq!(fs_err::read(&path).unwrap(), b"staged\n");
         // ...which now differs from the live buffer, so the version gate
-        // (AL2-3) correctly leaves it modified.
+        // correctly leaves it modified.
         assert_eq!(buffer_text(&runtime), "LATE EDIT\nstaged\n");
         assert!(
             runtime.eval::<bool>("TEST_BUFFER:is_modified()").unwrap(),
@@ -2039,7 +2037,7 @@ mod tests {
         // Disk holds exactly the snapshot taken at stage time...
         assert_eq!(fs_err::read(&path).unwrap(), b"staged\n");
         // ...which now differs from the live buffer, so the version gate
-        // (AL2-3) correctly leaves it modified.
+        // correctly leaves it modified.
         assert_eq!(buffer_text(&runtime), "LATE EDIT\nstaged\n");
         assert!(
             runtime.eval::<bool>("TEST_BUFFER:is_modified()").unwrap(),
@@ -2228,7 +2226,7 @@ mod tests {
         assert_eq!(buffer_text(&runtime), "prompted content\n");
     }
 
-    // ── F1: save-time conflict detection (docs/async-loop.org §8.5) ────
+    // ── save-time conflict detection (docs/async-loop.org) ─────────────
 
     /// Open `path` into TEST_VIEW through the effect path, so the buffer
     /// records the file's identity exactly as a real `:e` does.
@@ -2405,9 +2403,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_commit_gated_out_by_a_mid_write_edit_still_records_the_identity() {
-        // AL2-3's version gate leaves the buffer modified when an edit lands
-        // mid-write; the identity of what *did* land must be recorded all
-        // the same, or the next save of the newer content is a false conflict.
+        // The version gate leaves the buffer modified when an edit lands
+        // mid-write; the identity of what *did* land must be recorded all the
+        // same, or the next save of the newer content is a false conflict.
         let (runtime, mut dispatcher) = setup();
         open_test_view(&runtime);
         let dir = io_tempdir();
@@ -2677,21 +2675,17 @@ mod tests {
         assert_eq!(fs_err::metadata(&a).unwrap().mode() & 0o777, 0o444);
     }
 
-    // ── RR-5: the measure_long_line_stage_save harness, H3(c) (P3) ───────
+    // ── measure_long_line_stage_save ─────────────────────────────────────
 
-    /// H3(c) of the P3 scaling harness (docs/async-loop.org AL2-3): the
-    /// synchronous segment of `stage_save`, which is the encode
-    /// (`encoding::encode`), version capture, and write registration. It is
-    /// swept against one logical line as well as the same bytes wrapped at 80
-    /// columns, since the encode walks the rope's line structure and the
-    /// single-line case was otherwise unmeasured. Every iteration stages to its
-    /// own path so none refuses as already in flight, and no write is ever
-    /// spawned (that only happens through `iota.io.save`'s yield), so nothing
-    /// needs draining. Unlike H3(b) (completion.rs), this times through
-    /// `runtime.eval`, which recompiles the chunk every iteration. That is a
-    /// few percent of the total at 64 KiB and negligible at 1 MiB, so it does
-    /// not skew the comparison between the two layouts as it would for a
-    /// sub-microsecond operation.
+    /// Times the synchronous segment of `stage_save`: the rope snapshot,
+    /// version capture and write registration (the encode runs in the
+    /// background job, docs/async-loop.org). It is swept against one logical
+    /// line as well as the same bytes wrapped at 80 columns. Every iteration
+    /// stages to its own path so none refuses as already in flight, and no
+    /// write is ever spawned (that only happens through `iota.io.save`'s
+    /// yield), so nothing needs draining. It times through `runtime.eval`,
+    /// which recompiles the chunk every iteration, so each figure includes
+    /// that fixed cost.
     /// Run:
     /// `cargo test -p iota-lua --release measure_long_line_stage_save -- --ignored --nocapture`
     #[tokio::test]
@@ -2771,7 +2765,7 @@ mod tests {
         }
     }
 
-    // ── Phase 11 PS-1: `iota.fs` over the io effect (docs/workspaces_sessions.org WS-15) ──
+    // ── `iota.fs` over the io effect (docs/workspaces_sessions.org) ────
 
     fn pump_until_idle(runtime: &LuaRuntime, dispatcher: &mut Dispatcher) {
         for _ in 0..400 {

@@ -1,16 +1,16 @@
 //! LSP client mechanism (`docs/lsp.org`, expanding `DESIGN.org` §13).
 //!
-//! One crate with an actor per server (L-1): JSON-RPC `Content-Length` framing
+//! One crate with an actor per server: JSON-RPC `Content-Length` framing
 //! ([`codec`]), the message model ([`message`]), the transport abstraction
 //! with its in-memory scripted peer ([`transport`]), and the per-server
 //! task pair with request correlation, capability storage, and the
 //! `starting → ready → dead` lifecycle ([`instance`]).
 //!
 //! Everything here is mechanism. Policy (which servers exist, when they
-//! attach, what a request means) is written in Lua behind `iota-lua`'s shims
-//! (L-7). This crate never depends on `iota-lua`, as with `iota-treesitter`.
-//! None of it touches `iota-protocol` either: this is a private wire between
-//! the editor core and a language server process (L-2).
+//! attach, what a request means) is written in Lua behind `iota-lua`'s shims.
+//! This crate never depends on `iota-lua`, as with `iota-treesitter`. None of
+//! it touches `iota-protocol` either: this is a private wire between the
+//! editor core and a language server process.
 
 use thiserror::Error;
 
@@ -27,7 +27,7 @@ pub use message::{Message, RequestId, ResponseError};
 #[derive(Debug, Error)]
 pub enum Error {
     /// The server is `Dead` (crashed, exited, or shut down). The Lua
-    /// layer surfaces this as `nil, {code = "lsp_down"}` (L-10).
+    /// layer surfaces this as `nil, {code = "lsp_down"}`.
     #[error("language server is not running")]
     ServerDown,
 }

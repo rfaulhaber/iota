@@ -1,8 +1,8 @@
-//! The navigation contract (plan item 79): a window switches the buffer it
-//! shows without touching the buffer it showed before. `edit` opens a file
-//! into its own buffer (or switches to it when already open), and the buffer
-//! left behind stays reachable through the switcher. `reload` loads in place,
-//! and killing a buffer gives every window that showed it another buffer.
+//! The navigation contract: a window switches the buffer it shows without
+//! touching the buffer it showed before. `edit` opens a file into its own
+//! buffer (or switches to it when already open), and the buffer left behind
+//! stays reachable through the switcher. `reload` loads in place, and killing a
+//! buffer gives every window that showed it another buffer.
 
 use iota_core::editor::Editor;
 use iota_core::view::ViewId;
@@ -159,7 +159,7 @@ async fn edit_of_an_open_file_switches_and_alternate_returns_to_the_left_caret()
     let (vb2, _) = focused(&rt);
     assert_eq!(view_text(&rt, vb2), "beta");
     // Bare `buffer` reads a name with the alternate as its default
-    // (docs/commands.org §7): an empty submit is the alternate.
+    // (docs/commands.org): an empty submit is the alternate.
     cmd(&mut r, &rt, &mut d, vb2, "buffer", &[]);
     assert_eq!(
         rt.lua()
@@ -1010,7 +1010,7 @@ async fn buffer_completion_source_lists_names_after_a_buffer_command() {
     assert!(none.is_none(), "other commands get no buffer names");
 }
 
-// ── KS-8: the jump list (docs/keybinding_packages.org §8) ──────────────────
+// ── the jump list (docs/keybinding_packages.org) ───────────────────────────
 
 /// A buffer switch pushes the position left; `jump-back` returns to it —
 /// across buffers, landing on the remembered caret — and `jump-forward`

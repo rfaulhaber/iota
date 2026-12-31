@@ -69,7 +69,7 @@ struct UndoNode {
     /// Preferred child for redo (set when undoing away from a child).
     preferred_child: Option<usize>,
     /// Monotonically increasing sequence number for chronological ordering.
-    /// Reserved for future time-based traversal (vim `g-`/`g+`).
+    /// Unread: time-based traversal (vim `g-`/`g+`) would walk it.
     #[allow(dead_code)]
     seq: u64,
     /// Acting view + cursor snapshots, stamped after commit (DESIGN §7).

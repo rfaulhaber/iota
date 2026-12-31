@@ -36,7 +36,7 @@ pub struct RowSpan {
 }
 
 /// How the file at a buffer's path compares with what the buffer last read
-/// or wrote there (WS-16, WS-17). Set by the file watcher; every fresh
+/// or wrote there. Set by the file watcher; every fresh
 /// [`disk_identity`](Buffer::disk_identity) starts over at `InSync`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DiskState {
@@ -60,29 +60,30 @@ pub enum DiskState {
 #[derive(Debug)]
 pub struct Buffer {
     store: Box<dyn TextStore>,
-    /// Monotonically increasing version, bumped once per applied batch (§2.3).
+    /// Monotonically increasing version, bumped once per applied batch
+    /// (DESIGN §2.3).
     version: u64,
     /// Marks remapped on every applied batch; the foundation for cursors and
-    /// saved positions (§4.3).
+    /// saved positions (DESIGN §4.3).
     marks: MarkStore,
     /// The top lines of the views on this buffer, stepped through every
     /// change beside the marks.
     scroll_anchors: ScrollAnchors,
     /// Lines that something is attached to, stepped in the same way.
     line_anchors: LineAnchors,
-    /// Tree-structured edit history (§7). [`apply`](Buffer::apply) records into
-    /// its pending group; callers form undo steps via
+    /// Tree-structured edit history (DESIGN §7). [`apply`](Buffer::apply)
+    /// records into its pending group; callers form undo steps via
     /// [`commit_undo`](Buffer::commit_undo) (the [`Editor`](crate::editor::Editor)
     /// does this per command, or less often when coalescing).
     undo: UndoTree,
     /// When the pending undo group last received an edit; feeds the lazy
-    /// coalescing idle check (§7). Meaningless while nothing is pending.
+    /// coalescing idle check (DESIGN §7). Meaningless while nothing is pending.
     undo_pending_at: Option<Instant>,
     /// Damaged lines accumulated since the last [`take_damage`](Buffer::take_damage)
     /// (DESIGN §6.3); recorded on the single mutation path, so undo and redo
     /// mark damage the same way forward edits do.
     damage: Damage,
-    /// Bounded log of changes for the syntax layer (docs/treesitter.org §3),
+    /// Bounded log of changes for the syntax layer (docs/treesitter.org),
     /// recorded alongside damage and drained via
     /// [`take_syntax_edits`](Buffer::take_syntax_edits).
     syntax_edits: SyntaxLog,
@@ -98,11 +99,10 @@ pub struct Buffer {
     /// transformations.
     provenance: Provenance,
     /// What was on disk at `file_path` when the buffer was read or last
-    /// written; `None` when no file is expected there (docs/async-loop.org
-    /// §8.5, F1-1). A save compares against it before replacing the file.
+    /// written; `None` when no file is expected there (docs/async-loop.org). A
+    /// save compares against it before replacing the file.
     disk_identity: Option<FileIdentity>,
-    /// Whether the file has changed since `disk_identity` was recorded
-    /// (WS-17).
+    /// Whether the file has changed since `disk_identity` was recorded.
     disk_state: DiskState,
 }
 
@@ -172,9 +172,9 @@ impl Buffer {
     /// and the error is returned. Valid edits are then normalized into
     /// reverse-positional order (highest offset first, so lower offsets stay
     /// valid as edits apply) and applied. When two edits in the same batch
-    /// overlap, the lower one is dropped (the conservative rule of §3.4) and
-    /// reported in [`AppliedEdits::dropped`]. Empty edits (zero-width deletes,
-    /// empty inserts) are skipped.
+    /// overlap, the lower one is dropped (the conservative rule of DESIGN §3.4)
+    /// and reported in [`AppliedEdits::dropped`]. Empty edits (zero-width
+    /// deletes, empty inserts) are skipped.
     ///
     /// The version is incremented once iff at least one edit was applied.
     pub fn apply(&mut self, ops: &[EditOp]) -> Result<AppliedEdits> {
@@ -391,7 +391,7 @@ impl Buffer {
         Ok(())
     }
 
-    // ── Search (docs/search.org §3–4) ─────────────────────────────────
+    // ── Search (docs/search.org) ──────────────────────────────────────
 
     /// Enumerate matches of `spec` in `range` (default: the whole buffer),
     /// capped at [`MATCH_CAP`](crate::search::MATCH_CAP).
@@ -422,7 +422,7 @@ impl Buffer {
     /// with `replacement`, as **one** applied batch: one version bump, one
     /// mark remap and one undo record (DESIGN §15 invariant 3). Returns the
     /// replacement count. A match set over the cap is an error, so a clipped
-    /// prefix is never silently replaced (docs/search.org §8.1).
+    /// prefix is never silently replaced (docs/search.org).
     pub fn replace_all(
         &mut self,
         spec: &SearchSpec,
@@ -694,15 +694,15 @@ impl Buffer {
 
     /// Drain the accumulated damage, leaving the buffer clean.
     ///
-    /// One renderer per buffer for now: taking the damage consumes it for
-    /// everyone. Per-consumer damage cursors are a Phase 4 (multi-client)
-    /// concern.
+    /// The buffer keeps one set, so taking the damage consumes it for
+    /// everyone. A view that finds the version advanced and the damage already
+    /// taken has to be redrawn whole.
     pub fn take_damage(&mut self) -> Damage {
         std::mem::take(&mut self.damage)
     }
 
     /// Drain the syntax-edit log accumulated since the last drain
-    /// (docs/treesitter.org §3). Like damage, records come from the single
+    /// (docs/treesitter.org). Like damage, records come from the single
     /// mutation path, so undo/redo feed the syntax layer like forward edits.
     pub fn take_syntax_edits(&mut self) -> SyntaxDrain {
         self.syntax_edits.take()
@@ -806,7 +806,7 @@ impl Buffer {
     }
 
     /// A cheap snapshot of the store for a background consumer (background
-    /// parsing, `docs/async-loop.org` AL1-6). Edits applied to this buffer
+    /// parsing, `docs/async-loop.org`). Edits applied to this buffer
     /// after the snapshot is taken are invisible to it; pair with
     /// [`take_syntax_edits`](Buffer::take_syntax_edits) draining at snapshot
     /// time and replaying against it later to catch up.
@@ -931,8 +931,8 @@ impl Buffer {
     /// Create a mark at byte offset `offset` with the given gravity.
     ///
     /// The mark's offset is then maintained automatically across every applied
-    /// edit batch (§4.3). The offset must be in bounds and on a character
-    /// boundary.
+    /// edit batch (DESIGN §4.3). The offset must be in bounds and on a
+    /// character boundary.
     pub fn create_mark(&mut self, offset: usize, bias: Bias) -> Result<MarkId> {
         self.validate_offset(offset)?;
         Ok(self.marks.insert(offset, bias))
@@ -1089,7 +1089,7 @@ impl Buffer {
 
     /// Bind the buffer to `path`. The disk identity describes the file the
     /// buffer was read from, so binding to a *different* path drops it: the
-    /// next save expects nothing there. This is the save-as rule (F1-1).
+    /// next save expects nothing there. This is the save-as rule.
     pub fn set_file_path(&mut self, path: Option<Utf8PathBuf>) {
         if self.file_path != path {
             self.disk_identity = None;
@@ -1099,7 +1099,7 @@ impl Buffer {
     }
 
     /// The name given to the buffer, for one whose content is not simply a
-    /// file (docs/display.org DV-19). It is only ever shown: it may hold any
+    /// file (docs/display.org). It is only ever shown: it may hold any
     /// text, and two buffers may share one.
     pub fn display_name(&self) -> Option<&str> {
         self.display_name.as_deref()
@@ -1111,7 +1111,7 @@ impl Buffer {
     }
 
     /// Whether every character is to be drawn at the cell the widths before
-    /// it add up to (docs/display.org DV-9), as whatever filled the buffer
+    /// it add up to (docs/display.org), as whatever filled the buffer
     /// laid it out.
     pub fn cell_grid(&self) -> bool {
         self.cell_grid
@@ -1180,20 +1180,20 @@ impl Buffer {
         self.disk_identity
     }
 
-    /// Record what the load read or the save wrote (F1-1). The buffer takes
-    /// the new identity as what is on disk, so any recorded drift is cleared.
+    /// Record what the load read or the save wrote. The buffer takes the new
+    /// identity as what is on disk, so any recorded drift is cleared.
     pub fn set_disk_identity(&mut self, identity: Option<FileIdentity>) {
         self.disk_identity = identity;
         self.disk_state = DiskState::InSync;
     }
 
-    /// How the file on disk compares with [`disk_identity`](Self::disk_identity)
-    /// (WS-16).
+    /// How the file on disk compares with
+    /// [`disk_identity`](Self::disk_identity).
     pub fn disk_state(&self) -> DiskState {
         self.disk_state
     }
 
-    /// Record what the watcher found on disk (WS-16).
+    /// Record what the watcher found on disk.
     pub fn set_disk_state(&mut self, state: DiskState) {
         self.disk_state = state;
     }
@@ -1414,7 +1414,7 @@ mod tests {
         assert!(damage.contains(1));
     }
 
-    // ── Search & replace (docs/search.org §3–4, §8.1) ─────────────────
+    // ── Search & replace (docs/search.org) ────────────────────────────
 
     fn literal(pattern: &str) -> SearchSpec {
         SearchSpec {
@@ -1527,7 +1527,7 @@ mod tests {
         assert_eq!(buf.text(), "cat dog cat");
     }
 
-    // ── Syntax-edit log (docs/treesitter.org §3) ──────────────────────
+    // ── Syntax-edit log (docs/treesitter.org) ─────────────────────────
 
     fn drained_edits(buf: &mut Buffer) -> Vec<SyntaxEdit> {
         match buf.take_syntax_edits() {
@@ -2438,10 +2438,11 @@ mod tests {
         }
     }
 
-    // ── RR-5: the measure_marks harness (P3) ───────────────────────────
+    // ── The measure_marks harness ──────────────────────────────────────
 
-    /// The P3 scaling harness: `MarkStore::remap` is `O(marks × changes)`
-    /// (mark.rs), so the two axes are swept together against a third, cursor
+    /// The scaling harness for `MarkStore::remap`, which walks every mark per
+    /// change for a small batch and uses a sorted index for a large one
+    /// (mark.rs). The two axes are swept together against a third, cursor
     /// count, because a cursor's anchor and head are themselves marks
     /// (view.rs), and a multi-cursor session grows the mark set the same way a
     /// pile of LSP-diagnostic marks would. `changes` is applied as one batch
@@ -2455,12 +2456,11 @@ mod tests {
     /// distribution. This is sound only because the cost of `remap` depends
     /// on mark and change *counts*, not positions. "Total" minus a markless
     /// floor tracks "remap" at every corner, which checks that the
-    /// substitution holds. These numbers are the evidence for the D4
-    /// offset-ordered-index question (docs/divergences.org). The worst corner
-    /// (10 000 marks x 10 000 changes) is reachable today:
-    /// `iota-lua/diagnostics.rs`'s `measure_replace_all_with_diagnostics`
-    /// drives it through `:replace` on a buffer holding a full diagnostic
-    /// set. Results are recorded in DESIGN §4.3. Run:
+    /// substitution holds. The choice between the walk and the index rests on
+    /// these numbers. The worst corner (10 000 marks x 10 000 changes) is
+    /// reachable: `iota-lua/diagnostics.rs`'s
+    /// `measure_replace_all_with_diagnostics` drives it through `:replace` on a
+    /// buffer holding a full diagnostic set. Run:
     /// `cargo test -p iota-core --release measure_marks -- --ignored --nocapture`
     #[test]
     #[ignore]

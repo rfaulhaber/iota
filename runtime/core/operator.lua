@@ -1,13 +1,13 @@
 -- iota standard library (core): the operator / motion / text-object framework.
 --
--- This is the *toolbox* (keymap-state-mode.org §9, §13), not a paradigm. It
+-- This is the *toolbox* (docs/keymap-state-mode.org), not a paradigm. It
 -- provides the registries and the per-cursor gather-then-apply mechanism
--- (multiple-cursor-semantics.org §4.1); a package (e.g. runtime/vim) supplies the
+-- (docs/multiple-cursor-semantics.org); a package (e.g. runtime/vim) supplies the
 -- concrete motions/operators/states and decides the verb/object order. A
 -- selection-first package may ignore the operator-pending pieces entirely and
 -- build verbs over selections instead.
 
--- Each registry keeps a `desc` beside its values, never inside them (the K-3
+-- Each registry keeps a `desc` beside its values, never inside them (the
 -- rule that commands and bindings follow), in `__meta[name] = { desc }`.
 -- `describe(name)` reads it, returning `{ desc }` or nil. `opts.desc` on
 -- `define` sets it, and the help pages and the manual's tables read it.

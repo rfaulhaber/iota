@@ -1,6 +1,6 @@
-//! Where a floating panel goes in its window (docs/display.org DV-11): one
-//! rule, in cells, so every client that draws panels puts them in the same
-//! place and agrees on which row a pointer is over.
+//! Where a floating panel goes in its window (docs/display.org): one rule, in
+//! cells, so every client that draws panels puts them in the same place and
+//! agrees on which row a pointer is over.
 
 /// What a panel is placed next to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

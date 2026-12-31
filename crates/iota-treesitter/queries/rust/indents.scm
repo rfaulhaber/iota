@@ -1,5 +1,5 @@
-; Indents query for Rust (docs/treesitter.org §8). Hand-written: the grammar
-; crate ships no indents query. Vocabulary is the IN-2 v1 set:
+; Indents query for Rust (docs/treesitter.org). Hand-written: the grammar
+; crate ships no indents query. The captures are
 ; @indent.begin / @indent.branch / @indent.ignore.
 
 [
@@ -19,8 +19,7 @@
 
 ; An unclosed construct parses as one flat ERROR (no block exists to count).
 ; When that ERROR spans the anchor, it contributes the level that keeps
-; statements typed inside it indented (IN-7). It has no effect in balanced
-; files.
+; statements typed inside it indented. It has no effect in balanced files.
 (ERROR) @indent.begin
 
 [

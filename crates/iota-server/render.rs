@@ -2,11 +2,11 @@
 //!
 //! Every handled input ends in exactly one render message for the focused
 //! view (the client's sync point): a full [`ViewSnapshot`] on first render,
-//! resize, or scroll, and a damaged-line [`ViewDelta`] otherwise (DESIGN
-//! §6.3). The delta covers the buffer's accumulated damage — merged with
-//! highlight damage, since a reparse can recolor lines no edit touched
-//! (docs/treesitter.org §6) — clamped to the lines the client holds
-//! ([`sent_range`]). Scrolling re-snapshots.
+//! resize, scroll or a restyle that damages no line, and a damaged-line
+//! [`ViewDelta`] otherwise (DESIGN §6.3). The delta covers the buffer's
+//! accumulated damage — merged with highlight damage, since a reparse can
+//! recolor lines no edit touched (docs/treesitter.org) — clamped to the lines
+//! the client holds ([`sent_range`]).
 //!
 //! Everything here takes `&Lua` rather than `&mut Editor`: the highlight
 //! layer keeps its own app-data state beside the editor's, so borrows are
@@ -32,7 +32,7 @@ use crate::place::WindowPlace;
 /// What the server last rendered for one wire view; the render decision
 /// compares against it (snapshot on viewport change, delta otherwise). The
 /// `version` is the buffer version last shown — a view whose buffer advanced but
-/// whose damage another view already drained re-syncs with a snapshot (P4-10).
+/// whose damage another view already drained re-syncs with a snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RenderState {
     /// Where the window was. A client waits for the acknowledgment of each of
@@ -41,33 +41,32 @@ pub(crate) struct RenderState {
     /// How many rows of text it had.
     pub(crate) rows: u64,
     pub(crate) version: u64,
-    /// The buffer's path as of this render (`None` for scratch) — the G5-3
-    /// chokepoint (`render_view`, iota-server/lib.rs) diffs this against what
-    /// was last sent to decide whether a `ViewInfo` precedes the render
-    /// message. A fresh (absent) map entry counts as "never sent," so the
-    /// first render for any (connection, view) always emits one.
+    /// The buffer's path as of this render (`None` for scratch). `render_view`
+    /// (iota-server/lib.rs) diffs this against what was last sent to decide
+    /// whether a `ViewInfo` precedes the render message. A fresh (absent) map
+    /// entry counts as "never sent," so the first render for any (connection,
+    /// view) always emits one.
     pub(crate) path: Option<String>,
     /// The name the buffer was given, diffed and sent as the path is
-    /// (docs/display.org DV-10, DV-21).
+    /// (docs/display.org).
     pub(crate) name: Option<String>,
     /// What the buffer's settings said about drawing it, likewise.
     pub(crate) hints: Hints,
-    /// The view's overlay epoch as of this render (docs/search.org §5).
+    /// The view's overlay epoch as of this render (docs/search.org).
     /// Overlay changes bump no buffer version, so this is what tells a
     /// connection its painted lines are behind — including view-sharing
     /// mirrors, which each compare their own last-seen epoch.
     pub(crate) overlay_epoch: u64,
-    /// The buffer's diagnostics epoch as of this render (docs/lsp.org §6)
+    /// The buffer's diagnostics epoch as of this render (docs/lsp.org).
     /// This is the overlay-epoch mechanism scoped to the buffer: a publish or
     /// clear damages no lines, so this is what makes every window showing the
     /// buffer repaint its squiggles independently.
     pub(crate) diag_epoch: u64,
-    /// The view's merged panel epoch as of this render (docs/completion.org
-    /// CP-1, documentation_and_polish.org DP-12: completion's epoch plus
-    /// the generic store's). It is the same mechanism, scoped to the view. A
-    /// mismatch makes `render_view` re-emit the panel (or its close) ahead of
-    /// the render message; it does not force a snapshot, since the panel is
-    /// sent in its own notification.
+    /// The view's merged panel epoch as of this render: completion's epoch
+    /// plus the generic store's (docs/completion.org, docs/help.org). It is the
+    /// same mechanism, scoped to the view. A mismatch makes `render_view`
+    /// re-emit the panel (or its close) ahead of the render message; it does
+    /// not force a snapshot, since the panel is sent in its own notification.
     pub(crate) panel_epoch: u64,
     /// The buffer's [`highlight::epoch`] at that render. A tree that arrives
     /// from a background parse restyles lines without an edit, and the first
@@ -79,7 +78,7 @@ pub(crate) struct RenderState {
     pub(crate) decoration_epoch: u64,
     /// A signature of the view's non-collapsed cursors — every `(anchor,
     /// head)` pair, hashed; `0` when every cursor is collapsed
-    /// (docs/keybinding_packages.org K-10). Selections are painted from the
+    /// (docs/keybinding_packages.org). Selections are painted from the
     /// cursors at render time and no epoch tracks cursor motion, so this is
     /// what tells a connection the painted region moved: a mismatch
     /// re-snapshots, while a collapsed caret moving keeps the signature at
@@ -105,7 +104,7 @@ pub(crate) enum Render {
 /// wrapping), a damaged-line [`ViewDelta`] otherwise. Consumes the buffer's
 /// accumulated damage either way (a snapshot supersedes it). `place` is where
 /// the window is, which is `rows` rows of text high: if it follows its caret and
-/// the caret left it, it moves first (docs/display.org DV-13).
+/// the caret left it, it moves first (docs/display.org).
 pub(crate) fn render(
     lua: &Lua,
     core_view: CoreViewId,
@@ -123,7 +122,7 @@ pub(crate) fn render(
         follow_caret(view, buffer, place, rows, hints.wrap);
         let version = buffer.version();
         // Overlays outlived by an edit are dropped here, once, on the first
-        // render after the buffer moved (docs/search.org §5): dropping bumps
+        // render after the buffer moved (docs/search.org): dropping bumps
         // the epoch, so previously painted lines repaint clean below.
         view.drop_stale_overlays(version);
         (
@@ -162,12 +161,11 @@ pub(crate) fn render(
     };
     // Snapshot on a viewport change (resize / scroll / wrapping, each of which
     // moves the `sent_range`), when the text goes into or out of a cell grid,
-    // which lays every line out anew (docs/display.org DV-21), on — the
-    // multi-client observer case (P4-10) — a buffer that advanced while a
-    // sibling view already drained the damage, on an overlay change
-    // (set/clear/stale drop), which damages no lines but restyles any it
-    // covered, or on a selection change, which restyles lines the same way
-    // (K-10).
+    // which lays every line out anew (docs/display.org), on — the multi-client
+    // observer case — a buffer that advanced while a sibling view already
+    // drained the damage, or on a change that restyles lines without damaging
+    // them: overlays (set/clear/stale drop), diagnostics, syntax highlighting,
+    // decorations or the selection.
     let viewport_changed = last.as_ref().is_none_or(|l| {
         l.place.top_line != place.top_line || l.rows != rows || l.hints.wrap != hints.wrap
     });
@@ -220,10 +218,10 @@ pub(crate) fn render(
     let editor = lua.app_data_ref::<Editor>()?;
     let view = editor.view(core_view)?;
     let buffer = editor.buffer(buffer_id)?;
-    // Paint order (docs/display.org DV-17, docs/lsp.org §6, K-10): syntax,
-    // then decorations, then diagnostics, then view overlays, then
-    // selections — search highlights win over squiggles and a region wins
-    // over both, by later paint.
+    // Paint order (docs/display.org, docs/lsp.org): syntax, then decorations,
+    // then diagnostics, then view overlays, then selections — search
+    // highlights win over squiggles and a region wins over both, by later
+    // paint.
     let spans = decorations::merge_spans(lua, buffer, buffer_id, spans, &indices);
     let spans = diagnostics::merge_spans(lua, buffer, buffer_id, spans, &indices);
     let spans = merge_overlays(view, buffer, spans, &indices);
@@ -263,16 +261,15 @@ pub(crate) fn view_hints(hints: Hints) -> Vec<ViewHint> {
     named
 }
 
-/// Build `core_view`'s wire panel from the engine's winning producer
-/// (CP-1, DP-12): completion's session while it has rows, else the
-/// generic store's highest-priority one. Rows arrive pre-paged and
-/// pre-styled, so this is a pure representation change. `None` when the
-/// view shows no panel.
+/// Build `core_view`'s wire panel from the engine's winning producer:
+/// completion's session while it has rows, else the generic store's
+/// highest-priority one. Rows arrive pre-paged and pre-styled, so this is a
+/// pure representation change. `None` when the view shows no panel.
 pub(crate) fn panel(lua: &Lua, core_view: CoreViewId, wire_view: WireViewId) -> Option<Panel> {
     let data = panel::winner(lua, core_view)?;
     let selected = data.selected.map(|row| row as usize);
-    // DV-5: the selected row reads as one bar whatever its text is. A theme
-    // without the style leaves it to the row's own spans.
+    // The selected row reads as one bar whatever its text is. A theme without
+    // the style leaves it to the row's own spans.
     let hints = |row| match data.selected_style {
         style if style > 0 && selected == Some(row) => vec![LineHint::Fill(StyleId(style))],
         _ => Vec::new(),
@@ -373,7 +370,7 @@ fn follow_caret(
 /// The lines a client holds for a window of `rows` rows from line `top` on, of
 /// a buffer with `total`. One that wraps is laid out by the client, which looks
 /// for the caret and turns the wheel among them, up to a window's height either
-/// way before it is answered (docs/display.org DV-14). So it has as many lines
+/// way before it is answered (docs/display.org). So it has as many lines
 /// above the window, and twice as many from its top on.
 fn sent_range(top: usize, rows: usize, wrap: bool, total: usize) -> std::ops::Range<usize> {
     let (above, below) = if wrap {
@@ -450,9 +447,9 @@ fn spans_for(
         .map(Vec::as_slice)
 }
 
-/// Merge the view's overlays into the syntax span map for `indices`. This is
-/// the third client of the later-paint-wins merge (HL-6), after the root and
-/// injection layers (docs/search.org §5). Namespaces paint in name order
+/// Merge the view's overlays into the syntax span map for `indices`, by the
+/// same later-paint-wins merge as the root and injection layers
+/// (docs/search.org). Namespaces paint in name order
 /// (deterministic across the HashMap); span order within a namespace is
 /// preserved by the stable sort at set time, so a later same-range span
 /// (`search.current` over its `search.match` twin) wins. Overlays not
@@ -497,7 +494,7 @@ fn selection_style(lua: &Lua, selection_sig: u64) -> Option<u32> {
 }
 
 /// Paint every non-collapsed cursor's `[min(anchor, head), max)` in the
-/// `selection` theme group, last in the paint order (K-10). A view whose
+/// `selection` theme group, last in the paint order. A view whose
 /// cursors are all collapsed — the common case — adds nothing; an unthemed
 /// group (`style` is `None`) paints nothing.
 fn merge_selections(
@@ -532,7 +529,7 @@ fn merge_selections(
     Some(map)
 }
 
-/// The K-10 selection signature: a hash of every non-collapsed cursor's
+/// The selection signature: a hash of every non-collapsed cursor's
 /// `(anchor, head)`, in cursor order; `0` when all are collapsed. Two renders
 /// with equal signatures paint the same region, so the render decision can
 /// treat a mismatch like an overlay-epoch change.
@@ -554,8 +551,8 @@ fn selection_signature(view: &View, buffer: &Buffer) -> u64 {
 }
 
 /// The full styled content of one logical line: highlight spans over the
-/// line's text, gaps in the default style. A single default span (the D-3
-/// shape) when the buffer has no highlighter.
+/// line's text, gaps in the default style. A single default span when the
+/// buffer has no highlighter.
 fn line_update(
     buffer: &Buffer,
     index: usize,
@@ -648,7 +645,8 @@ fn cursor_markers(view: &View, buffer: &Buffer) -> Vec<CursorMarker> {
             let head = cursor.head_offset(buffer)?;
             let (line, _) = buffer.byte_to_line_col(head).ok()?;
             let line_start = buffer.line_to_byte(line).ok()?;
-            // Grapheme columns are approximated by scalar count for now.
+            // A wire column counts scalar values, not grapheme clusters
+            // (KNOWN-ISSUES.org).
             let column = buffer.slice(line_start, head).ok()?.chars().count() as u64;
             Some(CursorMarker {
                 line: line as u64,
@@ -780,7 +778,7 @@ mod tests {
         }
     }
 
-    // ── Overlay merge (docs/search.org §5) ────────────────────────────
+    // ── Overlay merge (docs/search.org) ───────────────────────────────
 
     use iota_core::buffer::BufferId;
     use iota_core::edit::EditOp;
@@ -853,7 +851,7 @@ mod tests {
         );
     }
 
-    /// The full §6 merge order through the real chain: syntax spans, then
+    /// The full merge order through the real chain: syntax spans, then
     /// diagnostics, then overlays. A search highlight paints over the part of
     /// a squiggle it covers, and the rest of the squiggle survives.
     #[tokio::test]
@@ -958,7 +956,7 @@ mod tests {
         );
     }
 
-    // ── Selection paint (docs/keybinding_packages.org K-10) ──────────────
+    // ── Selection paint (docs/keybinding_packages.org) ───────────────────
 
     /// How many rows of text the windows of these tests have.
     const ROWS: u64 = 5;
@@ -1192,7 +1190,7 @@ mod tests {
         );
     }
 
-    // ── First-render clamp (workspaces_sessions.org WS-10) ───────────────
+    // ── First-render clamp (docs/workspaces_sessions.org) ────────────────
 
     /// A caret placed before its view was ever drawn — a restored session, a
     /// buffer switch — is inside the viewport of the view's first frame, and
@@ -1311,7 +1309,7 @@ mod tests {
     /// set in one call, ten decorated lines appended, one window rendered,
     /// one key typed at the top, which moves every mark, and a decorated word
     /// replaced on every line, which kills a range on each. The numbers are in
-    /// docs/display.org §6. Run:
+    /// docs/display.org. Run:
     /// `cargo test -p iota-server --release measure_decorations -- --ignored --nocapture`
     #[tokio::test]
     #[ignore]

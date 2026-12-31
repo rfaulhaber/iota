@@ -1,10 +1,10 @@
-//! `iota-tui`: the interactive terminal client (a Phase 5 pull-forward, design
-//! in `docs/tui.org`). It renders the client-side read model and forwards raw key
-//! events; the server implements all editor semantics.
+//! `iota-tui`: the interactive terminal client (design in `docs/tui.org`). It
+//! renders the client-side read model and forwards raw key events; the server
+//! implements all editor semantics.
 //!
-//! Per Protocol Discipline (Rule 2) this crate depends only on `iota-client` and
-//! `iota-protocol` (plus ratatui/crossterm). The server is wired in-process by
-//! the root binary, which hands us a connected [`Client`].
+//! This crate depends only on `iota-client` and `iota-protocol` (plus
+//! ratatui/crossterm), never on `iota-core`. The root binary hands us a
+//! connected [`Client`], to a server in-process or over a socket.
 
 mod cursor_style;
 mod key;
@@ -48,7 +48,7 @@ const POLL: Duration = Duration::from_millis(100);
 const SETTLE: Duration = Duration::from_millis(2);
 
 /// How long a non-empty `client.message()` stays on screen before the event
-/// loop clears it itself (G4-8). A message is transient chrome, not a standing
+/// loop clears it itself. A message is transient chrome, not a standing
 /// status.
 const MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -59,9 +59,8 @@ const SETTLE_ROUNDS: usize = 4;
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
-/// Client-local presentation knobs (docs/documentation_and_polish.org DP-15):
-/// flags in v1 and never editor state, because the server should not know a
-/// terminal's tab stops.
+/// Client-local presentation knobs: set by flags and never editor state,
+/// because the server should not know a terminal's tab stops.
 #[derive(Debug, Clone)]
 pub struct Options {
     /// Cells per tab stop, 1..=16; the binary clamps the flag.
@@ -87,8 +86,8 @@ pub fn run(client: &mut Client, options: Options) -> io::Result<()> {
     let mut display = Display::new(options.tab_width);
     let outcome = event_loop(&mut terminal, client, &mut display);
     let restored = restore(&mut terminal);
-    // Best-effort: lets the server reclaim this session immediately (P4-19)
-    // instead of waiting on socket EOF to notice the process exited.
+    // Best-effort: lets the server reclaim this session immediately instead
+    // of waiting on socket EOF to notice the process exited.
     let _ = client.goodbye();
     // Surface the loop's error first, then any restore error.
     outcome.and(restored)
@@ -100,14 +99,14 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
     let overlay_dirty = Rc::new(Cell::new(false));
     install_osc52_clipboard(client, Rc::clone(&overlay_dirty));
     install_prompt(client, Rc::clone(&overlay_dirty), display.tab_width());
-    // Clipboard *read* stays unregistered (P4-23): OSC 52 read is widely
-    // disabled by terminals, so `Client`'s decline default stands for it.
-    // The modal prompt (G4-7) is registered above, so it does not fall through
-    // to that default.
+    // Clipboard *read* stays unregistered: OSC 52 read is widely disabled by
+    // terminals, so `Client`'s decline default stands for it. The modal
+    // prompt is registered above, so it does not fall through to that
+    // default.
 
-    // G1-5: the server renders at a default 24-row height until told
-    // otherwise, so a taller/shorter terminal is clipped or wasted from the
-    // very first paint unless the real size is reported before it.
+    // The server renders at a default 24-row height until told otherwise, so a
+    // taller/shorter terminal is clipped or wasted from the very first paint
+    // unless the real size is reported before it.
     let (width, height) = crossterm::terminal::size()?;
     if !report_resize(client, width, height) {
         return ended(client);
@@ -138,7 +137,7 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
             settling = true;
             match event::read()? {
                 Event::Key(event) => {
-                    // Quit is a server command like everything else (G2-5): C-q
+                    // Quit is a server command like everything else: C-q
                     // reaches the package keymap, the server replies `Shutdown`,
                     // and `is_running()` ends the loop below. No local intercept.
                     if let Some(protocol_key) = key::to_protocol(event) {
@@ -149,9 +148,9 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
                         }
                     }
                 }
-                // G1-5: mirror the new size to the server so the F-5 layout
-                // windows track the terminal instead of staying pinned at
-                // whatever was last reported.
+                // Mirror the new size to the server so the layout windows
+                // track the terminal instead of staying pinned at whatever was
+                // last reported.
                 Event::Resize(width, height) => {
                     // The next draw adopts the new size, and it must happen
                     // even when the terminal is too short to report one.
@@ -160,11 +159,11 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
                         break;
                     }
                 }
-                // G4-1: bracketed paste arrives as one block of text, not a
-                // replay of keystrokes. It is sent as a single `TextInput` so
-                // the server coalesces it into one undo unit (decision 16).
-                // The `command-line` state's `commit` intercept already routes
-                // it into a prompt line instead of the document when relevant.
+                // Bracketed paste arrives as one block of text, not a replay
+                // of keystrokes. It is sent as a single `TextInput` so the
+                // server coalesces it into one undo unit. The `command-line`
+                // state's `commit` intercept already routes it into a prompt
+                // line instead of the document when relevant.
                 Event::Paste(text) => {
                     let normalized = normalize_paste(&text);
                     if client.send_text(normalized).is_err() || catch_up(client).is_err() {
@@ -183,11 +182,11 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
         }
 
         // Two handlers write straight to the terminal outside ratatui's
-        // frame buffer: a clipboard write (P4-23) emits an invisible OSC 52
-        // escape, and the modal prompt (G4-7) visibly draws on the last row.
-        // Either leaves the backend's diffed buffer unaware of what's actually
-        // on screen, so force a full repaint. The draw at the top of the next
-        // iteration paints over both.
+        // frame buffer: a clipboard write emits an invisible OSC 52 escape,
+        // and the modal prompt visibly draws on the last row. Either leaves
+        // the backend's diffed buffer unaware of what's actually on screen, so
+        // force a full repaint. The draw at the top of the next iteration
+        // paints over both.
         if overlay_dirty.take() {
             terminal.clear()?;
             painted = None;
@@ -195,7 +194,7 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
 
         apply_cursor_style(terminal, client, &mut applied_cursor_style)?;
 
-        // G4-8: a message is transient chrome; clear it once it's shown past
+        // A message is transient chrome; clear it once it's shown past
         // `MESSAGE_TIMEOUT` so the next draw at the top of the loop drops it.
         if message_timer.observe(client.message(), Instant::now()) {
             client.clear_message();
@@ -208,11 +207,11 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
     ended(client)
 }
 
-/// Fit every window to the text it is about to show (docs/display.org DV-14),
-/// so that what is painted, clicked and scrolled is at one position. When that
-/// is news to the server, wait for the lines around it. The report after the
-/// last round is not waited for: its answer comes in with the next messages and
-/// settles the window then.
+/// Fit every window to the text it is about to show (docs/display.org), so that
+/// what is painted, clicked and scrolled is at one position. When that is news
+/// to the server, wait for the lines around it. The report after the last round
+/// is not waited for: its answer comes in with the next messages and settles
+/// the window then.
 fn settle_windows(client: &mut Client, display: &Display) -> Result<(), ClientError> {
     let windows = client.layout().map(|layout| layout.windows.clone());
     for window in windows.into_iter().flatten() {
@@ -290,9 +289,9 @@ fn ended(client: &Client) -> io::Result<()> {
     Ok(())
 }
 
-/// Forward the client's drawable area and block for the resulting render
-/// (G1-5). `height` drops one row for the status line, which is client chrome
-/// that the server never lays buffer text into. Guarded at `height >= 2` so a
+/// Forward the client's drawable area and block for the resulting render.
+/// `height` drops one row for the status line, which is client chrome that
+/// the server never lays buffer text into. Guarded at `height >= 2` so a
 /// terminal too short for a text row plus a status row sends nothing rather
 /// than an underflowed size; in that case there is no notification and thus
 /// no render coming, so the paired `catch_up()` is skipped too (it would
@@ -320,8 +319,8 @@ fn forward_mouse(
         .layout()
         .and_then(|layout| mouse::window_at(layout, mouse.column, mouse.row))
         .copied();
-    // G4-6: hover routing. The window *under the pointer*, else — no layout
-    // cached yet, or the pointer outside every window — the focused view.
+    // Hover routing. The window *under the pointer*, else — no layout cached
+    // yet, or the pointer outside every window — the focused view.
     let hovered = window
         .map(|window| window.view)
         .or_else(|| client.primary_view().map(|(view, _)| view));
@@ -358,8 +357,8 @@ fn forward_mouse(
             }
         }
     } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-        // G4-4: click-to-caret, left press only — every other button/kind is
-        // client-dropped in v1. Ignored (no send, no tick) when the pointer is
+        // Click-to-caret, left press only — every other button/kind is
+        // client-dropped. Ignored (no send, no tick) when the pointer is
         // outside every window, or the clicked window's view has no cached
         // state yet. Resolved to owned (view, line, col) before sending, so no
         // cached-state borrow outlives the lookup into the
@@ -390,10 +389,10 @@ fn forward_mouse(
     Ok(())
 }
 
-/// Register the OSC 52 clipboard-write handler (P4-23). The write goes
-/// straight to the process's own stdout — not the ratatui backend's buffered
-/// writer — since it must reach the terminal immediately as a control
-/// sequence, not wait for the next diffed frame.
+/// Register the OSC 52 clipboard-write handler. The write goes straight to
+/// the process's own stdout — not the ratatui backend's buffered writer —
+/// since it must reach the terminal immediately as a control sequence, not
+/// wait for the next diffed frame.
 fn install_osc52_clipboard(client: &mut Client, dirty: Rc<Cell<bool>>) {
     client.on_clipboard_write(move |_register, text| {
         let mut stdout = io::stdout();
@@ -403,8 +402,8 @@ fn install_osc52_clipboard(client: &mut Client, dirty: Rc<Cell<bool>>) {
     });
 }
 
-/// Apply the focused view's cached [`CursorStyle`] (P4-25) via crossterm,
-/// re-issuing the escape only when the style actually changed.
+/// Apply the focused view's cached [`CursorStyle`] via crossterm, re-issuing
+/// the escape only when the style actually changed.
 fn apply_cursor_style(
     terminal: &mut Term,
     client: &Client,
@@ -429,10 +428,10 @@ fn apply_cursor_style(
 fn setup() -> io::Result<Term> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    // EnableMouseCapture (G1-4) turns on wheel reporting; EnableBracketedPaste
-    // (G4-1) makes a terminal paste arrive as one `Event::Paste` instead of a
-    // replayed keystroke burst. Both must be undone on every exit path or the
-    // shell inherits a terminal still sending these escape sequences.
+    // EnableMouseCapture turns on wheel reporting; EnableBracketedPaste makes
+    // a terminal paste arrive as one `Event::Paste` instead of a replayed
+    // keystroke burst. Both must be undone on every exit path or the shell
+    // inherits a terminal still sending these escape sequences.
     execute!(
         stdout,
         EnterAlternateScreen,
@@ -459,11 +458,10 @@ fn setup() -> io::Result<Term> {
 
 fn restore(terminal: &mut Term) -> io::Result<()> {
     disable_raw_mode()?;
-    // Restore the terminal's own cursor shape (P4-25) alongside the rest of
-    // the teardown. Otherwise a session left in `bar` (e.g. mid-insert)
-    // would leak that shape into the shell prompt after exit. Mouse capture
-    // (G1-4) and bracketed paste (G4-1) are undone here too, as in the
-    // panic-hook path.
+    // Restore the terminal's own cursor shape alongside the rest of the
+    // teardown. Otherwise a session left in `bar` (e.g. mid-insert) would
+    // leak that shape into the shell prompt after exit. Mouse capture and
+    // bracketed paste are undone here too, as in the panic-hook path.
     execute!(
         terminal.backend_mut(),
         SetCursorStyle::DefaultUserShape,
@@ -474,8 +472,8 @@ fn restore(terminal: &mut Term) -> io::Result<()> {
     terminal.show_cursor()
 }
 
-/// Register the modal-prompt handler (G4-7): answers `ServerRequest::Prompt`
-/// by running the blocking `prompt::modal_prompt` loop, which draws on the
+/// Register the modal-prompt handler: answers `ServerRequest::Prompt` by
+/// running the blocking `prompt::modal_prompt` loop, which draws on the
 /// terminal's last row directly (bypassing ratatui, like the OSC 52 write
 /// above), so its completion also marks `dirty` for the same forced repaint.
 /// An I/O failure reading the next event is treated as a canceled prompt,
@@ -489,16 +487,15 @@ fn install_prompt(client: &mut Client, dirty: Rc<Cell<bool>>, tab_width: u16) {
     });
 }
 
-/// Normalize a bracketed paste's newlines to `\n` (G4-1): terminals commonly
-/// deliver `\r\n` for real line breaks, and a bare `\r` for `Enter`
-/// keystrokes captured inside the paste. The server's line model expects
-/// neither.
+/// Normalize a bracketed paste's newlines to `\n`: terminals commonly deliver
+/// `\r\n` for real line breaks, and a bare `\r` for `Enter` keystrokes
+/// captured inside the paste. The server's line model expects neither.
 fn normalize_paste(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// Tracks how long the current non-empty `client.message()` has been showing
-/// (G4-8), so the event loop can clear it once `MESSAGE_TIMEOUT` elapses.
+/// Tracks how long the current non-empty `client.message()` has been showing,
+/// so the event loop can clear it once `MESSAGE_TIMEOUT` elapses.
 /// Unit-testable against synthetic `Instant`s without a real clock or a
 /// running loop.
 struct MessageTimer {
@@ -1231,7 +1228,7 @@ mod tests {
         }
     }
 
-    // ── Wrapped lines (docs/display.org DV-8, DV-14) ─────────────────────
+    // ── Wrapped lines (docs/display.org) ─────────────────────────────────
 
     /// The gallery without its panel in a window of `columns` by `rows`, with a
     /// row for the status below it.

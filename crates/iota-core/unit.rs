@@ -2,10 +2,9 @@
 //! grapheme cluster, and boundary stepping in either over a [`TextStore`].
 //!
 //! The cluster is the editing unit, the thing one horizontal step or one
-//! single-character delete counts in (TU-1, TU-2). The scalar is kept
-//! alongside for the few callers that must count code points (TU-6). The
-//! wire's column unit is a separate axis and is not touched here (review pin
-//! I4).
+//! single-character delete counts in. The scalar is kept alongside for the
+//! few callers that must count code points. The wire's column unit is a
+//! separate axis and is not touched here.
 //!
 //! Stepping runs `unicode_segmentation::GraphemeCursor` over one chunk of the
 //! caret's *line*. Every line break the store recognizes (LF; CRLF, kept
@@ -47,7 +46,7 @@ pub enum Direction {
 const WINDOW: usize = 128;
 
 /// The clusters of `text`, in order: the string-side twin of the buffer
-/// stepping below, for prompt lines and recorded insert text (TU-5).
+/// stepping below, for prompt lines and recorded insert text.
 pub fn graphemes(text: &str) -> impl Iterator<Item = &str> {
     UnicodeSegmentation::graphemes(text, true)
 }
@@ -292,7 +291,7 @@ mod tests {
     use super::*;
     use crate::textstore::RopeyStore;
 
-    /// One row of the shared fixture (docs/text-units.org TU-8): the text
+    /// One row of the shared fixture (docs/text-units.org): the text
     /// and the byte offsets where its clusters start plus its length. (The
     /// cells column is the TUI's to check.)
     struct Row {

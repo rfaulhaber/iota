@@ -16,9 +16,9 @@ use crate::runtime::LuaRuntime;
 use crate::scheduler::Scheduler;
 use crate::ui;
 
-/// The acting connection id every test feeds under (G3-2). Single-client
-/// tests use one constant; the window tests below pass explicit ids to prove
-/// per-client isolation.
+/// The acting connection id every test feeds under. Single-client tests use
+/// one constant; the window tests pass explicit ids to prove per-client
+/// isolation.
 pub(crate) const TEST_CLIENT: u64 = 0;
 
 /// Which keybinding package a test runtime loads.
@@ -165,9 +165,9 @@ pub(crate) fn setup_emacs() -> (LuaRuntime, Dispatcher, InputRouter, ViewId) {
     setup_package(Package::Emacs, None)
 }
 
-/// Answer the clipboard read a yank parks on (P4-21) the way a client
-/// without a clipboard does — with nothing — so the yank falls back to
-/// the kill ring and resumes.
+/// Answer the clipboard read a yank parks on the way a client without a
+/// clipboard does — with nothing — so the yank falls back to the kill ring and
+/// resumes.
 pub(crate) fn decline_clipboard(rt: &LuaRuntime, d: &mut Dispatcher) {
     for effect in client_requests(rt) {
         if let crate::client_request::ClientRequestEffect::ClipboardRead { command, .. } = effect {

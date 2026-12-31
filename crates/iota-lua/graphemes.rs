@@ -1,4 +1,4 @@
-//! Text units (docs/text-units.org, item 79 F7): one horizontal step and one
+//! Text units (docs/text-units.org): one horizontal step and one
 //! single-character delete count in extended grapheme clusters. This covers
 //! base/cua's keys, the vim and emacs packages, the prompts, and the
 //! `unit = "char"` opt-out.
@@ -246,7 +246,7 @@ async fn text_graphemes_and_drop_last_split_detached_strings() {
     assert_eq!(middle, FAMILY);
 }
 
-// ── the prompts (TU-5) ───────────────────────────────────────────────
+// ── the prompts ──────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn command_line_backspace_drops_a_cluster() {
@@ -277,7 +277,7 @@ async fn search_prompt_backspace_drops_a_cluster() {
     assert!(!status.contains('e'), "{status:?}");
 }
 
-// ── vim (TU-4) ───────────────────────────────────────────────────────
+// ── vim ──────────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn vim_x_and_shift_x_take_the_cluster() {
@@ -361,7 +361,7 @@ async fn vim_replace_mode_types_over_one_cluster_per_cluster() {
     );
 }
 
-// ── emacs (TU-4) ─────────────────────────────────────────────────────
+// ── emacs ────────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn emacs_char_motions_and_deletes_take_clusters() {
@@ -418,7 +418,7 @@ async fn vertical_motion_into_an_empty_line_and_through_crlf_endings() {
 async fn vim_replace_mode_typed_mark_joins_the_base_and_replays_the_same() {
     // Typed one keystroke at a time, "e" overwrites "x" and the mark joins
     // the "e"; the record replays as one cluster over one character — the
-    // same text either way (docs/text-units.org TU-5).
+    // same text either way (docs/text-units.org).
     let (rt, mut d, mut r, v) = setup();
     seed(&rt, &mut r, &mut d, v, "xyz\nxyz");
     set_state(&rt, v, "normal");

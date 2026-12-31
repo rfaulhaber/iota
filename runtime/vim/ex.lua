@@ -1,4 +1,4 @@
--- iota vim package: the ex command line (docs/keybinding_packages.org §4.2).
+-- iota vim package: the ex command line (docs/keybinding_packages.org).
 --
 -- Package policy over the neutral command-line state: `iota.vim.ex.parse` is
 -- the `opts.parse` vim hands `iota.commandline.enter`, turning an ex line
@@ -12,7 +12,7 @@ iota.vim.ex = iota.vim.ex or {}
 
 -- ── Ranges ───────────────────────────────────────────────────────────────────
 -- `%`, `N`, `.`, `$`, `'a`, each with optional `+N`/`-N` offsets, joined by
--- `,` (or `;`, treated the same in v1). Lines are 1-based on the way in and
+-- `,` (or `;`, treated the same). Lines are 1-based on the way in and
 -- 0-based on the way out.
 
 -- Consume one address at the head of `text`: returns the address record and
@@ -113,7 +113,7 @@ end
 -- Returns `name, args` for `iota.command.run`. A range with no command is
 -- `goto-line`; `s`/`substitute` take the range record and the unsplit body;
 -- every other command gets the neutral split (a range before one
--- of those is an error, since none accepts it in v1).
+-- of those is an error, since none accepts it).
 
 function iota.vim.ex.parse(line)
   local whole = line:match("^%s*(.*)$")
@@ -150,11 +150,10 @@ function iota.vim.ex.parse(line)
   return name, iota.command.split_args(name, body, { unescape = true })
 end
 
--- The command that opens the ex line (docs/documentation_and_polish.org
--- DP-9): the `:` key binds it by name, so help can say which key opens the
--- line. From a visual state the selection ends and becomes the range, as
--- vim's `:` does: the line opens as `:'<,'>`, which the mark addresses above
--- resolve.
+-- The command that opens the ex line (docs/help.org): the `:` key binds it by
+-- name, so help can say which key opens the line. From a visual state the
+-- selection ends and becomes the range, as vim's `:` does: the line opens as
+-- `:'<,'>`, which the mark addresses above resolve.
 iota.command.define("ex", function(ctx)
   local opts = { parse = iota.vim.ex.parse }
   if iota.vim.leave_visual(ctx) then opts.line = "'<,'>" end
@@ -242,7 +241,7 @@ local function substitute(ctx)
 
   local opts = { regex = true, case_insensitive = false, whole_word = false }
   if pattern == "" then
-    -- `:s//x/` and `:&`: the last search pattern with its flags.
+    -- `:s//x/`: the last search pattern with its flags.
     local last = iota.search.last
     if not last or not last.pattern or #last.pattern == 0 then
       iota.message("E35: No previous regular expression")
@@ -262,7 +261,7 @@ local function substitute(ctx)
     elseif flag == "i" then opts.case_insensitive = true
     elseif flag == "I" then opts.case_insensitive = false
     elseif flag == "n" then count_only = true
-    elseif flag == "&" then -- keep flags: no-op in v1
+    elseif flag == "&" then -- keep flags: accepted and ignored
     else
       iota.message("E488: Trailing characters: " .. flag)
       return
@@ -318,7 +317,7 @@ end
 
 iota.command.define("s", substitute, { desc = "Substitute: [range]s/pattern/replacement/[flags]" })
 
--- ── The rest of the v1 ex vocabulary ─────────────────────────────────────────
+-- ── The rest of the ex vocabulary ────────────────────────────────────────────
 
 iota.command.define("goto-line", function(ctx)
   local range = ctx.args and ctx.args.range
@@ -370,12 +369,12 @@ iota.command.define("wq", function(ctx, path) save_then_quit(ctx, path, false) e
 iota.command.define("x", function(ctx, path) save_then_quit(ctx, path, true) end,
   { desc = "Save if changed, then leave", params = file_param })
 iota.command.define("q!", function(ctx) iota.quit(ctx, { force = true }) end, { desc = "Leave without saving" })
--- `:w!` answers the changed-on-disk question up front (async-loop.org §8.5).
+-- `:w!` answers the changed-on-disk question up front (docs/async-loop.org).
 iota.command.define("w!", function(ctx, path)
   iota.command.run(ctx, "save", { path, force = true })
 end, { desc = "Save the buffer, overwriting a file that changed on disk", params = file_param })
 iota.command.define("noh", function(ctx) iota.command.run(ctx, "search-clear", {}) end, { desc = "Clear the search highlight" })
--- Buffers (item 79): the neutral switcher under vim's spellings.
+-- Buffers: the neutral switcher under vim's spellings.
 iota.command.define("e!", function(ctx, path) iota.command.run(ctx, "reload!", { path }) end,
   { desc = "Reload the file, discarding changes", params = file_param })
 local buffer_param = { "name", type = "buffer", optional = true }

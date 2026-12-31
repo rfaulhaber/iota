@@ -1,4 +1,4 @@
-//! `Content-Length` framing over a language server's wire (L-1).
+//! `Content-Length` framing over a language server's wire.
 //!
 //! [`encode`] frames an outbound payload; [`FrameDecoder`] incrementally
 //! extracts inbound payloads from an arbitrary chunking of the byte

@@ -2,8 +2,9 @@
 //!
 //! A [`Mark`](MarkId) is a stable handle whose byte offset the [`MarkStore`]
 //! remaps on every applied edit batch (DESIGN §4.3). Marks are the foundation
-//! for cursors, saved positions, demoted-coroutine captures, and view scroll
-//! anchors: anything that must survive edits made elsewhere in the buffer.
+//! for cursors, saved positions and demoted-coroutine captures: anything that
+//! must survive edits made elsewhere in the buffer. A window's top line is
+//! held by a [scroll anchor](crate::anchor) instead.
 //!
 //! Each [`Buffer`](crate::buffer::Buffer) owns one `MarkStore`; remapping is
 //! driven from the recorded changes of [`Buffer::apply`](crate::buffer::Buffer::apply).
@@ -113,7 +114,7 @@ impl MarkStore {
     /// collapsed mark is at the cut point and every later deletion is disjoint
     /// from it. At 10 000 marks × 10 000 changes the walk costs 60–80 ms in
     /// isolation (~180 ms inside a `:replace` with its undo records) and the
-    /// index 2–3 ms (DESIGN §4.3).
+    /// index 2–3 ms.
     pub fn remap(&mut self, changes: &[Edit]) {
         if changes.is_empty() || self.marks.is_empty() {
             return;
@@ -126,9 +127,9 @@ impl MarkStore {
             .saturating_add(changes.len().saturating_mul(log * log));
         // The walk's inner step is a couple of compares on a hot cache line;
         // the index sorts, allocates and probes a tree, so it must win by a
-        // margin before it is worth building. Measured (RR-5/RR-6): at
-        // 10 000 marks the index is already ahead at 100 changes, which this
-        // factor puts on the index side of the crossover.
+        // margin before it is worth building. Measured: at 10 000 marks the
+        // index is already ahead at 100 changes, which this factor puts on the
+        // index side of the crossover.
         if walk > indexed.saturating_mul(4) {
             self.remap_indexed(changes);
         } else {
@@ -244,7 +245,7 @@ fn partition(slots: &[Slot], shifts: &Fenwick, below: impl Fn(i64) -> bool) -> u
 
 /// Range-add / point-query Fenwick tree over index positions: the lazy
 /// shifts of [`MarkStore::remap_indexed`], so a change that moves a suffix
-/// of marks costs two updates rather than one per mark.
+/// of marks costs one tree update rather than one per mark.
 struct Fenwick {
     /// 1-based; `tree[0]` is unused.
     tree: Vec<i64>,
@@ -619,7 +620,7 @@ mod tests {
     }
 
     // ---------------------------------------------------------------
-    // RR-6 adversarial tests of the index against the walk
+    // Adversarial tests of the index against the walk
     // ---------------------------------------------------------------
 
     /// A generator independent of `Lcg`: xorshift64*.

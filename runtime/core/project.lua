@@ -1,6 +1,6 @@
--- iota standard library (core): project-wide search (docs/search.org §9, SR-6).
+-- iota standard library (core): project-wide search (docs/search.org).
 --
--- The consuming command *is* the stream (S-10): `workspace:search_async`
+-- The consuming command *is* the stream: `workspace:search_async`
 -- spawns the background walker, and `project-search` loops `next_batch` —
 -- parking on the `search_wait` effect whenever the accumulator runs dry —
 -- appending one display-ready `path:line:col: text` line per entry into the
@@ -177,20 +177,20 @@ local function begin_session(ctx, opts)
   return session
 end
 
--- The SR-6 results surface, shared: the diagnostics list (docs/lsp.org §6)
+-- The results window, shared: the diagnostics list (docs/lsp.org)
 -- reuses the same per-client session, split window, and `search-results`
 -- mode — one results window per client, whichever command filled it last.
 -- `opts.on_select(ctx, session, line)` makes `<cr>` a row selection instead
--- of the location jump (docs/keybinding_packages.org §3.3), and `opts.name`
+-- of the location jump (docs/keybinding_packages.org), and `opts.name`
 -- names the window.
 function iota.project.results_session(ctx, opts)
   return begin_session(ctx, opts)
 end
 
--- Fill this client's results window with `lines` (docs/documentation_and_
--- polish.org DP-10): the session above with `opts`, the text replaced, the
--- caret at the top, and the locations styled when `<cr>` jumps to them. Every
--- browser and help page fills through here. Returns the session.
+-- Fill this client's results window with `lines` (docs/help.org): the session
+-- above with `opts`, the text replaced, the caret at the top, and the
+-- locations styled when `<cr>` jumps to them. Every browser and help page
+-- fills through here. Returns the session.
 function iota.project.results_fill(ctx, lines, opts)
   local session = begin_session(ctx, opts)
   local buf = session.buffer
@@ -235,8 +235,8 @@ local function jump(ctx)
     if root then target = root .. "/" .. path end
   end
   -- Jump in the origin window when it is still on screen (else in this one):
-  -- the navigation contract (item 79) switches that window to the target
-  -- buffer, opening it if needed, and the buffer it showed stays open.
+  -- as `edit` does, that window switches to the target buffer, opening it if
+  -- needed, and the buffer it showed stays open.
   if session and session.origin_view then
     iota.window.focus_view(ctx, session.origin_view:id())
   end
@@ -306,12 +306,13 @@ iota.hook.add("buffer-save", function(ev)
 end, { id = "project.buffer-save" })
 
 -- `project-search <pattern>`: stream matches across the workspace into the
--- results window. A prompted line is one pattern (docs/commands.org MX-4).
+-- results window. A prompted line is one pattern (docs/commands.org).
 -- When the invocation line was typed with several tokens, they are re-joined
--- with single spaces (the command line tokenizes on whitespace, the §8.2
--- rule), so `:project-search foo bar` still searches the phrase. The pattern
--- is literal; extensions that need full specs call `workspace:search_async`
--- directly. Smart-case follows the incremental search's config switch (S-11).
+-- with single spaces (the command line tokenizes on whitespace, as it does for
+-- `:replace`), so `:project-search foo bar` still searches the phrase. The
+-- pattern is literal; extensions that need full specs call
+-- `workspace:search_async` directly. Smart-case follows the incremental
+-- search's config switch.
 iota.command.define("project-search", function(ctx, pattern)
   if ctx.args and #ctx.args > 1 then
     pattern = table.concat(ctx.args, " ")
@@ -320,7 +321,7 @@ iota.command.define("project-search", function(ctx, pattern)
   if iota.search.config.smart_case then
     case = not pattern:find("%u")
   end
-  -- The acting workspace's root (WS-2): the project the buffer is in.
+  -- The acting workspace's root: the project the buffer is in.
   local handle, err = (ctx.workspace or iota.workspace.current()):search_async({
     pattern = pattern,
     case_insensitive = case,

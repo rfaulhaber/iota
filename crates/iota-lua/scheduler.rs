@@ -1,19 +1,18 @@
-//! Background-domain scheduler for Lua coroutines and Rust async work.
+//! Background-domain scheduler for Rust async work.
 //!
 //! The scheduler owns a [`tokio::runtime::Handle`] (the runtime itself is
 //! owned by the binary, e.g. `iota-server`) and a map of live jobs. Each
-//! job is a tokio task; when it runs Lua, mlua's async integration handles
-//! coroutine resumption. The scheduler handles job ownership, cancellation
-//! and error routing; it has no resumption logic.
+//! job is a tokio task and none runs Lua: a coroutine waiting on one is
+//! resumed on the main thread. The scheduler handles job ownership,
+//! cancellation and error routing; it has no resumption logic.
 //!
 //! # Boundary contract
 //!
 //! 1. Background tasks must never block the interactive thread.
 //! 2. No locks held across `.await` (compiler-enforced via
 //!    `clippy::await_holding_lock`).
-//! 3. State updates back to `Editor` use a snapshot-then-apply pattern.
-//!    Until a tick loop exists, awaited Rust functions return their result
-//!    directly to the calling Lua coroutine.
+//! 3. State updates back to `Editor` use a snapshot-then-apply pattern: a job
+//!    hands its result to the main thread, which applies it there.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -51,7 +50,7 @@ pub(crate) struct JobSlot {
 /// Background-domain scheduler.
 ///
 /// Construct one per editor process and share via `Arc` with any subsystem
-/// that needs to spawn Lua or Rust async work.
+/// that needs to spawn Rust async work.
 #[derive(Debug)]
 pub struct Scheduler {
     handle: Handle,

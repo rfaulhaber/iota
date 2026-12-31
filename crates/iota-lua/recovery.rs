@@ -1,10 +1,10 @@
 //! Lua-level tests for the external-change policy (`runtime/core/recovery.lua`,
-//! docs/workspaces_sessions.org WS-17) and `iota.buffer.reload`.
+//! docs/workspaces_sessions.org) and `iota.buffer.reload`.
 //!
 //! The watcher is simulated: a test runs the `file-changed` hook from outside
 //! any coroutine, as `watch::drain` does, then dispatches the spawned work and
 //! drives the io. `iota.status` / `iota.message` are replaced by recorders
-//! that keep the text and the buffer they were addressed to (WS-18).
+//! that keep the text and the buffer they were addressed to.
 
 use std::time::Duration;
 

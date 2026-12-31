@@ -1,14 +1,13 @@
--- External change and crash recovery policy (docs/workspaces_sessions.org
--- WS-17, WS-19..WS-22, §5, §6).
+-- External change and crash recovery policy (docs/workspaces_sessions.org).
 --
 -- Rust watches the directories of open files and fires `file-changed` when a
 -- buffer's file no longer matches what the buffer read or wrote. The first half
 -- of this module is the default handler for it: a buffer without unsaved
 -- changes reloads in place with its carets kept, one with unsaved changes keeps
 -- its text and reports the change (the save prompt is the conflict UI), and a
--- removed file is only reported. Every report is addressed to the buffer
--- (WS-18), so each client showing it sees it. A user who wants another policy
--- removes the `recovery.autoread` handler and adds their own.
+-- removed file is only reported. Every report is addressed to the buffer, so
+-- each client showing it sees it. A user who wants another policy removes the
+-- `recovery.autoread` handler and adds their own.
 --
 -- The second half is the policy over the crash-recovery journal. Rust writes a
 -- snapshot of each modified buffer under the state directory, and a process
@@ -205,7 +204,7 @@ function iota.recovery.discard(row)
 end
 
 -- Journal files whose recovery the user declined, for this process: after `n`
--- the process does not ask again, and the journal is kept (WS-22).
+-- the process does not ask again, and the journal is kept.
 local declined = {}
 
 -- Whether the client that was asked has left, so that there is no one to
@@ -430,7 +429,7 @@ local function flush()
 end
 
 -- How many buffers with unsaved text the server's exit would keep in the
--- journal, and how many it would lose (WS-21) [yields, inside a command]. The
+-- journal, and how many it would lose [yields, inside a command]. The
 -- journals are written first, so kept means that a journal on disk holds the
 -- buffer's text as it is; a write that fails, or has not landed in time, counts
 -- as lost. Outside a command, where nothing can wait, the count is a
@@ -464,7 +463,7 @@ function iota.recovery.__at_exit()
   return kept, lost
 end
 
--- Quitting with unsaved changes is allowed when the journal keeps them (WS-21):
+-- Quitting with unsaved changes is allowed when the journal keeps them:
 -- the next start offers them back. The message tells the user the work was not
 -- lost. `iota.quit` has already asked about anything that would be.
 iota.hook.add("before-quit", function()

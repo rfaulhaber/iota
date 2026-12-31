@@ -1,17 +1,17 @@
--- iota baseline: the bundled language modes (docs/hooks-modes-settings.org §E-2).
+-- iota baseline: the bundled language modes (docs/hooks-modes-settings.org).
 --
 -- Defaults over the neutral mode framework (runtime/core/mode.lua): opening a
 -- recognized file auto-attaches its tree-sitter grammar, so it highlights and
--- indents with no `:set-language` (Phase 3). These are paradigm-neutral (an
+-- indents with no `:set-language`. These are paradigm-neutral (an
 -- emacs or kakoune package needs highlighting too), so they are in base, which
 -- is always loaded, rather than in a keybinding package.
 --
 -- A language mode's `enter` attaches the grammar and its `exit` detaches it, so
--- switching a buffer's file type (`:e other.lua`) leaves no stale grammar
--- (M-6). Only languages with a bundled grammar belong here (set_language raises
--- on an unknown one). The markdown mode also attaches its grammar (TS-6 added
--- one), but writes its own hooks instead of using the helper, because it also
--- demonstrates a buffer-local setting and a keybinding.
+-- switching a buffer's file type (`:e other.lua`) leaves no stale grammar.
+-- Only languages with a bundled grammar belong here (set_language raises on an
+-- unknown one). The markdown mode also attaches its grammar, but writes its
+-- own hooks instead of using the helper, because it also demonstrates a
+-- buffer-local setting and a keybinding.
 
 local function language_mode(name, extensions, shebang)
   iota.mode.define(name, {
@@ -29,13 +29,12 @@ language_mode("lua", { "lua" }, "lua")
 language_mode("toml", { "toml" })
 language_mode("json", { "json" })
 
--- Markdown: the Phase 3 milestone mode (E-3), the bundled example of a
--- multi-feature mode. It attaches its grammar like every language mode (TS-6
--- added the block grammar) and, on top of that, has a buffer-local setting
--- (`indent_width = 2`), a `<tab>` soft-tab keybinding that reads that setting,
--- and a filetype indicator. Its hooks therefore do the grammar attach/detach
--- themselves instead of calling `language_mode`. Together with the plain
--- language modes above, the bundled modes cover every mode feature.
+-- Markdown: the bundled example of a multi-feature mode. It attaches its block
+-- grammar like every language mode and, on top of that, has a buffer-local
+-- setting (`indent_width = 2`), a `<tab>` soft-tab keybinding that reads that
+-- setting, and a filetype indicator. Its hooks therefore do the grammar
+-- attach/detach themselves instead of calling `language_mode`. Together with the
+-- plain language modes above, the bundled modes cover every mode feature.
 iota.mode.define("markdown", {
   category = "language",
   activate = { extensions = { "md", "markdown" } },

@@ -1,7 +1,7 @@
-//! Where a window is scrolled to, by rows (docs/display.org DV-14, DV-15).
-//! The server counts logical lines and a line can take several rows, so the
-//! client keeps the exact row and tells the server the line. One set of rules
-//! for every client; what a row looks like is the client's own affair.
+//! Where a window is scrolled to, by rows (docs/display.org). The server
+//! counts logical lines and a line can take several rows, so the client keeps
+//! the exact row and tells the server the line. One set of rules for every
+//! client; what a row looks like is the client's own affair.
 
 use iota_protocol::{Place, ViewHint};
 
@@ -45,7 +45,7 @@ pub fn wraps(view: &ViewState) -> bool {
 }
 
 /// Whether every character of `view` has its own cells, as in a terminal
-/// (docs/display.org DV-9).
+/// (docs/display.org).
 pub fn is_cell_grid(view: &ViewState) -> bool {
     view.hints.contains(&ViewHint::CellGrid)
 }

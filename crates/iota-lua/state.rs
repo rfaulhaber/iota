@@ -1,5 +1,5 @@
 //! State transitions produced by `view:set_state`, drained by the `InputRouter`
-//! to fire `on_enter`/`on_exit` hooks (keymap-state-mode.org §4.1).
+//! to fire `on_enter`/`on_exit` hooks (docs/keymap-state-mode.org).
 //!
 //! `view:set_state` runs deep inside a command's Lua execution, where firing a
 //! hook synchronously would risk unbounded re-entrancy and forbid the hook from
@@ -34,11 +34,11 @@ impl StateTransitions {
     }
 }
 
-/// A server-visible mirror of the mode changes the router's hook drain consumed
-/// (P4-24). Where [`StateTransitions`] drive `on_enter`/`on_exit` hooks and are
-/// consumed entirely inside the router, this queue survives for the *server* to
-/// relay `ModeChanged { view, mode }` to every session focused on the view
-/// (mirrors included: a mirror shares the caret, so it shares the mode
+/// A server-visible mirror of the mode changes the router's hook drain
+/// consumed. Where [`StateTransitions`] drive `on_enter`/`on_exit` hooks and
+/// are consumed entirely inside the router, this queue survives for the
+/// *server* to relay `ModeChanged { view, mode }` to every session focused on
+/// the view (mirrors included: a mirror shares the caret, so it shares the mode
 /// context). Same pattern as [`crate::ui::UiEffects`].
 #[derive(Debug, Default)]
 pub struct ModeChanges {
@@ -69,9 +69,9 @@ pub fn record(lua: &Lua, view: ViewId, from: String, to: String) {
     }
 }
 
-/// Mirror a transition's destination mode for the server (P4-24). Recorded by
-/// the router as it processes each hook-firing transition; a no-op when the
-/// queue is absent.
+/// Mirror a transition's destination mode for the server. Recorded by the
+/// router as it processes each hook-firing transition; a no-op when the queue
+/// is absent.
 pub fn record_mode_change(lua: &Lua, view: ViewId, mode: String) {
     if let Some(queue) = lua.app_data_ref::<ModeChanges>() {
         queue.queue.lock().push((view, mode));

@@ -1,10 +1,10 @@
-//! The manual's generated blocks (docs/documentation_and_polish.org DP-19,
-//! DP-20): the keybinding tables of each shipped package, the settings table
-//! and the hook table, rendered from the runtime's registries and pinned to
-//! the files under `docs/manual/` by tests that fail with a diff when a block
-//! is stale. `IOTA_UPDATE_MANUAL=1 cargo test -p iota-lua manual` rewrites
-//! the stale blocks in place; everything outside the markers is prose the
-//! generator never touches.
+//! The manual's generated blocks (docs/releasing.org): the keybinding tables
+//! of each shipped package, the settings table and the hook table, rendered
+//! from the runtime's registries and pinned to the files under `docs/manual/`
+//! by tests that fail with a diff when a block is stale.
+//! `IOTA_UPDATE_MANUAL=1 cargo test -p iota-lua manual` rewrites the stale
+//! blocks in place; everything outside the markers is prose the generator never
+//! touches.
 //!
 //! A block sits between a `# begin generated: <name>` line and the next
 //! `# end generated` line. Both are org comments, so a reader of the rendered
@@ -23,11 +23,11 @@
 //! a mode is active, so they are listed once, per mode, in the default
 //! package's page.
 //!
-//! The API inventory (DP-21) is also here: a walk over `iota` in a runtime
-//! with every layer the server installs, plus a scan of the crate's
-//! `impl UserData` blocks, reconciled against the entries of
-//! `docs/manual/lua_api.org` so the hand-written reference can neither miss
-//! a public name nor keep one that was renamed.
+//! The API inventory is also here: a walk over `iota` in a runtime with every
+//! layer the server installs, plus a scan of the crate's `impl UserData`
+//! blocks, reconciled against the entries of `docs/manual/lua_api.org` so the
+//! hand-written reference can neither miss a public name nor keep one that was
+//! renamed.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -65,7 +65,7 @@ end
 -- Every binding under `map`, depth first in token order, added to `rows`
 -- (keyed by the token path) unless a higher map already bound that exact
 -- sequence — first wins, the walk's rule with every predicate taken as
--- holding. A description comes from the node, else its command (K-3).
+-- holding. A description comes from the node, else its command.
 local function collect(map, origin, rows, order)
   local function walk(node, path)
     local run, desc, when, capture, unknown
@@ -641,12 +641,11 @@ const FILES: &[&str] = &[
 
 // ── The API inventory ──────────────────────────────────────────────────
 
-/// The Lua side of the inventory (DP-21): every function reachable from
-/// `iota` through plain tables keyed by identifiers, as its dotted path,
-/// plus the methods of the Lua-defined types reached through their
-/// constructors. A `__` name and everything under it is internal and
-/// skipped; a keymap's keys are not identifiers, so no binding's closure
-/// is mistaken for API.
+/// The Lua side of the inventory: every function reachable from `iota` through
+/// plain tables keyed by identifiers, as its dotted path, plus the methods of
+/// the Lua-defined types reached through their constructors. A `__` name and
+/// everything under it is internal and skipped; a keymap's keys are not
+/// identifiers, so no binding's closure is mistaken for API.
 const INVENTORY_PROBE: &str = r#"
 INVENTORY = {}
 
@@ -779,8 +778,8 @@ fn registered_names(body: &str) -> Vec<String> {
 }
 
 /// `Type:method` for every method an `impl UserData` in this crate
-/// registers, read from the sources at test time (the PS-7 source-scan
-/// precedent) so a new impl in any file is scanned without being listed.
+/// registers, read from the sources at test time so a new impl in any file is
+/// scanned without being listed.
 fn userdata_methods() -> Vec<String> {
     let dir = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut files: Vec<String> = fs_err::read_dir(&dir)
@@ -859,9 +858,9 @@ fn reconcile(inventory: &[String], listed: &[String]) -> (Vec<String>, Vec<Strin
 
 // ── The generators ─────────────────────────────────────────────────────
 
-/// DP-20: a binding renders to the row the reader expects — base's `C-s`
-/// in the default package's insert state, carrying its command's
-/// description (K-3) and where it comes from.
+/// A binding renders to the row the reader expects — base's `C-s` in the
+/// default package's insert state, carrying its command's description and
+/// where it comes from.
 #[tokio::test]
 async fn a_known_binding_renders_to_a_known_row() {
     let rt = probe(Package::Cua);
@@ -1079,9 +1078,9 @@ async fn configuration_blocks_are_current() {
     check_file("configuration.org", &configuration_blocks());
 }
 
-/// DP-20's coverage gate: every binding a shipped package carries has a
-/// description to show — its own or its command's — and names a command
-/// that exists, so no table row and no which-key entry is blank.
+/// Every binding a shipped package carries has a description to show — its
+/// own or its command's — and names a command that exists, so no table row and
+/// no which-key entry is blank.
 #[tokio::test]
 async fn every_shipped_binding_has_a_description() {
     let mut blank = Vec::new();
@@ -1112,7 +1111,7 @@ async fn every_shipped_binding_has_a_description() {
     );
 }
 
-/// DP-19: every page states the version it describes, and it is this one.
+/// Every page states the version it describes, and it is this one.
 #[test]
 fn every_page_names_the_version_it_describes() {
     let version = env!("CARGO_PKG_VERSION");
@@ -1128,9 +1127,9 @@ fn every_page_names_the_version_it_describes() {
 
 // ── The inventory ──────────────────────────────────────────────────────
 
-/// DP-21: the reference matches what exists. Every public name the runtime
-/// exposes under any shipped package, and every method a userdata type
-/// registers, has an entry, and every entry names something that exists.
+/// The reference matches what exists. Every public name the runtime exposes
+/// under any shipped package, and every method a userdata type registers, has
+/// an entry, and every entry names something that exists.
 #[tokio::test]
 async fn api_inventory_matches_reference() {
     let mut inventory = userdata_methods();
@@ -1196,7 +1195,7 @@ async fn the_scan_and_the_walk_find_the_known_names() {
     assert!(lua_methods.contains(&"Ring:push".to_string()));
 }
 
-// ── The guides and the root documents (DP-23, DP-24) ───────────────────
+// ── The guides and the root documents ──────────────────────────────────
 
 /// The repository root: the manual links out to it and the root documents
 /// live there.
@@ -1350,9 +1349,9 @@ fn looks_like_repository_path(span: &str) -> bool {
         })
 }
 
-/// DP-24: every link and every repository path the public documents set in
-/// code resolves, so a moved or renamed file cannot leave a reader at a
-/// dead end. A path may carry a `:line` or `:line-line` suffix.
+/// Every link and every repository path the public documents set in code
+/// resolves, so a moved or renamed file cannot leave a reader at a dead end. A
+/// path may carry a `:line` or `:line-line` suffix.
 #[test]
 fn every_link_and_path_in_the_public_documents_resolves() {
     let mut dead = Vec::new();
@@ -1507,9 +1506,9 @@ fn names_in_document(text: &str) -> (Vec<String>, Vec<Vec<String>>) {
     (vars, invocations)
 }
 
-/// DP-23: every environment variable and every command-line flag the public
-/// documents name exists in the binary, and every `--mode` value is one the
-/// binary accepts.
+/// Every environment variable and every command-line flag the public documents
+/// name exists in the binary, and every `--mode` value is one the binary
+/// accepts.
 #[test]
 fn every_variable_and_flag_the_documents_name_exists() {
     let known_vars = environment_variables_in_the_sources();
@@ -1625,11 +1624,11 @@ fn looks_like_a_registered_name(span: &str) -> bool {
         && !body.contains("--")
 }
 
-/// DP-23: every hyphenated name the public documents set in code is a
-/// command, state, mode, setting or hook event the runtime registers under
-/// some shipped package, a crate, a name the page's own examples define, or
-/// a program named outside the editor — so a renamed command cannot leave a
-/// guide pointing at nothing.
+/// Every hyphenated name the public documents set in code is a command, state,
+/// mode, setting or hook event the runtime registers under some shipped
+/// package, a crate, a name the page's own examples define, or a program named
+/// outside the editor — so a renamed command cannot leave a guide pointing at
+/// nothing.
 #[tokio::test]
 async fn every_hyphenated_name_the_documents_set_in_code_is_registered() {
     let mut known: Vec<String> = NAMED_OUTSIDE_THE_EDITOR
@@ -1670,8 +1669,8 @@ async fn every_hyphenated_name_the_documents_set_in_code_is_registered() {
     );
 }
 
-/// DP-24: the public-pointer rule. The agent-facing orientation file is not
-/// where a person is sent, so no public document names it.
+/// The public-pointer rule. The agent-facing orientation file is not where a
+/// person is sent, so no public document names it.
 #[test]
 fn no_public_document_points_at_the_agent_file() {
     let offenders: Vec<String> = public_documents()

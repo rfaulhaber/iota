@@ -1,5 +1,5 @@
 -- iota standard library (core): the mode framework, for file-type detection and
--- per-buffer mode activation (docs/hooks-modes-settings.org §E-2, DESIGN §8.3).
+-- per-buffer mode activation (docs/hooks-modes-settings.org, DESIGN §8.3).
 --
 -- A *mode* is a named bundle `{ category, activate, settings, keybindings,
 -- hooks }`. This is the neutral mechanism: the registry, the extension/shebang
@@ -43,7 +43,7 @@ iota.hook.declare("mode-exit", {
 --                 | function(info) -> boolean
 --   keybindings = a keymap table contributed as a candidate map when active
 --   hooks       = { enter = function(payload), exit = function(payload) }
---   settings    = buffer-local settings (stored; resolved in E-3)
+--   settings    = buffer-local settings (stored; resolved by iota.settings)
 --
 -- Fires `mode-defined` (`{ name, spec }`) after the def is written, on first
 -- definition and on redefinition. Consumers that cache something derived from
@@ -178,7 +178,7 @@ local function file_info(payload)
 end
 
 -- Recompute the desired mode set for `payload` (`{ view, buffer, path }`, the
--- `buffer-open` shape) and diff it against what is active (M-4): exit the
+-- `buffer-open` shape) and diff it against what is active: exit the
 -- modes that no longer match, enter the new ones, and store the new ordered
 -- set. Re-opening the same type is a no-op; switching type swaps the modes.
 function iota.mode.__redetect(payload)

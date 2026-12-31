@@ -1,5 +1,5 @@
 //! Project-wide search: the background walker job and its streaming handle
-//! (`docs/search.org` §9, Slice SR-6).
+//! (`docs/search.org`).
 //!
 //! `workspace:search_async(spec)` compiles the query on the main thread,
 //! snapshots every open file-backed buffer (so results reflect what the user
@@ -14,7 +14,7 @@
 //!
 //! Entries carry `(path, line, col, line_text, ranges)`. They are snapshots,
 //! *not* live positions: a jump re-resolves at jump time and tolerates drift
-//! (grep-buffer semantics, S-10). Nothing can go stale, so `E_STALE` does not
+//! (grep-buffer semantics). Nothing can go stale, so `E_STALE` does not
 //! apply and the handle is version-less.
 //!
 //! Contract: the open-buffer overlay is keyed by canonical path. A disk entry
@@ -186,9 +186,9 @@ fn not_installed() -> mlua::Error {
 
 /// Spawn the walker for `spec` under `root`. Compilation runs here, on the
 /// main thread (µs-scale validation, so a typo'd pattern reports as the
-/// ordinary `Err`, the SR-5 rule), and open file-backed buffers are
-/// snapshotted here so the walk searches what the user sees. Returns the
-/// handle token; raises when the machinery is not installed.
+/// ordinary `Err`), and open file-backed buffers are snapshotted here so the
+/// walk searches what the user sees. Returns the handle token; raises when
+/// the machinery is not installed.
 pub(crate) fn spawn(
     lua: &Lua,
     root: Utf8PathBuf,
@@ -298,7 +298,7 @@ fn canonicalize_overlay(
         .collect()
 }
 
-/// The serial walk (S-10): one file at a time, cancellation observed between
+/// The serial walk: one file at a time, cancellation observed between
 /// files, between chunks of one file's read, and between matches. Returns
 /// whether any enumeration was clipped.
 fn walk_project(
@@ -569,9 +569,9 @@ pub(crate) fn take(lua: &Lua, token: u64) -> (Option<Vec<Entry>>, bool, bool) {
 /// completion is already there, or the token is unknown, the waiter fires
 /// immediately (outside the lock) so the just-yielded command resumes on the
 /// next pump instead of hanging. Returns the walker's job id so the parked
-/// command's cancellation also cancels the walk (S-12's "plus the job
-/// token"). Raises when the machinery is not installed: a `search_wait`
-/// yield can only come from a handle this module created.
+/// command's cancellation also cancels the walk. Raises when the machinery is
+/// not installed: a `search_wait` yield can only come from a handle this
+/// module created.
 pub(crate) fn register_waiter(
     lua: &Lua,
     token: u64,
@@ -626,7 +626,7 @@ pub(crate) fn cancel(lua: &Lua, token: u64) {
 /// Drop every live search: the C-g sweep's project-search leg, mirroring
 /// `io_effects::clear`. Waiters are dropped unfired: the sweep runs after
 /// `cancel_all` has already dropped the parked commands, so there is nothing
-/// left to resume. Unused until global C-g wiring lands (the AL-1 gap).
+/// left to resume.
 pub fn clear(lua: &Lua) {
     let Some(jobs) = lua.app_data_ref::<ProjectSearches>() else {
         return;
@@ -640,7 +640,7 @@ pub fn clear(lua: &Lua) {
 }
 
 /// The version-less streaming handle `workspace:search_async` returns.
-/// Results are snapshots by design, so nothing here can go stale (S-10).
+/// Results are snapshots by design, so nothing here can go stale.
 pub struct ProjectSearchHandle {
     token: u64,
 }
@@ -657,7 +657,7 @@ impl UserData for ProjectSearchHandle {
         methods.add_method("token", |_, this, ()| Ok(this.token));
 
         // Drain accumulated entries: `entries|nil, done, clipped`. One
-        // boundary crossing per batch (S-10), never per result.
+        // boundary crossing per batch, never per result.
         methods.add_method("take", |lua, this, ()| {
             let (entries, done, clipped) = take(lua, this.token);
             let entries = match entries {

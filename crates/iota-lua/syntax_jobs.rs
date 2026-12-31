@@ -1,4 +1,4 @@
-//! Background parse jobs (`docs/async-loop.org` AL1-6/8, §7.1).
+//! Background parse jobs (`docs/async-loop.org`).
 //!
 //! Two kinds of parse leave the interactive thread. An *attach* on a buffer
 //! past [`SYNC_PARSE_MAX`] parses a snapshot from nothing; the buffer reads as
@@ -26,12 +26,11 @@ use mlua::Lua;
 use crate::scheduler::{JobId, Scheduler};
 use crate::syntax;
 
-/// Buffers larger than this parse in the background; smaller ones inline.
-/// Measured 2026-07-10: the bundled rust grammar parses at ~4–5 MB/s
-/// (release), so 64 KiB is ~15 ms inline. That is only just tolerable, even
-/// for an explicit `set-language` (a command, not a keystroke), so everything
-/// larger goes to the background (`docs/async-loop.org` AL1-6). iota's own two
-/// largest sources (~150–180 KB) exercise the background path when dogfooding.
+/// Buffers larger than this parse in the background; smaller ones inline. The
+/// bundled rust grammar parses at ~4–5 MB/s (release), so 64 KiB is ~15 ms
+/// inline. That is only just tolerable, even for an explicit `set-language` (a
+/// command, not a keystroke), so everything larger goes to the background
+/// (`docs/async-loop.org`).
 pub const SYNC_PARSE_MAX: usize = 64 * 1024;
 
 /// How long a render waits for its incremental parse. Ordinary edits finish
@@ -474,8 +473,8 @@ fn install_reparse(
 }
 
 /// Over-cap edits landed mid-parse; replaying them would splice O(cap)
-/// `Tree::edit`s onto a now-stale tree, so `docs/async-loop.org` §4's rule is to
-/// discard and reparse from a fresh snapshot. Stays pending under a fresh
+/// `Tree::edit`s onto a now-stale tree, so the parse is discarded and redone
+/// from a fresh snapshot (`docs/async-loop.org`). Stays pending under a fresh
 /// generation.
 fn respawn(lua: &Lua, buffer: BufferId, name: String, generation: u64) {
     let Some(generation) = syntax::repending(lua, buffer, generation) else {

@@ -1,10 +1,10 @@
-//! The file watcher (docs/workspaces_sessions.org WS-16, §5.1).
+//! The file watcher (docs/workspaces_sessions.org).
 //!
 //! A `notify` subsystem on the `lsp` wake-source pattern: an OS thread owns
 //! the platform watcher and reports what it found through a channel and the
 //! doorbell, and [`drain`] on the main thread judges each report against the
 //! buffer and fires the `file-changed` hook. What to do about a change is
-//! Lua policy (`runtime/core/recovery.lua`, WS-17); this module only decides
+//! Lua policy (`runtime/core/recovery.lua`); this module only decides
 //! *whether* the file changed.
 //!
 //! Parent directories are watched, not the files: an atomic-rename writer
@@ -33,7 +33,7 @@
 //! only ever enqueues [`Command`]s. The thread is started on the first one:
 //! most sessions in tests never open a file, and each inotify instance counts
 //! against a per-user limit. The thread body takes channels and the doorbell
-//! and never the `Lua` (workspaces_sessions.org §10's boundary rule).
+//! and never the `Lua` (docs/workspaces_sessions.org).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -428,7 +428,7 @@ enum Verdict {
     Drifted(DiskState),
 }
 
-/// The self-trigger guard and the once-per-state rule (WS-16).
+/// The self-trigger guard and the once-per-state rule.
 ///
 /// A save renames a temp file over the target, so the watcher sees the
 /// buffer's own write. While the write runs, or after it landed but before
@@ -999,10 +999,10 @@ mod tests {
 
     /// The owner thread never reaches Lua: its body takes the command
     /// channel, the result channel and the doorbell, and nothing else
-    /// (docs/workspaces_sessions.org §10). Every `&Lua`-taking entry point
-    /// of this module runs on the main thread. `Lua` is `Send` under mlua's
-    /// `send` feature, so the compiler would let a parameter through; this
-    /// coercion would not.
+    /// (docs/workspaces_sessions.org). Every `&Lua`-taking entry point of this
+    /// module runs on the main thread. `Lua` is `Send` under mlua's `send`
+    /// feature, so the compiler would let a parameter through; this coercion
+    /// would not.
     #[test]
     fn the_owner_thread_takes_only_channels_and_the_waker() {
         let _: fn(&Receiver<Command>, &Sender<Observed>, &Mutex<Waker>, Duration, Duration) =

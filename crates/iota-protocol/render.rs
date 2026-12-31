@@ -6,7 +6,7 @@
 //! keystroke's delta to a damaged line or two, a few hundred bytes (a tested
 //! invariant of the golden-message corpus). Coordinates are logical lines and
 //! char-scalar columns (Unicode scalar values counted from the line start, the
-//! documented approximation of grapheme-cluster columns, G4-2). The messages
+//! documented approximation of grapheme-cluster columns). The messages
 //! assume no terminal cell grid, so a GUI client maps spans to pixels itself.
 
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,7 @@ pub struct Rgb {
     pub b: u8,
 }
 
-/// How a run is underlined (GU-1). `Curl` is the diagnostics squiggle.
+/// How a run is underlined. `Curl` is the diagnostics squiggle.
 ///
 /// Clients render the closest shape their backend offers, degrading to
 /// `Line`. The *kind* only describes presentation and has no semantic meaning,
@@ -89,7 +89,7 @@ pub struct StyledSpan {
     pub style: StyleId,
 }
 
-/// How a line may be drawn beyond its spans (docs/display.org DV-1). The line
+/// How a line may be drawn beyond its spans (docs/display.org). The line
 /// stays readable to a client that ignores every hint. Enum arms are
 /// name-keyed on the wire, so a later hint is an additive change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,7 +113,7 @@ pub struct LineUpdate {
 
 /// One caret in a view, in logical (line, column) coordinates. `column` counts
 /// Unicode scalar values from the line start — the documented approximation of
-/// a grapheme column (G4-2); a client turns it into cells or pixels itself.
+/// a grapheme column; a client turns it into cells or pixels itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CursorMarker {
     pub line: u64,
@@ -123,7 +123,7 @@ pub struct CursorMarker {
 }
 
 /// Where one window is scrolled to. Carried by every [`ViewSnapshot`] and
-/// [`ViewDelta`] (docs/display.org DV-2).
+/// [`ViewDelta`] (docs/display.org).
 ///
 /// A bare line number cannot say whether it changed because someone scrolled
 /// or because text arrived above it. The other fields let a client tell its
@@ -167,7 +167,7 @@ pub struct ViewDelta {
 /// A full-viewport snapshot for attach, resize, or recovery after a client
 /// reports a damage gap (DESIGN §6.3). `lines` are the window's, from
 /// [`Place::top_line`] on. With [`ViewHint::Wrap`] there are as many again above
-/// it and below it, for the client to lay out (docs/display.org DV-14).
+/// it and below it, for the client to lay out (docs/display.org).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewSnapshot {
     pub view: ViewId,
@@ -195,12 +195,11 @@ pub enum PanelAnchor {
     /// [`CursorMarker`]'s coordinate vocabulary.
     Text { line: u64, col: u64 },
     /// Adjacent to the client's echo/status area (the commandline completion
-    /// site). Included from the first panel message, because adding an anchor
-    /// variant later would break clients that match exhaustively.
+    /// site). Adding an anchor variant breaks clients that match exhaustively.
     EchoArea,
 }
 
-/// A server-painted floating panel for a view (docs/completion.org CP-1).
+/// A server-painted floating panel for a view (docs/completion.org).
 ///
 /// The server controls the whole menu: which rows, their order, scrolling,
 /// truncation, and the selection, which is already styled in. Rows only

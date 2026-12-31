@@ -2,12 +2,12 @@
 //! framed socket, behind one enum per direction (DESIGN §6.1,
 //! docs/protocol.org).
 //!
-//! In-process mode is a transport, not a shortcut (Protocol Discipline Rule 3):
-//! the server still owns all state and the client still only sends events and
-//! receives messages. The sole difference from a socket is that typed protocol
-//! values travel through an in-memory channel instead of being MessagePack-framed
-//! over a byte stream. The [`Socket`](ServerTransport::Socket) variant (Phase 4,
-//! [`socket`](crate::socket)) offers the identical methods over
+//! In-process mode is a transport, not a shortcut: the server still owns all
+//! state and the client still only sends events and receives messages. The sole
+//! difference from a socket is that typed protocol values travel through an
+//! in-memory channel instead of being MessagePack-framed over a byte stream.
+//! The [`Socket`](ServerTransport::Socket) variant ([`socket`](crate::socket))
+//! offers the identical methods over
 //! [`encode`](crate::encode)/[`decode`](crate::decode) on each end.
 
 use std::time::Instant;
@@ -119,7 +119,7 @@ impl ClientTransport {
     }
 
     /// A clone of the inbound `FromServer` receiver, for an event-loop client's
-    /// forwarder thread (GU-5): the thread blocks on it and wakes the client's
+    /// forwarder thread: the thread blocks on it and wakes the client's
     /// event loop per message, so server pushes are delivered instead of being
     /// discovered on the next input. Crossbeam receivers are MPMC, so the clone
     /// *competes* with `recv`/`try_recv` on this transport. Once a forwarder
@@ -179,7 +179,7 @@ impl ServerTransport {
     }
 
     /// A clone of the inbound `FromClient` receiver, for a forwarder thread that
-    /// drains it into a merged multi-client channel (P4-8). The transport itself
+    /// drains it into a merged multi-client channel. The transport itself
     /// stays owned by the loop for sending.
     pub fn receiver_clone(&self) -> Receiver<FromClient> {
         match self {
@@ -189,7 +189,7 @@ impl ServerTransport {
     }
 
     /// Whether this transport dropped the connection itself because the client
-    /// stopped draining its socket (F-6, P4-31), rather than the client hanging
+    /// stopped draining its socket, rather than the client hanging
     /// up. Always `false` in process: that queue is unbounded by design (the
     /// "peer" is this same process, so no eviction policy could rescue it) and
     /// a send there never blocks.

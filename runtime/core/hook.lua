@@ -5,15 +5,15 @@
 -- Many handlers can register under it, with optional `after`/`before` id
 -- dependencies. `run` fires them in a stable topological order, and a failing
 -- handler is isolated so its siblings still run (DESIGN §8.3). Handlers are
--- plain synchronous Lua. One that yields demotes the firing command (the §4.2
--- two-domain rule), so nothing special is needed here.
+-- plain synchronous Lua. One that yields demotes the firing command (yield
+-- demotion, DESIGN §4.2), so nothing special is needed here.
 
 iota.hook = iota.hook or {}
 -- event name → array of handler records `{ id, fn, after, before }` in
 -- registration order (the topological-sort tiebreaker).
 iota.hook.__events = iota.hook.__events or {}
 iota.hook.__auto = iota.hook.__auto or 0
--- The registry help reads (docs/documentation_and_polish.org DP-2): event
+-- The registry help reads (docs/help.org): event
 -- name → `{ desc, payload }`, declared by the module that owns the event.
 iota.hook.__declared = iota.hook.__declared or {}
 -- Events subscribed to without a declaration, each noted once.
@@ -228,7 +228,7 @@ function iota.hook.run(event, payload)
   for _, rec in ipairs(order) do
     local ok, err = pcall(rec.fn, payload)
     if not ok then
-      -- Report by handler id (DP-11), and log the text in full.
+      -- Report by handler id, and log the text in full.
       local text = "hook handler '" .. tostring(rec.id) .. "' failed in '" .. event .. "': " .. tostring(err)
       iota.message(text)
       log("error", text)

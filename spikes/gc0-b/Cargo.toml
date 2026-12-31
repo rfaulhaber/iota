@@ -1,4 +1,4 @@
-# GC-0 spike B (throwaway): own workspace, outside the root lint wall.
+# Rendering-stack spike B (throwaway): own workspace, outside the root lint wall.
 [package]
 name = "gc0-b"
 version = "0.0.0"

@@ -1,5 +1,5 @@
-//! A line as it is painted, and the cell grid (docs/display.org DV-9), where
-//! every character has the cells a terminal gives it whatever font draws it.
+//! A line as it is painted, and the cell grid (docs/display.org), where every
+//! character has the cells a terminal gives it whatever font draws it.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -829,8 +829,8 @@ mod tests {
         }
     }
 
-    /// The shared fixture (docs/text-units.org TU-8) in cells: as wide as in
-    /// the TUI, and every cell answers with the start of a cluster.
+    /// The shared fixture (docs/text-units.org) in cells: as wide as in the
+    /// TUI, and every cell answers with the start of a cluster.
     #[test]
     fn fixture_rows_take_the_cells_of_a_terminal() {
         let Some(mut grid) = Grid::new() else { return };

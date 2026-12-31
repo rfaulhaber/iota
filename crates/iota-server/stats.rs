@@ -1,14 +1,15 @@
-//! Startup and memory statistics (docs/documentation_and_polish.org DP-25).
+//! Startup and memory statistics (docs/releasing.org).
 //! With `IOTA_STATS=1` the server logs, under the [`TARGET`] log target, how
 //! long each bootstrap phase took, when the first render went out, and the
 //! resident set at that point and at exit. The binary adds its own lines for
 //! the client side (connecting, restoring the session). The GUI's
 //! `IOTA_GUI_STATS` frame statistics are separate.
 //!
-//! Zero cost when the variable is unset: every entry point reads one flag
-//! and returns. The phases are process-global because the server is built on
-//! one thread and rendered from another, and because there is one server per
-//! process.
+//! Next to no cost when the variable is unset: recording and logging check one
+//! flag and return, though `phase` still reads the clock for the instant it
+//! hands back. The recorder is process-global because the server thread records
+//! its phases and the client thread its own steps against one clock, and
+//! because there is one server per process.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -239,7 +240,7 @@ pub fn rss_bytes() -> Option<u64> {
 mod tests {
     use super::*;
 
-    /// DP-25: the probe works on Linux and returns more than 1 MiB, which any
+    /// The probe works on Linux and returns more than 1 MiB, which any
     /// process that has loaded a Lua runtime exceeds.
     #[cfg(target_os = "linux")]
     #[test]

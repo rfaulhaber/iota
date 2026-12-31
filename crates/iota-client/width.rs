@@ -1,6 +1,6 @@
-//! The cells of one grapheme cluster (docs/text-units.org TU-7): the rule the
+//! The cells of one grapheme cluster (docs/text-units.org): the rule the
 //! terminal client paints and counts by. A client that draws with a font needs
-//! it only for a cell grid (docs/display.org DV-9), whose text has the places a
+//! it only for a cell grid (docs/display.org), whose text has the places a
 //! terminal would give it.
 
 use std::borrow::Cow;

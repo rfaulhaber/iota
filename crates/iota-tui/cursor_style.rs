@@ -1,4 +1,4 @@
-//! Maps the client's cached [`CursorStyle`] (P4-25) to crossterm's terminal
+//! Maps the client's cached [`CursorStyle`] to crossterm's terminal
 //! cursor-shape command. The server's Lua layer decides the shape *and* the
 //! mode policy (e.g. vim: insert → bar, normal → block). This module only
 //! translates the wire values into terminal escapes.

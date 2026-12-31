@@ -89,8 +89,8 @@ impl UserData for MarkHandle {
     fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
         // Reading a mark is how a resumed command is meant to re-enter: the
         // remapped offset is only meaningful against the buffer's current
-        // state, so the read re-synchronizes the staleness guard ("mark-based
-        // operations succeed", DESIGN §15 invariant 6).
+        // state, so the read re-synchronizes the staleness guard ("operations
+        // based on marks succeed", DESIGN §15 invariant 6).
         methods.add_method("position", |lua, this, ()| {
             let state = lua
                 .app_data_ref::<Editor>()
@@ -141,8 +141,8 @@ fn parse_bias(bias: Option<&str>) -> mlua::Result<Bias> {
 }
 
 /// Parse the `unit` option that all the stepping methods accept
-/// (docs/text-units.org TU-2): absent or `"grapheme"` is the extended
-/// grapheme cluster, `"char"` the Unicode scalar.
+/// (docs/text-units.org): absent or `"grapheme"` is the extended grapheme
+/// cluster, `"char"` the Unicode scalar.
 pub(crate) fn parse_unit(unit: Option<&str>) -> mlua::Result<TextUnit> {
     match unit {
         None | Some("grapheme") => Ok(TextUnit::Grapheme),
@@ -237,8 +237,8 @@ impl UserData for BufferHandle {
         );
 
         // Boundary stepping, for Lua motions that walk the text one unit at a
-        // time — a grapheme cluster unless `unit` is "char" (docs/text-units.org
-        // TU-2). `nil` at the buffer's ends.
+        // time — a grapheme cluster unless `unit` is "char"
+        // (docs/text-units.org). `nil` at the buffer's ends.
         methods.add_method(
             "next_boundary",
             |lua, this, (offset, unit): (usize, Option<String>)| {
@@ -356,9 +356,9 @@ impl UserData for BufferHandle {
             })
         });
 
-        // Mark-backed diagnostic reads (docs/lsp.org L-6/§6): the marks remap
-        // with every edit, so offsets are always current and no staleness
-        // guard applies. `range` (`{ from =, to = }`) clips to diagnostics
+        // Mark-backed diagnostic reads (docs/lsp.org): the marks remap with
+        // every edit, so offsets are always current and no staleness guard
+        // applies. `range` (`{ from =, to = }`) clips to diagnostics
         // overlapping `[from, to)`.
         methods.add_method("diagnostics", |lua, this, range: Option<mlua::Table>| {
             let range = match range {
@@ -400,9 +400,9 @@ impl UserData for BufferHandle {
             Ok(t)
         });
 
-        // Styling that belongs to the buffer (docs/display.org DV-17), as
-        // opposed to a view's overlays: it moves with its text, and every
-        // window on the buffer shows it.
+        // Styling that belongs to the buffer (docs/display.org), as opposed to
+        // a view's overlays: it moves with its text, and every window on the
+        // buffer shows it.
         methods.add_method(
             "set_decorations",
             |lua, this, (namespace, items): (String, Table)| {
@@ -452,10 +452,10 @@ impl UserData for BufferHandle {
             })
         });
 
-        // The clamping counterpart to `line_col_to_byte` (G4-5): a click can
-        // land anywhere, so out-of-range input is clamped rather than
-        // rejected. Infallible, so there is nothing to bless beyond the
-        // leading staleness check.
+        // The clamping counterpart to `line_col_to_byte`: a click can land
+        // anywhere, so out-of-range input is clamped rather than rejected.
+        // Infallible, so there is nothing to bless beyond the leading staleness
+        // check.
         methods.add_method(
             "position_to_offset",
             |lua, this, (line, col): (usize, usize)| {
@@ -503,7 +503,7 @@ impl UserData for BufferHandle {
             })
         });
 
-        // The name given to the buffer, or nil (docs/display.org DV-19).
+        // The name given to the buffer, or nil (docs/display.org).
         // `iota.buffer.name` falls back to the path.
         methods.add_method("name", |lua, this, ()| {
             this.with_buffer(lua, |buf| Ok(buf.display_name().map(str::to_owned)))
@@ -539,7 +539,7 @@ impl UserData for BufferHandle {
         });
 
         // How the file on disk compares with what this buffer last read or
-        // wrote (WS-16): `"in_sync"`, `"changed"` or `"removed"`.
+        // wrote: `"in_sync"`, `"changed"` or `"removed"`.
         methods.add_method("disk_state", |lua, this, ()| {
             this.with_buffer(lua, |buf| {
                 Ok(match buf.disk_state() {
@@ -550,7 +550,7 @@ impl UserData for BufferHandle {
             })
         });
 
-        // ── View-less file IO (docs/lsp.org L-9) ──────────────────────────
+        // ── View-less file IO (docs/lsp.org) ──────────────────────────────
         // The buffer-level halves of the save/open effects, for detached
         // buffers a workspace-edit gather creates: same staging protocol as
         // the `view:` methods, minus the acting view's cursor normalize.
@@ -566,7 +566,7 @@ impl UserData for BufferHandle {
         //
         // `opts.must_exist` turns a read that found no file into an error and
         // leaves the buffer untouched: a reload must not empty a buffer whose
-        // file was deleted since the read was staged (WS-17).
+        // file was deleted since the read was staged.
         methods.add_method("apply_load", |lua, this, args: (u64, Option<Table>)| {
             let (token, opts) = args;
             let must_exist = opts
@@ -673,7 +673,7 @@ impl UserData for BufferHandle {
             Ok(ids.into_iter().map(ViewHandle::new).collect::<Vec<_>>())
         });
 
-        // ── Syntax (docs/treesitter.org §5) ───────────────────────────────
+        // ── Syntax (docs/treesitter.org) ──────────────────────────────────
 
         // Attach a grammar (full parse now, incremental afterward); `nil`
         // detaches. An unknown language is a programmer error and raises.
@@ -685,7 +685,7 @@ impl UserData for BufferHandle {
             };
             // The registry check stays synchronous and raising: an unknown
             // grammar must fail the call itself, never turn into a background
-            // job that fails silently (docs/async-loop.org §4). It is checked
+            // job that fails silently (docs/async-loop.org). It is checked
             // before the path split so that the raise cannot move off-thread.
             if iota_treesitter::language(&name).is_none() {
                 return Err(mlua::Error::external(
@@ -695,7 +695,7 @@ impl UserData for BufferHandle {
             let byte_len = this.with_buffer(lua, |buf| Ok(buf.len_bytes()))?;
             match crate::syntax_jobs::background_threshold(lua) {
                 // Expensive attach with the background machinery installed:
-                // snapshot and parse off-thread (docs/async-loop.org AL1-6). The
+                // snapshot and parse off-thread (docs/async-loop.org). The
                 // call returns immediately; the buffer reads detached until
                 // install_ready lands the tree.
                 Some(threshold) if byte_len > threshold => {
@@ -777,11 +777,11 @@ impl UserData for BufferHandle {
             },
         );
 
-        // Retained node handles (TS-4, docs/treesitter.org §7): the smallest
-        // named node covering `[from, to]` (`to` defaults to `from`) as
-        // version-stamped userdata. Unlike the plain tables above, a handle
-        // survives the call — and raises `E_STALE` once the buffer advances
-        // or the language is re-attached. `nil` when no language is attached.
+        // Retained node handles (docs/treesitter.org): the smallest named node
+        // covering `[from, to]` (`to` defaults to `from`) as version-stamped
+        // userdata. Unlike the plain tables above, a handle survives the call —
+        // and raises `E_STALE` once the buffer advances or the language is
+        // re-attached. `nil` when no language is attached.
         methods.add_method(
             "syntax_node",
             |lua, this, (from, to): (usize, Option<usize>)| {
@@ -828,7 +828,7 @@ impl UserData for BufferHandle {
 
         // Run a query over the synced tree: bulk list of
         // `{ capture, kind, from, to }` tables in buffer order, one boundary
-        // crossing (docs/treesitter.org §5). Compilation is cached per
+        // crossing (docs/treesitter.org). Compilation is cached per
         // (language, source). `{ from =, to = }` restricts to captures
         // intersecting the byte range. `nil` when no language is attached; a
         // malformed query raises (programmer error).
@@ -881,7 +881,7 @@ impl UserData for BufferHandle {
             },
         );
 
-        // ── Search (docs/search.org §4) ──────────────────────────────────
+        // ── Search (docs/search.org) ─────────────────────────────────────
         // Bulk results in one boundary crossing, like syntax_captures.
         // Pattern typos and capped replace sets are environmental
         // (`nil, { code, message }`); bad offsets and stale segments raise.
@@ -941,8 +941,8 @@ impl UserData for BufferHandle {
                     .ok_or_else(|| mlua::Error::external("buffer closed"))?
                     .version();
                 stale::check(lua, this.id, version)?;
-                // The batch is its own undo step (§8.1's transact) and never
-                // joins a pending typing burst; holds still coalesce.
+                // The batch is its own undo step and never joins a pending
+                // typing burst; holds still coalesce.
                 match editor
                     .transact_buffer(this.id, |buf| buf.replace_all(&spec, &replacement, range))
                 {
@@ -959,7 +959,7 @@ impl UserData for BufferHandle {
             },
         );
 
-        // ── Gather-async replace (docs/search.org §8.1, SR-7) ────────────
+        // ── Gather-async replace (docs/search.org) ───────────────────────
         // The over-threshold `replace_all` tier: stage compiles and
         // snapshots synchronously, the yielded `replace_gather` effect
         // builds the op batch on a worker, and commit applies it on the
@@ -977,7 +977,7 @@ impl UserData for BufferHandle {
                     ));
                 }
                 // Compile here, on the main thread: a typo'd pattern reports
-                // `nil, err` before anything parks (the SR-5 rule).
+                // `nil, err` before anything parks.
                 let query = match SearchQuery::compile(&spec) {
                     Ok(query) => query,
                     Err(e) => return search_failure(lua, e),
@@ -1014,7 +1014,7 @@ impl UserData for BufferHandle {
                 .version();
             // A version race is not a failure: the ops are raw offsets into
             // a snapshot the buffer has moved past, and the caller re-gathers
-            // from a fresh one (S-3 — no per-range remap).
+            // from a fresh one (there is no per-range remap).
             if live != gathered.version {
                 let err = lua.create_table()?;
                 err.set("code", "stale")?;
@@ -1066,7 +1066,7 @@ pub(crate) fn close(lua: &mlua::Lua, id: BufferId) -> mlua::Result<()> {
     Ok(())
 }
 
-/// Parse a search spec table (docs/search.org §2.1). A query-builder object
+/// Parse a search spec table (docs/search.org). A query-builder object
 /// (`iota.query()`) carries its data under a `spec` field; a plain table is
 /// the spec itself. Returns the spec plus the optional `in_range` execution
 /// range.
@@ -1082,7 +1082,7 @@ pub(crate) fn parse_search_spec(t: &mlua::Table) -> mlua::Result<(SearchSpec, Op
     };
     if !matches!(t.get::<mlua::Value>("in_syntax_node")?, mlua::Value::Nil) {
         return Err(mlua::Error::external(
-            "in_syntax_node is reserved but not implemented (docs/search.org §15)",
+            "in_syntax_node is reserved but not implemented (docs/search.org)",
         ));
     }
     let range = match t.get::<Option<mlua::Table>>("in_range")? {

@@ -1,7 +1,6 @@
-//! Staging for the parked buffer-word scan (`docs/completion.org` §6,
-//! Slice CS-7).
+//! Staging for the parked buffer-word scan (`docs/completion.org`).
 //!
-//! The buffer-word source is tiered by S-2's rule. Under
+//! The buffer-word source is tiered by size, as search is. Under
 //! [`COMPLETION_WORD_SYNC_MAX`] it scans inside the trigger segment and the
 //! panel opens with its words already in it; over the threshold it *stages*
 //! the scan here (an O(1) store snapshot plus the scan's own options) and
@@ -32,7 +31,7 @@ use parking_lot::Mutex;
 /// whichever comes first, the end of the buffer or `WORD_CANDIDATE_LIMIT`
 /// distinct words. Repetitive text never reaches the limit and so costs its
 /// whole length, which makes it the case this is sized against. Measured
-/// 2026-09-08 (`measure_completion` gate (d), release, p50): 4.5 µs/KiB over
+/// (`measure_completion` gate (d), release, p50): 4.5 µs/KiB over
 /// 64 → 1024 KiB, so 64 KiB of repeated words costs ≈ 0.35 ms.
 ///
 /// The pass is rarely the larger cost, and this threshold does not bound
@@ -43,9 +42,9 @@ use parking_lot::Mutex;
 /// 1 000 distinct words in 10 KiB, 7.9 ms at 10 000 in 107 KiB). That cost is
 /// frame-class, not keystroke-class. `WORD_CANDIDATE_LIMIT` bounds it and this
 /// threshold does not, so lowering `COMPLETION_WORD_SYNC_MAX` would not change
-/// it. Bringing the automatic trigger inside the ~1 ms keystroke class it
-/// shares with its insertion segment is a named follow-up: it means bounding
-/// or moving that crossing, not resizing this threshold.
+/// it. Only bounding or moving that crossing would bring an automatic trigger
+/// on such a buffer inside the ~1 ms keystroke class it shares with its
+/// insertion segment.
 pub const COMPLETION_WORD_SYNC_MAX: usize = 64 * 1024;
 
 /// What the scan job needs, moved out of the entry at spawn, as
@@ -208,8 +207,9 @@ pub(crate) fn has_pending(lua: &Lua) -> bool {
     staged_count(lua) > 0
 }
 
-/// Staged scans whose words have landed. The CP-11 harness waits out the
-/// worker on this so it times only the main-thread half of the resume.
+/// Staged scans whose words have landed. The `measure_completion` harness
+/// waits out the worker on this so it times only the main-thread half of the
+/// resume.
 #[cfg(test)]
 pub(crate) fn results_ready(lua: &Lua) -> usize {
     lua.app_data_ref::<WordStaging>().map_or(0, |staging| {

@@ -1,17 +1,16 @@
 -- iota standard library (core): the settings hierarchy
--- (docs/hooks-modes-settings.org §E-3, DESIGN §10).
+-- (docs/hooks-modes-settings.org, DESIGN §10).
 --
 -- A neutral tool like `hook`/`mode`: it defines *how* a setting resolves over
 -- `global → workspace → mode → buffer-local`, imposing no concrete settings
 -- (those are defined with their consumers, e.g. `indent_width` in syntax.lua,
--- and in bundled modes' `settings` tables). Settings are Lua-owned
--- (CLAUDE.md); Rust provides only scope identity (`buffer:id()`,
--- `workspace:id()`).
+-- and in bundled modes' `settings` tables). Settings are Lua-owned; Rust
+-- provides only scope identity (`buffer:id()`, `workspace:id()`).
 
 iota.settings = iota.settings or {}
 iota.settings.__defs = iota.settings.__defs or {}       -- name → { type, default, doc, scope }
 iota.settings.__global = iota.settings.__global or {}   -- name → value
--- Keyed by workspace id (docs/workspaces_sessions.org WS-5); the layer a
+-- Keyed by workspace id (docs/workspaces_sessions.org); the layer a
 -- buffer resolves through is its own workspace's, found via
 -- `iota.workspace.of`.
 iota.settings.__workspace = iota.settings.__workspace or {}  -- workspace id → { name → value }
@@ -65,11 +64,10 @@ end
 
 -- Register a setting. `spec`: `{ name, type?, default?, doc?, scope? }`. `type`
 -- (when given) is one of `number`/`integer`/`boolean`/`string`, or a union of
--- them joined with `|`; a value that fails it raises on `set` (§9: a type
--- error is a programmer error). `default` is optional: nil means "no
+-- them joined with `|`; a value that fails it raises on `set` (DESIGN §9: a
+-- type error is a programmer error). `default` is optional: nil means "no
 -- opinion", letting a consumer layer its own fallback. `scope` is the finest
--- scope the setting is meant for (stored for introspection; not enforced in
--- v1).
+-- scope the setting is meant for (stored for introspection; not enforced).
 function iota.settings.define(spec)
   assert(type(spec) == "table", "setting definition must be a table")
   assert(type(spec.name) == "string", "setting must have a string name")
@@ -97,9 +95,9 @@ end
 -- Set `name` at a scope. `opts`: `{ scope = "global"|"workspace"|"buffer",
 -- buffer = <handle>, workspace = <handle> }`. Scope is inferred when absent: a
 -- `buffer` handle means buffer-local, else global. The workspace scope writes
--- the workspace `opts` names (WS-5): `opts.workspace`, else the buffer's, else
+-- the workspace `opts` names: `opts.workspace`, else the buffer's, else
 -- the default. Mode scope is not settable here, because a mode's values are in
--- its def's `settings` table (S-2).
+-- its def's `settings` table.
 function iota.settings.set(name, value, opts)
   opts = opts or {}
   local def = require_def(name)
@@ -147,7 +145,7 @@ end
 
 -- Resolve `name` for a context. `opts`: `{ buffer = <handle> }` or
 -- `{ workspace = <handle> }` (omit both for the global layer over the default
--- workspace's). Order (S-2): buffer-local → active modes (highest category
+-- workspace's). Order: buffer-local → active modes (highest category
 -- first) → the buffer's workspace → global → the definition default.
 function iota.settings.get(name, opts)
   opts = opts or {}
@@ -232,7 +230,7 @@ local function coerce(def, raw)
   return nil, err
 end
 
--- The public version of `coerce` (docs/commands.org §6): a `setting` value
+-- The public version of `coerce` (docs/commands.org): a `setting` value
 -- parameter validates through it. Unknown names fail like a bad value.
 function iota.settings.coerce(name, raw)
   local def = iota.settings.__defs[name]
@@ -240,7 +238,7 @@ function iota.settings.coerce(name, raw)
   return coerce(def, raw)
 end
 
--- The two settings-command parameters (docs/commands.org §7): the name
+-- The two settings-command parameters (docs/commands.org): the name
 -- completes and validates against the registry; the value defaults to the
 -- setting's current value at `scope` and validates through `coerce`.
 local function setting_params(prompt, scope)
@@ -266,7 +264,7 @@ end, {
   params = setting_params("Set option: ", function(ctx) return { buffer = ctx.buffer } end),
 })
 
--- The workspace-scoped sibling (WS-5): `set-workspace-option <name> <value>`
+-- The workspace-scoped sibling: `set-workspace-option <name> <value>`
 -- writes the acting workspace's layer, which every buffer in it resolves
 -- through unless it has a buffer-local or mode value of its own.
 iota.command.define("set-workspace-option", function(ctx, name, value)

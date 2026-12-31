@@ -1,14 +1,13 @@
 -- iota standard library (core): the neutral window / split-tree manager.
 --
--- Mechanism/policy split (docs/tui.org G3-1): *which* views exist, how rects
+-- Mechanism/policy split (docs/tui.org): *which* views exist, how rects
 -- reach the client, and what renders are the server's job. *How* windows are
 -- arranged (the split-tree shape, even-split geometry, and focus cycling) is
 -- paradigm policy and is defined here. This is a neutral tool
--- (keymap-state-mode.org §13): vim binds `C-w s`/`C-w v`/etc. to the commands
--- below, a future emacs package would bind `C-x 2`, and both drive the same
--- tree.
+-- (docs/keymap-state-mode.org): vim binds `C-w s`/`C-w v`/etc. to the commands
+-- below, the emacs package binds `C-x 2`, and both drive the same tree.
 --
--- Per-client trees (G3-2): windows are independent per connection by default
+-- Per-client trees: windows are independent per connection by default
 -- (DESIGN §3.2), so every tree keys on `ctx.client`. A client's tree is seeded
 -- lazily from `ctx.view` (its focused view) as the sole leaf on first use.
 --
@@ -16,7 +15,7 @@
 --   leaf     = { view = <ViewHandle> }
 --   internal = { dir = "h"|"v", children = { <node>, ... }, weights = { <n>, ... } }
 -- `dir` "h" stacks children (divides height); "v" places them side by side
--- (divides width). `weights` parallels `children` (W1-1): child i's share of
+-- (divides width). `weights` parallels `children`: child i's share of
 -- the parent's axis is weights[i] / sum. An absent array means all-1s, the
 -- even split every tree starts with.
 
@@ -71,8 +70,8 @@ local function weights_of(node)
 end
 
 -- Walk the tree, dividing each node's rect along its axis by normalized
--- weights (W1-1), appending one `{ view, fx, fy, fw, fh }` window per leaf.
--- Fractions of the drawable area in 0..1 (G3-1): the server multiplies them
+-- weights, appending one `{ view, fx, fy, fw, fh }` window per leaf.
+-- Fractions of the drawable area in 0..1: the server multiplies them
 -- by the client's cell size.
 local function layout_windows(node, fx, fy, fw, fh, out)
   if is_leaf(node) then
@@ -130,7 +129,7 @@ local function touch_session()
   if iota.session then iota.session.__touch() end
 end
 
--- Recompute `client`'s fractional layout and hand it to the server (G3-3). Used
+-- Recompute `client`'s fractional layout and hand it to the server. Used
 -- by itself for windows whose buffer closes, which does not make their client the
 -- one laid out most recently.
 local function send_layout(client, t)
@@ -157,7 +156,7 @@ end
 -- store keeps them:
 -- when a window stops showing a view its buffer's cursor set is held as
 -- marks, so edits made through other views remap it, and the next window to
--- show the buffer starts from it (plan item 79, WS-11).
+-- show the buffer starts from it.
 
 local function cursor_rows(view)
   local rows = {}
@@ -291,7 +290,7 @@ function iota.window.split(ctx, dir, buffer)
     t.root = { dir = dir, children = { leaf, t.focus }, weights = { 1, 1 } }
   elseif parent.dir == dir then
     -- New sibling just before the old; the two halve the focused window's
-    -- share (W1-2) so the neighbors' sizes do not change.
+    -- share so the neighbors' sizes do not change.
     local weights = weights_of(parent)
     local half = weights[idx] / 2
     table.insert(parent.children, idx, leaf)
@@ -299,7 +298,7 @@ function iota.window.split(ctx, dir, buffer)
     weights[idx + 1] = half
   else
     -- Axis change: replace the focused leaf with a nested split of the two.
-    -- The nested node sits in the focused child's weight slot (W1-2).
+    -- The nested node sits in the focused child's weight slot.
     parent.children[idx] = { dir = dir, children = { leaf, t.focus }, weights = { 1, 1 } }
   end
   t.focus = leaf
@@ -341,7 +340,7 @@ local function drop_leaf(t, leaf)
   table.remove(parent.children, idx)
   if parent.weights then table.remove(parent.weights, idx) end
   -- The dropped weight leaves the sum and the survivors renormalize, so they
-  -- get the space back in proportion (W1-2).
+  -- get the space back in proportion.
   if #parent.children == 1 then
     -- A split with one child left collapses into that child, in its
     -- grandparent (or as the new root), so no degenerate single-child internal
@@ -356,7 +355,7 @@ end
 
 -- Close the focused window, refocusing a neighbor. A sole window is a no-op
 -- with a message (there is nothing to fall back to). Lua never closes the view
--- itself (G3-4): dropping it from the layout is all that closing takes, and the
+-- itself: dropping it from the layout is all that closing takes, and the
 -- server reaps the now-invisible view.
 function iota.window.close(ctx)
   local t = tree_for(ctx)
@@ -369,13 +368,13 @@ function iota.window.close(ctx)
   emit(ctx, t)
 end
 
--- No window's share of its split may drop below this fraction (W1-3): a
+-- No window's share of its split may drop below this fraction: a
 -- zero-cell rect draws nothing and traps focus, so resizing clamps here
 -- rather than raising.
 local FLOOR = 0.05
 
 -- Resize the focused window along `dim` ("width" or "height") by `delta`, a
--- signed fraction of the nearest enclosing split's extent (W1-3). The walk
+-- signed fraction of the nearest enclosing split's extent. The walk
 -- climbs to the nearest ancestor whose axis divides that dimension, so
 -- growing a nested window grows its whole subtree slot (vim's rule), and the
 -- space comes from (returns to) the siblings proportionally. Returns whether
@@ -433,7 +432,7 @@ end
 
 -- Close every window but the focused one (emacs's `C-x 1`): the tree
 -- collapses to that single leaf, and the server reaps the now-invisible
--- views, as `close` relies on it to do (G3-4). A sole window is a no-op.
+-- views, as `close` relies on it to do. A sole window is a no-op.
 function iota.window.close_others(ctx)
   local t = tree_for(ctx)
   if t.root == t.focus then return end
@@ -508,7 +507,7 @@ function iota.window.focus_next(ctx)
   emit(ctx, t)
 end
 
--- Snapshot helper for `save` (W1-4): internal nodes as `{ dir, weights,
+-- Snapshot helper for `save`: internal nodes as `{ dir, weights,
 -- children }`, leaves as `{ path, focused }`, with no userdata, so the result
 -- can be held in a variable, edited, serialized by caller policy, or fed back
 -- to `restore`. `path` is nil for pathless buffers; `cursors` adds each leaf's
@@ -529,7 +528,7 @@ local function snapshot(node, focus, cursors)
   return { dir = node.dir, children = children, weights = ws }
 end
 
--- This client's layout as a plain table (W1-4). `opts.cursors` adds each
+-- This client's layout as a plain table. `opts.cursors` adds each
 -- leaf's cursor set, which `restore` applies; without it the leaves have no
 -- cursor rows.
 function iota.window.save(ctx, opts)
@@ -537,15 +536,15 @@ function iota.window.save(ctx, opts)
   return snapshot(t.root, t.focus, opts and opts.cursors)
 end
 
--- Rebuild this client's layout from a `save`-shaped table (W1-4). Leaf paths
+-- Rebuild this client's layout from a `save`-shaped table. Leaf paths
 -- resolve against already-open buffers; an unresolved or path-less leaf gets
 -- a fresh empty scratch buffer. That buffer is never given the leaf's path,
 -- which would make its first save truncate the real file. The unresolved
 -- paths are returned so caller policy can load them (restore itself does no
--- IO). New views inherit the acting view's state (the G-3 rule); a leaf's
--- `cursors` are applied to its view, else the view starts where a window last
--- left its buffer. Focus goes to the first `focused` leaf, else the first
--- leaf. Replaced views are removed by the server's visibility diff (G3-4).
+-- IO). New views inherit the acting view's state; a leaf's `cursors` are
+-- applied to its view, else the view starts where a window last left its
+-- buffer. Focus goes to the first `focused` leaf, else the first leaf.
+-- Replaced views are removed by the server's visibility diff.
 -- Malformed tables raise.
 function iota.window.restore(ctx, layout)
   assert(type(layout) == "table", "restore: layout must be a table")
@@ -628,7 +627,7 @@ function iota.window.layout_client(preferred)
   return best
 end
 
--- Click-to-caret (G4-4). The server resolves the wire `view` from the mouse
+-- Click-to-caret. The server resolves the wire `view` from the mouse
 -- event and feeds this through the ordinary command seam, so `ctx.view` IS
 -- the clicked view (not necessarily the tree's current focus) and the usual
 -- fresh-coroutine/undo-boundary/render machinery applies for free. `ctx.args`
@@ -658,14 +657,14 @@ function iota.window.mouse_click(ctx)
     emit(ctx, t)
   end
 
-  -- position_to_offset (G4-5) clamps rather than raising, since a click is a
+  -- position_to_offset clamps rather than raising, since a click is a
   -- gesture at wherever the user aimed. set_selections both breaks undo
   -- coalescing and normalizes.
   local off = ctx.buffer:position_to_offset(line, col)
   ctx.view:set_selections({ { anchor = off, head = off } })
 end
 
--- Neutral window commands (G3-7, G4-4). Packages bind keys to these (or call
+-- Neutral window commands. Packages bind keys to these (or call
 -- the functions directly); `:sp`/`:vs` etc. are package aliases over them.
 iota.command.define("split", function(ctx) iota.window.split(ctx, "h") end, { desc = "Split the window horizontally" })
 iota.command.define("vsplit", function(ctx) iota.window.split(ctx, "v") end, { desc = "Split the window vertically" })
@@ -679,7 +678,7 @@ end, {
   params = { { "dir", type = "choice", choices = { "left", "right", "up", "down" }, prompt = "Direction: " } },
 })
 iota.command.define("mouse-click", iota.window.mouse_click, { desc = "Move the caret to where the mouse clicked" })
--- `resize-window width|height <delta>` (W1-6): the command-line form of
+-- `resize-window width|height <delta>`: the command-line form of
 -- the resize primitive; the declaration validates both arguments.
 iota.command.define("resize-window", function(ctx, dim, delta)
   if not iota.window.resize(ctx, dim, delta) then
@@ -693,10 +692,10 @@ end, {
   },
 })
 
--- ── What a window shows: the navigation contract (plan item 79) ─────────────
+-- ── What a window shows: the navigation contract ────────────────────────────
 -- A window can change the buffer it shows without touching the buffer it
 -- showed before: the leaf gets a fresh view on the target, the old view is
--- left to the server's visibility diff (G3-4, which keeps a session's
+-- left to the server's visibility diff (which keeps a session's
 -- primary view alive), and the old buffer's cursors are kept as marks so
 -- switching back returns to the same place. Buffers therefore keep their
 -- identity, unsaved text, undo history and diagnostics across navigation;
@@ -805,7 +804,7 @@ end
 
 -- Load `path` into a new buffer no window shows [yields]. Returns `buf,
 -- status`, or `nil, { code, message }` after closing the buffer again. The
--- buffer is placed in the file's workspace (WS-3): the one whose root is the
+-- buffer is placed in the file's workspace: the one whose root is the
 -- longest prefix of the path, else the acting one as a loose file.
 function iota.buffer.load(ctx, path)
   assert(type(path) == "string", "iota.buffer.load: path must be a string")
@@ -862,7 +861,7 @@ end
 -- Load `opts.path` (default: the buffer's own file) into `buf` in place
 -- [yields], replacing its content as one undo node with every window's carets
 -- kept: those of every view on the buffer, wherever it is shown, and the
--- position store's held set (WS-17). Without `opts.force` a buffer with
+-- position store's held set. Without `opts.force` a buffer with
 -- unsaved changes is refused, both before the read and again after it, since
 -- the user may have typed while the read ran. `opts.guard`, a function, is
 -- asked after the read whether the load is still wanted; false discards it
@@ -1062,7 +1061,7 @@ local function successors(buf, replaced)
   end
 end
 
--- Close `buf` (item 79's `kill-buffer`): every window in every client that
+-- Close `buf` (what `kill-buffer` does): every window in every client that
 -- shows it first switches to that window's alternate, else the next open
 -- buffer, else a fresh scratch buffer, so a window never shows a dead view.
 -- A modified buffer is refused unless `force`.
@@ -1149,7 +1148,7 @@ end
 
 -- Bare `buffer` reads the name with completion over the open buffers; the
 -- alternate buffer is the default, so an empty answer switches to it. That is
--- the `:b<cr>` behavior, provided by the reader (docs/commands.org §7).
+-- the `:b<cr>` behavior, provided by the reader (docs/commands.org).
 iota.command.define("buffer", function(ctx, what)
   local buf, err = iota.buffer.resolve(what)
   if not buf then iota.message(err); return end
@@ -1246,7 +1245,7 @@ iota.command.define("list-buffers", function(ctx)
   iota.status(#lines .. (#lines == 1 and " buffer" or " buffers"))
 end, { desc = "List the open buffers; <cr> shows one" })
 
--- ── The jump list (KS-8, docs/keybinding_packages.org §8) ────────────────────
+-- ── The jump list (docs/keybinding_packages.org) ─────────────────────────────
 -- A per-window ring of positions a window has been at: entries are
 -- `{ buffer, mark }` (a mark, so the position follows edits), pushed by
 -- whatever a package calls a jump (a buffer switch pushes here itself;

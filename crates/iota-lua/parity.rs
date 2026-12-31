@@ -1,16 +1,15 @@
-//! Slice KS-7's parity table (docs/keybinding_packages.org K-13, §6): one
-//! scenario table of editing ideas, each row run under every package that
-//! supports it (vim, emacs, cua), asserting the resulting text and, where the
-//! packages land in the same place, the caret. A `None` column is a
-//! documented non-goal for that package, not a failure. This table is the
-//! phase's exit test and guards every later keymap change against regressions;
-//! later slices add rows as the packages gain features.
+//! The parity table (docs/keybinding_packages.org): one scenario table of
+//! editing ideas, each row run under every package that supports it (vim,
+//! emacs, cua), asserting the resulting text and, where the packages land in
+//! the same place, the caret. One editing idea has one result under every
+//! package. A `None` column is a documented non-goal for that package, not a
+//! failure. The table guards keymap changes against regressions, and a new
+//! package feature adds a row.
 //!
-//! Some rows (Phase 11, docs/workspaces_sessions.org §10) need more than the
-//! startup scratch buffer: a file on disk for `reload`, and a rust project
-//! under a scripted language server for a rename. A row names its [`Stage`];
-//! the runner builds it and settles whatever the keys park on: prompts, reads
-//! and writes, the server's one request.
+//! Some rows need more than the startup scratch buffer: a file on disk for
+//! `reload`, and a rust project under a scripted language server for a rename.
+//! A row names its [`Stage`]; the runner builds it and settles whatever the
+//! keys park on: prompts, reads and writes, the server's one request.
 
 use std::time::Duration;
 
@@ -121,7 +120,7 @@ const ROWS: &[Row] = &[
         expect_text: "one\none\ntwo",
         // emacs's point sits after the yanked text — at the following
         // original line's start; vim's `p` lands on the first non-blank of
-        // the pasted line (KS-4).
+        // the pasted line.
         expect_caret: Some(8),
         vim_caret: Some(4),
         answers: &[],
@@ -165,7 +164,7 @@ const ROWS: &[Row] = &[
         cua: Some(&["S-<right>", "S-<right>", "S-<right>", "X"]),
         expect_text: "X bar",
         expect_caret: Some(1),
-        // vim's `<esc>` steps back onto the `X` (KS-4).
+        // vim's `<esc>` steps back onto the `X`.
         vim_caret: Some(0),
         answers: &[],
         expect_message: None,
@@ -180,7 +179,7 @@ const ROWS: &[Row] = &[
         cua: Some(&["<home>", "X"]),
         expect_text: "Xabc",
         expect_caret: Some(1),
-        // vim's `<esc>` steps back onto the `X` (KS-4).
+        // vim's `<esc>` steps back onto the `X`.
         vim_caret: Some(0),
         answers: &[],
         expect_message: None,
@@ -207,11 +206,10 @@ const ROWS: &[Row] = &[
         vim: Some(&["/", "f", "o", "o", "<cr>"]),
         emacs: Some(&["C-s", "f", "o", "o", "<cr>"]),
         cua: Some(&["C-f", "f", "o", "o", "<cr>"]),
-        // All three land on the same (first) match, but disagree on what
-        // "the caret" means there: vim's `/` reports the match start (0),
-        // while emacs isearch and cua's find both report the match end (3).
-        // None of them skips the match under the starting caret, so the second
-        // "foo" at 8 is never reached.
+        // All three find a match but disagree on where the caret ends: vim's
+        // `/` skips the match under the starting caret and rests at the start
+        // of the second "foo" (8), while emacs isearch and cua's find take the
+        // first one and rest at its end (3). So only the text is checked.
         expect_text: "foo bar foo",
         expect_caret: None,
         vim_caret: None,
@@ -228,7 +226,7 @@ const ROWS: &[Row] = &[
         cua: Some(&["<end>", "<del>", " "]),
         expect_text: "foo bar",
         // emacs and cua leave the caret after the joining space; vim's `J`
-        // lands on the space itself (KS-4).
+        // lands on the space itself.
         expect_caret: Some(4),
         vim_caret: Some(3),
         answers: &[],
@@ -244,7 +242,7 @@ const ROWS: &[Row] = &[
         cua: Some(&["<del>", "X"]),
         expect_text: "Xbc",
         expect_caret: Some(1),
-        // vim's `r` stays on the replaced character (KS-4).
+        // vim's `r` stays on the replaced character.
         vim_caret: Some(0),
         answers: &[],
         expect_message: None,
@@ -260,7 +258,7 @@ const ROWS: &[Row] = &[
         cua: None,
         expect_text: "FOO bar",
         // emacs's `M-u` leaves point after the word; vim's case operators
-        // rest at the region start (KS-4).
+        // rest at the region start.
         expect_caret: Some(3),
         vim_caret: Some(0),
         answers: &[],
@@ -276,7 +274,7 @@ const ROWS: &[Row] = &[
         cua: Some(&["<end>", "<cr>", "X"]),
         expect_text: "foo\nX\nbar",
         expect_caret: Some(5),
-        // vim's `<esc>` steps back onto the `X` (KS-4).
+        // vim's `<esc>` steps back onto the `X`.
         vim_caret: Some(4),
         answers: &[],
         expect_message: None,
@@ -288,7 +286,7 @@ const ROWS: &[Row] = &[
         caret: 0,
         vim: Some(&[":", "s", "/", "o", "/", "0", "/", "g", "<cr>"]),
         // `M-%` reads the pattern and the replacement in the command line
-        // (docs/commands.org §7); `!` then replaces every match.
+        // (docs/commands.org); `!` then replaces every match.
         emacs: Some(&["M-%", "o", "<cr>", "0", "<cr>", "!"]),
         // cua has no replace binding; `replace` is reachable only through
         // the command line it does not bind.
@@ -318,7 +316,7 @@ const ROWS: &[Row] = &[
     },
     Row {
         // "e" + COMBINING ACUTE ACCENT is one character to every package: the
-        // editing unit is the grapheme cluster (docs/text-units.org TU-4).
+        // editing unit is the grapheme cluster (docs/text-units.org).
         name: "delete the character under the caret when it is a composed sequence",
         stage: Stage::Scratch,
         text: "ae\u{301}b",
@@ -333,9 +331,10 @@ const ROWS: &[Row] = &[
         expect_message: None,
     },
     Row {
-        // `reload` on a modified buffer asks first (docs/workspaces_sessions.org
-        // WS-17); `n` keeps every change. Both command lines reach the neutral
-        // command by name; cua binds no command line, so it cannot.
+        // `reload` on a modified buffer asks first
+        // (docs/workspaces_sessions.org); `n` keeps every change. Both command
+        // lines reach the neutral command by name; cua binds no command line,
+        // so it cannot.
         name: "reload a modified buffer and keep your changes",
         stage: Stage::File { disk: "disk\n" },
         text: "typed ",
@@ -358,7 +357,7 @@ const ROWS: &[Row] = &[
         emacs: Some(&["M-x", "r", "e", "l", "o", "a", "d", "<cr>"]),
         cua: None,
         expect_text: "disk\n",
-        // The caret is kept, not reset to the top (WS-17).
+        // The caret is kept, not reset to the top.
         expect_caret: Some(0),
         vim_caret: None,
         answers: &["y"],
@@ -366,9 +365,9 @@ const ROWS: &[Row] = &[
     },
     Row {
         // A rename that reaches a second file is previewed and asked about
-        // (docs/workspaces_sessions.org WS-23); `n` applies nothing anywhere.
+        // (docs/workspaces_sessions.org); `n` applies nothing anywhere.
         // `lsp-rename` reads the new name in the command line first
-        // (docs/commands.org §7); the preview question stays a prompt.
+        // (docs/commands.org); the preview question stays a prompt.
         name: "rename a symbol across files, then decline",
         stage: Stage::Rename { lib: LIB_BEFORE },
         text: "",
@@ -763,10 +762,9 @@ enum HelpExpect {
     State(&'static str),
 }
 
-/// Slice RS-3's table (docs/documentation_and_polish.org §3): the help
-/// commands, reached from each package's own keys. `keys` open the command
-/// line (or are the whole row when `line` is `None`); `line` is typed into
-/// it and submitted.
+/// A row of the help table: the help commands (docs/help.org), reached from
+/// each package's own keys. `keys` open the command line (or are the whole row
+/// when `line` is `None`); `line` is typed into it and submitted.
 struct HelpRow {
     name: &'static str,
     vim: Option<&'static [&'static str]>,

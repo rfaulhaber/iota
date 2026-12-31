@@ -1,7 +1,7 @@
 //! What is around a window's text: the gutter beside it, what a line's hints
-//! draw there and beneath the text, and the window's label (docs/display.org
-//! DV-5 to DV-7, DV-10). Decided once, in cells, so every client leaves the
-//! same room, draws the same hint of several and calls a window the same.
+//! draw there and beneath the text, and the window's label
+//! (docs/display.org). Decided once, in cells, so every client leaves the same
+//! room, draws the same hint of several and calls a window the same.
 
 use std::borrow::Cow;
 

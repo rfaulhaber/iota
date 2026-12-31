@@ -1,7 +1,7 @@
-//! Animation state machines (GC-2; `docs/gui.org` §4 "Animation & pacing"):
-//! the scroll interpolator and the caret-blink phase math. Both are pure over
-//! injected clocks (no `Instant::now()` here), so the §6 headless tests can
-//! feed viewport states and ticks and assert offsets, clamp, and settle.
+//! Animation state machines (`docs/gui.org`): the scroll interpolator and the
+//! caret-blink phase math. Both are pure over injected clocks (no
+//! `Instant::now()` here), so headless tests can feed viewport states and
+//! ticks and assert offsets, clamp, and settle.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ const SETTLE_PX: f32 = 0.5;
 const BLINK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Upper bound on one frame's `dt`: a compositor stall slows the animation
-/// instead of making it jump (GU-8's clamped dt).
+/// instead of making it jump.
 pub(crate) const MAX_FRAME_DT: Duration = Duration::from_millis(50);
 
 /// How many rows at most a window of `rows` follows its caret by without sliding.
@@ -39,10 +39,10 @@ fn slide_time(px: f32) -> Duration {
     TAU.mul_f32((px / SETTLE_PX).max(1.0).ln())
 }
 
-/// Smooth scrolling (GU-2): a pixel offset layered over the row-quantized
-/// viewport, decaying to zero. The offset is the position of the *old* content
-/// relative to the new first row. Paint adds it to every line's y, so a scroll
-/// starts with the screen unmoved and slides it to rest.
+/// Smooth scrolling: a pixel offset layered over the row-quantized viewport,
+/// decaying to zero. The offset is the position of the *old* content relative
+/// to the new first row. Paint adds it to every line's y, so a scroll starts
+/// with the screen unmoved and slides it to rest.
 pub(crate) struct ScrollAnim {
     offset_px: f32,
     /// When a slide after the caret comes to rest, or would have if the last

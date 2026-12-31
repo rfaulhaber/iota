@@ -1,17 +1,16 @@
 //! Workspaces: a settings scope and a buffer-membership set.
 //!
-//! A workspace groups buffers and (from Phase 3) scopes settings, modes, and
-//! keybindings to a project root. Exactly one implicit workspace exists until
-//! Phase 11, but the API is plural from Phase 1 (decision #9) so later
-//! multi-project support is an additive change, not a restructure.
+//! A workspace groups buffers, usually those of one project root, and is the
+//! scope of workspace settings. Several can be open at once, and the default
+//! one always exists.
 //!
-//! Settings resolve in Lua over the membership (`docs/workspaces_sessions.org`
-//! WS-1, WS-5); this type carries the root directory, a display name and the
-//! buffer set. Membership is exclusive and the [`Editor`](crate::editor::Editor)
-//! keeps the buffer-to-workspace index beside it: `add_buffer` / `remove_buffer`
-//! are the raw set operations, and `Editor::create_buffer_in` /
-//! `Editor::move_buffer` / `Editor::close_buffer` are the paths that keep the
-//! index and the sets consistent.
+//! Settings resolve in Lua over the membership
+//! (`docs/workspaces_sessions.org`); this type carries the root directory, a
+//! display name and the buffer set. Membership is exclusive and the
+//! [`Editor`](crate::editor::Editor) keeps the buffer-to-workspace index beside
+//! it: `add_buffer` / `remove_buffer` are the raw set operations, and
+//! `Editor::create_buffer_in` / `Editor::move_buffer` / `Editor::close_buffer`
+//! are the paths that keep the index and the sets consistent.
 
 use std::collections::HashSet;
 

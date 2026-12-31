@@ -1,6 +1,6 @@
--- The generic anchored panel (docs/documentation_and_polish.org DP-12..DP-14).
+-- The generic anchored panel (docs/help.org).
 --
--- One panel per view reaches the client (completion.org CP-1). The engine
+-- One panel per view reaches the client (docs/completion.org). The engine
 -- keeps a store of producers for it (hover, signature help, the code-action
 -- pick, which-key), each with a fixed priority. The client sees the highest
 -- live one, and completion, which keeps its own session machinery, outranks
@@ -79,7 +79,7 @@ end
 -- spans have, so a producer paints that row's spans in the group too. A
 -- text-anchored panel closes by itself when the caret leaves the anchor
 -- line or the buffer's version moves past `version` (default: the version
--- at show time) — DP-13; `sticky = true` opts a producer out, so it closes
+-- at show time); `sticky = true` opts a producer out, so it closes
 -- only through `close`. The shipped producers have fixed priorities (pick
 -- 80, signature 60, hover 40, which-key 20; completion, above them all,
 -- never goes through here); any other producer sits at 50 unless
@@ -135,7 +135,7 @@ function iota.panel.active(view)
   return iota.panel.__active(view)
 end
 
--- A click on a panel row (docs/display.org DV-12). The server resolves the
+-- A click on a panel row (docs/display.org). The server resolves the
 -- wire's row and feeds this through the ordinary command seam, as it does
 -- `mouse-click`; `ctx.args` is the producer, its row and the character
 -- column, both 0-based.

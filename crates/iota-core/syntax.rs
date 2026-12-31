@@ -1,5 +1,5 @@
 //! The syntax-edit log: buffer changes in the form an incremental parser
-//! consumes (`docs/treesitter.org` §3).
+//! consumes (`docs/treesitter.org`).
 //!
 //! Like damage tracking, records are accumulated on the buffer's single
 //! mutation path ([`Buffer::apply`](crate::buffer::Buffer::apply) and

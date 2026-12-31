@@ -1,11 +1,11 @@
--- iota standard library (core): input-history rings (docs/search.org §10).
+-- iota standard library (core): input-history rings (docs/search.org).
 --
 -- One shared primitive for line-entry states: a bounded, in-memory ring of
 -- accepted inputs with a walk cursor. `prev`/`next` step older/newer from the
 -- most recent entry; pushing (or resetting) rewinds the walk. The search
 -- state and the command line each use a named ring. The session file saves
 -- them across runs through `entries`/`replace`
--- (docs/workspaces_sessions.org WS-10).
+-- (docs/workspaces_sessions.org).
 
 iota.history = iota.history or {}
 

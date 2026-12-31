@@ -1,8 +1,8 @@
 //! `iota.text`'s Rust half. It splits strings into graphemes, which prompt
 //! lines, vim's insert record and replace-mode type-over step with
-//! (docs/text-units.org TU-5). The unit is the one `buffer:next_boundary`
-//! steps in the buffer, so a prompt's `<bs>` drops what the buffer's would.
-//! It also provides the Unicode case mappings, which Lua's byte-wise
+//! (docs/text-units.org). The unit is the one `buffer:next_boundary` steps in
+//! the buffer, so a prompt's `<bs>` drops what the buffer's would. It also
+//! provides the Unicode case mappings, which Lua's byte-wise
 //! `string.upper`/`lower` lack. The scanner policy layered on top is in
 //! `runtime/core/text.lua`.
 

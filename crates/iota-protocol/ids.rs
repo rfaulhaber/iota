@@ -1,9 +1,9 @@
 //! Connection-scoped identifiers used on the wire.
 //!
-//! These are **not** `iota-core` slotmap keys (Protocol Discipline Rule 1). The
-//! server allocates per-connection epoch handles and maps them to its internal
-//! ids, so a client never holds a core type. They are opaque integers: clients
-//! compare and echo them but never interpret them.
+//! These are **not** `iota-core` slotmap keys. The server allocates
+//! per-connection epoch handles and maps them to its internal ids, so a client
+//! never holds a core type. They are opaque integers: clients compare and echo
+//! them but never interpret them.
 
 use serde::{Deserialize, Serialize};
 

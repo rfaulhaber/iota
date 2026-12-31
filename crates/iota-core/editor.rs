@@ -2,11 +2,10 @@
 //!
 //! `Editor` owns the buffers, views, and workspaces and the `buffer_views`
 //! reverse index (DESIGN §2.1). There is no global mutable state outside it.
-//! Views hold cursors and reference buffers by id, and workspaces scope
-//! buffer membership (and, from Phase 3, settings).
+//! Views hold cursors and reference buffers by id, and workspaces group
+//! buffers (settings resolve over that membership, in Lua).
 //!
-//! `ClientConn`/`clients` are left out until Phase 4, when the protocol
-//! exists and a client is a concrete thing.
+//! Client connections are not held here: the server loop keeps them.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -31,12 +30,12 @@ pub struct Editor {
     /// [`begin_undo_group`](Editor::begin_undo_group), keyed to the holding
     /// view (DESIGN §7).
     undo_holds: HashMap<BufferId, ViewId>,
-    /// Reverse index: the one workspace each buffer belongs to (WS-1).
+    /// Reverse index: the one workspace each buffer belongs to.
     buffer_workspace: HashMap<BufferId, WorkspaceId>,
-    /// The implicit workspace every buffer joins unless placed elsewhere
-    /// (decision #9); the one that cannot be closed.
+    /// The implicit workspace every buffer joins unless placed elsewhere; the
+    /// one that cannot be closed.
     default_workspace: WorkspaceId,
-    /// The state label every freshly opened view starts in (G5-1). Opaque to
+    /// The state label every freshly opened view starts in. Opaque to
     /// core, like [`View`]'s own state field; Lua defines what it means. The
     /// core (`View::new`) baseline of `"insert"` is right for a modeless
     /// package (base/cua) and wrong for a modal one, so
@@ -45,8 +44,8 @@ pub struct Editor {
     default_view_state: String,
 }
 
-/// The decision-16 default for how long a coalesced insert group may sit idle
-/// before the next edit starts a new undo node.
+/// The default for how long a coalesced insert group may sit idle before the
+/// next edit starts a new undo node.
 pub const DEFAULT_COALESCE_IDLE: Duration = Duration::from_secs(2);
 
 /// The engine default for [`Editor::default_view_state`] until a package
@@ -85,7 +84,7 @@ impl Editor {
         id
     }
 
-    /// Insert a buffer into `workspace` (WS-3's placement).
+    /// Insert a buffer into `workspace`.
     pub fn create_buffer_in(&mut self, workspace: WorkspaceId, buffer: Buffer) -> Result<BufferId> {
         if !self.workspaces.contains_key(workspace) {
             return Err(Error::WorkspaceNotFound);
@@ -133,8 +132,8 @@ impl Editor {
             }
         }
         // The index names the one workspace the buffer is in, but the raw
-        // `Workspace::add_buffer` is public (the Phase 1 forward-compat test
-        // uses it), so every set is swept instead of relying on the index.
+        // `Workspace::add_buffer` is public (the two-workspace test uses it),
+        // so every set is swept instead of relying on the index.
         self.buffer_workspace.remove(&id);
         for workspace in self.workspaces.values_mut() {
             workspace.remove_buffer(id);
@@ -159,8 +158,8 @@ impl Editor {
     /// Open a fresh view on a buffer, returning its id.
     ///
     /// This is the default behavior when a client opens a buffer: each gets
-    /// independent cursors and scroll (§3.2). To mirror an existing view,
-    /// attach a window to its `ViewId` instead (Phase 4).
+    /// independent cursors and scroll (DESIGN §3.2). To mirror an existing
+    /// view, attach a window to its `ViewId` instead.
     pub fn open_view(&mut self, buffer_id: BufferId) -> Result<ViewId> {
         let buffer = self
             .buffers
@@ -178,7 +177,7 @@ impl Editor {
         Ok(view_id)
     }
 
-    /// Set the state label every subsequently opened view starts in (G5-1).
+    /// Set the state label every subsequently opened view starts in.
     /// Does not affect views already open. Core stores the label opaquely
     /// and never interprets it. `iota.state.set_default` (keymap.lua)
     /// validates that the name is a defined state before calling through.
@@ -261,7 +260,7 @@ impl Editor {
     /// The group breaks first, committing as its own node, if it has been
     /// idle longer than `idle` (`None` = never; checked lazily, no timers) or
     /// if a different view drove it. Consecutive self-inserts routed through
-    /// here form the decision-16 default of one node per typing burst.
+    /// here form the default of one node per typing burst.
     pub fn transact_coalescing<F>(
         &mut self,
         view_id: ViewId,
@@ -392,7 +391,7 @@ impl Editor {
     }
 
     /// Commit the pending undo group because the view's cursors moved
-    /// (decision 16: motion breaks coalescing). A held group is not committed,
+    /// (motion breaks coalescing). A held group is not committed,
     /// since an explicit group means "one node until release".
     pub fn undo_break_on_motion(&mut self, view_id: ViewId) -> Result<()> {
         let buffer_id = self
@@ -414,7 +413,7 @@ impl Editor {
     /// Run a batch edit against `buffer_id` as its own undo step.
     ///
     /// This is the view-less [`transact`](Editor::transact) for buffer-level
-    /// batch primitives (`replace_all`, docs/search.org §8.1) that must not
+    /// batch primitives (`replace_all`, docs/search.org) that must not
     /// join a pending typing burst. Break-first and commit-after respect a
     /// hold in the same way as [`transact`](Editor::transact). With no view
     /// there is no cursor snapshot to stamp: cursors follow the edit through
@@ -526,7 +525,7 @@ impl Editor {
     ///
     /// Removing the default one is an error, and so is removing one that still
     /// has buffers: closing or moving them is the caller's decision, made
-    /// where their views and journals are also handled (WS-1).
+    /// where their views and journals are also handled.
     pub fn close_workspace(&mut self, id: WorkspaceId) -> Result<()> {
         if id == self.default_workspace {
             return Err(Error::DefaultWorkspace);
@@ -723,8 +722,9 @@ mod tests {
 
     #[test]
     fn undo_restores_the_acting_view_not_the_invoking_one() {
-        // v1 drives an edit; undoing via v2 still restores v1's caret (§7),
-        // while v2's own caret only follows the text through its marks.
+        // v1 drives an edit; undoing via v2 still restores v1's caret
+        // (DESIGN §7), while v2's own caret only follows the text through its
+        // marks.
         let mut ed = Editor::new();
         let b = ed.create_buffer_from_text("hello world");
         let v1 = ed.open_view(b).unwrap();
@@ -770,14 +770,14 @@ mod tests {
         assert_eq!(counts(&ed), [2, 1]);
     }
 
-    // ── Undo grouping (DESIGN §7, decision 16) ───────────────────────
+    // ── Undo grouping (DESIGN §7) ────────────────────────────────────
 
     fn snapshot_of(ed: &mut Editor, v: ViewId) -> crate::cursor::CursorSnapshot {
         let (view, buffer) = ed.view_and_buffer_mut(v).unwrap();
         view.snapshot(buffer)
     }
 
-    /// `transact_buffer` (the view-less §8.1 transact) never joins a pending
+    /// `transact_buffer` (the view-less transact) never joins a pending
     /// coalesced group: one undo reverts the batch alone, and a second
     /// reverts the burst.
     #[test]
@@ -1047,9 +1047,7 @@ mod tests {
         assert_eq!(ed.buffer(b).unwrap().text(), "");
     }
 
-    // Forward-compatibility (decision #9): the workspace API is plural from
-    // Phase 1. Phase 11 (docs/workspaces_sessions.org PS-2) un-ignored this
-    // test with the API it was written against unchanged.
+    // Each workspace has its own membership set.
     #[test]
     fn two_workspaces_isolate_buffer_membership() {
         let mut ed = Editor::new();
@@ -1064,7 +1062,7 @@ mod tests {
         assert!(ed.workspace(ws_b).unwrap().contains_buffer(b));
     }
 
-    // ── Phase 11 PS-2: membership with a reverse index (WS-1) ─────────────
+    // ── Membership with a reverse index ───────────────────────────────────
 
     #[test]
     fn create_buffer_in_places_and_indexes() {

@@ -1,12 +1,12 @@
--- iota baseline: the minimal, neutral default keybindings (CLAUDE.md goal 5).
+-- iota baseline: the minimal, neutral default keybindings.
 --
 -- Enough to edit, navigate, and save, without picking an editing paradigm. It
 -- is modeless: a single `insert` state whose fallback self-inserts, basic
 -- motion keys, and save. A `normal` state and an `<esc>` mode switch belong to
 -- a package (runtime/vim, runtime/emacs, …) loaded on top
--- (keymap-state-mode.org §13).
+-- (docs/keymap-state-mode.org).
 
--- Self-inserts coalesce into one undo node per typing burst (decision 16):
+-- Self-inserts coalesce into one undo node per typing burst:
 -- broken by cursor motion, any non-insert command, or the default 2s idle.
 iota.state.define("insert", {
   cursor = "bar",
@@ -17,12 +17,12 @@ iota.state.define("insert", {
   end,
 })
 
--- Save via the async atomic effect path (async-loop.org §8): the command demotes
--- while the write runs and resumes to report. For a pathless buffer the `path`
--- parameter is read first, with completion, the way bare `edit` reads its
--- source (docs/commands.org §7). A buffer that has a path is never asked. The
+-- Save via the async atomic effect path (docs/async-loop.org): the command
+-- demotes while the write runs and resumes to report. For a pathless buffer the
+-- `path` parameter is read first, with completion, the way bare `edit` reads its
+-- source (docs/commands.org). A buffer that has a path is never asked. The
 -- write refuses a file that changed on disk since the buffer read it, or one
--- that exists where the buffer expected none, as in a save-as (§8.5). It also
+-- that exists where the buffer expected none, as in a save-as. It also
 -- refuses a file this process may not write. The command then asks before
 -- overwriting. A yes applies to the file that was found (`err.seen`), so if
 -- the file is written again while the question is waiting, the command asks
@@ -43,8 +43,8 @@ iota.command.define("save", function(ctx, path)
     iota.status(err.message)
   else
     iota.status(status)
-    -- The E-2 hook: a real write completed. LSP's didSave and any user
-    -- save hooks attach here (docs/lsp.org LS-2).
+    -- A real write completed. LSP's didSave and any user
+    -- save hooks attach here (docs/lsp.org).
     iota.hook.run("buffer-save", {
       view = ctx.view,
       buffer = ctx.buffer,
@@ -59,7 +59,7 @@ end, {
   },
 })
 
--- Session lifecycle (P4-19). `quit` leaves this client (the server shuts its
+-- Session lifecycle. `quit` leaves this client (the server shuts its
 -- session down); `shutdown` stops the whole server. Both enqueue a session
 -- effect the server turns into flow control after the command runs. Both ask
 -- first when unsaved text would be lost; the `!` forms do not.
@@ -70,18 +70,17 @@ iota.command.define("shutdown", function(ctx) iota.shutdown(ctx) end, { desc = "
 iota.command.define("shutdown!", function(ctx) iota.shutdown(ctx, { force = true }) end,
   { desc = "Stop the whole server, discarding unsaved text recovery cannot keep" })
 
--- Open a file in the focused window (item 79's navigation contract): a file
--- already open is switched to, an untouched unnamed scratch buffer is loaded
--- in place, otherwise the file gets a buffer of its own and the buffer shown
--- before stays open (reachable through `list-buffers`, `buffer-alternate`).
--- On a fresh load the caret starts at the top, or where the file was last
--- left when a position was kept; a switch lands where the buffer was last
--- left. A failure (missing file, bad path) reports via the message area and
--- leaves the window alone.
+-- Open a file in the focused window: a file already open is switched to, an
+-- untouched unnamed scratch buffer is loaded in place, otherwise the file gets
+-- a buffer of its own and the buffer shown before stays open (reachable through
+-- `list-buffers`, `buffer-alternate`). On a fresh load the caret starts at the
+-- top, or where the file was last left when a position was kept; a switch lands
+-- where the buffer was last left. A failure (missing file, bad path) reports
+-- via the message area and leaves the window alone.
 iota.command.define("edit", function(ctx, path)
-  -- The load runs through the async read effect (async-loop.org §8). A bare
-  -- `:e` has already read `path` in the command line (docs/commands.org
-  -- §7), with completion, before the body runs.
+  -- The load runs through the async read effect (docs/async-loop.org). A bare
+  -- `:e` has already read `path` in the command line (docs/commands.org),
+  -- with completion, before the body runs.
   local view, status, kind = iota.buffer.open(ctx, path)
   if not view then
     iota.message(status.message)
@@ -99,13 +98,13 @@ iota.command.define("edit", function(ctx, path)
       local rows = iota.session.positions.lookup(path)
       if rows then iota.window.__apply_cursors(view, rows) end
     end
-    -- Modes activate from this hook (E-2): a real file was loaded, so its
+    -- Modes activate from this hook: a real file was loaded, so its
     -- type can now be detected and its language attached.
     iota.hook.run("buffer-open", { view = view, buffer = buffer, path = path })
   end
   iota.status(status)
   -- Last, because it may park on a prompt for as long as the person takes to
-  -- answer: a journal that a crash left for this file is offered back (WS-22).
+  -- answer: a journal that a crash left for this file is offered back.
   if kind == "loaded" and iota.recovery and iota.recovery.offer_file then
     iota.recovery.offer_file(ctx, buffer)
   end
@@ -141,7 +140,7 @@ local function reload(ctx, ask, path)
   iota.status(status)
 end
 -- The path is declared for the signature; the discard question above is a
--- confirmation (docs/commands.org MX-11), not a parameter.
+-- confirmation (docs/commands.org), not a parameter.
 local reload_params = { { "path", type = "path", optional = true } }
 iota.command.define("reload", function(ctx, path) reload(ctx, true, path) end,
   { desc = "Reload the file into this buffer in place, asking before discarding changes", params = reload_params })
@@ -149,7 +148,7 @@ iota.command.define("reload!", function(ctx, path) reload(ctx, false, path) end,
   { desc = "Reload the file into this buffer in place, discarding changes", params = reload_params })
 
 -- Auto-indents when a language is attached; a plain newline otherwise
--- (docs/treesitter.org §8, IN-6). Both behaviors are paradigm-neutral.
+-- (docs/treesitter.org). Both behaviors are paradigm-neutral.
 iota.keymap.base["<cr>"]    = { run = function(ctx) iota.syntax.newline_and_indent(ctx) end,
   desc = "Insert a newline, indenting it when a language is attached" }
 iota.keymap.base["<tab>"]   = { run = function(ctx) ctx.view:insert("\t", { coalesce = true }) end,
@@ -166,7 +165,7 @@ iota.keymap.base["<home>"]  = { run = function(ctx) ctx.view:move("line_start") 
   desc = "Move to the start of the line" }
 iota.keymap.base["<end>"]   = { run = function(ctx) ctx.view:move("line_end") end,
   desc = "Move to the end of the line" }
--- Page motions (G1-3): a full page is the view's row count, applied by
+-- Page motions: a full page is the view's row count, applied by
 -- repeating the same single-line `view:move` primitive the arrow keys use (like
 -- a counted `<down>`), so no new engine API is needed. Base has no
 -- operator/motion framework to compose with, so it would gain nothing from the
@@ -182,16 +181,16 @@ end
 iota.keymap.base["<pagedown>"] = { run = function(ctx) page(ctx, true) end, desc = "Move down a page" }
 iota.keymap.base["<pageup>"] = { run = function(ctx) page(ctx, false) end, desc = "Move up a page" }
 iota.keymap.base["C-s"]     = { run = "save" }
--- Help is reachable with no package loaded (docs/documentation_and_polish.org
--- DP-9): the key every platform's menus use for it.
+-- Help is reachable with no package loaded (docs/help.org): the key every
+-- platform's menus use for it.
 iota.keymap.base["<f1>"]    = { run = "help" }
--- Completion (docs/completion.org §8): trigger-or-cycle on one key. With a
+-- Completion (docs/completion.org): trigger-or-cycle on one key. With a
 -- session open the completion-category layer handles these first; here they
--- open the menu. Base stays manual, with no auto-popup (CP-5).
+-- open the menu. Base stays manual, with no auto-popup.
 iota.keymap.base["C-n"]     = { run = "completion-next" }
 iota.keymap.base["C-p"]     = { run = "completion-prev" }
--- Global cancel (async-loop.org §9): drop pending background commands. Which
--- key means "cancel" is package policy (CG1-8); the neutral base picks C-g.
+-- Global cancel (docs/async-loop.org): drop pending background commands. Which
+-- key means "cancel" is package policy; the neutral base picks C-g.
 iota.keymap.base["C-g"]     = { run = "cancel" }
 -- CUA-style undo/redo: paradigm-neutral defaults a package may rebind.
 iota.keymap.base["C-z"]     = { run = function(ctx) ctx.view:undo() end, desc = "Undo" }

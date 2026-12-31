@@ -1,4 +1,4 @@
-//! Background whole-buffer search scans (`docs/search.org` §7, Slice SR-5).
+//! Background whole-buffer search scans (`docs/search.org`).
 //!
 //! A search-session keystroke on a buffer past [`SEARCH_SYNC_MAX`] paints a
 //! sync window around the anchor and calls `view:search_scan`, which
@@ -8,10 +8,9 @@
 //! `iota.search.__install`. It is structured like
 //! [`syntax_jobs`](crate::syntax_jobs), with two differences. There is no
 //! catch-up replay: a stale result is discarded and the scan respawned from a
-//! fresh snapshot (S-3: re-searching is µs; the design rejects per-range
-//! remap). And a superseded job observes its cancellation token between
-//! matches instead of running to completion (S-12: typing is what cancels a
-//! scan).
+//! fresh snapshot (re-searching is µs, so there is no per-range remap). And
+//! a superseded job observes its cancellation token between matches instead
+//! of running to completion (typing is what cancels a scan).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,12 +30,11 @@ use crate::view::ViewHandle;
 
 /// Buffers at or under this byte size search synchronously on every
 /// search-state keystroke; larger ones scan a [`SEARCH_SYNC_MAX`]-sized
-/// window around the anchor and background the whole-buffer scan. Measured
-/// 2026-07-13 (`measure_search`, release, p50): copy + worst-pattern scan at
-/// 512 KiB is ≈ 40 µs sparse, and the term that dominates dense corpora
-/// (per-match enumeration) is bounded by `MATCH_CAP` at ≈ 0.4 ms here,
-/// inside the ~1 ms keystroke frame beside existing render work
-/// (`docs/search.org` §7).
+/// window around the anchor and background the whole-buffer scan. In a
+/// release build (`measure_search`, p50), copy + worst-pattern scan at 512 KiB
+/// is ≈ 40 µs sparse, and the term that dominates dense corpora (per-match
+/// enumeration) is bounded by `MATCH_CAP` at ≈ 0.4 ms here, inside the ~1 ms
+/// keystroke frame beside existing render work (`docs/search.org`).
 pub const SEARCH_SYNC_MAX: usize = 512 * 1024;
 
 /// The doorbell rung after a scan completes. The server enqueues a wake event
@@ -60,8 +58,8 @@ struct ScanDone {
 
 /// One in-flight scan per view: the generation that must match at install,
 /// the job to cancel on supersession, and what a respawn needs to rebuild
-/// the query. `client` is the connection that started the session (G3-2's
-/// `ctx.client`), returned at install so the server routes the async count
+/// the query. `client` is the connection that started the session
+/// (`ctx.client`), returned at install so the server routes the async count
 /// echo to the client that typed.
 struct Pending {
     generation: u64,
@@ -108,9 +106,9 @@ pub fn install_with_threshold(
     scheduler: Arc<Scheduler>,
     threshold: usize,
 ) -> mlua::Result<()> {
-    // The replace-gather staging (docs/search.org §8.1) is installed here
-    // too: `__sync_max` present ⟺ staging present, so the Lua tier can never
-    // route a replace to the background path without it.
+    // The replace-gather staging (docs/search.org) is installed here too:
+    // `__sync_max` present ⟺ staging present, so the Lua tier can never route a
+    // replace to the background path without it.
     crate::replace_jobs::install(lua);
     let (tx, rx) = unbounded();
     let waker: Waker = Arc::new(|| {});
@@ -260,7 +258,7 @@ fn spawn_scan(
 /// Drain until one scan actually lands, install it into the Lua session, and
 /// report it for the server's force-render, or `None` when the channel has
 /// nothing left that survives the gates. One result at a time so the server
-/// attributes each install's UI effects to its own owner (AL1-4), as with
+/// attributes each install's UI effects to its own owner, as with
 /// `pump_one`.
 pub fn install_next(lua: &Lua) -> Option<SearchInstall> {
     loop {
@@ -313,8 +311,8 @@ fn install_one(lua: &Lua, done: ScanDone) -> Option<SearchInstall> {
             cancel(lua, done.view);
             None
         }
-        // Edits landed mid-scan. No catch-up replay for match sets (S-3):
-        // discard and rescan from a fresh snapshot under a new generation.
+        // Edits landed mid-scan. No catch-up replay for match sets: discard and
+        // rescan from a fresh snapshot under a new generation.
         Fate::Respawn => {
             respawn(lua, done.view, done.buffer);
             None

@@ -1,4 +1,4 @@
--- iota standard library (core): LSP policy (docs/lsp.org L-7, LS-2/LS-3).
+-- iota standard library (core): LSP policy (docs/lsp.org).
 --
 -- The engine layer (`iota.lsp.__*`, installed by the server) handles the
 -- wire: spawning servers, document sync, lifecycle, diagnostic storage. This
@@ -16,9 +16,10 @@ iota.hook.declare("diagnostics-updated", {
   payload = { "buffer" },
 })
 
--- Severity → theme group, read by the engine once per publish (docs/lsp.org
--- §6). Override entries to restyle; removing one leaves that severity
--- unpainted (still counted and navigable).
+-- Severity → theme group, read by the engine once per publish (docs/lsp.org).
+-- Override entries to restyle; a removed entry falls back to
+-- `diagnostic.<severity>`, and a group the theme does not define leaves that
+-- severity unpainted (still counted and navigable).
 iota.lsp.diagnostic_groups = {
   error   = "diagnostic.error",
   warning = "diagnostic.warning",
@@ -60,7 +61,7 @@ function iota.lsp.instances()
   return iota.lsp.__instances()
 end
 
--- Activation (L-7): after mode activation has run (attaching the
+-- Activation: after mode activation has run (attaching the
 -- language via the mode's enter hook), resolve this buffer's server.
 -- Ensure also handles the *detach* half: a buffer whose language or
 -- path no longer matches its attachment closes it (didClose), so `:e`
@@ -72,8 +73,8 @@ iota.hook.add("buffer-open", function(payload)
   end
 end, { id = "lsp-ensure", after = { "mode-activation" } })
 
--- The buffer-save event (E-2's seam, fired by the save command): flush
--- pending changes, then didSave (L-4's flush points). A save that moved the
+-- The buffer-save event (fired by the save command): flush pending changes,
+-- then didSave (one of document sync's flush points). A save that moved the
 -- buffer to another path re-ensures first, and that can fail to start a
 -- server.
 iota.hook.add("buffer-save", function(payload)
@@ -84,7 +85,7 @@ iota.hook.add("buffer-save", function(payload)
 end, { id = "lsp-did-save" })
 
 -- The primary cursor. Diagnostics navigation acts on it alone, following the
--- multiple-cursor policy as it stands (L-8, MC §9).
+-- multiple-cursor policy (docs/multiple-cursor-semantics.org).
 local function primary_cursor(view)
   local cursors = view:cursors()
   local primary = cursors[1]
@@ -101,10 +102,9 @@ local function headline(severity, message)
 end
 
 -- Move the primary cursor to the next/previous diagnostic start, wrapping,
--- and echo its message. In the alpha, this echo is how you read the
--- diagnostic under the cursor (§6). It is pull-based on purpose: no
--- cursor-moved hook exists, and unsolicited updates in a one-line message area
--- are noise.
+-- and echo its message. This echo is how you read the diagnostic under the
+-- cursor (docs/lsp.org). It is pull-based on purpose: no cursor-moved hook
+-- exists, and unsolicited updates in a one-line message area are noise.
 local function jump_diagnostic(ctx, dir)
   local diags = ctx.buffer:diagnostics()
   if #diags == 0 then
@@ -131,11 +131,11 @@ end
 iota.command.define("lsp-next-diagnostic", function(ctx) jump_diagnostic(ctx, 1) end, { desc = "Jump to the next diagnostic" })
 iota.command.define("lsp-prev-diagnostic", function(ctx) jump_diagnostic(ctx, -1) end, { desc = "Jump to the previous diagnostic" })
 
--- The diagnostics list (§6): every buffer's diagnostics as
+-- The diagnostics list: every buffer's diagnostics as
 -- `path:line:col: severity: message` rows in the shared results window. It is
--- the SR-6 mode with different contents, so `<cr>` jumps and `q` closes with
--- no new code. Paths display workspace-relative when they can; the jump
--- re-resolves them against the root.
+-- the project search results mode with different contents, so `<cr>` jumps and
+-- `q` closes with no new code. Paths display workspace-relative when they can;
+-- the jump re-resolves them against the root.
 iota.command.define("lsp-diagnostics", function(ctx)
   local rows = iota.lsp.__diagnostics and iota.lsp.__diagnostics() or {}
   if #rows == 0 then
@@ -156,12 +156,12 @@ iota.command.define("lsp-diagnostics", function(ctx)
   iota.status(#rows .. (#rows == 1 and " diagnostic" or " diagnostics"))
 end, { desc = "List all diagnostics in the shared results window" })
 
--- ── Requests (docs/lsp.org §7/§9, LS-4) ─────────────────────────────
+-- ── Requests (docs/lsp.org) ─────────────────────────────────────────
 
 -- One request round trip: stage params and send (`__request` runs the
--- L-4 flush barrier first), park on the lsp effect, consume the staged
+-- document sync flush first), park on the lsp effect, consume the staged
 -- response on the resumed segment. Which cursor the request is made for is
--- policy (L-8, MC §9: the primary), so it is decided here, not in the engine.
+-- policy (the primary), so it is decided here, not in the engine.
 local function request_at(view, kind, extra)
   if iota.lsp.__request == nil then
     return nil, { code = "unavailable", message = "lsp unavailable" }
@@ -172,26 +172,26 @@ local function request_at(view, kind, extra)
   return iota.lsp.__take(token)
 end
 
--- Read-only feature shims (§9). All of them park, and all return the feature
+-- Read-only feature shims. All of them park, and all return the feature
 -- table, nil (the server had nothing there), or nil, err (environmental).
 function iota.lsp.hover(view) return request_at(view, "hover") end
 function iota.lsp.definition(view) return request_at(view, "definition") end
 function iota.lsp.references(view) return request_at(view, "references") end
 function iota.lsp.signature(view) return request_at(view, "signature") end
 
--- Workspace symbols (§7/§9). The view picks the server. workspace/symbol is
+-- Workspace symbols. The view picks the server. workspace/symbol is
 -- instance-scoped, and as with every other request it goes to the server
 -- attached to the buffer you're in. An empty query is legal ("everything",
 -- server-ranked).
 function iota.lsp.symbols(view, query) return request_at(view, "symbols", query) end
 
--- Mutating shims (§8/§9). These return an *edit summary*. The workspace edit
--- itself stays in the engine (the L-9 staging), and `iota.lsp.apply_edit`
--- runs the gather/apply/save stages against it.
+-- Mutating shims. These return an *edit summary*. The workspace edit itself
+-- stays staged in the engine, and `iota.lsp.apply_edit` runs the
+-- gather/apply/save stages against it.
 function iota.lsp.rename(view, name) return request_at(view, "rename", name) end
 function iota.lsp.code_actions(view) return request_at(view, "code_action") end
 
--- Formatting is buffer-scoped (§9): no cursor involved, and the tab width
+-- Formatting is buffer-scoped: no cursor involved, and the tab width
 -- is policy. It is the resolved indent unit, the same one `tab` uses.
 function iota.lsp.format(buffer)
   if iota.lsp.__request == nil then
@@ -209,9 +209,9 @@ end
 local SURFACE_CAP = 4
 
 -- Put the first few kept buffers on screen; the rest stay reachable
--- through the buffer switcher (`list-buffers`, item 79). Needs a client's
--- window tree, so callers without a real ctx (the completion tail) get the
--- kept buffers and the report but no window.
+-- through the buffer switcher (`list-buffers`). Needs a client's window
+-- tree, so callers without a real ctx (the completion tail) get the kept
+-- buffers and the report but no window.
 -- Error-isolated: the edits are already in the buffers by this point, and a
 -- window that cannot open must not turn a reported failure into a raised one.
 local function surface_kept(ctx, kept)
@@ -222,8 +222,8 @@ local function surface_kept(ctx, kept)
   end
 end
 
--- The L-9 three-stage apply, from the Lua side. `summary` is what a
--- mutating request staged: `{ edit = token, files = { { path, open,
+-- The three-stage apply of a workspace edit, from the Lua side. `summary` is
+-- what a mutating request staged: `{ edit = token, files = { { path, open,
 -- edits } … } }`; `ctx` is the acting command's context, used only to put
 -- kept buffers on screen. Gather: each unopened target loads into a
 -- detached buffer through the same io effect `:e` uses (every load parks;
@@ -312,14 +312,15 @@ end
 -- Go to one location. In the same file this is a plain caret move
 -- (follow-caret clamps the viewport); another file is first opened through the
 -- io-effect edit path. Position resolution clamps rather than raising, because
--- jumps are version-tolerant (§7), the SR-6 jump's drift rule.
+-- jumps are version-tolerant, the same drift rule as a jump from the results
+-- window.
 local function jump_to_location(ctx, loc, utf16)
   local view, buffer = ctx.view, ctx.buffer
   local cross = buffer:file_path() ~= loc.path
   local loaded = false
   if cross then
-    -- Another file: the navigation contract (item 79) switches the window
-    -- to that buffer, opening it if needed; the buffer left behind stays.
+    -- Another file: as `edit` does, the window switches to that buffer,
+    -- opening it if needed; the buffer left behind stays.
     local dest, status, kind = iota.buffer.open(ctx, loc.path)
     if not dest then
       iota.message("lsp: " .. status.message)
@@ -347,9 +348,9 @@ local function display_path(ctx, path)
 end
 
 -- Location rows into the shared results window — `path:line:col: text`,
--- the SR-6 grammar, so the existing jump parser and `search-results`
--- mode work unchanged. `what` counts them in the status, `name` is what the
--- window is called.
+-- the grammar project search results use, so the same jump parser and
+-- `search-results` mode work unchanged. `what` counts them in the status,
+-- `name` is what the window is called.
 local function fill_locations(ctx, locations, what, name)
   local lines = {}
   for _, loc in ipairs(locations) do
@@ -360,11 +361,11 @@ local function fill_locations(ctx, locations, what, name)
   iota.status(#locations .. " " .. what)
 end
 
--- ── Panels (docs/documentation_and_polish.org DP-13, DP-14) ──────────
+-- ── Panels (docs/help.org) ───────────────────────────────────────────
 
 -- Where a request was made from (the primary caret's offset and the buffer's
 -- version), captured before the request parks. The panel anchors there, and
--- the DP-13 sweep removes it unpainted if the buffer changed or the caret left
+-- the panel sweep removes it unpainted if the buffer changed or the caret left
 -- the line while the request was pending.
 local function panel_origin(ctx)
   return primary_cursor(ctx.view).head, ctx.buffer:version()
@@ -403,7 +404,7 @@ iota.command.define("lsp-hover", function(ctx)
 end, { desc = "Show hover info for the symbol under the cursor" })
 
 -- The rest of the last hover, in the shared results window (one results
--- surface per client, whichever command filled it last, SR-6).
+-- surface per client, whichever command filled it last).
 iota.command.define("lsp-hover-doc", function(ctx)
   if not last_hover then
     iota.message("no hover to show")
@@ -419,7 +420,7 @@ iota.command.define("lsp-definition", function(ctx)
   if #result.locations == 1 then
     jump_to_location(ctx, result.locations[1], result.utf16)
   else
-    -- Multiple targets fall through to the list (§7).
+    -- Multiple targets fall through to the list.
     fill_locations(ctx, result.locations, "definitions", "Definitions")
   end
 end, { desc = "Jump to the definition under the cursor" })
@@ -434,7 +435,7 @@ end, { desc = "List references to the symbol under the cursor" })
 
 -- Workspace symbols: the query is read in the command line, and the rows go
 -- into the shared results window in the server's relevance order. The row text
--- is the symbol (`name [kind] — container`), not the source line. The SR-6
+-- is the symbol (`name [kind] — container`), not the source line. The results
 -- jump grammar reads only the `path:line:col:` prefix, so the rest of the row
 -- can hold anything.
 iota.command.define("lsp-symbols", function(ctx, query)
@@ -477,7 +478,7 @@ iota.command.define("lsp-signature", function(ctx)
   })
 end, { desc = "Show signature help at the cursor" })
 
--- ── Mutating commands (docs/lsp.org §8, LS-5) ───────────────────────
+-- ── Mutating commands (docs/lsp.org) ────────────────────────────────
 
 local function plural(n, word)
   return n .. " " .. word .. (n == 1 and "" or "s")
@@ -494,7 +495,8 @@ end, { desc = "Format the buffer via the language server" })
 
 -- Name every file the apply could not write, with the code that stopped it.
 -- Each one is still open and edited. Only the first SURFACE_CAP also got a
--- window (surface_kept), and the rest are reachable solely through this echo.
+-- window (surface_kept); this echo names the rest, and `list-buffers` reaches
+-- them.
 local function unsaved_echo(failed)
   local parts = {}
   for _, entry in ipairs(failed) do
@@ -503,7 +505,7 @@ local function unsaved_echo(failed)
   return "not saved, kept open: " .. table.concat(parts, ", ")
 end
 
--- The §8 echo reports how far the rename reached, as in "renamed in 3 buffers
+-- The echo reports how far the rename reached, as in "renamed in 3 buffers
 -- (1 loaded, saved)". The user learns that unopened files were changed on
 -- disk, and which of them are still only in a buffer.
 local function rename_echo(result)
@@ -519,7 +521,7 @@ local function rename_echo(result)
   return msg
 end
 
--- ── Workspace-edit preview (docs/workspaces_sessions.org WS-23) ──────
+-- ── Workspace-edit preview (docs/workspaces_sessions.org) ────────────
 
 iota.settings.define{
   name = "lsp.confirm_edits",
@@ -628,7 +630,7 @@ local function held(path)
   return false
 end
 
--- The confirmation step between a staged edit and its apply (WS-23). It lists
+-- The confirmation step between a staged edit and its apply. It lists
 -- the touched files as rows in the client's results window
 -- (`<path>  <n> edits  open|load`), then asks one y/n question. Returns true
 -- and the preview to settle after the apply (nil when no rows were shown), or
@@ -718,15 +720,15 @@ end, {
   },
 })
 
--- ── The code-action pick (DP-14) ─────────────────────────────────────
+-- ── The code-action pick ─────────────────────────────────────────────
 --
 -- `lsp-code-action` lists the server's actions on the panel and enters the
 -- `pick` state. `lsp-code-action-apply` runs the chosen one: it stages an edit
--- (applied via L-9), executes a command, or parks on a resolve round trip, and
--- every step is just another yield. This is a state rather than a mode because
--- every package's state map outranks modes and binds exactly these keys
--- (`<cr>`, `C-n`, digits as vim counts). A state is the one layer they all
--- give way to, which is the command line's own pattern.
+-- (applied with `apply_edit`), executes a command, or parks on a resolve round
+-- trip, and every step is just another yield. This is a state rather than a
+-- mode because every package's state map outranks modes and binds exactly
+-- these keys (`<cr>`, `C-n`, digits as vim counts). A state is the one layer
+-- they all give way to, which is the command line's own pattern.
 
 -- Per-view pick: the engine's stash token, the titles, the selected row,
 -- the caret the list anchors at and the state to return to. Keyed by view
@@ -747,7 +749,7 @@ local function show_pick(view, pick)
   for i, title in ipairs(pick.titles) do
     rows[i] = { { title, i == pick.selected + 1 and "panel.selected" or "panel.text" } }
   end
-  -- Sticky: the pick closes on accept or cancel, never by the DP-13 sweep.
+  -- Sticky: the pick closes on accept or cancel, never by the panel sweep.
   iota.panel.show(view, {
     producer = "pick", sticky = true, anchor = { offset = pick.head },
     rows = rows, selected = pick.selected,
@@ -896,10 +898,10 @@ iota.state.define("pick", {
   },
 })
 
--- ── The completion source (docs/completion.org CP-9, CS-3) ──────────
+-- ── The completion source (docs/completion.org) ──────────────────────
 
--- `textDocument/completion` as a source on the §12 seam (AC-8), a thin layer
--- over the L-3 request machinery. It parks on the same yield as every feature
+-- `textDocument/completion` as a completion source, a thin layer over the
+-- request machinery above. It parks on the same yield as every feature
 -- shim. `filterText`/`sortText` and the `textEdit` range are kept on the
 -- candidate rows that the engine take normalized. The resolve-at-accept tail
 -- is in `iota.completion.accept`.
@@ -909,8 +911,9 @@ local function lsp_complete(ctx)
   local head = primary_cursor(ctx.view).head
   local token, err = iota.lsp.__request(ctx.buffer, "completion", head, head - #ctx.prefix)
   if not token then return nil, err end
-  -- Attribute the in-flight token so a re-query can supersede it (§9's
-  -- isIncomplete storm: best-effort `$/cancelRequest` on the predecessor).
+  -- Attribute the in-flight token so a re-query can supersede it: an
+  -- isIncomplete list is re-asked as the prefix changes, and the predecessor
+  -- gets a best-effort `$/cancelRequest`.
   if ctx.track then ctx.track(token) end
   coroutine.yield({ __effect = "lsp", token = token })
   -- `__take` turns the response from JSON into candidate rows: one Lua table,
@@ -936,7 +939,7 @@ end
 -- Registered statically (completion.lua loads first): the per-call
 -- capability probe gates it, so a buffer without a completion-capable
 -- server skips the source silently. Trigger characters resolve per
--- attachment: rust-analyzer's `.`/`::` set off the CP-5 auto consult only
+-- attachment: rust-analyzer's `.`/`::` set off the automatic trigger only
 -- where rust-analyzer is attached.
 if iota.completion and iota.completion.register then
   iota.completion.register{
@@ -951,7 +954,7 @@ if iota.completion and iota.completion.register then
   }
 end
 
--- Observability (docs/lsp.org §4): start any debugging session at
+-- Observability (docs/lsp.org): start any debugging session at
 -- `:lsp-status`.
 iota.command.define("lsp-status", function()
   local list = iota.lsp.instances()
@@ -968,10 +971,10 @@ iota.command.define("lsp-status", function()
   iota.message("lsp: " .. table.concat(parts, "; "))
 end, { desc = "List running language servers" })
 
--- Manual recovery (L-10: no auto-restart): stop the current buffer's
--- server and re-ensure every buffer that was attached to it. When the server
--- cannot start, those buffers wait for it, and running this again from any of
--- them tries again.
+-- Manual recovery (a crashed server is not restarted): stop the current
+-- buffer's server and re-ensure every buffer that was attached to it. When the
+-- server cannot start, those buffers wait for it, and running this again from
+-- any of them tries again.
 iota.command.define("lsp-restart", function(ctx)
   if iota.lsp.__restart == nil then
     iota.message("lsp: unavailable")

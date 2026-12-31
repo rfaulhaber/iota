@@ -1,5 +1,5 @@
 //! `iota.paths`, where the editor keeps its own files
-//! (`docs/workspaces_sessions.org` WS-14).
+//! (`docs/workspaces_sessions.org`).
 //!
 //! `config` and `state` are directories the binary resolves from the
 //! environment and hands over after construction; a runtime that never gets

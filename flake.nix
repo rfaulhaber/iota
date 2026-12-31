@@ -35,10 +35,10 @@
         system,
         ...
       }: let
-        # GUI clients (docs/gui.org, GC slices): winit/wgpu binaries dlopen
-        # these at runtime, and a Nix-built binary finds them only through
-        # its own library path. libGL covers the EGL/GL fallback wgpu probes
-        # when Vulkan is unavailable. Linux only; macOS links its frameworks.
+        # GUI clients (docs/gui.org): winit/wgpu binaries dlopen these at
+        # runtime, and a Nix-built binary finds them only through its own
+        # library path. libGL covers the EGL/GL fallback wgpu probes when Vulkan
+        # is unavailable. Linux only; macOS links its frameworks.
         guiRuntimeLibs = pkgs.lib.optionals pkgs.stdenv.isLinux (with pkgs; [
           wayland
           libxkbcommon
@@ -99,8 +99,8 @@
             cargo-release
             codegraph
           ];
-          # parley/fontique links system fontconfig at build time (GC-0 spike
-          # B finding); harmless for the rest of the workspace.
+          # parley/fontique (spikes/gc0-b) links system fontconfig at build
+          # time; harmless for the rest of the workspace.
           nativeBuildInputs = [pkgs.pkg-config];
           buildInputs = [pkgs.fontconfig];
           env.LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath guiRuntimeLibs;

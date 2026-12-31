@@ -95,9 +95,9 @@ pub enum MouseKind {
 /// the text names the line it would show, and the server clamps. `col` is a
 /// char-scalar column, the same units as render-coordinate
 /// [`crate::render::CursorMarker::column`] — not a display cell; wide
-/// graphemes are client math (G4-2). `view` names which layout window the
-/// event landed in, so the server knows which core view to act on without
-/// guessing from focus (G4-4).
+/// graphemes are client math. `view` names which layout window the event
+/// landed in, so the server knows which core view to act on without guessing
+/// from focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MouseEvent {
     pub kind: MouseKind,

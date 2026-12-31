@@ -1,6 +1,5 @@
-//! The modal prompt (G4-7): a blocking line editor drawn on the terminal's
-//! last row, closing the F-5/G-2 `C-o` gap (a real UI for
-//! `ServerRequest::Prompt`).
+//! The modal prompt: a blocking line editor drawn on the terminal's last row,
+//! the UI for `ServerRequest::Prompt`.
 
 use std::io::{self, Write};
 
@@ -23,7 +22,7 @@ enum PromptOutcome {
 /// The pure line-editing state machine behind the modal prompt: separated
 /// from [`modal_prompt`]'s blocking I/O loop so editing behavior is
 /// unit-testable without a terminal. Constructed with the request's
-/// `default` prefilled (F-5: the server may supply one).
+/// `default` prefilled (the server may supply one).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PromptLine {
     text: String,
@@ -75,7 +74,7 @@ impl PromptLine {
     }
 
     /// Insert pasted text with newlines stripped, since a prompt line is one
-    /// line however many the terminal's bracketed paste (G4-1) delivered.
+    /// line however many the terminal's bracketed paste delivered.
     fn paste(&mut self, text: &str) {
         self.text
             .extend(text.chars().filter(|&c| c != '\n' && c != '\r'));
@@ -150,8 +149,8 @@ fn prompt_row(message: &str, input: &str, width: u16, tab_width: u16) -> String 
 /// Keep the tail of `text` that fits in `width` cells: once `message` +
 /// input overflow the terminal's width, the end of what's being typed
 /// matters more than the start of the prompt text. This counts chars rather
-/// than display width (G4-2's `unicode-width` conversion), because prompt text
-/// is short and ASCII-heavy in v1 (paths, commands).
+/// than display width (`crate::width`), because prompt text is short and
+/// ASCII-heavy (paths, commands).
 fn tail(text: &str, width: u16) -> String {
     let width = usize::from(width);
     let overflow = text.chars().count().saturating_sub(width);

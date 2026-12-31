@@ -1,8 +1,7 @@
-//! The surround package (docs/documentation_and_polish.org DP-22, RS-8):
-//! its commands and functions under the shipped keybinding packages, its
-//! text objects and pair registry, the extending guide's recipes loaded
-//! from `docs/manual/extending.org` and driven by keys, and the scan that
-//! checks the package against the documented API.
+//! The surround package (docs/releasing.org): its commands and functions under
+//! the shipped keybinding packages, its text objects and pair registry, the
+//! extending guide's recipes loaded from `docs/manual/extending.org` and driven
+//! by keys, and the scan that checks the package against the documented API.
 
 use iota_core::view::ViewId;
 
@@ -614,9 +613,9 @@ const STRING_METHODS: &[&str] = &[
     "reverse",
 ];
 
-/// DP-22: the package is written against the public API. Every `iota.*`
-/// name it calls (it may not call a `__` name) and every method it calls on a
-/// handle is an entry of `docs/manual/lua_api.org`.
+/// The package is written against the public API. Every `iota.*` name it calls
+/// (it may not call a `__` name) and every method it calls on a handle is an
+/// entry of `docs/manual/lua_api.org`.
 #[test]
 fn the_package_calls_only_documented_api() {
     let source =

@@ -1,7 +1,7 @@
-//! GC-0 spike A: winit + wgpu + glyphon (cosmic-text) painting a live iota
-//! daemon's `ViewState`. Throwaway measurement code, not `iota-gui`.
+//! Rendering-stack spike A: winit + wgpu + glyphon (cosmic-text) painting a
+//! live iota daemon's `ViewState`. Throwaway measurement code, not `iota-gui`.
 //!
-//! Run against a daemon (`iota --daemon`), e.g.:
+//! Run against a daemon (`iota --mode daemon`), e.g.:
 //!   gc0-a --font-dir <ttf dir> --file <path> [--bench typing:200|scroll:300]
 //!
 //! Prints one CSV line per measured step to stdout:
@@ -90,7 +90,7 @@ struct Stats {
     roundtrip_us: Vec<u128>,
     /// Scene prep: shaping + span colors + glyph atlas prepare + quad upload.
     /// Presentation is excluded: under Fifo the compositor throttles it, and
-    /// that pacing belongs to GC-2, not the stack comparison.
+    /// that pacing is no part of the stack comparison.
     paint_us: Vec<u128>,
     presented: u32,
 }
@@ -465,8 +465,8 @@ impl App {
             });
         }
 
-        // IME preedit overlay (GU-3): composition text drawn client-side at
-        // the caret, marked by an underline bar; the server never sees it.
+        // IME preedit overlay: composition text drawn client-side at the
+        // caret, marked by an underline bar; the server never sees it.
         let mut preedit_area: Option<(f32, f32)> = None;
         if let Some(preedit) = &self.preedit {
             if let Some(cursor) = view.cursors.iter().find(|c| c.primary) {
@@ -803,7 +803,7 @@ impl ApplicationHandler for App {
         let Some((kind, n)) = self.args.bench.clone() else {
             // Interactive mode: poll-drain server pushes (async highlights,
             // background-parse deltas). A real client wakes the loop from the
-            // transport instead (GU-5); the spike accepts a 100ms poll.
+            // transport instead; the spike accepts a 100ms poll.
             let _ = self.client.drain();
             if !self.client.is_running() {
                 event_loop.exit();

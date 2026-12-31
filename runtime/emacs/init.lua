@@ -1,22 +1,22 @@
 -- iota emacs package: a modeless model over the neutral core
--- (docs/keybinding_packages.org §5).
+-- (docs/keybinding_packages.org).
 --
--- Opt-in like vim and cua (keymap-state-mode.org §13): loaded on top of
+-- Opt-in like vim and cua (docs/keymap-state-mode.org): loaded on top of
 -- runtime/core + runtime/base with `require("emacs")`. It redefines the
--- `insert` state and stays in it. Prefixes (`C-x`, `C-c`, `M-g`, `C-h`) are
+-- `insert` state and stays in it. Prefixes (`C-x`, `C-h`, and the ESC map) are
 -- trie nodes that wait forever, the ESC map mirrors every `M-` binding, the
--- universal argument is package state (K-9), the region is a selection the
--- server paints (K-10), the kill ring is policy over the register store
--- (K-12), and the package does its own `last-command` bookkeeping (K-11). It
--- changes no Rust code and adds nothing to iota.keymap.base.
+-- universal argument is package state, the region is a selection the server
+-- paints, the kill ring is policy over the register store, and the package
+-- does its own `last-command` bookkeeping. It is all Lua and adds nothing to
+-- iota.keymap.base.
 --
--- v1 gaps: `C-l` recenter waits for a scroll primitive; no rectangles or
--- registers (`C-x r`); `M-t` transpose-words and `C-x C-o` are unbound.
+-- Limits: no `C-l` recenter; no rectangles or registers (`C-x r`); `M-t`
+-- transpose-words and `C-x C-o` are unbound.
 
 -- ── Per-view bookkeeping ─────────────────────────────────────────────────────
 
 local this, last = {}, {}   -- view id → the command running / the one before
-local args = {}             -- view id → pending universal argument (K-9)
+local args = {}             -- view id → pending universal argument
 local active = {}           -- view id → the mark is active (a live region)
 local yanked = {}           -- view id → { from = mark, to = mark } of the last yank
 
@@ -28,7 +28,7 @@ iota.hook.add("view-closed", function(ev)
   if y then y.from:free(); y.to:free(); yanked[id] = nil end
 end, { id = "emacs.view-closed" })
 
--- ── The universal argument (K-9) ──────────────────────────────────────────────
+-- ── The universal argument ────────────────────────────────────────────────────
 -- `C-u` alone is 4 and multiplies by 4 on repetition; digits typed after it
 -- (or `M-<digit>` / `C-<digit>` on their own) accumulate a literal count.
 -- `arg(ctx)` hands the value to the command that consumes it and clears it;
@@ -93,7 +93,7 @@ local function repeated_text(ctx, text)
   return string.rep(text, n)
 end
 
--- ── Keyboard macros (K-14, docs/keybinding_packages.org §7) ──────────────────
+-- ── Keyboard macros (docs/keybinding_packages.org) ───────────────────────────
 -- `F3` / `C-x (` start defining, `F4` / `C-x )` end, `F4` / `C-x e` replay the
 -- last macro defined, with the universal argument as the repeat count. emacs
 -- keeps one last macro, not one per view; the recording itself is per view.
@@ -135,13 +135,13 @@ local function kmacro_end_or_call(ctx)
   if defining[ctx.view:id()] then kmacro_end(ctx) else kmacro_call(ctx) end
 end
 
--- ── The command wrapper (K-11) ────────────────────────────────────────────────
--- Every binding goes through `cmd`, which records this/last for the kill ring
--- and yank-pop, clears a consumed argument, and deactivates the mark when the
--- command edited the buffer (transient-mark-mode's rule: a modification ends
--- the region; motions keep it). The emacs name is registered as a command
--- when it is free (docs/documentation_and_polish.org DP-6), so `M-x
--- forward-char` runs it and help can find the key that does.
+-- ── The command wrapper ───────────────────────────────────────────────────────
+-- The package's own commands go through `cmd`, which records this/last for the
+-- kill ring and yank-pop, clears a consumed argument, and deactivates the mark
+-- when the command edited the buffer (transient-mark-mode's rule: a
+-- modification ends the region; motions keep it). A key that names a core
+-- command does none of this. The emacs name is registered as a command when it
+-- is free, so `M-x forward-char` runs it and help can find the key that does.
 
 local function deactivate(ctx)
   local id = ctx.view:id()
@@ -167,8 +167,9 @@ local function cmd(name, fn, opts)
   -- binds it by name. A name already taken (by a core command, or by an
   -- earlier key bound to the same emacs name) keeps that definition, and
   -- this key stays a closure over its own wrapper. It takes the name's
-  -- description unless the key gives its own. This applies the K-3 rule by
-  -- hand, since a closure has no name for the rule to follow.
+  -- description unless the key gives its own. This applies the rule for a
+  -- binding's description by hand, since a closure has no name for the rule
+  -- to follow.
   if iota.command.__defs[name] == nil then
     iota.command.define(name, run, { desc = opts.desc })
     return { run = name, desc = opts.desc }
@@ -212,8 +213,8 @@ local function back_to_indentation(buf, head, _count)
   return iota.text.first_non_blank(buf, buf:byte_to_line(head)), false
 end
 
--- Vertical step holding the byte column, snapped to a char boundary (the
--- cua closure's rule).
+-- Vertical step holding the byte column, snapped to a grapheme cluster
+-- boundary (the cua closure's rule).
 local function vertical(down)
   return function(buf, head, count)
     local line = buf:byte_to_line(head)
@@ -226,7 +227,7 @@ local function vertical(down)
 end
 
 -- Emacs words: runs of word constituents; punctuation is skipped like
--- whitespace (the K-8 scanner's classes, emacs's own policy over them).
+-- whitespace (the shared scanner's classes, emacs's own policy over them).
 -- `M-f` lands *after* the word, `M-b` at its start.
 local function is_word_at(buf, pos)
   if pos < 0 or pos >= buf:len_bytes() then return false end
@@ -310,10 +311,10 @@ local function motion(name, m, opts)
   end, { keeps_mark = true, desc = opts and opts.desc })
 end
 
--- ── The mark and the region (K-10) ───────────────────────────────────────────
+-- ── The mark and the region ──────────────────────────────────────────────────
 
 local function set_mark(ctx)
-  -- `C-u C-SPC`: pop the mark ring, which is the window's jump list (KS-8).
+  -- `C-u C-SPC`: pop the mark ring, which is the window's jump list.
   if args[ctx.view:id()] then
     arg(ctx, nil)
     if not iota.jumps.back(ctx) then iota.message("No mark set in this buffer") end
@@ -353,7 +354,7 @@ local function has_region(ctx)
   return false
 end
 
--- ── The kill ring (K-12) ─────────────────────────────────────────────────────
+-- ── The kill ring ────────────────────────────────────────────────────────────
 -- A package-local ring whose head is copied to the unnamed register and the
 -- system clipboard (cua's write-through), so killed text can be pasted
 -- anywhere.
@@ -697,9 +698,9 @@ end
 -- ── Files, buffers, windows, search, help ────────────────────────────────────
 
 -- `write-file` is `save` with a path read in the command line, defaulting to
--- the buffer's own path (docs/commands.org §7). The shared `save` command
+-- the buffer's own path (docs/commands.org). The shared `save` command
 -- handles the rest: the overwrite question for a file that already exists
--- (async-loop.org §8.5) and the `buffer-save` hook. `M-%` and `C-x b` bind
+-- (docs/async-loop.org) and the `buffer-save` hook. `M-%` and `C-x b` bind
 -- the shared `replace-interactive` and `buffer` directly, and use those
 -- commands' own prompts.
 iota.command.define("write-file", function(ctx, path)
@@ -792,7 +793,7 @@ local keymaps = {
   ["C-M-r"]     = cmd("isearch-backward-regexp", function(ctx) iota.search.start(ctx, { direction = "backward", regex = true, prefix = "Regexp I-search backward: " }) end, { keeps_mark = true, desc = "Incremental regexp search backward" }),
   ["M-%"]       = { run = "replace-interactive", desc = "Replace matches one at a time" },
   -- M-x keeps the argument: in `C-u 3 M-x forward-char` the count is for
-  -- `forward-char` (docs/commands.org §7) and is consumed when that command
+  -- `forward-char` (docs/commands.org) and is consumed when that command
   -- runs.
   ["M-x"]       = cmd("execute-extended-command", function(ctx) iota.commandline.enter(ctx, "M-x ") end, { keeps_arg = true, keeps_mark = true, desc = "Run a command by name" }),
   -- Prefix maps: wait forever (timeout = false on the state).
@@ -828,11 +829,11 @@ local keymaps = {
   ["<f1>"] = { run = "help", desc = "Open help" },
 }
 
--- The emacs names for two shared commands, reachable from `M-x` (DP-4).
+-- The emacs names for two shared commands, reachable from `M-x`.
 iota.command.alias("query-replace", "replace-interactive")
 iota.command.alias("switch-to-buffer", "buffer")
 
--- `M-<digit>` and `C-<digit>` feed the argument (K-9).
+-- `M-<digit>` and `C-<digit>` feed the argument.
 for d = 0, 9 do
   local digit = d
   local binding = cmd("digit-argument", function(ctx) feed_digit(ctx, digit) end,
@@ -864,8 +865,8 @@ iota.state.define("insert", {
 
 -- `C-s` / `C-r` inside a search continue it: the search state's own map
 -- gains the two keys. The `search-next`/`search-prev` commands act on the
--- accepted search, so the in-session step is the state's history-free
--- accept-and-restart (accept, then start again in that direction).
+-- accepted search, so a step inside the search accepts it, as `<cr>` does, and
+-- then runs one of them.
 do
   local search = iota.state.__defs.search
   if search and search.keymaps then
@@ -888,5 +889,5 @@ do
   end
 end
 
--- One-time key legend, as in cua (G2-6).
+-- One-time key legend, as in cua.
 iota.status("C-x C-s save · C-x C-f open · C-s search · C-x C-c quit · C-h k describe key")

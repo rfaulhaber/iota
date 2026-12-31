@@ -2,8 +2,8 @@
 //!
 //! [`TextStore`] lets the rope backing be replaced (e.g. by a CRDT-backed
 //! store for collaborative editing) without touching the Lua API or the
-//! editing pipeline (DESIGN §2.2, decision #10). [`RopeyStore`] is the only
-//! Phase 1 implementation.
+//! editing pipeline (DESIGN §2.2). [`RopeyStore`] is the only
+//! implementation.
 //!
 //! The trait exposes only *primitive* operations: raw insert/remove and
 //! position queries, all in **byte offsets**. Batch normalization, overlap
@@ -87,10 +87,9 @@ pub trait TextStore: Debug + Send + Sync {
 
     /// A cheap snapshot of the store's current contents: a structural clone,
     /// not a byte copy. This is the primitive background parsing hands to
-    /// another thread (`docs/async-loop.org` AL1-6). The snapshot and the
-    /// live store diverge independently from the moment this returns, and a
-    /// future CRDT-backed store must satisfy that cheaply too (§2.2,
-    /// decision #10).
+    /// another thread (`docs/async-loop.org`). The snapshot and the live
+    /// store diverge independently from the moment this returns, and a
+    /// CRDT-backed store would have to satisfy that cheaply too (DESIGN §2.2).
     fn clone_box(&self) -> Box<dyn TextStore>;
 }
 

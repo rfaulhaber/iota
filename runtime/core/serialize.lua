@@ -1,8 +1,8 @@
 -- iota standard library (core): the data codec for the editor's own files
--- (docs/workspaces_sessions.org WS-9).
+-- (docs/workspaces_sessions.org).
 --
 -- A session or any other state file is a Lua chunk that returns one table, so
--- the configuration language is also the data language (decision 13).
+-- the configuration language is also the data language.
 -- `serialize` emits a deterministic chunk (sorted keys, stable number
 -- formatting) over nil, booleans, finite numbers, strings and acyclic tables,
 -- and raises on anything else, so a file never silently drops a field.
@@ -22,10 +22,11 @@ end
 
 -- Numbers read back with the subtype they had, in decimal. An integer is
 -- `%d`, except `math.mininteger`, whose decimal spelling lexes as a float,
--- so it takes `%q`'s hexadecimal form. A float is the shortest round-trip
--- decimal, kept a float when it is whole (`1.0`, not `1`); the infinities
--- are the literal Lua reads back as such. NaN has no literal and would come
--- back as an expression, and a data file holds values only.
+-- so it takes `%q`'s hexadecimal form. A float has 17 significant digits,
+-- enough to read back as the same value, and is kept a float when it is whole
+-- (`1.0`, not `1`); the infinities are the literal Lua reads back as such. NaN
+-- has no literal and would come back as an expression, and a data file holds
+-- values only.
 local function format_number(n)
   if math.type(n) == "integer" then
     if n == math.mininteger then return string.format("%q", n) end

@@ -1,21 +1,20 @@
 //! `iota-protocol`: the wire contract between iota clients and the server.
 //!
-//! This crate is the **only** type surface a client sees. Per the Protocol
-//! Discipline rules (CLAUDE.md):
+//! This crate is the **only** type surface a client sees:
 //!
 //! - It must not depend on `iota-core`, and no message may carry an `iota-core`
 //!   type. Identifiers here are connection-scoped epoch handles (see [`ids`]),
 //!   not slotmap keys; paths are sent as `String`. The server keeps the
-//!   translation table. Because of this, the Phase 4 out-of-process split only
-//!   changes the transport.
+//!   translation table. Because of this, running client and server in one
+//!   process or in two changes only the transport.
 //! - The transport may be an in-process channel or a Unix socket / named pipe;
 //!   these types are identical on both (DESIGN §6.1).
 //!
-//! The protocol is a MessagePack-RPC-style hybrid (decision #15, DESIGN §6):
-//! both directions exchange correlated **requests** (carrying a [`RequestId`])
-//! and fire-and-forget **notifications**. See [`message::FromClient`] and
-//! [`message::FromServer`] for the envelopes. Until the end of Phase 5 the wire
-//! format is unstable and breaking changes are expected (DESIGN §6.4).
+//! The protocol is a MessagePack-RPC-style hybrid (DESIGN §6): both directions
+//! exchange correlated **requests** (carrying a [`RequestId`]) and
+//! fire-and-forget **notifications**. See [`message::FromClient`] and
+//! [`message::FromServer`] for the envelopes. The wire format is versioned, and
+//! [`PROTOCOL_VERSION`] states what a change to it requires (DESIGN §6.4).
 
 pub mod codec;
 pub mod ids;

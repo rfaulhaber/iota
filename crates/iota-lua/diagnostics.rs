@@ -1,5 +1,4 @@
-//! Mark-backed diagnostic storage and paint (docs/lsp.org L-6/§6, slice
-//! LS-3).
+//! Mark-backed diagnostic storage and paint (docs/lsp.org).
 //!
 //! One [`DiagnosticStore`] app-data map beside the syntax store: each
 //! buffer's current diagnostic set, every range a before/after-bias mark
@@ -11,7 +10,7 @@
 //!
 //! The render path reads back through [`merge_spans`] and [`epoch`].
 //! Diagnostics paint after syntax/injections and before view overlays, so
-//! search highlights win over squiggles (HL-6 later-paint-wins, by call
+//! search highlights win over squiggles (later paint wins, by call
 //! order). The epoch is the repaint trigger for windows whose buffer took a
 //! publish without any text damage (like the overlay epoch, but scoped to a
 //! buffer).
@@ -257,7 +256,7 @@ pub fn publish(lua: &Lua, id: BufferId, diagnostics: &Value, utf16: bool) -> boo
 }
 
 /// Drop `id`'s diagnostics and free their marks, on server exit, detach, or
-/// `:lsp-restart` (L-10: a server-less buffer shows no squiggles). Returns
+/// `:lsp-restart` (a server-less buffer shows no squiggles). Returns
 /// whether anything was cleared; a clear bumps the epoch and queues the
 /// repaint. The editor is passed in because every caller already holds it.
 pub(crate) fn clear(lua: &Lua, editor: &mut Editor, id: BufferId) -> bool {
@@ -354,7 +353,7 @@ pub(crate) fn rows(
 }
 
 /// Per-severity totals for `buffer:diagnostic_counts()` plus the clipped
-/// flag (§6: past the cap, the counts report says so).
+/// flag (past the cap, the counts report says so).
 pub(crate) fn counts(lua: &Lua, id: BufferId) -> ([usize; 4], bool) {
     with_store(lua, |store| {
         let Some(record) = store.map.get(&id) else {
@@ -384,7 +383,7 @@ pub(crate) fn buffers(lua: &Lua) -> Vec<BufferId> {
 // ── Paint ────────────────────────────────────────────────────────────
 
 /// Merge `id`'s diagnostics into the span map for `indices` — the paint
-/// source between syntax/injections and view overlays (§6): the render
+/// source between syntax/injections and view overlays: the render
 /// path calls this after `highlight::line_spans` and before its overlay
 /// merge, so overlays win over squiggles by later-paint order. Ranges
 /// resolve mark→offset here, at paint time, from marks that are always
@@ -511,7 +510,7 @@ mod tests {
             .unwrap();
 
         // The severity resolved through the theme into an underline style,
-        // and the paint carries it (§6: severity → group → interned id).
+        // and the paint carries it (severity → group → interned id).
         let editor = runtime.lua().app_data_ref::<Editor>().unwrap();
         let buffer = editor.buffer(id).unwrap();
         let map = merge_spans(runtime.lua(), buffer, id, None, &[0]).expect("painted");
@@ -734,7 +733,7 @@ mod tests {
         assert!(take_repaint(runtime.lua()).is_empty());
     }
 
-    // ── RR-5: the measure_marks D4 corner is reachable today ────────────
+    // ── The worst corner of measure_marks is reachable ──────────────────
 
     /// The worst corner of `measure_marks` (buffer.rs), MATCH_CAP changes
     /// against a mark set near DIAGNOSTIC_CAP, is reachable: a `:replace`

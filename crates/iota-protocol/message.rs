@@ -28,8 +28,8 @@ pub enum ClientRequest {
         client_name: String,
         version: ProtocolVersion,
     },
-    /// Mirror the session's primary view (shared view, §3.2). The response
-    /// names it.
+    /// Mirror the session's primary view (shared view, DESIGN §3.2). The
+    /// response names it.
     AttachView,
 }
 
@@ -47,7 +47,7 @@ pub enum ClientNotification {
         width: u32,
         height: u32,
     },
-    /// Where a window is, as the client laid it out (docs/display.org DV-15).
+    /// Where a window is, as the client laid it out (docs/display.org).
     /// The render that answers it carries `serial` in its
     /// [`Place::report`](crate::render::Place::report).
     ViewportMoved {
@@ -66,7 +66,7 @@ pub enum ClientNotification {
         /// A wheel turn, as opposed to a report of the layout.
         by_user: bool,
     },
-    /// A mouse event on a row of a view's panel (docs/display.org DV-12).
+    /// A mouse event on a row of a view's panel (docs/display.org).
     PanelClick {
         view: ViewId,
         /// The [`Panel::serial`] of the panel that was on screen.
@@ -121,12 +121,12 @@ pub enum ServerNotification {
     CursorStyle { view: ViewId, style: CursorStyle },
     /// The window layout changed.
     LayoutUpdate(Layout),
-    /// A view's buffer identity (G5-3): emitted immediately before the next
-    /// render message whenever it differs from what this connection was last
+    /// A view's buffer identity: emitted immediately before the next render
+    /// message whenever it differs from what this connection was last
     /// told for that view, including the very first render.
     ViewInfo(ViewInfo),
-    /// Show or refresh a view's server-painted panel (docs/completion.org
-    /// CP-1). One panel per view: an update replaces the previous.
+    /// Show or refresh a view's server-painted panel (docs/completion.org). One
+    /// panel per view: an update replaces the previous.
     PanelUpdate(Panel),
     /// Remove a view's panel.
     PanelClose { view: ViewId },
@@ -174,7 +174,7 @@ pub struct HelloResult {
 /// A flat description of the client's window layout (DESIGN §2.1).
 ///
 /// A list of rectangular windows, each showing one view, plus which view holds
-/// focus (G3-3). A multi-window client places its hardware cursor there. The
+/// focus. A multi-window client places its hardware cursor there. The
 /// split-*tree* stays server-side Lua policy; the wire carries only rectangles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Layout {
@@ -193,7 +193,7 @@ pub struct Window {
     pub height: u32,
 }
 
-/// A view's buffer identity (G5-3): the buffer's full path, or `None` for a
+/// A view's buffer identity: the buffer's full path, or `None` for a
 /// scratch buffer. How to display it (basename, full path, a title bar, …)
 /// is client policy; only the path is sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,13 +201,13 @@ pub struct ViewInfo {
     pub view: ViewId,
     pub path: Option<String>,
     /// The label for a view whose content is not simply a file
-    /// (docs/display.org DV-10); it goes before `path` when present.
+    /// (docs/display.org); it goes before `path` when present.
     pub name: Option<String>,
     pub hints: Vec<ViewHint>,
 }
 
 /// How a whole view may be drawn; the [`LineHint`](crate::render::LineHint)
-/// of views (docs/display.org DV-1), ignorable and extensible the same way.
+/// of views (docs/display.org), ignorable and extensible the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ViewHint {
     /// Leave the line numbers out and keep the gutter's sign cell.

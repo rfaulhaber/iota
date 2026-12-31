@@ -1,4 +1,4 @@
-//! The display gallery as protocol messages (docs/display.org §9): one buffer
+//! The display gallery as protocol messages (docs/display.org): one buffer
 //! and one panel that show everything a client draws beyond plain text, and a
 //! second buffer in a cell grid, for the tests of every client.
 //!

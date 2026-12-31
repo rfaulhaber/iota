@@ -1,4 +1,4 @@
-//! Both halves of scrolling, run against each other (docs/display.org §9): the
+//! Both halves of scrolling, run against each other (docs/display.org): the
 //! places the server keeps ([`WindowPlace`]) and the rows each client lays out
 //! ([`WindowLayout`]), with random events on both sides and the messages
 //! between them delivered in random order.

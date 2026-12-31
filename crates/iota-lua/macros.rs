@@ -1,8 +1,8 @@
-//! Keyboard macros (docs/keybinding_packages.org §7, Slice KS-9): the router
-//! records the keys a view is fed while armed, and an injection queue replays
-//! tokens as ordinary input when the server drains it after the segment. The
-//! tests cover the neutral mechanism first, then vim's `q`/`@` and emacs's
-//! `F3`/`F4` built on it.
+//! Keyboard macros (docs/keybinding_packages.org): the router records the keys
+//! a view is fed while armed, and an injection queue replays tokens as ordinary
+//! input when the server drains it after the segment. The tests cover the
+//! neutral mechanism first, then vim's `q`/`@` and emacs's `F3`/`F4` built on
+//! it.
 
 use iota_core::view::ViewId;
 
@@ -131,8 +131,8 @@ async fn a_key_whose_command_raises_is_still_recorded() {
 
 #[tokio::test]
 async fn committed_text_is_not_recorded() {
-    // Paste / IME commits have no key token, so v1 leaves them out of the
-    // recording (§9, degenerate cases) rather than inventing tokens for them.
+    // Paste / IME commits have no key token, so they are left out of the
+    // recording rather than given invented tokens.
     let (rt, mut d, mut r, v) = setup_cua();
     expose(&rt, v);
     rt.exec("iota.keymap.record(TEST_VIEW, true)").unwrap();
@@ -313,7 +313,7 @@ async fn a_capture_predicate_decides_per_keystroke() {
 
 #[tokio::test]
 async fn vim_records_into_a_register_and_replays_with_a_count() {
-    // The §10 proof: `qa i x <esc> q 3@a`.
+    // Record, then replay with a count: `qa i x <esc> q 3@a`.
     let (rt, mut d, mut r, v) = setup();
     set_state(&rt, v, "normal");
     keys(&mut r, &rt, &mut d, v, &["q", "a", "i", "x", "<esc>", "q"]);
@@ -474,10 +474,9 @@ async fn emacs_replay_with_no_macro_says_so() {
 
 #[tokio::test]
 async fn emacs_the_closing_chord_is_not_part_of_the_macro() {
-    // A bug found in live use: `C-x )` stopped the recording, but its `C-x`
-    // had been fed while armed and stayed in the macro. The replay then left
-    // `C-x` pending, so that prefix consumed the next key (`C-u`) and the
-    // digit after it self-inserted.
+    // The closing chord's `C-x` is fed while armed. Left in the macro, it would
+    // leave `C-x` pending after a replay, so that prefix would consume the next
+    // key (`C-u`) and the digit after it would self-insert.
     let (rt, mut d, mut r, v) = setup_emacs();
     keys(&mut r, &rt, &mut d, v, &["C-x", "(", "y", "C-x", ")"]);
     keys(&mut r, &rt, &mut d, v, &["C-x", "e"]);
@@ -491,11 +490,11 @@ async fn emacs_the_closing_chord_is_not_part_of_the_macro() {
     assert_eq!(view_text(&rt, v), "yyzzz");
 }
 
-// ── docs/commands.org MX-3: a read is a continuation, so a macro replays it ──
+// ── docs/commands.org: a read is a continuation, so a macro replays it ───────
 
 /// A recorded invocation that read two parameters replays exactly: every
 /// answer is a key, every continuation is synchronous, so the replayed keys
-/// land in the reader and not in the resting state (MX-3).
+/// land in the reader and not in the resting state.
 #[tokio::test]
 async fn a_two_prompt_invocation_replays_from_a_macro() {
     let (rt, mut d, mut r, v) = setup();

@@ -1,5 +1,5 @@
--- iota standard library (core): the neutral word/line scanner (K-8,
--- docs/keybinding_packages.org §4.1).
+-- iota standard library (core): the neutral word/line scanner
+-- (docs/keybinding_packages.org).
 --
 -- The scanner describes the text and implies no paradigm. Vim's `w`/`W`, an
 -- emacs `M-f` and cua's `C-<right>` are policies over the same two scans:
@@ -25,7 +25,7 @@ function iota.text.extends(s)
 end
 
 -- `s` without its last grapheme cluster ("" stays ""), for a prompt line
--- whose <bs> must drop what the buffer's <bs> would (TU-5).
+-- whose <bs> must drop what the buffer's <bs> would.
 function iota.text.drop_last(s)
   local clusters = iota.text.graphemes(s)
   local last = clusters[#clusters]
@@ -39,7 +39,7 @@ end
 
 -- `mode`: "word" (space / word / punct) or "WORD" (space / word only, with
 -- punctuation counting as a word character). A byte ≥ 0x80 is a word
--- character in both (ASCII-only classification for now).
+-- character in both: only ASCII is classified.
 function iota.text.class(c, mode)
   if iota.text.is_space(c) then return "space" end
   if mode == "WORD" then return "word" end

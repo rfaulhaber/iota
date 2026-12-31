@@ -1,6 +1,6 @@
 -- iota standard library (core): the state + keymap registries and the trie walk.
 --
--- This is the neutral resolution mechanism (keymap-state-mode.org §6, §13). It
+-- This is the neutral resolution mechanism (docs/keymap-state-mode.org). It
 -- defines *how* keys resolve against tries; it imposes no paradigm. Packages
 -- (vim, emacs, …) supply states, keymaps, and fallbacks over it.
 
@@ -24,7 +24,7 @@ function iota.state.keymap(name)
   return def.keymaps
 end
 
--- The state every freshly opened view starts in (G5-1). The core baseline is
+-- The state every freshly opened view starts in. The core baseline is
 -- "insert" (right for base/cua). A modal package calls this once, after
 -- defining its own states, to set a different default. Vim sets "normal" so
 -- that the session's first view, which has no prior split to inherit from,
@@ -78,17 +78,17 @@ end
 -- Binding metadata keys: everything else on a node is a continuation token.
 -- Public because every enumerator over a keymap (`continuations` below,
 -- `list-bindings`, the manual's generator) has to skip the same keys
--- `walk` skips (docs/documentation_and_polish.org DP-5).
+-- `walk` skips (docs/help.org).
 function iota.keymap.is_metadata(key)
   return key == "run" or key == "when" or key == "desc" or key == "capture"
 end
 local is_metadata = iota.keymap.is_metadata
 
--- Whether a resolved binding takes the next key as its literal argument
--- (§6.1). `capture` is normally the flag `true`; a predicate decides per
--- keystroke instead: vim's `q` takes a register name when idle and stops the
--- recording at once when armed (docs/keybinding_packages.org §7). Evaluated
--- where `when` is: only for the binding that won.
+-- Whether a resolved binding takes the next key as its literal argument.
+-- `capture` is normally the flag `true`; a predicate decides per keystroke
+-- instead: vim's `q` takes a register name when idle and stops the recording at
+-- once when armed (docs/keybinding_packages.org). Evaluated where `when` is:
+-- only for the binding that won.
 function iota.keymap.__captures(node, ctx)
   local c = node.capture
   if type(c) == "function" then return c(ctx) == true end
@@ -101,7 +101,7 @@ end
 --              fallthrough (highest-priority map whose predicate passes), or nil
 --   more     = whether some candidate has a longer binding (a continuation)
 --   capture  = whether the resolved binding takes the next key as a literal
---              argument (§6.1: `m`, `` ` ``, `'`), delivered as `ctx.arg`
+--              argument (as `m`, `` ` `` and `'` do), delivered as `ctx.arg`
 --   fallback = the active state's fallback function, or nil
 -- A node may have both `run` and child tokens (an ambiguous prefix like `d`
 -- vs `dd`): then `run` and `more` are both set and the router arms the timeout.
@@ -161,7 +161,7 @@ local function candidate_origins(ctx)
   return out
 end
 
--- The explain variant of `walk` (docs/keybinding_packages.org K-2): the same
+-- The explain variant of `walk` (docs/keybinding_packages.org): the same
 -- candidates in the same order, but every candidate is reported instead of
 -- stopping at the first winner. Per candidate: `origin`, `reached` (the
 -- token path led to a node), `has_run`, `run` (the command name, or
@@ -266,7 +266,7 @@ local function continues(node)
   return false
 end
 
--- A binding's description: its own `desc`, else its command's (K-3).
+-- A binding's description: its own `desc`, else its command's.
 local function binding_desc(node, run_name)
   if type(node) == "table" and node.desc then return node.desc end
   if type(run_name) == "string" and iota.command and iota.command.describe then
@@ -277,7 +277,7 @@ local function binding_desc(node, run_name)
 end
 
 -- The tokens reachable in one step past `tokens`, for `ctx`'s view
--- (docs/documentation_and_polish.org DP-5): the "what can I press now" list
+-- (docs/help.org): the "what can I press now" list
 -- that which-key, `list-bindings` and the manual's generator all read. Merged
 -- across the candidate maps in `walk`'s order (state, then active modes by
 -- category, then base; an exclusive state only its own), first-wins per
@@ -287,11 +287,11 @@ end
 --   token  = the key
 --   run    = the command name, "<function>" for a closure, nil for a pure
 --            prefix; a name no command has reads "name (unknown command)"
---   desc   = the binding's `desc`, else its command's (K-3), else nil
+--   desc   = the binding's `desc`, else its command's, else nil
 --   more   = a longer binding continues past this token
 --   when   = true (no predicate, or it passed), false (every candidate
 --            declined), or "error: …" (the one that raised; it is reported
---            and never propagated, per KS-1)
+--            and never propagated)
 --   origin = the map the entry came from, labeled as `explain` labels them
 function iota.keymap.continuations(ctx, tokens)
   assert(type(tokens) == "table", "iota.keymap.continuations: tokens must be a list")
@@ -369,7 +369,7 @@ function iota.keymap.continuations(ctx, tokens)
     out[n] = entry
   end
   -- A predicate that raised is recorded on its row. It is also reported once
-  -- per call, with the keys it was asked about (DP-11), and logged in full.
+  -- per call, with the keys it was asked about, and logged in full.
   for _, entry in ipairs(out) do
     if type(entry.when) == "string" and entry.when:sub(1, 6) == "error:" then
       local keys = {}
@@ -392,7 +392,7 @@ local function sorted_keys(t)
 end
 
 -- Every key that runs the command `name`, across every map a view could
--- consult (docs/documentation_and_polish.org DP-6): each defined state's
+-- consult (docs/help.org): each defined state's
 -- keymap, each mode's keybindings (active or not), and base. Rows are
 -- `{ tokens, origin }` with `origin` one of `state:<name>`, `mode:<name>`,
 -- `base`; states and modes by name, tokens in depth-first token order
@@ -435,7 +435,7 @@ function iota.keymap.bindings_for(ctx, name)
   return rows
 end
 
--- The router's live pending input for `view` (K-4): nil when idle, else
+-- The router's live pending input for `view`: nil when idle, else
 -- `{ tokens, count?, register?, awaiting? }`, where `awaiting` is "register"
 -- between `"` and its name, "arg" while a capture binding waits for its key.
 -- A command reads the sequence that invoked it here, since `ctx.key` holds
@@ -446,7 +446,7 @@ function iota.keymap.pending(view)
   return iota.keymap.__pending(view)
 end
 
--- Keyboard macros (docs/keybinding_packages.org §7): the neutral record and
+-- Keyboard macros (docs/keybinding_packages.org): the neutral record and
 -- replay primitives packages build `q`/`@` and `F3`/`F4` on.
 --
 -- `record(view, true)` arms `view`: every key it is fed from the *next*
@@ -474,11 +474,11 @@ function iota.keymap.inject(view, tokens)
   return iota.keymap.__inject(view, tokens)
 end
 
--- Committed text bypasses key resolution and self-inserts as one batch (§3).
+-- Committed text bypasses key resolution and self-inserts as one batch.
 -- It is a self-insert, so it coalesces into the pending undo group like the
--- insert-state fallback does (DESIGN §7, decision 16).
+-- insert-state fallback does (DESIGN §7).
 --
--- A state may intercept committed text with a `commit` handler (§9.7): the
+-- A state may intercept committed text with a `commit` handler: the
 -- `command-line` state routes it to its line accumulator rather than the
 -- buffer, so pasted/committed text edits the prompt, not the document.
 function iota.keymap.commit_text(ctx)

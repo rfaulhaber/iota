@@ -1,5 +1,5 @@
-//! How a buffer's text is to be drawn (docs/display.org DV-18, DV-19): the
-//! view hints its settings resolve to, cached for the renderer.
+//! How a buffer's text is to be drawn (docs/display.org): the view hints its
+//! settings resolve to, cached for the renderer.
 //!
 //! The settings live in Lua (`runtime/core/display.lua`), and a window asks
 //! for its hints every time it draws. So each buffer's answer is kept with the

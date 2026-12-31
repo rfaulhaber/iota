@@ -2,17 +2,15 @@
 //!
 //! Query compilation and execution are done in Rust; Lua supplies specs and
 //! consumes match ranges in bulk. Execution materializes the searched range via
-//! [`TextStore::slice`] and runs the `regex` engine over the copy (decision
-//! S-1): the copy is bounded by the same size threshold that bounds scan
-//! time, and the named contingencies (a version-keyed text cache,
-//! `regex-cursor`) stay unbuilt until the `measure_search` harness shows
-//! they are needed.
+//! `TextStore::slice` and runs the `regex` engine over the copy: the copy
+//! is bounded by the same size threshold that bounds scan time. A
+//! version-keyed text cache or `regex-cursor` would avoid it, and neither is
+//! worth having unless the `measure_search` harness shows so.
 //!
 //! All positions are absolute byte offsets into the buffer; a query executed
 //! over a sub-range reports matches in buffer coordinates. Searching a
 //! sub-range treats its edges as text boundaries (`\b`, `^`, `$` anchor at
-//! the slice edge). These are acceptable v1 semantics, noted in
-//! `docs/search.org` §3.
+//! the slice edge; `docs/search.org`).
 //! A [`by_line`](SearchSpec::by_line) query is the exception: its context is
 //! always whole lines, and the sub-range only says where a match may start.
 
@@ -23,14 +21,13 @@ use regex::{Regex, RegexBuilder};
 use crate::edit::{ByteRange, EditOp};
 use crate::error::{Error, Result};
 
-/// Cap on enumerated matches (related to MC-6's edit-count threshold). A
-/// clipped set still counts, navigates, and highlights, but replace-all
-/// returns an error for it, because silently replacing a match set known to
-/// be incomplete would mislead the user (S-6).
+/// Cap on enumerated matches. A clipped set still counts, navigates, and
+/// highlights, but replace-all returns an error for it, because silently
+/// replacing a match set known to be incomplete would mislead the user.
 pub const MATCH_CAP: usize = 10_000;
 
 /// A search query: the boundary type between Lua and the engine
-/// (`docs/search.org` §2.1). Plain data; compile with [`SearchQuery::compile`].
+/// (`docs/search.org`). Plain data; compile with [`SearchQuery::compile`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SearchSpec {
     pub pattern: String,
@@ -41,12 +38,12 @@ pub struct SearchSpec {
     /// `\b(?:pattern)\b`; the regex crate's `\b` is Unicode-aware).
     pub whole_word: bool,
     /// Keep only the first match on each line, as vim's `:s` does without the
-    /// `g` flag (docs/keybinding_packages.org §4.2). A line ends where the
+    /// `g` flag (docs/keybinding_packages.org). A line ends where the
     /// buffer's do: at LF, CRLF or a lone CR. A match that itself spans lines
     /// counts for the line it starts on.
     pub first_per_line: bool,
     /// Treat the text as a list of lines, the way vim's `:s` and sed do,
-    /// rather than as one string (`docs/search.org` §3). Each line's content
+    /// rather than as one string (`docs/search.org`). Each line's content
     /// is matched on its own, so `\s+$` cannot consume a newline and join
     /// two lines, and the empty text after a final newline is not a line. A
     /// pattern that spells a newline (`\n`) is the one that can match one:
@@ -364,7 +361,7 @@ impl SearchQuery {
     ///
     /// An empty pattern matches at every character boundary; that is the
     /// caller's degenerate case to filter (the search session treats an empty
-    /// pattern as an idle session, `docs/search.org` §12).
+    /// pattern as an idle session, `docs/search.org`).
     pub fn find_all(&self, text: &str, base: usize, cap: usize) -> Matches {
         self.find_all_within(text, base, 0..text.len(), cap)
     }
@@ -387,11 +384,11 @@ impl SearchQuery {
     }
 
     /// [`find_all`](Self::find_all) with a cancellation probe checked between
-    /// matches (S-12): a background scan superseded by further typing stops
-    /// using its worker instead of enumerating to the end. Returns `None`
-    /// when canceled. A matchless scan has no between-match check points, so
-    /// its worst-case cancel latency is the full scan, an accepted gap that
-    /// `docs/search.org` §7 documents (windowed scanning is the contingency).
+    /// matches: a background scan superseded by further typing stops using
+    /// its worker instead of enumerating to the end. Returns `None` when
+    /// canceled. A matchless scan has no between-match check points, so its
+    /// worst-case cancel latency is the full scan, an accepted gap that
+    /// `docs/search.org` documents (scanning in windows would close it).
     pub fn find_all_cancellable(
         &self,
         text: &str,
@@ -480,8 +477,8 @@ impl SearchQuery {
     }
 
     /// [`replace_ops`](Self::replace_ops) with a cancellation probe checked
-    /// between matches (S-12), for the background gather (docs/search.org
-    /// §8.1): a gather whose command was canceled stops using its worker.
+    /// between matches, for the background gather (docs/search.org): a gather
+    /// whose command was canceled stops using its worker.
     /// Returns `None` when canceled; matchless-scan cancel latency is the
     /// same accepted gap as [`find_all_cancellable`](Self::find_all_cancellable).
     pub fn replace_ops_cancellable(
@@ -881,11 +878,10 @@ mod tests {
         samples[samples.len() / 2]
     }
 
-    /// The S-1/S-2 measurement harness: per-size cost of the materializing
-    /// copy (`TextStore::slice`) versus the regex scan over it, to set
-    /// `SEARCH_SYNC_MAX` from measurements (the TS-7 lesson). Permanent, like
-    /// `measure_highlight_phases`; re-run when SR-5 lands or the engine
-    /// strategy changes. Results are recorded in `docs/search.org` §7.
+    /// Per-size cost of the materializing copy (`TextStore::slice`) versus the
+    /// regex scan over it, to set `SEARCH_SYNC_MAX` from measurements. Run it
+    /// again when the engine strategy changes; `docs/search.org` quotes the
+    /// figures.
     ///
     /// `cargo test -p iota-core --release measure_search -- --ignored --nocapture`
     #[test]

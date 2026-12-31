@@ -6,20 +6,18 @@
 //! on the [`Buffer`](crate::buffer::Buffer) so a round trip preserves the
 //! file's bytes when the content is UTF-8-clean.
 //!
-//! For Phase 1 the supported set is UTF-8 with optional BOM. Other encodings
-//! are reserved as future variants on [`Encoding`]; the `lossy_load`
-//! mechanism on [`Buffer`](crate::buffer::Buffer) guards correctness while
-//! the encoding set grows: files with invalid bytes are flagged and cannot be
-//! saved silently.
+//! The supported set is UTF-8 with an optional BOM; [`Encoding`] is
+//! non-exhaustive, leaving room for others. The `lossy_load` mechanism on
+//! [`Buffer`](crate::buffer::Buffer) guards correctness: files with invalid
+//! bytes are flagged and cannot be saved silently.
 
 /// UTF-8 BOM bytes (EF BB BF).
 pub const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 
 /// The encoding a buffer was loaded with (and will be saved with by default).
 ///
-/// New variants will be added as the supported codec set grows. The variant
-/// list is non-exhaustive; for "save as", callers should use `set_encoding`
-/// rather than match on it.
+/// The variant list is non-exhaustive; for "save as", callers should use
+/// `set_encoding` rather than match on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum Encoding {
@@ -32,7 +30,7 @@ pub enum Encoding {
 
 impl Encoding {
     /// The encoding's name in a crash-recovery journal header
-    /// (workspaces_sessions.org WS-19). Journals outlive the process that
+    /// (docs/workspaces_sessions.org). Journals outlive the process that
     /// wrote them, so a name, once shipped, never changes.
     pub fn name(self) -> &'static str {
         match self {

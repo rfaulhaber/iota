@@ -1,5 +1,4 @@
--- iota standard library (core): sessions (docs/workspaces_sessions.org
--- WS-8..WS-13, §4).
+-- iota standard library (core): sessions (docs/workspaces_sessions.org).
 --
 -- A workspace's session is one Lua-literal file in the state directory, keyed
 -- by its root. It holds the window layout with each window's cursors, the
@@ -28,12 +27,12 @@ iota.settings.define{
 local VERSION = 1
 local POSITION_CAP = 500
 
--- Whether anything a session records has changed since the last save (WS-13).
+-- Whether anything a session records has changed since the last save.
 -- The journal tick saves only when it is set; a session-end save does not
 -- consult it, since a caret move never sets it.
 local dirty = false
 -- Set by a failed write to the state directory: automatic saves stop for the
--- process rather than report the same failure each time (§8).
+-- process rather than report the same failure each time.
 local write_failed = false
 -- session file -> the body last written to it: the serialized session without
 -- its `saved` stamp, which changes on every save and so cannot show whether
@@ -165,7 +164,7 @@ local function acting_workspace(ctx)
   return ctx and ctx.workspace or iota.workspace.current()
 end
 
--- The table a save writes (§4.1).
+-- The table a save writes.
 local function build(ctx, ws)
   local client = iota.window.layout_client(ctx and ctx.client)
   local layout = client and iota.window.save({ client = client }, { cursors = true })
@@ -293,7 +292,7 @@ local function publish(file, text, body, retried)
   iota.message("session: not saved: " .. err.message)
 end
 
--- The save the journal's tick makes (WS-13) [yields]. `write` marks the session
+-- The save the journal's tick makes [yields]. `write` marks the session
 -- dirty again when the file is still being written, and that arms the next tick.
 local function tick_save()
   local file, text, body = prepare(nil)
@@ -418,8 +417,8 @@ function iota.session.restore(ctx, file)
   local listed = {}
 
   -- Every exit but a departed client's ends here, so a crash's unsaved
-  -- changes are offered back whatever the session did or did not restore
-  -- (WS-22), before the file argument opens.
+  -- changes are offered back whatever the session did or did not restore,
+  -- before the file argument opens.
   local function open_file()
     if iota.recovery and iota.recovery.offer_workspace then
       iota.recovery.offer_workspace(ctx, ws, listed)

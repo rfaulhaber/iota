@@ -1,17 +1,17 @@
-//! File-IO effects for the dispatcher's yield vocabulary (`docs/async-loop.org`
-//! §8).
+//! File-IO effects for the dispatcher's yield vocabulary
+//! (`docs/async-loop.org`).
 //!
 //! A save or open is *staged* here so Lua only ever sees an opaque token, never
-//! the bytes (AL2-1): a save's content — ordinarily a rope snapshot, encoded by
-//! the job rather than the caller — moves *into* the background job at spawn,
-//! and an open's decoded text is stashed *back* by the job for an apply
-//! primitive to consume on the main thread. The resumption channel carries
-//! control only: payloads cross the thread boundary once, inside Rust.
+//! the bytes: a save's content — ordinarily a rope snapshot, encoded by the job
+//! rather than the caller — moves *into* the background job at spawn, and an
+//! open's decoded text is stashed *back* by the job for an apply primitive to
+//! consume on the main thread. The resumption channel carries control only:
+//! payloads cross the thread boundary once, inside Rust.
 //!
 //! The map lives in the Lua VM's `app_data` as [`IoStaging`]; its inner state is
 //! behind an [`Arc`]`<`[`Mutex`]`>` so a spawned job can update it off-thread
 //! through a cheap clone. A [`Condvar`] lets [`drain_writes`] block a shutting-
-//! down serve loop until every in-flight atomic write has landed (AL2-5).
+//! down serve loop until every in-flight atomic write has landed.
 //!
 //! Concurrency contract: the staging map is *read and mutated on the main
 //! thread* by the staging/consume primitives, and *mutated off-thread* only by
@@ -36,11 +36,10 @@ use crate::journal::{JournalQuery, JournalRow, RecoveredJournal};
 
 /// A save's not-yet-written content, staged at `stage_save` time.
 ///
-/// `Snapshot` is the common case (AL2-3): the interactive segment takes a
-/// cheap rope clone rather than paying for `buffer.text()` + `encode` on the
-/// keystroke path, and the job materializes and encodes it off-thread, right
-/// before `write_atomic`. `Bytes` serves a caller that already holds encoded
-/// content.
+/// `Snapshot` is the common case: the interactive segment takes a cheap rope
+/// clone rather than paying for `buffer.text()` + `encode` on the keystroke
+/// path, and the job materializes and encodes it off-thread, right before
+/// `write_atomic`. `Bytes` serves a caller that already holds encoded content.
 pub(crate) enum PendingContent {
     #[allow(dead_code)]
     Bytes(Vec<u8>),
@@ -62,7 +61,7 @@ enum Staged {
         binding: Binding,
         version: u64,
         content: Option<PendingContent>,
-        /// What the write must find at `path` (docs/async-loop.org §8.5).
+        /// What the write must find at `path` (docs/async-loop.org).
         expected: Expected,
         /// The identity of the file the write landed, for `commit_save` to
         /// record; `None` until the job finishes.
@@ -74,27 +73,27 @@ enum Staged {
     /// A completed open, ready for `apply_load` to install on the main thread.
     Loaded(LoadedFile),
     /// A directory listing that has not completed: the job reads `path`, then
-    /// replaces this with [`Staged::Listed`] (the CS-4 path source).
+    /// replaces this with [`Staged::Listed`] (the completion path source).
     PendingList { path: Utf8PathBuf },
     /// A completed listing, ready for `__take_list` on the main thread.
     Listed(Vec<DirEntryInfo>),
-    /// A whole-file text read for `iota.fs.read` (WS-15) that has not
-    /// completed; the job replaces this with [`Staged::Text`].
+    /// A whole-file text read for `iota.fs.read` that has not completed; the
+    /// job replaces this with [`Staged::Text`].
     PendingText { path: Utf8PathBuf },
     /// A completed text read, ready for `__take_text` on the main thread.
     Text(String),
-    /// A whole-file write for `iota.fs.write` (WS-15): `bytes` is `Some`
-    /// until the job takes it at spawn. Unlike [`Staged::Write`] no commit
-    /// step follows, so the job removes the entry itself when it lands.
+    /// A whole-file write for `iota.fs.write`: `bytes` is `Some` until the job
+    /// takes it at spawn. Unlike [`Staged::Write`] no commit step follows, so
+    /// the job removes the entry itself when it lands.
     Put {
         path: Utf8PathBuf,
         bytes: Option<Vec<u8>>,
         /// Rename a file already at `path` to a `.bak` name first.
         backup: bool,
     },
-    /// A file removal for `iota.fs.remove` (WS-15) that has not completed.
+    /// A file removal for `iota.fs.remove` that has not completed.
     PendingRemove { path: Utf8PathBuf },
-    /// A listing of the foreign crash-recovery journals (WS-22) that has not
+    /// A listing of the foreign crash-recovery journals that has not
     /// completed; the job replaces this with [`Staged::Journals`].
     PendingJournals(JournalQuery),
     /// A completed journal listing, ready for `iota.recovery.__take_list`.
@@ -111,7 +110,7 @@ enum Staged {
 }
 
 /// What the staging map knows of a write to a path, for the file watcher to
-/// tell the editor's own save from an outside change (WS-16).
+/// tell the editor's own save from an outside change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PendingWrite {
     /// The write has not finished; whatever is on disk may be mid-replace.
@@ -134,16 +133,16 @@ pub(crate) struct DirEntryInfo {
     pub dir: bool,
 }
 
-/// The decoded result of an open, staged back by the read job (AL2-4).
+/// The decoded result of an open, staged back by the read job.
 pub(crate) struct LoadedFile {
     pub path: Utf8PathBuf,
     pub text: String,
     pub encoding: Encoding,
     pub lossy: bool,
-    /// The file as the read found it (F1-2); `None` for a new file.
+    /// The file as the read found it; `None` for a new file.
     pub identity: Option<FileIdentity>,
     /// The file did not exist; the buffer binds to `path` empty so the first
-    /// save creates it (the G5-2 rule).
+    /// save creates it.
     pub new_file: bool,
 }
 
@@ -175,7 +174,7 @@ pub(crate) struct StagedWrite {
     pub path: Utf8PathBuf,
     pub binding: Binding,
     pub version: u64,
-    /// What the write landed, to record on the buffer (F1-1).
+    /// What the write landed, to record on the buffer.
     pub identity: Option<FileIdentity>,
 }
 
@@ -190,24 +189,23 @@ pub(crate) enum IoJobStart {
     },
     /// Read and decode `path`, staging the result back.
     Read { path: Utf8PathBuf },
-    /// List `path`'s entries, staging the result back (CS-4).
+    /// List `path`'s entries, staging the result back.
     List { path: Utf8PathBuf },
-    /// Read `path` whole as UTF-8 text, staging it back (WS-15).
+    /// Read `path` whole as UTF-8 text, staging it back.
     Text { path: Utf8PathBuf },
-    /// Write `bytes` to `path` atomically, creating parents (WS-15); `bytes`
-    /// was taken from the entry.
+    /// Write `bytes` to `path` atomically, creating parents; `bytes` was taken
+    /// from the entry.
     Put {
         path: Utf8PathBuf,
         bytes: Vec<u8>,
         backup: bool,
     },
-    /// Remove the file at `path` (WS-15).
+    /// Remove the file at `path`.
     Remove { path: Utf8PathBuf },
-    /// List the foreign journals `query` describes, staging the rows back
-    /// (WS-22).
+    /// List the foreign journals `query` describes, staging the rows back.
     Journals { query: JournalQuery },
     /// Read the journal `file` whole and look at the file `path` as it is
-    /// now, staging both back (WS-22).
+    /// now, staging both back.
     Journal {
         file: Utf8PathBuf,
         path: Option<Utf8PathBuf>,
@@ -221,7 +219,7 @@ pub(crate) enum IoJobStart {
 struct Inner {
     next_token: u64,
     entries: HashMap<u64, Staged>,
-    /// Paths with a write in flight — one writer per path (AL2-3), and the set
+    /// Paths with a write in flight — one writer per path, and the set
     /// [`drain_writes`] waits to empty on shutdown.
     writes_in_flight: HashSet<Utf8PathBuf>,
 }
@@ -245,11 +243,11 @@ impl Default for IoStaging {
 }
 
 /// Install the staging map into `lua`, plus the `iota.io.__*` privates the
-/// `list_dir` shim wraps (CS-4). The server calls this once at startup
-/// (beside `ui::install` / `client_request::install`); without it the
-/// `stage_*` primitives raise, since no dispatched save/open can stage. A
-/// runtime without the `iota` global (bare embeddings) gets the staging map
-/// only — the shim then soft-fails as `unavailable`.
+/// `list_dir` shim wraps. The server calls this once at startup (beside
+/// `ui::install` / `client_request::install`); without it the `stage_*`
+/// primitives raise, since no dispatched save/open can stage. A runtime
+/// without the `iota` global (bare embeddings) gets the staging map only —
+/// the shim then soft-fails as `unavailable`.
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.set_app_data(IoStaging::default());
     let Ok(iota) = lua.globals().get::<Table>("iota") else {
@@ -268,10 +266,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, path: String| stage_list(lua, Utf8PathBuf::from(path)))?,
     )?;
     // `iota.io.resolve(path)`: the absolute, normalized form of a path, which
-    // the "is this file already open" check compares (item 79). It never parks
-    // and never turns a missing file into an error; a relative path joins the
-    // server's working directory exactly as a read would resolve it. Symlinks
-    // are left as written, except one that a `..` follows (`resolve_path`).
+    // the "is this file already open" check compares. It never parks and never
+    // turns a missing file into an error; a relative path joins the server's
+    // working directory exactly as a read would resolve it. Symlinks are left
+    // as written, except one that a `..` follows (`resolve_path`).
     io.set(
         "resolve",
         lua.create_function(|_lua, path: String| Ok(resolve_path(&path).into_string()))?,
@@ -279,7 +277,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // `iota.io.canonical(path)`: the filesystem's own spelling — symlinks
     // followed, the Windows verbatim prefix dropped — or nil when the path
     // does not exist or is not UTF-8. One synchronous `realpath`: it is used
-    // to key a session file per workspace root (workspaces_sessions.org WS-8)
+    // to key a session file per workspace root (docs/workspaces_sessions.org)
     // and is not run per keystroke.
     io.set(
         "canonical",
@@ -310,9 +308,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
-    // The `iota.fs.*` privates (WS-15): whole-file text read, atomic write
-    // and removal for the editor's own state files, staged like every other
-    // io effect so the same spawn arm, sweep and shutdown drain cover them.
+    // The `iota.fs.*` privates: whole-file text read, atomic write and removal
+    // for the editor's own state files, staged like every other io effect so
+    // the same spawn arm, sweep and shutdown drain cover them.
     let fs: Table = match iota.get::<Option<Table>>("fs")? {
         Some(table) => table,
         None => {
@@ -419,7 +417,7 @@ pub(crate) fn stage_write(
 }
 
 /// Register a save and mark its path in flight. Returns the token, or `None`
-/// if a write to the path is already pending — one writer per path (AL2-3).
+/// if a write to the path is already pending — one writer per path.
 pub(crate) fn stage_save(lua: &Lua, request: SaveRequest) -> mlua::Result<Option<u64>> {
     let SaveRequest {
         buffer,
@@ -548,7 +546,7 @@ pub(crate) fn stage_read(lua: &Lua, path: Utf8PathBuf) -> mlua::Result<u64> {
     Ok(token)
 }
 
-/// Register intent to list directory `path` (the CS-4 path source).
+/// Register intent to list directory `path` (the completion path source).
 pub(crate) fn stage_list(lua: &Lua, path: Utf8PathBuf) -> mlua::Result<u64> {
     let staging = lua.app_data_ref::<IoStaging>().ok_or_else(not_installed)?;
     let mut inner = staging.inner.lock();
@@ -558,7 +556,7 @@ pub(crate) fn stage_list(lua: &Lua, path: Utf8PathBuf) -> mlua::Result<u64> {
     Ok(token)
 }
 
-/// Register intent to read `path` whole as text (WS-15).
+/// Register intent to read `path` whole as text.
 pub(crate) fn stage_text(lua: &Lua, path: Utf8PathBuf) -> mlua::Result<u64> {
     let staging = lua.app_data_ref::<IoStaging>().ok_or_else(not_installed)?;
     let mut inner = staging.inner.lock();
@@ -568,10 +566,10 @@ pub(crate) fn stage_text(lua: &Lua, path: Utf8PathBuf) -> mlua::Result<u64> {
     Ok(token)
 }
 
-/// Register a whole-file write (WS-15). Shares the one-writer-per-path rule
-/// and the in-flight set with buffer saves: `None` when a write to `path` is
-/// already pending, whichever kind it is. With `backup`, a file already there
-/// is set aside under a `.bak` name rather than replaced.
+/// Register a whole-file write. Shares the one-writer-per-path rule and the
+/// in-flight set with buffer saves: `None` when a write to `path` is already
+/// pending, whichever kind it is. With `backup`, a file already there is set
+/// aside under a `.bak` name rather than replaced.
 pub(crate) fn stage_put(
     lua: &Lua,
     path: Utf8PathBuf,
@@ -597,9 +595,9 @@ pub(crate) fn stage_put(
     Ok(Some(token))
 }
 
-/// Register a file removal (WS-15). `None` while a write to `path` is in
-/// flight: a remove that ran before that write's rename would leave the
-/// file it meant to delete.
+/// Register a file removal. `None` while a write to `path` is in flight: a
+/// remove that ran before that write's rename would leave the file it meant
+/// to delete.
 pub(crate) fn stage_remove(lua: &Lua, path: Utf8PathBuf) -> mlua::Result<Option<u64>> {
     let staging = lua.app_data_ref::<IoStaging>().ok_or_else(not_installed)?;
     let mut inner = staging.inner.lock();
@@ -612,7 +610,7 @@ pub(crate) fn stage_remove(lua: &Lua, path: Utf8PathBuf) -> mlua::Result<Option<
     Ok(Some(token))
 }
 
-/// Register intent to list the foreign crash-recovery journals (WS-22).
+/// Register intent to list the foreign crash-recovery journals.
 pub(crate) fn stage_journals(lua: &Lua, query: JournalQuery) -> mlua::Result<u64> {
     let staging = lua.app_data_ref::<IoStaging>().ok_or_else(not_installed)?;
     let mut inner = staging.inner.lock();
@@ -622,8 +620,7 @@ pub(crate) fn stage_journals(lua: &Lua, query: JournalQuery) -> mlua::Result<u64
     Ok(token)
 }
 
-/// Register intent to read the journal `file` for a recovery of `path`
-/// (WS-22).
+/// Register intent to read the journal `file` for a recovery of `path`.
 pub(crate) fn stage_journal(
     lua: &Lua,
     file: Utf8PathBuf,
@@ -640,12 +637,12 @@ pub(crate) fn stage_journal(
 }
 
 /// Claim `path` for a write or removal that no staged entry describes: the
-/// crash-recovery journal's own jobs (WS-20), which run outside any command.
-/// The claim joins the one-writer-per-path set, so a save, an `iota.fs` job
-/// or another journal job on the same file waits its turn and the shutdown
-/// drain waits for it (AL2-5). `false` when a write to `path` is already in
-/// flight. The C-g sweep never touches a claim: only [`release_path`], from
-/// the job, clears it.
+/// crash-recovery journal's own jobs, which run outside any command. The
+/// claim joins the one-writer-per-path set, so a save, an `iota.fs` job or
+/// another journal job on the same file waits its turn and the shutdown drain
+/// waits for it. `false` when a write to `path` is already in flight. The C-g
+/// sweep never touches a claim: only [`release_path`], from the job, clears
+/// it.
 pub(crate) fn claim_path(staging: &IoStaging, path: &Utf8Path) -> bool {
     let mut inner = staging.inner.lock();
     if inner.writes_in_flight.contains(path) {
@@ -668,10 +665,10 @@ pub(crate) fn release_path(staging: &IoStaging, path: &Utf8Path) {
     }
 }
 
-/// Resolve a yielded token into the job to spawn (AL2-1). A write's or put's
-/// payload is *taken* (a write's entry stays for `commit_save`; a put's goes
-/// when it lands); a read, listing, text read, removal or journal read
-/// yields what its job needs.
+/// Resolve a yielded token into the job to spawn. A write's or put's payload
+/// is *taken* (a write's entry stays for `commit_save`; a put's goes when it
+/// lands); a read, listing, text read, removal or journal read yields what its
+/// job needs.
 pub(crate) fn begin_job(lua: &Lua, token: u64) -> IoJobStart {
     let Some(staging) = lua.app_data_ref::<IoStaging>() else {
         return IoJobStart::Unknown;
@@ -816,7 +813,7 @@ pub(crate) fn consume_listed(lua: &Lua, token: u64) -> Option<Vec<DirEntryInfo>>
 }
 
 /// Job side: stash a listing's result. If the placeholder is gone (a C-g
-/// sweep cleared it, AL2-7), the result is dropped. Off-thread.
+/// sweep cleared it), the result is dropped. Off-thread.
 pub(crate) fn stash_listed(staging: &IoStaging, token: u64, entries: Vec<DirEntryInfo>) {
     let mut inner = staging.inner.lock();
     if matches!(inner.entries.get(&token), Some(Staged::PendingList { .. })) {
@@ -918,7 +915,7 @@ pub(crate) fn stash_journal(staging: &IoStaging, token: u64, recovered: Recovere
 
 /// Job side: a whole-file write finished, landed or not. The entry goes (no
 /// commit reads it) and the in-flight marker clears, waking drainers if that
-/// empties the set (AL2-5). Off-thread.
+/// empties the set. Off-thread.
 pub(crate) fn finish_put(staging: &IoStaging, token: u64, path: &Utf8Path) {
     let drained = {
         let mut inner = staging.inner.lock();
@@ -1021,8 +1018,8 @@ pub(crate) async fn remove_path(path: &Utf8Path) -> Result<(), String> {
 /// Job side: record a write's completion — `landed` is the identity of the
 /// written file, or `None` on error, when the entry is removed (no
 /// `commit_save` will run). Either way the in-flight marker clears and, if
-/// that empties the set, drainers are woken (AL2-5). Off-thread: takes an
-/// owned handle, never `lua`.
+/// that empties the set, drainers are woken. Off-thread: takes an owned handle,
+/// never `lua`.
 pub(crate) fn finish_write(
     staging: &IoStaging,
     token: u64,
@@ -1052,7 +1049,7 @@ pub(crate) fn finish_write(
 }
 
 /// Job side: stash a read's decoded result. If the placeholder is gone (a C-g
-/// sweep cleared it, AL2-7), the result is dropped. Off-thread.
+/// sweep cleared it), the result is dropped. Off-thread.
 pub(crate) fn stash_loaded(staging: &IoStaging, token: u64, loaded: LoadedFile) {
     let mut inner = staging.inner.lock();
     if matches!(inner.entries.get(&token), Some(Staged::PendingRead { .. })) {
@@ -1096,7 +1093,7 @@ pub fn pending_writes(lua: &Lua) -> usize {
     }
 }
 
-/// Block until every in-flight write has landed, or `timeout` elapses (AL2-5).
+/// Block until every in-flight write has landed, or `timeout` elapses.
 /// `true` if drained, `false` on timeout. The serve loop calls this at every
 /// return point so a `quit`/`shutdown` cannot silently drop a save that a
 /// runtime shutdown would otherwise abort mid-rename. No [`IoStaging`] installed
@@ -1116,25 +1113,23 @@ pub fn drain_writes(lua: &Lua, timeout: Duration) -> bool {
     true
 }
 
-/// The C-g sweep's IO leg (`docs/async-loop.org` §9, CG1-5): drop every staged
-/// read and stash, and evict any [`Staged::Write`] whose path is no longer in
-/// flight. Its write landed but the committing command is gone, so the
-/// metadata would otherwise leak (the §8.4 orphan). A write whose job is
-/// running is left alone, because its payload already moved into the job,
-/// which completes and clears its own marker regardless (AL2-5), so a shutdown
-/// [`drain_writes`] still accounts for it; the entry it leaves behind is one
-/// bounded orphan for the next sweep. A write or put that was staged but
-/// never spawned — its payload still here, because the yield after staging
-/// never reached the dispatcher — has no job to clear its marker, so the
-/// sweep frees the path itself.
+/// The C-g sweep's IO leg (`docs/async-loop.org`): drop every staged read and
+/// stash, and evict any [`Staged::Write`] whose path is no longer in flight.
+/// Its write landed but the committing command is gone, so the metadata would
+/// otherwise leak as an orphan. A write whose job is running is left alone,
+/// because its payload already moved into the job, which completes and clears
+/// its own marker regardless, so a shutdown [`drain_writes`] still accounts for
+/// it; the entry it leaves behind is one bounded orphan for the next sweep. A
+/// write or put that was staged but never spawned — its payload still here,
+/// because the yield after staging never reached the dispatcher — has no job
+/// to clear its marker, so the sweep frees the path itself.
 ///
 /// An evicted write that landed still wrote the file, so its identity is
-/// recorded on the buffer as `commit_save` would have (F1-1), because
-/// otherwise the watcher would take the editor's own write for another
-/// program's (WS-16). Only the `modified` flag, which the canceled command
-/// never got to clear, stays. A save-as is the exception: canceled before its
-/// commit, it leaves the buffer on the file it had, which the write says
-/// nothing about.
+/// recorded on the buffer as `commit_save` would have, because otherwise the
+/// watcher would take the editor's own write for another program's. Only the
+/// `modified` flag, which the canceled command never got to clear, stays. A
+/// save-as is the exception: canceled before its commit, it leaves the buffer
+/// on the file it had, which the write says nothing about.
 pub fn clear(lua: &Lua) {
     let Some(staging) = lua.app_data_ref::<IoStaging>() else {
         return;
@@ -1304,7 +1299,7 @@ mod tests {
 
     #[test]
     fn a_landed_write_hands_its_identity_to_the_commit() {
-        // F1-1: the job records what it wrote on the entry, and the resumed
+        // The job records what it wrote on the entry, and the resumed
         // `commit_save` reads it back off the consumed write.
         let lua = lua_with_staging();
         let token = stage_write(
@@ -1419,8 +1414,8 @@ mod tests {
 
     #[test]
     fn clear_sweeps_a_pending_list() {
-        // The C-g sweep (AL2-7): a swept placeholder drops the eventual
-        // stash, and the consume on a resumed-then-canceled path is None.
+        // The C-g sweep: a swept placeholder drops the eventual stash, and the
+        // consume on a resumed-then-canceled path is None.
         let lua = lua_with_staging();
         let token = stage_list(&lua, Utf8PathBuf::from("/d")).unwrap();
         clear(&lua);
@@ -1466,9 +1461,9 @@ mod tests {
 
     #[test]
     fn clear_evicts_a_landed_but_uncommitted_write() {
-        // §9 CG1-5: the write landed (its in-flight marker cleared) but the
-        // committing command was canceled. The leftover metadata is the §8.4
-        // orphan and must go, or every canceled save leaks an entry forever.
+        // The write landed (its in-flight marker cleared) but the committing
+        // command was canceled. The leftover metadata is an orphan and must
+        // go, or every canceled save leaks an entry forever.
         let lua = lua_with_staging();
         let token = stage_write(
             &lua,
@@ -1766,7 +1761,7 @@ mod tests {
         assert_eq!(bytes, vec![1, 2, 3]);
     }
 
-    // ── Phase 11 PS-1: the `iota.fs` jobs (docs/workspaces_sessions.org WS-15) ──
+    // ── the `iota.fs` jobs (docs/workspaces_sessions.org) ──────────────
 
     #[test]
     fn a_put_shares_the_one_writer_per_path_rule_with_saves() {
@@ -1991,9 +1986,9 @@ mod tests {
         remove_path(&target).await.unwrap();
     }
 
-    /// A journal job claims its file with no staged entry (WS-20). The C-g
-    /// sweep must not free the path under it: only the job's release does,
-    /// and until then another writer waits and shutdown waits for it.
+    /// A journal job claims its file with no staged entry. The C-g sweep must
+    /// not free the path under it: only the job's release does, and until
+    /// then another writer waits and shutdown waits for it.
     #[test]
     fn the_cancel_sweep_leaves_a_claim_to_its_job() {
         let lua = lua_with_staging();

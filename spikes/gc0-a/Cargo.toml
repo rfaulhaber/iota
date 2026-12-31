@@ -1,5 +1,5 @@
-# GC-0 spike A (throwaway): its own workspace, deliberately outside the root
-# workspace and its lint wall — spike code may unwrap/println freely.
+# Rendering-stack spike A (throwaway): its own workspace, deliberately outside
+# the root workspace and its lint wall — spike code may unwrap/println freely.
 [package]
 name = "gc0-a"
 version = "0.0.0"

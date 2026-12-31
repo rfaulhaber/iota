@@ -1,4 +1,4 @@
-# Grapheme fixture (docs/text-units.org TU-8), shared by iota-core, iota-tui and iota-gui tests.
+# Grapheme fixture (docs/text-units.org), shared by iota-core, iota-tui and iota-gui tests.
 # Tab-separated: label, code points (hex), cluster starts as scalar indices followed by the
 # scalar count, terminal cells. Boundaries follow UAX #29 extended grapheme clusters (with the
 # Unicode 15.1 Indic conjunct rule GB9c); cells follow the TUI's painter (ratatui's Paragraph):

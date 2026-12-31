@@ -1,5 +1,5 @@
 -- iota standard library (core): the settings that decide how a buffer's text
--- is drawn (docs/display.org DV-18).
+-- is drawn (docs/display.org).
 --
 -- The engine half (crates/iota-lua/display.rs) keeps what each buffer resolved
 -- to and asks again only after `iota.display.__touch()`, which every module

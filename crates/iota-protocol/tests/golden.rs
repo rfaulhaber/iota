@@ -1,10 +1,9 @@
 //! Golden-message corpus: pins the MessagePack wire format (DESIGN §6.4).
 //!
 //! Each test encodes a representative message and compares the bytes against
-//! a pinned hex string. A failure means the wire format changed. Before the
-//! Phase 5 freeze that may be intentional, and the fix is to update the pin
-//! from the hex the assertion prints. After the freeze it is a compatibility
-//! break and needs a protocol version bump instead.
+//! a pinned hex string. A failure means the wire format of a pinned message
+//! changed: a compatibility break, which needs a protocol version bump as well
+//! as the new pin the assertion prints (`version.rs`).
 //!
 //! Decoding is also checked (pin → message), so the corpus catches asymmetric
 //! codec changes and stale pins alike.
@@ -134,8 +133,8 @@ fn view_delta_notification() {
     );
 }
 
-/// TS-3: a palette extension carrying a real color, as the server pushes it
-/// when highlight styles are interned.
+/// A palette extension carrying a real color, as the server pushes it when
+/// highlight styles are interned.
 #[test]
 fn styled_style_table_notification() {
     assert_golden(
@@ -162,9 +161,9 @@ fn styled_style_table_notification() {
     );
 }
 
-/// GC-P: the GU-1 widening, with an undercurl that has its own color (the
-/// diagnostics squiggle) and a double-underlined strikethrough entry, pinning
-/// the [`UnderlineKind`] variant encoding.
+/// The underline and strikethrough fields of [`Style`]: an undercurl that has
+/// its own color (the diagnostics squiggle) and a double-underlined
+/// strikethrough entry, pinning the [`UnderlineKind`] variant encoding.
 #[test]
 fn widened_style_table_notification() {
     assert_golden(
@@ -206,7 +205,7 @@ fn widened_style_table_notification() {
     );
 }
 
-/// TS-3: a delta whose line carries multiple styled runs.
+/// A delta whose line carries multiple styled runs.
 #[test]
 fn highlighted_view_delta_notification() {
     assert_golden(
@@ -264,7 +263,7 @@ fn view_snapshot_notification() {
     );
 }
 
-// ── ServerNotification: remaining catalog variants (P4-28) ─────────
+// ── ServerNotification: remaining catalog variants ─────────────────
 
 #[test]
 fn status_update_notification() {
@@ -342,11 +341,8 @@ fn view_info_notification() {
     );
 }
 
-// The first post-freeze additions (CP-1, (2,0) → (2,1)): both anchor
-// variants are pinned from the start. `EchoArea` is unused until the
-// commandline site (CS-4), but anchors encode positionally-adjacent enum
-// data and a late variant would break exhaustive clients (the GU-1
-// lesson).
+// The panel messages, with a pin for each anchor variant: `Text`, and
+// `EchoArea` for completion at the command line.
 
 #[test]
 fn panel_update_notification() {
@@ -413,7 +409,7 @@ fn shutdown_notification() {
     );
 }
 
-// ── ServerRequest: server-initiated requests (P4-21/22) ────────────
+// ── ServerRequest: server-initiated requests ───────────────────────
 
 #[test]
 fn prompt_request() {
@@ -530,7 +526,7 @@ fn attach_view_response() {
     );
 }
 
-// ── ClientNotification: remaining catalog variants (P4-28) ─────────
+// ── ClientNotification: remaining catalog variants ─────────────────
 
 #[test]
 fn detach_view_notification() {
@@ -600,7 +596,7 @@ fn mouse_notification() {
     );
 }
 
-// ── Hints and places (docs/display.org DV-2) ───────────────────────
+// ── Hints and places (docs/display.org) ────────────────────────────
 
 #[test]
 fn line_update_with_hints() {
@@ -745,17 +741,17 @@ fn incompatible_version_error_response() {
     );
 }
 
-// ── Corpus digest (G5-5) ─────────────────────────────────────────────
+// ── Corpus digest ────────────────────────────────────────────────────
 
 /// Self-scans this file for the pinned hex literals and checks their FNV-1a
 /// 64 digest against [`iota_protocol::GOLDEN_CORPUS_DIGEST`].
 ///
 /// Without this test, an edited pin and a broken codec both just look like a
 /// failing `cargo test`, indistinguishable from each other and from an
-/// intentional pre-freeze update. With it, any pin edit, deliberate or
-/// accidental, also fails *this* test, and the only way to make it pass again
-/// is to update `GOLDEN_CORPUS_DIGEST` in `version.rs`, the file that states
-/// the freeze policy and whose `PROTOCOL_VERSION` the change must justify.
+/// intentional wire change. With it, any pin edit, deliberate or accidental,
+/// also fails *this* test, and the only way to make it pass again is to update
+/// `GOLDEN_CORPUS_DIGEST` in `version.rs`, the file that states the
+/// compatibility rules and whose `PROTOCOL_VERSION` the change must justify.
 #[test]
 fn corpus_digest_is_pinned_beside_the_version() {
     const SOURCE: &str = include_str!("golden.rs");

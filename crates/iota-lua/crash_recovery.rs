@@ -1,7 +1,7 @@
 //! Lua-level tests for the crash-recovery policy
-//! (`docs/workspaces_sessions.org` WS-20..WS-22): the restore-time and
-//! edit-time offers, `recover-list` / `recover-discard`, the session's
-//! `journal-tick` save and the hot-exit report.
+//! (`docs/workspaces_sessions.org`): the restore-time and edit-time offers,
+//! `recover-list` / `recover-discard`, the session's `journal-tick` save and
+//! the hot-exit report.
 //!
 //! A crash is simulated by fabricating *foreign* journals: files under
 //! `<state>/journal/` written under an instance name this process never had,

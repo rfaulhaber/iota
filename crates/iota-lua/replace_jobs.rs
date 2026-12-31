@@ -1,5 +1,5 @@
-//! Staging for the gather-async / apply-sync `replace_all` (`docs/search.org`
-//! §8.1, Slice SR-7).
+//! Staging for the gather-async / apply-sync `replace_all`
+//! (`docs/search.org`).
 //!
 //! A `replace_all` on a buffer over `SEARCH_SYNC_MAX` must not materialize
 //! and scan the whole rope on the interactive path. Instead the command
@@ -8,8 +8,8 @@
 //! into a scheduler job that builds the op batch off-thread and stashes it
 //! back under the same token; `buffer:commit_replace` consumes it on the
 //! resumed segment and applies under a version guard. Lua only ever sees the
-//! opaque token, as with `io_effects` (AL2-1), so ops and snapshots never
-//! cross the boundary.
+//! opaque token, as with `io_effects`, so ops and snapshots never cross the
+//! boundary.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -35,7 +35,7 @@ pub(crate) struct GatherPayload {
 struct Entry {
     buffer: BufferId,
     /// Buffer version the snapshot was taken at; `commit_replace` refuses the
-    /// ops when the live buffer has moved past it (raw offsets, S-3).
+    /// ops when the live buffer has moved past it (raw offsets).
     version: u64,
     /// `Some` until the effect arm hands it to the job.
     payload: Option<GatherPayload>,
@@ -163,11 +163,10 @@ pub(crate) fn take_result(lua: &Lua, token: u64) -> Option<GatherOutcome> {
     }
 }
 
-/// Drop every staged gather. This is the C-g sweep hook (the
-/// `io_effects::clear` / `project_search::clear` asymmetry): a command
-/// canceled while parked leaks its entry until this runs. Gathers are pure
-/// reads, so everything is droppable. Unused until global cancellation is
-/// wired (the AL-1 gap).
+/// Drop every staged gather. This is the C-g sweep hook, beside
+/// `io_effects::clear` and `project_search::clear`: a command canceled while
+/// parked leaks its entry until this runs. Gathers are pure reads, so
+/// everything is droppable.
 pub fn clear(lua: &Lua) {
     if let Some(staging) = lua.app_data_ref::<ReplaceStaging>() {
         staging.inner.lock().entries.clear();

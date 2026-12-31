@@ -1,5 +1,5 @@
-//! Whether a caret was moved since it was last looked at (docs/display.org
-//! DV-13): what makes a window follow it.
+//! Whether a caret was moved since it was last looked at (docs/display.org):
+//! what makes a window follow it.
 
 use crate::buffer::Buffer;
 use crate::error::Result;

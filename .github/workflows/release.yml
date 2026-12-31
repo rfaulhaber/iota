@@ -1,10 +1,9 @@
 name: Release
 
 # A pushed `v*` tag builds the release binaries and drafts a GitHub release
-# carrying them (docs/documentation_and_polish.org DP-30). The release stays
-# a draft until a person publishes it. A tag with a pre-release suffix
-# (`v1.0.0-rc1`) drafts a pre-release; use one to dry-run the workflow before
-# the real tag.
+# carrying them (docs/releasing.org). The release stays a draft until a person
+# publishes it. A tag with a pre-release suffix (`v1.0.0-rc1`) drafts a
+# pre-release; use one to dry-run the workflow before the real tag.
 
 on:
   push:

@@ -1,5 +1,5 @@
--- The display gallery (docs/display.org §9): `:gallery` opens one buffer and
--- one panel that show every way iota can draw beyond plain text, to look at in
+-- The display gallery (docs/display.org): `:gallery` opens one buffer and one
+-- panel that show every way iota can draw beyond plain text, to look at in
 -- each client, and `:gallery-grid` a buffer in a cell grid.
 --
 --   IOTA_CONFIG=examples/display_gallery iota        then :gallery

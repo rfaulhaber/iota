@@ -1,4 +1,4 @@
-//! The JSON-RPC 2.0 message model for the language-server wire (L-1).
+//! The JSON-RPC 2.0 message model for the language-server wire.
 //!
 //! Params and results stay [`serde_json::Value`] at this layer. Typed
 //! interpretation belongs to the feature shims, which know which method

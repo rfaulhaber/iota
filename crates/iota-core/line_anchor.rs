@@ -1,5 +1,5 @@
 //! Line anchors: lines kept by identity as the buffer changes, for what is
-//! attached to a whole line (docs/display.org DV-17).
+//! attached to a whole line (docs/display.org).
 //!
 //! No pair of [marks](crate::mark) can hold a line: which of its text is still
 //! the line's own depends on where newlines were typed and deleted, and that

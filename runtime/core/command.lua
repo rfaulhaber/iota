@@ -10,28 +10,27 @@ iota.command.__defs = iota.command.__defs or {}
 -- flat name → function table because its consumers call the stored value
 -- directly: `iota.command.run` below, the trie walk's string-run lookup, vim's
 -- ex aliases, and the Rust `command_def`/`command_function` lookups
--- (docs/keybinding_packages.org K-3).
+-- (docs/keybinding_packages.org).
 -- name → { desc, params, source, alias }: `source` is the chunk that defined
 -- the command (`iota.__loading`, which each loader sets to the runtime file,
 -- the package name or the config path while it runs the chunk;
--- docs/documentation_and_polish.org DP-2), and `alias` names the target of an
--- alias (DP-4).
+-- docs/help.org), and `alias` names the target of an alias.
 iota.command.__meta = iota.command.__meta or {}
--- The raw bodies of commands that declare `params` (docs/commands.org MX-2):
+-- The raw bodies of commands that declare `params` (docs/commands.org):
 -- for those, `__defs` holds the interactive front door below, and the body
 -- is looked up here at call time, so a command redefined during a read runs
 -- its new body.
 iota.command.__bodies = iota.command.__bodies or {}
 
--- ── Parameters (docs/commands.org §3) ─────────────────────────────────
+-- ── Parameters (docs/commands.org) ────────────────────────────────────
 --
 -- A command may declare what it takes as data: `params` is an array, and
 -- position i of it is argument i of the body after `ctx`. Each entry is
 -- `{ name, type?, choices?, prompt?, optional?, default?, complete?,
 -- validate?, history? }`. The registry handles missing arguments:
 -- what a caller passed on `ctx.args` is coerced against the declaration,
--- and whatever is missing or invalid is read in the command-line state
--- (MX-3), one entry with N prompts, before the body runs.
+-- and whatever is missing or invalid is read in the command-line state,
+-- one entry with N prompts, before the body runs.
 
 local PARAM_TYPES = {
   string = true, number = true, path = true, buffer = true,
@@ -58,10 +57,9 @@ local function check_params(name, params)
 end
 
 -- Coerce `raw` (a string from a prompt or the invocation line, or a value a
--- Lua caller passed) for `param` (§3.1), or the parameter's own `validate`.
--- Returns the value, or nil plus the message to re-prompt with. Types
--- validate only what a registry can decide (MX-5); an empty answer is a
--- value only for `string`.
+-- Lua caller passed) for `param`, or the parameter's own `validate`. Returns
+-- the value, or nil plus the message to re-prompt with. Types validate only
+-- what a registry can decide; an empty answer is a value only for `string`.
 function iota.command.__coerce(param, raw, ctx, sofar)
   if param.validate then
     local ok, value, message = pcall(param.validate, raw, ctx, sofar)
@@ -94,7 +92,7 @@ function iota.command.__coerce(param, raw, ctx, sofar)
   return raw
 end
 
--- `optional` and `default`, evaluated under pcall (MX-6): a callback that
+-- `optional` and `default`, evaluated under pcall: a callback that
 -- raises cancels the invocation with its message.
 function iota.command.__optional(param, ctx)
   if type(param.optional) == "function" then
@@ -119,7 +117,7 @@ function iota.command.__default(param, ctx, sofar)
 end
 
 -- Call `name`'s body with the values, in parameter order (trailing nils
--- arrive through the declared count). The body is looked up now (MX-10).
+-- arrive through the declared count). The body is looked up at call time.
 local function call_body(name, ctx, values, n)
   local body = iota.command.__bodies[name]
   if body == nil then
@@ -145,8 +143,8 @@ function iota.command.__sofar(read, upto)
   return sofar_before(read.params, read.values, upto)
 end
 
--- The interactive front door stored in `__defs` for a command with `params`
--- (§4): coerce the positional strings on `ctx.args`, call the body at once
+-- The interactive front door stored in `__defs` for a command with `params`:
+-- coerce the positional strings on `ctx.args`, call the body at once
 -- when every required parameter is satisfied (in the caller's segment, as a
 -- plain body runs), else hand the pending ones to the reader with a
 -- continuation. Named keys on `ctx.args` (vim's `force`) stay for the body.
@@ -186,7 +184,7 @@ local function front_door(name, params)
   end
 end
 
--- The reader's continuation (MX-10): the body's context is the entry
+-- The reader's continuation: the body's context is the entry
 -- context refreshed. `buffer` is re-read from the view (a demoted command may
 -- have swapped it), `state` is the resting state the reader returned to, `key`
 -- and `text` are cleared, `count` and `register` are as captured, and `args`
@@ -281,7 +279,7 @@ end
 
 -- Register `fn` as command `name`. `opts` (optional): `{ desc = "one line",
 -- params = { … } }`, giving the user-facing description `list-commands` and
--- `describe-key` show, and the parameter declaration above (MX-1). With
+-- `describe-key` show, and the parameter declaration above. With
 -- `params` the body is called as `fn(ctx, v1, …, vn)` and `__defs` holds
 -- the front door; without, `fn` is stored raw and the hot path of a bound
 -- command gains no call. Redefining a command replaces all three tables,
@@ -304,11 +302,11 @@ function iota.command.define(name, fn, opts)
   end
 end
 
--- Make `name` run `target`'s definition (docs/documentation_and_polish.org
--- DP-4): the same callable in `__defs` (a front door keeps reading its
--- target's parameters, a raw body runs as is), with `{ alias = target }`
--- beside it, so `list-commands` and `describe-command` show the alias as one
--- entry rather than as a second command. The target must already exist.
+-- Make `name` run `target`'s definition (docs/help.org): the same callable in
+-- `__defs` (a front door keeps reading its target's parameters, a raw body
+-- runs as is), with `{ alias = target }` beside it, so `list-commands` and
+-- `describe-command` show the alias as one entry rather than as a second
+-- command. The target must already exist.
 function iota.command.alias(name, target)
   assert(type(name) == "string", "alias name must be a string")
   assert(type(target) == "string", "alias target must be a string")
@@ -340,8 +338,7 @@ end
 -- Look up and run a registered command by name, mirroring the Rust
 -- `feed_command` convention: `args` (an array of strings) becomes `ctx.args`.
 -- An unknown name reports a message and returns rather than raising, so a
--- mistyped command (e.g. from the `:` prompt) cannot crash the editor
--- (CLAUDE.md decision 12).
+-- mistyped command (e.g. from the `:` prompt) cannot crash the editor.
 function iota.command.run(ctx, name, args)
   local fn = iota.command.__defs[name]
   if fn == nil then
@@ -353,7 +350,7 @@ function iota.command.run(ctx, name, args)
 end
 
 -- Queue `fn` to run as its own dispatched command after the current segment
--- (docs/completion.org CS-3): a fresh coroutine with full yield-demotion
+-- (docs/completion.org): a fresh coroutine with full yield-demotion
 -- rights, owned by the queueing segment's owner. This is how synchronous
 -- policy code (a sweep consult, a trigger) hands off work that needs to
 -- park, since it cannot yield itself and a spawned command can. The server
@@ -365,7 +362,7 @@ function iota.command.spawn(fn)
   queue[#queue + 1] = fn
 end
 
--- Global cancel (async-loop.org §9, CG1-8): drop whatever is pending. That is
+-- Global cancel (docs/async-loop.org): drop whatever is pending. That is
 -- the view's half-typed operator, then every demoted command and its
 -- background work via the server's C-g sweep. Non-yielding by design: a cancel
 -- that parked would be swept by its own trigger. The operator reset only fires
@@ -387,7 +384,7 @@ function iota.async.echo(text)
   return coroutine.yield({ __effect = "echo", text = text })
 end
 
--- Server-initiated requests (P4-21). Unlike `iota.async.*`, these do not spawn a
+-- Server-initiated requests. Unlike `iota.async.*`, these do not spawn a
 -- background job: the yielded effect is relayed to the acting client as a
 -- protocol request and the command resumes with the client's answer. Both demote
 -- the command on their yield like any async primitive.
@@ -399,26 +396,27 @@ function iota.prompt(message, default)
 end
 
 -- Read the client's clipboard, resuming with the text or `nil` if unavailable.
--- `write` is installed in Rust (fire-and-forget, P4-22); `or {}` keeps whichever
+-- `write` is installed in Rust (fire-and-forget); `or {}` keeps whichever
 -- install ran first from clobbering the other.
 iota.clipboard = iota.clipboard or {}
 function iota.clipboard.read(register)
   return coroutine.yield({ __effect = "clipboard_read", register = register })
 end
 
--- File IO as a yield effect (async-loop.org §8). Both shims work the same way:
+-- File IO as a yield effect (docs/async-loop.org). Both shims work the same way:
 -- a synchronous primitive stages the operation (returning an opaque token), the
 -- command demotes on the yield while the atomic write / read runs in the
 -- background domain, and a synchronous primitive applies the result on resume.
--- Bytes never cross into Lua (AL2-1); the yield resumes multi-value (`true` /
--- `nil, message`, AL2-2).
+-- Bytes never cross into Lua; the yield resumes multi-value (`true` /
+-- `nil, message`).
 iota.io = iota.io or {}
 
 -- Every shim below stages first and parks second. If the yield never reaches
 -- the dispatcher (a call from the top level of init.lua, from a hook Rust
 -- fires outside any coroutine, or from a coroutine of the caller's own), a
--- write's one-writer-per-path marker would outlive the process. A context
--- that cannot park is therefore refused before anything is staged.
+-- write's one-writer-per-path marker would stay set for the rest of the
+-- process's life. A context that cannot park is therefore refused before
+-- anything is staged.
 local function must_park(name)
   if not coroutine.isyieldable() then
     error(name .. ": must run inside a command (it parks)", 3)
@@ -430,7 +428,7 @@ end
 -- leaves the buffer on the file it had. Returns the status on success or
 -- `nil, { code, message }` on refusal (lossy/no-path/in-flight), a write failure
 -- (`io_write`), a file that changed on disk since the buffer read it
--- (`changed_on_disk`, async-loop.org §8.5) or one this process may not write
+-- (`changed_on_disk`, docs/async-loop.org) or one this process may not write
 -- (`read_only`). Those two carry the file that was found as `seen`; passed back
 -- as `opts.seen` once the user agrees, it lets the save replace that file, and a
 -- file written since is refused again. `opts.force` skips both checks. A
@@ -450,7 +448,7 @@ function iota.io.save(view, path, opts)
 end
 
 -- List a directory's entries as `{ { name, dir } … }`, sorted by name. The
--- completion path source uses this listing (docs/completion.org §6, CS-4).
+-- completion path source uses this listing (docs/completion.org).
 -- Relative paths resolve like `:e` does (against the server's working
 -- directory). Parks on the listing; returns `nil, { code, message }` on
 -- failure or when the staged result was swept (C-g) before the resume
@@ -487,13 +485,13 @@ function iota.io.edit(view, path)
   return view:apply_load(token)
 end
 
--- Whole files for the editor's own state (docs/workspaces_sessions.org
--- WS-15): sessions, journals, anything under `iota.paths.state`. The text
--- crosses into Lua here (the one exception to AL2-1, capped in the engine at
--- a few megabytes), so these are for state files, never for editing. Each
--- parks once; each returns `nil, { code, message }` on failure or when the
--- staged result was swept (C-g) before the resume consumed it. Relative
--- paths resolve against the server's working directory.
+-- Whole files for the editor's own state (docs/workspaces_sessions.org):
+-- sessions, journals, anything under `iota.paths.state`. The text crosses
+-- into Lua here (the one exception to keeping file bytes out of Lua, capped in
+-- the engine at a few megabytes), so these are for state files, never for
+-- editing. Each parks once; each returns `nil, { code, message }` on failure
+-- or when the staged result was swept (C-g) before the resume consumed it.
+-- Relative paths resolve against the server's working directory.
 iota.fs = iota.fs or {}
 
 local function fs_unavailable()
@@ -519,7 +517,7 @@ function iota.fs.read(path)
 end
 
 -- Write `text` to `path` atomically, creating parent directories. One writer
--- per path (AL2-3) is shared with buffer saves: a write to a path with one in
+-- per path is shared with buffer saves: a write to a path with one in
 -- flight is refused (`write_in_flight`), not queued. With `opts.backup` a file
 -- already there is first renamed to `<path>.bak` (`.bak2` and so on when that
 -- name is taken); if it cannot be, nothing is written.
@@ -559,11 +557,11 @@ end
 
 -- Quitting or shutting down runs `before-quit` first so a session can be
 -- written from inside the quitting command's coroutine
--- (workspaces_sessions.org WS-13); the effect is pushed only after every
+-- (docs/workspaces_sessions.org); the effect is pushed only after every
 -- handler (and any write it parked on) has finished.
 --
 -- Before either, when the server is about to stop, the journals are written.
--- If unsaved text would still be lost with it (WS-21), the person is asked, and
+-- If unsaved text would still be lost with it, the person is asked, and
 -- any answer but yes cancels. `opts.force` skips the question, and a context
 -- that cannot park is not asked: it has nobody to wait for.
 local function may_leave(kind, opts)

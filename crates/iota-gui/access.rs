@@ -1,14 +1,14 @@
-//! The AccessKit tree source (GC-5, GU-9/GU-13): a pure builder from the
-//! client read model — visible cached lines, cursor, chrome — to a full
-//! `TreeUpdate`. The tree exposes the viewport, not the document (GU-13):
-//! one text container per layout window, one text run per visible row,
-//! the primary caret as a degenerate text selection.
+//! The AccessKit tree source: a pure builder from the client read model —
+//! visible cached lines, cursor, chrome — to a full `TreeUpdate`. The tree
+//! exposes the viewport, not the document: one text container per layout
+//! window, one text run per visible row, the primary caret as a degenerate
+//! text selection.
 //!
 //! Everything here is data-in/data-out so the tree logic unit-tests without
 //! a font system or a window; `lib.rs` assembles the inputs from the client
-//! cache and the shaped layouts (the same buffers paint uses, which extends
-//! GU-7's one-layout invariant to the AT) and only inside `update_if_active`,
-//! so a session with no assistive technology does none of this work.
+//! cache and the shaped layouts (the same buffers paint uses, so the AT reads
+//! the same layout as paint) and only inside `update_if_active`, so a session
+//! with no assistive technology does none of this work.
 
 use accesskit::{
     Live, Node, NodeId, Rect, Role, TextDirection, TextPosition, TextSelection, Tree, TreeId,
@@ -65,9 +65,9 @@ pub(crate) struct AccessWin {
     pub label: String,
     /// Text rect in physical px: x, y, w, text height (status row excluded).
     pub rect: (f32, f32, f32, f32),
-    /// The window's horizontal scroll in physical px (DP-16): line geometry
-    /// is line-origin-relative, and the origin sits that far left of the
-    /// rect's edge.
+    /// The window's horizontal scroll in physical px: line geometry is
+    /// line-origin-relative, and the origin sits that far left of the rect's
+    /// edge.
     pub left_px: f32,
     pub focused: bool,
     /// The primary cursor as (line, char column), set only for the focused
@@ -80,8 +80,8 @@ pub(crate) struct AccessWin {
     pub panel: Option<AccessPanel>,
 }
 
-/// A floating panel (docs/display.org DV-11), one string per row. It never
-/// owns focus: the keys that move its selection go to the text.
+/// A floating panel (docs/display.org), one string per row. It never owns
+/// focus: the keys that move its selection go to the text.
 pub(crate) struct AccessPanel {
     /// The box its rows are in, in physical px: x, y, width and height. It can
     /// be too low for all of them.
@@ -105,8 +105,8 @@ pub(crate) struct AccessLine {
     pub chars: Vec<(usize, f32, f32)>,
 }
 
-/// The live prompt overlay (GU-12): a modal dialog that takes tree focus just
-/// as it takes the keyboard.
+/// The live prompt overlay: a modal dialog that takes tree focus just as it
+/// takes the keyboard.
 pub(crate) struct AccessPrompt {
     pub message: String,
     pub text: String,

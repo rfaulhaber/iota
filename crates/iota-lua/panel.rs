@@ -1,11 +1,11 @@
 //! The generic anchored panel: a per-view producer store behind the one
-//! wire panel (docs/documentation_and_polish.org DP-12..DP-14).
+//! wire panel (`docs/help.org`).
 //!
 //! `render::panel` asks [`winner`] for the view's panel and [`epoch`] for
 //! the repaint signal. Completion keeps its own session store and panel
 //! builder (`completion.rs`) and is consulted first, so it always has the
-//! highest priority. It is a measured, gated subsystem (CP-11), and this
-//! module leaves it untouched. Every other producer
+//! highest priority. Its costs are measured and bounded, and this module
+//! leaves it untouched. Every other producer
 //! (hover, signature help, the code-action pick, which-key) is a row of
 //! this store, written from Lua through `iota.panel.show`.
 //!
@@ -47,7 +47,7 @@ pub struct ClickTarget {
     pub row: usize,
 }
 
-/// The engine half of the wire `PanelAnchor` (CP-1/CP-10): a text
+/// The engine half of the wire `PanelAnchor`: a text
 /// position (line, scalar column) or the echo area.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelDataAnchor {
@@ -74,7 +74,7 @@ pub(crate) fn push_span(
     }
 }
 
-/// The shipped producers' priorities (DP-12). Completion's 100 is implicit:
+/// The shipped producers' priorities. Completion's 100 is implicit:
 /// [`winner`] consults it before the store. A producer the table does not
 /// name sits between hover and signature help unless its `show` says
 /// otherwise.
@@ -89,7 +89,7 @@ fn default_priority(producer: &str) -> u8 {
 }
 
 /// The theme group a `panel.*` group paints as when the theme leaves it
-/// out, so no theme needs a change to show the new panels (DP-12).
+/// out, so no theme needs a change to show the panels.
 fn fallback_group(group: &str) -> Option<&'static str> {
     match group {
         "panel.text" => Some("completion.label"),
@@ -100,7 +100,7 @@ fn fallback_group(group: &str) -> Option<&'static str> {
     }
 }
 
-/// What the DP-13 sweep checks a text-anchored producer against: the
+/// What [`sweep`] checks a text-anchored producer against: the
 /// buffer and version its rows were computed for, and the anchor line the
 /// primary caret must stay on.
 #[derive(Debug, Clone, Copy)]
@@ -322,7 +322,7 @@ fn parse_spec(lua: &Lua, spec: &Table) -> mlua::Result<Spec> {
 }
 
 /// Scroll the rows so the selected one is on the page, the way completion
-/// pages its candidates (CP-1: the client does placement only). The third
+/// pages its candidates (the client does placement only). The third
 /// value is the index of the page's first row.
 fn page(rows: Vec<Row>, selected: Option<usize>, height: usize) -> (Vec<Row>, Option<u32>, usize) {
     let total = rows.len();
@@ -446,10 +446,11 @@ pub fn winner(lua: &Lua, view_id: ViewId) -> Option<PanelData> {
     panels.winner().map(|(_, producer)| producer.data.clone())
 }
 
-/// What a click on `row` of the panel `serial` names landed on (docs/display.org
-/// DV-12). `None` when that panel is no longer the one `view` shows, so a click
-/// never reaches a row that has since been replaced, and when no producer row is
-/// there: past the page, or on completion's `(clipped)` footer.
+/// What a click on `row` of the panel `serial` names landed on
+/// (`docs/display.org`). `None` when that panel is no longer the one `view`
+/// shows, so a click never reaches a row that has since been replaced, and
+/// when no producer row is there: past the page, or on completion's
+/// `(clipped)` footer.
 pub fn click_target(lua: &Lua, view_id: ViewId, serial: u64, row: u32) -> Option<ClickTarget> {
     if serial != epoch(lua, view_id) {
         return None;
@@ -479,7 +480,7 @@ pub fn epoch(lua: &Lua, view_id: ViewId) -> u64 {
     crate::completion::epoch(lua, view_id) + store
 }
 
-/// The per-segment sweep (DP-13): a text-anchored, non-sticky producer
+/// The per-segment sweep: a text-anchored, non-sticky producer
 /// closes when the primary caret left its anchor line or the buffer's
 /// version moved since its rows were computed. Runs before the segment's
 /// render, so a panel made stale by an edit above it is never painted.
