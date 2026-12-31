@@ -155,11 +155,11 @@ A whole-project review for bugs, security and performance ran before the tag. Wh
 - The GUI has the line-number column that the terminal client has. =display.line_numbers= set to false takes the numbers away in both, for everything, a workspace, a mode or one buffer.
 - The results window says what it shows: =Search results=, =Diagnostics=, =Buffers=, =Help: wrap=. It has no line numbers, and the paths and positions in it are colored.
 - =buffer= and =kill-buffer= take names with spaces, find a buffer by its name or its path, and refuse a text that fits several.
-- The GUI slides to where a page, a search or the wheel takes it. A move of a few lines goes there at once, and so does every page after the first while a page key is held, so the caret stays in sight. No row is blank during a slide, and text stays still when lines are added or removed above the window.
+- The GUI slides to where a page, a search or the wheel takes it when that is no more than a window away, and goes there at once when it is further. Following the caret by a few lines is at once too, and so is every page after the first while a page key is held, so the caret stays in sight. No row is blank during a slide, and text stays still when lines are added or removed above the window.
 - Two clients that show the same view no longer share one height. Each scrolls to the caret, and pages, by the height of its own window. Scrolling one still scrolls the others.
 - Scrolling past the end of a buffer stops on its last line. A scroll that would have gone past it used to be ignored.
 - The details beside a completion candidate and the notes in a panel are lighter, so that they can be read on the panel's background.
-- For extensions: a buffer can color ranges of its text, fill whole lines and put a sign beside a line, and all of it moves with the text. It can have a name of its own, and it can be laid out in cells like a terminal's screen. A theme group can be dim or reversed. =examples/display_gallery= shows all of it in one buffer (=IOTA_CONFIG=examples/display_gallery iota=, then =:gallery=). The functions are listed under *Changed* below.
+- For extensions: a buffer can color ranges of its text, fill whole lines and put a sign beside a line, and all of it moves with the text. It can have a name of its own, and it can be laid out in cells like a terminal's screen. A theme group can be dim or reversed. =examples/display_gallery= shows it: start =IOTA_CONFIG=examples/display_gallery iota= and run =:gallery=, or =:gallery-grid= for a buffer laid out in cells. The functions are listed under *Changed* below.
 
 ** Display (Phase 12, RS-4 and RS-5)
 - Tabs render at a tab stop. A tab-indented file — a Makefile, Go —

@@ -433,6 +433,8 @@ transient-UI framework's business, post-1.0); a dynamic grammar loader
   additive notification at a (2, 2) bump, built when a second
   client-local option asks for server authority. Not now.
 
+  /Superseded 2026-12-31:/ the line-number toggle is the setting =display.line_numbers=, which reaches a client as a hint on =ViewInfo= (=docs/display.org= DV-7, DV-18). There is no =ViewOptions= message, and the tab width is still each client's own.
+
   /Rationale:/ TU-7 — cells follow the painter. The client has the text
   and the width; the server has neither reason nor means to know a
   terminal's tab stops.

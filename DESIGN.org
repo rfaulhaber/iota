@@ -40,11 +40,7 @@ pub struct Editor {
   metadata (path, encoding, =lossy_load=, modified flag, version counter),
   attached modes, buffer-local settings, marks (§4.3). *Buffers do not own
   cursors.*
-- *View* — a viewport into exactly one buffer plus all per-observation
-  state: the *cursor list* (§3), view-local search highlights. Views
-  reference buffers by =BufferId= only. Where a window is scrolled to
-  belongs to the client's window on the view (§3.2), and whether lines wrap
-  is a setting of the buffer.
+- *View* — a viewport into exactly one buffer plus all per-observation state: the *cursor list* (§3), view-local search highlights. Views reference buffers by =BufferId= only. Where a window is scrolled to belongs to the client's window on the view (§3.2), and whether lines wrap is a setting of the buffer.
 - *ClientConn* — one protocol connection: its window layout (a tree of
   windows, each displaying a =ViewId=), negotiated protocol version,
   capabilities, and per-client UI state.

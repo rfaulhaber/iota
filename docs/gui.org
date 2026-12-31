@@ -303,6 +303,7 @@ glyphs, caret(s) per =CursorStyle= shape, then chrome. The smooth-
 scroll interpolator animates a pixel offset between the previous and
 current =top_line= (fed by =ViewDelta.scroll= when present, else the
 top-line difference), painting up to one extra line at each edge.
+/Superseded 2026-12-31: a =ViewDelta= has no =scroll= field. Every render carries the window's =Place= (=docs/display.org= DV-2), and the offset comes from how far the window's first row moved./
 
 *Chrome.* Status/message line at the bottom (TUI parity), =Prompt=
 as a real modal overlay — the affordance the TUI deferred at P4-23 —
@@ -333,7 +334,7 @@ through the window is worse than a cut. The decay law is exponential
 pixel): frame-rate independent, and retarget-friendly in a way
 fixed-duration easings are not. Touchpad pixel deltas are quantized
 to lines and re-smoothed by the same interpolator — a recorded
-roughness, acceptable until it isn't.
+roughness, acceptable until it isn't. /Superseded 2026-12-31: there is no =ViewDelta.scroll=. A window whose lines wrap moves and starts to slide at the turn of the wheel, because it holds the lines around it (=docs/display.org= DV-14); any other still waits for the answer. A window that follows its caret does not add up its slides, see "Sliding after the caret" below./
 
 While the offset is nonzero, paint extends the visible-line range
 past the grid edges (=y = (line − top) × line_h + offset=), reading

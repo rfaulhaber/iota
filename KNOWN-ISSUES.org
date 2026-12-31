@@ -69,9 +69,7 @@ window's cursor set, and a restored window's first render scrolls its
 caret into view — so you return to where you were, not necessarily to
 what you were looking at: a window scrolled to show context above or
 below the caret comes back with the caret placed by the follow-caret
-clamp. Scroll stays out by design: scroll intent flows through motions
-(=docs/tui.org= G1-2), and the session file does not record the first
-line.
+clamp. The session file does not record the first line.
 
 * TODO Buffers over 16 MiB have no crash-recovery journal
 
