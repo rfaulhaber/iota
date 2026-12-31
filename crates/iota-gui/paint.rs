@@ -6,12 +6,14 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use iota_client::gutter::fill_of;
+use iota_client::ViewState;
+use iota_client::gutter::{fill_of, gutter_cells, sign_of};
 use iota_client::panel::{PanelSpot, place_panel};
 use iota_protocol::{
-    CursorShape, Layout, Panel, PanelAnchor, PanelRow, Rgb, Style as ProtoStyle, StyleId,
+    CursorShape, Layout, LineHint, Panel, PanelAnchor, PanelRow, Rgb, Style as ProtoStyle, StyleId,
     StyledSpan, ViewId,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::gfx::{DEFAULT_FG, Quad, base_attrs, lin};
 use crate::metrics::CellMetrics;
@@ -537,7 +539,70 @@ pub(crate) struct WinRect {
     /// Height of the text region: the full rect, minus one row for the
     /// per-window status row in a real split (G3-6).
     pub text_h: f32,
+    /// Width of the gutter at the window's left edge, whose last cell is the
+    /// signs'.
+    pub gutter_w: f32,
     pub focused: bool,
+}
+
+impl WinRect {
+    /// This window with the gutter `view` needs in it, in the TUI's cells.
+    fn with_gutter(self, view: Option<&ViewState>, m: CellMetrics) -> Self {
+        let (columns, rows) = text_cells(&self, m);
+        let cells = view.map_or(0, |view| gutter_cells(view, view.top_line, rows, columns));
+        WinRect {
+            gutter_w: f32::from(cells) * m.cell_w,
+            ..self
+        }
+    }
+
+    /// The left edge of the text, right of the gutter.
+    pub fn text_x(&self) -> f32 {
+        self.x + self.gutter_w
+    }
+
+    pub fn text_w(&self) -> f32 {
+        self.w - self.gutter_w
+    }
+
+    /// x, y, width and height of the text.
+    pub fn text_rect(&self) -> (f32, f32, f32, f32) {
+        (self.text_x(), self.y, self.text_w(), self.text_h)
+    }
+
+    /// Where a line's column 0 sits when the text is scrolled `left` px.
+    pub fn origin_x(&self, left: f32) -> f32 {
+        self.text_x() - left
+    }
+
+    /// Cut a quad of the text to the text's rect.
+    pub fn clip_to_text(&self, quad: Quad) -> Option<Quad> {
+        let (x, y, w, h) = self.text_rect();
+        clip_quad_rect(quad, x, y, x + w, y + h)
+    }
+
+    /// Cut a quad of the gutter to the gutter.
+    pub fn clip_to_gutter(&self, quad: Quad) -> Option<Quad> {
+        let bottom = self.y + self.text_h;
+        clip_quad_rect(quad, self.x, self.y, self.text_x(), bottom)
+    }
+
+    /// The glyph clip for a row at `y` between `left` and `right`. Its left
+    /// edge rounds as a quad's does, so glyphs scrolled past it stop where the
+    /// backgrounds under them do.
+    pub fn row_bounds(&self, left: f32, right: f32, y: f32, line_h: f32) -> glyphon::TextBounds {
+        glyphon::TextBounds {
+            left: left.round() as i32,
+            top: y.max(self.y) as i32,
+            right: right as i32,
+            bottom: (y + line_h).min(self.y + self.text_h) as i32,
+        }
+    }
+
+    /// [`row_bounds`](Self::row_bounds) of the text.
+    pub fn text_bounds(&self, y: f32, line_h: f32) -> glyphon::TextBounds {
+        self.row_bounds(self.text_x(), self.x + self.w, y, line_h)
+    }
 }
 
 /// Resolve the cached `Layout` to clamped pixel window rects — or, before the
@@ -549,17 +614,19 @@ pub(crate) struct WinRect {
 /// clamp, never trust (the TUI's `clamp_to_frame`). Per-window status rows
 /// exist only in a real split (`windows.len() >= 2`): a never-split
 /// connection's viewport is stamped at full drawable height, so a solo
-/// status row would cover the last text line the server renders.
-pub(crate) fn layout_win_rects(
+/// status row would cover the last text line the server renders. `view_of` is
+/// asked for each window's view, whose line numbers size the gutter.
+pub(crate) fn layout_win_rects<'a>(
     layout: Option<&Layout>,
     fallback: Option<ViewId>,
     m: CellMetrics,
     width: f32,
     layout_h: f32,
+    view_of: impl Fn(ViewId) -> Option<&'a ViewState>,
 ) -> Vec<WinRect> {
     let Some(layout) = layout.filter(|layout| !layout.windows.is_empty()) else {
         return fallback.map_or_else(Vec::new, |view| {
-            vec![WinRect {
+            let win = WinRect {
                 id: None,
                 view,
                 x: 0.0,
@@ -567,8 +634,10 @@ pub(crate) fn layout_win_rects(
                 w: width,
                 h: layout_h,
                 text_h: layout_h,
+                gutter_w: 0.0,
                 focused: true,
-            }]
+            };
+            vec![win.with_gutter(view_of(view), m)]
         });
     };
     let split = layout.windows.len() >= 2;
@@ -584,7 +653,7 @@ pub(crate) fn layout_win_rects(
                 return None;
             }
             let text_h = if split { (h - m.line_h).max(0.0) } else { h };
-            Some(WinRect {
+            let win = WinRect {
                 id: Some(window.id.0),
                 view: window.view,
                 x,
@@ -592,8 +661,10 @@ pub(crate) fn layout_win_rects(
                 w,
                 h,
                 text_h,
+                gutter_w: 0.0,
                 focused: window.view == layout.focused,
-            })
+            };
+            Some(win.with_gutter(view_of(window.view), m))
         })
         .collect()
 }
@@ -640,8 +711,8 @@ pub(crate) struct PaintedPanel {
 
 impl PaintedPanel {
     /// Lay `panel` out in `win`, whose text starts at line `top_line`:
-    /// `anchor_x` maps the anchor's line and column to px from the window's
-    /// left edge, `shape` shapes one row. `None` when the anchor is off screen
+    /// `anchor_x` maps the anchor's line and column to px from the text's left
+    /// edge, `shape` shapes one row. `None` when the anchor is off screen
     /// or there is no room for a row.
     pub fn lay_out(
         panel: &Panel,
@@ -739,15 +810,17 @@ pub(crate) fn panel_shows(panel: &Panel, win: &WinRect, top_line: u64, m: CellMe
         .is_some()
 }
 
-/// `win`'s text area in whole cells. A window's px size is a cell count times
-/// a fractional cell width, so the division may land just under the count.
+/// `win` above its status row in whole cells, its gutter included. A window's
+/// px size is a cell count times a fractional cell width, so the division may
+/// land just under the count.
 fn text_cells(win: &WinRect, m: CellMetrics) -> (u16, u16) {
     let cells = |px: f32, cell: f32| (px / cell + 0.01) as u16;
     (cells(win.w, m.cell_w), cells(win.text_h, m.line_h))
 }
 
 /// The cell of `win` a panel is placed next to, or `None` when its anchor
-/// line is not on screen. An anchor scrolled out sideways holds to the edge.
+/// line is not on screen. An anchor scrolled out sideways holds to the text's
+/// edge.
 fn panel_spot(
     anchor: PanelAnchor,
     win: &WinRect,
@@ -763,9 +836,10 @@ fn panel_spot(
     if row >= rows {
         return None;
     }
+    let gutter = (win.gutter_w / m.cell_w).round() as u16;
     let col = (anchor_x(line, col) / m.cell_w).round() as u16;
     Some(PanelSpot::Cell {
-        col: col.min(columns.saturating_sub(1)),
+        col: gutter.saturating_add(col).min(columns.saturating_sub(1)),
         row,
     })
 }
@@ -871,6 +945,73 @@ pub(crate) fn solid(x: f32, y: f32, w: f32, h: f32, color: Rgb) -> Quad {
     }
 }
 
+/// The quads under a window's text to start from: a line's fill in one
+/// rectangle from the gutter to the window's right edge (docs/display.org
+/// DV-5), for each of `rows`, a y and its line's hints. What spans paint is
+/// added after, so it lies on the fill.
+pub(crate) fn fill_quads<'a>(
+    win: &WinRect,
+    rows: impl IntoIterator<Item = (f32, &'a [LineHint])>,
+    style_of: impl Fn(StyleId) -> ProtoStyle,
+    line_h: f32,
+) -> Vec<Quad> {
+    rows.into_iter()
+        .filter_map(|(y, hints)| {
+            let bg = style_of(fill_of(hints)?).bg?;
+            Some(solid(win.text_x(), y, win.text_w(), line_h, bg))
+        })
+        .collect()
+}
+
+/// The sign beside `line`, cut to its first grapheme cluster. A cluster wider
+/// than the gutter's cell is cut again by its clip.
+pub(crate) fn sign_cell(view: &ViewState, line: u64) -> Option<StyledSpan> {
+    let sign = sign_of(view.line_hints.get(&line)?)?;
+    Some(StyledSpan {
+        text: sign.text.graphemes(true).next()?.to_owned(),
+        style: sign.style,
+    })
+}
+
+/// The background and decorations of a sign over its whole cell.
+pub(crate) fn sign_quads(
+    win: &WinRect,
+    y: f32,
+    m: CellMetrics,
+    style: &ProtoStyle,
+    under: &mut Vec<Quad>,
+    over: &mut Vec<Quad>,
+) {
+    let x = win.text_x() - m.cell_w;
+    if let Some(bg) = style.bg {
+        under.push(solid(x, y, m.cell_w, m.line_h, bg));
+    }
+    decoration_quads(style, x, win.text_x(), y, m.line_h, over);
+}
+
+/// The px x and advance of a caret in `win`, its text scrolled `left` px: at a
+/// byte of its shaped line, or by `column` alone when the line is not at hand.
+pub(crate) fn caret_extent(
+    win: &WinRect,
+    left: f32,
+    line: Option<(&glyphon::Buffer, usize)>,
+    column: u64,
+    cell_w: f32,
+) -> (f32, f32) {
+    let (x, advance) = match line {
+        Some((buffer, byte)) => (x_of_byte(buffer, byte), advance_at_byte(buffer, byte)),
+        None => (column as f32 * cell_w, None),
+    };
+    (win.origin_x(left) + x, advance.unwrap_or(cell_w))
+}
+
+/// The rect an input method keeps clear for a caret at `x`, `y`, in the window
+/// system's whole px: x, y, width and height.
+pub(crate) fn ime_area(x: f32, y: f32, advance: f32, line_h: f32) -> (i32, i32, u32, u32) {
+    let (w, h) = (advance.max(1.0).ceil(), line_h.ceil());
+    (x as i32, y as i32, w as u32, h as u32)
+}
+
 /// Underline and strikethrough quads for one span extent, painted over the
 /// glyphs. Every `UnderlineKind` degrades to a plain line in GC-1 (the
 /// sanctioned lossy rendering — kind-faithful curls and dashes are later
@@ -945,7 +1086,7 @@ pub(crate) fn caret_quad(
 mod tests {
     use super::*;
     use iota_client::gallery;
-    use iota_protocol::{LineHint, ServerNotification};
+    use iota_protocol::ServerNotification;
 
     fn span(text: &str, style: u32) -> StyledSpan {
         StyledSpan {
@@ -1179,6 +1320,11 @@ mod tests {
         }
     }
 
+    /// Windows whose views have not been sent yet.
+    fn unsent(_: ViewId) -> Option<&'static ViewState> {
+        None
+    }
+
     #[test]
     fn win_rects_map_cells_to_pixels_with_split_status_rows() {
         // Two stacked windows in a 100×51-cell grid (1000×1020 px of layout
@@ -1187,7 +1333,7 @@ mod tests {
             vec![window(1, V1, 0, 0, 100, 25), window(2, V2, 0, 25, 100, 26)],
             V2,
         );
-        let wins = layout_win_rects(Some(&l), Some(V1), M, 1000.0, 1020.0);
+        let wins = layout_win_rects(Some(&l), Some(V1), M, 1000.0, 1020.0, unsent);
         assert_eq!(wins.len(), 2);
         assert_eq!(
             (wins[0].x, wins[0].y, wins[0].w, wins[0].h),
@@ -1207,7 +1353,7 @@ mod tests {
         // One window: no per-window status row (G3-6 — the server stamped
         // this connection's viewport at full drawable height).
         let l = layout(vec![window(1, V1, 0, 0, 100, 51)], V1);
-        let wins = layout_win_rects(Some(&l), Some(V1), M, 1000.0, 1020.0);
+        let wins = layout_win_rects(Some(&l), Some(V1), M, 1000.0, 1020.0, unsent);
         assert_eq!(wins.len(), 1);
         assert_eq!(wins[0].text_h, wins[0].h);
         assert!(wins[0].focused);
@@ -1215,7 +1361,7 @@ mod tests {
 
     #[test]
     fn no_layout_falls_back_to_one_full_area_window() {
-        let wins = layout_win_rects(None, Some(V1), M, 1000.0, 1020.0);
+        let wins = layout_win_rects(None, Some(V1), M, 1000.0, 1020.0, unsent);
         assert_eq!(wins.len(), 1);
         assert_eq!(
             (wins[0].x, wins[0].y, wins[0].w, wins[0].h, wins[0].text_h),
@@ -1224,7 +1370,7 @@ mod tests {
         assert_eq!(wins[0].id, None);
         assert!(wins[0].focused);
         // No fallback view either (pre-handshake): nothing to paint.
-        assert!(layout_win_rects(None, None, M, 1000.0, 1020.0).is_empty());
+        assert!(layout_win_rects(None, None, M, 1000.0, 1020.0, unsent).is_empty());
     }
 
     #[test]
@@ -1237,7 +1383,7 @@ mod tests {
             ],
             V1,
         );
-        let wins = layout_win_rects(Some(&l), Some(V1), M, 1000.0, 1020.0);
+        let wins = layout_win_rects(Some(&l), Some(V1), M, 1000.0, 1020.0, unsent);
         // The first clamps to the drawable area; the second lies entirely
         // below it and drops.
         assert_eq!(wins.len(), 1);
@@ -1250,7 +1396,7 @@ mod tests {
             vec![window(1, V1, 0, 0, 100, 25), window(2, V2, 0, 25, 100, 26)],
             V1,
         );
-        let wins = layout_win_rects(Some(&l), Some(V1), M, 1000.0, 1020.0);
+        let wins = layout_win_rects(Some(&l), Some(V1), M, 1000.0, 1020.0, unsent);
         assert_eq!(win_at(&wins, 50.0, 50.0).map(|w| w.view), Some(V1));
         assert_eq!(win_at(&wins, 50.0, 600.0).map(|w| w.view), Some(V2));
         // The first window's status row still belongs to it (hover wheel
@@ -1268,6 +1414,176 @@ mod tests {
         assert_eq!(basename_label(Some("no_slashes.rs")), "no_slashes.rs");
         assert_eq!(basename_label(Some("trailing/")), "[scratch]");
         assert_eq!(basename_label(None), "[scratch]");
+    }
+
+    // ── The gutter, fills and signs (docs/display.org DV-5, DV-6) ───────
+
+    /// A view of the last lines of a buffer of `lines`, `rows` of them.
+    fn end_of(lines: u64, rows: u64) -> ViewState {
+        let top_line = lines.saturating_sub(rows);
+        ViewState {
+            top_line,
+            lines: (top_line..lines).map(|line| (line, vec![])).collect(),
+            ..ViewState::default()
+        }
+    }
+
+    /// The only window of a client `width` px wide and 12 rows high.
+    fn solo(view: &ViewState, width: f32) -> WinRect {
+        layout_win_rects(None, Some(V1), M, width, 240.0, |_| Some(view))[0]
+    }
+
+    #[test]
+    fn the_gutter_is_the_same_width_in_both_clients() {
+        for (lines, cells) in [(9, 4), (999, 4), (10_000, 6)] {
+            let view = end_of(lines, 12);
+            assert_eq!(gutter_cells(&view, view.top_line, 12, 80), cells);
+            let win = solo(&view, 800.0);
+            assert_eq!(win.gutter_w, f32::from(cells) * M.cell_w, "{lines} lines");
+            assert_eq!((win.x, win.w), (0.0, 800.0));
+            assert_eq!(win.text_x(), win.gutter_w);
+            assert_eq!(win.text_w(), 800.0 - win.gutter_w);
+        }
+        // Room for the gutter and one cell of text, and for less than that.
+        let view = end_of(9, 12);
+        assert_eq!(solo(&view, 50.0).gutter_w, 40.0);
+        assert_eq!(solo(&view, 49.0).gutter_w, 0.0);
+        // A window whose view has not arrived has none, and neither has one
+        // with no width at all.
+        assert_eq!(
+            layout_win_rects(None, Some(V1), M, 800.0, 240.0, unsent)[0].gutter_w,
+            0.0
+        );
+        assert_eq!(solo(&view, 0.0).gutter_w, 0.0);
+    }
+
+    #[test]
+    fn each_window_of_a_split_has_its_own_gutter() {
+        let l = layout(
+            vec![window(1, V1, 0, 0, 50, 12), window(2, V2, 50, 0, 50, 12)],
+            V1,
+        );
+        // Eleven rows, above the status row.
+        let (short, long) = (end_of(9, 11), end_of(10_000, 11));
+        let view_of = |view| Some(if view == V1 { &short } else { &long });
+        let wins = layout_win_rects(Some(&l), None, M, 1000.0, 240.0, view_of);
+        assert_eq!((wins[0].text_x(), wins[0].text_w()), (40.0, 460.0));
+        assert_eq!((wins[1].text_x(), wins[1].text_w()), (560.0, 440.0));
+        assert_eq!(wins[1].text_rect(), (560.0, 0.0, 440.0, 220.0));
+    }
+
+    #[test]
+    fn scrolled_text_is_cut_at_the_gutter() {
+        let mut win = solo(&end_of(9, 12), 800.0);
+        assert_eq!(win.origin_x(95.0), -55.0);
+        let color = Rgb { r: 1, g: 2, b: 3 };
+        // A span from the third column on, scrolled so that its start is gone.
+        let span = win.clip_to_text(solid(-25.0, 20.0, 100.0, 20.0, color));
+        let span = span.unwrap();
+        assert_eq!((span.pos, span.size), ([40.0, 20.0], [35.0, 20.0]));
+        assert!(
+            win.clip_to_text(solid(0.0, 20.0, 40.0, 20.0, color))
+                .is_none()
+        );
+        let bounds = win.text_bounds(20.0, 20.0);
+        assert_eq!((bounds.left, bounds.right), (40, 800));
+        // Between two pixels a quad starts at the nearer one, and so do glyphs.
+        win.gutter_w = 38.6;
+        assert_eq!(win.text_bounds(20.0, 20.0).left, 39);
+        // A row half above the window and one half below.
+        assert_eq!(win.text_bounds(-10.0, 20.0).top, 0);
+        assert_eq!(win.text_bounds(230.0, 20.0).bottom, 240);
+    }
+
+    #[test]
+    fn a_fill_is_one_rectangle_from_the_gutter_to_the_right_edge() {
+        let win = solo(&end_of(9, 12), 800.0);
+        let bg = Rgb { r: 9, g: 0, b: 0 };
+        let style_of = |id: StyleId| ProtoStyle {
+            bg: (id.0 == 1).then_some(bg),
+            ..ProtoStyle::default()
+        };
+        let filled = [LineHint::Fill(StyleId(1))];
+        let only_a_sign = [LineHint::Sign(span("+", 1))];
+        // A style with no background fills nothing.
+        let colorless = [LineHint::Fill(StyleId(2))];
+        let rows: [(f32, &[LineHint]); 4] = [
+            (0.0, &[]),
+            (20.0, &filled),
+            (40.0, &only_a_sign),
+            (60.0, &colorless),
+        ];
+        let quads = fill_quads(&win, rows, style_of, M.line_h);
+        let expected = solid(40.0, 20.0, 760.0, 20.0, bg);
+        assert_eq!(quads.len(), 1);
+        assert_eq!(
+            (quads[0].pos, quads[0].size, quads[0].color),
+            (expected.pos, expected.size, expected.color)
+        );
+    }
+
+    #[test]
+    fn a_sign_covers_the_gutters_last_cell() {
+        let win = solo(&end_of(9, 12), 800.0);
+        let bg = Rgb { r: 9, g: 0, b: 0 };
+        let style = ProtoStyle {
+            bg: Some(bg),
+            strikethrough: true,
+            ..ProtoStyle::default()
+        };
+        let (mut under, mut over) = (Vec::new(), Vec::new());
+        sign_quads(&win, 20.0, M, &style, &mut under, &mut over);
+        assert_eq!((under.len(), over.len()), (1, 1));
+        assert_eq!(
+            (under[0].pos, under[0].size),
+            ([30.0, 20.0], [10.0, M.line_h])
+        );
+        assert_eq!((over[0].pos[0], over[0].size[0]), (30.0, 10.0));
+        assert!(win.clip_to_gutter(under[0]).is_some());
+        assert!(win.clip_to_text(under[0]).is_none());
+    }
+
+    #[test]
+    fn a_sign_is_cut_to_its_first_cluster() {
+        let mut view = end_of(9, 12);
+        for (text, shown) in [
+            ("~>", Some("~")),
+            ("e\u{301}x", Some("e\u{301}")),
+            ("\u{1b}[", Some("\u{1b}")),
+            ("", None),
+        ] {
+            view.line_hints
+                .insert(3, vec![LineHint::Sign(span(text, 1))]);
+            assert_eq!(
+                sign_cell(&view, 3),
+                shown.map(|text| span(text, 1)),
+                "{text:?}"
+            );
+        }
+        assert_eq!(sign_cell(&view, 4), None);
+    }
+
+    #[test]
+    fn the_caret_and_the_ime_rectangle_start_after_the_gutter() {
+        let win = solo(&end_of(10_000, 12), 800.0);
+        let (x, advance) = caret_extent(&win, 0.0, None, 0, M.cell_w);
+        assert_eq!((x, advance), (60.0, 10.0));
+        assert_eq!(ime_area(x, 40.0, advance, M.line_h), (60, 40, 10, 20));
+        // Scrolled so that column 30 is the first one shown.
+        assert_eq!(caret_extent(&win, 300.0, None, 30, M.cell_w).0, 60.0);
+
+        let mut fonts = crate::gfx::load_font_system();
+        if fonts.db().is_empty() {
+            return; // no fonts to shape with on this host
+        }
+        let shaped = shape_line(&mut fonts, None, 14.0, 18.0, 8, &[span("ab", 0)], |_| {
+            ProtoStyle::default()
+        });
+        let at = |byte| caret_extent(&win, 0.0, Some((&shaped, byte)), 0, M.cell_w);
+        assert_eq!(at(0).0, 60.0);
+        assert_eq!(at(1).0, 60.0 + at(0).1);
+        // Past the text there is no glyph to be as wide as.
+        assert_eq!(at(2).1, M.cell_w);
     }
 
     // ── Panels (docs/display.org DV-11) ─────────────────────────────────
@@ -1306,7 +1622,9 @@ mod tests {
         }
         let (columns, rows) = gallery::SIZE;
         let (width, height) = (columns as f32 * M.cell_w, rows as f32 * M.line_h);
-        let wins = layout_win_rects(layout.as_ref(), None, M, width, height);
+        // No line of the gallery has a number too wide for the least gutter.
+        let view = ViewState::default();
+        let wins = layout_win_rects(layout.as_ref(), None, M, width, height, |_| Some(&view));
         (panel.unwrap(), wins[0])
     }
 
@@ -1325,10 +1643,10 @@ mod tests {
             })
             .max()
             .unwrap();
-        // The terminal's cells 29,3 and 43 by 4, less its gutter of 4.
+        // The terminal's cells 29,3 and 43 by 4.
         assert_eq!(
             panel_rect(&win, M, spot, width as f32 * M.cell_w, panel.rows.len()),
-            Some([250.0, 60.0, 430.0, 80.0])
+            Some([290.0, 60.0, 430.0, 80.0])
         );
     }
 
@@ -1345,13 +1663,14 @@ mod tests {
 
     #[test]
     fn a_panels_border_ends_where_its_window_does() {
-        let (panel, win) = gallery_panel();
+        let (mut panel, win) = gallery_panel();
         let unshaped =
             |_: &[StyledSpan]| glyphon::Buffer::new_empty(glyphon::Metrics::new(16.0, M.line_h));
         let at = |x| move |_, _| x;
         let inside = PaintedPanel::lay_out(&panel, &win, 0, M, at(250.0), unshaped).unwrap();
         let [x, y, w, h] = inside.rect;
         assert_eq!(inside.frame, [x - 1.0, y - 1.0, w + 2.0, h + 2.0]);
+        panel.anchor = PanelAnchor::EchoArea;
         let edge = PaintedPanel::lay_out(&panel, &win, 0, M, at(0.0), unshaped).unwrap();
         let [x, y, w, h] = edge.rect;
         assert_eq!(x, win.x);
@@ -1368,13 +1687,14 @@ mod tests {
             w: 200.0,
             h: 120.0,
             text_h: 100.0,
+            gutter_w: 40.0,
             focused: false,
         };
         let text = |line| PanelAnchor::Text { line, col: 9 };
         let spot = |line, x: f32| panel_spot(text(line), &win, 10, M, |_, _| x);
-        assert_eq!(spot(11, 50.0), Some(PanelSpot::Cell { col: 5, row: 1 }));
+        assert_eq!(spot(11, 50.0), Some(PanelSpot::Cell { col: 9, row: 1 }));
         // Left of the scrolled text and past the right edge.
-        assert_eq!(spot(11, -30.0), Some(PanelSpot::Cell { col: 0, row: 1 }));
+        assert_eq!(spot(11, -30.0), Some(PanelSpot::Cell { col: 4, row: 1 }));
         assert_eq!(spot(11, 900.0), Some(PanelSpot::Cell { col: 19, row: 1 }));
         // Above and below the window's lines there is nothing to show it at.
         assert_eq!(spot(9, 50.0), None);
@@ -1383,7 +1703,7 @@ mod tests {
         let below = spot(11, 50.0).unwrap();
         assert_eq!(
             panel_rect(&win, M, below, 42.0, 2),
-            Some([250.0, 140.0, 50.0, 40.0])
+            Some([290.0, 140.0, 50.0, 40.0])
         );
         assert_eq!(
             panel_rect(&win, M, PanelSpot::Echo, 42.0, 2),
@@ -1401,6 +1721,7 @@ mod tests {
             w: 100.0,
             h: 100.0,
             text_h: 100.0,
+            gutter_w: 0.0,
             focused: true,
         };
         let padded = |x, w| pad([x, 20.0, w, 40.0], &win, 10.0);

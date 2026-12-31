@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use iota_client::gutter::fill_of;
+use iota_client::gutter::{fill_of, gutter_cells, sign_of};
 use iota_client::panel::{PanelSpot, place_panel};
 use iota_client::{Client, ViewState};
 use iota_protocol::{
@@ -349,32 +349,26 @@ fn paint_text_area(
     cursor_position(view, text_area, tab_width, left_col)
 }
 
-/// The gutter `text_area` actually paints: the full width when at least one
-/// text cell is left beside it, else none (`render_text`'s rule, shared with
-/// the caret, the panel anchor and the mouse so they can never disagree).
+/// The gutter `text_area` paints (`iota_client::gutter`), shared with the
+/// caret, the panel anchor and the mouse so they can never disagree.
 pub(crate) fn gutter_in(view: &ViewState, text_area: Rect) -> u16 {
-    let full_gutter = gutter_width(view, text_area.height);
-    if text_area.width > full_gutter {
-        full_gutter
-    } else {
-        0
-    }
+    gutter_cells(view, view.top_line, text_area.height, text_area.width)
 }
 
 /// Paint `view`'s buffer text into `text_area`, one row per screen line
 /// starting at `view.top_line`, behind a line-number gutter (G4-3). A row
 /// whose line is present in the cache gets its 1-based number, right-aligned
-/// and dimmed, plus one trailing pad column; a row absent from the cache is
-/// past the buffer's end — the server's snapshot sends a `LineUpdate` for
-/// every existing line in the viewport, including empty ones, so within the
+/// and dimmed, and its sign in the gutter's last column; a row absent from the
+/// cache is past the buffer's end — the server's snapshot sends a `LineUpdate`
+/// for every existing line in the viewport, including empty ones, so within the
 /// rendered viewport an absent row can only mean past-EOF — and gets a dim
 /// `~` at the gutter's left edge instead, with no text after it. A window too
 /// narrow for the gutter plus one text cell drops the gutter entirely rather
 /// than squeezing text into nothing. Text paints from display column
 /// `left_col` to the window's right edge with tabs at stops of `tab_width`
-/// (`visible_spans`). Shared by the single-view fallback (`draw_view`) and
-/// per-window painting (`draw_window`, G3-6) so both stay pixel-identical over
-/// the same inputs.
+/// (`visible_spans`), a filled line's over its fill, which reaches that edge.
+/// Shared by the single-view fallback (`draw_view`) and per-window painting
+/// (`draw_window`, G3-6) so both stay pixel-identical over the same inputs.
 fn render_text(
     frame: &mut Frame,
     text_area: Rect,
@@ -387,12 +381,19 @@ fn render_text(
     let text_width = text_area.width.saturating_sub(gutter);
 
     let mut lines: Vec<Line> = Vec::with_capacity(text_area.height as usize);
+    let mut fills: Vec<Option<Color>> = Vec::with_capacity(text_area.height as usize);
     for row in 0..u64::from(text_area.height) {
         let index = view.top_line + row;
         let present = view.lines.get(&index);
+        let hints = view.line_hints.get(&index).map_or(&[][..], Vec::as_slice);
+        fills.push(fill_color(hints, &style_of));
         let mut spans: Vec<Span> = Vec::new();
         if gutter > 0 {
-            spans.push(gutter_span(index, present.is_some(), gutter));
+            spans.push(gutter_span(index, present.is_some(), gutter - 1));
+            spans.push(match sign_of(hints) {
+                Some(sign) => sign_span(sign, &style_of, tab_width),
+                None => Span::styled(" ", GUTTER),
+            });
         }
         if let Some(line_spans) = present {
             spans.extend(
@@ -403,6 +404,12 @@ fn render_text(
         }
         lines.push(Line::from(spans));
     }
+    let beside_gutter = Rect {
+        x: text_area.x + gutter,
+        width: text_width,
+        ..text_area
+    };
+    paint_fills(frame, beside_gutter, &fills);
     frame.render_widget(Paragraph::new(lines), text_area);
 }
 
@@ -496,52 +503,36 @@ fn boundary_from(text: &str, at: usize) -> usize {
     }
 }
 
-/// The gutter's width in cells (G4-3): a right-aligned 1-based line number
-/// plus one trailing pad column, floored at 4 (vim's `numberwidth=4` look).
-/// Widens only when the largest line number actually visible in
-/// `[top_line, top_line + text_height)` needs more digits than the floor
-/// allows; an empty range (nothing present, or zero height) keeps the floor.
-/// The one function both `render_text` and `cursor_position` call, so the
-/// gutter painted and the gutter the caret is offset by can never disagree
-/// (contract 5).
-pub(crate) fn gutter_width(view: &ViewState, text_height: u16) -> u16 {
-    let end = view.top_line.saturating_add(u64::from(text_height));
-    let last_present = view
-        .lines
-        .range(view.top_line..end)
-        .next_back()
-        .map(|(&line, _)| line);
-    match last_present {
-        Some(line) => (digit_count(line + 1) + 1).max(4),
-        None => 4,
-    }
-}
+/// The gutter's fixed v1 style: dim, so the numbers recede behind the text.
+const GUTTER: Style = Style::new().fg(Color::DarkGray);
 
-/// The number of decimal digits in `n` (`n >= 1`: line numbers are 1-based).
-fn digit_count(mut n: u64) -> u16 {
-    let mut digits = 1u16;
-    while n >= 10 {
-        n /= 10;
-        digits += 1;
-    }
-    digits
-}
-
-/// One gutter cell (G4-3): the 1-based line number right-aligned into
-/// `width - 1` columns plus a trailing space when `present`, else a `~` at
-/// the left edge padded out to `width` — vim's past-EOF marker. Both forms
-/// paint dim, matching the gutter's fixed v1 style.
+/// A row's gutter but for its last cell, the sign's (G4-3): the 1-based line
+/// number right-aligned into `width` columns when `present`, else a `~` at the
+/// left edge padded out to them, vim's past-EOF marker.
 fn gutter_span(index: u64, present: bool, width: u16) -> Span<'static> {
+    let pad = usize::from(width);
     let text = if present {
-        format!(
-            "{:>pad$} ",
-            index + 1,
-            pad = usize::from(width.saturating_sub(1))
-        )
+        format!("{:>pad$}", index + 1)
     } else {
-        format!("{:<pad$}", "~", pad = usize::from(width))
+        format!("{:<pad$}", "~")
     };
-    Span::styled(text, Style::default().fg(Color::DarkGray))
+    Span::styled(text, GUTTER)
+}
+
+/// `sign` cut to its first cell. A character wider than one leaves the cell
+/// blank: painted whole it would cover the text beside it.
+fn sign_span(
+    sign: &StyledSpan,
+    style_of: impl Fn(StyleId) -> ProtoStyle,
+    tab_width: u16,
+) -> Span<'static> {
+    let painted = width::painted_line(&sign.text, tab_width);
+    let first = painted
+        .graphemes(true)
+        .next()
+        .filter(|cluster| width::cluster_width(cluster, 0, tab_width) == 1)
+        .unwrap_or(" ");
+    Span::styled(first.to_owned(), to_ratatui(style_of(sign.style)))
 }
 
 /// Paint `panel` over `text_area` (CP-1) and return the screen cells it
@@ -1951,17 +1942,6 @@ mod tests {
         assert_eq!(&row_text(terminal.backend(), 1, 20)[6..8], "x2");
         // The anchor row itself is untouched.
         assert_eq!(row_text(terminal.backend(), 2, 20).trim_end(), "  3 c he");
-    }
-
-    #[test]
-    fn gutter_width_grows_with_large_line_numbers() {
-        // Baseline: a low line number stays at the vim numberwidth=4 floor.
-        let low = multi_line_view(&["x"], 0, 0, 0);
-        assert_eq!(gutter_width(&low, 1), 4);
-
-        // Line number 1000 (4 digits) needs one more column than the floor.
-        let high = multi_line_view(&["x"], 999, 0, 0);
-        assert_eq!(gutter_width(&high, 1), 5);
     }
 
     #[test]

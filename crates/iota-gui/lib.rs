@@ -36,7 +36,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use iota_client::{Client, ClientError};
+use iota_client::{Client, ClientError, ViewState};
 use iota_protocol::{
     ClientResponse, CursorShape, FromServer, KeyEvent, Modifiers, PanelAnchor, Rgb,
     ServerNotification, ServerRequest, Style, StyleId, StyledSpan, ViewId,
@@ -90,6 +90,11 @@ const WIN_STATUS_FOCUSED_BG: Rgb = Rgb {
     g: 0x6A,
     b: 0x92,
 };
+
+/// The line numbers beside the text: the tone of the boxes' borders, dimmer
+/// than any text so that they recede behind it (the TUI's dark gray).
+const GUTTER_FG: glyphon::Color =
+    glyphon::Color::rgb(PROMPT_BORDER.r, PROMPT_BORDER.g, PROMPT_BORDER.b);
 
 /// Client-local presentation knobs (GU-10): flags/env in v1, never editor
 /// state — the server has no business knowing the font.
@@ -204,6 +209,8 @@ pub fn run(client: &mut Client, options: Options) -> Result<(), GuiError> {
         gfx: None,
         access: None,
         line_cache: LineCache::new(),
+        number_cache: LineCache::new(),
+        sign_cache: LineCache::new(),
         status_cache: None,
         label_cache: HashMap::new(),
         known_styles: HashSet::new(),
@@ -295,6 +302,10 @@ struct App<'a> {
     /// a session with no assistive technology never invokes the closure.
     access: Option<accesskit_winit::Adapter>,
     line_cache: LineCache<glyphon::Buffer>,
+    /// Shaped line numbers, which depend on nothing but their line.
+    number_cache: LineCache<glyphon::Buffer>,
+    /// Shaped gutter signs, each keyed by its one span.
+    sign_cache: LineCache<glyphon::Buffer>,
     /// The shaped status-bar line, keyed by its text.
     status_cache: Option<(String, glyphon::Buffer)>,
     /// Shaped per-window status labels (GC-4), keyed by layout window id,
@@ -378,6 +389,63 @@ fn ensure_shaped(
         );
         cache.insert(view, line, spans.to_vec(), buffer);
     }
+}
+
+/// The number of `line` shaped into `cache`, unless it is there already.
+fn ensure_number(cache: &mut LineCache<glyphon::Buffer>, gfx: &mut Gfx, view: ViewId, line: u64) {
+    if cache.get(view, line, &[]).is_none() {
+        let number = paint::shape_plain(
+            &mut gfx.font_system,
+            gfx.family.as_deref(),
+            gfx.font_size,
+            gfx.metrics.line_h,
+            gfx.tab_width,
+            &(line + 1).to_string(),
+            GUTTER_FG,
+        );
+        cache.insert(view, line, Vec::new(), number);
+    }
+}
+
+/// The layout's windows in pixels, over the views `client` has for them.
+fn client_win_rects(
+    client: &Client,
+    m: metrics::CellMetrics,
+    width: f32,
+    layout_h: f32,
+) -> Vec<paint::WinRect> {
+    paint::layout_win_rects(
+        client.layout(),
+        client.primary_view().map(|(id, _)| id),
+        m,
+        width,
+        layout_h,
+        |view| client.view(view),
+    )
+}
+
+/// The line and char column under pixel `(px, py)` of `win`, whose text is
+/// scrolled `left` px: `column_at` maps a line and a px from its start to a
+/// column. The gutter and a row past the buffer's cached end are column 0 (TUI
+/// parity — the server clamps), and a status row is nowhere (G3-6).
+fn text_cell(
+    win: &paint::WinRect,
+    view: &ViewState,
+    left: f32,
+    (px, py): (f32, f32),
+    line_h: f32,
+    column_at: impl FnOnce(u64, &[StyledSpan], f32) -> u64,
+) -> Option<(u64, u64)> {
+    let down = py - win.y;
+    if down >= win.text_h {
+        return None;
+    }
+    let line = view.top_line + (down / line_h) as u64;
+    let column = match view.lines.get(&line) {
+        Some(spans) if px >= win.text_x() => column_at(line, spans, px - win.origin_x(left)),
+        _ => 0,
+    };
+    Some((line, column))
 }
 
 /// Background and decoration quads for one shaped line's spans — the style
@@ -501,22 +569,16 @@ impl App<'_> {
         };
         let m = gfx.metrics;
         let height = gfx.config.height as f32;
-        paint::layout_win_rects(
-            self.client.layout(),
-            self.client.primary_view().map(|(id, _)| id),
-            m,
-            gfx.config.width as f32,
-            m.text_rows(height) as f32 * m.line_h,
-        )
+        let layout_h = m.text_rows(height) as f32 * m.line_h;
+        client_win_rects(self.client, m, gfx.config.width as f32, layout_h)
     }
 
     /// Click-to-caret (G4-4), across splits since GC-4: pixel → window →
     /// (line, char column) through the clicked line's shaped layout
     /// (GU-4), then the wire's `Mouse` message naming the clicked window's
     /// view — focus-follows-click stays server-side Lua policy. Clicks on
-    /// any status row are swallowed (G3-6); a row past the buffer's cached
-    /// end sends column 0 (TUI parity — the server clamps). A panel over the
-    /// text takes the press first.
+    /// any status row are swallowed (G3-6). A panel over the text takes the
+    /// press first.
     fn click(&mut self, event_loop: &ActiveEventLoop) {
         // Modal prompt: document clicks are ignored (GC-3). Composition:
         // the spliced layout's columns don't map to document columns, and
@@ -536,29 +598,23 @@ impl App<'_> {
         let Some(win) = paint::win_at(&wins, px as f32, py as f32).copied() else {
             return;
         };
-        let rel_y = py as f32 - win.y;
-        if rel_y >= win.text_h {
-            return;
-        }
         let Some(gfx) = self.gfx.as_mut() else { return };
         let client: &Client = self.client;
         let cache = &mut self.line_cache;
         let Some(view) = client.view(win.view) else {
             return;
         };
-        let row = (rel_y / gfx.metrics.line_h) as u64;
-        let line = view.top_line + row;
-        // A pixel in the window is a pixel of the scrolled line (DP-16).
-        let x_rel = px as f32 - win.x + self.hscroll.get(&win.view).copied().unwrap_or(0.0);
-        let col = match view.lines.get(&line) {
-            Some(spans) => {
-                ensure_shaped(cache, gfx, client, win.view, line, spans);
-                cache
-                    .get(win.view, line, spans)
-                    .map(|buffer| paint::char_column_at_x(buffer, &view.line_text(line), x_rel))
-                    .unwrap_or(0)
-            }
-            None => 0,
+        let left = self.hscroll.get(&win.view).copied().unwrap_or(0.0);
+        let line_h = gfx.metrics.line_h;
+        let column_at = |line, spans: &[StyledSpan], x| {
+            ensure_shaped(cache, gfx, client, win.view, line, spans);
+            cache
+                .get(win.view, line, spans)
+                .map(|buffer| paint::char_column_at_x(buffer, &view.line_text(line), x))
+                .unwrap_or(0)
+        };
+        let Some((line, col)) = text_cell(&win, view, left, at, line_h, column_at) else {
+            return;
         };
         let result = client.click(win.view, line, u32::try_from(col).unwrap_or(u32::MAX));
         self.check_send(event_loop, result);
@@ -664,6 +720,7 @@ impl App<'_> {
             });
             if redefined {
                 self.line_cache.clear();
+                self.sign_cache.clear();
             }
             self.known_styles
                 .extend(update.entries.iter().map(|(id, _)| *id));
@@ -793,13 +850,7 @@ impl App<'_> {
         let height = gfx.config.height as f32;
         adapter.update_if_active(|| {
             let status_y = m.text_rows(height) as f32 * m.line_h;
-            let wins = paint::layout_win_rects(
-                client.layout(),
-                client.primary_view().map(|(id, _)| id),
-                m,
-                width,
-                status_y,
-            );
+            let wins = client_win_rects(client, m, width, status_y);
             let mut access_wins: Vec<access::AccessWin> = Vec::new();
             for win in &wins {
                 let Some(view) = client.view(win.view) else {
@@ -836,7 +887,7 @@ impl App<'_> {
                 access_wins.push(access::AccessWin {
                     key: win.id.unwrap_or(access::FALLBACK_WIN),
                     label: paint::basename_label(view.path.as_deref()).to_owned(),
-                    rect: (win.x, win.y, win.w, win.text_h),
+                    rect: win.text_rect(),
                     left_px: self.hscroll.get(&win.view).copied().unwrap_or(0.0),
                     focused: win.focused,
                     cursor,
@@ -896,6 +947,8 @@ impl App<'_> {
         };
         let client: &Client = self.client;
         let cache = &mut self.line_cache;
+        let numbers = &mut self.number_cache;
+        let signs = &mut self.sign_cache;
 
         // The animation clock (GC-2): tick every live interpolator by the
         // time since the previous frame, clamped so a stall slows the
@@ -919,13 +972,7 @@ impl App<'_> {
 
         // The layout's windows in pixels (GC-4) — one full-area window until
         // the first `LayoutUpdate`. Nothing to paint before the first view.
-        let wins = paint::layout_win_rects(
-            client.layout(),
-            client.primary_view().map(|(id, _)| id),
-            m,
-            width,
-            status_y,
-        );
+        let wins = client_win_rects(client, m, width, status_y);
         if wins.is_empty() {
             return Ok(());
         }
@@ -952,6 +999,12 @@ impl App<'_> {
                     };
                     if let Some(spans) = view.lines.get(&line) {
                         ensure_shaped(cache, gfx, client, win.view, line, spans);
+                        if win.gutter_w > 0.0 {
+                            ensure_number(numbers, gfx, win.view, line);
+                            if let Some(sign) = paint::sign_cell(view, line) {
+                                ensure_shaped(signs, gfx, client, win.view, line, &[sign]);
+                            }
+                        }
                         win_visible.push((line, win.y + i as f32 * m.line_h + offset));
                     }
                 }
@@ -1156,7 +1209,7 @@ impl App<'_> {
                     Some((paint::x_of_byte(buffer, byte), advance))
                 });
                 let settled = match caret {
-                    Some((x, advance)) => paint::settle_px(current, x, advance, win.w),
+                    Some((x, advance)) => paint::settle_px(current, x, advance, win.text_w()),
                     None => current,
                 };
                 hscroll.insert(win.view, settled);
@@ -1248,13 +1301,16 @@ impl App<'_> {
                 continue;
             };
             let offset = offsets[wi];
-            // Where the line's column 0 sits: the window edge less the
-            // scroll. Quads clip to the window rect below; glyphs to their
+            // Where the line's column 0 sits: the gutter's edge less the
+            // scroll. Quads clip to the text's rect below; glyphs to their
             // text bounds.
-            let origin_x = win.x - lefts[wi];
-            let win_right = win.x + win.w;
+            let origin_x = win.origin_x(lefts[wi]);
             let text_bottom = win.y + win.text_h;
-            let mut w_under: Vec<gfx::Quad> = Vec::new();
+            let hinted = visible[wi].iter().map(|(line, y)| {
+                let hints = view.line_hints.get(line).map_or(&[][..], Vec::as_slice);
+                (*y, hints)
+            });
+            let mut w_under = paint::fill_quads(win, hinted, |id| client.style(id), m.line_h);
             let mut w_over: Vec<gfx::Quad> = Vec::new();
 
             for (line, y) in &visible[wi] {
@@ -1325,9 +1381,9 @@ impl App<'_> {
                             let byte = paint::byte_of_char_column(&text, cursor.column);
                             (shaped.spliced.map_byte(byte), caret_visible)
                         };
-                        let x = origin_x + paint::x_of_byte(&shaped.buffer, byte);
-                        let advance =
-                            paint::advance_at_byte(&shaped.buffer, byte).unwrap_or(m.cell_w);
+                        let at = Some((&shaped.buffer, byte));
+                        let (x, advance) =
+                            paint::caret_extent(win, lefts[wi], at, cursor.column, m.cell_w);
                         if cursor.primary {
                             primary_caret = Some((x, y, advance));
                             if caret_shown {
@@ -1347,18 +1403,14 @@ impl App<'_> {
                         continue;
                     }
                     let byte = paint::byte_of_char_column(&text, cursor.column);
-                    let (x, advance, cluster) = match view
+                    let at = view
                         .lines
                         .get(&cursor.line)
                         .and_then(|s| cache.get(win.view, cursor.line, s))
-                    {
-                        Some(buffer) => (
-                            origin_x + paint::x_of_byte(buffer, byte),
-                            paint::advance_at_byte(buffer, byte).unwrap_or(m.cell_w),
-                            paint::cluster_at_byte(buffer, byte),
-                        ),
-                        None => (origin_x + cursor.column as f32 * m.cell_w, m.cell_w, None),
-                    };
+                        .map(|buffer| (buffer, byte));
+                    let (x, advance) =
+                        paint::caret_extent(win, lefts[wi], at, cursor.column, m.cell_w);
+                    let cluster = at.and_then(|(buffer, _)| paint::cluster_at_byte(buffer, byte));
                     if cursor.primary {
                         primary_caret = Some((x, y, advance));
                     }
@@ -1381,12 +1433,7 @@ impl App<'_> {
                                     &text[start..end],
                                     gfx::BG_SRGB,
                                 );
-                                let bounds = glyphon::TextBounds {
-                                    left: win.x as i32,
-                                    top: y.max(win.y) as i32,
-                                    right: win_right as i32,
-                                    bottom: ((y + m.line_h).min(text_bottom)) as i32,
-                                };
+                                let bounds = win.text_bounds(y, m.line_h);
                                 caret_overlays.push((x, y, overlay, bounds));
                             }
                         }
@@ -1397,13 +1444,23 @@ impl App<'_> {
 
             // Window content clips to the window's text rect: quads riding
             // an animation offset must not bleed into a neighboring split or
-            // any status row (glyphs are clipped by their `TextBounds`).
-            under.extend(w_under.into_iter().filter_map(|quad| {
-                paint::clip_quad_rect(quad, win.x, win.y, win_right, text_bottom)
-            }));
-            over.extend(w_over.into_iter().filter_map(|quad| {
-                paint::clip_quad_rect(quad, win.x, win.y, win_right, text_bottom)
-            }));
+            // any status row, nor scrolled ones into the gutter (glyphs are
+            // clipped by their `TextBounds`).
+            under.extend(w_under.into_iter().filter_map(|q| win.clip_to_text(q)));
+            over.extend(w_over.into_iter().filter_map(|q| win.clip_to_text(q)));
+
+            let mut g_under: Vec<gfx::Quad> = Vec::new();
+            let mut g_over: Vec<gfx::Quad> = Vec::new();
+            if win.gutter_w > 0.0 {
+                for (line, y) in &visible[wi] {
+                    if let Some(sign) = paint::sign_cell(view, *line) {
+                        let style = client.style(sign.style);
+                        paint::sign_quads(win, *y, m, &style, &mut g_under, &mut g_over);
+                    }
+                }
+            }
+            under.extend(g_under.into_iter().filter_map(|q| win.clip_to_gutter(q)));
+            over.extend(g_over.into_iter().filter_map(|q| win.clip_to_gutter(q)));
 
             // Per-window status row (G3-6): only real splits have one; the
             // focused window's is set off (the TUI's reversed video, done
@@ -1508,15 +1565,39 @@ impl App<'_> {
             let Some(view) = client.view(win.view) else {
                 continue;
             };
-            let origin_x = win.x - lefts[wi];
+            let origin_x = win.origin_x(lefts[wi]);
             let win_right = win.x + win.w;
             let text_bottom = win.y + win.text_h;
-            let win_bounds = |y: f32| glyphon::TextBounds {
-                left: win.x as i32,
-                top: y.max(win.y) as i32,
-                right: win_right as i32,
-                bottom: ((y + m.line_h).min(text_bottom)) as i32,
-            };
+            // The gutter's glyphs stand on their lines' rows, so the numbers
+            // move with the text through a scroll animation and stay put when
+            // it scrolls sideways.
+            let sign_x = win.text_x() - m.cell_w;
+            let gutter_rows = visible[wi].iter().filter(|_| win.gutter_w > 0.0);
+            for (line, y) in gutter_rows {
+                if let Some(number) = numbers.get(win.view, *line, &[]) {
+                    text_areas.push(glyphon::TextArea {
+                        buffer: number,
+                        left: sign_x - paint::x_of_byte(number, usize::MAX),
+                        top: *y,
+                        scale: 1.0,
+                        bounds: win.row_bounds(win.x, sign_x.ceil(), *y, m.line_h),
+                        default_color: GUTTER_FG,
+                        custom_glyphs: &[],
+                    });
+                }
+                let sign = paint::sign_cell(view, *line);
+                if let Some(sign) = sign.and_then(|sign| signs.get(win.view, *line, &[sign])) {
+                    text_areas.push(glyphon::TextArea {
+                        buffer: sign,
+                        left: sign_x,
+                        top: *y,
+                        scale: 1.0,
+                        bounds: win.row_bounds(sign_x, win.text_x().round(), *y, m.line_h),
+                        default_color: gfx::DEFAULT_FG,
+                        custom_glyphs: &[],
+                    });
+                }
+            }
             for (line, y) in &visible[wi] {
                 let buffer = if win.focused
                     && let Some((shaped, _)) = comp
@@ -1536,7 +1617,7 @@ impl App<'_> {
                     left: origin_x,
                     top: *y,
                     scale: 1.0,
-                    bounds: win_bounds(*y),
+                    bounds: win.text_bounds(*y, m.line_h),
                     default_color: gfx::DEFAULT_FG,
                     custom_glyphs: &[],
                 });
@@ -1650,12 +1731,7 @@ impl App<'_> {
             None => primary_caret,
         };
         if let Some((x, y, w)) = ime_target {
-            let rect = (
-                x as i32,
-                y as i32,
-                w.max(1.0).ceil() as u32,
-                m.line_h.ceil() as u32,
-            );
+            let rect = paint::ime_area(x, y, w, m.line_h);
             if self.ime_rect != Some(rect)
                 && let Some(window) = &self.window
             {
@@ -1798,7 +1874,9 @@ impl App<'_> {
             .iter()
             .filter_map(|win| client.view(win.view).map(|view| (win.view, view.top_line)))
             .collect();
-        cache.evict_distant(&anchors, rows);
+        for cache in [cache, numbers, signs] {
+            cache.evict_distant(&anchors, rows);
+        }
         self.panels = panels;
         Ok(())
     }
@@ -1892,6 +1970,8 @@ impl ApplicationHandler<UserEvent> for App<'_> {
                     }
                 }
                 self.line_cache.clear();
+                self.number_cache.clear();
+                self.sign_cache.clear();
                 self.status_cache = None;
                 self.label_cache.clear();
                 self.preedit_shaped = None;
@@ -2105,12 +2185,17 @@ mod tests {
         (client, server_t)
     }
 
+    /// The gallery's window, in cells of 10 by 20 px.
+    fn gallery_win(client: &Client) -> paint::WinRect {
+        client_win_rects(client, M, 800.0, 240.0)[0]
+    }
+
     /// The gallery's panel as a frame paints it, its rows shaped by `shape`.
     fn painted(
         client: &Client,
         shape: impl FnMut(&[StyledSpan]) -> glyphon::Buffer,
     ) -> paint::PaintedPanel {
-        let win = paint::layout_win_rects(client.layout(), None, M, 800.0, 240.0)[0];
+        let win = gallery_win(client);
         let panel = client.panel(gallery::VIEW).unwrap();
         let at = |_, col| col as f32 * M.cell_w;
         paint::PaintedPanel::lay_out(panel, &win, 0, M, at, shape).unwrap()
@@ -2133,6 +2218,54 @@ mod tests {
             }) => Some((view, serial, row, col)),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_click_in_the_gutter_is_column_zero() {
+        let (client, _server) = gallery_client();
+        let win = gallery_win(&client);
+        assert_eq!(win.gutter_w, 40.0);
+        let view = client.view(gallery::VIEW).unwrap();
+        let cell = |left, at| {
+            let mono = |_, _: &[StyledSpan], x: f32| (x / M.cell_w) as u64;
+            text_cell(&win, view, left, at, M.line_h, mono)
+        };
+        for left in [0.0, 200.0] {
+            assert_eq!(cell(left, (0.0, 50.0)), Some((2, 0)));
+            assert_eq!(cell(left, (39.9, 50.0)), Some((2, 0)));
+        }
+        assert_eq!(cell(0.0, (40.0, 50.0)), Some((2, 0)));
+        assert_eq!(cell(0.0, (55.0, 50.0)), Some((2, 1)));
+        assert_eq!(cell(200.0, (40.0, 50.0)), Some((2, 20)));
+        // Below the window's text there is its status row or nothing.
+        assert_eq!(cell(0.0, (55.0, 240.0)), None);
+    }
+
+    #[test]
+    fn a_words_background_lies_on_its_lines_fill() {
+        let mut fonts = gfx::load_font_system();
+        if fonts.db().is_empty() {
+            return; // no fonts to shape with on this host
+        }
+        let (client, _server) = gallery_client();
+        let win = gallery_win(&client);
+        let view = client.view(gallery::VIEW).unwrap();
+        let line = 9;
+        let (spans, hints) = (&view.lines[&line], &view.line_hints[&line]);
+        let style_of = |id| client.style(id);
+        let shaped = paint::shape_line(&mut fonts, None, 16.0, M.line_h, 8, spans, style_of);
+        let rows = [(180.0, hints.as_slice())];
+        let mut under = paint::fill_quads(&win, rows, style_of, M.line_h);
+        let origin = (win.origin_x(0.0), 180.0);
+        let over = &mut Vec::new();
+        line_span_quads(spans, style_of, &shaped, origin, M.line_h, &mut under, over);
+        let [fill, word] = &under[..] else {
+            panic!("expected a fill and a word, got {} quads", under.len());
+        };
+        assert_eq!((fill.pos, fill.size), ([40.0, 180.0], [760.0, 20.0]));
+        let before = paint::x_of_byte(&shaped, "An added line, where one ".len());
+        assert_eq!(word.pos, [40.0 + before, 180.0]);
+        assert_ne!(word.color, fill.color);
     }
 
     #[test]

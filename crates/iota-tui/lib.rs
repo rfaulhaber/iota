@@ -904,6 +904,107 @@ mod tests {
         assert_eq!(painted.cells(4, 7, 25), "This line is not covered.");
     }
 
+    /// The gallery in a terminal `columns` wide.
+    fn painted_gallery(columns: u16) -> Painted {
+        let rows = gallery::SIZE.1 as u16 + 1;
+        Painted::showing(gallery::messages(), (columns, rows))
+    }
+
+    /// A change to the gallery's lines and its caret's line and column.
+    fn gallery_delta(lines: Vec<LineUpdate>, caret: Option<(u64, u64)>) -> ServerNotification {
+        let cursor = |(line, column)| iota_protocol::CursorMarker {
+            line,
+            column,
+            primary: true,
+        };
+        ServerNotification::ViewDelta(ViewDelta {
+            view: gallery::VIEW,
+            version: 1,
+            place: Place::default(),
+            truncate: None,
+            lines,
+            cursors: caret.map(cursor).into_iter().collect(),
+        })
+    }
+
+    fn color(hex: u32) -> ratatui::style::Color {
+        let [_, r, g, b] = hex.to_be_bytes();
+        ratatui::style::Color::Rgb(r, g, b)
+    }
+
+    #[test]
+    fn a_filled_line_is_covered_from_the_gutter_to_the_right_edge() {
+        let (removed, added, changed) = (color(0x43292e), color(0x2c3b2e), color(0x3b3727));
+        let (removed_word, added_word) = (color(0x7a3b43), color(0x47694b));
+        let none = ratatui::style::Color::Reset;
+        let check = |painted: &Painted, columns: u16, scrolled: u16| {
+            let buffer = painted.terminal.backend().buffer();
+            for (y, fill, word, at) in [
+                (8, removed, removed_word, 26..29),
+                (9, added, added_word, 25..28),
+                (10, changed, changed, 0..0),
+            ] {
+                // The digits; the cell after them is the sign's.
+                for x in 0..3 {
+                    assert_eq!(buffer[(x, y)].bg, none, "cell {x},{y}");
+                }
+                for x in 4..columns {
+                    let bg = if at.contains(&(x - 4 + scrolled)) {
+                        word
+                    } else {
+                        fill
+                    };
+                    assert_eq!(buffer[(x, y)].bg, bg, "cell {x},{y}");
+                }
+            }
+            // A line without a sign fills none of the gutter, and a sign
+            // without a fill none of the text.
+            assert_eq!(buffer[(3, 10)].bg, none);
+            assert_eq!(buffer[(4, 11)].bg, none);
+        };
+        check(&painted_gallery(80), 80, 0);
+
+        // 36 cells of text, and a caret past them.
+        let mut narrow = painted_gallery(40);
+        narrow.apply(vec![gallery_delta(vec![], Some((8, 40)))]);
+        narrow.repaint();
+        assert_eq!(narrow.display.left_col(gallery::VIEW), 22);
+        check(&narrow, 40, 22);
+    }
+
+    #[test]
+    fn a_sign_is_one_cell_beside_the_text() {
+        let mut painted = painted_gallery(80);
+        assert_eq!(painted.cells(0, 8, 5), "  9-A");
+        assert_eq!(painted.cells(0, 9, 5), " 10+A");
+        assert_eq!(painted.cells(0, 11, 5), " 12~T");
+        let sign = &painted.terminal.backend().buffer()[(3, 11)];
+        assert_eq!((sign.fg, sign.bg), (color(0xe5c07b), color(0x3b3727)));
+
+        // What a sign's text may do to the terminal, and what fits no cell.
+        for (text, shown) in [
+            ("\u{1b}[", "^"),
+            ("\n", " "),
+            ("\t", " "),
+            ("", " "),
+            ("漢", " "),
+            ("e\u{301}x", "e\u{301}"),
+        ] {
+            let line = LineUpdate {
+                line: 0,
+                spans: vec![span("text")],
+                hints: vec![iota_protocol::LineHint::Sign(span(text))],
+            };
+            painted.apply(vec![gallery_delta(vec![line], None)]);
+            painted.repaint();
+            assert_eq!(
+                painted.cells(0, 0, 8),
+                format!("  1{shown}text"),
+                "{text:?}"
+            );
+        }
+    }
+
     #[test]
     fn catching_up_applies_every_window_s_render_of_one_input() {
         let (mut client, server) = connected();

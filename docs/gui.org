@@ -576,7 +576,8 @@ derivation).
 *Declined for this slice, recorded:* the G4-3 line-number gutter
 is a TUI feature the GUI has never had — a real parity gap, but
 not a GC-4 deliverable; it touches caret x, click math, and text
-origins everywhere, and deserves its own small slice. Drag
+origins everywhere, and deserves its own small slice (built as part
+of DS-3, =docs/display.org= §8). Drag
 selection, middle/right buttons, and window borders beyond the
 status rows stay v1-dropped exactly as the TUI dropped them.
 

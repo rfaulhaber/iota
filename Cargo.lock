@@ -1579,6 +1579,7 @@ dependencies = [
  "pollster",
  "sys-locale",
  "thiserror 2.0.21",
+ "unicode-segmentation",
  "wgpu",
  "winit",
 ]
@@ -1641,6 +1642,7 @@ dependencies = [
  "camino",
  "crossbeam-channel",
  "fs-err",
+ "iota-client",
  "iota-core",
  "iota-lua",
  "iota-protocol",

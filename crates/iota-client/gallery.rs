@@ -22,6 +22,11 @@ const PLAIN: StyleId = StyleId(0);
 const PANEL_TEXT: StyleId = StyleId(1);
 const PANEL_KEY: StyleId = StyleId(2);
 const PANEL_SELECTED: StyleId = StyleId(3);
+const REMOVED: StyleId = StyleId(4);
+const ADDED: StyleId = StyleId(5);
+const CHANGED: StyleId = StyleId(6);
+const REMOVED_WORD: StyleId = StyleId(7);
+const ADDED_WORD: StyleId = StyleId(8);
 
 const LINES: &[&str] = &[
     "The display gallery",
@@ -32,7 +37,20 @@ const LINES: &[&str] = &[
     "covered covered covered covered covered covered covered covered covered",
     "covered covered covered covered covered covered covered covered covered",
     "This line is not covered.",
+    "A removed line, where one old word was changed.",
+    "An added line, where one new word is in its place.",
+    "",
+    "The empty line above is filled too. A longer sign is cut to one cell.",
 ];
+
+/// Lines filled across the whole text width, one of them empty.
+const FILLS: &[(u64, StyleId)] = &[(8, REMOVED), (9, ADDED), (10, CHANGED)];
+
+/// Words with a background of their own, which wins over the line's.
+const WORDS: &[(u64, &str, StyleId)] = &[(8, "old", REMOVED_WORD), (9, "new", ADDED_WORD)];
+
+/// Signs in the gutter; the last has more than the one cell there is.
+const SIGNS: &[(u64, &str, StyleId)] = &[(8, "-", REMOVED), (9, "+", ADDED), (11, "~>", CHANGED)];
 
 /// Where "word" starts on the third line.
 const PANEL_AT: (u64, u64) = (2, 25);
@@ -78,12 +96,48 @@ fn styles() -> Vec<(StyleId, Style)> {
         bg: rgb(bg),
         ..Style::default()
     };
+    let background = |bg| Style {
+        bg: rgb(bg),
+        ..Style::default()
+    };
     vec![
         (PLAIN, Style::default()),
         (PANEL_TEXT, colors(0xabb2bf, 0x3e4452)),
         (PANEL_KEY, colors(0xc678dd, 0x3e4452)),
         (PANEL_SELECTED, colors(0x282c34, 0x61afef)),
+        (REMOVED, colors(0xe06c75, 0x43292e)),
+        (ADDED, colors(0x98c379, 0x2c3b2e)),
+        (CHANGED, colors(0xe5c07b, 0x3b3727)),
+        (REMOVED_WORD, background(0x7a3b43)),
+        (ADDED_WORD, background(0x47694b)),
     ]
+}
+
+/// The gallery's line `line` with the words that have a style cut out of it.
+fn line_spans(line: u64, text: &str) -> Vec<StyledSpan> {
+    let mut spans = Vec::new();
+    let mut rest = text;
+    for &(_, word, style) in WORDS.iter().filter(|(on, ..)| *on == line) {
+        if let Some((before, after)) = rest.split_once(word) {
+            spans.push(span(before, PLAIN));
+            spans.push(span(word, style));
+            rest = after;
+        }
+    }
+    if !rest.is_empty() {
+        spans.push(span(rest, PLAIN));
+    }
+    spans
+}
+
+/// The hints of line `line`: its fill, then its sign.
+fn line_hints(line: u64) -> Vec<LineHint> {
+    let fills = FILLS.iter().filter(|(on, _)| *on == line);
+    let signs = SIGNS.iter().filter(|(on, ..)| *on == line);
+    fills
+        .map(|&(_, style)| LineHint::Fill(style))
+        .chain(signs.map(|&(_, text, style)| LineHint::Sign(span(text, style))))
+        .collect()
 }
 
 /// What a server sends a client that opens the gallery, in order.
@@ -116,8 +170,8 @@ pub fn messages() -> Vec<ServerNotification> {
                 .zip(LINES)
                 .map(|(line, text)| LineUpdate {
                     line,
-                    spans: vec![span(text, PLAIN)],
-                    hints: vec![],
+                    spans: line_spans(line, text),
+                    hints: line_hints(line),
                 })
                 .collect(),
             cursors: vec![CursorMarker {

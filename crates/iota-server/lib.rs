@@ -7808,6 +7808,118 @@ mod tests {
         handle.join().unwrap().unwrap();
     }
 
+    /// What a client was told of the gallery's window, styles by value: ids
+    /// are the sender's own.
+    #[derive(Debug, PartialEq)]
+    struct Shown {
+        lines: Vec<(u64, ShownRow)>,
+        cursors: Vec<iota_protocol::CursorMarker>,
+        panel: Option<(iota_protocol::PanelAnchor, Vec<ShownRow>, Option<u32>)>,
+    }
+
+    /// A line's or a panel row's text by style, and its hints.
+    type ShownRow = (Vec<(String, Style)>, Vec<ShownHint>);
+
+    #[derive(Debug, PartialEq)]
+    enum ShownHint {
+        Fill(Style),
+        Sign(String, Style),
+    }
+
+    fn shown(client: &iota_client::Client) -> Shown {
+        let (id, view) = client.primary_view().unwrap();
+        let spans = |spans: &[iota_protocol::StyledSpan]| -> Vec<(String, Style)> {
+            // The engine joins neighbors of one style.
+            let mut runs: Vec<(String, Style)> = Vec::new();
+            for span in spans {
+                let style = client.style(span.style);
+                match runs.last_mut() {
+                    Some((text, last)) if *last == style => text.push_str(&span.text),
+                    _ => runs.push((span.text.clone(), style)),
+                }
+            }
+            runs
+        };
+        let hints = |hints: &[LineHint]| -> Vec<ShownHint> {
+            let hint = |hint: &LineHint| match hint {
+                LineHint::Fill(style) => ShownHint::Fill(client.style(*style)),
+                LineHint::Sign(s) => ShownHint::Sign(s.text.clone(), client.style(s.style)),
+            };
+            hints.iter().map(hint).collect()
+        };
+        Shown {
+            lines: view
+                .lines
+                .iter()
+                .map(|(line, text)| {
+                    let on_line = view.line_hints.get(line).map_or(&[][..], Vec::as_slice);
+                    (*line, (spans(text), hints(on_line)))
+                })
+                .collect(),
+            cursors: view.cursors.clone(),
+            panel: client.panel(id).map(|panel| {
+                let row = |row: &iota_protocol::PanelRow| (spans(&row.spans), hints(&row.hints));
+                (
+                    panel.anchor,
+                    panel.rows.iter().map(row).collect(),
+                    panel.selected,
+                )
+            }),
+        }
+    }
+
+    /// The clients are tested on the gallery's messages and looked at on the
+    /// gallery itself; this is what makes those one thing.
+    #[test]
+    fn the_gallery_sends_what_the_clients_are_tested_on() {
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            let root = camino::Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            assert!(
+                srv.load_user_config(&root.join("examples/display_gallery"))
+                    .unwrap()
+            );
+            srv.run(server)
+        });
+        let mut running = iota_client::Client::connect(client, "test").unwrap();
+        let (columns, rows) = iota_client::gallery::SIZE;
+        running.resize(columns, rows).unwrap();
+        running.execute_command("gallery", vec![]).unwrap();
+        while running
+            .primary_view()
+            .is_none_or(|(id, _)| running.panel(id).is_none())
+        {
+            running.tick().unwrap();
+        }
+        let sent = shown(&running);
+        running.goodbye().unwrap();
+        handle.join().unwrap().unwrap();
+
+        let (client, server) = in_process();
+        let hello = iota_protocol::HelloResult {
+            server_name: "gallery".to_owned(),
+            version: PROTOCOL_VERSION,
+        };
+        server
+            .send(FromServer::Response {
+                id: RequestId(0),
+                result: Ok(ServerResponse::Hello(hello)),
+            })
+            .unwrap();
+        for message in iota_client::gallery::messages() {
+            server.send(FromServer::Notification(message)).unwrap();
+        }
+        let mut fixture = iota_client::Client::connect(client, "test").unwrap();
+        fixture.drain().unwrap();
+        let expected = shown(&fixture);
+        for (sent, expected) in sent.lines.iter().zip(&expected.lines) {
+            assert_eq!(sent, expected);
+        }
+        assert_eq!(sent.panel, expected.panel);
+        assert_eq!(sent, expected);
+    }
+
     #[test]
     fn cr_without_selection_falls_through_to_newline() {
         let (client, server) = in_process();
