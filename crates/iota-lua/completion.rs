@@ -3533,7 +3533,14 @@ mod tests {
     async fn path_source_starts_after_text_that_is_no_path() {
         let (_dir, root) = temp_root();
         fs_err::write(format!("{root}/filling.txt"), "").unwrap();
-        for lead in ["“", "見て", "either/or ", "a/b c/d e/f g/h i/j ", "(", "see "] {
+        for lead in [
+            "“",
+            "見て",
+            "either/or ",
+            "a/b c/d e/f g/h i/j ",
+            "(",
+            "see ",
+        ] {
             let mut e = Cua::new();
             e.type_str(&format!("{lead}{root}/fil"));
             e.press("C-n");
