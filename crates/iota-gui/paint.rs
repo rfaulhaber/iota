@@ -96,8 +96,8 @@ pub(crate) fn span_color(style: &ProtoStyle) -> glyphon::Color {
 /// `text` with the characters the shaper would start another row at replaced.
 /// It splits text at every bidi paragraph separator, while an editor line ends
 /// only at LF, CRLF or a lone CR and may hold the rest, and a panel row or a
-/// message may hold any of them. Each stand-in is a blank of the same byte length, so
-/// glyph offsets still index the line.
+/// message may hold any of them. Each stand-in is a blank of the same byte
+/// length, so glyph offsets still index the line.
 fn one_row(text: &str) -> Cow<'_, str> {
     let stand_in = |c: char| match c {
         '\n' | '\r' | '\u{1c}'..='\u{1e}' => Some(' '),
@@ -1000,9 +1000,9 @@ pub(crate) fn number_x(win: &WinRect, m: CellMetrics, width: f32) -> Option<f32>
     (x > win.x - 0.5).then_some(x)
 }
 
-/// The sign beside a line with these `hints`, cut to its first grapheme cluster. A cluster that
-/// is not one cell wide leaves the cell blank, as in the TUI: half of it says
-/// nothing.
+/// The sign beside a line with these `hints`, cut to its first grapheme
+/// cluster. A cluster that is not one cell wide leaves the cell blank, as in
+/// the TUI: half of it says nothing.
 pub(crate) fn sign_cell(hints: &[LineHint]) -> Option<StyledSpan> {
     let sign = sign_of(hints)?;
     let first = sign.text.graphemes(true).next()?;

@@ -450,6 +450,7 @@ fn lay_out(
 struct WindowBefore {
     top_line: u64,
     version: u64,
+    placement: u64,
     /// The view's window height, the larger one's when two show it: how far an
     /// animation reaches.
     rows: u64,
@@ -471,6 +472,7 @@ fn windows_before(
             let entry = before.entry(win.view).or_insert(WindowBefore {
                 top_line: win.top_line,
                 version: view.version,
+                placement: view.place.placement,
                 rows: 0,
             });
             entry.rows = entry.rows.max(rows);
@@ -489,8 +491,13 @@ fn windows_before(
     before
 }
 
-/// Set every window that moved since `before` sliding. Lines kept from another
-/// version of the text may be numbered otherwise, and at rest none are needed.
+/// Set every window that was scrolled since `before` sliding.
+///
+/// An edit that did not make the server move the window moved the text along
+/// with it: the first line has another number and is the same line. A slide on
+/// its way ends there, because the lines sliding out are of the old text and
+/// their rows would be blank. A turn of the wheel answered by the same render
+/// cannot be told from the edit, and is not animated either.
 fn slide_windows(
     client: &Client,
     anims: &mut HashMap<ViewId, ScrollAnim>,
@@ -498,19 +505,21 @@ fn slide_windows(
     line_h: f32,
 ) {
     for (view_id, window) in before {
-        let top_line = client.top_line(*view_id);
-        if top_line != window.top_line {
-            let delta = (i128::from(top_line) - i128::from(window.top_line))
-                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
-            anims
-                .entry(*view_id)
-                .or_insert_with(ScrollAnim::new)
-                .scrolled(delta, line_h, window.rows);
+        let Some(view) = client.view(*view_id) else {
+            continue;
+        };
+        let anim = anims.entry(*view_id).or_insert_with(ScrollAnim::new);
+        let edited = view.version != window.version;
+        if edited && view.place.placement == window.placement {
+            anim.cut();
+            continue;
         }
-        let version = client.view(*view_id).map(|view| view.version);
-        if let Some(anim) = anims.get_mut(view_id)
-            && (!anim.active() || version != Some(window.version))
-        {
+        let delta = (i128::from(client.top_line(*view_id)) - i128::from(window.top_line))
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+        anim.scrolled(delta, line_h, window.rows);
+        // Kept lines may be numbered otherwise by now, and at rest none are
+        // needed.
+        if edited || !anim.active() {
             anim.forget();
         }
     }
@@ -901,11 +910,10 @@ impl App<'_> {
                 .extend(update.entries.iter().map(|(id, _)| *id));
         }
 
-        // Scroll interpolation (GC-2, per view since GC-4): snapshot every
-        // window's `top_line` before applying, diff after — any
-        // movement (delta scroll, snapshot re-sync, a mirror's scroll, in any
-        // window) feeds that view's interpolator through this one
-        // observation point.
+        // Scroll interpolation (GC-2, per view since GC-4): note where every
+        // window is before applying, diff after — any scroll (delta scroll,
+        // snapshot re-sync, a mirror's scroll, in any window) feeds that
+        // view's interpolator through this one observation point.
         let mut before = HashMap::new();
         if self.options.animate
             && let Some(gfx) = self.gfx.as_ref()
@@ -2283,7 +2291,7 @@ mod tests {
     use super::*;
     use iota_client::gallery;
     use iota_protocol::{
-        ClientNotification, FromClient, HelloResult, MouseKind, PROTOCOL_VERSION, RequestId,
+        ClientNotification, FromClient, HelloResult, MouseKind, PROTOCOL_VERSION, Place, RequestId,
         ServerResponse, ServerTransport, in_process,
     };
 
@@ -2455,9 +2463,23 @@ mod tests {
             slide
         }
 
-        /// A snapshot of `version` from line `top` on, applied as the window
-        /// applies one.
+        /// Where the last render put the window.
+        fn place(&self) -> Place {
+            self.client.view(gallery::VIEW).unwrap().place
+        }
+
+        /// A render of `version` from line `top` on that says nothing of why it
+        /// is there: a scroll, or the text moved.
         fn show(&mut self, version: u64, top: u64) {
+            let mut place = self.place();
+            place.top_line = top;
+            self.render(version, place);
+        }
+
+        /// A snapshot of `version` at `place`, applied as the window applies
+        /// one.
+        fn render(&mut self, version: u64, place: Place) {
+            let top = place.top_line;
             let line = |line: u64| iota_protocol::LineUpdate {
                 line,
                 spans: vec![StyledSpan {
@@ -2469,10 +2491,7 @@ mod tests {
             let snapshot = iota_protocol::ViewSnapshot {
                 view: gallery::VIEW,
                 version,
-                place: iota_protocol::Place {
-                    top_line: top,
-                    ..self.client.view(gallery::VIEW).unwrap().place
-                },
+                place,
                 lines: (top..top + 12).map(line).collect(),
                 cursors: Vec::new(),
             };
@@ -2489,6 +2508,39 @@ mod tests {
                 view: self.client.view(gallery::VIEW).unwrap(),
                 anim: self.anims.get(&gallery::VIEW),
             }
+        }
+
+        /// The server's answer to [`Slide::turn`], of `version` from `top` on.
+        fn answer(&mut self, version: u64, top: u64) {
+            let mut place = self.place();
+            place.top_line = top;
+            place.report += 1;
+            self.render(version, place);
+        }
+
+        /// A render of `version` that moved the window to `top` for the caret.
+        fn follow(&mut self, version: u64, top: u64) {
+            let mut place = self.place();
+            place.top_line = top;
+            place.placement += 1;
+            self.render(version, place);
+        }
+
+        /// A turn of the wheel by `rows`, which the server has yet to answer.
+        fn turn(&self, rows: i64) {
+            let wins = [gallery_win(&self.client)];
+            lay_out(&self.client, &wins, gallery::VIEW, M, |g| {
+                self.client.wheel(gallery::VIEW, rows, g)
+            })
+            .unwrap();
+        }
+
+        /// The first row of the next frame, which shows every line of a window
+        /// that is at rest.
+        fn at_rest(&self) -> u64 {
+            let rows = self.rows();
+            assert_eq!((rows.len(), rows[0].1), (12, 0.0), "{rows:?}");
+            rows[0].0
         }
 
         /// The rows of the next frame.
@@ -2557,6 +2609,61 @@ mod tests {
         assert_eq!(click, Some((46, 0)));
     }
 
+    /// The lines an edit above a window pushed down have other numbers and are
+    /// where they were.
+    #[test]
+    fn an_edit_above_a_window_does_not_slide_it() {
+        let mut slide = Slide::new();
+        slide.show(6, 43);
+        assert_eq!(slide.at_rest(), 43);
+        slide.show(7, 41);
+        assert_eq!(slide.at_rest(), 41);
+
+        // Its turn of the wheel is still to be answered, and counts from there.
+        slide.turn(3);
+        slide.show(8, 43);
+        assert_eq!(slide.at_rest(), 43);
+        slide.answer(8, 44);
+        assert_eq!(slide.painted(), 43..=54);
+    }
+
+    /// How far the text moved is anyone's guess when one render brings the turn
+    /// of the wheel and an edit.
+    #[test]
+    fn a_scroll_answered_together_with_an_edit_is_a_cut() {
+        let mut slide = Slide::new();
+        slide.turn(3);
+        slide.answer(6, 48);
+        assert_eq!(slide.at_rest(), 48);
+    }
+
+    /// The lines still sliding out are gone with the text they were in.
+    #[test]
+    fn an_edit_ends_a_slide() {
+        for top in [46, 49] {
+            let mut slide = Slide::new();
+            slide.show(5, 46);
+            slide.tick(20);
+            slide.show(6, top);
+            assert_eq!(slide.at_rest(), top);
+        }
+    }
+
+    /// A window that has to show the caret slides after it, whether the caret
+    /// moved over the text or a new line pushed it out of the window.
+    #[test]
+    fn a_window_that_follows_its_own_edit_slides() {
+        let mut slide = Slide::new();
+        slide.follow(6, 41);
+        let rows = slide.rows();
+        assert_eq!(rows[0], (41, 20.0));
+        slide.tick(20);
+        slide.follow(7, 42);
+        assert!(slide.anims[&gallery::VIEW].offset() > 20.0);
+        slide.tick(5_000);
+        assert_eq!(slide.at_rest(), 42);
+    }
+
     /// An edit may number the lines otherwise, and a window at rest or one that
     /// jumped shows none.
     #[test]
@@ -2565,7 +2672,7 @@ mod tests {
         let mut slide = Slide::new();
         slide.show(5, 46);
         assert!(!lacks(&slide));
-        slide.show(6, 46);
+        slide.follow(6, 47);
         assert!(slide.anims[&gallery::VIEW].active());
         assert!(lacks(&slide), "an edit");
 

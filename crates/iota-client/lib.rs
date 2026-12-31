@@ -774,8 +774,8 @@ impl Client {
         self.layouts.get(&view).map(Cell::get)
     }
 
-    /// The first line to paint of an unwrapped `view`, and the one answer for the
-    /// text, its caret, the mouse and what is anchored to it.
+    /// The first line to paint of an unwrapped `view`, and the one answer for
+    /// the text, its caret, the mouse and what is anchored to it.
     pub fn top_line(&self, view: ViewId) -> u64 {
         match (self.views.get(&view), self.layout_of(view)) {
             (Some(state), Some(layout)) => layout.unwrapped_top(state),

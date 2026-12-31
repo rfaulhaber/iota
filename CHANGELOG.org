@@ -536,7 +536,7 @@ A whole-project review for bugs, security and performance ran before the tag. Wh
 - Wire 2.1 → 3.0 (DS-1), breaking: the display vocabulary. Lines, panel rows and views carry lists of drawing hints, a view can carry a name, and a style has bits for dim and reverse. Every render says where its window is scrolled to and which of the client's scroll reports it answers. A mouse event names a line of the buffer instead of a row of the window, and there is a message for a click on a panel row. A (2, x) client is refused when it connects. Nothing sends a hint yet, so both clients look as they did.
 - The Lua command =mouse-click= takes a buffer line and a column, where it took a window row and a column.
 - Clients of different sizes that show the same view no longer share one height. Each scrolls to the caret, and pages, by the height of its own window. Scrolling one still scrolls the others.
-- The GUI no longer shows blank rows while it slides through several pages or many turns of the wheel.
+- The GUI no longer shows blank rows while it slides through several pages or many turns of the wheel, and its text stays still when lines are added or removed above it.
 - Scrolling past the end of a buffer stops on its last line. A scroll that would have gone past it used to be ignored.
 - All three bumps done under the beta interoperability waiver, which ends when 1.0 is tagged, and re-pinned in the golden-message corpus.
 

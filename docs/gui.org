@@ -345,7 +345,9 @@ ms exposure, corrected by the next delta touching it). /Superseded
 2026-12-31: a snapshot replaces the view's lines, so it takes the ones
 sliding out with it. The view's =ScrollAnim= keeps those, up to a window
 either side, and only paint reads them. They go with the next version of
-the text and when the animation ends./
+the text and when the animation ends. A new version under the same
+=placement= (=docs/display.org= DV-13) moved the text and not the window: its
+new =top_line= is not a scroll, and an animation on its way ends there./
 
 *Caret blink* (GU-11) is deadline-driven, not frame-driven: a
 blinking caret costs two repaints per second, not a frame stream. The

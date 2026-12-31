@@ -1130,6 +1130,7 @@ impl ServeLoop {
             }
         };
 
+        self.close_left_split(id);
         let AfterInput { gone, shutdown } = match routed {
             Routed::Handled { gone } => AfterInput {
                 gone,
@@ -1566,10 +1567,7 @@ impl ServeLoop {
     ) -> bool {
         let id = client as ConnId;
         let Self {
-            runtime,
-            sessions,
-            primary_view,
-            ..
+            runtime, sessions, ..
         } = &mut *self;
 
         // The set this connection showed *before* this layout, captured against
@@ -1624,23 +1622,51 @@ impl ServeLoop {
 
         // The primary view went with its buffer: whoever showed it now shows
         // what took its place, which is what a later mirror should join.
-        if let Some(primary) = *primary_view
+        if let Some(primary) = self.primary_view
             && previously_visible.contains(&primary)
-            && runtime
+            && self
+                .runtime
                 .lua()
                 .app_data_ref::<Editor>()
                 .is_some_and(|editor| editor.view(primary).is_none())
         {
-            *primary_view = Some(focused);
+            self.primary_view = Some(focused);
         }
 
-        // G3-4: close views that dropped out of this connection's visible set and
-        // are shown by no connection (spare the session primary — F-4's rule,
-        // shared via `views_to_close`). Computed after the cache above so `spared`
-        // reflects the new visible sets.
+        // G3-4: close views that dropped out of this connection's visible set.
+        // After the cache above, which is what says who shows what.
         let candidates = previously_visible
             .into_iter()
             .filter(|core| !now_visible.contains(core));
+        self.close_unshown(candidates);
+        gone
+    }
+
+    /// Close what is left of the split session `id` just attached or detached
+    /// out of. Its own view stays, for a detach to go back to.
+    fn close_left_split(&mut self, id: ConnId) {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let conn = &mut session.conn;
+        let mut left = std::mem::take(&mut conn.left);
+        if left.is_empty() {
+            return;
+        }
+        let own = conn.own_view.and_then(|own| conn.views.get(&own));
+        left.retain(|core| Some(core) != own);
+        self.close_unshown(left);
+    }
+
+    /// Close those of `candidates` that are shown by no connection, sparing the
+    /// session primary (F-4's rule, shared via [`views_to_close`]).
+    fn close_unshown(&mut self, candidates: impl IntoIterator<Item = CoreViewId>) {
+        let Self {
+            runtime,
+            sessions,
+            primary_view,
+            ..
+        } = &mut *self;
         let spared: HashSet<CoreViewId> = sessions
             .values()
             .flat_map(|session| visible_cores(&session.conn))
@@ -1670,7 +1696,6 @@ impl ServeLoop {
             }
             forget_view_state(runtime, &to_close, snapshots);
         }
-        gone
     }
 
     /// Remove session `id` and tear down the core views it opened (P4-16). Closes
@@ -1923,6 +1948,9 @@ struct Connection {
     /// fractions with no Lua round trip, and so the visibility diff (G3-4) knows
     /// what this connection was showing before a new layout arrived.
     layout: Option<Vec<LayoutFrame>>,
+    /// The views of a split this client attached or detached out of, until
+    /// those that nobody shows are closed.
+    left: Vec<CoreViewId>,
     /// What was last rendered per view — the snapshot-vs-delta decision
     /// compares against it (DESIGN §6.3).
     last_render: HashMap<WireViewId, render::RenderState>,
@@ -1956,6 +1984,7 @@ impl Connection {
             height: 24,
             width: 80,
             layout: None,
+            left: Vec::new(),
             last_render: HashMap::new(),
             places: HashMap::new(),
             user_scroll: None,
@@ -1999,6 +2028,12 @@ impl Connection {
             .map(|window| viewport_rows(window.height, split))
             .min()
             .unwrap_or(self.height)
+    }
+
+    /// Go back to showing the focused window alone.
+    fn leave_split(&mut self) {
+        let frames = self.layout.take().into_iter().flatten();
+        self.left.extend(frames.map(|(core, ..)| core));
     }
 
     /// Drop a view's wire id and all that is kept by it.
@@ -2203,8 +2238,7 @@ fn handle_request(
             }
             let wire_view = conn.register_view(core_view);
             conn.focused = Some(wire_view);
-            // The client shows the mirror alone, whatever it was split into.
-            conn.layout = None;
+            conn.leave_split();
             iota_lua::view::seed_windows(runtime.lua(), client, core_view);
             show_viewport(runtime, conn, wire_view, core_view);
             transport.send(FromServer::Response {
@@ -2457,7 +2491,8 @@ fn handle_notification(
             )?;
         }
         // P4-17: re-point focus to this connection's own view (the one its
-        // `Hello` opened) and drop the mirror's wire id. The message's `view`
+        // `Hello` opened) and drop every other wire id: the mirror's, and those
+        // of a split around it. The message's `view`
         // field is advisory (like AttachView's, F-3) — detach always means "back
         // to own view" until view enumeration exists, so it is ignored. No reply:
         // the after-input render on this path re-syncs the own view — a full
@@ -2465,13 +2500,21 @@ fn handle_notification(
         // a cursor-only delta that also re-announces the own view as focused.
         ClientNotification::DetachView { .. } => {
             if let Some(own) = conn.own_view
+                && let Some(&own_core) = conn.views.get(&own)
                 && conn.focused != Some(own)
             {
-                if let Some(focused) = conn.focused {
-                    conn.forget_view(runtime, focused);
+                conn.leave_split();
+                let others: Vec<WireViewId> = conn
+                    .views
+                    .keys()
+                    .copied()
+                    .filter(|&wire| wire != own)
+                    .collect();
+                for wire in others {
+                    conn.forget_view(runtime, wire);
                 }
                 conn.focused = Some(own);
-                conn.layout = None;
+                iota_lua::view::seed_windows(runtime.lua(), client, own_core);
             }
         }
         ClientNotification::Goodbye => return Ok(Flow::Quit),
@@ -6191,6 +6234,57 @@ mod tests {
         assert_eq!(Some(own), stage.conn(1).own_view);
         assert_eq!(stage.conn(1).rows_of(own), 40);
         assert_eq!(visible_views(stage.conn(1))[0].0, own);
+    }
+
+    /// Nothing is left of a split once its client attaches or detaches: no view,
+    /// no mark, and no window for the next command to lay out.
+    #[test]
+    fn a_split_that_is_left_is_closed() {
+        let mut stage = Stage::new(&[24]);
+        // The buffer keeps the caret of the last view closed on it.
+        stage.send(0, execute("split"));
+        stage.send(0, execute("close-window"));
+        let held = |stage: &Stage| {
+            let editor = stage.serve.runtime.lua().app_data_ref::<Editor>().unwrap();
+            (stage.held(), editor.view_ids().count())
+        };
+        let detach = || {
+            let view = WireViewId(0);
+            FromClient::Notification(ClientNotification::DetachView { view })
+        };
+        let alone = held(&stage);
+        let other = stage.join();
+        let own = stage.focused(other);
+        let two = held(&stage);
+        stage.attach(other);
+        let mirrored = held(&stage);
+        stage.send(other, detach());
+        assert_eq!(held(&stage), two, "detached");
+
+        stage.send(other, execute("split"));
+        assert_ne!(stage.focused(other), own);
+        stage.attach(other);
+        assert_eq!(held(&stage), mirrored, "split, attached");
+        stage.send(other, execute("split"));
+        stage.attach(other);
+        assert_eq!(held(&stage), mirrored, "attached, split, attached again");
+        stage.send(other, execute("split"));
+        stage.send(other, detach());
+        assert_eq!(held(&stage), two, "attached, split, detached");
+        assert_eq!(stage.focused(other), own);
+
+        stage.send(other, execute("split"));
+        let shown = visible_views(stage.conn(other));
+        assert_eq!(shown.len(), 2);
+        assert!(shown.iter().any(|&(wire, _)| wire == own));
+        stage.send(other, detach());
+        assert_eq!(held(&stage), two, "split, detached from the other half");
+
+        stage.attach(other);
+        stage.send(other, execute("split"));
+        stage.send(other, detach());
+        stage.hang_up(other);
+        assert_eq!(held(&stage), alone, "hung up");
     }
 
     /// One wire view shown twice has one place, and what is in sight in the

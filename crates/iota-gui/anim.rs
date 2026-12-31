@@ -85,6 +85,12 @@ impl ScrollAnim {
         self.offset_px = (self.offset_px + delta as f32 * line_h).clamp(-max, max);
     }
 
+    /// Put the window to rest where it is now.
+    pub fn cut(&mut self) {
+        self.offset_px = 0.0;
+        self.forget();
+    }
+
     /// Advance by `dt` (caller clamps to [`MAX_FRAME_DT`]) and report whether
     /// the animation is still live — i.e. whether the frame being painted
     /// needs a successor. A `dt` of zero paints the current offset unchanged
@@ -95,8 +101,7 @@ impl ScrollAnim {
         }
         self.offset_px *= (-dt.as_secs_f32() / TAU.as_secs_f32()).exp();
         if self.offset_px.abs() < SETTLE_PX {
-            self.offset_px = 0.0;
-            self.forget();
+            self.cut();
         }
         self.offset_px != 0.0
     }
