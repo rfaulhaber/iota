@@ -70,8 +70,8 @@ caret into view — so you return to where you were, not necessarily to
 what you were looking at: a window scrolled to show context above or
 below the caret comes back with the caret placed by the follow-caret
 clamp. Scroll stays out by design: scroll intent flows through motions
-(=docs/tui.org= G1-2) and the view deliberately has no scroll setter to
-restore through.
+(=docs/tui.org= G1-2), and the session file does not record the first
+line.
 
 * TODO Buffers over 16 MiB have no crash-recovery journal
 
@@ -116,7 +116,7 @@ visible on any line the client can lay out, and the client's column
 math is linear in the line. The fix for the cost is a column-clipped
 =LineUpdate=, which needs a window vocabulary the frozen wire does not
 carry: a client→server =Viewport= message carrying the horizontal
-window and a windowed line message, two additive arms at a (2, 2)
+window and a windowed line message, two additive arms at a (3, 1)
 bump, gated on a dogfood complaint about a line over 100 KB
 (=docs/documentation_and_polish.org= DP-16).
 

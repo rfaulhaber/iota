@@ -3,18 +3,18 @@
 #+STARTUP: overview logdone
 
 #+begin_quote
-Drafted 2026-12-30 and rebased onto =765a3ab=, which carries every fix of the pre-1.0 review. It owns what the server may ask a client to draw and what each client owes in return. It expands =DESIGN.org= §6.3 and supersedes the parts of =docs/documentation_and_polish.org= DP-16 and DP-17 that defer soft wrap. The Lua toolkit for building interactive screens is a separate design on top of this one.
+Drafted 2026-12-30 and built on =765a3ab=, which carries every fix of the pre-1.0 review. Closed 2026-12-31 with slice DS-7; §8 lists the commits. §3 and §4 describe the state before this design, and everything else describes what is built. The document owns what the server may ask a client to draw and what each client owes in return. It expands =DESIGN.org= §6.3 and supersedes the parts of =docs/documentation_and_polish.org= DP-16 and DP-17 that defer soft wrap. The Lua toolkit for building interactive screens will be a separate design on top of this one.
 #+end_quote
 
 * 1. Intent
-Ryan wants to live in iota. The features missed from Emacs are dired, magit, agent-shell and ghostel (a terminal emulator), and each of them draws things neither iota client can show today. This document adds the display vocabulary those four features need, for both graphical and terminal clients, before the 1.0 tag freezes the wire protocol.
+Ryan wants to live in iota. The features missed from Emacs are dired, magit, agent-shell and ghostel (a terminal emulator), and each of them draws things neither iota client could show. This document gives graphical and terminal clients the display vocabulary those four features need, and does so before the 1.0 tag freezes the wire protocol.
 
-The work is the first of six designs. The order after it is the screen toolkit, dired, the terminal, git, then agents. Each has its own document.
+It is the first of six designs. After it come the screen toolkit, dired, the terminal, git and agents, each with a document of its own.
 
 * 2. Goals, non-goals and failure conditions
 ** Goals
 - A feature written in Lua appears in the GUI and in the TUI without a change to either client.
-- The GUI and the TUI support the same features. Ryan prefers the GUI, so each slice is built there first, and a slice is finished when both clients pass it.
+- The GUI and the TUI support the same features. A slice is finished when both clients pass it.
 - After 1.0, new display features arrive as additive protocol changes.
 - The vocabulary has a visible use on the day it lands: completion, hover, signature help, code actions and key hints appear in the GUI, and search results are styled.
 
@@ -33,42 +33,42 @@ The work is the first of six designs. The order after it is the screen toolkit, 
 - A keystroke in an ordinary file that is measurably slower because these features exist.
 
 * 3. Starting point
-What exists at the baseline:
+What iota could draw before this design, at =765a3ab=:
 
-- The server sends logical lines as styled spans (=LineUpdate=), a color table, caret positions, window rectangles in cells, and one floating panel per view. Clients own all geometry: tabs, horizontal scroll, pixels.
-- The TUI draws panels. The GUI caches them and draws none (=KNOWN-ISSUES.org=).
-- The TUI draws a line-number gutter in every window. The GUI has no gutter.
-- A span's background stops where its text stops.
-- Neither client wraps. Both treat screen row =n= as line =top_line + n=, and a click is sent as a row, which the server adds to =top_line= (=runtime/core/window.lua=, =mouse_click=).
-- A buffer without a path is labeled =[scratch]= in a window's status row and =[No Name]= in Lua.
-- A view's scroll position is an anchor in the buffer (=crates/iota-core/anchor.rs=), so an edit elsewhere does not scroll it. The position and the view's height are shared by every client that mirrors the view.
-- View overlays are dropped when the buffer's text changes. Diagnostics are stored as marks and survive edits (=crates/iota-lua/diagnostics.rs=).
+- The server sent logical lines as styled spans (=LineUpdate=), a color table, caret positions, window rectangles in cells, and one floating panel per view. Clients owned all geometry: tabs, horizontal scroll, pixels.
+- The TUI drew panels. The GUI cached them and drew none.
+- The TUI drew a line-number gutter in every window. The GUI had no gutter.
+- A span's background stopped where its text stopped.
+- Neither client wrapped. Both treated screen row =n= as line =top_line + n=, and a click was sent as a row, which the server added to =top_line=.
+- A buffer without a path was labeled =[scratch]= in a window's status row and =[No Name]= in Lua.
+- A view's scroll position was an anchor in the buffer (=crates/iota-core/anchor.rs=), so an edit elsewhere did not scroll it. The position and the view's height were shared by every client that mirrored the view.
+- View overlays were dropped when the buffer's text changed. Diagnostics were stored as marks and survived edits (=crates/iota-lua/diagnostics.rs=). Both still behave this way.
 - On the wire, structs encode by position and enums by name (=crates/iota-protocol/codec.rs=). Adding a struct field breaks older clients. Adding an enum arm does not, provided the server withholds it from clients that negotiated an earlier minor version.
 
 * 4. Approaches
-Three were considered. Ryan chose the first on 2026-12-30, to be settled before 1.0 is tagged.
+Three were considered. Ryan chose the first on 2026-12-30.
 
 - *Styled text plus hints (chosen).* Every screen stays lines of styled text, and the server attaches hints that a client may use to draw it better. Lua authors get both clients for free, and motions, search and yank keep working on every screen. The GUI looks like well-drawn text and not like native controls.
 - *A tree of interface elements.* The server sends sections, rows and buttons, and each client draws them natively. The GUI could look the most native. Every client would have to implement every element, and motions, search and yank would need a second implementation for these screens.
 - *A mix.* Screens are text and menus are structured data. The GUI could draw native menus, at the cost of a second kind of content to keep stable. It can be added later without undoing the first approach.
 
 * 5. Decisions
-Ryan decided the approach, that both clients are supported equally, the timing before the tag, and that the review fixes are the base. The decisions below are proposals that follow from those.
+Ryan decided the approach, that both clients are supported equally, the timing before the tag, and that the review fixes are the base. The decisions below follow from those.
 
 ** The wire
-- DV-1 :: *Hints are lists of enum arms.* Each message that describes something drawn gains one =hints= field now. A later hint is a new arm, which is additive.
+- DV-1 :: *Hints are lists of enum arms.* A line, a panel row and a view each carry one =hints= field. A later hint is a new arm, which is additive. A panel as a whole, a caret and a window rectangle carry none; §7 looks at what later features need and finds no use for one there.
 
-  /Rationale:/ The fields have to be added before the tag, because afterwards they need a major version and a migration. Named fields such as =fill= and =sign= would solve this phase only, and the next hint would break the wire again. =Style= grows by bits instead of hints (DV-4), because it is a fixed set of on/off attributes sent once per style.
+  /Rationale:/ The fields have to be there before the tag, because adding one afterwards takes a major version and a migration. Named fields such as =fill= and =sign= would serve these two hints only, and the next one would break the wire. =Style= grows by bits instead of hints (DV-4), because it is a fixed set of on/off attributes sent once per style.
 
-- DV-2 :: *The protocol moves to (3, 0).* The changes, all in =crates/iota-protocol=:
+- DV-2 :: *The protocol is at (3, 0).* The types this design added or changed, all in =crates/iota-protocol=:
   #+begin_src rust
   pub struct LineUpdate {
       pub line: u64,
       pub spans: Vec<StyledSpan>,
-      pub hints: Vec<LineHint>,          // new
+      pub hints: Vec<LineHint>,
   }
 
-  pub enum LineHint {                    // new
+  pub enum LineHint {
       /// Paint this style's background across the whole width.
       Fill(StyleId),
       /// One cell drawn in the gutter beside the line.
@@ -77,12 +77,12 @@ Ryan decided the approach, that both clients are supported equally, the timing b
 
   pub struct PanelRow {
       pub spans: Vec<StyledSpan>,
-      pub hints: Vec<LineHint>,          // new
+      pub hints: Vec<LineHint>,
   }
 
   pub struct Panel {
       pub view: ViewId,
-      pub serial: u64,                   // new: echoed by PanelClick
+      pub serial: u64,                   // echoed by PanelClick
       pub anchor: PanelAnchor,
       pub rows: Vec<PanelRow>,
       pub selected: Option<u32>,
@@ -91,41 +91,40 @@ Ryan decided the approach, that both clients are supported equally, the timing b
   pub struct ViewInfo {
       pub view: ViewId,
       pub path: Option<String>,
-      pub name: Option<String>,          // new
-      pub hints: Vec<ViewHint>,          // new
+      pub name: Option<String>,
+      pub hints: Vec<ViewHint>,
   }
 
-  pub enum ViewHint {                    // new
+  pub enum ViewHint {
       NoLineNumbers,
       Wrap,
       CellGrid,
   }
 
   pub struct Style {
-      // … the existing fields, then:
-      pub attrs: u32,                    // new: DIM = 1, REVERSE = 2; unknown bits are ignored
+      // … colors, weight, slant, underline and strikethrough, then:
+      pub attrs: u32,                    // DIM = 1, REVERSE = 2; unknown bits are ignored
   }
 
   /// Where one window is scrolled to. Carried by every ViewSnapshot and ViewDelta.
-  pub struct Place {                     // new
-      pub top_line: u64,                 // moved here from ViewSnapshot
+  pub struct Place {
+      pub top_line: u64,
       pub placement: u64,                // counts the times the server moved this window
       pub following: bool,               // the window must show the caret
       pub report: u64,                   // highest ViewportMoved serial handled
       pub lines: u64,                    // logical lines in the whole buffer at this version
   }
-  // ViewSnapshot and ViewDelta gain `place: Place`. ViewDelta loses `scroll`, which the server never fills.
 
   pub struct MouseEvent {
       pub kind: MouseKind,
       pub view: ViewId,
-      pub line: u64,                     // was `row: u32`
+      pub line: u64,                     // a line of the buffer, not a row of the window
       pub col: u32,
       pub modifiers: Modifiers,
   }
 
   // in ClientNotification:
-  ViewportMoved {                        // was { view, top_line }
+  ViewportMoved {
       view: ViewId,
       serial: u64,                       // counts up per view
       version: u64,                      // the buffer version the client laid out
@@ -134,7 +133,7 @@ Ryan decided the approach, that both clients are supported equally, the timing b
       line_count: u64,
       by_user: bool,                     // a wheel turn, as opposed to a layout report
   },
-  PanelClick {                           // new arm
+  PanelClick {
       view: ViewId,
       serial: u64,
       row: u32,
@@ -145,9 +144,9 @@ Ryan decided the approach, that both clients are supported equally, the timing b
   #+end_src
   A (2, x) client is refused at =Hello= with =IncompatibleVersion=, as any other major is. No migration ships, because no release has carried (2, x).
 
-  /Rationale:/ =MouseEvent= changes because a row identifies a line only while every line takes one row, which wrapping ends. =ViewportMoved= and =Place= are what DV-13 to DV-15 need to tell a scroll from an edit. =Place.lines= is there because a client cannot tell the end of the text from the end of what it was sent, and because structs are positional: a scroll bar will need it, and it could not be added to =Place= after the 1.0 tag without another major bump.
+  /Rationale:/ =MouseEvent= names a line because a row of the window identifies one only while every line takes one row. =ViewportMoved= and =Place= are what DV-13 to DV-15 need to tell a scroll from an edit. =Place.lines= is there because a client cannot tell the end of the text from the end of what it was sent, and because structs are positional: a scroll bar will need it, and adding it to =Place= after the 1.0 tag would take another major bump.
 
-- DV-3 :: *The existing panel gate goes.* =render_view= sends panels only when =conn.negotiated.at_least(2, 1)=, and =at_least= requires the same major. At (3, 0) that test is false and every panel would vanish. Panels are part of (3, 0), so the gate and =panels_are_suppressed_for_clients_that_negotiated_2_0= are removed. =at_least= stays for the next additive change, and hints of a later minor are filtered out per connection with it.
+- DV-3 :: *Nothing is held back by version at (3, 0).* Every connection has negotiated this major version, and everything the server can send is part of it, panels included. A test against an earlier version would be wrong here, because =ProtocolVersion::at_least= is false for another major. =at_least= is for the next additive change: a hint or a message of a later minor is left out for a connection that negotiated an earlier one. Nothing needs that filter yet, so none is written.
 
 - DV-4 :: *=dim= and =reverse= are bits in =Style.attrs=, resolved by the client.* =reverse= swaps foreground and background after the client has filled in its own default colors. =dim= draws the foreground halfway to the background. The TUI uses the terminal's own attributes for both.
 
@@ -166,20 +165,20 @@ Ryan decided the approach, that both clients are supported equally, the timing b
 
 - DV-6 :: *=Sign= is one cell in the gutter's last column*, between the line number and the text. That column exists in every view that has a gutter, so a sign appearing never shifts the text. A longer sign is cut to its first cell, and one that begins with a character wider than that cell leaves it blank. If a line has two, the last wins.
 
-- DV-7 :: *=NoLineNumbers= removes the digits and keeps the sign column.* A generated screen gets a one-cell left margin, and a user who turns numbers off keeps their change marks. The TUI also leaves out the =~= on rows past the end of such a buffer. The TUI's existing rule stays: a window too narrow for its gutter plus one cell of text drops the gutter.
+- DV-7 :: *=NoLineNumbers= removes the digits and keeps the sign column.* A generated screen gets a one-cell left margin, and a user who turns numbers off keeps their change marks. The TUI also leaves out the =~= on rows past the end of such a buffer. In the TUI, a window too narrow for its gutter plus one cell of text drops the gutter.
 
-- DV-8 :: *=Wrap= breaks a line that is wider than the window at the last space that fits, or between grapheme clusters when none does.* Continuation rows start at the left edge of the text, with no marker, and their gutter is blank. A wrapped view does not scroll horizontally. Clients need not break at the same places.
+- DV-8 :: *=Wrap= breaks a line that is wider than the window at the last space that fits, or between grapheme clusters when none does.* Continuation rows start at the left edge of the text, with no marker, and their gutter is blank. A wrapped view does not scroll horizontally. Clients need not break at the same places. The GUI's text library breaks by glyph when a word does not fit, so an emoji drawn from several glyphs can be split between two rows (=KNOWN-ISSUES.org=).
 
-- DV-9 :: *=CellGrid= places grapheme cluster =k= at the cell given by the total width of the clusters before it*, using the width rules in =docs/text-units.org=. It has no gutter, so the text width equals the window's width in cells. It overrides =Wrap=. The TUI already draws this way. A sign on a line of a grid has nowhere to go and is not shown, and a fill starts at the window's left edge. A line wider than the window scrolls sideways like any unwrapped one.
+- DV-9 :: *=CellGrid= places grapheme cluster =k= at the cell given by the total width of the clusters before it*, using the width rules in =docs/text-units.org=. It has no gutter, so the text width equals the window's width in cells. It overrides =Wrap=. The TUI draws every view on such cells, so only the gutter differs there. A sign on a line of a grid has nowhere to go and is not shown, and a fill starts at the window's left edge. A line wider than the window scrolls sideways like any unwrapped one.
 
   In the GUI, cosmic-text's =set_monospace_width= corrects monospaced fallback fonts only (=shape.rs= skips glyphs whose font reports no monospace width), so the client must also place each cluster itself. A glyph wider than its cells is drawn from its cell and may overlap the next one.
 
 - DV-10 :: *=name= is the label for a view whose content is not simply a file.* A client shows =name= when present, else the path's last component, else =[scratch]=.
 
 ** Panels
-- DV-11 :: *The GUI draws panels.* Placement follows the TUI's rules: below the anchor line if the rows fit, above if they do not, otherwise on the larger side and cut short, always inside the window. An =EchoArea= panel sits at the bottom of the window and grows upward. A panel paints over text and carets and is hidden while the client's modal prompt is open. It joins the accessibility tree as a list named after its window, with its selected row and the place of every row on screen.
+- DV-11 :: *Both clients draw panels and place them by the same rules* (=crates/iota-client/panel.rs=): below the anchor line if the rows fit, above if they do not, otherwise on the larger side and cut short, always inside the window. An =EchoArea= panel sits at the bottom of the window and grows upward. A panel paints over text and carets and is hidden while the client's modal prompt is open. In the GUI it joins the accessibility tree as a list named after its window, with its selected row and the place of every row on screen.
 
-- DV-12 :: *A left click on a panel row is reported and the panel's owner decides what it does.* =serial= is the view's merged panel epoch. The server ignores a click whose =serial= is not the current one, so a click never lands on a row that has since been replaced. Clicking a completion row accepts that candidate. Clicking a code action runs it. =iota.panel.show= gains =on_click(ctx, row, col)=; without it a click does nothing. =col= counts characters in the row's text, so a key hint laid out in columns can tell them apart; a click past the text gives the text's length. This version sends and acts on an unmodified left press only. The button and modifiers are on the wire so that others can follow. =row= is the 0-based index into the =rows= the producer passed, the same numbering as =selected=. The wire's =row= counts the rows on screen, and the engine adds the offset of the page it is showing (=page()= in =crates/iota-lua/panel.rs= discards that offset today, so it has to be kept). A click or wheel turn over a panel never reaches the text beneath.
+- DV-12 :: *A left click on a panel row is reported and the panel's owner decides what it does.* =serial= is the view's merged panel epoch. The server ignores a click whose =serial= is not the current one, so a click never lands on a row that has since been replaced. Clicking a completion row accepts that candidate. Clicking a code action runs it. =iota.panel.show= takes =on_click(ctx, row, col)=; without it a click does nothing. =col= counts characters in the row's text, so a key hint laid out in columns can tell them apart; a click past the text gives the text's length. This version sends and acts on an unmodified left press only. The button and modifiers are on the wire so that others can follow. =row= is the 0-based index into the =rows= the producer passed, the same numbering as =selected=. The wire's =row= counts the rows on screen, and the engine adds the offset of the page it is showing. A click or wheel turn over a panel never reaches the text beneath.
 
 ** Wrapping and the viewport
 - DV-13 :: *Every window has its own place in the text, held by a scroll anchor.* A window here is one client's view of a buffer. The server keeps for each an anchor at the start of the first visible line, a placement number, and whether the window is following the caret. The rules are the same with and without wrapping:
@@ -189,11 +188,11 @@ Ryan decided the approach, that both clients are supported equally, the timing b
   4. A user's scroll moves the window's place and stops the following. Every other window showing the view goes to the same line, stops following, and has its placement number raised. A window that is out of sight goes along, and none of them carries out what a command asked for (rule 5) before the scroll.
   5. A command can ask for the first line, with =view:show_from(line)=. The view counts the requests and holds the last one's line with an anchor of its own, because the command can still edit before the next render. At that render every window showing the view goes to the line, follows the caret again, and has its placement number raised, once per request. Rule 3 then applies, so a window that would not show the caret from there goes on by the least distance. Asking for a line far above the caret therefore puts the caret's row at the bottom, whatever the height of the window and of the lines, which the server does not know. A window opened later ignores a request that another window has carried out. One that no window has carried out yet it obeys like the others.
 
-  /Rationale:/ A bare line number cannot say whether it changed because someone scrolled or because text was inserted above, and a client that guesses makes the text jump. Rule 3 also covers a window that shrinks and wrapping that is turned on, which today's caret-moved test misses. A window's own height replaces the height mirrors share today.
+  /Rationale:/ A bare line number cannot say whether it changed because someone scrolled or because text was inserted above, and a client that guesses makes the text jump. Rule 3 asks where the caret is and not whether it moved, so it also covers a window that shrinks and wrapping that is turned on. It goes by each window's own height, because mirrors can have different ones.
 
-- DV-14 :: *The client owns row layout, and the server keeps counting logical lines.* This is DP-17's option (b). For a wrapped view the server sends one window height of lines above the place and two from it downward, in snapshots and in deltas. Unwrapped views send what they send today.
+- DV-14 :: *The client owns row layout, and the server keeps counting logical lines.* This is DP-17's option (b). For a wrapped view the server sends one window height of lines above the place and two from it downward, in snapshots and in deltas. For an unwrapped view it sends the lines the window shows.
 
-  =iota-client= gains one pure module, used by the GUI and the TUI, that knows nothing about fonts. It keeps, per window, the first visible line, how many of that line's rows are scrolled off, and the last serial sent. An unwrapped line has one row. On each render:
+  =crates/iota-client/layout.rs= is the client's half, used by the GUI and the TUI. It knows nothing about fonts. It keeps, per window, the first visible line, how many of that line's rows are scrolled off, and the last serial sent. An unwrapped line has one row. On each render:
   1. If =place.report= is not the last serial sent, keep the position and paint the new text. An answer is on its way.
   2. Otherwise take =top_line= as the first line. Scrolled-off rows are kept, unless the placement number changed and the line is a different one, which starts at its first row. If the version changed too, an equal line number does not make it the same line, except in the answer to a wheel turn, which the server carries out by number. A render that answers a layout report with another version or placement than the report had means that the server ignored it (DV-15). The client then first goes back to the position it had before that layout, so that rows scrolled off to show the caret are not carried over to a line nobody scrolled.
   3. If =following=, scroll the least distance that shows the caret's row.
@@ -208,7 +207,7 @@ Ryan decided the approach, that both clients are supported equally, the timing b
 
   /Known limit:/ a wheel turn that crosses an edit on its way to the server is applied by line number, so it can land off by the number of lines that edit added or removed.
 
-- DV-16 :: *=view:viewport()= describes what is on screen.* It answers for the client whose input is running, and otherwise for the one that reported last. In a wrapped view =height= is the reported line count, which includes lines that are cut off, and =wraps= is true. =next_top_line= is the first line the next render will bring, as far as the server can tell. It differs from =top_line= once a command has asked for a line (DV-13) or moved the caret since the last render, which every key after the first of a macro finds. Before each key of a macro the windows are taken to be where a render would have put them (=View::settle=), so with lines of one row the keys do what they do when pressed. Within one command they are not: a command that pages, moves the caret and pages again counts from where the caret is by then. Vim's =H=, =M= and =L= read it and need no change, and neither do page motions in an unwrapped view.
+- DV-16 :: *=view:viewport()= describes what is on screen.* It answers for the client whose input is running, and otherwise for the one that reported last. In a wrapped view =height= is the reported line count, which includes lines that are cut off, and =wraps= is true. The count is never more than the window has rows, so after a resize it is right again before the client's next report. Before the first report it is the number of rows. =next_top_line= is the first line the next render will bring, as far as the server can tell. It differs from =top_line= once a command has asked for a line (DV-13) or moved the caret since the last render, which every key after the first of a macro finds. Before each key of a macro the windows are taken to be where a render would have put them (=View::settle=), so with lines of one row the keys do what they do when pressed, with the exception below. Within one command they are not: a command that pages, moves the caret and pages again counts from where the caret is by then. Vim's =H=, =M= and =L= go by it, and so do page motions in an unwrapped view.
 
   *In a wrapped view a page motion says which line is first or last.* Lines are of different heights there, so moving only the caret, by as many lines as were shown, would pass over rows nobody has seen. =iota.op.page_motion= has the rules for all packages. With /a/ the first line shown and /b/ the last:
   - Page down :: /b/ becomes the first line and the caret goes to its start. A caret further into the line could be too many rows down for the line to begin the window. When /b/ was the only line on screen, the line after it takes its part. When /b/ is the last line of the text, the caret goes to its end.
@@ -217,7 +216,7 @@ Ryan decided the approach, that both clients are supported equally, the timing b
 
   A caret that the user has scrolled away from first counts as being on the nearest line shown. A count repeats the motion, and every page after the first is taken to have as many lines as the one on screen, so only a single page is sure to pass nothing over. A page goes on from =next_top_line=, so pages that a macro replays with no render between them come to the same as a count. With several cursors the primary one turns the page and the others move by as many lines. For a pending operator no window scrolls, and it takes whole what the window would begin or end with: the target upward is the start of the line that would be at the bottom, not its end. A caret that is there already, as after a page down, takes the line above instead. At the end of the text the last character is taken too.
 
-  /Known limits:/ a window that begins with a line taller than itself shows only that line's first rows, so a page passes over the others. A key that arrives before the client has reported its last layout goes by the lines of the one before.
+  /Known limits:/ a window that begins with a line taller than itself shows only that line's first rows, so a page passes over the others. A key that arrives before the client has reported its last layout goes by the line count of the one before. In wrapped text that includes the keys a macro replays after a page, such as vim's =H=, =M= and =L=. Where every line takes one row this shows only after a scroll past the end of the text: the count is then the few lines left on screen, and the pages a macro replays after leaving the end stay that short. With 24 rows and line 189 of 200 at the top, vim's =150G2<C-f>= takes the caret to line 196 when pressed and to line 174 when replayed.
 
 ** The Lua surface
 - DV-17 :: *Buffers carry their own styling.* A decoration belongs to the buffer, moves with its text and survives edits, unlike a view overlay.
@@ -239,64 +238,91 @@ Ryan decided the approach, that both clients are supported equally, the timing b
 
 - DV-18 :: *Two settings, both at buffer scope:* =display.line_numbers= (default true) and =display.wrap= (default false). They work on ordinary files, and =set-option= reaches them.
 
-  They resolve through =iota.settings.get=, so a mode can carry them: Markdown can wrap by default. The engine caches the answer per buffer under one counter, and rendering calls Lua only when the counter has moved. Everything that can change a resolved value moves the counter: setting a value at any scope, redefining a mode, a change to a buffer's active modes, and a buffer joining another workspace. A new buffer has no cached answer and resolves on its first render.
+  They resolve through =iota.settings.get=, so a mode can carry them: Markdown can wrap by default. The engine caches the answer per buffer under one counter, and rendering calls Lua only when the counter has moved. Everything that can change a resolved value moves the counter: defining a setting, setting a value at any scope, defining a mode, a change to a buffer's active modes, and a buffer joining another workspace. A new buffer has no cached answer and resolves on its first render.
 
-  /Rationale:/ The =setting-changed= hook alone is not enough. It fires only from =iota.settings.set=, and misses values that come from modes and workspaces. Three modules write =iota.mode.__active= directly (=mode.lua=, =project.lua= and =completion.lua=), so they first go through one function that also moves the counter.
+  /Rationale:/ The =setting-changed= hook alone is not enough. It fires only from =iota.settings.set=, and misses values that come from modes and workspaces. =iota.mode.__set_active= is the only function that writes a buffer's active modes, and it moves the counter too.
 
 - DV-19 :: *=buffer:set_name(name)=, =buffer:name()= and =buffer:set_cell_grid(on)=.* =iota.buffer.name= returns the explicit name first, then the path, then =[No Name]=. Names need not be unique. The cell grid is a property of what filled the buffer and not a preference, so it is not a setting.
 
-- DV-20 :: *Search results are the first screen to use this.* The shared results window gets a name, no line numbers, and styled paths and positions. Its text, keys and behavior stay as they are. The window is reused between searches, so =begin_session= in =runtime/core/project.lua= clears every decoration namespace when it empties the buffer.
+- DV-20 :: *Search results are the first screen to use this.* The shared results window has the name of what fills it, such as =Search results=, =Diagnostics= or =Help: wrap=, and =Results= when a caller gives none. Paths and positions are styled as decorations in the =results= namespace, which =begin_session= in =runtime/core/project.lua= clears when it empties the buffer for the next use. Line numbers are off from the start, and a user who turns them on keeps them. When the buffer is saved as a file it gives all of this back.
 
-- DV-21 :: *A change that is not an edit still repaints.* Decorations, a name and the two settings change what is drawn without changing the buffer's version, which is what tells a window it is out of date. Each buffer gets a decoration counter, raised by set, add and clear, following the counter that the review's highlighting fix adds. The render state of each window records that counter, the name and the resolved hints. A change to the counter, to =Wrap= or to =CellGrid= sends a snapshot. A change to the path, the name or the hints sends =ViewInfo=. =needs_resync= compares the same values, so windows other than the acting one repaint too. Setting a value to what it already is sends nothing to them.
+- DV-21 :: *A change that is not an edit still repaints.* Decorations, a name and the two settings change what is drawn without changing the buffer's version, which is what tells a window it is out of date. Each buffer has a decoration counter, raised by set, add and clear, beside the one that syntax highlighting raises. The render state of each window records that counter, the name and the resolved hints. A change to the counter, to =Wrap= or to =CellGrid= sends a snapshot. A change to the path, the name or the hints sends =ViewInfo=. =needs_resync= compares the same values, so windows other than the acting one repaint too. Setting a value to what it already is sends nothing to them.
 
 * 6. Constraints
 - Clients depend on =iota-protocol= and =iota-client= only.
-- A keystroke in a file with no decorations and no wrap sends the same spans as today and one extra byte per line for the empty list, and a few bytes per render for =Place=. The =:bench= p50 stays within noise of the baseline.
-- Decorating a generated buffer of 10,000 lines, one fill and three styled ranges per line, completes within one frame (16 ms) in a release build. If it does not, the slice derives a cap from the measurement, as =DIAGNOSTIC_CAP= was. Measured by =measure_decorations= on a 24-core desktop: 15 ms at the median and up to 20 ms, most of it spent reading the Lua tables, so there is no cap. A key typed at the top of that buffer, which moves 60,000 marks, takes 0.1 ms with its render, against 0.01 ms undecorated. The render after a decorated word is replaced on every line takes 0.5 ms. A range that spans a large buffer makes each render look at every range that starts between it and the window.
-- =add_decorations= costs in proportion to what is added.
-- Text from other programs reaches the screen through the control-character display form that the review fixes add. Signs, names and panel rows use it too.
+- A keystroke in a file with no decorations and no wrap sends the spans it would send without this design, one more byte per line for the empty list, and a few bytes per render for =Place=. The =:bench= p50 stays within noise of the baseline. On 2026-12-31, nine runs of each build taken in turn gave a median p50 of 56 µs against 55 µs at =765a3ab=, with single runs between 49 and 62 µs.
+- Decorating a generated buffer of 10,000 lines, one fill and three styled ranges per line, completes within about one frame (16 ms) in a release build. Measured by =measure_decorations= on a 24-core desktop: 15 ms at the median and up to 20 ms, most of it spent reading the Lua tables, so there is no cap. A key typed at the top of that buffer, which moves 60,000 marks, takes 0.1 ms with its render, against 0.01 ms undecorated. The render after a decorated word is replaced on every line takes 0.5 ms. A range that spans a large buffer makes each render look at every range that starts between it and the window.
+- =add_decorations= costs in proportion to what is added. The first call after an edit near the top of a large buffer also moves a gap in the store: 12 µs with 10,000 decorated lines, 116 µs with 100,000.
+- Text from other programs reaches the screen in the control-character display form. Signs, names and panel rows use it too.
 - The color table only grows, on the assumption that styles come from a theme. Decorations keep that true, because they name theme groups. A full-color terminal will not; its design has to reuse ids, which the wire permits (an entry for a known id replaces it) and the GUI already handles by clearing its line cache.
 
 * 7. How later features arrive without breaking the wire
-A check on DV-1. Each of these is a new arm or a new message:
+Structs and the fields of a message encode by position, so a new field in an existing one takes another major version. An enum arm, a bit in =Style.attrs= and a new message are additive: they come with (3, 1) or later, and the server leaves them out for a client that negotiated an earlier minor (DV-3), as a client does for an older server. This section names what each planned feature adds. It was checked against the finished types on 2026-12-31, and no planned feature needs a new field.
 
-- Images :: a =LineHint= reserving rows, a message carrying the pixels, and a client message giving the cell size in pixels.
-- Folding in file buffers :: a =LineHint= on the visible line saying how many lines it hides.
+** By addition
+- Images :: a =LineHint= reserving rows, a message carrying the pixels, and a client message giving the cell size in pixels. A view with such a line has lines of more than one row, so it reports its layouts as a wrapped one does (DV-15). The server knows which views those are, because it sent the hint.
+- Folding in file buffers :: a =LineHint= on the visible line saying how many lines it hides. An older client is sent the lines unfolded.
 - Links and clickable text :: a =LineHint= naming a column range.
 - Text drawn between characters :: a =LineHint= with a column and spans.
-- A hidden caret in a terminal :: a =CursorShape= arm.
+- A hidden caret :: a =CursorShape= arm.
+- A caret color :: a =ViewHint= arm.
 - Exact cell widths from a terminal :: a =LineHint= listing them.
 - More text attributes, such as hidden, blinking or overlined :: bits in =Style.attrs=.
+- Wheel turns and mouse motion as input for a program :: a =ViewHint= arm with which the view asks for them, and a =MouseKind= arm for motion. Without the hint a client keeps the wheel to itself and scrolls (DV-14). Press, drag and release have arms already.
+- Double clicks :: a =MouseKind= arm.
 - Pasted text kept apart from typed text :: a client message.
-- Mouse drag, release and motion :: the =MouseKind= arms that exist, and one for motion.
 - Key release events :: a client message.
 - A client's default colors :: a client message.
-- A caret color :: a =ViewHint= arm.
-- Other clicks on a panel :: the =PanelClick= fields that exist.
+- A palette that changes :: an entry for a known =StyleId=, which replaces it.
+- A status text or a fixed heading per window :: a =ViewHint= arm with spans.
+- The wheel and other buttons on a panel :: the =PanelClick= fields that exist.
+- A title or a border in a panel :: a =LineHint= on its row.
 - A second panel per view :: a new panel message with an id.
+- A scroll bar :: =Place.top_line= and =Place.lines=, which exist.
 - Part of a long line (DP-16) :: a client message and a windowed line message.
 
-* 8. Slices [/]
-All seven land before the tag. A wire field that no client has drawn is not settled, which is the reason protocol Rule 5 waited for the TUI before the first freeze. Each slice is built in the GUI first, then the TUI, then the debug client, which prints hints as plain markers. Each ends with the test suite, clippy, and a live check of both clients.
+** By feature
+- The screen toolkit :: Sections, menus and key hints are styled text with fills and signs, a click on text names its buffer line, and a click on a panel row its row and column. A folded section in a generated screen is text the screen leaves out, so it needs no hint. It may add the second panel and the title.
+- Dired :: Everything it needs exists. File names could become links.
+- Git :: Changed lines are fills and signs, and a command menu is an =EchoArea= panel with =on_click=. It may add folding, for a diff shown in a file buffer.
+- Agents :: Output that arrives in pieces is what =add_decorations= is for, and prose is what =display.wrap= is for. It adds links and images.
+- The terminal :: It has the cell grid, dim and reverse. It adds the most: a hidden caret, exact widths, attribute bits, the wheel and motion as input, pasted text, key releases and default colors. A full-color program also needs style ids to be reused (§6).
 
-** TODO DS-1 The wire at (3, 0)
-Every type in DV-2, the golden corpus and its digest, and the removal in DV-3. The server sends empty hint lists and fills =Place= from the scroll position it has, and all three clients behave as before. Clicks carry a line. =mouse-click= takes a line and a column.
-** TODO DS-2 Panels in the GUI, and clicks on panel rows
-DV-11 and DV-12, with a test that clicks the second column of a key hint whose first column holds a wide character. Closes the =KNOWN-ISSUES.org= entry "The GUI draws no panel".
-** TODO DS-3 Decorations, fills and signs
-DV-5, DV-6, DV-17 and the decoration counter in DV-21, with the GUI's gutter: line numbers and the sign column. Includes the 10,000-line measurement.
-** TODO DS-4 Names, line numbers and the results window
-DV-7, DV-10, DV-18 without wrap, DV-19 without the cell grid, DV-20, and =ViewInfo= in DV-21.
-** TODO DS-5 A place per window
-DV-13, DV-15 and DV-16, and the shared module of DV-14 with every line one row high. Mirrored windows stop sharing a height. Nothing wraps yet.
-** TODO DS-6 Soft wrap
-DV-8 and the rest of DV-14, with =Wrap= in DV-18 and DV-21. The largest slice.
-** TODO DS-7 Cell grid, dim and reverse
-DV-4 and DV-9. No feature uses them yet, so the display gallery is what exercises them.
+** Limits these features will meet
+- An emoji whose glyph is wider than its cells overlaps the next cell in the GUI's grid (DV-9). Terminal programs will show this. The fix is in the client.
+- Every edit moves the marks in its buffer one by one, which takes 90 µs with 16,000 marks. A styled range is two marks. A terminal or a long agent transcript with a style on every word will feel it, and should clear the ranges of old output or get a store that does not walk.
+- A line in a grid stops where its text stops, so a click to the right of it reports the text's length. A terminal pads its rows with blanks if it needs the column.
+
+* 8. Slices [7/7]
+All seven landed before the tag. A wire field that no client has drawn is not settled, which is the reason protocol Rule 5 waited for the TUI before the first freeze. Both clients draw every hint, and the debug client prints those of lines and panel rows as plain markers. Each slice ended with the test suite, clippy and a live check of both clients.
+
+The subject of every commit names its slice, so =git log --grep='DS-3'= finds them if a hash below has changed. =6470a83= closes gaps in DS-2 to DS-6.
+
+** DONE DS-1 The wire at (3, 0)
+CLOSED: [2026-12-30 Wed]
+Every type in DV-2, the golden corpus and its digest, and DV-3. Clicks carry a line, and =mouse-click= takes a line and a column. =9c2dde7=; =Place.lines= followed with DS-5 in =5ea6bd7=.
+** DONE DS-2 Panels in the GUI, and clicks on panel rows
+CLOSED: [2026-12-30 Wed]
+DV-11 and DV-12. Closed the =KNOWN-ISSUES.org= entry "The GUI draws no panel". =79a5cfc=, =23943f4=, =c7fe012=.
+** DONE DS-3 Decorations, fills and signs
+CLOSED: [2026-12-30 Wed]
+DV-5, DV-6, DV-17 and the decoration counter in DV-21, with the GUI's gutter: line numbers and the sign column. Includes the 10,000-line measurement. =4fd80e9=, =904a571=, =27f76ce=, =8b0f768=, =a851d9a=.
+** DONE DS-4 Names, line numbers and the results window
+CLOSED: [2026-12-30 Wed]
+DV-7, DV-10, DV-18 without wrap, DV-19 without the cell grid, DV-20, and =ViewInfo= in DV-21. =4dbfa6c=, =f996d80=, =ebcb041=, =3de04d6=, =22cdabb=, =05a6234=, =72bc647=.
+** DONE DS-5 A place per window
+CLOSED: [2026-12-31 Thu]
+DV-13, DV-15 and DV-16, and the shared module of DV-14. Mirrored windows no longer share a height. =a8e8ff4=, =bfd365d=, =6726bf7=, =8cdd5d9=, =19db2e4=, =aa0a58c=, =a06a9f4=, =7e36ecb=, =6d2f3e1=, =5ea6bd7=.
+** DONE DS-6 Soft wrap
+CLOSED: [2026-12-31 Thu]
+DV-8 and the rest of DV-14, with =Wrap= in DV-18 and DV-21, and page motions in wrapped text (DV-16). =f8903a5=, =5edf78c=, =af1db1c=, =4e37dc4=, =13da536=, =8ec37c2=, =f9190ff=, =98a2d59=, =f6f6535=, =41454d5=, =a303f1e=.
+** DONE DS-7 Cell grid, dim and reverse
+CLOSED: [2026-12-31 Thu]
+DV-4 and DV-9. No feature uses them yet, so the display gallery is what exercises them. =486c95e=, =b0c9c7d=, =d12e4dd=, =5239d59=, =26ae495=.
 
 * 9. Testing
-- *One gallery, both clients.* A Lua file, =examples/display_gallery/init.lua=, builds a buffer that shows every hint, plus a panel, and a second buffer in a cell grid. A matching set of protocol messages lives in =iota-client= as a test fixture. The TUI draws the fixture through =TestBackend=, and the GUI tests its rectangles and glyph positions. A new hint is not finished until it is in the gallery and asserted in both.
-- *The shared layout and the server's places* are tested together, as a model of one server and up to three clients of different sizes. It delivers random keys, wheel turns, edits, deletions and resizes in random order, lets the messages run dry, and then checks:
+- *One gallery, both clients.* A Lua file, =examples/display_gallery/init.lua=, builds a buffer that shows every hint, plus a panel (=:gallery=), and a second buffer in a cell grid (=:gallery-grid=). A matching set of protocol messages lives in =crates/iota-client/gallery.rs= as a test fixture. The TUI draws the fixture through =TestBackend=, and the GUI tests its rectangles and glyph positions. A new hint is not finished until it is in the gallery and asserted in both.
+- *The shared layout and the server's places* are tested together, as a model of one server and up to three clients of different sizes (=crates/iota-server/place_model.rs=). It delivers random keys, wheel turns, edits, deletions and resizes in random order, lets the messages run dry, and then checks:
   - every client shows the line the server has for it, the caret is visible in every window that follows, and a window whose view no user scrolled does follow;
   - after a scroll, all mirrors are on the same line;
   - an edit above a scrolled window leaves the same row at its top;
@@ -304,26 +330,26 @@ DV-4 and DV-9. No feature uses them yet, so the display gallery is what exercise
   - one event is followed by a bounded number of messages and then silence;
   - a window that follows, and that no user scrolled, hides rows of its first line only if that once took to show the caret and the line has been on top since.
 
-  Clients in the test paint after every message in half the runs, and after a batch of them in the other half, because batching hides mirrors that push each other back and forth.
+  Clients in the test paint after every message in half the runs, and after a batch of them in the other half, because batching hides mirrors that push each other back and forth. Each way gets 1,000 seeds.
 
-  The rules above were tried this way in a throwaway model before they were written down: 8,000 random runs passed under each schedule. Each rule has to be shown to matter, so the test also runs with one removed at a time and must fail: the acknowledgment, the version test, the placement test, the anchor, the margin, showing the caret, and the difference between a layout report and a scroll. All seven failed in the model.
-- *Decorations* get property tests beside the mark tests: after any edits, no range lies outside the buffer, none has grown past its original text, and no line item sits on a line other than its own. Named cases: delete a decorated line, delete the decorated last line, insert above, delete everything and insert, delete and undo.
+  Each rule is shown to matter. The test also runs with one removed at a time and must fail: the acknowledgment, the version test, the placement test, the anchor, the margin, showing the caret, and the difference between a layout report and a scroll. Random events rarely meet the case where a client has to notice that its report was ignored, so that rule has a scripted run of its own.
+- *Decorations* are compared with a simple model under random edits, beside the mark tests: no range lies outside the buffer, none has grown past its original text, and no line item sits on a line other than its own. Named cases: delete a decorated line, delete the decorated last line, insert above, delete everything and insert, delete and undo.
 - *Settings:* one test per way the value can change in DV-18.
 - *Changes without an edit:* server tests that drive Lua and read the messages, for each value in DV-21, on the acting window, a second window, another client's window on the same buffer, a mirror, and from a background command that resumed.
-- *End to end:* two mirrors of different widths and heights on a wrapped view, through a real server. Cases: a window shrinking from 40 rows to 10 with the caret near its bottom, a resize after scrolling away, and wrapping turned on with nothing else changed.
+- *End to end:* the TUI against a real server, with a window that shrinks from 40 rows to 10 while the caret is near its bottom, one that becomes narrow, and wrapping turned on with nothing else changed. Two mirrors of different widths and heights on a wrapped view come to rest after each of a hundred random keys and wheel turns.
 - *Paging:* a click on a scrolled code-action list of more than ten entries runs the action under the pointer.
-- *Live:* both clients under the smoke recipes that exist, on the gallery, a wrapped Markdown file, completion and hover in a Rust project, and project search.
+- *Live:* both clients on the gallery, a wrapped Markdown file, completion and hover in a Rust project, and project search.
 
-* 10. Documents to update
-- =docs/protocol.org=, =DESIGN.org= §6.3 and =CHANGELOG.org=: the move to (3, 0), and that the waiver on breaking changes ends at the tag. The text now says that it already ended, because 1.0 was prepared but not tagged.
-- =crates/iota-protocol/version.rs=: the two tests that pin the wire at (2, 1) are replaced by one that pins (3, 0).
-- =docs/documentation_and_polish.org= DP-16 and DP-17, and D5 in =docs/divergences.org=: pointers here.
-- =docs/manual/=: the Lua API reference, the settings table and the extending guide.
-- =KNOWN-ISSUES.org=, =README.org= and the document map in =CLAUDE.md=.
+* 10. Where the rest is documented
+- =docs/protocol.org= has the versions and what a client owes, and =DESIGN.org= §6.2 and §6.3 the message catalog and how a render is sent. The waiver on breaking changes ends at the 1.0 tag.
+- =docs/manual/= has the Lua API, the settings and the extending guide.
+- =docs/gui.org= has what is the GUI's own: how it slides, wraps, shapes a cell grid and draws panels.
+- =docs/documentation_and_polish.org= DP-16 and DP-17, and D5 in =docs/divergences.org=, point here.
+- =KNOWN-ISSUES.org= has the limits a user can meet.
 
-* 11. Left to the builder
-- The structure that holds decorations, provided DV-17's rules and §6's costs hold.
-- How the GUI caches wrapped lines and animates scrolling through them.
-- How the GUI places clusters on the grid.
-- Colors, borders and spacing of panels and the gutter in the GUI.
-- The wording of the results window's name and which theme groups it uses.
+* 11. Left to the builder, and what was chosen
+- The structure that holds decorations :: per buffer and namespace, ranges sorted by their start with an index of the furthest end, and line items on line anchors (=crates/iota-core/line_anchor.rs=).
+- How the GUI caches wrapped lines and slides through them :: a shaped line is kept per view, line and width, and the lines a slide leaves behind are kept until it ends. See "Lines that wrap" and "Sliding after the caret" in =docs/gui.org=.
+- How the GUI places clusters on the grid :: each cluster is shaped by itself, cached, and drawn at its cell. See "Lines in a cell grid" there.
+- Colors, borders and spacing of panels and the gutter in the GUI :: a panel has the prompt's background and border, one pixel wide, with a cell of padding at the sides. The gutter is dimmed text.
+- The results window's name and its theme groups :: a name per command (DV-20), the group =function= for a path and =number= for a position.

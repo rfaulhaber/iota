@@ -398,6 +398,8 @@ transient-UI framework's business, post-1.0); a dynamic grammar loader
   under =--gui= the pick is unusable until it does; the GUI is
   experimental at 1.0 (DP-29), and the as-built records this.
 
+  /Superseded 2026-12-31:/ the GUI draws panels, and a click on a row of the pick runs that action in both clients (=docs/display.org= DV-11, DV-12).
+
   /(As built, RS-1: the pick is a =pick= *state*, not a mode — §12.)/
 
 ** Display polish
@@ -695,6 +697,8 @@ transient-UI framework's business, post-1.0); a dynamic grammar loader
 
   /Rationale:/ Deleting shipped code to honour a scope line is worse
   than labelling it; promising it is worse still.
+
+  /Superseded 2026-12-31:/ the GUI draws panels, so completion, which-key and the pick work there too (=docs/display.org= DV-11). It is still experimental.
 
 - DP-30 :: *Release machinery: a tag-triggered workflow builds
   binaries; the flake is CI-tested.* =release.yml= on =v*= tags:

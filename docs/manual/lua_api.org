@@ -210,7 +210,7 @@ A group is a theme group name; an unknown one paints nothing. Text typed at eith
 
 Decorations paint over syntax and under diagnostics, overlays and selections. Where two meet, the later namespace in name order wins, and within a namespace the later item. A malformed item, a line that does not exist or an offset outside the text raises, and then no item of the call takes effect.
 - ~Buffer:set_decorations(namespace, items)~ :: Replace what ~namespace~ holds with ~items~.
-- ~Buffer:add_decorations(namespace, items)~ :: Put ~items~ after what ~namespace~ holds, at a cost that depends on ~items~ alone when they come later in the text: for output that arrives in pieces.
+- ~Buffer:add_decorations(namespace, items)~ :: Put ~items~ after what ~namespace~ holds: for output that arrives in pieces. When they come later in the text than the ones there, the cost depends on ~items~, except that the first call after an edit near the top of a buffer with many decorated lines takes longer, about 0.1 ms with 100,000 of them.
 - ~Buffer:clear_decorations(namespace)~ :: Remove what ~namespace~ holds.
 
 ** Diagnostics
