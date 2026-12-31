@@ -64,23 +64,12 @@ pub trait TextStore: Send + Sync {
 }
 #+end_src
 
-=RopeyStore= is the only Phase 1 implementation. The trait exists so a
-CRDT-backed store can replace it without touching the Lua API. =apply= takes
-a *batch* of edits and performs reverse-positional normalization internally
-(§3.4) — single edits are a batch of one. It returns the applied deltas in
-canonical order plus the new buffer version, which feeds mark remapping,
-tree-sitter incremental parsing, undo recording, and protocol notifications
-from one source of truth.
+=RopeyStore= is the only Phase 1 implementation. The trait exists so a CRDT-backed store can replace it without touching the Lua API. =apply= takes a *batch* of edits and performs reverse-positional normalization internally (§3.4). A single edit is a batch of one. It returns the applied deltas in canonical order plus the new buffer version, which feeds mark remapping, tree-sitter incremental parsing, undo recording, and protocol notifications from one source of truth.
 
-Positions are byte offsets internally. Line/column conversion happens at API
-edges (Lua, protocol, LSP — note LSP's UTF-16 columns are converted in
-=iota-lsp=, nowhere else).
+Positions are byte offsets internally. Line/column conversion happens at API edges (Lua, protocol, LSP; note that LSP's UTF-16 columns are converted only in =iota-lsp=).
 
 ** 2.3 Buffer Versioning
-Every buffer carries a monotonically increasing =u64= version, incremented
-once per applied batch. Versions are the universal staleness currency: marks,
-demoted coroutines, tree-sitter trees, LSP =didChange= synchronization, and
-protocol deltas all reference them.
+Every buffer carries a monotonically increasing =u64= version, incremented once per applied batch. Staleness is always detected by version: marks, demoted coroutines, tree-sitter trees, LSP =didChange= synchronization and protocol deltas all reference it.
 
 * 3. Cursors, Views, and Clients
 ** 3.1 Cursor Model
@@ -110,8 +99,7 @@ to views.
   without a live view (=docs/workspaces_sessions.org= WS-11). The grace-period
   GC this once described was retired by Phase 11.
 
-The keybinding dispatch context is always =(client, view)= — =when=
-predicates can ask "which view, which buffer, which client capabilities."
+The keybinding dispatch context is always =(client, view)=, so =when= predicates can ask "which view, which buffer, which client capabilities."
 
 ** 3.3 Registers
 Registers are *server-global* (shared across clients and views), matching
@@ -121,18 +109,9 @@ server requests clipboard reads/writes from the focused client, since the
 server may be headless).
 
 ** 3.4 Multi-Cursor Edit Normalization
-Lua commands run once per cursor against a logical "before" snapshot, each
-producing edit intentions. The Rust core collects intentions, sorts them in
-reverse positional order, resolves overlaps (later-cursor edits that overlap
-earlier ones are dropped with a warning — the conservative rule; the
-semantics doc may refine this), and applies them as one batch with one undo
-node. Counts apply per cursor (=3dw= with 5 cursors = each cursor deletes 3
-words). =.= repeat replays per cursor. Operations whose resulting edit count
-exceeds a configurable threshold prompt before executing.
+Lua commands run once per cursor against a logical "before" snapshot, each producing edit intentions. The Rust core collects intentions, sorts them in reverse positional order, resolves overlaps (later-cursor edits that overlap earlier ones are dropped with a warning; this is the conservative rule, and the semantics doc may refine it), and applies them as one batch with one undo node. Counts apply per cursor (=3dw= with 5 cursors = each cursor deletes 3 words). =.= repeat replays per cursor. Operations whose resulting edit count exceeds a configurable threshold prompt before executing.
 
-The authoritative, exhaustive treatment — including undo interaction, LSP
-policies, and degenerate cases — lives in
-=docs/multiple-cursor-semantics.org= (Phase 0 deliverable).
+The authoritative, exhaustive treatment, including undo interaction, LSP policies and degenerate cases, is in =docs/multiple-cursor-semantics.org= (Phase 0 deliverable).
 
 * 4. Two-Domain Execution Model
 ** 4.1 Domains
@@ -140,9 +119,7 @@ policies, and degenerate cases — lives in
   synchronously on the main server thread. Budget: ≤1ms server-side per
   ordinary keystroke (dispatch + command + edit + notification encode),
   targeting ≤16ms end-to-end including client render.
-- *Background domain:* everything else — highlighting, LSP, indexing,
-  formatting, project search. Runs on the tokio runtime; results cross back
-  via snapshot hand-off or versioned state (=CLAUDE.md=, Handoff section).
+- *Background domain:* everything else: highlighting, LSP, indexing, formatting, project search. Runs on the tokio runtime; results cross back via snapshot hand-off or versioned state (=CLAUDE.md=, Handoff section).
 
 ** 4.2 Yield Demotion
 Every command invocation runs in a fresh Lua coroutine.
@@ -167,63 +144,21 @@ Every command invocation runs in a fresh Lua coroutine.
   positional API call (an offset, range, or line index argument) against a
   buffer whose version has advanced past the recorded one raises =E_STALE=.
   A command that never yields never pays for or trips the guard.
-- A mutation that passed its own positional check refreshes the recorded
-  version (the buffer was provably clean, so the post-edit version is the
-  command's own doing), and acquiring a live position re-synchronizes the
-  command with that buffer: reading a mark (=mark:position()=) or the cursor
-  set (=view:cursors()=) accepts the buffer's current version, as does the
-  explicit escape hatch =buffer:sync()=. Mark-based mutations that take no
-  positional arguments (=view:insert= and friends) succeed regardless of
-  staleness — marks remap, that is the point — but do *not*
-  re-synchronize: they advance the version without validating any captured
-  offset, so raw offsets held across them raise until re-derived.
-  =buffer:version()= exposes the counter for manual checks. The guard is deliberately coarse: it catches the
-  capture-offset → yield → use-offset error class; per-position soundness
-  is what marks are for. (Version-tagged position userdata was considered
-  and rejected — it would put a userdata allocation and boundary crossing
-  on every position in the hottest Lua paths, and break plain-integer
-  arithmetic that motions rely on.)
+- A mutation that passed its own positional check refreshes the recorded version (the buffer was provably clean, so the post-edit version is the command's own doing), and acquiring a live position re-synchronizes the command with that buffer: reading a mark (=mark:position()=) or the cursor set (=view:cursors()=) accepts the buffer's current version, as does the explicit escape hatch =buffer:sync()=. Mark-based mutations that take no positional arguments (=view:insert= and friends) succeed regardless of staleness, because marks remap. They do *not* re-synchronize: they advance the version without validating any captured offset, so raw offsets held across them raise until re-derived. =buffer:version()= exposes the counter for manual checks. The guard is deliberately coarse: it catches the error where a command captures an offset, yields, and then uses the offset. Tracking individual positions is the job of marks. (Version-tagged position userdata was considered and rejected because it would put a userdata allocation and boundary crossing on every position in the hottest Lua paths, and break plain-integer arithmetic that motions rely on.)
 - If a command yields again, the recorded versions carry forward: edits the
   command never acknowledged stay stale across any number of park/resume
   cycles. Buffers created after the last park are treated as fresh.
-- The recommended idiom is *gather async, apply sync*: all yielding work
-  first, then a final non-yielding segment applies edits. The helper
-  =buffer:transact(fn)= runs =fn= with yields forbidden (yield inside =
-  error) so the apply segment is provably atomic. The staleness guard
-  remains active inside =transact= — a stale offset in the apply segment
-  raises there too.
+- The recommended idiom is *gather async, apply sync*: all yielding work first, then a final non-yielding segment applies edits. The helper =buffer:transact(fn)= runs =fn= with yields forbidden (yield inside = error) so the apply segment is provably atomic. The staleness guard remains active inside =transact=, so a stale offset in the apply segment raises there too.
 - Cancellation: =C-g= drops pending coroutines (they are simply never
   resumed) and flips their cancellation tokens so Rust-side work exits at its
   next checkpoint.
 
 ** 4.3 Marks
-A mark is a Rust-side position that the core remaps on every applied edit
-batch (bias: before/after, configurable per mark). Marks are the foundation
-for cursors, saved positions and demoted-coroutine captures. Remapping folds each recorded change over each mark; for a
-small batch that fold is a plain walk, and for a large batch over many
-marks (=MarkStore::remap= estimates the two costs) it runs over marks
-sorted by current offset with the shifts kept lazy in a Fenwick tree —
-O((marks + changes) · log² marks) as long as each mark collapses at most
-once, which an apply batch and an undo replay both guarantee. The index
-computes exactly the walk's fold for any batch order (RR-6, 2026-09-10).
+A mark is a Rust-side position that the core remaps on every applied edit batch (bias: before/after, configurable per mark). Marks are the foundation for cursors, saved positions and demoted-coroutine captures. Remapping folds each recorded change over each mark; for a small batch that fold is a plain walk, and for a large batch over many marks (=MarkStore::remap= estimates the two costs) it runs over marks sorted by current offset with the shifts kept lazy in a Fenwick tree. That is O((marks + changes) · log² marks) as long as each mark collapses at most once, which an apply batch and an undo replay both guarantee. The index computes exactly the walk's fold for any batch order (RR-6, 2026-09-10).
 
-*Measured (2026-09-10, RR-5/RR-6, =measure_marks= and
-=measure_replace_all_with_diagnostics=, release).* Single-cursor edits
-cost tens of µs at any mark count; 500 cursors with a 100-change batch
-about 1.2 ms. The compound corner the review named is reachable today —
-a =:replace= at =MATCH_CAP= on a buffer holding a full diagnostic set
-(two marks per diagnostic at =DIAGNOSTIC_CAP=) — and cost 152–178 ms
-with the walk against 19–21 ms without the marks; with the index the
-same replace costs 21.5 ms against 20.7 ms, the remap itself 1.9 ms
-rather than ~120 ms at 10 000 marks × 10 000 changes. The remaining
-~20 ms is the apply and its undo records, independent of marks.
+*Measured (2026-09-10, RR-5/RR-6, =measure_marks= and =measure_replace_all_with_diagnostics=, release).* Single-cursor edits cost tens of µs at any mark count; 500 cursors with a 100-change batch about 1.2 ms. The combined case the review named, many marks and many changes at once, is reachable today: a =:replace= at =MATCH_CAP= on a buffer holding a full diagnostic set (two marks per diagnostic at =DIAGNOSTIC_CAP=). It cost 152–178 ms with the walk, against 19–21 ms without the marks. With the index the same replace costs 21.5 ms against 20.7 ms, the remap itself 1.9 ms rather than ~120 ms at 10 000 marks × 10 000 changes. The remaining ~20 ms is the apply and its undo records, independent of marks.
 
-Lua surface: =buffer:create_mark(offset, bias?)= (bias ="before"=/="after"=,
-default ="before"=) returns a mark handle; =mark:position()= reads the
-remapped offset (and re-synchronizes the staleness guard, §4.2);
-=mark:free()= releases it. Marks are buffer resources freed explicitly, the
-same convention cursors follow — a handle dropped without =free()= leaks its
-mark until the buffer closes.
+Lua surface: =buffer:create_mark(offset, bias?)= (bias ="before"=/="after"=, default ="before"=) returns a mark handle; =mark:position()= reads the remapped offset (and re-synchronizes the staleness guard, §4.2); =mark:free()= releases it. Marks are buffer resources freed explicitly, the same convention cursors follow. A handle dropped without =free()= leaks its mark until the buffer closes.
 
 * 5. Command Execution Pipeline
 #+begin_example
@@ -315,40 +250,13 @@ A keystroke that inserts one character should produce a =ViewDelta= of one
 damaged line, a few hundred bytes. This is a tested invariant (golden-message
 corpus).
 
-*Measured (2026-09-10, RR-5).* Two composed costs the model leaves unbounded
-were measured with the ignored =measure_render_observers= and
-=measure_long_line= harnesses in =crates/iota-server/lib.rs= (release build,
-200 KiB buffer). Each additional view observing an edited buffer costs
-15–24 µs and one ~1 KiB =ViewSnapshot= per keystroke — the P4-10 re-sync,
-since the first render drains the buffer's damage — so seven observers add
-about 200 µs and 7.5 KB; a tick-scoped shared damage record is not justified
-until observer counts are two orders of magnitude higher. A damaged line
-goes out whole: one logical line of 1 MiB costs 450–480 µs per keystroke
-server-side against 25–30 µs for the same bytes wrapped at 80 columns —
-inside the keystroke budget, but the one per-keystroke path with no cap
-(=KNOWN-ISSUES.org=); a column-clipped =LineUpdate= is the fix, and a wire
-vocabulary question.
+*Measured (2026-09-10, RR-5).* Two combined costs that the model does not bound were measured with the ignored =measure_render_observers= and =measure_long_line= harnesses in =crates/iota-server/lib.rs= (release build, 200 KiB buffer). Each additional view observing an edited buffer costs 15–24 µs and one ~1 KiB =ViewSnapshot= per keystroke (the P4-10 re-sync, since the first render drains the buffer's damage), so seven observers add about 200 µs and 7.5 KB; a tick-scoped shared damage record is not justified until observer counts are two orders of magnitude higher. A damaged line goes out whole: one logical line of 1 MiB costs 450–480 µs per keystroke server-side against 25–30 µs for the same bytes wrapped at 80 columns. That is inside the keystroke budget, but it is the only per-keystroke path with no cap (=KNOWN-ISSUES.org=). The fix is a column-clipped =LineUpdate=, which is a wire vocabulary question.
 
 ** 6.4 Versioning and Freeze
-=Hello= negotiates =(protocol_major, protocol_minor)=. Until the end of
-Phase 5 the protocol was unstable and breaking changes were expected — the
-debug client and TUI are in-tree and updated atomically. *The freeze
-happened 2026-07-09 at the close of Phase 5 (Slice G-5): the protocol is
-1.0-beta.* Additive changes bump minor; breaking changes require major + a
-compatibility window (waived until the first public release — the beta
-qualifier; see =docs/protocol.org= "Versioning & freeze"). The golden-message
-corpus (=crates/iota-protocol/tests/golden.rs=) pins the wire format, armed
-by a corpus digest in =version.rs= that makes post-freeze pin edits a
-deliberate two-file act.
+=Hello= negotiates =(protocol_major, protocol_minor)=. Until the end of Phase 5 the protocol was unstable and breaking changes were expected: the debug client and TUI are in-tree and updated atomically. *The freeze happened 2026-07-09 at the close of Phase 5 (Slice G-5): the protocol is 1.0-beta.* Additive changes bump minor; breaking changes require major + a compatibility window (waived until the first public release — the beta qualifier; see =docs/protocol.org= "Versioning & freeze"). The golden-message corpus (=crates/iota-protocol/tests/golden.rs=) pins the wire format, armed by a corpus digest in =version.rs=, so that editing a pinned message after the freeze takes a change in two files.
 
 ** 6.5 Latency Accounting
-Local IPC round trip (Unix socket, small message) is tens of microseconds —
-negligible against the ≤16ms end-to-end budget. The budget is therefore spent
-in Lua dispatch and client render, which is why those have their own budgets
-(§5) and contingencies. *No client-side prediction/echo* is planned: local
-round trips don't need it, and remote clients are explicitly outside the
-latency guarantee (Non-Goals). If a remote-client story ever materializes,
-prediction is a client-side feature and must not complicate the server.
+Local IPC round trip (Unix socket, small message) is tens of microseconds, negligible against the ≤16ms end-to-end budget. The budget is therefore spent in Lua dispatch and client render, which is why those have their own budgets (§5) and contingencies. *No client-side prediction/echo* is planned: local round trips don't need it, and remote clients are explicitly outside the latency guarantee (Non-Goals). If remote clients are ever supported, prediction is a client-side feature and must not complicate the server.
 
 * 7. Undo
 - *Tree-structured.* Nodes contain: the edit batch (with inverses), the
@@ -364,29 +272,10 @@ prediction is a client-side feature and must not complicate the server.
   (decision 16). Every =Editor= transaction merges its edits into the
   buffer's *pending undo group*; the grouping mode decides when the group
   commits as a node:
-  - =Boundary= (default): commit any pending group first, then commit this
-    transaction's edits as their own node — one command, one node.
-  - =Coalesce { idle }=: join this transaction onto the pending group. The
-    group breaks first only if it has been idle (no edit for the given
-    duration, default 2s, checked lazily at the next edit — no timers) or
-    if a /different view/ drove the pending group.
-    The pending group carries the acting view's cursor snapshots — =before=
-    from the group's first transaction, =after= from its last — so a
-    coalesced node undoes/redoes exactly like a single-command node.
-- *Explicit groups.* =begin_undo_group= / =end_undo_group= hold a
-  buffer's group open: while held, every transaction coalesces regardless
-  of its requested mode and implicit breaks are suppressed. This is the
-  primitive under vim's insert-session-as-one-node, a change operator
-  melding with the insert that follows it, and =.=-repeat replaying as a
-  single node. A hold is per buffer and records the holding view; a
-  transaction from another view commits the held-so-far group and becomes
-  its own node (the hold survives). Begin under an existing hold and end
-  without one are no-ops — closures can wrap themselves defensively.
-- *Cursor motion breaks coalescing* (decision 16): cursor-mutating view
-  operations commit the pending group unless it is held. The explicit
-  =view:undo_boundary()= /forces/ a boundary, even under a hold (vim's
-  arrow-key-in-insert undo split is exactly this, applied as vim-package
-  policy).
+  - =Boundary= (default): commit any pending group first, then commit this transaction's edits as their own node, so each command is one node.
+  - =Coalesce { idle }=: join this transaction onto the pending group. The group breaks first only if it has been idle (no edit for the given duration, default 2s, checked lazily at the next edit, with no timers) or if a /different view/ drove the pending group. The pending group carries the acting view's cursor snapshots — =before= from the group's first transaction, =after= from its last — so a coalesced node undoes/redoes exactly like a single-command node.
+- *Explicit groups.* =begin_undo_group= / =end_undo_group= hold a buffer's group open: while held, every transaction coalesces regardless of its requested mode and implicit breaks are suppressed. The vim package uses this primitive to make an insert session one node, to merge a change operator with the insert that follows it, and to replay =.= as a single node. A hold is per buffer and records the holding view; a transaction from another view commits the held-so-far group and becomes its own node (the hold survives). Begin under an existing hold and end without one are no-ops, so closures can wrap themselves defensively.
+- *Cursor motion breaks coalescing* (decision 16): cursor-mutating view operations commit the pending group unless it is held. The explicit =view:undo_boundary()= /forces/ a boundary, even under a hold (the vim package applies this as policy, to split undo at an arrow key in insert mode).
 - *Failed transactions*: edits a transaction applied before erroring stay
   in the pending group and commit at the next boundary; the transaction
   mechanism does not roll text back.
@@ -411,10 +300,7 @@ For an input key in context =(client, view, buffer)=:
 3. Walk the trie with the pending key sequence. Prefix matches arm the
    ambiguity timeout (configurable; pending keys flush as-typed on expiry).
    Count digits accumulate per the active state's count rule.
-4. On a full match, evaluate =when= (a pure Lua predicate receiving the
-   dispatch context). On failure, *fall through* to the next candidate in
-   priority order — predicates select between bindings, they don't swallow
-   keys.
+4. On a full match, evaluate =when= (a pure Lua predicate receiving the dispatch context). On failure, *fall through* to the next candidate in priority order. Predicates select between bindings and never consume a key.
 5. No match anywhere → state-defined fallback (e.g., =insert= state's
    fallback is self-insert; =normal='s is a no-op + bell).
 
@@ -433,7 +319,7 @@ For an input key in context =(client, view, buffer)=:
 - =.= repeat records =(operator, motion/textobject, counts, register)= — a
   semantic record, not a keystroke macro — and replays per cursor.
 
-These are core primitives; the vim and emacs packages are pure consumers.
+These are core primitives; the vim and emacs packages only use them.
 
 ** 8.3 Modes
 #+begin_src lua
@@ -452,32 +338,10 @@ priority, then registration order, then =when=/fallthrough. Hooks are typed
 dependencies, and error-isolated.
 
 * 9. Lua Runtime and Standard Library Conventions
-(The reference is =docs/manual/lua_api.org=, held to the runtime by an
-inventory test; this section governs the conventions it follows.)
+(The reference is =docs/manual/lua_api.org=, checked against the runtime by an inventory test; this section governs the conventions it follows.)
 
-- *Runtime:* Lua 5.4 via =mlua= (features =lua54=, =async=,
-  =send=-compatible setup). One Lua state, owned by the main thread;
-  background Rust tasks never touch the Lua state — they communicate via the
-  scheduler.
-- *Module layout:* =iota.buffer=, =iota.window=, =iota.jumps=,
-  =iota.cursors=, =iota.state=, =iota.keymap=, =iota.mode=,
-  =iota.operator=, =iota.motion=, =iota.textobject=, =iota.op=,
-  =iota.hook=, =iota.command=, =iota.commandline=, =iota.completion=,
-  =iota.settings=, =iota.register=, =iota.async=, =iota.clipboard=,
-  =iota.fs=, =iota.io=, =iota.text=, =iota.search= (with =iota.query=),
-  =iota.history=, =iota.project=, =iota.panel=, =iota.syntax=,
-  =iota.lsp=, =iota.workspace=, =iota.session=, =iota.recovery=,
-  =iota.paths=, =iota.help=, =iota.introspect=; the editor-level
-  functions (=iota.create_buffer=, =iota.status=, =iota.message=,
-  =iota.log=, =iota.prompt=, =iota.quit=, …) sit on =iota= itself; a
-  required package adds its own module (=iota.vim=, =iota.surround=).
-  Handles: =Buffer=, =View=, =Workspace=, =Mark=, =Node=,
-  =ProjectSearch=. /(Corrected 2026-10-15, RS-7: the list once named
-  =cursor=, =region=, =mark=, =view=, =process=, =regex=, =ui=, =log=
-  and =ts=, none of which exists as a module — cursors live on views,
-  marks on buffers, the UI calls on =iota= itself, the regex flags in
-  the search spec, tree-sitter under =iota.syntax= and the buffer's
-  syntax methods; there is no process module.)/
+- *Runtime:* Lua 5.4 via =mlua= (features =lua54=, =async=, =send=-compatible setup). One Lua state, owned by the main thread; background Rust tasks never touch the Lua state. They communicate via the scheduler.
+- *Module layout:* =iota.buffer=, =iota.window=, =iota.jumps=, =iota.cursors=, =iota.state=, =iota.keymap=, =iota.mode=, =iota.operator=, =iota.motion=, =iota.textobject=, =iota.op=, =iota.hook=, =iota.command=, =iota.commandline=, =iota.completion=, =iota.settings=, =iota.register=, =iota.async=, =iota.clipboard=, =iota.fs=, =iota.io=, =iota.text=, =iota.search= (with =iota.query=), =iota.history=, =iota.project=, =iota.panel=, =iota.syntax=, =iota.lsp=, =iota.workspace=, =iota.session=, =iota.recovery=, =iota.paths=, =iota.help=, =iota.introspect=; the editor-level functions (=iota.create_buffer=, =iota.status=, =iota.message=, =iota.log=, =iota.prompt=, =iota.quit=, …) sit on =iota= itself; a required package adds its own module (=iota.vim=, =iota.surround=). Handles: =Buffer=, =View=, =Workspace=, =Mark=, =Node=, =ProjectSearch=. /(Corrected 2026-10-15, RS-7: the list once named =cursor=, =region=, =mark=, =view=, =process=, =regex=, =ui=, =log= and =ts=, none of which exists as a module. Cursors are on views, marks on buffers, the UI calls on =iota= itself, the regex flags in the search spec, tree-sitter under =iota.syntax= and the buffer's syntax methods; there is no process module.)/
 - *Naming:* snake_case functions/fields; types as userdata with methods;
   constructors are =Module.new(...)= or domain verbs (=region.between(a,b)=).
 - *Error convention:* programmer errors (wrong types, stale offsets,
@@ -485,20 +349,12 @@ inventory test; this section governs the conventions it follows.)
   process died, LSP timeout) return =nil, err= where =err= is a table
   ={ code = "ENOENT", message = ..., ... }=. Rust errors crossing the
   boundary are converted accordingly, never stringly-typed panics.
-- *Async surface:* any function that can yield is documented =[yields]= and
-  lives behind verbs that imply it (=iota.fs.read=, =lsp.request=). The
-  scheduler is invisible to extension authors; they write linear code.
+- *Async surface:* any function that can yield is documented =[yields]= and is called through verbs that imply it (=iota.fs.read=, =lsp.request=). The scheduler is invisible to extension authors; they write linear code.
 - *No global namespace pollution:* everything under =iota.*=; =require=
   paths configured for =runtime/= and the user config directory.
 
 * 10. Settings
-Resolution order: global → workspace → mode (by category priority, language
-lowest) → buffer-local. Settings are *defined* before use
-(=settings.define{name, type, default, doc, scope}=), giving introspection,
-type checking, and documentation for free. The store is keyed by
-=(setting, scope_instance)= and resolution is a pure function of the
-=(workspace, buffer, active modes)= tuple — memoized, invalidated on scope
-changes.
+Resolution order: global → workspace → mode (by category priority, language lowest) → buffer-local. Settings are *defined* before use (=settings.define{name, type, default, doc, scope}=), giving introspection, type checking, and documentation for free. The store is keyed by =(setting, scope_instance)= and resolution is a pure function of the =(workspace, buffer, active modes)= tuple. It is memoized and invalidated on scope changes.
 
 The two-workspace =#[ignore]=d test exists from Phase 1 (see Testing
 Strategy in =CLAUDE.md=).
@@ -528,15 +384,7 @@ path renders the latest available spans (stale highlights for ≤1 frame are
 acceptable, stale text is not). Structural navigation and text objects
 consume a Rust-backed tree cursor exposed as userdata.
 
-/Amended by measurement (2026-07-10, =docs/treesitter.org= §6.5):/ the
-background-highlighting sentence above targeted the wrong phase. Span
-queries measure 31 µs/keystroke and ~7 µs/line for bulk repaints — moving
-them off-thread would add latency and flicker to save microseconds. The
-term that scales with buffer size is the incremental reparse (409 µs at
-200 KiB), which stays interactive inside the §4.1 budget; the expensive
-/first/ parse is the piece that went background (Slice AL-1). Keystroke
-highlighting is interactive by decision, with the deferred-=changed_ranges=
-contingency named in §6.5.
+/Amended by measurement (2026-07-10, =docs/treesitter.org= §6.5):/ the background-highlighting sentence above targeted the wrong phase of the work. Span queries measure 31 µs/keystroke and ~7 µs/line for bulk repaints. Moving them off-thread would add latency and flicker to save microseconds. The term that scales with buffer size is the incremental reparse (409 µs at 200 KiB), which stays interactive inside the §4.1 budget; the expensive /first/ parse is what moved to the background (Slice AL-1). The decision is to keep keystroke highlighting interactive. §6.5 names the fallback, a deferred-=changed_ranges= contingency.
 
 /Amended 2026-12-30 (=docs/treesitter.org= §6.6):/ the reparse has a time budget. A render whose parse exceeds it (an unclosed quote in a large file) draws from the previous tree at the new offsets, and the parse finishes in the background.
 
@@ -547,13 +395,7 @@ synchronous on access, version-stamped for the background migration (§4);
 grammars (rust, lua) are compiled in; the TS-1 Lua surface is
 =buffer:set_language= / =:language= / =:syntax_node_at=.
 
-/As-built (Slice AL-1, 2026-07-10):/ the background migration landed for
-the expensive case — an attach over 64 KiB parses against a store snapshot
-on the scheduler and installs on the main thread with a generation-stamped
-edit-log catch-up (=docs/async-loop.org= AL1-6/7). Pending buffers read as
-detached; highlighting renders unstyled until install. Incremental
-keystroke sync stays inline. Background /highlighting/ (this section's
-first paragraph) remains the Phase 6 remainder, now unblocked.
+/As-built (Slice AL-1, 2026-07-10):/ the background migration landed for the expensive case: an attach over 64 KiB parses against a store snapshot on the scheduler and installs on the main thread with a generation-stamped edit-log catch-up (=docs/async-loop.org= AL1-6/7). Pending buffers read as detached; highlighting renders unstyled until install. Incremental keystroke sync stays inline. Background /highlighting/ (this section's first paragraph) remains the Phase 6 remainder, now unblocked.
 
 * 13. LSP (Phase 9 sketch)
 =iota-lsp= manages server lifecycles and JSON-RPC; document sync is driven by
@@ -578,9 +420,7 @@ SR-1..SR-6: =docs/search.org=.
 * 15. Cross-Cutting Invariants (test these)
 1. No client crate depends on =iota-core= (CI).
 2. No protocol message embeds an =iota-core= type (CI).
-3. Every applied edit batch: increments version once, remaps all marks,
-   records one undo node (or coalesces per policy), invalidates ts ranges,
-   and emits deltas — from a single code path.
+3. Every applied edit batch: increments version once, remaps all marks, records one undo node (or coalesces per policy), invalidates ts ranges, and emits deltas, all from a single code path.
 4. N edits + N undos restores text /and/ acting-view cursor state.
 5. Marks never dangle: after arbitrary edits, every mark resolves to a valid
    position.

@@ -2,16 +2,9 @@
 #+STARTUP: overview
 
 #+begin_quote
-Expands the Phase 8 plan entry and consumes the =docs/lsp.org= §12 seam
-(the completion /source/ is Phase 9's one deliberate leftover, AC-8).
-Drafted 2026-08-24, the day the LSP checkpoint passed — completion is
-the first phase built /on top of/ a validated two-domain model rather
-than as a test of it. The central UI decision (the server-painted
-anchored panel, CP-1) was settled in review before drafting.
+Expands the Phase 8 plan entry and consumes the =docs/lsp.org= §12 seam (Phase 9 deliberately left only the completion /source/ for this phase, AC-8). Drafted 2026-08-24, the day the LSP checkpoint passed. Completion is the first phase built /on top of/ a validated two-domain model rather than as a test of it. The central UI decision (the server-painted anchored panel, CP-1) was settled in review before drafting.
 
-~70% quality per the standing timebox discipline; slice as-builts
-correct it. Multi-cursor policy is adopted verbatim from
-=docs/multiple-cursor-semantics.org= §9 (as L-8 did).
+The draft aims at ~70% quality, per the standing timebox discipline, and the slices' as-built notes correct it. Multi-cursor policy is adopted verbatim from =docs/multiple-cursor-semantics.org= §9 (as L-8 did).
 #+end_quote
 
 * 1. Scope and shape
@@ -21,285 +14,65 @@ the LSP source, built against the §12 seam.
 
 What completion adds architecturally, versus what exists:
 
-- *The first post-freeze protocol addition* — a completion popup is UI
-  no current wire message can express. CP-1 adds an /anchored panel/:
-  generic presentation vocabulary, not a completion-shaped message. It
-  is the first real exercise of the additive-minor-bump machinery
-  (P4-20 negotiation) since the freeze.
-- *A standing interactive-domain consumer of background results* — the
-  panel refines /while the user keeps typing/. Diagnostics install and
-  wait to be looked at; candidates are re-filtered against a moving
-  prefix on every keystroke. This is the "gather in background, filter
-  in the interactive domain, apply synchronously" form of the §4.2
-  idiom, and the per-keystroke half must hold the §6.5 budget (CP-11).
-- *A second completion site* — the command line completes through the
-  same framework as buffers (CP-10), which forces the =ctx= abstraction
-  to be about "text being completed", not buffer positions.
+- *The first post-freeze protocol addition*: a completion popup is UI that no current wire message can express. CP-1 adds an /anchored panel/, a piece of generic presentation vocabulary that is not specific to completion. It is the first use of the additive-minor-bump machinery (P4-20 negotiation) since the freeze.
+- *A standing interactive-domain consumer of background results*: the panel refines /while the user keeps typing/. Diagnostics install and wait to be looked at; candidates are re-filtered against a moving prefix on every keystroke. This is the "gather in background, filter in the interactive domain, apply synchronously" form of the §4.2 idiom, and the per-keystroke part must stay within the §6.5 budget (CP-11).
+- *A second completion site*: the command line completes through the same framework as buffers (CP-10), so the =ctx= abstraction has to describe "text being completed" and not buffer positions.
 
-Everything else is composition: sources park through the =lsp= /
-io-effect vocabulary (L-3, AL2-1), positions that survive typing are
-marks (§4.3), staleness is the E_STALE guard, cancellation is the C-g
-sweep (CG1-4/5), candidate paint rides the style registry
-(TS-3/SR-2), and the accept batch is =transact_buffer= (SR-7).
+Everything else reuses existing parts: sources park through the =lsp= / io-effect vocabulary (L-3, AL2-1), positions that survive typing are marks (§4.3), staleness is the E_STALE guard, cancellation is the C-g sweep (CG1-4/5), candidate paint goes through the style registry (TS-3/SR-2), and the accept batch is =transact_buffer= (SR-7).
 
 * 2. Decisions
-- CP-1 :: *Server-painted popup via a generic anchored panel; the
-  first additive protocol change since the freeze.* The server owns
-  the menu entirely — which candidates, their order, the selected row,
-  menu scrolling, width/truncation — and ships it as presentation
-  vocabulary: an ordered block of styled rows (=StyledSpan= against
-  the existing style table, selection already highlighted) plus a
-  /logical/ anchor (view + line + grapheme column of the prefix
-  start — =CursorMarker='s coordinate vocabulary). The client does
-  placement only: it already owns the logical→screen mapping for the
-  caret, so it decides above/below flip and clamps to its own
-  geometry. Two notifications: =PanelUpdate= (show or refresh) and
-  =PanelClose=. =PROTOCOL_VERSION= (2,0) → (2,1); the corpus gains
-  pins; panels are suppressed on connections that negotiated (2,0).
-  The client never learns the word "completion": =C-n= travels as a
-  raw key like every key, and comes back as a new panel payload.
+- CP-1 :: *Server-painted popup via a generic anchored panel; the first additive protocol change since the freeze.* The server decides everything about the menu (which candidates, their order, the selected row, menu scrolling, width/truncation) and sends it as presentation vocabulary: an ordered block of styled rows (=StyledSpan= against the existing style table, selection already highlighted) plus a /logical/ anchor (view + line + grapheme column of the prefix start, in =CursorMarker='s coordinate vocabulary). The client does placement only: it already has the logical-to-screen mapping for the caret, so it decides above/below flip and clamps to its own geometry. Two notifications: =PanelUpdate= (show or refresh) and =PanelClose=. =PROTOCOL_VERSION= goes from (2,0) to (2,1); the corpus gains pins; panels are suppressed on connections that negotiated (2,0). The client has no notion of completion: =C-n= goes to the server as a raw key like every key, and the result comes back as a new panel payload.
 
-  /Rationale:/ L-2's twin, one step further: diagnostics could reuse
-  existing paint, a floating menu cannot, so this is the moment the
-  freeze's additive path earns its keep. Logical anchor over cell
-  coordinates because mirrors and unequal windows make screen
-  placement per-client by construction (F-3), and because the =Layout=
-  precedent is explicit that presentation geometry is the client's
-  half. The debug client renders panel rows as plain text — lossy
-  rendering is always acceptable (the =UnderlineKind= doctrine), and
-  it makes every panel scriptable in tests for free. A semantic
-  =CompletionMenu= message (candidates as data, client-built UI) is
-  the deferred L-2-shaped sibling: trigger, a client with an
-  affordance that can do more with candidate structure than blit
-  styled rows (GUI-class).
+  /Rationale:/ This parallels L-2 and goes one step further: diagnostics could reuse existing paint, but a floating menu cannot, so the freeze's additive path is needed here. The anchor is logical and not in cell coordinates because mirrors and unequal windows make screen placement differ from client to client (F-3), and because the =Layout= precedent states that presentation geometry belongs to the client. The debug client renders panel rows as plain text. Lossy rendering is always acceptable (the =UnderlineKind= doctrine), and this makes every panel scriptable in tests at no extra cost. A semantic =CompletionMenu= message (candidates as data, client-built UI) is the deferred counterpart, as in L-2. Its trigger is a client (GUI-class) whose UI can do more with candidate structure than blit styled rows.
 
-- CP-2 :: *Sources: the §12 seam verbatim, merged, error-isolated.*
-  =iota.completion.register{ name, trigger_chars?, languages?, sites?,
-  priority?, complete }= where =complete(ctx) → candidates | nil, err=
-  and may yield. Every registered source matching the session's site
-  and language runs; a synchronous source's batch is in the panel this
-  segment, a parking source's batch lands when it resumes — the panel
-  refines as batches arrive and never waits for the slowest source. A
-  source that errors is isolated and skipped (the E-1 hook rule); a
-  source that resumes after its session died is dropped by generation
-  (S-12 supersession).
+- CP-2 :: *Sources: the §12 seam verbatim, merged, error-isolated.* =iota.completion.register{ name, trigger_chars?, languages?, sites?, priority?, complete }= where =complete(ctx) → candidates | nil, err= and may yield. Every registered source matching the session's site and language runs; a synchronous source's batch is in the panel this segment, and a parking source's batch arrives when it resumes. The panel refines as batches arrive and does not wait for the slowest source. A source that errors is isolated and skipped (the E-1 hook rule); a source that resumes after its session ended is dropped by generation (S-12 supersession).
 
-  /Rationale:/ The seam is a Phase 9 commitment; this phase only adds
-  registration metadata. Merge-and-refine over first-source-wins
-  because paradigm packages disagree about source precedence (emacs
-  capf is first-wins, nvim-cmp merges) — merging with rank weights is
-  the mechanism both policies can be expressed over (M-1).
+  /Rationale:/ The seam is a Phase 9 commitment; this phase only adds registration metadata. The design merges and refines, and does not let the first source win, because paradigm packages disagree about source precedence (emacs capf is first-wins, nvim-cmp merges). Both policies can be expressed over merging with rank weights (M-1).
 
-- CP-3 :: *A session is per-view state anchored by a mark.* At most
-  one session per view: ={ anchor (mark at prefix start), site,
-  generation, store handle, selection }=. The prefix is
-  anchor..primary-head text, re-read each update. Update is an
-  after-segment sweep in the engine (the =note_edits= shape, LS-2):
-  session active → re-derive prefix, re-filter, repaint panel; µs-class
-  and Lua-free. The session dies on: caret leaving the anchor..head
-  span or the anchor line, any buffer edit not at the session's
-  cursors, a state transition, accept, dismiss, or C-g (first C-g
-  dismisses the popup, the next behaves normally — the =when=
-  predicate layers it). Candidate batches carry the buffer version
-  they were computed against; a batch landing after edits is not
-  discarded — the anchor mark still marks the prefix start, so it
-  re-filters against the /current/ prefix (this is the point of the
-  design).
+- CP-3 :: *A session is per-view state anchored by a mark.* At most one session per view: ={ anchor (mark at prefix start), site, generation, store handle, selection }=. The prefix is anchor..primary-head text, re-read each update. Update is an after-segment sweep in the engine (following =note_edits=, LS-2): when a session is active it re-derives the prefix, re-filters and repaints the panel, at µs cost and without Lua. The session ends on: caret leaving the anchor..head span or the anchor line, any buffer edit not at the session's cursors, a state transition, accept, dismiss, or C-g (first C-g dismisses the popup, the next behaves normally; the =when= predicate layers it). Candidate batches carry the buffer version they were computed against. A batch landing after edits is not discarded: the anchor mark still marks the prefix start, so the batch is re-filtered against the /current/ prefix.
 
-  /Rationale:/ Cursors belong to views, so sessions do too. The sweep
-  placement keeps the popup-open keystroke path out of Lua entirely —
-  the L-6 lesson applied to a hotter path. Mark-anchored survival is
-  what makes "type through a slow server" feel instant: buffer-words
-  now, LSP refinement two keystrokes later, no flicker, no wrong-prefix
-  results.
+  /Rationale:/ Cursors belong to views, so sessions do too. The sweep placement keeps the popup-open keystroke path out of Lua entirely, applying the L-6 lesson to a hotter path. Because the session survives on its mark, "type through a slow server" feels instant: buffer-words appear now and LSP refinement two keystrokes later, with no flicker and no wrong-prefix results.
 
-- CP-4 :: *Candidates live in a Rust store; Lua sees one page.* The
-  session's store holds all gathered candidates =(label, kind?,
-  detail?, source, sort_text?, filter_text?, edit_range?, data?)=;
-  fuzzy match + rank run in Rust (=nucleo-matcher=, the =regex=-crate
-  relationship: an engine dependency wrapped as a primitive, S-1
-  lineage) against =filter_text | label=. Rank: match score, then
-  source priority, then =sort_text=, then insertion order — the
-  weights Lua-configurable, the loop never Lua. Lua reads only the
-  visible page (=session:page()= → ≤ =completion.max_height= rows,
-  bulk) and only for policy moments, not per keystroke.
-  =CANDIDATE_CAP= provisional 10 000 per session (MATCH_CAP lineage);
-  CS-5 derives the real number from gate (a) the way the frame budget
-  derived =DIAGNOSTIC_CAP=.
+- CP-4 :: *Candidates are held in a Rust store; Lua sees one page.* The session's store holds all gathered candidates =(label, kind?, detail?, source, sort_text?, filter_text?, edit_range?, data?)=; fuzzy match + rank run in Rust (=nucleo-matcher=, used as the =regex= crate is: an engine dependency wrapped as a primitive, following S-1) against =filter_text | label=. Rank: match score, then source priority, then =sort_text=, then insertion order. The weights are Lua-configurable and the loop is never Lua. Lua reads only the visible page (=session:page()= → ≤ =completion.max_height= rows, bulk) and only when policy code runs, not per keystroke. =CANDIDATE_CAP= is provisionally 10 000 per session (following MATCH_CAP); CS-5 derives the final number from gate (a), as the frame budget derived =DIAGNOSTIC_CAP=.
 
-  /Rationale:/ Re-filtering thousands of candidates happens on every
-  keystroke while the popup is open — per-candidate boundary crossing
-  is the exact trap the CLAUDE.md contingencies were written about,
-  avoided by construction instead of profiled into later. Nucleo over
-  hand-rolling: the fzf algorithm's edge cases (word boundaries,
-  camelCase, consecutive-run bonuses) are years of tuning this project
-  should buy, not rediscover.
+  /Rationale:/ Re-filtering thousands of candidates happens on every keystroke while the popup is open. Crossing the boundary once per candidate is the trap the CLAUDE.md contingencies were written about, and matching in Rust avoids it from the start, so that it does not have to be found by profiling later. Nucleo is used instead of a hand-written matcher because the fzf algorithm's edge cases (word boundaries, camelCase, consecutive-run bonuses) represent years of tuning that this project should reuse.
 
-- CP-5 :: *Trigger: mechanism neutral, base defaults manual.* The
-  framework exposes three trigger paths: an explicit command
-  (=completion-trigger=, always available), source =trigger_chars=,
-  and an auto threshold (=completion.auto_min_chars= of word-prefix
-  typing). The latter two run only when =completion.auto= is on —
-  *off in base*. The auto consult rides the CP-3 sweep: only when
-  auto is enabled and the segment self-inserted at a cursor does the
-  engine make one bounded policy call; with auto off the sweep is a
-  session-is-nil check, and an unconfigured editor pays nothing.
+- CP-5 :: *Trigger: the mechanism is neutral; base defaults to manual.* The framework exposes three trigger paths: an explicit command (=completion-trigger=, always available), source =trigger_chars=, and an auto threshold (=completion.auto_min_chars= of word-prefix typing). The latter two run only when =completion.auto= is on, and it is *off in base*. The auto consult runs in the CP-3 sweep. The engine makes one bounded policy call only when auto is enabled and the segment self-inserted at a cursor. With auto off, the sweep only checks that the session is nil, so an unconfigured editor pays nothing.
 
-  /Rationale:/ Paradigm neutrality is a standing constraint: helix
-  auto-pops, emacs completes on demand, vim has =i_CTRL-N= — all three
-  must be one-line policy, so auto-vs-manual cannot be baked into
-  mechanism. Base defaulting to manual is the minimal-defaults
-  philosophy: an unrequested popup is the most opinionated thing an
-  editor can do.
+  /Rationale:/ Paradigm neutrality is a standing constraint: helix auto-pops, emacs completes on demand, vim has =i_CTRL-N=. All three must be one-line policy, so auto-vs-manual cannot be built into the mechanism. Base defaults to manual, following the minimal-defaults philosophy: an unrequested popup is about the most opinionated thing an editor can do.
 
-- CP-6 :: *Popup keys are a completion-category layer, not a state.*
-  The session activates a keymap in the =completion= category gated on
-  a =completion_active(view)= predicate — the slot the category
-  priority order (language < service < completion < UI) has reserved
-  since Phase 0. The user's state does not change: printables still
-  self-insert through the active state's fallback (and the sweep
-  re-filters). Base binds: =C-n=/=C-p= select, =<cr>= accepts /only
-  when a row is explicitly selected/ (else it falls through to
-  newline and the session dies by CP-3), =C-g= dismisses. Everything
-  else — =Tab= cycling, =Esc= behavior in modal insert, wildmenu-style
-  =<left>=/=<right>= — is package policy on the same commands.
+- CP-6 :: *Popup keys are a completion-category layer, not a state.* The session activates a keymap in the =completion= category gated on a =completion_active(view)= predicate — the slot the category priority order (language < service < completion < UI) has reserved since Phase 0. The user's state does not change: printables still self-insert through the active state's fallback (and the sweep re-filters). Base binds: =C-n=/=C-p= select, =<cr>= accepts /only when a row is explicitly selected/ (else it falls through to newline and the session ends by CP-3), =C-g= dismisses. Everything else — =Tab= cycling, =Esc= behavior in modal insert, wildmenu-style =<left>=/=<right>= — is package policy on the same commands.
 
-  /Rationale:/ No state change means no re-entry bookkeeping and no
-  fights with operator-pending or visual. Accept-only-when-selected is
-  the convention that keeps =<cr>= meaning newline while typing fast —
-  the single most common completion-UX complaint, avoided by default.
+  /Rationale:/ No state change means no re-entry bookkeeping and no conflicts with operator-pending or visual. Accept-only-when-selected is the convention that keeps =<cr>= meaning newline while typing fast. This avoids by default the single most common completion-UX complaint.
 
-- CP-7 :: *Multi-cursor: MC §9 verbatim.* The session tracks the
-  primary cursor; sources are asked at the primary. Accept inserts the
-  same literal text at every cursor as one reverse-positional batch,
-  one undo node, behind the MC-6 threshold prompt. (§9's
-  snippet-at-primary-only clause is moot at alpha — CP-8 makes every
-  insert literal.)
+- CP-7 :: *Multi-cursor: MC §9 verbatim.* The session tracks the primary cursor; sources are asked at the primary. Accept inserts the same literal text at every cursor as one reverse-positional batch, one undo node, behind the MC-6 threshold prompt. (§9's snippet-at-primary-only clause is moot at alpha, because CP-8 makes every insert literal.)
 
-- CP-8 :: *No snippet engine: declare it away, strip defensively.*
-  The client capabilities declare =snippetSupport: false=, so
-  conforming servers (rust-analyzer included) send plain-text inserts.
-  A tolerant stripper handles non-conforming payloads anyway: =$0= /
-  =${0}= marks the final caret, =${n:placeholder}= collapses to its
-  placeholder text, other tab stops collapse to empty. The engine —
-  placeholder navigation, mirrored regions, nested stops — is deferred
-  with a named trigger: vim/emacs package parity (Phase 10) or real
-  user demand, whichever asks first. /Phase 10 closed without asking
-  (2026-09-11, =docs/keybinding_packages.org= §12): user demand is
-  the trigger that remains./
+- CP-8 :: *No snippet engine: declare no snippet support, and strip snippets defensively.* The client capabilities declare =snippetSupport: false=, so conforming servers (rust-analyzer included) send plain-text inserts. A tolerant stripper handles non-conforming payloads anyway: =$0= / =${0}= marks the final caret, =${n:placeholder}= collapses to its placeholder text, other tab stops collapse to empty. The engine — placeholder navigation, mirrored regions, nested stops — is deferred with a named trigger: vim/emacs package parity (Phase 10) or real user demand, whichever comes first. /Phase 10 closed without needing it (2026-09-11, =docs/keybinding_packages.org= §12), so user demand is the remaining trigger./
 
   /Rationale:/ A snippet engine is a self-contained subsystem that
   would double the phase; declaring =snippetSupport: false= makes its
   absence /correct/ rather than lossy, because the protocol lets
   servers adapt. The stripper is defense in depth, not a feature.
 
-- CP-9 :: *The LSP source is a thin rider on Phase 9 machinery.*
-  =textDocument/completion= parks through the L-3 effect; the L-4
-  barrier already guarantees the server sees the flushed prefix. The
-  response maps to store candidates with =filterText=/=sortText=
-  honored per CP-4 and the server's =textEdit= range winning over the
-  session's own span — /both/ ends of it (CS-6): the range start
-  becomes =replace_before= (bytes left of the anchor) and the range end
-  =replace_after= (bytes right of the request head, the replace-mode
-  word tail). Positions are converted against the *request snapshot* —
-  the text as the L-4 barrier flushed it, retained with the request —
-  because that is the only text they ever referred to; converting them
-  against text the user has since typed into is how a clamp becomes a
-  deletion. A range the session cannot honour — off the head's line,
-  starting after the anchor, ending before the head, inverted — drops
-  its candidate (one =log::warn!= per batch), because a completion that
-  eats text the user never asked about is worse than a missing row. An
-  =InsertReplaceEdit= contributes its =insert= half.
-  =isIncomplete= batches mark the source
-  re-query-on-next-prefix-change instead of locally re-filterable.
-  Accept applies the main edit synchronously. An item's
-  =additionalTextEdits= (the auto-import) arrive by one of two routes,
-  and *the route decides the coordinate space* (CS-6):
+- CP-9 :: *The LSP source is a thin layer over Phase 9 machinery.* =textDocument/completion= parks through the L-3 effect; the L-4 barrier already guarantees the server sees the flushed prefix. The response maps to store candidates with =filterText=/=sortText= honored per CP-4 and the server's =textEdit= range taking precedence over the session's own span. /Both/ ends of the range count (CS-6): the range start becomes =replace_before= (bytes left of the anchor) and the range end =replace_after= (bytes right of the request head, the replace-mode word tail). Positions are converted against the *request snapshot* (the text as the L-4 barrier flushed it, retained with the request), because that is the only text they ever referred to. Converting them against text the user has since typed into can turn a clamp into a deletion. The session cannot honor a range that is off the head's line, starts after the anchor, ends before the head, or is inverted. Such a range drops its candidate (one =log::warn!= per batch), because a completion that deletes text the user did not ask about is worse than a missing row. Of an =InsertReplaceEdit=, only the =insert= range is used. An =isIncomplete= batch marks its source to be queried again on the next prefix change instead of being re-filtered locally. Accept applies the main edit synchronously. An item's =additionalTextEdits= (the auto-import) arrive by one of two routes, and *the route decides the coordinate space* (CS-6):
 
-  - /Eager/ — the edits came with the response. They are in *request*
-    coordinates, resolved into byte triples against the request
-    snapshot at response time, and applied at accept /before/ the main
-    edit, inside its undo hold: the main edit is caret-relative and its
-    cursor marks remap across them, so the whole accept is one undo
-    node. Accept first proves the buffer only grew by what the user
-    typed at the caret since the request — the anchor offset is
-    unchanged, the length grew by exactly =head_now − request_head=,
-    and the live prefix still starts with the request-time one — and
-    shifts each offset past the request head by that delta. Anything
-    else refuses the set whole with the L-9 "stale … rerun" message;
-    the main edit still lands. A set that is inconsistent on arrival
-    (an edit off the document, inverted, overlapping another, or
-    overlapping the candidate's own replaced span) is dropped at
-    response time and the candidate keeps only its main edit.
-  - /Resolved/ — the item carried =data= and no eager edits, so the
-    command tail parks on =completionItem/resolve=, sent /after/ the
-    main insert and after the flush it forces. Those edits are
-    therefore in *post-insert* coordinates and convert against the
-    post-insert text, which is exactly what the L-9 single-buffer
-    guard pinned at that flush asserts is still there — a buffer that
-    moved during the round trip drops them with a message, never a
-    partial surprise. They are their own undo node, because the accept
-    was already complete when the round trip started.
+  - /Eager/: the edits came with the response. They are in *request* coordinates, resolved into byte triples against the request snapshot at response time, and applied at accept /before/ the main edit, inside its undo hold: the main edit is caret-relative and its cursor marks remap across them, so the whole accept is one undo node. Accept first checks that the buffer grew only by what the user typed at the caret since the request: the anchor offset is unchanged, the length grew by exactly =head_now − request_head=, and the live prefix still starts with the request-time one. It then shifts each offset past the request head by that delta. In any other case the whole set is refused with the L-9 "stale … rerun" message, and the main edit is still applied. A set that is inconsistent on arrival (an edit off the document, inverted, overlapping another, or overlapping the candidate's own replaced span) is dropped at response time and the candidate keeps only its main edit.
+  - /Resolved/: the item carried =data= and no eager edits, so the command tail parks on =completionItem/resolve=, sent /after/ the main insert and after the flush it forces. Those edits are therefore in *post-insert* coordinates and convert against the post-insert text. The L-9 single-buffer guard pinned at that flush asserts that this text is still there. If the buffer moved during the round trip, the edits are dropped with a message and none of them is applied. Resolved edits are their own undo node, because the accept was already complete when the round trip started.
 
   Either way the extras are a *document* edit: applied once, never
   once per cursor (multiple-cursor-semantics §9).
   Documentation-on-selection is /deferred/ (below): no resolve traffic
   while browsing.
 
-  /Rationale:/ Everything here is an existing pattern: the park is
-  L-3, the guard is L-9's degenerate case, the conversion confinement
-  is L-5. Resolve-at-accept over resolve-on-selection keeps browsing
-  free of request chatter at the cost of docs-in-popup — the right
-  alpha trade, and =lsp-hover= already answers "what is this". The two
-  coordinate spaces are not a wart but the honest reading of when each
-  set of edits was computed; naming them is what makes the remap
-  provable instead of hopeful.
+  /Rationale:/ Everything here is an existing pattern: the park is L-3, the guard is L-9's degenerate case, the conversion confinement is L-5. Resolving at accept and not on selection keeps browsing free of request traffic, at the cost of documentation in the popup. That is the right trade for the alpha, and =lsp-hover= already answers "what is this". The two coordinate spaces follow from when each set of edits was computed, and naming them makes the remap provable.
 
-- CP-10 :: *Completion sites: the =ctx= abstracts "text being
-  completed", and the command line is site two.* =ctx= carries
-  ={ site = "buffer"|"commandline", text (before point), view,
-  replace(text) }= — sources read text and never touch positions.
-  Buffer sessions anchor at the word/trigger boundary via mark;
-  commandline sessions (lifting =commandline.lua='s v1 "no
-  completion" restriction) complete the in-progress line — the
-  command source lists =iota.command= registry names filtered to the
-  first token, the path source serves both sites. The panel anchor
-  gains a second variant for it: =EchoArea= — the client places the
-  panel adjacent to its echo/status line.
+- CP-10 :: *Completion sites: the =ctx= abstracts "text being completed", and the command line is site two.* =ctx= carries ={ site = "buffer"|"commandline", text (before point), view, replace(text) }=. Sources read text and never touch positions. Buffer sessions anchor at the word/trigger boundary via mark; commandline sessions (lifting =commandline.lua='s v1 "no completion" restriction) complete the in-progress line. The command source lists =iota.command= registry names filtered to the first token, and the path source serves both sites. The panel anchor gains a second variant for it, =EchoArea=, for which the client places the panel adjacent to its echo/status line.
 
-  /Rationale:/ Designing =ctx= against two genuinely different sites
-  now is the reference-extension lesson — one consumer produces an
-  API shaped like that consumer. The anchor variant costs a wire enum
-  arm today; adding it later is a breaking change under positional
-  encoding (the GU-1 precedent), which is exactly why it goes in the
-  first pin.
+  /Rationale:/ Designing =ctx= against two different sites now applies the reference-extension lesson that an API built against one consumer takes that consumer's form. The anchor variant costs a wire enum arm today, while adding it later would be a breaking change under positional encoding (the GU-1 precedent), so it goes in the first pin.
 
-- CP-11 :: *The phase gate is measured, in the L-11 mold.* A permanent
-  =#[ignore]='d =measure_completion= harness (the =measure_lsp=
-  lineage) plus live dogfood. Gates, provisional numbers measured
-  before pinning: (a) popup-open keystroke — self-insert + sweep +
-  re-filter at =CANDIDATE_CAP= + panel repaint — holds the composed
-  ≤1 ms-class budget on the 227 KB dogfood buffer with tree-sitter and
-  LSP sync active (the LS-6 baseline, +popup); (b) trigger→panel for a
-  synchronous source, and an LSP batch install at cap, each ≤ one
-  frame; (c) accept main-thread cost µs-class with all remaining
-  latency attributable to the server (resolve parked, never blocking).
-  Gate (a) derives the final =CANDIDATE_CAP=.
+- CP-11 :: *The phase gate is measured, in the L-11 mold.* A permanent =#[ignore]='d =measure_completion= harness (the =measure_lsp= lineage) plus live dogfood. Gates (provisional numbers, measured before pinning): (a) popup-open keystroke (self-insert + sweep + re-filter at =CANDIDATE_CAP= + panel repaint) stays within the composed ≤1 ms-class budget on the 227 KB dogfood buffer with tree-sitter and LSP sync active (the LS-6 baseline, +popup); (b) trigger-to-panel time for a synchronous source, and an LSP batch install at cap, each ≤ one frame; (c) accept main-thread cost µs-class with all remaining latency attributable to the server (resolve parked, never blocking). Gate (a) derives the final =CANDIDATE_CAP=.
 
-- CP-12 :: *Feature scope, named.* In: sessions, the panel, four
-  sources (buffer-word, path, command, LSP), fuzzy filtering and
-  ranking, accept with auto-import, settings, base keys, both sites.
-  Out, named with triggers: documentation-on-selection (resolve +
-  a docs panel; trigger: user demand — =lsp-hover= is the meanwhile);
-  ghost-text/inline suggestion (needs virtual text — queued behind the
-  same client-affordance trigger as inlay hints, L-12); the snippet
-  engine (CP-8's trigger); the semantic menu message (CP-1's trigger);
-  signature-help migration into a panel (a cheap coda once panels
-  exist, but message-area works — do it only if the phase runs
-  ahead); frecency/recency ranking (needs persistence, Phase 11
-  sessions); an incrementally-maintained word index (the buffer-word
-  source scans per session under S-2-style tiering; index only if
-  measurement demands).
+- CP-12 :: *Feature scope, named.* In: sessions, the panel, four sources (buffer-word, path, command, LSP), fuzzy filtering and ranking, accept with auto-import, settings, base keys, both sites. Out, named with triggers: documentation-on-selection (resolve + a docs panel; trigger: user demand; =lsp-hover= serves meanwhile); ghost-text/inline suggestion (needs virtual text; queued behind the same client-affordance trigger as inlay hints, L-12); the snippet engine (CP-8's trigger); the semantic menu message (CP-1's trigger); signature-help migration into a panel (a cheap follow-up once panels exist, but the message area works, so do it only if the phase runs ahead); frecency/recency ranking (needs persistence, Phase 11 sessions); an incrementally-maintained word index (the buffer-word source scans per session under S-2-style tiering; index only if measurement demands).
 
 * 3. Architecture and data flow
 #+begin_example
@@ -369,62 +142,18 @@ pub enum PanelAnchor {
 }
 #+end_src
 
-Server side, the panel is painted by the render pass from the session
-store (selection, page window, =completion.*= style groups resolved
-through the registry — =completion.label=, =completion.selected=,
-=completion.kind=, =completion.detail=, with theme defaults), the
-=diag_epoch= shape: a session epoch tells each connection's
-=RenderState= to re-emit. Width is content-derived, capped
-(=completion.max_width=, default 60 cells); height is
-=completion.max_height= (default 10) with the selection scrolled into
-the page server-side. One panel per view; a new session's first
-=PanelUpdate= implicitly replaces the old (the wire needs no id until
-something can show two panels — recorded as a CP-1 revisit trigger,
-same GU-1 positional-encoding caveat).
+Server side, the panel is painted by the render pass from the session store (selection, page window, =completion.*= style groups resolved through the registry — =completion.label=, =completion.selected=, =completion.kind=, =completion.detail=, with theme defaults), following =diag_epoch=: a session epoch tells each connection's =RenderState= to re-emit. Width is content-derived, capped (=completion.max_width=, default 60 cells); height is =completion.max_height= (default 10) with the selection scrolled into the page server-side. One panel per view; a new session's first =PanelUpdate= implicitly replaces the old (the wire needs no id until something can show two panels; that is recorded as a CP-1 revisit trigger, with the same GU-1 positional-encoding caveat).
 
-Degrade: connections that negotiated (2,0) get no panel messages;
-sessions still work (keys, accept) for scripted (2,0) clients, they
-just render nothing — recorded, not designed around, since both
-in-tree clients speak (2,1) the day this lands.
+Degradation: connections that negotiated (2,0) get no panel messages; sessions still work (keys, accept) for scripted (2,0) clients, which just render nothing. This is recorded and not designed around, since both in-tree clients speak (2,1) the day this lands.
 
 * 5. The candidate engine
-=iota-core/completion.rs=: the store, the matcher wrap, ranking.
-=nucleo-matcher= joins the dependency table (the =regex= precedent: an
-engine, wrapped, never exposed raw). The store is append-batch /
-re-query / read-page; queries score against =filter_text | label= with
-match positions retained (the panel bolds matched characters — same
-=StyledSpan= mechanics, no new paint concepts). Ranking per CP-4.
-=iota-lua/completion.rs= owns sessions (app-data beside =LspState= /
-=DiagnosticStore=): anchor marks, generations, the sweep, panel
-epochs, and the bulk =page()= crossing.
+=iota-core/completion.rs=: the store, the matcher wrap, ranking. =nucleo-matcher= joins the dependency table (the =regex= precedent: an engine, wrapped, never exposed raw). The store is append-batch / re-query / read-page; queries score against =filter_text | label= with match positions retained (the panel bolds matched characters with the same =StyledSpan= mechanics, so there are no new paint concepts). Ranking per CP-4. =iota-lua/completion.rs= owns sessions (app-data beside =LspState= / =DiagnosticStore=): anchor marks, generations, the sweep, panel epochs, and the bulk =page()= crossing.
 
 * 6. Sources (the four)
-- *buffer-word* :: words ≥3 chars from the session's buffer, deduped,
-  current-word excluded. The scan is Rust
-  (=iota_core::completion::collect_words=): the pass walks the
-  buffer's full text, so it scales with what the buffer holds, but
-  the crossing — what actually converts to Lua rows — is bounded at
-  =WORD_CANDIDATE_LIMIT= (4 000 distinct words); a scan that stops
-  short marks its own batch clipped and the footer says so. Tiered
-  by S-2's rule at =COMPLETION_WORD_SYNC_MAX= (64 KiB): under it the
-  pass runs in the trigger segment, over it the source parks on a
-  background scan over an O(1) snapshot (the =replace_jobs= park
-  shape, staged in =iota-lua/word_jobs.rs=) — so the source
-  demonstrates both legs of the seam. Its word class is the prefix
-  anchor's Unicode class — one predicate, =is_word_char=, since
-  2026-10-16; it was ASCII =[%w_]= until then (§12). No persistent
-  index at alpha (CP-12).
-- *path* :: triggered by =/= or explicit; completes the path token
-  before point via a =list_dir= io effect (a small new arm in the
-  AL2 io family — stage, park, resume with entries). Serves both
-  sites. Hidden files behind =completion.path_hidden=.
-- *command* :: commandline site only; =iota.command= registry names
-  filtered to the first token; synchronous and tiny — the site-two
-  proof.
-- *lsp* :: CP-9. Registered by =runtime/core/lsp.lua= when the
-  attached instance advertises =completionProvider= (its
-  =triggerCharacters= become the source's =trigger_chars=), the
-  =supports()= probe pattern.
+- *buffer-word* :: words ≥3 chars from the session's buffer, deduped, current-word excluded. The scan is Rust (=iota_core::completion::collect_words=): the pass walks the buffer's full text, so it scales with what the buffer holds, but the crossing (what converts to Lua rows) is bounded at =WORD_CANDIDATE_LIMIT= (4 000 distinct words); a scan that stops short marks its own batch clipped and the footer says so. Tiered by S-2's rule at =COMPLETION_WORD_SYNC_MAX= (64 KiB): under it the pass runs in the trigger segment, over it the source parks on a background scan over an O(1) snapshot (the =replace_jobs= park shape, staged in =iota-lua/word_jobs.rs=). The source therefore exercises both the synchronous and the parking path of the seam. Its word class is the prefix anchor's Unicode class, tested by one predicate, =is_word_char=, since 2026-10-16; before that it was ASCII =[%w_]= (§12). No persistent index at alpha (CP-12).
+- *path* :: triggered by =/= or explicit; completes the path token before point via a =list_dir= io effect (a small new arm in the AL2 io family: stage, park, resume with entries). Serves both sites. Hidden files behind =completion.path_hidden=.
+- *command* :: commandline site only; =iota.command= registry names filtered to the first token; synchronous and tiny, and it demonstrates the second site.
+- *lsp* :: CP-9. Registered by =runtime/core/lsp.lua= when the attached instance advertises =completionProvider= (its =triggerCharacters= become the source's =trigger_chars=), following the =supports()= probe pattern.
 
 * 7. Lua surface (=runtime/core/completion.lua=)
 #+begin_src lua
@@ -441,74 +170,32 @@ iota.completion.active(view)      -- the keymap `when` predicate
 --   completion.path_hidden (false)
 #+end_src
 
-Commands (core/base): =completion-trigger=, =completion-accept=,
-=completion-dismiss=, =completion-next=, =completion-prev=. Errors per
-DESIGN §9: a source's environmental failure (=lsp_down=, io) is a
-skipped source, never a raised error, never a dead session.
+Commands (core/base): =completion-trigger=, =completion-accept=, =completion-dismiss=, =completion-next=, =completion-prev=. Errors per DESIGN §9: a source's environmental failure (=lsp_down=, io) skips that source. It never raises an error and never ends the session.
 
 * 8. Keybindings — the paradigm map
-- *base* :: =C-n=/=C-p= select, =<cr>= accept-if-selected, =C-g=
-  dismiss-first. Manual trigger on... =C-n= itself when no session
-  (trigger-or-next, one key, vim-shaped without claiming vim).
+- *base* :: =C-n=/=C-p= select, =<cr>= accept-if-selected, =C-g= dismiss-first. =C-n= itself is also the manual trigger when there is no session (trigger-or-next on one key, resembling vim without claiming to be vim).
 - *vim* :: =i_CTRL-N=/=i_CTRL-P= trigger-or-cycle; pum keys on the
   completion layer; =completion.auto= stays user policy.
-- *emacs* :: =M-TAB= / =C-M-i= as =completion-at-point=; commandline
-  =TAB= completes the command token (the site-two payoff).
+- *emacs* :: =M-TAB= / =C-M-i= as =completion-at-point=; commandline =TAB= completes the command token (which the second site makes possible).
 - *helix-flavored config* :: one line: =completion.auto = true=.
 
 * 9. Degenerate cases
 - *Empty prefix* on manual trigger: legal; sources decide (LSP serves
   scope members; buffer-word serves nothing below =auto_min_chars=).
-- *Prefix deleted back past the anchor* → session dies (CP-3), even
-  mid-park; the late batch hits generation supersession.
-- *Zero candidates after filter* → panel closes, session stays alive
-  until CP-3 says otherwise (typing more may re-query an
-  =isIncomplete= source).
+- *Prefix deleted back past the anchor*: the session ends (CP-3), even mid-park, and generation supersession drops the late batch.
+- *Zero candidates after filter*: the panel closes, and the session stays alive until CP-3 says otherwise (typing more may re-query an =isIncomplete= source).
 - *=isIncomplete= storm* (server re-queried per keystroke): each
   re-query is debounce-free but supersedes its predecessor's
   generation; in-flight ids get best-effort =$/cancelRequest= (L-10).
-- *Accept races an edit* (another client, same view family): the
-  no-yield accept segment cannot race locally; the parked resolve tail
-  can — L-9 guard drops with a message.
-- *Typing on while the response is in flight, then accepting*: the
-  main edit is caret-relative and needs no reconciliation, and eager
-  extras shift past the request head by the typed-ahead delta (CP-9).
-  An edit the delta does not explain — one from another view, or one
-  elsewhere in the buffer the CP-3 sweep has no reason to notice —
-  refuses the extras whole, with the accept itself unaffected.
-- *A cursor whose replaced span is not there* (a secondary next to a
-  wider scalar, at the buffer start, or with a different suffix): each
-  side of the span is probed independently and boundary-safely, and a
-  side that does not match is simply not replaced (MC §9). A probe is
-  never an error — one unservable cursor must not abandon the accept.
-- *A =textEdit= range the session cannot honour* (off the head's line,
-  starting after the anchor, ending before the head): its candidate is
-  dropped from the batch rather than clamped into a deletion (CP-9).
-- *Panel taller than the window / anchor at screen edge*: client
-  clamps and flips; a panel that fits nowhere renders truncated —
-  lossy is legal.
+- *Accept races an edit* (another client, same view family): the no-yield accept segment cannot race locally; the parked resolve tail can, and the L-9 guard then drops it with a message.
+- *Typing on while the response is in flight, then accepting*: the main edit is caret-relative and needs no reconciliation, and eager extras shift past the request head by the typed-ahead delta (CP-9). If the delta does not explain an edit (one from another view, or one elsewhere in the buffer that the CP-3 sweep has no reason to notice), the extras are refused as a whole and the accept itself is unaffected.
+- *A cursor whose replaced span is not there* (a secondary next to a wider scalar, at the buffer start, or with a different suffix): each side of the span is probed independently and boundary-safely, and a side that does not match is not replaced (MC §9). A probe is never an error, because one unservable cursor must not abandon the accept.
+- *A =textEdit= range the session cannot honor* (off the head's line, starting after the anchor, ending before the head): its candidate is dropped from the batch rather than clamped into a deletion (CP-9).
+- *Panel taller than the window / anchor at screen edge*: client clamps and flips; a panel that fits nowhere renders truncated, since lossy rendering is allowed.
 - *Mirrors*: sessions are per-view, so both clients of a shared view
   see the same panel (it is view state, like the caret); each places
   it in its own geometry.
-- *Cap overflow*: admission at =CANDIDATE_CAP= follows source
-  /priority/, not arrival. A batch takes the free slots, then evicts
-  incumbents of strictly lower priority — lowest priority first,
-  latest-inserted first within a priority — for whatever is left over;
-  the rest is refused. Equal priority is a stalemate the incumbent
-  wins, so a second batch at the same rank fills free slots only and
-  the store does not churn on ties. Rank-within-the-cap is not the
-  rule and never was: candidates are not scored until the prefix they
-  will be filtered against is known, and a batch arrives before its
-  successors do. Priority is the only ordering available at admission
-  time, and it is the one that matters — sources do not arrive in
-  priority order in wall-clock time, so first-come-first-served let a
-  large cheap batch lock the store shut against the ranked source it
-  was gathered alongside. The panel footer row says =(clipped)=
-  whenever any source's current contribution is short of what it
-  offered — refused, evicted, or clipped source-side before it reached
-  the store — and stops saying so when a re-query serves a batch that
-  fits (the DIAGNOSTIC_CAP convention, made truthful in both
-  directions).
+- *Cap overflow*: admission at =CANDIDATE_CAP= follows source /priority/, not arrival. A batch takes the free slots, then, for whatever is left over, evicts incumbents of strictly lower priority (lowest priority first, latest-inserted first within a priority); the rest is refused. At equal priority the incumbent stays, so a second batch of the same rank only fills free slots and ties cause no churn. Admission has never been by rank within the cap: candidates are not scored until the prefix they will be filtered against is known, and a batch arrives before its successors do. Priority is the only ordering available at admission time. Arrival order is no substitute: sources do not arrive in priority order in wall-clock time, so first-come-first-served let a large cheap batch lock the store against the ranked source gathered alongside it. The panel footer row says =(clipped)= whenever any source's current contribution is short of what it offered (refused, evicted, or clipped source-side before it reached the store), and stops saying so when a re-query serves a batch that fits. This follows the DIAGNOSTIC_CAP convention and keeps the footer accurate in both directions.
 
 * 10. Slice plan [6/6]
 
@@ -526,10 +213,7 @@ drives the whole loop headless.
 
 ** DONE CS-2 — the candidate engine
 CLOSED: [2026-08-25 Tue]
-=iota-core/completion.rs= + =nucleo-matcher=; the store handle,
-ranking, match-position highlighting, =CANDIDATE_CAP=; the after-
-segment sweep moves filtering to the engine; settings land (CP-5),
-auto-trigger policy consult included.
+=iota-core/completion.rs= + =nucleo-matcher=; the store handle, ranking, match-position highlighting, =CANDIDATE_CAP=; the after-segment sweep moves filtering to the engine; settings are added (CP-5), including the auto-trigger policy consult.
 
 /Proof:/ Store unit tests (rank order, cap, match positions,
 filter_text precedence); sweep cost sampled in a =:bench= run with a
@@ -557,24 +241,14 @@ path completion mid-buffer and mid-commandline; io-effect tests for
 
 ** DONE CS-5 — =measure_completion= + gates + churn
 CLOSED: [2026-08-25 Tue]
-The CP-11 harness and numbers; =CANDIDATE_CAP= derived from gate (a);
-the C-g churn sweep extended over sessions/parked sources (the LS-6
-third-shape lesson: a dead session's late batch); as-built verdict
-recorded here.
+The CP-11 harness and numbers; =CANDIDATE_CAP= derived from gate (a); the C-g churn sweep extended over sessions/parked sources (the LS-6 third-shape lesson: a dead session's late batch); as-built results recorded here.
 
 /Proof:/ Gates (a)/(b)/(c) numbers in §12; composed =:bench= on the
 LS-6 dogfood buffer with a session open.
 
 ** DONE CS-7 — the 2026-09-08 review repairs
 CLOSED: [2026-09-08 Tue]
-Not a feature slice: the five completion findings of the 2026-09-08
-code review, landed on top of CS-1..CS-6. Session state gets an owner
-(=__session_ended=, =forget_view=, the =view-closed= hook); store
-admission follows source priority at the cap and =clipped= becomes
-per-source and retractable; the LSP response is truncated and
-liveness-checked before conversion; the buffer-word scan moves into
-Rust bounded by =WORD_CANDIDATE_LIMIT=, gains its S-2 parked tier, and
-=__open=/=__install= refuse to convert past =CANDIDATE_CAP= rows.
+Not a feature slice: the five completion findings of the 2026-09-08 code review, landed on top of CS-1..CS-6. Session state is now released when it ends or its view closes (=__session_ended=, =forget_view=, the =view-closed= hook); store admission follows source priority at the cap and =clipped= becomes per-source and retractable; the LSP response is truncated and liveness-checked before conversion; the buffer-word scan moves into Rust bounded by =WORD_CANDIDATE_LIMIT= and gains its S-2 parked tier; and =__open=/=__install= convert at most =CANDIDATE_CAP= rows.
 
 /Proof:/ §12's two as-built notes; gate (d) added to
 =measure_completion= and gates (a)/(b)/(c) re-run unchanged; no wire
@@ -589,72 +263,27 @@ CS-2 needs CS-1. CS-3 needs CS-2 (ranking consumes =sortText= /
 - *Session/edit property:* arbitrary interleavings of keystrokes,
   batch arrivals, and dismissals never leave a live mark, a staged
   batch, or a panel for a dead session (the LS-6 churn form).
-- *Attribution:* two clients, A opens a session, B types in another
-  view — A's panel updates, B never sees one (AL1-4, panel leg).
+- *Attribution:* two clients, A opens a session, B types in another view: A's panel updates and B never sees one (AL1-4, panel leg).
 - *Supersession:* a batch computed for generation g installing after
   g+1 opened is dropped, tested at the store seam.
 - *Negotiation:* a (2,0) client receives no panel arms; the session
   still accepts via keys (scripted).
-- *Regression:* scratch =:bench= unchanged with the framework loaded
-  and no session (the LS-6 no-attach precedent); corpus digest moves
-  /once/, deliberately, in CS-1.
+- *Regression:* scratch =:bench= unchanged with the framework loaded and no session (the LS-6 no-attach precedent); corpus digest changes only /once/, deliberately, in CS-1.
 
 * 12. As-built notes
 /(Filled per slice, LS-style.)/
 
-*CS-1 (2026-08-25).* As designed, with the deviations named below. The
-wire half landed exactly as the §4 sketch: =Panel= / =PanelAnchor= /
-=PanelRow= in =iota-protocol/render.rs=, the two notification arms,
-=PROTOCOL_VERSION= (2,0) → (2,1), corpus 34 → 37 pins (both anchor
-variants and the close pinned; the three version-embedding pins —
-hello request/result, =IncompatibleVersion= — regenerated with the
-bump). Two pieces of negotiation infrastructure the design assumed
-turned out not to exist and were built here: the server used to
-compute the agreed minor at =Hello= and /discard/ it, so =Connection=
-gained a =negotiated= field, and =ProtocolVersion= gained =at_least=
-— the emit-side gate. Engine: =iota-lua/completion.rs= (sessions,
-sweep, panel data), state lazy-installed via the =DiagnosticStore=
-=with_store= idiom — no scheduler, no server wiring beyond the sweep
-call in =after_segment= and the render legs. Panel epoch is a fifth
-=RenderState= field; a panel change does *not* force a snapshot —
-the notification rides ahead of the focused view's always-emitted
-render (lockstep clients pick both up in one tick), and
-=needs_resync= gained the epoch leg for observer windows.
+*CS-1 (2026-08-25).* As designed, with the deviations named below. The wire part landed exactly as the §4 sketch describes: =Panel= / =PanelAnchor= / =PanelRow= in =iota-protocol/render.rs=, the two notification arms, =PROTOCOL_VERSION= from (2,0) to (2,1), corpus from 34 to 37 pins (both anchor variants and the close pinned; the three version-embedding pins — hello request/result, =IncompatibleVersion= — regenerated with the bump). The design assumed two pieces of negotiation infrastructure that turned out not to exist, and they were built here: the server used to compute the agreed minor at =Hello= and /discard/ it, so =Connection= gained a =negotiated= field, and =ProtocolVersion= gained =at_least= as the emit-side gate. Engine: =iota-lua/completion.rs= (sessions, sweep, panel data), with state lazy-installed via the =DiagnosticStore= =with_store= idiom, no scheduler, and no server wiring beyond the sweep call in =after_segment= and the render legs. Panel epoch is a fifth =RenderState= field. A panel change does *not* force a snapshot: the notification is sent ahead of the focused view's always-emitted render (lockstep clients pick both up in one tick), and =needs_resync= gained an epoch check for observer windows.
 
 Deviations and named gaps:
-- *Filtering is naive Rust, not naive Lua.* Candidates cross the
-  boundary once at =__open=; the sweep re-filters with a plain
-  =starts_with= in the engine. CS-2 replaces the /filter/, not its
-  location — the "gather in Lua, keystroke path engine-side" split is
-  already the CP-4 end state.
-- *The keymap layer is entered lazily and never exited.* First
-  trigger inserts the =completion= mode into the buffer's active set
-  (category-ordered); the =when= predicates keep it inert without a
-  session, so there is no lifecycle bookkeeping to get wrong.
-- *CP-3 death conditions, partial:* anchor-gone, buffer-swap
-  (=:e=), caret-before-anchor, caret-off-line, and non-word-prefix
-  all kill. Not yet: a /state transition/ (no Rust-visible state
-  name, no global transition hook; unreachable in modeless base —
-  CS-2 should add the hook), and "edit not at the session's cursors"
-  is approximated by prefix validity (a same-line word-preserving
-  edit by another client survives; the §11 property test tightens
-  this). MC-6's threshold prompt is not wired — the machinery does
-  not exist anywhere yet, and an accept batch is ≤ cursor-count
-  edits.
-- *Selection resets to =None= on refilter* (the rows under it
-  changed identity) and =select= cycles /through/ =None= at both
-  ends — that is how =<cr>= gets back to meaning newline.
+- *Filtering is naive Rust, not naive Lua.* Candidates cross the boundary once at =__open=; the sweep re-filters with a plain =starts_with= in the engine. CS-2 replaces the /filter/ but not its location, because the "gather in Lua, keystroke path engine-side" split is already the CP-4 end state.
+- *The keymap layer is entered lazily and never exited.* First trigger inserts the =completion= mode into the buffer's active set (category-ordered); the =when= predicates keep it inert without a session, so it needs no lifecycle bookkeeping.
+- *CP-3 conditions that end a session, partly implemented:* anchor-gone, buffer-swap (=:e=), caret-before-anchor, caret-off-line, and non-word-prefix all end it. Not yet: a /state transition/ (no Rust-visible state name, no global transition hook; unreachable in modeless base — CS-2 should add the hook), and "edit not at the session's cursors" is approximated by prefix validity (a same-line word-preserving edit by another client survives; the §11 property test tightens this). MC-6's threshold prompt is not wired. The machinery does not exist anywhere yet, and an accept batch is ≤ cursor-count edits.
+- *Selection resets to =None= on refilter* (the rows under it changed identity) and =select= cycles /through/ =None= at both ends, which lets =<cr>= mean newline again.
 - *Trigger with zero matches opens nothing* (=false= + "No
   completion") rather than an invisible session; zero matches after
   open keeps the session per §9.
-- *Word characters are ASCII in the Lua half* (=%w_= byte
-  patterns: trigger anchor scan, buffer-word source) but Unicode in
-  the sweep's prefix check (=is_alphanumeric=) — a non-ASCII
-  identifier char keeps a session alive that a re-trigger would
-  anchor differently. Recorded, not fixed; candidates for the CS-2
-  engine. /Closed 2026-10-16 (RS-11, DP-18): the anchor scan had moved
-  into Rust on =is_word_char= already, and the buffer-word scan now
-  splits on the same predicate — =naïve= is offered whole./
+- *Word characters are ASCII in the Lua part* (=%w_= byte patterns: trigger anchor scan, buffer-word source) but Unicode in the sweep's prefix check (=is_alphanumeric=): a non-ASCII identifier char keeps a session alive that a re-trigger would anchor differently. Recorded, not fixed; candidates for the CS-2 engine. /Closed 2026-10-16 (RS-11, DP-18): the anchor scan had moved into Rust on =is_word_char= already, and the buffer-word scan now splits on the same predicate — =naïve= is offered whole./
 - *The GUI ignores panels* (cache-level support only via
   =iota-client=); TUI and debug client render them, per the CS-1
   proof line.
@@ -663,442 +292,75 @@ Deviations and named gaps:
   keys to fall through, so the layer works under the default config
   unchanged.
 
-Verified: 9 engine tests (multi-cursor accept restores under one
-undo node; sweep liveness; cycling; mark hygiene on replace/close), 4
-server integration tests (open/cycle/accept over real key events;
-=<cr>= fallthrough killing the session; (2,0) suppression with blind
-accept still working; two-client attribution), 2 TUI paint tests
-(below-anchor pad-to-width, above-flip), corpus green at 37 pins +
-digest. Live smoke: trigger → refine-by-typing → accept and the
-newline fallthrough both correct through the debug client; scratch
-=:bench 2000= p50 38 µs — at the G5-4/LS-6 baseline, the no-session
-sweep is invisible (the §11 regression gate).
+Verified: 9 engine tests (multi-cursor accept restores under one undo node; sweep liveness; cycling; mark hygiene on replace/close), 4 server integration tests (open/cycle/accept over real key events; =<cr>= fallthrough ending the session; (2,0) suppression with blind accept still working; two-client attribution), 2 TUI paint tests (below-anchor pad-to-width, above-flip), corpus green at 37 pins + digest. Live smoke: the trigger, refine-by-typing, accept sequence and the newline fallthrough were both correct through the debug client; scratch =:bench 2000= p50 38 µs, level with the G5-4/LS-6 baseline, so the no-session sweep does not show up (the §11 regression gate).
 
-*CS-2 (2026-08-25).* As designed. The engine is
-=iota-core/completion.rs=: =CandidateStore= wrapping =nucleo-matcher=
-0.3 (=prefer_prefix= on — a typed prefix should beat an equal-length
-scatter), append-batch / re-query / read-page per §5, =CANDIDATE_CAP=
-10 000 provisional. Rank is the CP-4 chain with a final
-insertion-order tiebreak making it total; =filter_text= *replaces*
-the label as the match target, =sort_text= falls back to the label
-(the LSP convention — so equal-score buffer words display
-alphabetically, not in buffer order). Match positions are extracted
-on demand for the visible page only: scoring is per-keystroke,
-indices are per-repaint. The panel gained the matched-char bold run
-(new =completion.matched= theme group), the kind/detail columns the
-theme reserved, and the §9 =(clipped)= footer; geometry comes from
-the CP-5 settings resolved at the acting buffer and snapshotted at
-open (a mid-session =set= applies from the next session). The CP-5
-auto trigger is a three-layer funnel: an engine-cached "enabled
-anywhere" flag (=__set_auto=, fed by a new =setting-changed= hook the
-settings layer now emits on every =set=), a version+length delta on
-the acting view only — the server passes its owner's focused view
-into the sweep — and one error-isolated policy call
-(=__auto_consult=) that re-resolves the setting per buffer, fires
-source =trigger_chars= on an empty prefix, and applies
-=auto_min_chars= (chars, not bytes). Accept/dismiss suppress the
-same segment's re-open (a consumed set, one segment deep).
+*CS-2 (2026-08-25).* As designed. The engine is =iota-core/completion.rs=: =CandidateStore= wrapping =nucleo-matcher= 0.3 (=prefer_prefix= on, since a typed prefix should beat an equal-length scatter), append-batch / re-query / read-page per §5, =CANDIDATE_CAP= 10 000 provisional. Rank is the CP-4 chain with a final insertion-order tiebreak making it total; =filter_text= *replaces* the label as the match target, =sort_text= falls back to the label (the LSP convention, so equal-score buffer words display alphabetically, not in buffer order). Match positions are extracted on demand for the visible page only: scoring is per-keystroke, indices are per-repaint. The panel gained the matched-char bold run (new =completion.matched= theme group), the kind/detail columns the theme reserved, and the §9 =(clipped)= footer; geometry comes from the CP-5 settings resolved at the acting buffer and snapshotted at open (a mid-session =set= applies from the next session). The CP-5 auto trigger is filtered in three layers: an engine-cached "enabled anywhere" flag (=__set_auto=, fed by a new =setting-changed= hook the settings layer now emits on every =set=), a version+length delta on the acting view only — the server passes its owner's focused view into the sweep — and one error-isolated policy call (=__auto_consult=) that re-resolves the setting per buffer, fires source =trigger_chars= on an empty prefix, and applies =auto_min_chars= (chars, not bytes). Accept/dismiss suppress the same segment's re-open (a consumed set, one segment deep).
 
 Deviations, closures, and named gaps:
-- *Two CS-1 gaps closed.* The state-transition death needed no new
-  hook — core =View= already carries the state string, so the session
-  snapshots it at open and the sweep compares (the CS-1 note's
-  premise was wrong). The ASCII/Unicode word-character divergence:
-  the trigger now anchors through the engine's =__prefix_start=
-  (Unicode, the sweep's own predicate); the buffer-word source's
-  /gathering/ stays byte-pattern ASCII — source policy, non-ASCII
-  identifiers are simply not offered by that source yet.
-- *CP-4's "weights Lua-configurable" reading:* the chain is
-  lexicographic — there are no numeric weights to configure. The
-  Lua-visible knob is per-source =priority= in the registration spec,
-  which =gather= stamps onto every candidate (with =source= for
-  messages).
-- *"Self-inserted at a cursor" is approximated*, not exact:
-  version-advanced ∧ length-grew on the acting view. A paste can
-  consult (the prefix threshold still gates); a deletion never
-  re-opens. Exactness would need edit-shape attribution the sweep
-  does not have; revisit only if dogfood complains.
-- *The auto cache tracked =settings.set= paths only, closed 2026-09-08
-  (review B7).* A mode-carried =completion.auto= in a mode
-  definition's =settings= table was seen by the per-buffer resolution
-  but armed the engine flag only after some =set= touched the name —
-  a mode defined with the setting and never followed by a =set= never
-  armed. =iota.mode.define= now fires =mode-defined=
-  (docs/hooks-modes-settings.org) on every definition and
-  redefinition; the auto cache re-scans on that event too, so
-  definition alone arms it. Tests in =iota-lua/completion.rs=.
-- *The auto consult is a plain synchronous call.* Fine for CS-2's
-  sync sources; CS-3's parking sources cannot yield inside it — the
-  auto path must stage parked gathers through the dispatcher when
-  they arrive (named for CS-3).
-- =trigger= grew =opts.quiet= for the auto path (no per-keystroke
-  "No completion" narration).
+- *Two CS-1 gaps closed.* Ending the session on a state transition needed no new hook: core =View= already has the state string, so the session snapshots it at open and the sweep compares (the CS-1 note's premise was wrong). The ASCII/Unicode word-character divergence: the trigger now anchors through the engine's =__prefix_start= (Unicode, the sweep's own predicate); the buffer-word source's /gathering/ stays byte-pattern ASCII. That is source policy, and non-ASCII identifiers are not offered by that source yet.
+- *CP-4's "weights Lua-configurable" reading:* the chain is lexicographic, so there are no numeric weights to configure. The Lua-visible knob is per-source =priority= in the registration spec, which =gather= stamps onto every candidate (with =source= for messages).
+- *"Self-inserted at a cursor" is approximated*, not exact: version advanced and length grew on the acting view. A paste can consult (the prefix threshold still gates); a deletion never re-opens. Exactness would need the sweep to know what kind of edit happened, and it has no such attribution; revisit only if dogfood complains.
+- *The auto cache tracked =settings.set= paths only; closed 2026-09-08 (review B7).* A =completion.auto= in a mode definition's =settings= table was seen by the per-buffer resolution but armed the engine flag only after some =set= touched the name, so a mode defined with the setting and never followed by a =set= never armed it. =iota.mode.define= now fires =mode-defined= (docs/hooks-modes-settings.org) on every definition and redefinition; the auto cache re-scans on that event too, so definition alone arms it. Tests in =iota-lua/completion.rs=.
+- *The auto consult is a plain synchronous call.* This is fine for CS-2's sync sources, but CS-3's parking sources cannot yield inside it, so the auto path must stage parked gathers through the dispatcher when they arrive (named for CS-3).
+- =trigger= gained =opts.quiet= for the auto path (no per-keystroke "No completion" message).
 
-Verified: 13 store unit tests (rank order, cap, positions,
-filter_text precedence, smart case, char-not-byte indices), 18
-engine tests (the 7 CS-1 ones unchanged in expectation — fuzzy at
-2–3-char prefixes ranks like prefix match — plus 11 new: fuzzy rank,
-state-transition death, columns + =sort_text=/priority, bold runs,
-geometry settings, clipped footer, Unicode anchor, and four auto
-cases incl. suppression and trigger_chars); workspace green; corpus
-untouched at 37 pins — no wire change, =PanelRow= was span-shaped
-from CS-1. Live smoke through the debug client: fuzzy panel
-(=spl= → =split=, =spawn_local=), cycle, accept; auto-open after
-=set-option completion.auto true=. Bench sample (the CS-2 proof, not
-the CP-11 gate): 237 KB =iota-server/lib.rs=, plain buffer, =:bench
-2000 e= — no session p50 199 µs; session open re-ranking 2 187
-candidates every keystroke p50 283–314 µs, so sweep+re-rank ≈
-+100 µs at that population. Extrapolated to the 10 000 cap that is
-roughly +0.5 ms — inside the composed ≤1 ms class but the reason
-gate (a) formally derives =CANDIDATE_CAP= in CS-5.
+Verified: 13 store unit tests (rank order, cap, positions, filter_text precedence, smart case, char-not-byte indices), 18 engine tests (the 7 CS-1 ones unchanged in expectation, because fuzzy at 2–3-char prefixes ranks like prefix match, plus 11 new: fuzzy rank, ending on a state transition, columns + =sort_text=/priority, bold runs, geometry settings, clipped footer, Unicode anchor, and four auto cases incl. suppression and trigger_chars); workspace green; corpus untouched at 37 pins: no wire change, because =PanelRow= has held spans since CS-1. Live smoke through the debug client: fuzzy panel (=spl= gave =split=, =spawn_local=), cycle, accept; auto-open after =set-option completion.auto true=. Bench sample (the CS-2 proof, not the CP-11 gate): 237 KB =iota-server/lib.rs=, plain buffer, =:bench 2000 e=: no session p50 199 µs; session open re-ranking 2 187 candidates every keystroke p50 283–314 µs, so sweep+re-rank ≈ +100 µs at that population. Extrapolated to the 10 000 cap that is roughly +0.5 ms. That is inside the composed ≤1 ms class, but it is why gate (a) formally derives =CANDIDATE_CAP= in CS-5.
 
-*CS-3 (2026-08-25).* As designed; no wire change, corpus untouched at
-37 pins. The load-bearing addition is *how a source parks without the
-panel waiting* (CP-2): =trigger= runs each source in an /inner/
-coroutine — one that returns without yielding contributes to the
-synchronous open, one that yields is handed off half-run to its own
-spawned command (new =iota.command.spawn= queue, drained by
-=Dispatcher::drain_spawns= in =after_segment= before the demotion
-drain, so ownership attribution holds). The spawned trampoline
-re-yields the source's effect and forwards resume values until the
-source returns, then installs by generation (=__install=, S-12 at the
-engine seam: dead or replaced sessions drop the batch). Because the
-LSP request is staged-and-sent /before/ the source's first yield,
-parallel parking sources overlap on the wire; only their installs
-serialize. This also closed CS-2's named auto-path gap by
-construction: the consult contains every yield inside inner
-coroutines, so the sweep's synchronous =__auto_consult= call is safe
-with parking sources registered.
+*CS-3 (2026-08-25).* As designed; no wire change, corpus untouched at 37 pins. The main addition is *how a source parks without the panel waiting* (CP-2): =trigger= runs each source in an /inner/ coroutine. One that returns without yielding contributes to the synchronous open, and one that yields is handed off half-run to its own spawned command (new =iota.command.spawn= queue, drained by =Dispatcher::drain_spawns= in =after_segment= before the demotion drain, so ownership attribution holds). The spawned trampoline re-yields the source's effect and forwards resume values until the source returns, then installs by generation (=__install=, S-12 at the engine seam: dead or replaced sessions drop the batch). Because the LSP request is staged-and-sent /before/ the source's first yield, parallel parking sources overlap on the wire; only their installs serialize. This also closed CS-2's named auto-path gap: the consult contains every yield inside inner coroutines, so the sweep's synchronous =__auto_consult= call is safe with parking sources registered.
 
 Deviations, discoveries, and named gaps:
-- *rust-analyzer withholds import completions from clients that defer
-  nothing.* Declaring =resolveSupport= for =additionalTextEdits=
-  alone leaves =resolveProvider: false= and no flyimport candidates
-  at all (measured against 2026-06 r-a with a raw-handshake probe);
-  it wants documentation or detail lazy too. Declared
-  =["documentation", "additionalTextEdits"]= — documentation is
-  unused until CP-12's docs panel (and resolve-at-selection is the
-  right shape for it anyway), while =detail= stays eager for the
-  panel column. The import path rides the label (=labelDetailsSupport=
-  stays undeclared). This is the codeActionLiteralSupport lesson
-  repeated: capability negotiation has load-bearing corners only real
-  servers reveal.
-- *=textEdit= handling is insert-shaped:* the range /start/ becomes a
-  per-candidate =extend_left= byte count computed at install against
-  the request-time anchor (sound while the session lives — CP-3 kills
-  on edits before the anchor; accept re-anchors the count through the
-  mark and compares the actual =before= text per cursor, so a
-  divergent secondary cursor degrades to a plain prefix replace). A
-  range /end/ past the request head (replace-mode word tails) is
-  ignored. =InsertReplaceEdit= is tolerated by taking its =insert=
-  half, though undeclared support means servers should not send it.
-- *Selection resets on every non-empty batch install*, extending the
-  CS-1 refilter rule: rows change identity under a landing batch, and
-  a =<cr>= racing a slow install must not accept a row that just
-  moved. The cost — re-selecting when a batch lands mid-browse — is
-  the honest half of the trade.
-- *A zero-match trigger with parked sources opens an invisible
-  session* (=allow_empty=): the panel appears when a batch lands; the
-  "No completion" verdict is deferred to the last returning gather
-  (=__total= = 0 → quiet close). CS-1's zero-match-opens-nothing rule
-  still holds for all-synchronous triggers.
-- *isIncomplete:* per-source batches replace
-  (=CandidateStore::replace_batch=) rather than append; the sweep's
-  =Refilter= verdict makes one error-isolated =__requery= policy call
-  when the session is armed, which re-consults only the incomplete
-  sources; an in-flight predecessor is superseded via the new
-  =iota.lsp.__cancel= (evict + best-effort =$/cancelRequest= + waiter
-  fired so the superseded trampoline resumes into a quiet =cancelled=
-  skip), and a per-source sequence guard drops a slow old batch that
-  would otherwise clobber its successor.
-- *Resolve-at-accept is stage_edit_summary reuse:* eager
-  =additionalTextEdits= stage and apply in the accept's own segment
-  (guard trivially current); a =data=-carrying item parks the accept
-  tail on =completionItem/resolve= with the single-buffer guard
-  pinned at the finish's flush — a buffer that moved during the round
-  trip drops the extras whole with a message (the L-9 degenerate case,
-  live-verified). Raw response items stay Rust-side in FIFO-capped
-  batch stashes (=MAX_COMPLETION_BATCHES= 8); an evicted stash
-  degrades accept to the main edit.
-- *The CP-8 stripper* covers tab stops, placeholders (nested),
-  =${n|choices|}= (first choice), and escapes; =$name=/=${VAR}= pass
-  through literally — with =insertTextFormat: 2= as the only entry
-  condition, mangling a legitimate =$= is impossible for conforming
-  plain-text payloads. =$0= becomes a per-candidate =caret_offset=;
-  accept pulls every cursor back /after/ the undo group closes (a
-  plain motion), so the whole accept still restores as one node.
+- *rust-analyzer withholds import completions from clients that defer nothing.* Declaring =resolveSupport= for =additionalTextEdits= alone leaves =resolveProvider: false= and no flyimport candidates at all (measured against 2026-06 r-a with a raw-handshake probe); it also requires documentation or detail to be lazy. The client declares =["documentation", "additionalTextEdits"]=. Documentation is unused until CP-12's docs panel (and resolve-at-selection suits it anyway), while =detail= stays eager for the panel column. The import path arrives in the label (=labelDetailsSupport= stays undeclared). This repeats the codeActionLiteralSupport lesson: capability negotiation has parts that matter and that only real servers reveal.
+- *=textEdit= is handled as an insert:* the range /start/ becomes a per-candidate =extend_left= byte count computed at install against the request-time anchor. This is sound while the session lives, because CP-3 ends it on edits before the anchor; accept re-anchors the count through the mark and compares the actual =before= text per cursor, so a divergent secondary cursor degrades to a plain prefix replace. A range /end/ past the request head (replace-mode word tails) is ignored. =InsertReplaceEdit= is tolerated by taking its =insert= range, though servers should not send it, since support is undeclared.
+- *Selection resets on every non-empty batch install*, extending the CS-1 refilter rule: rows change identity when a batch lands, and a =<cr>= racing a slow install must not accept a row that just moved. The cost is having to select again when a batch lands mid-browse.
+- *A zero-match trigger with parked sources opens an invisible session* (=allow_empty=): the panel appears when a batch lands; the "No completion" decision waits until the last gather returns, and =__total= = 0 then closes the session quietly. CS-1's zero-match-opens-nothing rule still holds for all-synchronous triggers.
+- *isIncomplete:* per-source batches replace (=CandidateStore::replace_batch=) instead of appending. When the session is armed, the sweep's =Refilter= result makes one error-isolated =__requery= policy call, which re-consults only the incomplete sources. An in-flight predecessor is superseded via the new =iota.lsp.__cancel= (evict + best-effort =$/cancelRequest= + waiter fired so the superseded trampoline resumes into a quiet =cancelled= skip), and a per-source sequence guard drops a slow old batch that would otherwise overwrite its successor.
+- *Resolve-at-accept reuses stage_edit_summary:* eager =additionalTextEdits= stage and apply in the accept's own segment (guard trivially current); a =data=-carrying item parks the accept tail on =completionItem/resolve= with the single-buffer guard pinned at the finish's flush. If the buffer moved during the round trip, the extras are dropped as a whole with a message (the L-9 degenerate case, live-verified). Raw response items stay Rust-side in FIFO-capped batch stashes (=MAX_COMPLETION_BATCHES= 8); an evicted stash degrades accept to the main edit.
+- *The CP-8 stripper* covers tab stops, placeholders (nested), =${n|choices|}= (first choice), and escapes; =$name=/=${VAR}= pass through literally. The stripper runs only for =insertTextFormat: 2=, so it cannot mangle a legitimate =$= in a conforming plain-text payload. =$0= becomes a per-candidate =caret_offset=; accept moves every cursor back /after/ the undo group closes (a plain motion), so the whole accept still restores as one node.
 
-Verified: +1 store test (replace_batch), +3 engine tests (generation
-supersession + install-against-current-prefix at the =__install=
-seam, extend-left accept, caret pullback in one undo node), +10
-lsp-layer tests (the stripper grammar, and scripted-peer flows:
-moved-prefix install, isIncomplete re-query with batch replacement
-and disarm, eager extras same-segment, resolve auto-import, stale
-resolve drop, generation supersession across a re-trigger, C-g
-eviction with =$/cancelRequest= and a harmlessly late response,
-pre-anchor textEdit extension, snippet strip + caret, capability
-skip), +2 instance capability arms. Workspace green. Live smoke
-through the debug client against real rust-analyzer: =self.= +
-=C-n= → members with kind/detail columns ranked fields-first,
-select, accept; =zeta_hel= flyimport candidate → accept inserts the
-call /and/ =use crate::util::zeta_helper;= lands at the top via the
-parked resolve tail.
+Verified: +1 store test (replace_batch), +3 engine tests (generation supersession + install-against-current-prefix at the =__install= seam, extend-left accept, caret pullback in one undo node), +10 lsp-layer tests (the stripper grammar, and scripted-peer flows: moved-prefix install, isIncomplete re-query with batch replacement and disarm, eager extras same-segment, resolve auto-import, stale resolve drop, generation supersession across a re-trigger, C-g eviction with =$/cancelRequest= and a harmlessly late response, pre-anchor textEdit extension, snippet strip + caret, capability skip), +2 instance capability arms. Workspace green. Live smoke through the debug client against real rust-analyzer: =self.= + =C-n= listed members with kind/detail columns, ranked fields-first, followed by select and accept; accepting the =zeta_hel= flyimport candidate inserts the call /and/ =use crate::util::zeta_helper;= lands at the top via the parked resolve tail.
 
-*CS-4 (2026-08-25).* As designed; no wire change (the =EchoArea= arm
-was pinned in CS-1 exactly for this — corpus stays at 37). The engine
-session gained a =SessionSite= enum: buffer sessions keep the mark
-anchor and the sweep; commandline sessions hold no mark and are
-*Lua-driven* — the line handlers push each prefix change in
-(=__update_query=) because every commandline keystroke already runs
-Lua, so there is no hot path for the engine sweep to protect. The
-sweep's commandline verdict is just "view alive, still in
-=command-line=" — submit, cancel, and every other exit kill the
-session through the CP-3 state-transition rule unchanged.
+*CS-4 (2026-08-25).* As designed; no wire change (the =EchoArea= arm was pinned in CS-1 for this; the corpus stays at 37). The engine session gained a =SessionSite= enum: buffer sessions keep the mark anchor and the sweep; commandline sessions hold no mark and are *Lua-driven*: the line handlers push each prefix change in (=__update_query=), because every commandline keystroke already runs Lua, so there is no hot path for the engine sweep to protect. For the command line, the sweep only checks "view alive, still in =command-line=". Submit, cancel, and every other exit end the session through the CP-3 state-transition rule unchanged.
 
-The =ctx= shape is now the CP-10 contract for real: =text= is the
-text before point (the caret's line for the buffer site, the whole
-line for the commandline), =prefix= the span being completed, and the
-commandline ctx carries =replace= — accept routes on the engine-
-reported site and hands the line surgery to it. The commandline
-prefix rule is "trailing run up to whitespace or =/=": command names
-keep their hyphens (=lsp-st= filters as one token), path completion
-filters on the basename, and typing a space or =/= empties the prefix
-and dismisses — re-triggering after a =/= lists the new directory,
-which with dir labels carrying a trailing =/= makes segment-by-
-segment descent one =Tab= per level.
+The =ctx= shape now meets the CP-10 contract: =text= is the text before point (the caret's line for the buffer site, the whole line for the commandline), =prefix= the span being completed, and the commandline ctx has =replace=. Accept routes on the engine-reported site and leaves the line edit to =replace=. The commandline prefix rule is "trailing run up to whitespace or =/=": command names keep their hyphens (=lsp-st= filters as one token), path completion filters on the basename, and typing a space or =/= empties the prefix and dismisses. Re-triggering after a =/= lists the new directory. Directory labels have a trailing =/=, so descending segment by segment takes one =Tab= per level.
 
 Deviations, discoveries, and named gaps:
-- *State maps shadow the completion layer, by design — and each
-  shadow re-makes the CP-6 conventions its own way.* The
-  =command-line= state's own =<cr>=/=<esc>=/=C-g= became completion-
-  aware (accept-if-selected else submit; dismiss-first else cancel).
-  The vim package's insert-state recording wrap of =<cr>= (a *state*
-  binding, above the completion layer) silently swallowed
-  accept — invisible in every CS-1 smoke because base's =<cr>= lives
-  in the bottom-ranked base map. Fixed with a declining =when= (the
-  walk's fallthrough mechanism doing exactly what it was built for).
-  Named parity gap: text inserted by completion-accept is not
-  recorded into an open vim =.=-repeat session (Phase 10). /Closed
-  2026-09-10 (KS-2): accept fires =completion-accepted= and vim's
-  recorder rewrites the session — =docs/keybinding_packages.org= K-6./
-- *The path source resolves like =:e=*: relative dirnames go to the
-  server's working directory (consistency over cleverness), =~/=
-  expands via =HOME=. It serves only path-shaped tokens (contains
-  =/=, or leads with =~=); hidden entries show when
-  =completion.path_hidden= is set *or the typed basename already
-  starts with a dot* — and a dot-leading basename rides the CS-3
-  =replace_before= machinery so accept replaces =.gi= with
-  =.gitignore= whole. Token recognition is a pragmatic ASCII charset
-  (=[%w._%-~/]=); quotes and exotic bytes end the token.
-- *=list_dir= is the io family's fourth arm* (=PendingList= →
-  =Listed=, the AL2-1 stage/park/stash shape verbatim): entries cross
-  once, sorted by name Rust-side; the C-g sweep drops pending
-  listings like pending reads, and a stash landing after the sweep is
-  discarded (AL2-7).
-- *The command source is eight lines* — the site-two proof came out
-  as cheap as CP-10 promised. First-token gating is "nothing but
-  whitespace before the prefix".
-- Public surface grew =iota.commandline.line(view)= (the in-progress
-  line) and =iota.commandline.complete(view)= — the latter also the
-  routing target =completion.trigger= takes in the =command-line=
-  state, so the =C-n= trigger-or-cycle works at both sites
-  (bound in the state itself, which is =exclusive=). The debug client gained =:tab=.
+- *State maps shadow the completion layer by design, and each such map has to implement the CP-6 conventions itself.* The =command-line= state's own =<cr>=/=<esc>=/=C-g= became completion-aware (accept-if-selected else submit; dismiss-first else cancel). The vim package's insert-state recording wrap of =<cr>= (a *state* binding, above the completion layer) silently consumed the accept. Every CS-1 smoke missed it because base's =<cr>= is in the bottom-ranked base map. Fixed with a declining =when=, which uses the walk's fallthrough mechanism. Named parity gap: text inserted by completion-accept is not recorded into an open vim =.=-repeat session (Phase 10). /Closed 2026-09-10 (KS-2): accept fires =completion-accepted= and vim's recorder rewrites the session — =docs/keybinding_packages.org= K-6./
+- *The path source resolves like =:e=*: relative dirnames go to the server's working directory (for consistency with =:e=), and =~/= expands via =HOME=. It serves only tokens that look like paths (containing =/=, or leading with =~=); hidden entries show when =completion.path_hidden= is set *or the typed basename already starts with a dot*. A dot-leading basename goes through the CS-3 =replace_before= machinery, so accept replaces =.gi= with =.gitignore= whole. Token recognition is a pragmatic ASCII charset (=[%w._%-~/]=); quotes and exotic bytes end the token.
+- *=list_dir= is the io family's fourth arm* (=PendingList= to =Listed=, following AL2-1's stage/park/stash sequence exactly): entries cross once, sorted by name Rust-side; the C-g sweep drops pending listings like pending reads, and a stash landing after the sweep is discarded (AL2-7).
+- *The command source is eight lines*: proving the second site cost as little as CP-10 predicted. First-token gating is "nothing but whitespace before the prefix".
+- The public surface gained =iota.commandline.line(view)= (the in-progress line) and =iota.commandline.complete(view)=. The latter is also where =completion.trigger= routes in the =command-line= state, so the =C-n= trigger-or-cycle works at both sites (it is bound in the state itself, which is =exclusive=). The debug client gained =:tab=.
 
-Verified: +2 io-staging tests (list round trip incl. sorted
-dir-flagged entries; the C-g sweep dropping a pending listing), +7
-engine tests (commandline open/refine/accept via the real state
-handlers, =<cr>= submit-vs-accept, =<esc>= dismiss-before-cancel,
-state-transition death, path listing + accept, dot-basename
-extension, C-g mid-=list_dir= park); =iota-lua= at 454 green,
-workspace green.
-Live smoke through the debug client under the vim package:
-=:comp= + =Tab= → the five =completion-*= commands in an echo-area
-panel, accept rewrites the line; =:e src/ma= + =Tab= + =<cr>= +
-=<cr>= opens =src/main.rs= end to end; insert-mode =src/ma= +
-=C-n= → =main.rs file= at the text anchor, accept completes the
-token in-buffer.
+Verified: +2 io-staging tests (list round trip incl. sorted dir-flagged entries; the C-g sweep dropping a pending listing), +7 engine tests (commandline open/refine/accept via the real state handlers, =<cr>= submit-vs-accept, =<esc>= dismiss-before-cancel, state-transition death, path listing + accept, dot-basename extension, C-g mid-=list_dir= park); =iota-lua= at 454 green, workspace green. Live smoke through the debug client under the vim package: =:comp= + =Tab= showed the five =completion-*= commands in an echo-area panel, and accept rewrote the line; =:e src/ma= + =Tab= + =<cr>= + =<cr>= opens =src/main.rs= end to end; insert-mode =src/ma= + =C-n= showed =main.rs file= at the text anchor, and accept completed the token in-buffer.
 
-*CS-5 (2026-08-25).* The phase gate and the churn tail; no wire
-change, corpus at 37 pins. Two halves: the permanent
-=measure_completion= harness (the =measure_lsp= lineage, beside it in
-=iota-lua/lsp.rs=; run with =cargo test -p iota-lua --release
-measure_completion -- --ignored --nocapture=), and the C-g sweep
-extended over sessions — =completion::clear= as =run_cancel_sweep='s
-last subsystem leg, closing every session wholesale (CG1-5's uniform
-rule). The leg exists because =cancel_all= kills parked gather
-trampolines and =clear_spawns= drops queued ones: a surviving session
-would wait forever for installs, and an =allow_empty= session waits
-/invisibly/ — only its last returning gather ever closes it, so
-without the leg it leaks its mark, keeps =completion_active= truthy
-(silently eating the next C-g at the keymap layer), and blocks the
-auto trigger, forever. The sweep runs before the segment's render, so
-the epoch bumps reach every client as =PanelClose= in the same tick;
-a batch racing past the sweep drops at the S-12 generation seam.
+*CS-5 (2026-08-25).* The phase gate and the remaining churn work; no wire change, corpus at 37 pins. Two parts: the permanent =measure_completion= harness (the =measure_lsp= lineage, beside it in =iota-lua/lsp.rs=; run with =cargo test -p iota-lua --release measure_completion -- --ignored --nocapture=), and the C-g sweep extended over sessions. =completion::clear= is =run_cancel_sweep='s last subsystem step and closes every session (CG1-5's uniform rule). The step exists because =cancel_all= kills parked gather trampolines and =clear_spawns= drops queued ones, so a surviving session would wait forever for installs. An =allow_empty= session waits /invisibly/, and only its last returning gather ever closes it, so without the step it would leak its mark, keep =completion_active= truthy (silently consuming the next C-g at the keymap layer), and block the auto trigger for good. The sweep runs before the segment's render, so the epoch bumps reach every client as =PanelClose= in the same tick; a batch racing past the sweep drops at the S-12 generation seam.
 
-*The gate (CP-11): PASSED.* Release build, scripted peer (no server
-think time hides in the numbers); the composed form is the live
-dogfood below.
+*The gate (CP-11): PASSED.* Release build, scripted peer (so no server think time is in the numbers); the composed form is the live dogfood below.
 
-- *Gate (a) — popup-open keystroke: PASS.* The engine sweep
-  (prefix re-read through the mark, =set_query=, full re-rank) is
-  linear at *~81 ns/candidate* in the all-match worst case (41 µs at
-  500 → 324 µs at 4 000); the panel repaint is flat at *4 µs*
-  regardless of population — the CP-4 score-per-keystroke /
-  indices-per-repaint split doing exactly what it promised. The
-  no-session sweep is 0 µs (the §11 regression control). Composed
-  against the live baseline below: ~0.70 ms worst-case at cap, ~30%
-  headroom inside the ≤1 ms class.
-- *Gate (b) — trigger→panel ≤ one frame: PASS, and it derives the
-  cap.* Sync trigger at cap (Lua consult + the one-time boundary
-  crossing + rank + first paint): 6.9 ms. An LSP batch install at cap
-  (drain 3 µs; resume — item normalization, stash, =__install=
-  crossing, re-rank — 13.3 ms). Install is linear at *~3.6 µs/item*
-  of JSON → Lua → Rust boundary crossing, so 4 000 fits the 16.7 ms
-  frame with ~20% headroom and 5 000 would not.
-- *Gate (c) — accept µs-class: PASS.* Plain accept 17 µs
-  main-thread. Resolve tail halves: send (accept segment incl. main
-  edit + park) 55 µs, stage 1 µs, resume (extras through the L-9
-  guard) 25 µs — every remaining millisecond of an auto-import
-  belongs to the server.
+- *Gate (a) — popup-open keystroke: PASS.* The engine sweep (prefix re-read through the mark, =set_query=, full re-rank) is linear at *~81 ns/candidate* in the all-match worst case (41 µs at 500, 324 µs at 4 000); the panel repaint is flat at *4 µs* regardless of population, which is what the CP-4 score-per-keystroke / indices-per-repaint split was meant to achieve. The no-session sweep is 0 µs (the §11 regression control). Composed against the live baseline below: ~0.70 ms worst-case at cap, ~30% headroom inside the ≤1 ms class.
+- *Gate (b) — trigger→panel ≤ one frame: PASS, and it derives the cap.* Sync trigger at cap (Lua consult + the one-time boundary crossing + rank + first paint): 6.9 ms. An LSP batch install at cap (drain 3 µs; resume 13.3 ms, covering item normalization, stash, the =__install= crossing and re-rank). Install is linear at *~3.6 µs/item* of boundary crossing from JSON through Lua to Rust, so 4 000 fits the 16.7 ms frame with ~20% headroom and 5 000 would not.
+- *Gate (c) — accept µs-class: PASS.* Plain accept 17 µs main-thread. Resolve tail parts: send (accept segment incl. main edit + park) 55 µs, stage 1 µs, resume (extras through the L-9 guard) 25 µs. All the remaining time of an auto-import is spent in the server.
 
-*=CANDIDATE_CAP= 10 000 → 4 000*, and the derivation surprised in an
-instructive way: CP-11 predicted gate (a) would size the cap, but at
-81 ns/candidate the keystroke budget would have allowed nearly 8 000 —
-it is gate (b)'s /install/ that binds, the =DIAGNOSTIC_CAP= story
-repeating (the linear one-shot cost sets the constant, not
-steady-state use). The derivation lives as a comment on the constant.
+*=CANDIDATE_CAP= 10 000 → 4 000*. CP-11 predicted that gate (a) would size the cap, but at 81 ns/candidate the keystroke budget would have allowed nearly 8 000. The binding constraint is gate (b)'s /install/, as it was for =DIAGNOSTIC_CAP=: the linear one-shot cost sets the constant, not steady-state use. The derivation is in a comment on the constant.
 
-*Composed live dogfood* (=:bench 200 x=, 237 KB
-=crates/iota-server/lib.rs=, tree-sitter + real rust-analyzer):
-no-session baseline p50 *365–378 µs* across three runs (and 368 µs
-re-measured after full indexing — r-a on other cores does not move
-the keystroke p50). With a live session — panel open on =se=, and in
-the steady-state run r-a's flyimport batch installed under it
-(=serde_json::=, =select!(use …)= rows with kind columns) — p50
-*402–476 µs*, p90 646 µs, p99 845 µs: the session costs ~+35–100 µs
-at the ~2–4 k live population, well under the harness's all-match
-worst case because a non-matching prefix scores cheaply. Bench
-footnote: =min=2 µs= ticks appear with a panel open — the lockstep
-debug client's AL-1 one-behind artifact (unsolicited panel pushes
-desync a tick), not a real round trip.
+*Composed live dogfood* (=:bench 200 x=, 237 KB =crates/iota-server/lib.rs=, tree-sitter + real rust-analyzer): no-session baseline p50 *365–378 µs* across three runs (and 368 µs re-measured after full indexing; r-a on other cores does not move the keystroke p50). With a live session (panel open on =se=, and in the steady-state run r-a's flyimport batch installed under it, showing =serde_json::= and =select!(use …)= rows with kind columns), p50 was *402–476 µs*, p90 646 µs, p99 845 µs: the session costs ~+35–100 µs at the ~2–4 k live population, well under the harness's all-match worst case because a non-matching prefix scores cheaply. Bench footnote: =min=2 µs= ticks appear with a panel open. They are the lockstep debug client's AL-1 one-behind artifact (unsolicited panel pushes desync a tick) and not a real round trip.
 
-Tests: +2 engine (=clear= over buffer + commandline sessions with
-epoch/mark assertions; the §11 session/edit property as a
-seeded-xorshift interleaving fuzz — 3 seeds × 250 ops of keystrokes,
-motions, triggers, dismissals, accepts, stale installs, and mid-run
-=clear=s, with the mark/panel invariant checked after every sweep),
-+1 composed churn test in the lsp layer (the LS-6 form, six rounds
-over three shapes: a parked trampoline swept mid-park with
-=$/cancelRequest= verified and the response racing in late; a
-spawn-queue gather under an invisible =allow_empty= session swept
-before it ever parks; a dead session's late batch presenting its
-generation — each round asserting no sessions, no marks, no panel,
-no pending, no stashes), +1 =#[ignore]='d harness. Workspace green,
-clippy clean.
+Tests: +2 engine (=clear= over buffer + commandline sessions with epoch/mark assertions; the §11 session/edit property as a seeded-xorshift interleaving fuzz: 3 seeds × 250 ops of keystrokes, motions, triggers, dismissals, accepts, stale installs, and mid-run =clear=s, with the mark/panel invariant checked after every sweep), +1 composed churn test in the lsp layer (the LS-6 form, six rounds over three shapes: a parked trampoline swept mid-park with =$/cancelRequest= verified and the response racing in late; a spawn-queue gather under an invisible =allow_empty= session swept before it ever parks; a dead session's late batch presenting its generation; every round asserts no sessions, no marks, no panel, no pending, no stashes), +1 =#[ignore]='d harness. Workspace green, clippy clean.
 
-*Phase verdict:* CP-11 holds with headroom everywhere it was
-promised; the framework's keystroke story — engine-side sweep, one
-bulk crossing per policy moment, panel as paint — survives contact
-with a real server at real populations. Phase 8 complete; the CP-12
-"out" list (docs-on-selection, ghost text, the snippet engine, the
-semantic menu message, signature-help panels, frecency, the word
-index) stands untouched with its named triggers.
+*Phase result:* CP-11 holds, with headroom on every budget it set. The keystroke design (engine-side sweep, one bulk crossing per policy call, panel as paint) holds up against a real server at real populations. Phase 8 is complete, and the CP-12 "out" list (docs-on-selection, ghost text, the snippet engine, the semantic menu message, signature-help panels, frecency, the word index) is unchanged, with its named triggers.
 
-*CS-6 (2026-09-08).* The accept path's coordinates, from the
-2026-09-08 review; no wire change, corpus at 37 pins, no Lua-surface
-break (=replace_after= is additive beside =replace_before=). Three
-defects with one root: the accept and the response handler each read
-positions in a space they did not name.
+*CS-6 (2026-09-08).* The accept path's coordinates, from the 2026-09-08 review; no wire change, corpus at 37 pins, no Lua-surface break (=replace_after= is additive beside =replace_before=). Three defects with one root: the accept and the response handler each read positions in a coordinate space they did not name.
 
-- *A =textEdit= was read start-only.* The range /end/ was discarded,
-  so a replace-mode item on =foobar= with the caret after =fo=
-  inserted =format= and left =obar= stranded. =Candidate= gained
-  =extend_right= beside =extend_left= — a byte count each side of the
-  session's span, both re-derived at accept from live positions
-  (anchor mark, primary head), because typing between request and
-  accept is an insertion at the caret and moves neither end's
-  meaning.
-- *Response positions were converted against the live buffer.* A
-  =PendingLspRequest= for a completion now retains a
-  =CompletionSnapshot= — the flushed text (an O(1) =snapshot_store=
-  rope clone), the request head, the anchor — and every position in
-  the response resolves in it. This is what makes the rejection rule
-  possible at all: =position_to_offset= clamps, so a range naming a
-  line that no longer exists silently became a huge left extension.
-  Ranges off the head's line, starting after the anchor, ending
-  before the head, or inverted now drop their candidate with one
-  =log::warn!= per batch.
-- *Eager =additionalTextEdits= were converted against post-insert
-  text.* They were staged after the main edit and applied through
-  =apply_edit=, so a =(0,3)..(0,5)= auto-import edit on =fo xx=
-  landed inside the freshly inserted =format= — =foryyt xx=. They are
-  now resolved into request coordinates at response time (rejecting
-  the set whole if any edit is unreadable, off the document,
-  inverted, overlapping another, or overlapping the candidate's own
-  replaced span), and applied at accept before the main edit under
-  the S→A guard, inside the accept's undo hold — so the auto-import
-  and the completion are one undo node.
+- *A =textEdit= was read start-only.* The range /end/ was discarded, so a replace-mode item on =foobar= with the caret after =fo= inserted =format= and left =obar= stranded. =Candidate= gained =extend_right= beside =extend_left=, so there is a byte count for each side of the session's span. Both are re-derived at accept from live positions (anchor mark, primary head), because typing between request and accept is an insertion at the caret and changes the meaning of neither end.
+- *Response positions were converted against the live buffer.* A =PendingLspRequest= for a completion now retains a =CompletionSnapshot= — the flushed text (an O(1) =snapshot_store= rope clone), the request head, the anchor — and every position in the response resolves in it. The rejection rule depends on this: =position_to_offset= clamps, so a range naming a line that no longer exists silently became a huge left extension. Ranges off the head's line, starting after the anchor, ending before the head, or inverted now drop their candidate with one =log::warn!= per batch.
+- *Eager =additionalTextEdits= were converted against post-insert text.* They were staged after the main edit and applied through =apply_edit=, so a =(0,3)..(0,5)= auto-import edit on =fo xx= landed inside the freshly inserted =format=, giving =foryyt xx=. They are now resolved into request coordinates at response time (rejecting the set whole if any edit is unreadable, off the document, inverted, overlapping another, or overlapping the candidate's own replaced span), and applied at accept before the main edit under the S→A guard, inside the accept's undo hold. The auto-import and the completion are therefore one undo node.
 
 Deviations, discoveries, and named gaps:
-- *The eager apply goes through =Editor::transact=, not
-  =transact_buffer=.* A held undo group coalesces a transaction only
-  while the pending group is attributed to the holding view;
-  =transact_buffer= is view-less, so its edits left the group
-  unattributed and the next transaction broke a fresh node — the
-  accept undid in two steps. Passing the acting view is the fix, and
-  the reason the eager leg takes a view handle rather than a buffer
-  one.
-- *An offset exactly at the request head does not shift* in the
-  typed-ahead remap (=<=, not =<=). The alternative loses: an extra
-  whose /end/ sits at the head — a replacement of the text just
-  before the caret — would otherwise grow over the typed-ahead text
-  and delete it.
-- *An item whose eager set is refused does not fall through to a
-  resolve round trip.* The server already said what it wanted
-  applied; asking again for edits already known bad buys a request
-  and no information.
-- *Version equality is a shortcut past the remap, not past the
-  overlap check.* An unchanged buffer version means nothing was typed
-  and the eager offsets still name the text they were resolved
-  against, so the S→A delta is 0 and the three-part guard has nothing
-  to prove. The caret is the part that can still have moved — a
-  refilter walks it without touching the text — and the span the
-  accept replaces travels with it, so the response-time overlap check
-  is redone against the /live/ =[anchor − extend_left, head +
-  extend_right)= before the set is trusted. The re-check runs on the
-  /remapped/ offsets and in both branches, because typed-ahead grows
-  the live span right past an extra that begins at the request head —
-  the one offset the shift deliberately leaves where it is. An extra
-  the request-time span cleared can sit inside the live one: caret
-  after =fo= in =foxx yy= with an extra over =xx=, then two rights,
-  and both edits want the same bytes. It refuses with the same stale
-  message and the accept lands. This is why =EagerExtras::Ready=
-  keeps the two extents beside the edits rather than the span it
-  checked them against.
-- *A refused set is reported twice, and an unreadable entry refuses
-  the set.* =normalize_text_edits= skips entries missing a range end
-  or a string =newText=, so a =[good, malformed]= set used to apply
-  =good= alone — half an auto-import, which is worse than none;
-  comparing the normalized count against the raw array refuses the
-  whole set on the same rule as an overlap. Every refusal now says
-  so: one =log::warn!= naming the item and the reason where it
-  happens (response time), and one =iota.message= at accept — "only
-  the completion was inserted" — carried by a =rejected= failure code
-  the policy layer reports under its own name rather than as an LSP
-  transport error. A set that silently disappears leaves a completion
-  that does not compile and no account of why.
-- *The per-cursor probes are predicates now, not slices.*
-  =Buffer::matches_before= / =matches_after= (plus =is_char_boundary=
-  on the Lua handle) answer =false= for an out-of-bounds,
-  underflowing, or off-boundary span. The old =buffer:slice(head −
-  rlen, head)= raised =NotCharBoundary= whenever a secondary cursor
-  sat a byte past a wider scalar, which abandoned the whole accept —
-  primary included. These three are the only raw-offset /predicates/
-  on the Lua buffer handle that skip the staleness guard — a
-  predicate that raises is precisely what was removed;
-  =buffer:diagnostics({ from, to })= is the pre-existing exception
-  among positional methods, and skips it for the opposite reason
-  (mark-backed offsets are current by construction, L-6).
+- *The eager apply goes through =Editor::transact=, not =transact_buffer=.* A held undo group coalesces a transaction only while the pending group is attributed to the holding view; =transact_buffer= is view-less, so its edits left the group unattributed and the next transaction broke a fresh node, so the accept undid in two steps. Passing the acting view is the fix, and it is why the eager path takes a view handle and not a buffer one.
+- *An offset exactly at the request head does not shift* in the typed-ahead remap (=<=, not =<=). With the alternative, an extra whose /end/ is at the head (a replacement of the text just before the caret) would grow over the typed-ahead text and delete it.
+- *An item whose eager set is refused does not fall through to a resolve round trip.* The server already said what it wanted applied; asking again for edits already known to be bad would cost a request and yield no information.
+- *Version equality is a shortcut past the remap, not past the overlap check.* An unchanged buffer version means nothing was typed and the eager offsets still name the text they were resolved against, so the S→A delta is 0 and the three-part guard has nothing to check. The caret can still have moved (a refilter walks it without touching the text), and the span the accept replaces moves with it, so the response-time overlap check is redone against the /live/ =[anchor − extend_left, head + extend_right)= before the set is trusted. The re-check runs on the /remapped/ offsets and in both branches, because typed-ahead grows the live span to the right, past an extra that begins at the request head, which is the one offset the shift deliberately leaves where it is. An extra that the request-time span cleared can be inside the live one: with the caret after =fo= in =foxx yy= and an extra over =xx=, two presses of right put both edits on the same bytes. The set is then refused with the same stale message, and the accept is still applied. This is why =EagerExtras::Ready= keeps the two extents beside the edits and not the span it checked them against.
+- *A refused set is reported twice, and an unreadable entry refuses the set.* =normalize_text_edits= skips entries missing a range end or a string =newText=, so a =[good, malformed]= set used to apply =good= alone. Half an auto-import is worse than none, so comparing the normalized count against the raw array refuses the whole set, on the same rule as an overlap. Every refusal is reported: one =log::warn!= naming the item and the reason where it happens (response time), and one =iota.message= at accept ("only the completion was inserted"). The message is carried by a =rejected= failure code that the policy layer reports under its own name and not as an LSP transport error. A set that silently disappeared would leave a completion that does not compile and no explanation of why.
+- *The per-cursor probes are predicates now, not slices.* =Buffer::matches_before= / =matches_after= (plus =is_char_boundary= on the Lua handle) answer =false= for an out-of-bounds, underflowing, or off-boundary span. The old =buffer:slice(head − rlen, head)= raised =NotCharBoundary= whenever a secondary cursor sat a byte past a wider scalar, which abandoned the whole accept, including the primary cursor. These three are the only raw-offset /predicates/ on the Lua buffer handle that skip the staleness guard, because a predicate that raises is what was removed. =buffer:diagnostics({ from, to })= is the pre-existing exception among positional methods, and it skips the guard for the opposite reason: its mark-backed offsets are always current (L-6).
 
 Verified: +2 core primitives, +1 Lua-visible surface test, +3 engine
 (the multibyte secondary, one cursor per probe-failure class, the
@@ -1122,89 +384,20 @@ the walked caret, =fo!rformat xx= for the extra at the head, and
 =format yy= for the half-applied set. Workspace green, clippy clean,
 gates re-run (=measure_completion= and the churn test).
 
-*CS-7 (2026-09-08), part one.* Session ownership, store admission, and
-the LSP conversion cap, from the 2026-09-08 review; no wire change,
-corpus untouched, the panel footer still the single =(clipped)= row.
-The Lua surface gains only additions: a =view-closed= hook
-(docs/hooks-modes-settings.org), =iota.completion.__session_ended=, an
-=opts.clipped= flag on =__install=, and =ctx.alive()= on the source
-veneer. Three defects, two of them the same mistake in different
-places — state whose lifetime nobody owned.
+*CS-7 (2026-09-08), part one.* Session ownership, store admission, and the LSP conversion cap, from the 2026-09-08 review; no wire change, corpus untouched, the panel footer still the single =(clipped)= row. The Lua surface gains only additions: a =view-closed= hook (docs/hooks-modes-settings.org), =iota.completion.__session_ended=, an =opts.clipped= flag on =__install=, and =ctx.alive()= on the source veneer. Three defects, two of them the same mistake in different places: state that nothing was responsible for releasing.
 
-- *A session's Lua state had no owner.* =metas[view:id()]= was written
-  at =start_session= and removed nowhere, because the engine owns a
-  session's lifetime and most deaths never reach Lua: the sweep's CP-3
-  verdict, the supersession inside =__open=, the C-g clear. Each left a
-  ctx, a commandline =replace= closure and a stash table on a view id
-  that is never reused. The engine now calls
-  =iota.completion.__session_ended= from every one of those seams,
-  error-isolated and outside every =app_data= borrow. The supersession
-  notification fires /inside/ =__open=, which is what keeps the
-  ordering honest — the successor's meta is written when =__open=
-  returns, so the notification can only clear the predecessor's.
-- *Views were destroyed with no notification to any layer.*
-  =completion::forget_view= drops the session (through =close=, so the
-  policy layer hears it), the panel epoch and the auto-trigger rows,
-  and fires =view-closed= for everyone else; the server calls it from
-  both =Editor::close_view= sites once the editor borrow has dropped.
-  =runtime/core/commandline.lua= is the first subscriber. A destroyed
-  view with an open session was also leaking its anchor mark, which
-  =close_view= knows nothing about.
-- *Store admission ignored source priority.* =push_batch= admitted in
-  arrival order and clipped at =CANDIDATE_CAP=, so the buffer-word
-  source could fill the store synchronously and the parked LSP batch —
-  the one the user was waiting for — was refused entirely, its
-  =replace_batch= finding nothing of its own to retract. Admission now
-  follows priority (§9's rewritten cap-overflow bullet is the rule).
-  §9 had promised "highest-rank-first within =CANDIDATE_CAP=", which
-  was never built and is not buildable at that seam: candidates are not
-  scored until the prefix they will be filtered against is known, and a
-  batch arrives before its successors do. Priority is the only ordering
-  available at admission time, and it is the one that matters.
-- *An unbounded completion response was converted whole.* A server may
-  answer with any number of items; =completion_rows= built a Lua table,
-  validated a =textEdit= range and converted eager extras for every one
-  of them before the store clipped, on the interactive thread.
-  =take_response= truncates to =CANDIDATE_CAP= first — a suffix cut,
-  with the stash holding the truncated vector because =data_item= is a
-  position in it — and passes the loss through the batch table so the
-  footer stays honest.
-- *A dead session's response was converted anyway.* The park is where a
-  session most often dies, and the conversion ran before anything asked
-  whether it had. The source veneer grew =ctx.alive()=; =lsp_complete=
-  asks right after its yield and, when the answer is no, drops the
-  pending entry (=$/cancelRequest= if the answer has not landed,
-  discard if it has) and returns =cancelled= without calling =__take=.
+- *Nothing released a session's Lua state.* =metas[view:id()]= was written at =start_session= and removed nowhere, because the engine owns a session's lifetime and most session ends never reach Lua: the sweep's CP-3 check, the supersession inside =__open=, the C-g clear. Each left a ctx, a commandline =replace= closure and a stash table on a view id that is never reused. The engine now calls =iota.completion.__session_ended= from every one of those places, error-isolated and outside every =app_data= borrow. The supersession notification fires /inside/ =__open=, which keeps the ordering correct: the successor's meta is written when =__open= returns, so the notification can only clear the predecessor's.
+- *Views were destroyed with no notification to any layer.* =completion::forget_view= drops the session (through =close=, so the policy layer is notified), the panel epoch and the auto-trigger rows, and fires =view-closed= for the other subscribers; the server calls it from both =Editor::close_view= sites once the editor borrow has dropped. =runtime/core/commandline.lua= is the first subscriber. A destroyed view with an open session was also leaking its anchor mark, which =close_view= does not handle.
+- *Store admission ignored source priority.* =push_batch= admitted in arrival order and clipped at =CANDIDATE_CAP=, so the buffer-word source could fill the store synchronously and the parked LSP batch (the one the user was waiting for) was refused entirely, its =replace_batch= finding nothing of its own to retract. Admission now follows priority (§9's rewritten cap-overflow bullet is the rule). §9 had specified "highest-rank-first within =CANDIDATE_CAP=", which was never built and cannot be built at that point: candidates are not scored until the prefix they will be filtered against is known, and a batch arrives before its successors do. Priority is the only ordering available at admission time.
+- *An unbounded completion response was converted whole.* A server may answer with any number of items; =completion_rows= built a Lua table, validated a =textEdit= range and converted eager extras for every one of them before the store clipped, on the interactive thread. =take_response= truncates to =CANDIDATE_CAP= first. It cuts the suffix, and the stash holds the truncated vector because =data_item= is a position in it. The loss is passed through the batch table so the footer stays accurate.
+- *A dead session's response was converted anyway.* A session most often dies while its source is parked, and the conversion ran before anything checked whether it had. The source veneer gained =ctx.alive()=; =lsp_complete= calls it right after its yield and, when it returns false, drops the pending entry (=$/cancelRequest= if the answer has not landed, discard if it has) and returns =cancelled= without calling =__take=.
 
 Deviations, discoveries, and named gaps:
-- *=clipped= had to become per-source to stay true.* A single bool was
-  set on the first refusal and never reset, so a menu that was whole
-  again still said it was partial — and with eviction in play the flag
-  had to name /whose/ candidates went, since =replace_batch= must
-  retract only its own source's claim. It is now a set of source names,
-  =clipped()= reads "is it non-empty", and =mark_clipped(source)= is the
-  seam for a loss the store cannot see (a truncated response, a source
-  that bounded its own scan).
-- *Equal priority is a stalemate the incumbent wins.* A later batch at
-  the same rank has no claim on slots already spent, and letting it
-  evict would make the store churn on ties between two sources
-  registered at the same priority.
-- *=start_session= had a latent leak at the same seam.* =consult=
-  stages a parked source's effect — an LSP request is on the wire —
-  before =__open= runs, so a failed open dropped half-run coroutines
-  whose tokens survived until a C-g sweep. The gathers are spawned
-  whether or not the open succeeded; a meta with no =gen= is detached,
-  and every install it reaches is refused at the liveness gate, which
-  discards the stash.
-- *=__session_ended= clears the meta entry and nothing else.* The
-  accept path reads =data_batch= out of =__accept_info= /before/
-  =__close= and consumes it in the resolve tail /after/, so discarding
-  stash tokens on session end would pull the stash out from under an
-  accept in flight. The engine's FIFO evictor bounds them already.
-- *Named follow-up, closed.* =search_jobs= kept a per-view table and
-  =project.lua='s results sessions a per-client one, both unpruned by
-  =view-closed=; RR-1 (2026-09-10) wired both into the hook, =search_jobs='s
-  leg running in Rust ahead of the completion one.
+- *=clipped= had to become per-source to stay accurate.* A single bool was set on the first refusal and never reset, so a menu that was whole again still said it was partial. With eviction, the flag also had to name /whose/ candidates were dropped, since =replace_batch= must retract only its own source's claim. It is now a set of source names, =clipped()= reads "is it non-empty", and =mark_clipped(source)= reports a loss the store cannot see (a truncated response, a source that bounded its own scan).
+- *At equal priority the incumbent keeps its slots.* A later batch of the same rank has no claim on slots already filled, and letting it evict would make the store churn on ties between two sources registered at the same priority.
+- *=start_session= had a latent leak at the same point.* =consult= stages a parked source's effect (an LSP request is on the wire) before =__open= runs, so a failed open dropped half-run coroutines whose tokens survived until a C-g sweep. The gathers are spawned whether or not the open succeeded; a meta with no =gen= is detached, and every install it reaches is refused at the liveness gate, which discards the stash.
+- *=__session_ended= clears the meta entry and nothing else.* The accept path reads =data_batch= out of =__accept_info= /before/ =__close= and consumes it in the resolve tail /after/, so discarding stash tokens on session end would remove the stash from under an accept in flight. The engine's FIFO evictor bounds them already.
+- *Named follow-up, closed.* =search_jobs= kept a per-view table and =project.lua='s results sessions a per-client one, both unpruned by =view-closed=; RR-1 (2026-09-10) wired both into the hook, with the =search_jobs= part running in Rust ahead of the completion one.
 
 *CS-7 (2026-09-08), part two.* The buffer-word source, from the same
 review: P1, unbounded synchronous work ahead of the cap. No wire
@@ -1214,34 +407,10 @@ the =__word_sync_max= threshold, all engine privates, plus an
 =opts.clipped_sources= list on =__open=; the =word_scan= effect joins
 the dispatcher's arms beside =replace_gather=.
 
-- *The scan was Lua's, and unbounded.* =ctx.buffer:text()= materialised
-  the whole rope into a Lua string, =gmatch= walked it with a =seen=
-  table, =stamped= copied the list, =consult= copied it into =merged=,
-  and =__open= converted every row before the store clipped: 315 ms on
-  a 966 KiB buffer, in one segment, which under =completion.auto= is an
-  insertion segment. =collect_words= now does the pass in Rust with the
-  dedup over borrowed slices, stopping at =WORD_CANDIDATE_LIMIT=.
-- *The limit is the source's, not the store's.* =WORD_CANDIDATE_LIMIT=
-  is named apart from =CANDIDATE_CAP= at the same value because it
-  answers a different question: the cap is the store's contention
-  policy, which priority admission settles, while the limit bounds one
-  source's scan and the crossing it pays for. Raising one does not
-  oblige the other.
-- *Nothing else may be unbounded either.* =__open= and =__install= stop
-  converting after =CANDIDATE_CAP= rows and mark the batch clipped, so
-  a third-party source cannot make the crossing scale with what it
-  chose to offer. At =__install= the loss is the named source's; at
-  =__open= it is unattributed and unretractable, which is the truth of
-  it — an opening batch is already merged across sources and nothing
-  re-serves it.
-- *The parked tier (S-2).* Over =COMPLETION_WORD_SYNC_MAX= the source
-  stages an O(1) store snapshot in =word_jobs= and yields a =word_scan=
-  effect; the job scans off-thread with periodic cancellation checks
-  and stashes the words back; the resumed segment takes them and
-  returns them as an ordinary parked batch, so =spawn_gather= and
-  =install_batch= needed no change at all. A cancelled scan drops its
-  entry and never resumes; =word_jobs::clear= joins the C-g sweep
-  beside =replace_jobs::clear=.
+- *The scan ran in Lua and was unbounded.* =ctx.buffer:text()= materialized the whole rope into a Lua string, =gmatch= walked it with a =seen= table, =stamped= copied the list, =consult= copied it into =merged=, and =__open= converted every row before the store clipped: 315 ms on a 966 KiB buffer, in one segment, which under =completion.auto= is an insertion segment. =collect_words= now does the pass in Rust with the dedup over borrowed slices, stopping at =WORD_CANDIDATE_LIMIT=.
+- *The limit is the source's, not the store's.* =WORD_CANDIDATE_LIMIT= is named apart from =CANDIDATE_CAP= at the same value because it answers a different question: the cap is the store's contention policy, which priority admission settles, while the limit bounds one source's scan and the crossing that scan causes. Raising one does not require raising the other.
+- *=__open= and =__install= are bounded too.* They stop converting after =CANDIDATE_CAP= rows and mark the batch clipped, so a third-party source cannot make the crossing scale with what it chose to offer. At =__install= the loss is attributed to the named source. At =__open= it is unattributed and cannot be retracted, which is accurate: an opening batch is already merged across sources and nothing serves it again.
+- *The parked tier (S-2).* Over =COMPLETION_WORD_SYNC_MAX= the source stages an O(1) store snapshot in =word_jobs= and yields a =word_scan= effect; the job scans off-thread with periodic cancellation checks and stashes the words back; the resumed segment takes them and returns them as an ordinary parked batch, so =spawn_gather= and =install_batch= needed no change. A canceled scan drops its entry and never resumes; =word_jobs::clear= joins the C-g sweep beside =replace_jobs::clear=.
 
 Measured (gate (d), =measure_completion=, release, p50, 2026-09-08):
 
@@ -1254,53 +423,13 @@ Measured (gate (d), =measure_completion=, release, p50, 2026-09-08):
 | 256 KiB repeated words          |      1.2 ms |
 | 1 MiB repeated words            |      4.7 ms |
 
-Parked tier over 1 MiB: trigger+stage 298 µs, resume+install 36 µs.
-Slope on the repetitive shape 4.5 µs/KiB, which is what sizes
-=COMPLETION_WORD_SYNC_MAX= at 64 KiB (≈ 0.35 ms of pass cost — small
-beside the per-candidate crossing that =WORD_CANDIDATE_LIMIT= bounds;
-a trigger's budget is the 16.7 ms frame, and 1 MiB scanned
-synchronously would spend ~5 ms of it). Gates (a), (b) and (c)
-re-run inside their CS-5 envelopes: re-rank slope 67.7 ns/candidate,
-sync trigger→panel at the cap 7.4 ms, LSP batch install 13.9 ms, plain
-accept 21 µs — all unchanged in kind, so neither the eviction pass nor
-the bounded scan moved the phase gate.
+Parked tier over 1 MiB: trigger+stage 298 µs, resume+install 36 µs. Slope on the repetitive shape 4.5 µs/KiB, which is what sizes =COMPLETION_WORD_SYNC_MAX= at 64 KiB (≈ 0.35 ms of pass cost, small beside the per-candidate crossing that =WORD_CANDIDATE_LIMIT= bounds; a trigger's budget is the 16.7 ms frame, and 1 MiB scanned synchronously would spend ~5 ms of it). Gates (a), (b) and (c), re-run, stay inside their CS-5 envelopes: re-rank slope 67.7 ns/candidate, sync trigger→panel at the cap 7.4 ms, LSP batch install 13.9 ms, plain accept 21 µs. All are unchanged in kind, so neither the eviction pass nor the bounded scan moved the phase gate.
 
 Deviations, discoveries, and named gaps:
-- *The distinct-word count, not the byte count, is what costs.* The two
-  buffer shapes in the table differ by 20× in bytes and 4× in time,
-  and the dense shapes are dominated not by the scan but by the
-  candidates crossing the boundary — ≈ 2 µs each, the same term gate
-  (b) measures. The threshold is a byte size because bytes are the only
-  thing testable before scanning, and it is sized against the
-  repetitive shape, where the limit never binds and the buffer is paid
-  for whole.
-- *Parking moves the crossing too, and that is half its value.* A
-  word-dense buffer's batch costs frame-class time crossing at the
-  limit whichever tier it takes; past the threshold that cost lands on
-  the gather's own background segment instead of on a keystroke.
-- *A small but word-dense buffer still pays on the keystroke.* 10 KiB
-  of distinct words is 2.1 ms of crossing inside the trigger — far
-  inside the review's 315 ms and bounded now, but outside the ~1 ms
-  class the automatic trigger rides. Lowering the threshold does not
-  help (the scan is not the cost); lowering =WORD_CANDIDATE_LIMIT= or
-  moving the crossing itself off the segment would. Named, not fixed.
-- *The scan's word class stayed ASCII.* The Lua pattern =[%w_]= was
-  ASCII-only under Lua's default locale, and =collect_words= keeps it
-  so, while =is_word_char= — the prefix anchor's predicate, moved into
-  core beside the scan — remains Unicode-aware. They therefore disagree
-  in one place: the anchor takes =naïve= whole, the scan sees =na= and
-  =ve=. Widening the scan is a change to which words every buffer
-  offers and belongs on its own evidence, so it is a named follow-up
-  rather than a side effect of moving the scan into Rust.
-- *A clip from a synchronous source needs a channel of its own.* One
-  merged batch, several sources: the flag cannot ride inside the list,
-  so it travels as =opts.clipped_sources= — the channel =incomplete=
-  already rides — and stays per-source and therefore retractable.
-- *=word_jobs= carries no version guard*, unlike =replace_jobs=. Words
-  are position-independent, so a buffer that moved during the scan
-  invalidates nothing; the session generation at =__install= is the
-  only staleness question and it was already asked there.
-- *Named follow-ups.* The Unicode word class above; an incrementally
-  maintained word index only if measurement demands it (CP-12 stands —
-  it does not yet); =search_jobs='s per-view table and =project.lua='s
-  per-client one were pruned by RR-1 (2026-09-10).
+- *Cost follows the distinct-word count, not the byte count.* The two buffer shapes in the table differ by 20× in bytes and 4× in time, and the dense shapes are dominated by the candidates crossing the boundary (≈ 2 µs each, the same term gate (b) measures) rather than by the scan. The threshold is a byte size because bytes are the only thing testable before scanning, and it is sized against the repetitive shape, where the limit never applies and the whole buffer is scanned.
+- *Parking also moves the crossing, and that is half its value.* A word-dense buffer's batch costs frame-class time crossing at the limit whichever tier it takes. Past the threshold that cost is paid in the gather's own background segment and not on a keystroke.
+- *A small but word-dense buffer still pays on the keystroke.* 10 KiB of distinct words is 2.1 ms of crossing inside the trigger. That is far below the review's 315 ms and is now bounded, but it is outside the ~1 ms class the automatic trigger has to meet. Lowering the threshold does not help (the scan is not the cost); lowering =WORD_CANDIDATE_LIMIT= or moving the crossing itself off the segment would. Named, not fixed.
+- *The scan's word class stayed ASCII.* The Lua pattern =[%w_]= was ASCII-only under Lua's default locale, and =collect_words= keeps it so, while =is_word_char= (the prefix anchor's predicate, moved into core beside the scan) remains Unicode-aware. They therefore disagree in one place: the anchor takes =naïve= whole, the scan sees =na= and =ve=. Widening the scan changes which words every buffer offers and should be justified by its own evidence, so it is a named follow-up and not a side effect of moving the scan into Rust.
+- *A clip from a synchronous source needs a channel of its own.* Several sources share one merged batch, so the flag cannot be carried inside the list. It is passed as =opts.clipped_sources=, the same way as =incomplete=, and stays per-source and therefore retractable.
+- *=word_jobs= has no version guard*, unlike =replace_jobs=. Words are position-independent, so a buffer that moved during the scan invalidates nothing; the only staleness check needed is the session generation, and =__install= already makes it.
+- *Named follow-ups.* The Unicode word class above; an incrementally maintained word index only if measurement demands it (CP-12 still applies, and measurement does not demand it yet); =search_jobs='s per-view table and =project.lua='s per-client one were pruned by RR-1 (2026-09-10).

@@ -11,10 +11,7 @@ line with the design, (b) decisions to amend the design, or (c) open items.
 When an item is resolved in both code and design, delete it from this file.
 #+end_quote
 
-This file exists because a 2026-06-28 audit found that the built code (the
-=iota-core= data layer + an =iota-lua= binding) is high quality but diverges
-from the canonical design in several structural ways, and the divergences are
-cheapest to resolve now, before more code stacks on top.
+This file exists because a 2026-06-28 audit found that the built code (the =iota-core= data layer + an =iota-lua= binding) is high quality but diverges from the canonical design in several structural ways, and the divergences are cheapest to resolve now, before more code is built on top.
 
 * Snapshot of what exists (2026-06-28)
 - =iota-core=: =buffer=, =cursor=, =region=, =undo= (tree), =encoding=, =io=
@@ -31,26 +28,13 @@ cheapest to resolve now, before more code stacks on top.
 snapshot above describes the 2026-06-28 audit state and is kept for context.
 #+end_quote
 
-The Phase 1 *walking skeleton* (protocol → debug client → dispatch loop →
-view) did *not* exist at audit time. It does now: =iota-protocol= carries the
-message catalog + =ViewDelta= + an in-process transport; =iota-client= is a
-=Client= with a per-view state cache; =iota-server= runs a synchronous
-=serve(editor, transport)= loop translating wire ids ↔ core ids and applying
-input through =Editor::edit= (D6); =iota-debug-client= is a crude line REPL; and
-the root =iota= binary wires both ends in-process. =cargo run= lets you type
-into a buffer, watch it render through the protocol, move the caret, and save —
-decision #17's milestone. Input interpretation is a hardcoded Rust placeholder
-for the Lua dispatcher (D7).
+The Phase 1 *walking skeleton* (protocol → debug client → dispatch loop → view) did *not* exist at audit time. It does now: =iota-protocol= carries the message catalog + =ViewDelta= + an in-process transport; =iota-client= is a =Client= with a per-view state cache; =iota-server= runs a synchronous =serve(editor, transport)= loop translating wire ids ↔ core ids and applying input through =Editor::edit= (D6); =iota-debug-client= is a crude line REPL; and the root =iota= binary wires both ends in-process. =cargo run= lets you type into a buffer, watch it render through the protocol, move the caret, and save. That is decision #17's milestone. Input interpretation is a hardcoded Rust placeholder for the Lua dispatcher (D7).
 
 * Decisions [5/8]
 ** TODO D1 — Internal offsets: *byte offsets* [/]
 /Status: largely resolved 2026-06-28; property tests pending./
 
-=DESIGN.org= §2.2: "Positions are byte offsets internally." The code formerly
-used *char offsets* throughout. Refactored to byte offsets (commit landing
-D1–D3 together). Byte offsets are the universal currency later subsystems
-assume (tree-sitter spans, LSP after one UTF-16 conversion confined to
-=iota-lsp=, the protocol =ViewDelta= column model).
+=DESIGN.org= §2.2: "Positions are byte offsets internally." The code formerly used *char offsets* throughout. Refactored to byte offsets (commit landing D1–D3 together). All the later subsystems assume byte offsets (tree-sitter spans, LSP after one UTF-16 conversion confined to =iota-lsp=, the protocol =ViewDelta= column model).
 
 - [X] =Buffer=: byte-offset public API; =ropey= char conversion confined to
   =RopeyStore=. Off-boundary offsets raise =Error::NotCharBoundary=.
@@ -73,10 +57,7 @@ so a CRDT backend can replace =ropey= without touching the Lua API.
   the only impl; =Buffer= holds =Box<dyn TextStore>=. Normalization,
   versioning, and overlap resolution live in =Buffer=, not the store, so
   they are written once rather than per backend.
-- [X] The trait grew its first snapshot primitive 2026-07-10 (Slice AL-1,
-  =docs/async-loop.org= AL1-6): =clone_box= — a cheap structural clone
-  backing background parsing (=Buffer::snapshot_store=). A future CRDT
-  store must satisfy it cheaply too; the contract is on the trait doc.
+- [X] The trait grew its first snapshot primitive 2026-07-10 (Slice AL-1, =docs/async-loop.org= AL1-6): =clone_box=, a cheap structural clone backing background parsing (=Buffer::snapshot_store=). A future CRDT store must satisfy it cheaply too; the contract is on the trait doc.
 
 ** DONE D3 — Batch apply, =AppliedEdits=, version counter
 CLOSED: [2026-06-28 Sun]
@@ -90,8 +71,7 @@ later feed marks + undo + tree-sitter + protocol.
   validation, reverse-positional normalization, and overlap-drop (§3.4).
 - [X] =AppliedEdits { version, changes, dropped }=; =insert=/=delete= are thin
   wrappers over =apply=.
-- [X] Not yet wired to undo recording or mark remapping — that is D4/D6, which
-  consume =AppliedEdits=. /(Landed via D4/D6 — see those boxes.)/
+- [X] Not yet wired to undo recording or mark remapping; that is D4/D6, which consume =AppliedEdits=. /(Landed via D4/D6 — see those boxes.)/
 
 ** TODO D4 — Marks [/]
 /Status: largely resolved 2026-06-28; cursor rebuild moved to D5./
@@ -123,31 +103,13 @@ and a =buffer_views= reverse index. *Cursors live in views* (decision #4).
 - [X] =View= (=crates/iota-core/view.rs=): viewport into one =BufferId= + an
   ordered cursor set with a primary + a scroll position. Cursor add/remove/
   collapse/normalize manage the backing marks; =release= frees them.
-- [X] =Cursor= rebuilt on marks (=crates/iota-core/cursor.rs=): =(anchor: Mark, head: Mark, kind)= resolving against the buffer. Cursors remap for free
-  across edits from any view — covered by =edit_remaps_cursors_in_all_views=.
-- [X] =Workspace= (=crates/iota-core/workspace.rs=): root + buffer membership;
-  plural API with one implicit default. The =#[ignore]=d two-workspace test
-  was un-ignored unchanged by Phase 11 (PS-2, 2026-09-28) — it passed against
-  the API it was written for; membership became exclusive with a reverse
-  index (=docs/workspaces_sessions.org= WS-1).
+- [X] =Cursor= rebuilt on marks (=crates/iota-core/cursor.rs=): =(anchor: Mark, head: Mark, kind)= resolving against the buffer. Cursors remap across edits from any view with no extra code (covered by =edit_remaps_cursors_in_all_views=).
+- [X] =Workspace= (=crates/iota-core/workspace.rs=): root + buffer membership; plural API with one implicit default. The =#[ignore]=d two-workspace test was un-ignored unchanged by Phase 11 (PS-2, 2026-09-28). It passed against the API it was written for; membership became exclusive with a reverse index (=docs/workspaces_sessions.org= WS-1).
 - [X] =EditorState= → =Editor= (=crates/iota-core/editor.rs=): owns buffers,
   views, workspaces, and the =buffer_views= reverse index; created buffers
   join the default workspace; =iota-lua= updated to the new name.
-- [ ] =view-local highlights= / soft-wrap state on =View= — deferred to their
-  feature phases (search highlights Phase 7, soft-wrap with the TUI).
-  /Overlays landed with Phase 7 (=View::overlays=). Soft wrap: Phase 12
-  ruled it post-1.0 and recorded the fork — server-side row layout
-  cannot live on a =View= shared by mirrors of different widths, so the
-  recommended shape is client-side wrap with a client-reported row
-  budget (=docs/documentation_and_polish.org= DP-17); this box waits
-  for that phase./
-- [X] Shared-view attachment (mirroring, §3.2) and view GC after a grace period
-  with cursor snapshotting (§3.2 / Phase 11). /Closed 2026-10-12 (PS-7) as
-  superseded: the grace period is retired — a snapshot taken before the
-  close and a per-path position store give a returning client its cursors
-  back without a live view (=docs/workspaces_sessions.org= WS-11, landed
-  PS-3), and =DESIGN.org= §3.2 now reads that way. Mirroring itself shipped
-  as F-3 (=docs/protocol.org=)./
+- [ ] =view-local highlights= / soft-wrap state on =View= — deferred to their feature phases (search highlights Phase 7, soft-wrap with the TUI). /Overlays landed with Phase 7 (=View::overlays=). Soft wrap: Phase 12 decided it is post-1.0 and recorded the design choice. Server-side row layout cannot be stored on a =View= shared by mirrors of different widths, so the recommended shape is client-side wrap with a client-reported row budget (=docs/documentation_and_polish.org= DP-17); this box waits for that phase./
+- [X] Shared-view attachment (mirroring, §3.2) and view GC after a grace period with cursor snapshotting (§3.2 / Phase 11). /Closed 2026-10-12 (PS-7) as superseded: the grace period is retired. A snapshot taken before the close and a per-path position store give a returning client its cursors back without a live view (=docs/workspaces_sessions.org= WS-11, landed PS-3), and =DESIGN.org= §3.2 now reads that way. Mirroring itself shipped as F-3 (=docs/protocol.org=)./
 - [ ] =ClientConn= / =clients= — deferred to Phase 4, when the protocol exists
   and there is something concrete for a client to be.
 - [ ] Scroll anchor is a plain byte offset; revisit as a mark-backed anchor
@@ -181,26 +143,7 @@ split landed 2026-07-03 (see the last checkbox).
   including caret jumps marks can't reconstruct (invariant #4,
   =editor::tests::undo_restores_text_and_acting_cursors=); plus redo
   restores post-edit cursors and the acting-view-vs-invoking-view case.
-- [X] Default boundary policy (per-command + self-insert coalescing + 2s
-  idle), landed 2026-07-03 (keymap Slice D-2). *Deviation from the
-  speculative =undo.boundary()= shape, now reconciled in =DESIGN.org=
-  §7:* the mechanism is Rust, the policy Lua. =Editor::transact= gained
-  a pending-group model — =transact= (boundary; commits before and
-  after), =transact_coalescing(idle)= (joins the group; breaks lazily on
-  idle or a foreign acting view), and per-buffer holds
-  (=begin_undo_group=/=end_undo_group=) that meld any transactions into
-  one node. The pending group carries merged cursor metadata (first
-  =before=, last =after=) stamped at commit — including the auto-commit
-  inside undo/redo, fixing the read-then-navigate cursor ordering that
-  coalescing would have broken. Cursor-mutating view methods break an
-  unheld group (motion breaks coalescing); =view:undo_boundary()=
-  forces a break even under a hold. Lua surface:
-  =view:insert(text, { coalesce = true | ms })=, =view:undo()=,
-  =view:redo()=, =view:undo_boundary()=,
-  =view:begin_undo_group()=/=end_undo_group()=. Policy layer: base
-  coalesces self-inserts and binds =C-z=/=C-y=; vim wraps insert
-  sessions, change-operator+insert, counted =x=, and =.=-replay in
-  groups, splits on arrow-in-insert, and binds =u=/=C-r=.
+- [X] Default boundary policy (per-command + self-insert coalescing + 2s idle), landed 2026-07-03 (keymap Slice D-2). *Deviation from the speculative =undo.boundary()= design, now reconciled in =DESIGN.org= §7:* the mechanism is Rust, the policy Lua. =Editor::transact= gained a pending-group model: =transact= (boundary; commits before and after), =transact_coalescing(idle)= (joins the group; breaks lazily on idle or a foreign acting view), and per-buffer holds (=begin_undo_group=/=end_undo_group=) that merge any transactions into one node. The pending group carries merged cursor metadata (first =before=, last =after=) stamped at commit, including the auto-commit inside undo/redo, fixing the read-then-navigate cursor ordering that coalescing would have broken. Cursor-mutating view methods break an unheld group (motion breaks coalescing); =view:undo_boundary()= forces a break even under a hold. Lua surface: =view:insert(text, { coalesce = true | ms })=, =view:undo()=, =view:redo()=, =view:undo_boundary()=, =view:begin_undo_group()=/=end_undo_group()=. Policy layer: base coalesces self-inserts and binds =C-z=/=C-y=; vim wraps insert sessions, change-operator+insert, counted =x=, and =.=-replay in groups, splits on arrow-in-insert, and binds =u=/=C-r=.
 
 ** DONE D7 — Yield-demotion command model
 CLOSED: [2026-07-10 Fri]
@@ -226,19 +169,7 @@ the existing =Scheduler=.
   and the /main thread/ resumes the coroutine. Lua never runs off-thread;
   only inert data crosses. (The previous =mlua=-async-on-tokio path in
   =runtime.rs::load_buffer= remains for now and should migrate to an effect.)
-- [X] The two structural gaps this model carried since D7 closed 2026-07-10
-  (Slice AL-1, =docs/async-loop.org=): completions now /wake/ the serve
-  loop (a doorbell into the merged event channel — previously a resumed
-  command waited for the next unrelated input), and every Lua segment
-  drains its effects/requests to the segment's /owner/ (previously the
-  drain-triggering "acting" connection — wrong for scheduler resumes,
-  absent entirely on the timeout branch). =load_buffer='s mlua-async wart
-  and the synchronous =ViewHandle:save= stopgap remain, queued as the
-  AL-2 file-IO-effect candidate in the project plan. /(Both closed
-  2026-07-10, Slice AL-2, =docs/async-loop.org= §8: file IO is an =io=
-  yield effect — staged payloads, version-gated save commit, bounded
-  write-drain on server stop — and the mlua-async mechanism is deleted,
-  its feature flag included. One suspension mechanism remains.)/
+- [X] The two structural gaps this model had since D7 closed 2026-07-10 (Slice AL-1, =docs/async-loop.org=): completions now /wake/ the serve loop (a doorbell into the merged event channel; previously a resumed command waited for the next unrelated input), and every Lua segment drains its effects/requests to the segment's /owner/ (previously the "acting" connection that triggered the drain, which was wrong for scheduler resumes and absent entirely on the timeout branch). =load_buffer='s mlua-async wart and the synchronous =ViewHandle:save= stopgap remain, queued as the AL-2 file-IO-effect candidate in the project plan. /(Both closed 2026-07-10, Slice AL-2, =docs/async-loop.org= §8: file IO is an =io= yield effect — staged payloads, version-gated save commit, bounded write-drain on server stop — and the mlua-async mechanism is deleted, its feature flag included. One suspension mechanism remains.)/
 - [X] =buffer:transact(fn)= (yield-forbidden apply segment): runs =fn= in a
   child coroutine and rejects a yield as an error. Tested with the
   /gather async, apply sync/ idiom (=iota.async.echo= then =transact=).
@@ -278,40 +209,8 @@ the existing =Scheduler=.
   per-view state; =d=/=c= + =w/b/e/h/l/0/$= + =iw/aw= + =dd=/=cc= linewise;
   count composes (=3d2w=).
   Slice C-2: server-global register store (=iota-lua/register.rs=, multi-slot
-  + linewise, MC-5); =y= operator; =d=/=c= cut into the register via a
-  =collect= hook; =p=/=P= paste.
-  Slice C-3a: the Lua *selection API* (=view:set_selections=/=:extend=/
-  =:collapse_selections=/=:set_primary=; =cursors()= exposes
-  =anchor=/=head=/=kind=/=primary=); multi-cursor self-insert + delete (one
-  batch/undo node); neutral cursor-creation tools (=runtime/core/cursors.lua=);
-  vim *visual* mode. Selections are half-open (head is a boundary); a
-  package owns inclusivity (vim's =v= grows the head). Object→verb is proven
-  with no vim (=selection_first_delete_via_public_api=).
-  Slice C-3b: =.=-repeat — a per-view =replay(ctx)= closure (operator +
-  region-builder + count, plus insert text accumulated as it is typed and
-  finalized on =<esc>=), replayed per current cursor; yank excluded; pure-Lua in
-  the vim package (zero new Rust; core gained only the neutral =region_*=
-  builders). See =docs/keymap-state-mode.org= §9.1, §11, §13.
-  *Paradigm neutrality* is now a standing constraint
-  (=docs/keymap-state-mode.org= §13): the engine + defaults must let users
-  build vim/emacs/kakoune/helix keymaps without patching Rust and without a
-  strong default preference. Fixed: per-state =timeout = false= (emacs
-  prefixes never expire); and the *vim-in-default* deviation — the standard
-  Lua is now real =.lua= files under =runtime/= (embedded via =include_str!=)
-  split =core= (neutral toolbox) / =base= (minimal modeless default) / =vim=
-  (opt-in package); =keymap::install= is provably neutral
-  (=baseline_default_is_neutral=), the demo binary opts into vim. The Lua
-  *selection API* deviation is now *resolved* (C-3a): selection-first
-  (kakoune/helix) verbs are buildable with no Rust patch. The =C-g= half of
-  the last tracked deviation is *resolved* (2026-07-29, slice CG-2):
-  global cancel landed Lua-driven per the constraint — the key lives in
-  Lua keymaps (base global, commandline/search local), the =cancel=
-  command is core Lua, and Rust owns only the =iota.cancel_pending()=
-  sweep primitive (=docs/async-loop.org= §9). Remaining tracked deviation:
-  registers must stay Lua-driven.
-- [X] The D6 undo-boundary policy (per-command + coalescing + idle) landed
-  2026-07-03 as keymap Slice D-2 — see the last D6 checkbox for the
-  as-built shape.
+  + linewise, MC-5); =y= operator; =d=/=c= cut into the register via a =collect= hook; =p=/=P= paste. Slice C-3a: the Lua *selection API* (=view:set_selections=/=:extend=/ =:collapse_selections=/=:set_primary=; =cursors()= exposes =anchor=/=head=/=kind=/=primary=); multi-cursor self-insert + delete (one batch/undo node); neutral cursor-creation tools (=runtime/core/cursors.lua=); vim *visual* mode. Selections are half-open (head is a boundary); a package owns inclusivity (vim's =v= grows the head). Object→verb works with no vim (=selection_first_delete_via_public_api=). Slice C-3b: =.=-repeat: a per-view =replay(ctx)= closure (operator + region-builder + count, plus insert text accumulated as it is typed and finalized on =<esc>=), replayed per current cursor; yank excluded; pure-Lua in the vim package (zero new Rust; core gained only the neutral =region_*= builders). See =docs/keymap-state-mode.org= §9.1, §11, §13. *Paradigm neutrality* is now a standing constraint (=docs/keymap-state-mode.org= §13): the engine + defaults must let users build vim/emacs/kakoune/helix keymaps without patching Rust and without a strong default preference. Fixed: per-state =timeout = false= (emacs prefixes never expire); and the *vim-in-default* deviation: the standard Lua is now real =.lua= files under =runtime/= (embedded via =include_str!=) split =core= (neutral toolbox) / =base= (minimal modeless default) / =vim= (opt-in package); =keymap::install= is provably neutral (=baseline_default_is_neutral=), and the demo binary opts into vim. The Lua *selection API* deviation is now *resolved* (C-3a): selection-first (kakoune/helix) verbs are buildable with no Rust patch. The =C-g= half of the last tracked deviation is *resolved* (2026-07-29, slice CG-2): global cancel landed Lua-driven per the constraint. The key is bound in Lua keymaps (base global, commandline/search local), the =cancel= command is core Lua, and Rust owns only the =iota.cancel_pending()= sweep primitive (=docs/async-loop.org= §9). Remaining tracked deviation: registers must stay Lua-driven.
+- [X] The D6 undo-boundary policy (per-command + coalescing + idle) landed 2026-07-03 as keymap Slice D-2; see the last D6 checkbox for the as-built shape.
 
 ** DONE D8 — Lua error convention
 CLOSED: [2026-06-30 Tue]
@@ -319,9 +218,7 @@ CLOSED: [2026-06-30 Tue]
 =DESIGN.org= §9: programmer errors *raise*; environmental failures return
 =nil, err= where =err= is a table ={ code, message, ... }=.
 
-- [X] =crates/iota-lua/error.rs= now has two paths: =LuaResultExt::to_lua=
-  (raise — used by edits and position conversions, which only fail as
-  programmer bugs) and =LuaOutcomeExt::into_outcome= (the §9 convention).
+- [X] =crates/iota-lua/error.rs= now has two paths: =LuaResultExt::to_lua= (raise; used by edits and position conversions, which only fail as programmer bugs) and =LuaOutcomeExt::into_outcome= (the §9 convention).
 - [X] =into_outcome= classifies a =CoreError=: =Io=, =NoFilePath=,
   =LossyLoadNotAcknowledged= are environmental → =nil, { code, message }=
   (codes =ENOENT=/=EACCES=/=EEXIST=/=EIO=, =NO_FILE_PATH=, =LOSSY_LOAD=);
@@ -349,33 +246,9 @@ CLOSED: [2026-06-30 Tue]
   root =iota= binary hosts the in-process skeleton. Boundary check passes
   (clients depend only on protocol/client, verified literally and via
   =cargo tree=).
-- [X] Syntax highlighting landed 2026-07-06 (Slice TS-3,
-  =docs/treesitter.org= §6). Divergence from =DESIGN.org= §12, stated
-  plainly like TS-1's sync parse: the design describes /background-domain/
-  highlighting; v1 computes span tables synchronously at render, seeded
-  by the same damage the renderer drains plus tree-sitter
-  =changed_ranges=. The seam is built for the move (version-stamped
-  caches, damage in/damage out); relocating the computation changes its
-  call site, not its consumers. Revisit with the async server loop
-  (Phase 4/5). No protocol changes were needed — the D-3 styled-span
-  types carry it.
-- [X] Structural navigation landed 2026-07-06 (Slice TS-4,
-  =docs/treesitter.org= §7). One shape divergence from =DESIGN.org= §12,
-  which sketches "a Rust-backed tree cursor exposed as userdata": what
-  shipped is retained /node handles/ — immutable
-  =(buffer, epoch, version, path)= re-derivation recipes with named-node
-  navigation methods — not a mutable cursor object, and bulk /search/
-  stays on the TS-2 query path (N-5: per-node boundary crossings stay
-  forbidden). The staleness contract is as designed: =E_STALE= after any
-  edit/detach/re-attach, same discipline as D-1 raw offsets.
-- [X] Tree-sitter indentation landed 2026-07-06 (Slice TS-5,
-  =docs/treesitter.org= §8). One acknowledged divergence: =DESIGN.org=
-  sketches =indent_width= living in the /settings hierarchy/
-  (global → workspace → mode → buffer-local), which has no engine yet;
-  what shipped is a flat =iota.syntax.indent_units[lang]= policy table
-  (IN-5), the same override surface as =capture_groups=/=theme=.
-  Re-home it under settings when that layer lands (Phase 3/11) — a data
-  move, not an API change.
+- [X] Syntax highlighting landed 2026-07-06 (Slice TS-3, =docs/treesitter.org= §6). Divergence from =DESIGN.org= §12, recorded like TS-1's sync parse: the design describes /background-domain/ highlighting; v1 computes span tables synchronously at render, seeded by the same damage the renderer drains plus tree-sitter =changed_ranges=. The interface is built for the move (version-stamped caches, damage in/damage out); relocating the computation changes its call site, not its consumers. Revisit with the async server loop (Phase 4/5). No protocol changes were needed, because the D-3 styled-span types cover it.
+- [X] Structural navigation landed 2026-07-06 (Slice TS-4, =docs/treesitter.org= §7). One divergence in form from =DESIGN.org= §12, which sketches "a Rust-backed tree cursor exposed as userdata": what shipped is retained /node handles/ — immutable =(buffer, epoch, version, path)= re-derivation recipes with named-node navigation methods — not a mutable cursor object, and bulk /search/ stays on the TS-2 query path (N-5: per-node boundary crossings stay forbidden). The staleness contract is as designed: =E_STALE= after any edit/detach/re-attach, same discipline as D-1 raw offsets.
+- [X] Tree-sitter indentation landed 2026-07-06 (Slice TS-5, =docs/treesitter.org= §8). One acknowledged divergence: =DESIGN.org= sketches =indent_width= as part of the /settings hierarchy/ (global → workspace → mode → buffer-local), which has no engine yet; what shipped is a flat =iota.syntax.indent_units[lang]= policy table (IN-5), the same override surface as =capture_groups=/=theme=. Move it under settings when that layer lands (Phase 3/11). That is a data move, not an API change.
 - [X] Damaged-line =ViewDelta= emission landed 2026-07-03 (Slice D-3). Damage
   is tracked in =iota-core= on the buffer's single mutation path (so
   undo/redo damage like forward edits): non-structural edits damage their
@@ -389,12 +262,7 @@ CLOSED: [2026-06-30 Tue]
 - [ ] Skeleton sync point is "block until the next render message
   (=ViewSnapshot=/=ViewDelta=)"; replace with versioned-state sync when
   the server goes async (D7/Phase 4).
-- [ ] Property-based tests (buffer/undo/marks) and the =#[ignore]=d
-  two-workspace settings test are absent (Phase 1). +Golden-message
-  corpus+ — landed 2026-07-03 (=iota-protocol/tests/golden.rs=, hex-pinned
-  encode+decode; grew to 33 pins by the freeze). *The contract is live*:
-  Phase 5 closed 2026-07-09 (Slice G-5), protocol 1.0-beta, corpus armed
-  via =GOLDEN_CORPUS_DIGEST= in =version.rs=.
+- [ ] Property-based tests (buffer/undo/marks) and the =#[ignore]=d two-workspace settings test are absent (Phase 1). +Golden-message corpus+ — landed 2026-07-03 (=iota-protocol/tests/golden.rs=, hex-pinned encode+decode; grew to 33 pins by the freeze). *The contract is in force*: Phase 5 closed 2026-07-09 (Slice G-5), protocol 1.0-beta, and the corpus is enforced by =GOLDEN_CORPUS_DIGEST= in =version.rs=.
 - [ ] Consider making the workspace *virtual* (no root package). Deferred:
   =flake.nix= derives =pname=/=version= from the root =Cargo.toml=
   =[package]=, so this requires a coordinated flake change.
@@ -410,9 +278,7 @@ Drafted 2026-06-30; ~70% per the Phase 0 timebox, corrected by the
 keymap slices.
 
 ** CANCELLED =docs/reference-extension.md=
-Struck (AC-7, 2026-07-29): the API it was meant to validate exists.
-Repurposed as a real post-alpha surround extension — no standalone
-design doc.
+Struck (AC-7, 2026-07-29): the API it was meant to validate exists. Repurposed as a real post-alpha surround extension, with no standalone design doc.
 
 ** CANCELLED =docs/lua-stdlib-design.md=
 Struck (AC-7, 2026-07-29): folded into the Phase 12 Lua API reference.
@@ -420,7 +286,7 @@ Conventions live in =DESIGN.org= §9.
 
 ** DONE Name go/no-go decision
 CLOSED: [2026-07-28 Tue]
-Resolved 2026-07-28 (AC-1): keep "iota" — small collision, good name.
+Resolved 2026-07-28 (AC-1): keep "iota", since the collision is small and the name is good.
 
 ** DONE Delete =iota.txt= / =iota-features.txt=
 Already absent from the repo; confirmed intentionally removed (AC-7,

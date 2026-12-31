@@ -1,14 +1,10 @@
 #+TITLE: Getting started
 #+SUBTITLE: For iota 1.0.0
 
-iota is a text editor with a Rust core and a Lua runtime: the editing
-commands, keybindings and modes you use are Lua, and your configuration
-is the same kind of Lua. This page gets you from nothing to editing a
-file, and tells you how to ask the editor itself for the rest.
+iota is a text editor with a Rust core and a Lua runtime. The editing commands, keybindings and modes are written in Lua, and so is your configuration. This page covers installing the editor, opening a file, choosing a keybinding package, and using the built-in help.
 
 * Install
-iota is one binary, =iota=: the terminal editor, the server behind it
-and the experimental GUI client in one. Three ways to get it:
+iota is a single binary, =iota=, which contains the terminal editor, the server behind it and the experimental GUI client. There are three ways to get it:
 
 - *A release archive.* Each tagged release attaches an archive per
   platform — Linux x86_64 and aarch64, macOS x86_64 and Apple silicon,
@@ -41,11 +37,7 @@ a path when the buffer has none; =C-q= closes the editor. A file whose
 extension the editor knows — =.rs=, =.lua=, =.toml=, =.json=, =.md= —
 is highlighted and indented by its grammar as soon as it opens.
 
-What you are using is the default package: a modeless editor in the
-style of nano and desktop editors, with the keys most of them share.
-If an =init.lua= exists it has run already, and when it fails to load,
-the message area says so and the default package loads instead; the
-log has the full error (the next page).
+Without an =init.lua=, you are using the default package: a modeless editor in the style of nano and desktop editors, with the keys most of them share. An =init.lua= runs before the window opens. If it fails to load, the message area says so and the default package loads instead; the log has the full error, as the [[file:configuration.org][Configuration]] page describes.
 
 * The default keys
 The whole table is [[file:keys_default.org][Keys: the default package]];
@@ -66,16 +58,10 @@ these are enough to get around.
 | =C-g=                    | Cancel whatever is pending                |
 | =C-q=                    | Close the editor                          |
 
-Everything the editor can do is a command, and =M-x= reaches any of
-them by name, with completion: =split= and =vsplit= open windows,
-=buffer= switches between open files, =set-option= changes a setting
-for the current buffer, =lsp-hover= asks a language server. A command
-that needs an argument asks for it. Keys are only the commands a
-package chose to bind.
+Everything the editor can do is a command, and =M-x= runs any command by name, with completion. For example, =split= and =vsplit= open windows, =buffer= switches between open files, =set-option= changes a setting for the current buffer, and =lsp-hover= asks a language server about the symbol under the caret. A command that needs an argument asks for it. A package binds keys to only some of the commands.
 
 * Choosing a package
-A keybinding package is Lua loaded on top of the editor's neutral
-core. Three ship, and one line in =init.lua= picks one:
+A keybinding package is Lua that loads on top of the core. Three ship with the editor, and one line in =init.lua= picks one:
 
 #+begin_src lua
 require("vim")     -- modal editing: normal, insert, visual, counts, registers, ex
@@ -83,27 +69,16 @@ require("emacs")   -- the emacs model: C-x and M- chords, the mark, the kill rin
 require("cua")     -- the default package, named
 #+end_src
 
-Under vim the file keys are =:w=, =:e= and =:q=, and =:= reaches every
-command by name; under emacs they are =C-x C-s=, =C-x C-f= and
-=C-x C-c=, and =M-x= reaches the commands. Each package has its own
-keys page, [[file:keys_vim.org][vim]] and [[file:keys_emacs.org][emacs]],
-and each ends with what differs from the original. A fourth
-package, =require("surround")=, adds the commands that wrap, change and
-strip the brackets or quotes around text, and binds nothing until you
-give it keys — [[file:extending.org][Extending iota]] has the recipe
-for each package.
+Under vim, save, open and quit are =:w=, =:e= and =:q=, and =:= runs any command by name. Under emacs they are =C-x C-s=, =C-x C-f= and =C-x C-c=, and =M-x= runs the commands. The [[file:keys_vim.org][vim]] and [[file:keys_emacs.org][emacs]] keys pages each end with a list of differences from the original editor.
 
-The next page, [[file:configuration.org][Configuration]], is where
-=init.lua= lives and what goes in it.
+A fourth package, =require("surround")=, adds commands that add, change and remove the brackets or quotes around text. It binds no keys of its own; [[file:extending.org][Extending iota]] has a set of bindings for each package.
+
+The next page, [[file:configuration.org][Configuration]], says where =init.lua= goes and what to put in it.
 
 * Asking the editor for help
-The editor describes itself from its own registries, so what help says
-is what is loaded — your =init.lua= included.
+The help pages are built from what is currently loaded, including your =init.lua=.
 
-- =<f1>= opens the help index: the version, the package driving, how
-  to reach the command line from here, how much is registered, and a
-  menu of the help commands below. Under every package =<f1>= is help;
-  under emacs so is =C-h ?=.
+- =<f1>= opens the help index: the version, the active package, how to reach the command line, how many commands, settings, bindings, modes and hooks there are, and a menu of the help commands below. =<f1>= works under every package; under emacs so does =C-h ?=.
 - =help <word>= (also =apropos=) searches the commands, settings, keys,
   modes and hooks for a word, and =<cr>= on a result opens it.
 - =describe-command <name>= says what a command does, where it was
@@ -115,28 +90,19 @@ is what is loaded — your =init.lua= included.
 - =list-bindings= lists every key reachable in the current view;
   =list-commands=, =list-settings=, =list-modes= and =list-hooks= list
   the registries, and =<cr>= on a row describes it.
-- A prefix key left pressed — =C-x= under emacs, =C-w= under vim —
-  shows the keys that can follow after a moment (the =which_key.delay=
-  setting).
+- If you press a prefix key (=C-x= under emacs, =C-w= under vim) and wait a moment, the editor shows the keys that can follow. The =which_key.delay= setting is how long it waits.
 
 Under vim these are ex commands: =:help save=, =:describe-command
 save=. Under the default package, =M-x= then the name.
 
 * Where state lives
-The editor writes to two directories and reads one socket, each with
-an environment variable that moves it (the full list is on the
-[[file:configuration.org][Configuration]] page):
+The editor uses two directories and, as a daemon, one socket. Each has an environment variable that moves it (the full list is on the [[file:configuration.org][Configuration]] page):
 
 - *Configuration:* =$IOTA_CONFIG=, else =$XDG_CONFIG_HOME/iota=, else
-  =~/.config/iota=. Holds =init.lua= and anything it requires. Nothing
-  is written here.
+  =~/.config/iota=. Holds =init.lua= and anything it requires. The
+  editor does not write here.
 - *State:* =$IOTA_STATE=, else =$XDG_STATE_HOME/iota=, else
-  =~/.local/state/iota=. Holds =sessions/= — one file per project root,
-  with the windows, the open files, the carets and the command history
-  the next launch restores — and =journal/=, the unsaved changes an
-  editor that crashed leaves behind, which the next launch offers
-  back. Without a state directory the editor still runs; sessions and
-  journals are simply off.
+  =~/.local/state/iota=. =sessions/= holds one file per project root, with the windows, open files, carets and command history that the next launch restores. =journal/= holds unsaved changes; after a crash, the next launch offers to recover them. Without a state directory the editor still runs, with sessions and journals off.
 - *The socket:* =$IOTA_SOCKET=, else =$XDG_RUNTIME_DIR/iota/default.sock=,
   else =/tmp/iota-<uid>/default.sock=. Used only when the editor runs
   as a daemon with clients attached.

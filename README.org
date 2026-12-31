@@ -2,10 +2,7 @@
 
 A text editor with a Rust core and a Lua runtime.
 
-Nearly all editor behavior — cursor movement, keybindings, modes, operators, window management — is Lua, and your =init.lua= speaks
-the same API the editor itself is built from. The Rust core keeps it fast: rope buffers, a tree-structured undo, tree-sitter, and
-an async runtime that never lets background work block a keystroke. The editor is client/server from the ground up; the terminal
-UI is the first client of a frozen protocol.
+Nearly all of the editor's behavior is written in Lua: cursor movement, keybindings, modes, operators and window management. Your =init.lua= uses the same API the editor itself is built from. The Rust core provides rope buffers, a tree-structured undo, tree-sitter, and an async runtime that keeps background work from blocking a keystroke. The editor is split into a client and a server that talk over a frozen protocol, and the terminal UI is the first client of that protocol.
 
 #+BEGIN_QUOTE
 ⚠️ *Warning:* This is an experiment with both text editing and vibe coding, and is not intended to be suitable for production. Do
@@ -13,42 +10,18 @@ not take this project too seriously! Use at your own risk!
 #+END_QUOTE
 
 #+begin_quote
-*1.0.* Editing, syntax highlighting, structural navigation, search and replace, splits, LSP and completion, the vim, emacs and default keymaps, explainable keys and help, macros, a buffer switcher and jump list, workspaces and sessions, crash recovery, a user manual. The gaps we ship knowingly are in [[file:KNOWN-ISSUES.org][=KNOWN-ISSUES.org=]].
+*1.0.* Editing, syntax highlighting, structural navigation, search and replace, splits, LSP and completion, the vim, emacs and default keymaps, explainable keys and help, macros, a buffer switcher and jump list, workspaces and sessions, crash recovery, a user manual. Known gaps are listed in [[file:KNOWN-ISSUES.org][=KNOWN-ISSUES.org=]].
 
 What 1.x promises: the wire protocol stays frozen; the Lua API documented as stable in the manual changes only additively; the command-line flags, the environment variables and the config and state directory layouts stay put; a 1.x iota reads any 1.x session or journal file; and the shipped packages' default bindings change only with a [[file:CHANGELOG.org][=CHANGELOG.org=]] entry. The full statement heads the changelog.
 #+end_quote
 
 * What's different
-- *Lua all the way down.* Not a plugin API bolted onto a core — the
-  editor's own movement commands, keymaps, and window policy are Lua
-  you can read, override, or replace. Configuration is pure Lua; there
-  is no TOML/YAML layer.
-- *Never blocks.* Keystrokes run in microseconds; file IO, project
-  search, and parsing run in the background. A command that waits
-  gets demoted, not your typing. =C-g= cancels everything pending,
-  globally.
-- *Client/server with a frozen protocol.* The MessagePack-RPC wire
-  format is frozen: a golden-message corpus in CI turns any accidental
-  drift into a test failure. The wire is at 2.1, and editor maturity
-  and wire compatibility are tracked separately. Run in-process (the
-  default), or as a daemon with attached clients, including tmux-style
-  shared-view mirroring.
-- *Tree-sitter as the structural model.* Incremental parsing,
-  highlighting with language injections (markdown fences highlight in
-  their own grammar), syntax-aware indentation. Bundled grammars:
-  rust, lua, markdown, toml, json.
-- *An editing model, not a religion.* States, operators, motions,
-  text objects, counts, and registers are neutral engine primitives. A
-  modeless keymap in the style of desktop editors is the out-of-box
-  default; =require("vim")= gets you modal editing, =require("emacs")=
-  the emacs model (movement, kill ring, mark and region, =C-x=
-  prefixes, =M-x=); the same primitives are built to express
-  kakoune/helix styles.
-- *It explains itself.* =<f1>= is a help index built from the live
-  registries; =help <word>= searches commands, settings, keys, modes
-  and hooks; =describe-key= says what a key does right now and why;
-  a prefix key left pressed shows what can follow. The manual's key
-  tables are generated from the same registries by the test suite.
+- *Lua throughout.* The editor's own movement commands, keymaps and window policy are Lua that you can read, override or replace. Configuration is Lua too, with no TOML or YAML layer.
+- *Async.* Keystrokes run in microseconds; file IO, project search and parsing run in the background. When a command has to wait, it moves to the background and you can keep typing. =C-g= cancels everything pending.
+- *Client/server with a frozen protocol.* The wire format is MessagePack-RPC, and a golden-message corpus in CI turns any accidental change to it into a test failure. The wire is at version 2.1, numbered separately from the editor. Client and server run in one process by default. You can also run a daemon and attach clients to it, including two clients that mirror one view, as in tmux.
+- *Tree-sitter.* Parsing is incremental, indentation follows the syntax, and highlighting handles embedded languages (a markdown fence is highlighted by its own language's grammar). The bundled grammars are rust, lua, markdown, toml and json.
+- *A choice of editing models.* States, operators, motions, text objects, counts and registers are engine primitives that favor no particular editor. The default keymap is modeless, in the style of desktop editors. =require("vim")= loads modal editing, and =require("emacs")= loads the emacs model (movement, kill ring, mark and region, =C-x= prefixes, =M-x=). The same primitives are meant to express kakoune and helix styles.
+- *Built-in help.* =<f1>= opens a help index built from what is loaded; =help <word>= searches commands, settings, keys, modes and hooks; =describe-key= says what a key does right now and why; and pausing after a prefix key shows what can follow. The manual's key tables are generated from the same data.
 
 * What works today, what doesn't
 | Editing, multiple cursors, tree undo                 | ✅             |
@@ -78,8 +51,7 @@ which-key and the picks are terminal-only for now) and outside the
 stability promise.
 
 * Install
-Linux and macOS are supported and daily-driven; Windows builds and
-passes the full test suite in CI, tested there and not daily-driven.
+Linux and macOS are supported and in daily use. Windows builds and passes the full test suite in CI, but is not in daily use.
 
 - *Release archives* for Linux (x86_64, aarch64), macOS (x86_64, Apple
   silicon) and Windows (x86_64) are attached to each tagged release,
@@ -105,8 +77,7 @@ Out of the box: =C-s= save, =C-o= open, =C-z=/=C-y= undo/redo,
 =C-c=/=C-x=/=C-v= clipboard, shift-arrows select, =C-f= find, =M-x= a
 command by name, =<f1>= help, =C-q= quit, =C-g= cancel.
 
-Configuration lives at =$IOTA_CONFIG=, else =$XDG_CONFIG_HOME/iota/=,
-else =~/.config/iota/= — an =init.lua=:
+Configuration is an =init.lua= in =$IOTA_CONFIG=, else =$XDG_CONFIG_HOME/iota/=, else =~/.config/iota/=:
 
 #+begin_src lua
 require("vim")  -- modal editing (or "emacs", or "cua" for the default)
@@ -115,16 +86,14 @@ require("vim")  -- modal editing (or "emacs", or "cua" for the default)
 iota.keymap.base["C-t"] = { run = "split", desc = "Split the window" }
 #+end_src
 
-The Lua API changes only deliberately: every breaking change is
-listed in the changelog's /Breaking/ subsection.
+Every breaking change to the Lua API is listed under /Breaking/ in the changelog.
 
 * Documentation
 | [[file:docs/manual/][=docs/manual/=]]                     | The user manual: getting started, configuration, keys, extending, the Lua API |
-| [[file:ARCHITECTURE.org][=ARCHITECTURE.org=]]             | The shape: client/server, two-domain async, Rust/Lua boundary, the crates |
+| [[file:ARCHITECTURE.org][=ARCHITECTURE.org=]]             | Overview: client/server, two-domain async, Rust/Lua boundary, the crates |
 | [[file:DESIGN.org][=DESIGN.org=]]                         | Authoritative technical design                                       |
-| [[file:docs/][=docs/=]]                                 | Subsystem deep-dives (keymaps, tree-sitter, search, LSP, completion, …) |
+| [[file:docs/][=docs/=]]                                 | Design notes per subsystem (keymaps, tree-sitter, search, LSP, completion, …) |
 | [[file:CONTRIBUTING.org][=CONTRIBUTING.org=]]             | Building, testing, and how changes land                              |
 
 * License
-[[file:LICENSE][AGPL-3.0-or-later]], including the bundled Lua runtime —
-extensions to iota are meant to stay open.
+[[file:LICENSE][AGPL-3.0-or-later]], including the bundled Lua runtime, because extensions to iota are meant to stay open.

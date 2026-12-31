@@ -358,8 +358,7 @@ Character-wise visual selection.
 # end generated
 
 * Operator-pending
-The keys after an operator (=d=, =c=, =y=, …), waiting for its motion
-or text object.
+The keys after an operator (=d=, =c=, =y=, …), while it waits for its motion or text object.
 
 # begin generated: keys:vim:state:operator-pending
 | Keys       | Does                                                     | Command           | Where                  |
@@ -598,41 +597,17 @@ No key bindings: every key reaches the state's own handler.
 # end generated
 
 * What differs from vim
-The package is vim's model over iota's engine, not a reimplementation
-of vim, and the engine shows through in a few places worth knowing
-before they surprise you.
+The package provides vim's model on iota's engine. It is not a reimplementation of vim, and in a few places the engine behaves differently from what a vim user would expect.
 
-- *Every command is an ex command.* =:= reaches any iota command by
-  name, with completion, so =:set-option tab_width 4= is vim's =:set=,
-  =:lsp-rename= its LSP and =:help save= its help. The ex names that
-  exist are vim's: =:w= =:write= =:w!=, =:e= =:e!=, =:q= =:q!=, =:wq=
-  =:x=, =:sp= =:vs=, =:b= =:bn= =:bp= =:bd= =:ls=, =:noh=, =:h=, a bare
-  =:N= for line N, and =:s=. Anything else vim spells is a command
-  name here or does not exist: there is no =:map= (the keymap is Lua,
-  on the [[file:configuration.org][Configuration]] page), no =:g=, no
-  =:normal=, no =:!= and no folding.
-- *=:s= takes a Rust regular expression.* =:[range]s/pat/rep/[flags]= with the ranges =%=, =N=, =N,M=, =.=, =$=, ='a= and ='<,'>= (the last selection; =:= from a visual state types it in, as in vim), any non-alphanumeric delimiter, and the flags =g=, =c=, =i=, =I= and =n=; an empty pattern (=:s//x/=) reuses the last search. The pattern is the engine's regex syntax, not vim's: groups are =(…)=, not =\(…\)=, a word boundary is =\b=, and there is no =\v= or =\V=. As in vim it is matched line by line: =^= and =$= are each line's start and end, =\s= and =[^a]= never match a newline, and only a =\n= in the pattern crosses to the next line. The buffer's final newline is not removed. In the replacement =&=, =\0=, =\1=…=\9=, =\&=, =\\=, =\t= and =\r= mean what they mean in vim, =\n= is a line break like =\r= (vim writes a NUL byte), and =$= is an ordinary character. An empty match right after another one counts, so =:s/x*/-/g= also puts a =-= at the end of the line, where vim does not. The =c= flag asks at each match in the range, the same ones the plain form replaces and =n= counts. The caret stays where it was instead of moving to the last changed line.
-- *=/= and =?= search for text, not a pattern.* Incremental, with
-  smart case (an uppercase letter makes the search case-sensitive),
-  the matches kept highlighted until =:noh=; =n=, =N=, =*= and =#= as
-  in vim. Regex, case and whole-word matching are switched from inside
-  the prompt with =M-r=, =M-c= and =M-w=; the prompt shows the flags
-  in force as =[riw]=.
+- *Every command is an ex command.* =:= reaches any iota command by name, with completion, so =:set-option tab_width 4= does what vim's =:set= does, LSP actions are commands such as =:lsp-rename=, and help is =:help save=. The vim ex names that exist are =:w= =:write= =:w!=, =:e= =:e!=, =:q= =:q!=, =:wq= =:x=, =:sp= =:vs=, =:b= =:bn= =:bp= =:bd= =:ls=, =:noh=, =:h=, a bare =:N= for line N, and =:s=. Any other vim ex command is either reached by its iota command name or does not exist: there is no =:map= (the keymap is Lua, on the [[file:configuration.org][Configuration]] page), no =:g=, no =:normal=, no =:!= and no folding.
+- *=:s= takes a Rust regular expression.* The form is =:[range]s/pat/rep/[flags]=, with the ranges =%=, =N=, =N,M=, =.=, =$=, ='a= and ='<,'>= (the last selection; =:= from a visual state types it for you, as in vim), any non-alphanumeric delimiter, and the flags =g=, =c=, =i=, =I= and =n=; an empty pattern (=:s//x/=) reuses the last search. The pattern is the engine's regex syntax, not vim's: groups are =(…)=, not =\(…\)=, a word boundary is =\b=, and there is no =\v= or =\V=. As in vim it is matched line by line: =^= and =$= are each line's start and end, =\s= and =[^a]= never match a newline, and only a =\n= in the pattern crosses to the next line. The buffer's final newline is not removed. In the replacement =&=, =\0=, =\1=…=\9=, =\&=, =\\=, =\t= and =\r= mean what they mean in vim, =\n= is a line break like =\r= (vim writes a NUL byte), and =$= is an ordinary character. An empty match right after another one counts, so =:s/x*/-/g= also puts a =-= at the end of the line, where vim does not. The =c= flag asks at each match in the range. These are the same matches that the plain form replaces and =n= counts. The caret stays where it was instead of moving to the last changed line.
+- *=/= and =?= search for text, not a pattern.* The search is incremental and uses smart case (an uppercase letter makes it case-sensitive), and the matches stay highlighted until =:noh=. =n=, =N=, =*= and =#= work as in vim. Regex, case and whole-word matching are switched from inside the prompt with =M-r=, =M-c= and =M-w=; the prompt shows the active flags as =[riw]=.
 - *Word characters are ASCII.* =w=, =b=, =e=, =iw=, =*= and =#= count
   letters, digits and =_= as word characters and every other
   character as punctuation, a non-ASCII letter included. =W=, =B= and
   =E= split on whitespace and are unaffected.
-- *The editing unit is the grapheme cluster.* =l=, =h=, =x= and
-  insert-mode =<bs>= step over a base character with its combining
-  marks, an emoji sequence or a flag as one unit — Neovim's rule, not
-  Vim's =delcombine=. A binding that wants code points passes
-  =unit = "char"= ([[file:configuration.org][Configuration]]).
-- *The caret keeps no column across lines.* =j= and =k= clamp to a shorter line and stay at the column they reached there, and count columns in bytes, so beside non-ASCII text they can land a character to the side of where vim would.
-- *Stated simplifications.* =cw= deletes the trailing space, with no =ce= special case; =<bs>= in replace mode (=R=) moves left without restoring the overwritten character; =3D= is =D=, since =$= ignores its count; a count on =p= or on a word or paragraph object (=2daw=) is ignored; =.= after a visual selection of several lines repeats its length in characters; a text object in visual replaces the selection rather than extending it; the jump list (=C-o=, =C-i=) deduplicates by position, not by line.
+- *The editing unit is the grapheme cluster.* =l=, =h=, =x= and insert-mode =<bs>= step over a base character with its combining marks, an emoji sequence or a flag as one unit. This is Neovim's rule, not Vim's =delcombine=. A binding that needs code points passes =unit = "char"= ([[file:configuration.org][Configuration]]).
+- *The caret keeps no column across lines.* =j= and =k= clamp to a shorter line and stay at the column they reached there. They count columns in bytes, so near non-ASCII text they can land a character to the side of where vim would.
+- *Simplifications.* =cw= deletes the trailing space, with no =ce= special case. =<bs>= in replace mode (=R=) moves left without restoring the overwritten character. =3D= is =D=, since =$= ignores its count. A count on =p= or on a word or paragraph object (=2daw=) is ignored. =.= after a visual selection of several lines repeats its length in characters. A text object in visual replaces the selection rather than extending it. The jump list (=C-o=, =C-i=) deduplicates by position, not by line.
 - *A file's last line.* A normal-mode caret rests on a line's last character, never past it, as in vim. Below a final newline there is still an empty line the caret can be on after typing =<cr>= there; motions do not go to it.
-- *What is there.* Registers, marks, macros (=q=, =@=), the jump
-  list, the four visual modes, =.= with counts, =>= =<= === =~= =gu=
-  =gU= =J=, the text objects =iw aw iW aW ip ap=, the pairs and quotes,
-  =if af= (a function, from the syntax tree), =]f [f= and =]d [d=,
-  windows under =C-w= (=s v w q h j k l= and the sizes), and =K=, =gd=,
-  =gr= for the language server.
+- *Supported features.* Registers, marks, macros (=q=, =@=), the jump list, the four visual modes, =.= with counts, =>= =<= === =~= =gu= =gU= =J=, the text objects =iw aw iW aW ip ap=, the pairs and quotes, =if af= (a function, from the syntax tree), =]f [f= and =]d [d=, windows under =C-w= (=s v w q h j k l= and the sizes), and =K=, =gd=, =gr= for the language server.

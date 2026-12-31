@@ -1,12 +1,9 @@
 #+TITLE: The iota manual
 #+SUBTITLE: For iota 1.0.0
 
-The user-facing documentation for iota: what to read to install it,
-configure it, learn its keys, and extend it. Everything else in the
-repository (=ARCHITECTURE.org=, =DESIGN.org=, the =docs/= design notes)
-is written for people working on the editor itself.
+This manual covers installing iota, configuring it, its keys, and extending it. The other documents in the repository (=ARCHITECTURE.org=, =DESIGN.org=, the =docs/= design notes) are for people working on the editor itself.
 
-* Which page do I want?
+* Pages
 - [[file:getting_started.org][Getting started]] — install, first launch, the
   default keys, choosing a keybinding package, asking the editor for
   help, where it keeps its state.
@@ -29,7 +26,4 @@ is written for people working on the editor itself.
   and method, module by module, with its stability; a test holds it to
   the runtime.
 
-The tables marked /generated/ are produced from the editor's own
-registries by the test suite, so they cannot drift from the code: the
-same data drives =help=, =describe-key= and which-key inside the
-editor.
+The tables marked /generated/ come from the editor's own registries, the same data that =help=, =describe-key= and which-key use inside the editor. The test suite fails when a table is out of date.
