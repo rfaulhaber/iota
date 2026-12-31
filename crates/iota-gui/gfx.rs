@@ -10,8 +10,8 @@ use glyphon::cosmic_text::fontdb;
 use winit::window::Window;
 
 use crate::GuiError;
+use crate::grid::{ClusterCache, GridFont};
 use crate::metrics::CellMetrics;
-use crate::paint::{ClusterCache, GridFont};
 
 /// Window background. Quad colors are written to an sRGB surface from a
 /// linear-space shader, so all quad colors are linearized via [`lin`];

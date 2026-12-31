@@ -26,6 +26,7 @@ mod access;
 mod anim;
 mod clipboard;
 mod gfx;
+mod grid;
 mod key;
 mod metrics;
 mod paint;
@@ -52,7 +53,8 @@ use winit::window::{Window, WindowId};
 
 use anim::{PaintedLines, ScrollAnim};
 use gfx::Gfx;
-use paint::{Laid, LineBox, LineCache, Shaped};
+use grid::{Laid, Shaped};
+use paint::{LineBox, LineCache};
 use prompt::{PromptOutcome, PromptOverlay};
 use stats::FrameStats;
 
@@ -420,7 +422,7 @@ fn shape_for(
     let fill = fill.map(|id| client.style(id));
     let style_of = |id| paint::on_fill(style_of(id), fill.as_ref());
     if client.view(win.view).is_some_and(is_cell_grid) {
-        return Shaped::Grid(paint::lay_grid(&mut gfx.grid_font(), spans, style_of));
+        return Shaped::Grid(grid::lay_grid(&mut gfx.grid_font(), spans, style_of));
     }
     Shaped::Text(paint::shape_line(
         &mut gfx.font_system,
@@ -2029,7 +2031,7 @@ impl App<'_> {
                                         glyph,
                                         paint::glyph_color(glyph_color),
                                     )),
-                                    Shaped::Grid(_) => Shaped::Grid(paint::lay_covered(
+                                    Shaped::Grid(_) => Shaped::Grid(grid::lay_covered(
                                         &mut gfx.grid_font(),
                                         glyph,
                                         &style,
@@ -4112,8 +4114,8 @@ mod tests {
         let win = gallery_win(&client);
         assert_eq!((win.gutter_w, win.wrap), (0.0, None));
         let view = client.view(gallery::VIEW).unwrap();
-        let mut clusters = paint::ClusterCache::new();
-        let mut font = paint::GridFont {
+        let mut clusters = grid::ClusterCache::new();
+        let mut font = grid::GridFont {
             font_system: &mut fonts,
             clusters: &mut clusters,
             family: None,
@@ -4124,7 +4126,7 @@ mod tests {
         let style_of = |id| client.style(id);
         let mut lay = |line| {
             let spans = &view.lines[&line];
-            Shaped::Grid(paint::lay_grid(&mut font, spans, style_of))
+            Shaped::Grid(grid::lay_grid(&mut font, spans, style_of))
         };
         // The box is closed at one column, whatever is in it.
         for line in 0..4 {
